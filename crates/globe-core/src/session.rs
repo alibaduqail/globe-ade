@@ -302,7 +302,7 @@ pub struct Session {
     info: Option<SessionInfo>,
     process: Process,
     turns: Vec<Turn>,
-    // Requests can only be answered in the process that opened them.
+    // Requests can only be answered during the turn that opened them.
     #[serde(skip)]
     requests: Vec<Request>,
     diagnostics: Diagnostics,
@@ -362,6 +362,7 @@ impl Session {
             }),
             Event::RequestWithdrawn { request } => self.close_request(&request),
             Event::TurnFinished { outcome } => {
+                self.requests.clear();
                 let index = self.running_index().or_else(|| self.oldest_queued());
                 match index {
                     Some(i) => finish(&mut self.turns[i], outcome),
@@ -401,8 +402,8 @@ impl Session {
         &self.requests
     }
 
-    /// The open request with this id. `None` once it is answered or withdrawn,
-    /// and then the host must not answer it.
+    /// A request closes when it is answered, withdrawn or its turn ends.
+    /// The host must not answer a closed request.
     pub fn request(&self, id: &RequestId) -> Option<&Request> {
         self.requests.iter().find(|r| r.id == *id)
     }

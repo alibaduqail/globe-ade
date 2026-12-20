@@ -1,19 +1,22 @@
 //! One Claude Code child per live session. A single worker orders the host's
 //! writes and the CLI's replies. Only the caller applies events to its Session.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::env;
 use std::io::{self, Error, ErrorKind};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command as Process, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command as Process, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use async_channel::{Receiver, Sender, TrySendError, bounded};
 use async_io::{Async, Timer};
-use futures_lite::future::FutureExt;
+use futures_lite::future::{FutureExt, yield_now};
 use futures_lite::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use rustix::io::ioctl_fionread;
 use rustix::process::{
     Pid, Signal, WaitId, WaitIdOptions, WaitIdStatus, kill_process_group, waitid,
 };
@@ -32,6 +35,7 @@ pub enum Update {
 
 pub struct Runtime {
     commands: Sender<Command>,
+    stop: Arc<Mutex<Option<Instant>>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -39,10 +43,17 @@ impl Runtime {
     /// Queues a command without waiting for the CLI. Event::Sent confirms
     /// the entire line reached the pipe.
     pub fn send(&self, command: Command) -> Result<(), String> {
+        // Arm Stop when queued, even if the worker is waiting on a full update channel.
+        let deadline =
+            (command == Command::Interrupt).then(|| self.stop.lock().expect("stop deadline"));
         self.commands.try_send(command).map_err(|err| match err {
-            TrySendError::Closed(_) => "Claude Code has stopped. Try sending again.".into(),
-            TrySendError::Full(_) => "Claude Code is busy. Try again in a moment.".into(),
-        })
+            TrySendError::Closed(_) => "Claude Code has stopped. Try sending again.",
+            TrySendError::Full(_) => "Claude Code is busy. Try again in a moment.",
+        })?;
+        if let Some(mut deadline) = deadline {
+            deadline.get_or_insert_with(|| Instant::now() + STOP_TIMEOUT);
+        }
+        Ok(())
     }
 }
 
@@ -64,11 +75,21 @@ pub fn start(executable: PathBuf, cwd: PathBuf, session: &Session) -> (Runtime, 
     let resume = session.info().map(|info| info.id.clone());
     let decoder = Decoder::continuing(session);
     let shutdown = commands.clone();
+    let stop = Arc::new(Mutex::new(None));
+    let deadline = stop.clone();
     let worker_output = output.clone();
     let worker = thread::Builder::new().name("claude".into()).spawn(move || {
         let output = worker_output;
         let cancelled = shutdown.closed().or(output.closed());
-        let run = run(&executable, &cwd, resume.as_ref(), decoder, &input, &output);
+        let run = run(
+            &executable,
+            &cwd,
+            resume.as_ref(),
+            decoder,
+            &input,
+            &output,
+            &deadline,
+        );
         async_io::block_on(cancelled.or(run));
     });
     let worker = match worker {
@@ -81,7 +102,14 @@ pub fn start(executable: PathBuf, cwd: PathBuf, session: &Session) -> (Runtime, 
             None
         }
     };
-    (Runtime { commands, worker }, updates)
+    (
+        Runtime {
+            commands,
+            worker,
+            stop,
+        },
+        updates,
+    )
 }
 
 async fn run(
@@ -91,9 +119,10 @@ async fn run(
     decoder: Decoder,
     input: &Receiver<Command>,
     output: &Sender<Update>,
+    stop: &Mutex<Option<Instant>>,
 ) {
     let result = match launch(executable, cwd, resume) {
-        Ok(child) => drive(Agent(child), decoder, input, output).await,
+        Ok(child) => drive(Agent(child), decoder, input, output, stop).await,
         Err(error) => Err(Error::other(format!(
             "Cannot start in {}. Check the project folder and CLI installation. {error}",
             cwd.display()
@@ -242,91 +271,160 @@ async fn write_command(
         .await
 }
 
-enum Ready {
-    Command(Option<Command>),
-    Line(io::Result<usize>),
-    Tick,
-}
-
 async fn drive(
     mut child: Agent,
-    mut decoder: Decoder,
+    decoder: Decoder,
     input: &Receiver<Command>,
     output: &Sender<Update>,
+    stop: &Mutex<Option<Instant>>,
 ) -> io::Result<WaitIdStatus> {
-    let mut stdin = Async::new(child.0.stdin.take().expect("piped stdin"))?;
-    let mut stdout = BufReader::new(Async::new(child.0.stdout.take().expect("piped stdout"))?);
-    let mut requests = HashSet::new();
-    let mut interrupts = 0_u64;
-    let mut stopping = None;
-    let mut prompts = 0_usize;
-    emit(output, Event::ProcessStarted).await?;
+    let stdin = Async::new(child.0.stdin.take().expect("piped stdin"))?;
+    let stdout = Async::new(child.0.stdout.take().expect("piped stdout"))?;
+    let exited = Cell::new(false);
+    let mut traffic = std::pin::pin!(exchange(
+        stdin, stdout, decoder, input, output, stop, &exited
+    ));
 
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        // Keep this read alive across commands. A control request can arrive
-        // while only part of a line has crossed the pipe.
-        let mut reader = (&mut stdout).take(LINE_LIMIT);
-        let mut read = std::pin::pin!(reader.read_until(b'\n', &mut line));
+    // Keep checking the process even while an update or a write is blocked.
+    let watch = async {
         loop {
-            if stopping.is_some_and(|deadline| Instant::now() >= deadline) {
+            let poll = Instant::now() + Duration::from_millis(250);
+            let deadline = *stop.lock().expect("stop deadline");
+            Timer::at(deadline.unwrap_or(poll).min(poll)).await;
+            if let Some(status) = child.status()? {
+                return Ok(Some(status));
+            }
+            if stop
+                .lock()
+                .expect("stop deadline")
+                .is_some_and(|t| t <= Instant::now())
+            {
                 return Err(Error::new(
                     ErrorKind::TimedOut,
                     "The CLI did not respond to Stop.",
                 ));
             }
-            let ready = async { Ready::Command(input.recv().await.ok()) }
-                .or(async { Ready::Line(read.as_mut().await) })
-                .or(async {
-                    // A wrapper can exit with descendants still holding stdout open.
-                    Timer::after(Duration::from_millis(500)).await;
-                    Ready::Tick
-                })
-                .await;
-            match ready {
-                Ready::Line(result) => {
-                    if result? == 0 {
-                        return child.wait_for_exit().await;
-                    }
-                    break;
+        }
+    };
+    let exit = watch
+        .or(async { traffic.as_mut().await.map(|()| None) })
+        .await?;
+    if let Some(status) = exit {
+        // Reap the CLI and stop its descendants before draining the last result.
+        drop(child);
+        exited.set(true);
+        traffic.await?;
+        Ok(status)
+    } else {
+        child.wait_for_exit().await
+    }
+}
+
+enum Ready {
+    Command(Command),
+    Line(usize),
+}
+
+async fn exchange(
+    mut stdin: Async<ChildStdin>,
+    stdout: Async<ChildStdout>,
+    mut decoder: Decoder,
+    input: &Receiver<Command>,
+    output: &Sender<Update>,
+    stop: &Mutex<Option<Instant>>,
+    exited: &Cell<bool>,
+) -> io::Result<()> {
+    let mut stdout = BufReader::new(stdout);
+    let mut requests = HashSet::new();
+    let mut interrupts = 0_u64;
+    let mut stopping = false;
+    let mut prompts = 0_usize;
+    emit(output, Event::ProcessStarted).await?;
+
+    let mut line = Vec::new();
+    let mut answer = None;
+    let mut backlog = 0;
+    loop {
+        // Even an uninterrupted stream of ready lines must yield to the process check.
+        yield_now().await;
+        let available = LINE_LIMIT - line.len() as u64;
+        let ready = if backlog > 0 {
+            let mut reader = (&mut stdout).take(available.min(backlog));
+            let n = reader.read_until(b'\n', &mut line).await?;
+            backlog -= n as u64;
+            Ready::Line(n)
+        } else if let Some(command) = answer.take() {
+            Ready::Command(command)
+        } else {
+            // read_until appends to line. Keep a partial line across commands.
+            let mut reader = (&mut stdout).take(available);
+            let command = async {
+                if exited.get() {
+                    return std::future::pending().await;
                 }
-                Ready::Tick => {
-                    if let Some(exit) = child.status()? {
-                        return Ok(exit);
-                    }
-                }
-                Ready::Command(None) => return Err(ErrorKind::BrokenPipe.into()),
-                Ready::Command(Some(command)) => {
-                    match &command {
-                        Command::Prompt(_) => prompts += 1,
-                        Command::Interrupt => {
-                            if prompts == 0 || stopping.is_some() {
-                                continue;
-                            }
-                            stopping = Some(Instant::now() + STOP_TIMEOUT);
-                            interrupts += 1;
-                        }
-                        Command::Answer { request, .. } => {
-                            if stopping.is_some() || !requests.remove(request) {
-                                continue;
-                            }
-                        }
-                    }
-                    write_command(&mut stdin, &command, interrupts).await?;
-                    emit(output, Event::Sent(command)).await?;
-                }
+                input
+                    .recv()
+                    .await
+                    .map(Ready::Command)
+                    .map_err(|_| ErrorKind::BrokenPipe.into())
+            };
+            let read = async { reader.read_until(b'\n', &mut line).await.map(Ready::Line) };
+            let ready = command.or(read).await?;
+            if let Ready::Command(command @ Command::Answer { .. }) = ready {
+                // A withdrawal may already be in the reader or kernel pipe. Only
+                // drain this snapshot so a busy writer cannot postpone commands.
+                backlog = stdout.buffer().len() as u64 + ioctl_fionread(stdout.get_ref())?;
+                answer = Some(command);
+                continue;
             }
+            ready
+        };
+        match ready {
+            Ready::Command(command) => {
+                if exited.get() {
+                    continue;
+                }
+                match &command {
+                    Command::Prompt(_) => prompts += 1,
+                    Command::Interrupt => {
+                        if prompts == 0 {
+                            *stop.lock().expect("stop deadline") = None;
+                            continue;
+                        }
+                        if stopping {
+                            continue;
+                        }
+                        stopping = true;
+                        interrupts += 1;
+                    }
+                    Command::Answer { request, .. } => {
+                        if stopping || !requests.remove(request) {
+                            continue;
+                        }
+                    }
+                }
+                write_command(&mut stdin, &command, interrupts).await?;
+                emit(output, Event::Sent(command)).await?;
+                continue;
+            }
+            Ready::Line(0) if line.is_empty() => return Ok(()),
+            Ready::Line(_) => {}
         }
         if line.len() as u64 >= LINE_LIMIT {
             return Err(Error::other("The CLI exceeded the 16 MiB message limit."));
         }
-        let text = std::str::from_utf8(&line).map_err(Error::other)?.trim();
-        if text.is_empty() {
+        if matches!(ready, Ready::Line(n) if n > 0) && !line.ends_with(b"\n") {
+            // A snapshot may end partway through the next message.
             continue;
         }
-        let incoming = claude::parse(text).map_err(Error::other)?;
-        for event in decoder.decode(incoming) {
+        let text = std::str::from_utf8(&line).map_err(Error::other)?.trim();
+        let events = if text.is_empty() {
+            Vec::new()
+        } else {
+            decoder.decode(claude::parse(text).map_err(Error::other)?)
+        };
+        line.clear();
+        for event in events {
             match &event {
                 Event::RequestOpened { request, .. } => {
                     requests.insert(request.clone());
@@ -335,7 +433,10 @@ async fn drive(
                     requests.remove(request);
                 }
                 Event::TurnFinished { .. } => {
-                    stopping = None;
+                    if stopping {
+                        stopping = false;
+                        *stop.lock().expect("stop deadline") = None;
+                    }
                     prompts = prompts.saturating_sub(1);
                     requests.clear();
                 }

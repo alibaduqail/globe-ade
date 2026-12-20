@@ -1,0 +1,3 @@
+interface:
+  display_name: "pstack"
+  short_description: "Run Globe tasks with pstack playbooks"

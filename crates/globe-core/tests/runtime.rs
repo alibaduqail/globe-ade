@@ -12,7 +12,7 @@ use common::{Line, recording, replay, transcript};
 use futures_lite::future::FutureExt;
 use globe_core::claude;
 use globe_core::runtime::{Update, start};
-use globe_core::session::{Command, Diagnostics, Event, Session};
+use globe_core::session::{Command, Diagnostics, Event, Outcome, Session};
 use rustix::process::{Pid, test_kill_process};
 use tempfile::tempdir;
 
@@ -165,6 +165,68 @@ fn stop_terminates_an_unresponsive_cli() {
     assert_eq!(event(&updates), Event::ProcessExited { code: None });
 }
 
+fn wait_until(seconds: u64, ready: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    while !ready() {
+        assert!(
+            Instant::now() < deadline,
+            "condition still false after {seconds}s"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn stop_reaps_the_cli_while_the_update_queue_is_full() {
+    let dir = tempdir().unwrap();
+    let program = executable(
+        dir.path(),
+        "echo $$ > pid\nread -r prompt\nread -r interrupt\nwhile :; do echo '{}'; done",
+    );
+    let (runtime, updates) = start(program, dir.path().into(), &Session::new());
+    let prompt = Command::Prompt("hello".into());
+    runtime.send(prompt.clone()).unwrap();
+    runtime.send(Command::Interrupt).unwrap();
+    assert_eq!(event(&updates), Event::ProcessStarted);
+    assert_eq!(event(&updates), Event::Sent(prompt));
+    assert_eq!(event(&updates), Event::Sent(Command::Interrupt));
+    wait_until(3, || updates.is_full());
+    let pid = fs::read_to_string(dir.path().join("pid")).unwrap();
+    let pid = Pid::from_raw(pid.trim().parse().unwrap()).unwrap();
+    wait_until(7, || test_kill_process(pid).is_err());
+    while let Update::Event(event) = next(&updates) {
+        assert!(matches!(event, Event::Unrecognized { .. }));
+    }
+    assert_eq!(event(&updates), Event::ProcessExited { code: None });
+}
+
+#[test]
+fn a_descendant_writing_to_stdout_cannot_hide_the_exit_or_final_result() {
+    let dir = tempdir().unwrap();
+    let result = common::results("text")[0]
+        .to_string()
+        .replace('\'', "'\\''");
+    let program = executable(
+        dir.path(),
+        &format!(
+            "(while :; do echo; sleep 0.05; done) &\necho $! > pid\nprintf '%s\\n' '{result}'\nexit 17"
+        ),
+    );
+    let (_runtime, updates) = start(program, dir.path().into(), &Session::new());
+    assert_eq!(event(&updates), Event::ProcessStarted);
+    assert_eq!(
+        event(&updates),
+        Event::TurnFinished {
+            outcome: Outcome::Completed
+        }
+    );
+    let pid = fs::read_to_string(dir.path().join("pid")).unwrap();
+    let pid = Pid::from_raw(pid.trim().parse().unwrap()).unwrap();
+    wait_until(3, || test_kill_process(pid).is_err());
+    assert!(matches!(next(&updates), Update::Error(message) if message.contains("code 17")));
+    assert_eq!(event(&updates), Event::ProcessExited { code: Some(17) });
+}
+
 #[test]
 fn drop_stops_the_group_even_while_the_pipe_is_full() {
     let dir = tempdir().unwrap();
@@ -201,16 +263,17 @@ fn a_click_after_a_withdrawal_never_reaches_the_child() {
     let mut script = String::new();
     for line in recording("permission-interrupt") {
         if let Line::Out(line) = line
-            && matches!(
-                decoder.decode(claude::parse(&line).unwrap()).as_slice(),
-                [Event::RequestOpened { .. } | Event::RequestWithdrawn { .. }]
-            )
+            && let [event @ (Event::RequestOpened { .. } | Event::RequestWithdrawn { .. })] =
+                decoder.decode(claude::parse(&line).unwrap()).as_slice()
         {
+            if matches!(event, Event::RequestWithdrawn { .. }) {
+                script.push_str("i=0\nwhile [ $i -lt 1100 ]; do echo '{}'; i=$((i+1)); done\n");
+            }
             let escaped = line.replace('\'', "'\\''");
             script.push_str(&format!("printf '%s\\n' '{escaped}'\n"));
         }
     }
-    script.push_str("IFS= read -r msg\nprintf '%s\\n' \"$msg\" > received");
+    script.push_str("touch withdrawn\nIFS= read -r msg\nprintf '%s\\n' \"$msg\" > received");
     let program = executable(dir.path(), &script);
     let (runtime, updates) = start(program, dir.path().into(), &Session::new());
     assert_eq!(event(&updates), Event::ProcessStarted);
@@ -222,18 +285,20 @@ fn a_click_after_a_withdrawal_never_reaches_the_child() {
     else {
         panic!("expected a permission request")
     };
-    assert_eq!(
-        event(&updates),
-        Event::RequestWithdrawn {
-            request: request.clone()
-        }
-    );
-    runtime
-        .send(Command::Answer {
-            request,
-            decision: globe_core::session::Decision::Allow { input },
-        })
-        .unwrap();
+    let answer = Command::Answer {
+        request: request.clone(),
+        decision: globe_core::session::Decision::Allow { input },
+    };
+    // The child withdrew the request but the caller has yet to see it.
+    wait_until(3, || {
+        updates.is_full() && dir.path().join("withdrawn").exists()
+    });
+    runtime.send(answer.clone()).unwrap();
+    for _ in 0..1100 {
+        assert!(matches!(event(&updates), Event::Unrecognized { .. }));
+    }
+    assert_eq!(event(&updates), Event::RequestWithdrawn { request });
+    runtime.send(answer).unwrap();
     let prompt = Command::Prompt("a new\nmultiline prompt".into());
     runtime.send(prompt.clone()).unwrap();
     assert_eq!(event(&updates), Event::Sent(prompt.clone()));
@@ -257,11 +322,7 @@ fn shutdown_with_a_full_output_queue_does_not_need_a_reader() {
     let dir = tempdir().unwrap();
     let program = executable(dir.path(), "while true; do echo '{}'; done");
     let (runtime, updates) = start(program, dir.path().into(), &Session::new());
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while !updates.is_full() {
-        assert!(Instant::now() < deadline, "expected a full output queue");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_until(3, || updates.is_full());
     drop(runtime);
     assert!(updates.is_closed());
 }

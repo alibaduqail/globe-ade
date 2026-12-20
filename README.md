@@ -60,6 +60,18 @@ scripts/screenshot.sh "$PWD/.verify/globe/window.png"   # picture of the real wi
 
 The first build takes about five minutes. The regular tests use recorded CLI exchanges. To exercise a real Write approval and resume in a temporary project, run `cargo test -p globe --lib real_claude_approval_and_resume -- --ignored`. This sends two prompts using the signed-in Claude account.
 
+### CI checks
+
+Pull requests and pushes to `main` run the tests, formatting and lint checks above. They also build the macOS release binary and check dependencies. The vulnerability scan runs daily as well.
+
+```sh
+cargo build --release --locked
+cargo audit
+cargo deny --locked check licenses
+```
+
+The [dependency workflow](.github/workflows/dependencies.yml) pins the versions of `cargo-audit` and `cargo-deny`. The audit fails on known vulnerabilities and reports unmaintained crates as warnings. [The license policy](deny.toml) covers runtime, build and development dependencies. Review the license before updating a version-specific allowance.
+
 ## Layout
 
 - `crates/globe/` is the app.

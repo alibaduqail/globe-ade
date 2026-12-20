@@ -5,5 +5,6 @@
 //! reducer over [`session::Event`]s.
 
 pub mod claude;
+pub mod git;
 pub mod runtime;
 pub mod session;

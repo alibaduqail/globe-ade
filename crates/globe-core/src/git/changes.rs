@@ -1,0 +1,306 @@
+use super::{
+    Area, Change, Changes, Target,
+    command::{error, git, run, text},
+    validate,
+    worktree::{ancestor, head},
+};
+use std::{
+    ffi::OsStr,
+    fs,
+    io::ErrorKind,
+    os::unix::ffi::OsStrExt,
+    path::{Component, Path},
+};
+
+#[cfg(test)]
+mod tests;
+
+fn local_files(root: &Path) -> Result<Vec<Change>, String> {
+    let status = git(
+        root,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--no-renames",
+            "--untracked-files=all",
+        ]
+        .map(OsStr::new),
+    )?;
+    let mut working = Vec::new();
+    let mut staged = Vec::new();
+    for record in status.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+        let &[x, y, b' ', ref path @ ..] = record else {
+            return Err("Invalid Git status record.".into());
+        };
+        let file = |area, kind: u8| Change {
+            path: OsStr::from_bytes(path).into(),
+            area,
+            kind: char::from(kind),
+        };
+        match [x, y] {
+            [b'?', b'?'] => working.push(file(Area::Working, b'?')),
+            [b'U', _] | [_, b'U'] | [b'A', b'A'] | [b'D', b'D'] => {
+                working.push(file(Area::Working, b'U'));
+            }
+            _ => {
+                if x != b' ' {
+                    staged.push(file(Area::Staged, x));
+                }
+                if y != b' ' {
+                    working.push(file(Area::Working, y));
+                }
+            }
+        }
+    }
+    working.extend(staged);
+    Ok(working)
+}
+
+fn committed_files(target: &Target) -> Result<Vec<Change>, String> {
+    let records = git(
+        &target.root,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-status",
+            "-z",
+            "--no-renames",
+            "--end-of-options",
+            &target.tree.start,
+            "HEAD",
+            "--",
+        ]
+        .map(OsStr::new),
+    )?;
+    let mut fields = records.split(|&b| b == 0).filter(|s| !s.is_empty());
+    let mut files = Vec::new();
+    while let Some(status) = fields.next() {
+        let path = fields.next().ok_or("Missing path in Git diff.")?;
+        files.push(Change {
+            path: OsStr::from_bytes(path).into(),
+            area: Area::Committed,
+            kind: char::from(status[0]),
+        });
+    }
+    Ok(files)
+}
+
+fn has_origin(root: &Path) -> Result<bool, String> {
+    Ok(git(root, &["remote".as_ref()])?
+        .split(|&b| b == b'\n')
+        .any(|name| name == b"origin"))
+}
+
+pub fn changes(target: &Target) -> Result<Changes, String> {
+    validate(target)?;
+    let revision = head(&target.root)?;
+    let mut files = local_files(&target.root)?;
+    files.extend(committed_files(target)?);
+    let commits = text(
+        &target.root,
+        &[
+            "rev-list",
+            "--count",
+            "--end-of-options",
+            &format!("{}..HEAD", target.tree.start),
+            "--",
+        ]
+        .map(OsStr::new),
+    )?
+    .parse()
+    .map_err(|_| "Invalid Git commit count.")?;
+    if head(&target.root)? != revision {
+        return Err("The thread branch changed while loading. Refresh changes.".into());
+    }
+    let merged = commits > 0
+        && target.tree.base.as_ref().is_some_and(|base| {
+            ancestor(&target.root, &revision, &format!("refs/heads/{base}")).unwrap_or(false)
+        });
+    Ok(Changes {
+        head: revision,
+        merged,
+        files,
+        commits,
+        has_origin: has_origin(&target.root)?,
+    })
+}
+
+// An old selection can now name a directory, symlink or different change.
+// Git accepts a directory pathspec as a request to act on all its descendants.
+fn check_file(target: &Target, change: &Change) -> Result<(), String> {
+    validate(target)?;
+    let files = match change.area {
+        Area::Committed => committed_files(target)?,
+        _ => local_files(&target.root)?,
+    };
+    if !files.contains(change) {
+        return Err("This change is out of date. Refresh changes and try again.".into());
+    }
+    // A file-to-directory replacement can exist solely in the index.
+    if files.iter().any(|other| {
+        other.area == change.area
+            && other.path != change.path
+            && other.path.starts_with(&change.path)
+    }) {
+        return Err("This path includes other changes. Review them in Git.".into());
+    }
+    let file = target.root.join(&change.path);
+    let mut path = target.root.clone();
+    for component in change.path.components() {
+        let Component::Normal(name) = component else {
+            return Err("Expected a relative Git file path.".into());
+        };
+        path.push(name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_symlink() || (path == file && !meta.is_file()) => {
+                return Err("Only regular files are supported.".into());
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => break,
+            Err(e) => return Err(e.to_string()),
+            Ok(_) => {}
+        }
+    }
+    Ok(())
+}
+
+pub fn diff(target: &Target, change: &Change) -> Result<String, String> {
+    check_file(target, change)?;
+    let untracked = change.kind == '?';
+    let mut args = vec![OsStr::new("diff")];
+    if untracked {
+        args.push("--no-index".as_ref());
+    }
+    args.extend(
+        [
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--full-index",
+            "--numstat",
+            "-z",
+            "--patch",
+        ]
+        .map(OsStr::new),
+    );
+    match change.area {
+        Area::Working => {}
+        Area::Staged => args.push("--cached".as_ref()),
+        Area::Committed => {
+            args.extend(["--end-of-options", &target.tree.start, "HEAD"].map(OsStr::new))
+        }
+    }
+    args.push("--".as_ref());
+    let relative = Path::new(".").join(&change.path);
+    if untracked {
+        // A file named "-" otherwise means stdin to diff --no-index.
+        args.extend(["/dev/null".as_ref(), relative.as_os_str()]);
+    } else {
+        args.push(change.path.as_os_str());
+    }
+    let output = run(&target.root, &args)?;
+    if !(output.status.success() || untracked && output.status.code() == Some(1)) {
+        return Err(error(&output));
+    }
+    // --numstat -z marks binary files with two dashes. A double NUL
+    // separates that machine-readable prefix from the unified patch.
+    let bytes = output.stdout;
+    let separator = bytes
+        .windows(2)
+        .position(|pair| pair == b"\0\0")
+        .ok_or("No patch is available. Refresh changes and try again.")?;
+    let patch = &bytes[separator + 2..];
+    if bytes.starts_with(b"-\t-\t") || patch.contains(&0) {
+        return Err("Binary file. No text preview is available.".into());
+    }
+    if patch.len() > 256 * 1024 || patch.split_inclusive(|&b| b == b'\n').count() > 4000 {
+        return Err("This diff is too large to preview.".into());
+    }
+    String::from_utf8(patch.to_vec()).map_err(|_| "This diff is not UTF-8 text.".into())
+}
+
+pub fn stage(target: &Target, change: &Change) -> Result<(), String> {
+    if change.area != Area::Working {
+        return Err("Select a working tree change to stage.".into());
+    }
+    check_file(target, change)?;
+    git(
+        &target.root,
+        &["add".as_ref(), "--".as_ref(), change.path.as_os_str()],
+    )?;
+    Ok(())
+}
+
+pub fn unstage(target: &Target, change: &Change) -> Result<(), String> {
+    if change.area != Area::Staged {
+        return Err("Select a staged change to unstage.".into());
+    }
+    check_file(target, change)?;
+    git(
+        &target.root,
+        &[
+            "restore".as_ref(),
+            "--staged".as_ref(),
+            "--".as_ref(),
+            change.path.as_os_str(),
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn discard(target: &Target, change: &Change, expected_diff: &str) -> Result<(), String> {
+    if change.area != Area::Working || !matches!(change.kind, 'M' | 'D') {
+        return Err("Only tracked edits or deletions can be discarded.".into());
+    }
+    if expected_diff.is_empty() || diff(target, change)? != expected_diff {
+        return Err("The file changed. Review the new diff before discarding.".into());
+    }
+    git(
+        &target.root,
+        &[
+            "restore".as_ref(),
+            "--worktree".as_ref(),
+            "--".as_ref(),
+            change.path.as_os_str(),
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn commit(target: &Target, message: &str) -> Result<(), String> {
+    validate(target)?;
+    if message.trim().is_empty() {
+        return Err("Enter a commit message.".into());
+    }
+    git(&target.root, &["commit", "-m", message].map(OsStr::new))?;
+    Ok(())
+}
+
+pub fn push(target: &Target, reviewed: &str) -> Result<(), String> {
+    validate(target)?;
+    if head(&target.root)? != reviewed {
+        return Err("Thread commits changed. Review the updated diff before pushing.".into());
+    }
+    if !has_origin(&target.root)? {
+        return Err("This repository has no origin remote.".into());
+    }
+    let branch = format!("refs/heads/{}", target.tree.branch);
+    let result = run(
+        &target.root,
+        &[
+            "push",
+            "--no-force",
+            "--no-follow-tags",
+            "--recurse-submodules=no",
+            "origin",
+            &format!("{reviewed}:{branch}"),
+        ]
+        .map(OsStr::new),
+    )?;
+    if !result.status.success() {
+        return Err("Push to origin failed. Check branch history and credentials.".into());
+    }
+    Ok(())
+}

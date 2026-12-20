@@ -256,6 +256,25 @@ fn a_descendant_writing_to_stdout_cannot_hide_the_exit_or_final_result() {
 }
 
 #[test]
+fn a_detached_process_holding_stdout_cannot_delay_cli_exit() {
+    let dir = tempdir().unwrap();
+    // Job control puts the background job outside the CLI's process group.
+    // Stop if the tempdir disappears or the test runner dies.
+    let program = executable(
+        dir.path(),
+        "set -m
+         runner=$PPID
+         touch hold
+         (while [ -e hold ] && kill -0 $runner; do sleep 0.05; done; touch released) &",
+    );
+    let (_runtime, updates) = start(program, dir.path().into(), &Session::new());
+    assert_eq!(event(&updates), Event::ProcessStarted);
+    assert_eq!(event(&updates), Event::ProcessExited { code: Some(0) });
+    fs::remove_file(dir.path().join("hold")).unwrap();
+    wait_until(3, || dir.path().join("released").exists());
+}
+
+#[test]
 fn drop_stops_the_group_even_while_the_pipe_is_full() {
     let dir = tempdir().unwrap();
     let program = executable(dir.path(), "/bin/sleep 30 &\necho $$ $! > pids\nwait");

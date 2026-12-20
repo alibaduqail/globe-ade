@@ -407,6 +407,64 @@ fn drafts_rename_and_archive_follow_the_selected_thread(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn removing_a_space_saves_the_sent_prompt_before_the_next_ui_batch(cx: &mut TestAppContext) {
+    use std::{fs, os::unix::fs::PermissionsExt, time::Instant};
+    cx.executor().allow_parking();
+    let storage = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let path = project.path().canonicalize().unwrap();
+    let program = project.path().join("replay");
+    fs::write(
+        &program,
+        "#!/bin/sh\nset -e\nread -r line\n: > received\nread -r line\n",
+    )
+    .unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let (shell, view) = setup(cx);
+    view.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.worker = Some(Worker::start(storage.path().into()));
+            s.open_folders(vec![path.clone()], w, cx);
+        });
+    });
+    view.run_until_parked();
+    view.simulate_input("test prompt");
+    view.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.spaces[s.active].threads[0].update(cx, |chat, cx| chat.submit_to(program, w, cx));
+        });
+    });
+
+    // Wait for the child without letting GPUI process the acknowledgement.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !project.path().join("received").exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the child never received the prompt"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    view.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.remove(&Default::default(), w, cx);
+            assert_eq!(s.spaces.len(), 1);
+            s.open_folders(vec![path], w, cx);
+            s.worker.as_mut().unwrap().finish();
+        });
+    });
+    view.run_until_parked();
+    shell.read_with(view, |s, cx| {
+        let space = &s.spaces[s.active];
+        assert_eq!(space.threads.len(), 1);
+        let chat = space.threads[space.selected].read(cx);
+        assert_eq!(chat.turns().len(), 1);
+        assert_eq!(chat.turns()[0].prompt.as_deref(), Some("test prompt"));
+        assert_eq!(chat.title(), "test prompt");
+    });
+}
+
+#[gpui::test]
 fn quitting_saves_the_partial_reply(cx: &mut TestAppContext) {
     check_partial_reply(cx, false);
 }

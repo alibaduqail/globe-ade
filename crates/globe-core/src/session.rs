@@ -253,7 +253,14 @@ pub struct ToolCall {
 pub enum ToolInput {
     /// The input as JSON text, as far as it has streamed.
     Partial(String),
-    Complete(Value),
+    Complete(#[serde(deserialize_with = "deserialize_tool_input")] Value),
+}
+
+// The snapshot has more enclosing objects than a CLI reply. Parse the input
+// separately so it gets the same JSON depth limit without disabling the limit.
+fn deserialize_tool_input<'de, D: serde::Deserializer<'de>>(data: D) -> Result<Value, D::Error> {
+    let raw = Box::<serde_json::value::RawValue>::deserialize(data)?;
+    serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

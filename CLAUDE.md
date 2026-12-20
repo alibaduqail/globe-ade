@@ -61,7 +61,7 @@ Tauri stays the fallback if GPUI's young libraries force a fork, or if accessibi
 Run `. "$HOME/.cargo/env"` first in a fresh shell.
 
 - `cargo run` starts the app.
-- `cargo test` runs the headless view tests.
+- `cargo test` runs the headless view tests and the session model's tests. `cargo test -p globe-core` runs only the second, in seconds.
 - `cargo fmt --all --check` and `cargo clippy --all-targets -- -D warnings` must pass before work is called done.
 - `scripts/screenshot.sh "$PWD/.verify/globe/<name>.png"` saves a picture of the real window.
 
@@ -80,6 +80,10 @@ Re-record with `scripts/record-claude-session.py fixtures/claude-code` after a C
 - In a test module, import names one by one. A glob import of `gpui` makes `#[gpui::test]` fail with a recursion limit error.
 - `unsafe` is forbidden across the workspace.
 - `experiments/` holds throwaway prototypes. Do not import from it.
+- `crates/globe-core` holds the session model and has no UI in it. It must not depend on `gpui`.
+- Only `globe_core::claude` may name a field of Claude Code's JSON. Everything else works with the types in `globe_core::session`.
+- `Session::apply` is the only way a session's state changes. Add an `Event` for a new fact instead of a setter.
+- A session's status is computed from its turns, requests and process. Do not store it.
 
 ## Workflow
 

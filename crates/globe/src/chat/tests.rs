@@ -214,8 +214,6 @@ impl Chat {
     }
 }
 
-// Replay the real exchanges through the controls. Capture the command the
-// button sent instead of inferring success from the recorded reply.
 #[gpui::test]
 fn request_buttons_send_the_displayed_decision(cx: &mut TestAppContext) {
     use globe_core::{

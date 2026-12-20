@@ -102,7 +102,6 @@ impl Decoder {
         Self::default()
     }
 
-    /// After a restart, new blocks must not replace items from the old process.
     pub(crate) fn continuing(session: &Session) -> Self {
         let next_block = session
             .turns()

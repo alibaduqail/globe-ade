@@ -1,6 +1,3 @@
-//! Local thread snapshots. Each thread has its own file so a failed save or
-//! an unreadable transcript leaves the rest of the project's history intact.
-
 use globe_core::session::{Event, Process, Session};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -14,7 +11,6 @@ use uuid::Uuid;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Record {
-    /// Stable before the agent has assigned a session id.
     pub id: String,
     pub project: PathBuf,
     pub title: String,
@@ -49,8 +45,6 @@ impl History {
         }
     }
 
-    // Project roots are canonicalized when opened. Key by the full path so
-    // folders with the same name never share their thread list.
     fn directory(&self, project: &Path) -> PathBuf {
         let key = Uuid::new_v5(&Uuid::NAMESPACE_URL, project.as_os_str().as_encoded_bytes());
         self.root.join(key.to_string())
@@ -124,8 +118,6 @@ fn read_snapshot(path: &Path, project: &Path) -> io::Result<(SystemTime, Record)
     {
         return Err(io::Error::other("Thread id or project mismatch"));
     }
-    // Even if Globe quit mid-stream, keep the partial reply and its session
-    // id. The next prompt can resume it, but no previous process is alive.
     if record.session.process() == Process::Running {
         record.session.apply(Event::ProcessExited { code: None });
     }

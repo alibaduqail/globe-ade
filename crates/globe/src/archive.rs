@@ -1,5 +1,3 @@
-//! One ordered queue for disk access. Reopening a folder sees all earlier
-//! saves, even if a thread was just archived and the space removed.
 use crate::history::{History, Record};
 use async_channel::{Receiver, Sender};
 use std::{path::PathBuf, thread};

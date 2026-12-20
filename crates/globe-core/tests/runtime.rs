@@ -1,4 +1,3 @@
-//! Real pipes, process groups and the recorded exchanges. No CLI or account needed.
 mod common;
 
 use std::fs;
@@ -39,8 +38,6 @@ fn event(updates: &Receiver<Update>) -> Event {
     }
 }
 
-/// Make a subprocess that pauses at each recorded host line for real input.
-/// Save the host's actual lines so we can verify them on the other side.
 fn play(session: &mut Session, scenario: &str) {
     let dir = tempdir().expect("create project");
     let mut script = String::from("printf '%s\\n' \"$@\" > args\n");
@@ -70,7 +67,6 @@ fn play(session: &mut Session, scenario: &str) {
             runtime.send(command.clone()).expect("send recorded input");
         }
         let actual = event(&updates);
-        // Blocks are deliberately renumbered on resume.
         if resume.is_none() {
             assert_eq!(actual, step.event, "{scenario}");
         }

@@ -59,7 +59,6 @@ impl Runtime {
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-        // This wakes the worker even during a blocked write or a full output queue.
         self.commands.close();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();

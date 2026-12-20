@@ -1,7 +1,3 @@
-//! Keep a single growing paragraph, code fence or terminal dump from turning
-//! into a single enormous list item. A streaming update replaces only its last
-//! chunk. At completion the authoritative text replaces the stream.
-
 use gpui::SharedString;
 
 const BYTES: usize = 3072;
@@ -10,8 +6,7 @@ const LINES: usize = 64;
 #[derive(Default)]
 pub(super) struct Chunks {
     pub parts: Vec<SharedString>,
-    // Source offset and open fence at the start of the *last* chunk.
-    tail: usize,
+    tail_start: usize,
     fence: Option<SharedString>,
 }
 
@@ -24,7 +19,7 @@ impl Chunks {
 
     pub fn extend(&mut self, source: &str, markdown: bool) {
         self.parts.pop();
-        let mut rest = &source[self.tail..];
+        let mut rest = &source[self.tail_start..];
         while !rest.is_empty() {
             let n = boundary(rest);
             let piece = &rest[..n];
@@ -40,7 +35,7 @@ impl Chunks {
                     self.track_fence(line);
                 }
             }
-            self.tail += n;
+            self.tail_start += n;
             rest = &rest[n..];
         }
     }

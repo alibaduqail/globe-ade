@@ -28,7 +28,6 @@ impl Shell {
             let result = reply.recv().await;
             let _ = cx.update(|window, cx| {
                 this.update(cx, |shell, cx| {
-                    // Space indices can change while the file queue is busy.
                     let Some(i) = shell
                         .spaces
                         .iter()

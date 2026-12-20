@@ -43,7 +43,7 @@ fn recorded_tools_expand_and_collapse_independently(cx: &mut TestAppContext) {
     cx.simulate_click(first, Modifiers::default());
     assert!(cx.debug_bounds("live-detail").is_some());
     view.read_with(cx, |live, _| {
-        assert_eq!(live.finished, 1);
+        assert_eq!(live.finished_turns, 1);
         let tool = live.sections[2].details.as_ref().unwrap();
         assert!(tool.expanded);
         assert!(!tool.output.as_ref().unwrap().parts.is_empty());

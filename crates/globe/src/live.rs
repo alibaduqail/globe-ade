@@ -1,5 +1,3 @@
-//! One virtual list per conversation. The session owns the facts. This view
-//! keeps layout fragments, disclosure state and the user's reading position.
 mod chunks;
 
 use chunks::Chunks;
@@ -12,10 +10,8 @@ use gpui_component::text::TextView;
 pub(crate) struct Live {
     list: ListState,
     sections: Vec<Section>,
-    // Finished turns form an immutable prefix. A queued prompt can still
-    // move down the list as more blocks arrive in the preceding turn.
-    finished: usize,
-    prefix: usize,
+    finished_turns: usize,
+    finished_sections: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -70,14 +66,13 @@ impl Section {
         self.start + self.len()
     }
 
-    // Index of the first row whose cached height may have changed.
     fn update_item(&mut self, item: &Item) -> Option<usize> {
         let has_result = matches!(&item.content, ItemContent::ToolCall(t) if t.result.is_some());
         let version = (item.state, has_result);
         if item.state != BlockState::Streaming && self.version == Some(version) {
             return None;
         }
-        let changed = if self.version == Some(version) {
+        let first_changed_row = if self.version == Some(version) {
             self.start + self.len().saturating_sub(1)
         } else {
             // The final block can correct any part of the streamed version.
@@ -116,7 +111,7 @@ impl Section {
                 })
             }
         };
-        Some(changed)
+        Some(first_changed_row)
     }
 }
 
@@ -127,12 +122,11 @@ impl Live {
         Self {
             list,
             sections: Vec::new(),
-            finished: 0,
-            prefix: 0,
+            finished_turns: 0,
+            finished_sections: 0,
         }
     }
 
-    // Reuse settled sections and any partial text already split into rows.
     fn section(&mut self, next: &mut usize, key: Key) -> &mut Section {
         let index = *next;
         *next += 1;
@@ -146,9 +140,9 @@ impl Live {
 
     pub(crate) fn sync(&mut self, session: &Session, cx: &mut Context<Self>) {
         let old = self.list.item_count();
-        let mut changed = old;
-        let mut next = self.prefix;
-        for (i, turn) in session.turns().iter().enumerate().skip(self.finished) {
+        let mut first_changed_row = old;
+        let mut next = self.finished_sections;
+        for (i, turn) in session.turns().iter().enumerate().skip(self.finished_turns) {
             if let Some(prompt) = &turn.prompt {
                 let section = self.section(&mut next, Key::Prompt(i));
                 if section.body.parts.is_empty() {
@@ -163,7 +157,7 @@ impl Live {
                     .section(&mut next, Key::Item(item.block))
                     .update_item(item)
                 {
-                    changed = changed.min(row);
+                    first_changed_row = first_changed_row.min(row);
                 }
             }
             if let TurnState::Finished(outcome) = &turn.state {
@@ -182,9 +176,9 @@ impl Live {
                 if let Some(text) = notice {
                     self.section(&mut next, Key::Notice(i)).body = Chunks::plain(&text);
                 }
-                if i == self.finished {
-                    self.finished += 1;
-                    self.prefix = next;
+                if i == self.finished_turns {
+                    self.finished_turns += 1;
+                    self.finished_sections = next;
                 }
             }
         }
@@ -194,8 +188,8 @@ impl Live {
         if count != old {
             self.list.splice(common..old, count - common);
         }
-        if changed < common {
-            self.list.remeasure_items(changed..common);
+        if first_changed_row < common {
+            self.list.remeasure_items(first_changed_row..common);
         }
         cx.notify();
     }
@@ -313,7 +307,6 @@ impl Live {
                     .debug_selector(|| "live-answer".into())
                     .pt(px(8.))
                     .child(
-                        // Agent content never resolves an image or activates a URL.
                         TextView::markdown(("live-body", index), section.body.parts[part].clone())
                             .link(|_, _| None)
                             .image_source(|_| ImageSource::from("disabled-image"))

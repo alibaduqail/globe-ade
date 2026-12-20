@@ -1,6 +1,3 @@
-//! A thread owns its process, draft and transcript across page/space changes.
-//! Only acknowledged commands enter the session. A failed launch leaves the
-//! draft in the editor, and a restored thread launches only on the next send.
 use crate::{accounts::Provider, archive::Archive, history::Record, live::Live};
 use globe_core::{
     runtime::{self, Runtime, Update},
@@ -201,7 +198,6 @@ impl Chat {
             let queued = updates.clone();
             let receiver = cx.spawn_in(window, async move |this, cx| {
                 while let Ok(first) = updates.recv().await {
-                    // Batch the wire traffic. The live view is synchronized only on render.
                     let batch = std::iter::once(first)
                         .chain(std::iter::from_fn(|| updates.try_recv().ok()))
                         .take(2048);

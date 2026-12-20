@@ -1,5 +1,5 @@
-//! The action is bound to the id displayed when it was drawn. Recheck that
-//! id on click, since a withdrawn request might have been replaced meanwhile.
+//! Key the whole panel by request so GPUI cannot carry a mouse press over
+//! to a replacement request. Recheck the id if the model changed before redraw.
 use super::{Chat, view::button};
 use globe_core::{
     claude,
@@ -54,16 +54,17 @@ impl Chat {
         );
     }
 
-    pub(super) fn request_panel(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
+    pub(super) fn request_panel(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
         if !self.busy() || self.stopping || self.pending.is_some() {
             return None;
         }
         let request = self.record.session.requests().first()?;
         let mut content = div()
-            .id(SharedString::from(format!(
-                "request-{}",
-                request.id.as_str()
-            )))
+            .id("content")
             .min_h_0()
             .overflow_y_scroll()
             .flex()
@@ -160,6 +161,7 @@ impl Chat {
         let no = yes.clone();
         Some(
             div()
+                .id(format!("request-{}", request.id.as_str()))
                 .debug_selector(|| "request".into())
                 .flex()
                 .flex_col()

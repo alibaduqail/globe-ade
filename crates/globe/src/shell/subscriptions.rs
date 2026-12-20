@@ -1,0 +1,345 @@
+//! Provider sessions belong to the Mac, not to a project or its settings file.
+use super::settings::button;
+use crate::accounts::{Provider, Status};
+use gpui::{prelude::*, *};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+#[derive(Default)]
+pub(super) struct Subscriptions {
+    claude: State,
+    codex: State,
+}
+
+#[derive(Default)]
+enum State {
+    #[default]
+    Idle,
+    Checking,
+    Ready(Status),
+    SigningIn(Login),
+    Incomplete,
+}
+
+struct Login {
+    cancel: Arc<AtomicBool>,
+    finished: async_channel::Receiver<()>,
+}
+
+impl Provider {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude Code",
+            Self::Codex => "Codex",
+        }
+    }
+
+    fn guide(self, install: bool) -> &'static str {
+        match (self, install) {
+            (Self::Claude, true) => "https://code.claude.com/docs/en/quickstart",
+            (Self::Claude, false) => "https://code.claude.com/docs/en/authentication",
+            (Self::Codex, true) => "https://developers.openai.com/codex/cli/",
+            (Self::Codex, false) => "https://developers.openai.com/codex/auth/",
+        }
+    }
+
+    fn account(self, plan: Option<&str>) -> String {
+        match (self, plan) {
+            (Self::Claude, Some(plan)) => format!("Claude {plan}"),
+            (Self::Claude, None) => "Claude account".to_owned(),
+            (Self::Codex, _) => "ChatGPT account".to_owned(),
+        }
+    }
+}
+
+impl Subscriptions {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        cx.on_app_quit(|this, _| {
+            this.cancel();
+            let pending = [&this.claude, &this.codex]
+                .into_iter()
+                .filter_map(|state| {
+                    if let State::SigningIn(job) = state {
+                        Some(job.finished.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>();
+            async move {
+                for finished in pending {
+                    let _ = finished.recv().await;
+                }
+            }
+        })
+        .detach();
+        Self::default()
+    }
+
+    fn state(&mut self, provider: Provider) -> &mut State {
+        match provider {
+            Provider::Claude => &mut self.claude,
+            Provider::Codex => &mut self.codex,
+        }
+    }
+
+    fn cancel(&self) {
+        for state in [&self.claude, &self.codex] {
+            if let State::SigningIn(job) = state {
+                job.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        for provider in [Provider::Claude, Provider::Codex] {
+            if matches!(self.state(provider), State::Checking | State::SigningIn(_)) {
+                continue;
+            }
+            *self.state(provider) = State::Checking;
+            if !cx.background_executor().is_test() {
+                cx.spawn(async move |this, cx| {
+                    let status = cx.background_spawn(async move { provider.status() }).await;
+                    let _ = this.update(cx, |view, cx| {
+                        if matches!(view.state(provider), State::Checking) {
+                            *view.state(provider) = State::Ready(status);
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+        cx.notify();
+    }
+
+    fn sign_in(&mut self, provider: Provider, cx: &mut Context<Self>) {
+        if !matches!(
+            self.state(provider),
+            State::Ready(Status::SignedOut) | State::Incomplete
+        ) {
+            return;
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (done, finished) = async_channel::bounded(1);
+        *self.state(provider) = State::SigningIn(Login {
+            cancel: cancelled.clone(),
+            finished,
+        });
+        cx.notify();
+        if cx.background_executor().is_test() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let flag = cancelled.clone();
+            let result = cx
+                .background_spawn(async move {
+                    let status = provider.login(&flag);
+                    drop(done);
+                    status
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                *view.state(provider) =
+                    if result == Status::SignedOut && !cancelled.load(Ordering::Relaxed) {
+                        State::Incomplete
+                    } else {
+                        State::Ready(result)
+                    };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn provider_row(provider: Provider, state: &State, cx: &mut Context<Self>) -> Div {
+        let name = provider.name();
+        let mut row = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(13.))
+            .py(px(20.))
+            .border_b_1()
+            .border_color(rgba(0xffffff16))
+            .child(provider_mark(provider));
+        let detail = match state {
+            State::Idle | State::Checking => "Checking sign-in…".to_owned(),
+            State::Ready(Status::SignedIn(plan)) => provider.account(*plan),
+            State::Ready(Status::ApiKey) => "Using an API key".to_owned(),
+            State::Ready(Status::Missing) => "CLI not found".to_owned(),
+            State::Ready(Status::Unavailable) => "Couldn’t verify sign-in".to_owned(),
+            State::Ready(Status::SignedOut) => "Signed out".to_owned(),
+            State::SigningIn(job) if job.cancel.load(Ordering::Relaxed) => "Cancelling…".to_owned(),
+            State::SigningIn(_) => "Finish in your browser".to_owned(),
+            State::Incomplete => "Sign-in didn’t finish".to_owned(),
+        };
+        row = row.child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(
+                    div()
+                        .text_size(px(15.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(name),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(rgb(0xb2b0bf))
+                        .child(detail),
+                ),
+        );
+        match state {
+            State::Idle | State::Checking => row,
+            State::Ready(Status::SignedIn(_)) => row.child(
+                div()
+                    .debug_selector(move || format!("signed-in-{name}"))
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .text_size(px(13.))
+                    .text_color(rgb(0x93dfba))
+                    .child(div().size(px(7.)).rounded_full().bg(rgb(0x85d9ae)))
+                    .child("Signed in"),
+            ),
+            State::Ready(Status::SignedOut) | State::Incomplete => row.child(
+                button(name, "Sign in")
+                    .debug_selector(move || format!("sign-in-{name}"))
+                    .on_click(cx.listener(move |this, _, _, cx| this.sign_in(provider, cx))),
+            ),
+            State::SigningIn(job) => {
+                let flag = job.cancel.clone();
+                row.child(
+                    button(name, "Cancel")
+                        .debug_selector(move || format!("cancel-{name}"))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            flag.store(true, Ordering::Relaxed);
+                            cx.notify();
+                        })),
+                )
+            }
+            State::Ready(status) => {
+                let missing = *status == Status::Missing;
+                row.child(
+                    button(
+                        name,
+                        if missing {
+                            "Setup guide ↗"
+                        } else {
+                            "Sign-in help ↗"
+                        },
+                    )
+                    .on_click(move |_, _, cx| cx.open_url(provider.guide(missing))),
+                )
+            }
+        }
+    }
+}
+
+impl Drop for Subscriptions {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+impl Render for Subscriptions {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let description = "Globe checks the sign-ins used by the command-line tools on this Mac. They apply across all spaces.";
+        let note = "Each tool manages its own credentials. Globe doesn’t save tokens or API keys. Live agent sessions are still in development.";
+        let sources = [
+            (Provider::Claude, &self.claude),
+            (Provider::Codex, &self.codex),
+        ];
+        let fallback=sources.into_iter().filter_map(|(provider,state)|{
+            if !matches!(state,State::SigningIn(_)|State::Incomplete){return None;}
+            let command=match provider {Provider::Claude=>"claude auth login --claudeai",Provider::Codex=>"codex login"};
+            let message="If the browser didn’t open, cancel any pending sign-in, run this in Terminal, then refresh.";
+            Some(div().mt(px(14.)).text_size(px(13.)).text_color(rgb(0xc6c4d0))
+                .child(message)
+                .child(div().mt(px(6.)).font_family("Menlo").text_size(px(12.)).text_color(rgb(0xd9c7ff)).child(command)))
+        });
+        div()
+            .debug_selector(|| "accounts".into())
+            .w_full()
+            .flex()
+            .flex_col()
+            .text_size(px(14.))
+            .line_height(px(21.))
+            .child(
+                div()
+                    .mb(px(12.))
+                    .text_color(rgb(0xc6c4d0))
+                    .child(description),
+            )
+            .children(sources.map(|(provider, state)| Self::provider_row(provider, state, cx)))
+            .children(fallback)
+            .child(
+                div()
+                    .mt(px(23.))
+                    .text_size(px(13.))
+                    .line_height(px(20.))
+                    .text_color(rgb(0xaaa9b7))
+                    .child(note),
+            )
+    }
+}
+
+fn provider_mark(provider: Provider) -> Div {
+    let tile = div()
+        .size(px(40.))
+        .flex_shrink_0()
+        .rounded(px(12.))
+        .flex()
+        .items_center()
+        .justify_center();
+    match provider {
+        Provider::Claude => tile
+            .bg(rgb(0x46312c))
+            .text_color(rgb(0xffab82))
+            .text_size(px(28.))
+            .child("✳"),
+        Provider::Codex => tile
+            .bg(rgb(0x293951))
+            .text_color(rgb(0x9fcbff))
+            .font_family("Menlo")
+            .text_size(px(17.))
+            .child(">_"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{State, Status, Subscriptions};
+    use gpui::{Modifiers, TestAppContext};
+    use std::sync::atomic::Ordering;
+
+    #[gpui::test]
+    fn sign_in_is_explicit_and_cancel_does_not_affect_the_other_provider(cx: &mut TestAppContext) {
+        let (accounts, cx) = cx.add_window_view(|_, cx| {
+            let mut view = Subscriptions::new(cx);
+            view.claude = State::Ready(Status::SignedOut);
+            view.codex = State::Ready(Status::SignedIn(None));
+            view
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("signed-in-Codex").is_some());
+        assert!(cx.debug_bounds("sign-in-Codex").is_none());
+        let button = cx.debug_bounds("sign-in-Claude Code").unwrap();
+        cx.simulate_click(button.center(), Modifiers::default());
+        let cancel = cx.debug_bounds("cancel-Claude Code").unwrap();
+        cx.simulate_click(cancel.center(), Modifiers::default());
+        accounts.read_with(cx, |view, _| {
+            assert!(
+                matches!(&view.claude,State::SigningIn(job) if job.cancel.load(Ordering::Relaxed))
+            );
+            assert!(matches!(view.codex, State::Ready(Status::SignedIn(None))));
+        });
+    }
+}

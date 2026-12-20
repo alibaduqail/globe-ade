@@ -1,0 +1,69 @@
+---
+name: verify-globe
+description: Drive the globe desktop app (a native macOS GPUI app) to prove a change works. Use after changing anything a user can see or do in the app, before saying the work is done.
+---
+
+# Verify globe
+
+globe is a native macOS app drawn with GPUI. It has no browser, no dev server and no debug port. There are two ways to drive it. Use both for anything visible.
+
+## Launch
+
+Nothing stays running between checks. Each check builds and starts what it needs.
+
+- First build takes about five minutes. Later builds take seconds.
+- Before any `cargo` command in a fresh shell, run `. "$HOME/.cargo/env"`.
+
+## Doctor
+
+Run these first when anything looks off. None of them changes anything.
+
+```sh
+cargo --version            # must print the version in rust-toolchain.toml
+pgrep -fl target/debug/globe || echo "no stray app"
+```
+
+A stray app from an earlier run can be mistaken for the one under test. Quit it by its process id before you continue.
+
+## Drive
+
+### 1. Headless view tests
+
+`#[gpui::test]` opens a view in a test window that never appears on screen. Use it for layout, input and state.
+
+```sh
+cargo test
+```
+
+- Mark an element with `.debug_selector(|| "name".into())` and read its position with `cx.debug_bounds("name")`.
+- Resize with `cx.simulate_resize(size(px(w), px(h)))`, then `cx.run_until_parked()`.
+- Selectors in use are listed in `features/`.
+- In a test module, import names one by one. `use super::*` or `use gpui::*` pulls in `gpui::test` and the build fails with "recursion limit reached while expanding `#[test]`".
+
+### 2. The real window
+
+```sh
+scripts/screenshot.sh "$PWD/.verify/globe/<name>.png"
+```
+
+This builds the app, starts it, saves a picture of its window and quits the copy it started. Then open the picture and look at it.
+
+- It needs Screen Recording permission for the terminal that runs it.
+- The window shows on the owner's screen for about two seconds. Keep launches few.
+- There is no way yet to click or type in the real window from a script. Prove interaction with a headless test and appearance with a screenshot. Say so in your report when a claim rests on only one of the two.
+
+## Evidence
+
+- Save screenshots under `.verify/globe/`. That folder is ignored by git and survives cleanup.
+- A passing headless test proves layout and state. It does not prove what was drawn. The headless text system once drew no glyphs at all while every test passed.
+- A screenshot proves what was drawn at one moment. It does not prove behavior.
+- For frame-rate claims, check that the window was visible and focused for the whole run. A covered window stops drawing and the numbers mean nothing.
+
+## Cleanup
+
+`scripts/screenshot.sh` quits the app it started, by process id. Never quit by name. Leave `.verify/` in place.
+
+## Helpers
+
+- `scripts/screenshot.sh <out.png>` is described above.
+- `scripts/window-id.swift <pid>` prints the id of that process's window, waiting up to ten seconds. The screenshot script calls it.

@@ -1,0 +1,84 @@
+# globe ADE
+
+An agentic development environment: an app for running and supervising coding agents, in the vein of [T3 Code](https://t3.codes), with the visual language of the Arc browser.
+
+## Working assumptions
+
+These are assumptions the owner can overturn, not settled decisions. Build on them, and settle a doubt by prototype instead of by asking.
+
+- Built from scratch as a native desktop app in Rust. GPUI draws the interface. The owner chose it over Tauri on 2026-12-19, and the evidence is under "Why GPUI" below.
+- macOS only for the first version.
+- The app drives existing coding agents, Claude Code first, behind an interface that other agents can implement later. It has no agent loop of its own.
+- It is single-user, with no accounts, cloud, or sync of its own. globe keeps its state on the local machine. The agents it drives still call their own remote model services.
+- Each task gets its own git worktree. A worktree separates changes. It is not a security sandbox.
+- It borrows Arc's organizing ideas (spaces, pinned items, split view, a command bar) and its feel. It does not copy Arc's branding or exact visuals.
+- The repository is meant to become public under the MIT license. Today it is private and has no license file. Publishing is the owner's call.
+
+The feature set is undecided.
+
+## What the Tauri prototype showed
+
+A throwaway prototype on 2026-12-19 measured a Tauri shell on an M2 MacBook Air with a 60 Hz display. An independent review checked it the same day.
+
+- Shown: with updates applied once per frame and only visible rows in the page, the shell kept 60 animation frames per second while receiving 10,000 short text chunks per second.
+- Not shown: that Tauri is fast enough for the finished app. The fake stream broke into a new paragraph every 57 words, which kept the costly re-render small. One long unbroken paragraph cost about 25 times more render work. No code blocks, diffs, or terminal output were tested.
+- Not shown: frames the screen actually displayed, or behavior at 120 Hz.
+
+Rules that follow:
+
+- Apply stream updates to the view at most once per frame.
+- Never re-render a whole growing message for each chunk. Render it in bounded blocks.
+- Long lists need virtualization that measures real row heights and re-measures on resize. The prototype guessed heights and clipped text.
+- Give every stream event a session id and a sequence number, so a transcript can be checked against what was sent.
+- Each session is cancelled, completed, or failed on its own. The prototype used one global switch.
+- Treat agent output and repository content as untrusted.
+
+## Why GPUI
+
+GPUI is the native Rust UI framework from Zed. An experiment on 2026-12-19 built the same shell in GPUI 0.3.0 and ran both under the same stream. It is on the local branch `experiment/gpui-shell`, under `experiments/gpui-shell/`.
+
+- GPUI kept 60 displayed frames per second in every run, including 10,000 chunks per second into one unbroken paragraph on a busy machine.
+- Tauri kept 60 on a quiet machine and fell to between 30 and 52 while scrolling when the machine was busy.
+- At 1,000 chunks per second GPUI used about 15% of a core and 70 MiB. Tauri and its helper processes used about 59% and 209 MiB.
+- The Tauri side ran the prototype's flawed renderer, so the gap on the hardest stream overstates what a fixed renderer would show.
+- GPUI is pre-1.0, so its API will change.
+- GPUI builds here without full Xcode, using the `runtime_shaders` and `font-kit` features of `gpui_platform`.
+
+A second experiment the same day measured what the text-heavy parts cost on GPUI. It is on the local branch `experiment/gpui-transcript`, under `experiments/gpui-transcript/`. It rendered one realistic agent reply: markdown, a 413-line Rust block, a 200-line diff, and coloured terminal output.
+
+- `gpui-component` 1.0.0 (Apache-2.0, pins `gpui =0.3.0`) supplied markdown layout, syntax highlighting, drag selection across blocks, and a multi-line text input that handles input-method composition.
+- `gpui-rio` 0.1.0 (Apache-2.0) supplied a working terminal on a real PTY.
+- Hand-built: incremental highlighting so a growing code block is not re-highlighted per chunk, colouring for diff and terminal blocks, and a fix for a copy bug in the library. About 690 lines of Rust in all.
+- Streaming the reply held 60 displayed frames per second at 100 and at 1,000 chunks per second, using about 20% of a core. One run each.
+- Its estimate, a judgment and not a measurement: 2 to 4 more developer-weeks than a WebView for the transcript and composer, plus 1 to 3 weeks to harden the terminal.
+- Not tested: accessibility with VoiceOver, physical input-method typing, full-screen terminal programs, arbitrary markdown, several sessions at once.
+- Never copy code from Zed's own crates. They are GPL. GPUI itself is Apache-2.0.
+
+Tauri stays the fallback if GPUI's young libraries force a fork, or if accessibility cannot be met.
+
+## Commands
+
+Run `. "$HOME/.cargo/env"` first in a fresh shell.
+
+- `cargo run` starts the app.
+- `cargo test` runs the headless view tests.
+- `cargo fmt --all --check` and `cargo clippy --all-targets -- -D warnings` must pass before work is called done.
+- `scripts/screenshot.sh "$PWD/.verify/globe/<name>.png"` saves a picture of the real window.
+
+Use the `verify-globe` skill in `.claude/skills/` to prove any change a user can see.
+
+## Code rules
+
+- `gpui` and `gpui_platform` are pinned exactly in the root `Cargo.toml`. Upgrade them on purpose, never as a side effect.
+- Keep the `runtime_shaders` and `font-kit` features on `gpui_platform`. Without the first the build needs full Xcode. Without the second no text is drawn.
+- In a test module, import names one by one. A glob import of `gpui` makes `#[gpui::test]` fail with a recursion limit error.
+- `unsafe` is forbidden across the workspace.
+- `experiments/` holds throwaway prototypes. Do not import from it.
+
+## Workflow
+
+This repository uses [pstack](https://github.com/cursor/plugins/tree/main/pstack), Lauren Tan's skill suite. `.claude/settings.json` enables it as `pstack@cursor-plugins`.
+
+- Start any non-trivial task with `/pstack:poteto-mode`. It picks a playbook and runs the other pstack skills as the steps need them.
+- pstack skills use Cursor names. Before following one, read `docs/harness/claude-code.md` in the installed plugin folder. It maps each Cursor name to Claude Code.
+- `/pstack:poteto-help` says which skill or playbook fits a task.

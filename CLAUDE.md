@@ -61,8 +61,8 @@ Tauri stays the fallback if GPUI's young libraries force a fork, or if accessibi
 Run `. "$HOME/.cargo/env"` first in a fresh shell.
 
 - `cargo run` starts the app.
-- `cargo test` runs the headless view tests and the session model's tests. `cargo test -p globe-core` runs only the second, in seconds.
-- `cargo fmt --all --check` and `cargo clippy --all-targets -- -D warnings` must pass before work is called done.
+- `cargo test --locked` runs the headless views, session model and CLI simulations. `cargo test --locked -p globe-core` runs the model and runtime tests without GPUI.
+- `cargo fmt --all --check` and `cargo clippy --all-targets --locked -- -D warnings` must pass before work is called done.
 - `scripts/screenshot.sh "$PWD/.verify/globe/<name>.png"` saves a picture of the real window.
 
 Use the `verify-globe` skill in `.claude/skills/` to prove any change a user can see.
@@ -75,15 +75,19 @@ Re-record with `scripts/record-claude-session.py fixtures/claude-code` after a C
 
 ## Code rules
 
-- `gpui` and `gpui_platform` are pinned exactly in the root `Cargo.toml`. Upgrade them on purpose, never as a side effect.
-- Keep the `runtime_shaders` and `font-kit` features on `gpui_platform`. Without the first the build needs full Xcode. Without the second no text is drawn.
-- In a test module, import names one by one. A glob import of `gpui` makes `#[gpui::test]` fail with a recursion limit error.
-- `unsafe` is forbidden across the workspace.
-- `experiments/` holds throwaway prototypes. Do not import from it.
-- `crates/globe-core` holds the session model and has no UI in it. It must not depend on `gpui`.
-- Only `globe_core::claude` may name a field of Claude Code's JSON. Everything else works with the types in `globe_core::session`.
-- `Session::apply` is the only way a session's state changes. Add an `Event` for a new fact instead of a setter.
-- A session's status is computed from its turns, requests and process. Do not store it.
+The [CI workflow](.github/workflows/ci.yml) runs the tests below with `cargo test --locked`. Rows marked for review still need human or agent judgment.
+
+| Rule | Enforcement |
+|---|---|
+| Upgrade GPUI deliberately. Keep `runtime_shaders` for builds without full Xcode and `font-kit` for text. | [Workspace dependency pins and features](Cargo.toml), locked builds and [native window checks](.claude/skills/verify-globe/SKILL.md). Review the rendered text. |
+| Import GPUI test names individually. | The Rust test build catches the recursion error when a glob import shadows the test macro. |
+| Keep unsafe Rust out of the workspace. | The workspace lint forbids `unsafe_code`. |
+| Keep experiments out of the app and GPUI out of `globe-core`. | Review imports and check `cargo tree --locked -p globe-core`. |
+| Keep Claude Code wire fields in `globe_core::claude`. Use session types elsewhere. | Review the boundary. [Recording tests](crates/globe-core/tests/recordings.rs) check decoding and encoding against saved exchanges. |
+| Change sessions through `Session::apply`. Add events for new facts and derive status from turns, requests and process state. | Private fields, `Session::status` and [scenario tests](crates/globe-core/tests/scenarios.rs). |
+| Answer only the displayed, still-open request. | `Event::request_expiry` drives the runtime and session. [Runtime tests](crates/globe-core/tests/runtime.rs) cover buffered withdrawals and turn endings. [Button tests](crates/globe/src/chat/tests.rs) replace a request mid-click. |
+| Preserve acknowledged prompts and partial replies when a project or window closes. | `Space::shutdown` drains each chat before the archive worker finishes. [Shell tests](crates/globe/src/shell/tests.rs) reopen removed spaces and check window close and app quit. |
+| Detect CLI exit and honor Stop even when output is blocked or inherited. | The process monitor in [runtime.rs](crates/globe-core/src/runtime.rs) runs independently of the message queue. [Runtime tests](crates/globe-core/tests/runtime.rs) hold pipes open and pause the reader. |
 
 ## Workflow
 

@@ -1,0 +1,353 @@
+//! A thread owns its process, draft and transcript across page/space changes.
+//! Only acknowledged commands enter the session. A failed launch leaves the
+//! draft in the editor, and a restored thread launches only on the next send.
+use crate::{accounts::Provider, archive::Archive, history::Record, live::Live};
+use globe_core::{
+    runtime::{self, Runtime, Update},
+    session::{Command, Event, Outcome, RequestId, Status, TurnState},
+};
+use gpui::{prelude::*, *};
+use gpui_component::input::{InputEvent, InputState, TextareaState};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+mod requests;
+mod view;
+
+pub(crate) struct Changed;
+impl EventEmitter<Changed> for Chat {}
+
+pub(crate) struct Chat {
+    record: Record,
+    archive: Option<Archive>,
+    last_save: Instant,
+    dirty: bool,
+    save_error: bool,
+    executable: Option<PathBuf>,
+    runtime: Option<Runtime>,
+    receiver: Option<Task<()>>,
+    pending: Option<Command>,
+    stopping: bool,
+    error: Option<String>,
+    choices: Vec<Vec<String>>,
+    live: Entity<Live>,
+    needs_sync: bool,
+    draft: Entity<TextareaState>,
+    rename: Option<Entity<InputState>>,
+}
+
+impl Chat {
+    pub fn new(
+        record: Record,
+        archive: Option<Archive>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let draft = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 5)
+                .submit_on_enter(true)
+                .placeholder("Ask Claude to work on this project…")
+        });
+        cx.subscribe_in(&draft, window, |this, _, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+                this.submit(window, cx);
+            }
+        })
+        .detach();
+        Self {
+            record,
+            archive,
+            last_save: Instant::now(),
+            dirty: false,
+            save_error: false,
+            executable: None,
+            runtime: None,
+            receiver: None,
+            pending: None,
+            stopping: false,
+            error: None,
+            choices: Vec::new(),
+            live: cx.new(Live::new),
+            needs_sync: true,
+            draft,
+            rename: None,
+        }
+    }
+
+    pub fn title(&self) -> &str {
+        &self.record.title
+    }
+    pub fn archived(&self) -> bool {
+        self.record.archived
+    }
+    pub fn blank(&self, cx: &App) -> bool {
+        self.record.session.turns().is_empty()
+            && self.rename.is_none()
+            && self.record.title == "New thread"
+            && self.draft.read(cx).value().is_empty()
+            && !self.busy()
+            && !self.archived()
+    }
+    pub fn busy(&self) -> bool {
+        self.pending.is_some()
+            || self.stopping
+            || matches!(
+                self.record.session.status(),
+                Status::Working | Status::WaitingOnUser | Status::Interrupting
+            )
+    }
+
+    pub fn badge(&self) -> (&'static str, u32) {
+        if self.stopping {
+            return ("Stopping", 0xf4c779);
+        }
+        if self.pending.is_some() {
+            return ("Running", 0x9ed6ff);
+        }
+        match self.record.session.status() {
+            Status::WaitingOnUser => ("Waiting", 0xffcc81),
+            Status::Working => ("Running", 0x9ed6ff),
+            Status::Interrupting => ("Stopping", 0xf4c779),
+            _ if self.error.is_some() || self.save_error => ("Error", 0xffaca9),
+            _ => match self.record.session.turns().last().map(|turn| &turn.state) {
+                Some(TurnState::Finished(Outcome::Completed)) => ("Done", 0xa9e3c1),
+                Some(TurnState::Finished(Outcome::Failed { .. })) => ("Failed", 0xffaca9),
+                Some(_) => ("Stopped", 0xc7c3d1),
+                None => ("Draft", 0xcecad9),
+            },
+        }
+    }
+
+    pub fn draft_focus(&self, cx: &App) -> FocusHandle {
+        if let Some(name) = &self.rename {
+            name.focus_handle(cx)
+        } else {
+            self.draft.focus_handle(cx)
+        }
+    }
+
+    fn focus(&self, window: &mut Window, cx: &mut App) {
+        if !self.archived() || self.rename.is_some() {
+            self.draft_focus(cx).focus(window, cx);
+        }
+    }
+
+    pub fn shutdown(&mut self) {
+        self.receiver.take();
+        self.runtime.take();
+        if self.dirty
+            && let Some(archive) = &self.archive
+        {
+            let _ = archive.save(&self.record);
+            self.dirty = false;
+        }
+    }
+
+    fn save(&mut self, cx: &mut Context<Self>) {
+        self.last_save = Instant::now();
+        self.dirty = false;
+        let Some(archive) = &self.archive else { return };
+        let reply = archive.save(&self.record);
+        cx.spawn(async move |this, cx| {
+            let failed = !matches!(reply.recv().await, Ok(Ok(())));
+            let _ = this.update(cx, |chat, cx| {
+                if chat.save_error != failed {
+                    chat.save_error = failed;
+                    cx.emit(Changed);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.draft.read(cx).value();
+        if self.archived() || self.busy() || text.trim().is_empty() {
+            return;
+        }
+        self.error = None;
+        if self.runtime.is_none() {
+            let Some(program) = self
+                .executable
+                .clone()
+                .or_else(|| Provider::Claude.program())
+            else {
+                self.error = Some(
+                    "Claude Code is missing. Open Settings → AI subscriptions to install it."
+                        .into(),
+                );
+                cx.emit(Changed);
+                cx.notify();
+                return;
+            };
+            let (runtime, updates) =
+                runtime::start(program, self.record.project.clone(), &self.record.session);
+            self.runtime = Some(runtime);
+            self.receiver = Some(cx.spawn_in(window, async move |this, cx| {
+                while let Ok(first) = updates.recv().await {
+                    // Batch the wire traffic. The live view is synchronized only on render.
+                    let batch = std::iter::once(first)
+                        .chain(std::iter::from_fn(|| updates.try_recv().ok()))
+                        .take(2048);
+                    if cx
+                        .update(|window, cx| {
+                            this.update(cx, |chat, cx| chat.receive(batch, window, cx))
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(12))
+                        .await;
+                }
+            }));
+        }
+        self.send(Command::Prompt(text.to_string()), cx);
+    }
+
+    fn send(&mut self, command: Command, cx: &mut Context<Self>) {
+        let Some(runtime) = &self.runtime else { return };
+        match runtime.send(command.clone()) {
+            Ok(()) if command == Command::Interrupt => self.stopping = true,
+            Ok(()) => self.pending = Some(command),
+            Err(error) => self.error = Some(error),
+        }
+        cx.emit(Changed);
+        cx.notify();
+    }
+
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        if self.busy() && !self.stopping {
+            self.send(Command::Interrupt, cx);
+        }
+    }
+
+    fn request_id(&self) -> Option<RequestId> {
+        self.record.session.requests().first().map(|r| r.id.clone())
+    }
+
+    fn receive(
+        &mut self,
+        updates: impl Iterator<Item = Update>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.badge();
+        let old_request = self.request_id();
+        let mut checkpoint = false;
+        for update in updates {
+            let event = match update {
+                Update::Error(error) => {
+                    self.error = Some(error);
+                    continue;
+                }
+                Update::Event(event) => event,
+            };
+            match &event {
+                Event::Sent(Command::Prompt(text)) => {
+                    if self.record.session.turns().is_empty() && self.title() == "New thread" {
+                        self.record.title = text
+                            .split_whitespace()
+                            .take(12)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                            .chars()
+                            .take(64)
+                            .collect();
+                    }
+                    if self.draft.read(cx).value().as_ref() == text {
+                        self.draft
+                            .update(cx, |draft, cx| draft.set_value("", window, cx));
+                    }
+                    self.pending = None;
+                    checkpoint = true;
+                }
+                Event::Sent(Command::Answer { .. }) => self.pending = None,
+                Event::RequestWithdrawn { request } => {
+                    if let Some(Command::Answer { request: id, .. }) = &self.pending
+                        && id == request
+                    {
+                        self.pending = None;
+                    }
+                }
+                Event::TurnStarted { .. } | Event::RequestOpened { .. } => checkpoint = true,
+                Event::TurnFinished { .. } => {
+                    self.pending = None;
+                    self.stopping = false;
+                    checkpoint = true;
+                }
+                Event::ProcessExited { .. } => {
+                    self.runtime = None;
+                    self.stopping = false;
+                    self.pending = None;
+                    checkpoint = true;
+                }
+                _ => {}
+            }
+            self.record.session.apply(event);
+            self.dirty = !self.record.session.turns().is_empty();
+        }
+        if old_request != self.request_id() {
+            self.choices.clear();
+        }
+        self.needs_sync = true;
+        if self.dirty && (checkpoint || self.last_save.elapsed() >= Duration::from_secs(2)) {
+            self.save(cx)
+        }
+        if before != self.badge() || checkpoint {
+            cx.emit(Changed);
+        }
+        cx.notify();
+    }
+
+    fn start_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input =
+            cx.new(|cx| InputState::new(window, cx).default_value(self.record.title.clone()));
+        cx.subscribe_in(&input, window, |this, _, event: &InputEvent, w, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.finish_rename(true, w, cx);
+            }
+        })
+        .detach();
+        input.update(cx, |field, cx| field.select_all(window, cx));
+        self.rename = Some(input);
+        self.focus(window, cx);
+        cx.notify();
+    }
+
+    fn finish_rename(&mut self, commit: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(input) = self.rename.take()
+            && commit
+        {
+            let name = input.read(cx).value();
+            if !name.trim().is_empty() {
+                self.record.title = name.trim().chars().take(120).collect();
+                self.save(cx);
+                cx.emit(Changed);
+            }
+        }
+        self.focus(window, cx);
+        cx.notify();
+    }
+
+    fn toggle_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy() {
+            return;
+        }
+        self.runtime = None;
+        self.receiver = None;
+        self.record.archived = !self.record.archived;
+        self.save(cx);
+        self.focus(window, cx);
+        cx.emit(Changed);
+        cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests;

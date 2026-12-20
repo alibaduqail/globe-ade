@@ -4,7 +4,20 @@
 
 An app for running and supervising coding agents. Native on macOS, written in Rust with [GPUI](https://github.com/zed-industries/gpui).
 
-Globe opens a read-only example conversation and a graph of the current project. Live agent sessions are still under development.
+Globe runs Claude Code in the selected project folder. Check the folder path before sending a prompt. Threads in the same project share the same files, including uncommitted edits.
+
+## Claude Code threads
+
+1. Open a folder with **+ Project** and check **Settings → AI subscriptions** for Claude Code. Codex currently supports sign-in checks only.
+2. Choose **New thread** or press **⌘N**. **Enter** sends the prompt and **Shift+Enter** adds a line. Sending uses the local Claude CLI’s account and default model.
+3. Read the streamed reply or expand a tool to inspect its input and output. Scrolling up pauses automatic scrolling. **Latest** jumps back to the reply.
+4. When Claude asks for permission, review the input and choose **Allow once** or **Deny**. For a question, select the requested options and click **Answer**. Claude can run some tools without asking. **Stop** interrupts the turn and leaves any changes already made on disk.
+
+Switching threads or spaces leaves work running. The sidebar shows which threads need attention. Use **Rename** to change a title or **Archive** to move an idle thread out of the list. Open **Archived** and click **Restore** to continue it.
+
+Globe saves prompts, replies and tool details as private, unencrypted JSON files under `~/Library/Application Support/Globe ADE/threads/v1/`. These files can contain sensitive project data. Unsent drafts last only while the space stays open. Quitting Globe or removing a space stops its processes. Reopening the same folder loads the most recently saved unarchived thread. The next prompt resumes the session using Claude’s own history. If that history is missing, the saved transcript remains readable and you can start a new thread.
+
+Globe uses the CLI’s `--safe-mode` and `--strict-mcp-config` flags to disable plugins, hooks and MCP servers. It sends an interrupt on Stop and terminates an unresponsive process group after five seconds. A single CLI message must fit within 16 MiB. Links and images in agent replies are inactive, and Markdown formatting can break across very long blocks.
 
 ## Project spaces
 
@@ -26,9 +39,9 @@ Click **Settings** or press **⌘,**. Press **Esc** or click **Done** to return 
 
 Globe looks for the CLIs in `/opt/homebrew/bin`, `/usr/local/bin` and `~/.local/bin`. It reads sign-in status on demand and keeps credentials out of its settings file. A sign-in confirms the tool’s local status. It does not verify billing, quota or model access.
 
-## Transcript
+## Example transcript
 
-Scroll slowly to read, or flick to see messages connect to the map on the right. Drag the map to skim, or choose a prompt in the sidebar to jump to it. The × button returns to the empty window. The **Event name migration** entry reopens the example.
+Scroll slowly to read, or flick to see messages connect to the map on the right. Drag the map to skim, or choose a prompt in the sidebar to jump to it. The × button returns to the selected thread. The **Event name migration** entry reopens the example.
 
 Flow combines Silk's spring motion with Weave's colored map. macOS Reduce Motion keeps the map and turns off the springs, threads and animated jumps.
 
@@ -45,12 +58,12 @@ cargo clippy --all-targets -- -D warnings      # lints
 scripts/screenshot.sh "$PWD/.verify/globe/window.png"   # picture of the real window
 ```
 
-The first build takes about five minutes.
+The first build takes about five minutes. The regular tests use recorded CLI exchanges. To exercise a real Write approval and resume in a temporary project, run `cargo test -p globe --lib real_claude_approval_and_resume -- --ignored`. This sends two prompts using the signed-in Claude account.
 
 ## Layout
 
 - `crates/globe/` is the app.
-- `crates/globe-core/` is the session model, with no UI in it.
+- `crates/globe-core/` holds the session model and Claude Code runtime, with no UI in it.
 - `fixtures/claude-code/` holds recorded Claude Code sessions that the model is tested against.
 - `scripts/` holds helpers for checking the real window.
 - `experiments/` holds throwaway prototypes. Nothing there ships.

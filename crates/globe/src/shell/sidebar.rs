@@ -86,6 +86,7 @@ impl Shell {
         let current = example.current;
         let titles = example.titles().collect::<Vec<_>>();
         let expanded = space.page == Page::Graph;
+        let previous = space.previous;
         let theme = space.project.theme;
         let show_prompts = space.page == Page::Example && height > px(680.);
         let settings_button = div()
@@ -112,7 +113,7 @@ impl Shell {
             .flex()
             .flex_col()
             .px(px(14.))
-            .pt(px(51.))
+            .pt(super::SIDEBAR_TOP)
             .pb(px(10.))
             .text_size(px(14.))
             .child(
@@ -160,68 +161,101 @@ impl Shell {
                     ),
             )
             .when_some(self.error, |s, message| s.child(label(message)))
-            .child(label("Example session"))
             .child(
                 div()
-                    .id("example")
-                    .debug_selector(|| "example".into())
-                    .h(px(36.))
-                    .px(px(11.))
-                    .rounded(px(10.))
+                    .id("new-thread")
+                    .debug_selector(|| "new-thread".into())
                     .flex()
                     .items_center()
-                    .gap(px(10.))
+                    .gap(px(7.))
+                    .px(px(10.))
+                    .h(px(34.))
+                    .flex_shrink_0()
+                    .mb(px(9.))
+                    .rounded(px(9.))
+                    .bg(rgba(0xffffff14))
+                    .hover(|s| s.bg(rgba(0xffffff26)))
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgba(0xffffff18)))
-                    .when(space.page == Page::Example, |s| s.bg(rgba(0xffffff26)))
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.show(Page::Example, window, cx)),
-                    )
+                    .on_click(cx.listener(|this, _, w, cx| this.new_thread(w, cx)))
+                    .child(div().text_size(px(18.)).child("+"))
+                    .child("New thread")
+                    .child(div().flex_1())
                     .child(
                         div()
-                            .size(px(8.))
-                            .rounded_full()
-                            .bg(rgb(theme.bottom.colors().1)),
-                    )
-                    .child(EXAMPLE),
+                            .text_color(rgba(0xffffffad))
+                            .text_size(px(12.))
+                            .child("⌘N"),
+                    ),
             )
-            .when(expanded, |s| s.child(graph_key(theme, height < px(590.))))
-            .when(show_prompts, |s| {
-                s.child(div().h(px(18.))).child(label("Prompts")).children(
-                    titles.into_iter().enumerate().map(|(i, title)| {
+            .child(
+                div()
+                    .id("thread-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(self.thread_list(index, cx))
+                    .child(label("Example session"))
+                    .child(
                         div()
-                            .id(("prompt", i))
-                            .debug_selector(move || format!("prompt-{i}"))
-                            .h(px(31.))
-                            .px(px(10.))
-                            .rounded(px(8.))
+                            .id("example")
+                            .debug_selector(|| "example".into())
+                            .h(px(36.))
+                            .px(px(11.))
+                            .rounded(px(10.))
                             .flex()
                             .items_center()
                             .gap(px(10.))
-                            .text_color(rgba(0xffffffce))
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgba(0xffffff14)))
-                            .when(i == current, |s| {
-                                s.bg(rgba(0xffffff15))
-                                    .text_color(white())
-                                    .font_weight(FontWeight::SEMIBOLD)
-                            })
-                            .on_click(
-                                cx.listener(move |this, _, window, cx| this.jump(i, window, cx)),
-                            )
+                            .hover(|s| s.bg(rgba(0xffffff18)))
+                            .when(space.page == Page::Example, |s| s.bg(rgba(0xffffff26)))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.show(Page::Example, window, cx)
+                            }))
                             .child(
                                 div()
-                                    .w(px(14.))
-                                    .text_center()
-                                    .text_size(px(11.))
-                                    .text_color(rgba(0xffffffae))
-                                    .child((i + 1).to_string()),
+                                    .size(px(8.))
+                                    .rounded_full()
+                                    .bg(rgb(theme.bottom.colors().1)),
                             )
-                            .child(title)
+                            .child(EXAMPLE),
+                    )
+                    .when(expanded, |s| s.child(graph_key(theme, height < px(590.))))
+                    .when(show_prompts, |s| {
+                        s.child(div().h(px(18.))).child(label("Prompts")).children(
+                            titles.into_iter().enumerate().map(|(i, title)| {
+                                div()
+                                    .id(("prompt", i))
+                                    .debug_selector(move || format!("prompt-{i}"))
+                                    .h(px(31.))
+                                    .px(px(10.))
+                                    .rounded(px(8.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.))
+                                    .text_color(rgba(0xffffffce))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgba(0xffffff14)))
+                                    .when(i == current, |s| {
+                                        s.bg(rgba(0xffffff15))
+                                            .text_color(white())
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.jump(i, window, cx)
+                                    }))
+                                    .child(
+                                        div()
+                                            .w(px(14.))
+                                            .text_center()
+                                            .text_size(px(11.))
+                                            .text_color(rgba(0xffffffae))
+                                            .child((i + 1).to_string()),
+                                    )
+                                    .child(title)
+                            }),
+                        )
                     }),
-                )
-            })
-            .child(div().flex_1().min_h(px(12.)))
+            )
             .child(
                 div()
                     .id("graph-preview")
@@ -233,15 +267,15 @@ impl Shell {
                     .h(if expanded {
                         px(36.)
                     } else {
-                        (height - px(if show_prompts { 488. } else { 245. }))
-                            .clamp(px(110.), px(296.))
+                        (height - px(if show_prompts { 558. } else { 390. }))
+                            .clamp(px(95.), px(296.))
                     })
                     .rounded(px(12.))
                     .cursor_pointer()
                     .when(expanded, |s| s.bg(rgba(0xffffff24)))
                     .hover(|s| s.bg(rgba(0xffffff10)))
                     .on_click(cx.listener(move |this, _, w, cx| {
-                        this.show(if expanded { Page::Example } else { Page::Graph }, w, cx)
+                        this.show(if expanded { previous } else { Page::Graph }, w, cx)
                     }))
                     .child(
                         div()

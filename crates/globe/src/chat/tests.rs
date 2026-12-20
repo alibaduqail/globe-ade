@@ -1,0 +1,234 @@
+use super::Chat;
+use crate::{
+    archive::Worker,
+    history::{History, Record},
+};
+use globe_core::session::{Ask, ItemContent};
+use gpui::{AppContext, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
+use gpui_component::Root;
+use std::{
+    fs,
+    time::{Duration, Instant},
+};
+
+fn open<'a>(
+    cx: &'a mut TestAppContext,
+    record: Record,
+    worker: &Worker,
+) -> (Entity<Chat>, &'a mut VisualTestContext) {
+    let archive = worker.archive.clone();
+    let (root, cx) = cx.add_window_view(move |w, cx| {
+        let chat = cx.new(|cx| Chat::new(record, Some(archive), w, cx));
+        chat.read(cx).draft_focus(cx).focus(w, cx);
+        Root::new(chat, w, cx)
+    });
+    let chat = root.read_with(cx, |r, _| r.view().clone().downcast::<Chat>().unwrap());
+    cx.simulate_resize(size(px(740.), px(520.)));
+    cx.run_until_parked();
+    (chat, cx)
+}
+
+fn click(cx: &mut VisualTestContext, name: &'static str) {
+    let position = cx
+        .debug_bounds(name)
+        .unwrap_or_else(|| panic!("missing {name}"))
+        .center();
+    cx.simulate_click(position, Modifiers::default());
+}
+
+fn wait(chat: &Entity<Chat>, cx: &mut VisualTestContext, condition: impl Fn(&Chat) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(75);
+    while !chat.read_with(cx, |chat, _| condition(chat)) {
+        assert!(
+            Instant::now() < deadline,
+            "timed out, last state {:?}",
+            chat.read_with(cx, |chat, _| (chat.badge(), chat.error.clone()))
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        cx.executor().advance_clock(Duration::from_millis(20));
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+#[ignore = "uses the signed-in Claude Code account and a temporary project"]
+fn real_claude_approval_and_resume(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path().canonicalize().unwrap();
+    let path = root.join("globe-check.txt");
+    let storage = tempfile::tempdir().unwrap();
+    let mut worker = Worker::start(storage.path().to_owned());
+    let (chat, view) = open(cx, Record::new(root.clone()), &worker);
+    view.simulate_input("Remember the phrase jade falcon for later. Use only the Write tool to create globe-check.txt in the current directory containing just OK. Then reply DONE.");
+    view.simulate_keystrokes("enter");
+    assert!(view.debug_bounds("stop").is_some());
+    wait(&chat, view, |chat| {
+        !chat.busy() || chat.request_id().is_some()
+    });
+    chat.read_with(view, |chat, _| {
+        let request = chat.record.session.requests().first().unwrap_or_else(|| {
+            panic!(
+                "no permission request: {:?} {:?}",
+                chat.error,
+                chat.record.session.turns()
+            )
+        });
+        let Ask::Permission { tool, input, .. } = &request.ask else {
+            panic!("expected permission")
+        };
+        assert_eq!(tool, "Write");
+        assert_eq!(input["file_path"].as_str(), path.to_str());
+        assert_eq!(input["content"].as_str().unwrap().trim(), "OK");
+    });
+    assert!(!path.exists());
+    click(view, "allow");
+    wait(&chat, view, |chat| !chat.busy());
+    assert_eq!(fs::read_to_string(&path).unwrap().trim(), "OK");
+    assert_eq!(chat.read_with(view, |chat, _| chat.badge().0), "Done");
+    chat.update(view, |chat, _| chat.shutdown());
+    worker.finish();
+    let saved = History::new(storage.path().to_owned())
+        .load(&root)
+        .unwrap()
+        .remove(0);
+    let initial = saved.session.turns()[0].clone();
+    let id = saved.session.info().unwrap().id.clone();
+    let worker = Worker::start(storage.path().to_owned());
+    let (chat, view) = open(cx, saved, &worker);
+    view.simulate_input(
+        "Which phrase did I ask you to remember? Reply only with the phrase. No tools.",
+    );
+    click(view, "send");
+    wait(&chat, view, |chat| !chat.busy());
+    chat.read_with(view, |chat, _| {
+        let session = &chat.record.session;
+        assert_eq!(session.info().unwrap().id, id);
+        assert_eq!(session.turns().len(), 2);
+        assert_eq!(session.turns()[0], initial);
+        let reply = &session.turns()[1];
+        let remembered = reply.items.iter().any(|item| {
+            matches!(&item.content, ItemContent::Text(t) if t.to_lowercase().contains("jade falcon"))
+        });
+        assert!(remembered, "{reply:?}");
+    });
+    chat.update(view, |chat, _| chat.shutdown());
+}
+
+#[gpui::test]
+fn failed_launch_keeps_multiline_draft_and_allows_retry(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let dir = tempfile::tempdir().unwrap();
+    let worker = Worker::start(dir.path().into());
+    let (chat, cx) = open(cx, Record::new(dir.path().to_owned()), &worker);
+    chat.update(cx, |chat, _| {
+        chat.executable = Some(dir.path().join("missing"))
+    });
+    cx.simulate_input("one");
+    cx.simulate_keystrokes("shift-enter");
+    cx.simulate_input("two");
+    click(cx, "send");
+    wait(&chat, cx, |chat| chat.runtime.is_none());
+    chat.read_with(cx, |chat, cx| {
+        assert_eq!(chat.draft.read(cx).value(), "one\ntwo");
+        assert!(chat.error.is_some());
+        assert!(chat.record.session.turns().is_empty());
+    });
+    assert!(cx.debug_bounds("send").is_some());
+}
+
+// Replay the real exchanges through the controls. Capture the command the
+// button sent instead of inferring success from the recorded reply.
+#[gpui::test]
+fn request_buttons_send_the_displayed_decision(cx: &mut TestAppContext) {
+    use globe_core::{
+        claude,
+        session::{Command, Decision},
+    };
+    use std::os::unix::fs::PermissionsExt;
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    for (fixture, button) in [
+        (
+            include_str!("../../../../fixtures/claude-code/permission-allow.jsonl"),
+            "allow",
+        ),
+        (
+            include_str!("../../../../fixtures/claude-code/permission-deny.jsonl"),
+            "deny",
+        ),
+        (
+            include_str!("../../../../fixtures/claude-code/permission-interrupt.jsonl"),
+            "stop",
+        ),
+        (
+            include_str!("../../../../fixtures/claude-code/ask-question.jsonl"),
+            "question",
+        ),
+    ] {
+        let project = tempfile::tempdir().unwrap();
+        let program = project.path().join("replay");
+        let mut script = String::from("#!/bin/sh\nset -eu\n");
+        let mut expected = None;
+        for line in fixture.lines() {
+            let step: serde_json::Value = serde_json::from_str(line).unwrap();
+            let msg = step["msg"].to_string();
+            match step["dir"].as_str() {
+                Some("in") => {
+                    expected = Some(claude::parse_host_line(&msg).unwrap().command);
+                    script.push_str("IFS= read -r line\nprintf '%s' \"$line\" > received\n");
+                }
+                Some("out") => script.push_str(&format!(
+                    "printf '%s\\n' '{}'\n",
+                    msg.replace('\'', "'\\''")
+                )),
+                _ => {}
+            }
+        }
+        fs::write(&program, script).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let worker = Worker::start(project.path().into());
+        let (chat, view) = open(cx, Record::new(project.path().into()), &worker);
+        chat.update(view, |chat, _| chat.executable = Some(program));
+        view.simulate_resize(size(px(448.), px(484.)));
+        view.simulate_input("test prompt");
+        view.simulate_keystrokes("enter");
+        wait(&chat, view, |chat| {
+            chat.request_id().is_some() || !chat.busy()
+        });
+        assert_eq!(chat.read_with(view, |chat, _| chat.badge().0), "Waiting");
+        let panel = view.debug_bounds("request").unwrap();
+        assert!(panel.bottom() <= view.debug_bounds("composer").unwrap().top());
+        assert!(view.debug_bounds("stop").unwrap().bottom() <= px(484.));
+        if button == "question" {
+            click(view, "allow");
+            assert!(view.debug_bounds("request").is_some());
+            click(view, "choice-0-0");
+            click(view, "allow");
+        } else {
+            click(view, button)
+        }
+        wait(&chat, view, |chat| chat.runtime.is_none());
+        let sent = fs::read_to_string(project.path().join("received")).unwrap();
+        let actual = claude::parse_host_line(&sent).unwrap().command;
+        if button == "deny" {
+            assert!(matches!(
+                actual,
+                Command::Answer {
+                    decision: Decision::Deny { .. },
+                    ..
+                }
+            ));
+        } else {
+            assert_eq!(actual, expected.unwrap());
+        }
+        assert!(view.debug_bounds("request").is_none());
+        assert!(view.debug_bounds("send").is_some());
+        assert_eq!(
+            chat.read_with(view, |chat, _| chat.badge().0),
+            if button == "stop" { "Stopped" } else { "Done" }
+        );
+    }
+}

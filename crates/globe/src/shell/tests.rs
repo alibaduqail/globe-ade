@@ -1,10 +1,19 @@
 // A glob import would bring in `gpui::test` and make `#[gpui::test]` expand into itself.
 use super::{CARD_INSET, SIDEBAR_WIDTH, Shell};
-use gpui::{TestAppContext, px, size};
+use gpui::{Entity, TestAppContext, px, size};
+
+fn setup(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
+    cx.update(crate::initialize);
+    let (root, cx) = cx.add_window_view(crate::root);
+    let shell = root.read_with(cx, |root, _| {
+        root.view().clone().downcast::<Shell>().unwrap()
+    });
+    (shell, cx)
+}
 
 #[gpui::test]
 fn the_card_takes_the_width_the_sidebar_leaves(cx: &mut TestAppContext) {
-    let (_, cx) = cx.add_window_view(Shell::new);
+    let (_, cx) = setup(cx);
 
     for width in [720., 1320.] {
         cx.simulate_resize(size(px(width), px(600.)));
@@ -22,9 +31,10 @@ fn the_card_takes_the_width_the_sidebar_leaves(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn example_and_prompt_navigation(cx: &mut TestAppContext) {
-    let (shell, cx) = cx.add_window_view(Shell::new);
+    let (shell, cx) = setup(cx);
     cx.simulate_resize(size(px(1320.), px(840.)));
     cx.run_until_parked();
+    click(cx, "example");
     cx.update(|_, cx| cx.set_reduce_motion(true));
     for (button, expected) in [("prompt-2", 2), ("previous", 1), ("next", 2)] {
         let position = cx.debug_bounds(button).unwrap().center();
@@ -86,10 +96,12 @@ fn add_project(cx: &mut VisualTestContext) {
 
 #[gpui::test]
 fn swiping_changes_space_but_vertical_flow_keeps_its_place(cx: &mut TestAppContext) {
-    let (shell, cx) = cx.add_window_view(Shell::new);
+    let (shell, cx) = setup(cx);
     cx.simulate_resize(size(px(1320.), px(840.)));
     cx.run_until_parked();
+    click(cx, "example");
     add_project(cx);
+    click(cx, "graph-preview");
     assert_eq!(shell.read_with(cx, |s, _| s.active), 1);
     assert!(cx.debug_bounds("back").is_some());
     cx.simulate_event(ScrollEvent {
@@ -122,10 +134,11 @@ fn swiping_changes_space_but_vertical_flow_keeps_its_place(cx: &mut TestAppConte
 
 #[gpui::test]
 fn preferences_and_pages_are_independent_on_a_small_window(cx: &mut TestAppContext) {
-    let (shell, cx) = cx.add_window_view(Shell::new);
+    let (shell, cx) = setup(cx);
     cx.simulate_resize(size(px(720.), px(500.)));
     cx.update(|_, cx| cx.set_reduce_motion(true));
     cx.run_until_parked();
+    click(cx, "example");
     let original = shell.read_with(cx, |s, _| s.spaces[0].project.theme);
     click(cx, "graph-preview");
     assert!(cx.debug_bounds("back").is_some());
@@ -162,10 +175,11 @@ fn preferences_and_pages_are_independent_on_a_small_window(cx: &mut TestAppConte
 #[gpui::test]
 fn command_comma_and_escape_restore_the_active_page(cx: &mut TestAppContext) {
     cx.update(super::register_menu);
-    let (shell, cx) = cx.add_window_view(Shell::new);
+    let (shell, cx) = setup(cx);
     cx.simulate_resize(size(px(1240.), px(820.)));
     cx.update(|_, cx| cx.set_reduce_motion(true));
     cx.run_until_parked();
+    click(cx, "example");
     click(cx, "prompt-2");
     cx.simulate_keystrokes("cmd-,");
     assert!(cx.debug_bounds("settings-panel").is_some());
@@ -186,7 +200,7 @@ fn command_comma_and_escape_restore_the_active_page(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn settings_ignore_swipes_and_apply_changes_to_only_the_selected_space(cx: &mut TestAppContext) {
-    let (shell, cx) = cx.add_window_view(Shell::new);
+    let (shell, cx) = setup(cx);
     cx.simulate_resize(size(px(720.), px(500.)));
     cx.run_until_parked();
     add_project(cx);
@@ -215,10 +229,11 @@ fn settings_ignore_swipes_and_apply_changes_to_only_the_selected_space(cx: &mut 
 fn two_finger_rotation_owns_the_graph_but_the_sidebar_still_switches_spaces(
     cx: &mut TestAppContext,
 ) {
-    let (shell, cx) = cx.add_window_view(Shell::new);
+    let (shell, cx) = setup(cx);
     cx.simulate_resize(size(px(1320.), px(840.)));
     cx.run_until_parked();
     add_project(cx);
+    click(cx, "graph-preview");
     let orientation = |cx: &VisualTestContext| {
         shell.read_with(cx, |s, cx| {
             assert_eq!(s.active, 1);
@@ -262,7 +277,7 @@ fn two_finger_rotation_owns_the_graph_but_the_sidebar_still_switches_spaces(
 #[gpui::test]
 fn dither_supports_dragging_past_the_edge_and_keyboard_adjustments(cx: &mut TestAppContext) {
     use gpui::MouseButton;
-    let (shell, cx) = cx.add_window_view(Shell::new);
+    let (shell, cx) = setup(cx);
     cx.simulate_resize(size(px(720.), px(500.)));
     cx.run_until_parked();
     click(cx, "settings");
@@ -309,4 +324,80 @@ fn dither_supports_dragging_past_the_edge_and_keyboard_adjustments(cx: &mut Test
     });
     cx.simulate_mouse_up(from, MouseButton::Left, Modifiers::default());
     assert_eq!(percent(cx), 50);
+}
+
+#[gpui::test]
+fn single_clicks_and_navigation_do_not_zoom_the_window(cx: &mut TestAppContext) {
+    use gpui::MouseButton;
+    let (shell, cx) = setup(cx);
+    cx.simulate_resize(size(px(1320.), px(840.)));
+    cx.run_until_parked();
+    click(cx, "example");
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    // GPUI's test window panics on zoom, so exercise the gestures that must skip it.
+    cx.simulate_click(point(px(600.), px(30.)), Modifiers::default());
+    let position = cx.debug_bounds("next").unwrap().center();
+    cx.simulate_event(gpui::MouseDownEvent {
+        button: MouseButton::Left,
+        position,
+        click_count: 2,
+        ..Default::default()
+    });
+    cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::default());
+    assert_eq!(
+        shell.read_with(cx, |s, cx| s.spaces[s.active].example.read(cx).current),
+        1
+    );
+}
+
+#[gpui::test]
+fn drafts_rename_and_archive_follow_the_selected_thread(cx: &mut TestAppContext) {
+    cx.update(super::register_menu);
+    let (shell, cx) = setup(cx);
+    cx.simulate_resize(size(px(720.), px(500.)));
+    cx.update(|_, app| app.set_reduce_motion(true));
+    cx.run_until_parked();
+    let selected = |cx: &VisualTestContext| {
+        shell.read_with(cx, |s, cx| {
+            let space = &s.spaces[s.active];
+            let chat = space.threads[space.selected].read(cx);
+            (
+                space.threads.len(),
+                chat.title().to_owned(),
+                chat.archived(),
+            )
+        })
+    };
+    cx.simulate_input("first line");
+    cx.simulate_keystrokes("shift-enter");
+    cx.simulate_input("second line");
+    assert!(cx.debug_bounds("send").is_some());
+    cx.simulate_keystrokes("cmd-n");
+    assert_eq!(selected(cx).0, 2);
+    click(cx, "thread-1");
+    click(cx, "rename");
+    cx.simulate_input("First change");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(selected(cx), (2, "First change".into(), false));
+    click(cx, "rename");
+    cx.simulate_input("discarded");
+    cx.simulate_keystrokes("escape");
+    assert_eq!(selected(cx).1, "First change");
+    click(cx, "archive");
+    assert!(cx.debug_bounds("composer").is_none());
+    click(cx, "new-thread");
+    assert_eq!(selected(cx), (2, "New thread".into(), false));
+    click(cx, "archived");
+    click(cx, "thread-1");
+    assert!(selected(cx).2);
+    click(cx, "archive");
+    assert!(!selected(cx).2);
+    click(cx, "graph-preview");
+    click(cx, "back");
+    assert!(cx.debug_bounds("composer").is_some());
+    add_project(cx);
+    assert_eq!(selected(cx).0, 1);
+    click(cx, "space-0");
+    assert_eq!(selected(cx), (2, "First change".into(), false));
+    assert!(cx.debug_bounds("composer").is_some());
 }

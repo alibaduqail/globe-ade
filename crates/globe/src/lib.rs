@@ -1,10 +1,14 @@
 //! globe, an app for running and supervising coding agents.
 
 mod accounts;
+mod archive;
+mod chat;
 mod example;
 mod flow;
 mod graph;
+mod history;
 mod index;
+mod live;
 mod shell;
 mod spaces;
 mod theme;
@@ -13,9 +17,20 @@ mod transcript;
 use gpui::{prelude::*, *};
 use shell::Shell;
 
+fn initialize(cx: &mut App) {
+    gpui_component::init(cx);
+    gpui_component::Theme::change(gpui_component::ThemeMode::Dark, None, cx);
+}
+
+fn root(window: &mut Window, cx: &mut Context<gpui_component::Root>) -> gpui_component::Root {
+    let shell = cx.new(|cx| Shell::new(window, cx));
+    gpui_component::Root::new(shell, window, cx)
+}
+
 /// Starts the app and blocks until it quits.
 pub fn run() {
     gpui_platform::application().run(|cx: &mut App| {
+        initialize(cx);
         shell::register_menu(cx);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         let bounds = Bounds::centered(None, size(px(1320.), px(840.)), cx);
@@ -31,7 +46,7 @@ pub fn run() {
                 window_background: WindowBackgroundAppearance::Blurred,
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| Shell::new(window, cx)),
+            |window, cx| cx.new(|cx| root(window, cx)),
         )
         .detach_and_log_err(cx);
         cx.activate(true);

@@ -86,7 +86,7 @@ impl Provider {
         }
     }
 
-    fn program(self) -> Option<PathBuf> {
+    pub(crate) fn program(self) -> Option<PathBuf> {
         let name = match self {
             Self::Claude => "claude",
             Self::Codex => "codex",

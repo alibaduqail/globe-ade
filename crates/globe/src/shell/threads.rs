@@ -1,0 +1,175 @@
+use super::{Page, Shell};
+use crate::{
+    chat::{Changed, Chat},
+    history::Record,
+};
+use gpui::{prelude::*, *};
+
+impl Shell {
+    pub(super) fn chat(
+        &self,
+        record: Record,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<Chat> {
+        let archive = self.worker.as_ref().map(|w| w.archive.clone());
+        let chat = cx.new(|cx| Chat::new(record, archive, window, cx));
+        cx.subscribe(&chat, |_, _, _: &Changed, cx| cx.notify())
+            .detach();
+        chat
+    }
+
+    pub(super) fn load_threads(&self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(worker) = &self.worker else { return };
+        let space = &self.spaces[index];
+        let graph = space.graph.downgrade();
+        let reply = worker.archive.load(space.project.root.clone());
+        cx.spawn_in(window, async move |this, cx| {
+            let result = reply.recv().await;
+            let _ = cx.update(|window, cx| {
+                this.update(cx, |shell, cx| {
+                    // Space indices can change while the file queue is busy.
+                    let Some(i) = shell
+                        .spaces
+                        .iter()
+                        .position(|space| space.graph.downgrade() == graph)
+                    else {
+                        return;
+                    };
+                    let Ok(Ok(records)) = result else {
+                        shell.error = Some("Couldn’t load threads");
+                        cx.notify();
+                        return;
+                    };
+                    if records.is_empty() {
+                        return;
+                    }
+                    let newest = records.iter().position(|r| !r.archived);
+                    let chats = records
+                        .into_iter()
+                        .map(|record| shell.chat(record, window, cx))
+                        .collect::<Vec<_>>();
+                    let space = &mut shell.spaces[i];
+                    if let Some(newest) = newest
+                        && space.threads.len() == 1
+                        && space.threads[0].read(cx).blank(cx)
+                    {
+                        space.threads = chats;
+                        space.selected = newest;
+                        if i == shell.active && space.page == Page::Chat {
+                            shell.focus_page(window, cx);
+                        }
+                    } else {
+                        space.threads.extend(chats);
+                    }
+                    cx.notify();
+                })
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn select_thread(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let space = &mut self.spaces[self.active];
+        if index >= space.threads.len() {
+            return;
+        }
+        space.selected = index;
+        self.show(Page::Chat, window, cx);
+    }
+
+    pub(super) fn new_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let space = &self.spaces[self.active];
+        if let Some(i) = space.threads.iter().position(|t| t.read(cx).blank(cx)) {
+            self.select_thread(i, window, cx);
+            return;
+        }
+        let chat = self.chat(Record::new(space.project.root.clone()), window, cx);
+        self.spaces[self.active].threads.insert(0, chat);
+        self.select_thread(0, window, cx);
+    }
+
+    pub(super) fn thread_list(&self, index: usize, cx: &mut Context<Self>) -> Div {
+        let space = &self.spaces[index];
+        let mut list = div().flex().flex_col().gap(px(3.)).pb(px(10.));
+        let archived = space
+            .threads
+            .iter()
+            .filter(|t| t.read(cx).archived())
+            .count();
+        for hidden in [false, true] {
+            if hidden {
+                if archived == 0 {
+                    break;
+                }
+                list = list.child(
+                    div()
+                        .id("archived")
+                        .debug_selector(|| "archived".into())
+                        .text_color(rgba(0xffffffba))
+                        .text_size(px(12.))
+                        .px(px(10.))
+                        .py(px(5.))
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(white()))
+                        .child(format!(
+                            "{}  Archived ({archived})",
+                            if space.show_archived { "⌄" } else { "›" }
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let space = &mut this.spaces[this.active];
+                            space.show_archived = !space.show_archived;
+                            cx.notify();
+                        })),
+                );
+                if !space.show_archived {
+                    break;
+                }
+            }
+            for (i, thread) in space.threads.iter().enumerate() {
+                let chat = thread.read(cx);
+                if chat.archived() != hidden {
+                    continue;
+                }
+                let (label, color) = chat.badge();
+                list = list.child(
+                    div()
+                        .id(("thread", i))
+                        .debug_selector(move || format!("thread-{i}"))
+                        .h(px(35.))
+                        .px(px(10.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .rounded(px(9.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(0xffffff19)))
+                        .when(space.page == Page::Chat && space.selected == i, |s| {
+                            s.bg(rgba(0xffffff26))
+                        })
+                        .child(div().size(px(7.)).rounded_full().bg(rgb(color)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(chat.title().to_owned()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgba(0xffffffcb))
+                                .child(label),
+                        )
+                        .on_click(cx.listener(move |this, _, w, cx| this.select_thread(i, w, cx))),
+                );
+            }
+        }
+        list
+    }
+}

@@ -43,7 +43,15 @@ pub(super) fn button(id: impl Into<ElementId>, name: &'static str) -> Stateful<D
 impl Shell {
     pub(super) fn focus_page(&self, window: &mut Window, cx: &mut Context<Self>) {
         let space = &self.spaces[self.active];
-        if self.panel.is_none() && space.page == Page::Example {
+        if self.panel.is_none()
+            && space.page == Page::Chat
+            && !space.threads[space.selected].read(cx).archived()
+        {
+            space.threads[space.selected]
+                .read(cx)
+                .draft_focus(cx)
+                .focus(window, cx);
+        } else if self.panel.is_none() && space.page == Page::Example {
             cx.focus_view(&space.example, window);
         } else {
             window.focus(&self.focus, cx);
@@ -89,7 +97,7 @@ impl Shell {
             .flex()
             .flex_col()
             .px(px(14.))
-            .pt(px(51.))
+            .pt(super::SIDEBAR_TOP)
             .pb(px(18.))
             .gap(px(4.))
             .child(

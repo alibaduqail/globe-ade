@@ -1,0 +1,282 @@
+use super::Chat;
+use gpui::{prelude::*, *};
+use gpui_component::input::{Input, Textarea};
+
+pub(super) fn button(name: &'static str, title: &'static str) -> Stateful<Div> {
+    div()
+        .id(name)
+        .debug_selector(move || name.into())
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .h(px(29.))
+        .px(px(11.))
+        .rounded(px(8.))
+        .text_size(px(13.))
+        .cursor_pointer()
+        .text_color(rgb(0xdddce5))
+        .bg(rgba(0xffffff0c))
+        .hover(|s| s.opacity(0.8))
+        .child(title)
+}
+
+impl Chat {
+    fn header(&self, cx: &mut Context<Self>) -> Div {
+        let bar = div()
+            .h(px(53.))
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(rgba(0xffffff13))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .pl(px(21.))
+            .pr(px(14.))
+            .text_size(px(13.));
+        if let Some(input) = &self.rename {
+            return bar
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
+                    if event.keystroke.key == "escape" {
+                        this.finish_rename(false, w, cx);
+                    }
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(input).aria_label("Thread name")),
+                )
+                .child(
+                    button("rename-cancel", "Cancel")
+                        .on_click(cx.listener(|this, _, w, cx| this.finish_rename(false, w, cx))),
+                )
+                .child(
+                    button("rename-save", "Save")
+                        .on_click(cx.listener(|this, _, w, cx| this.finish_rename(true, w, cx))),
+                );
+        }
+        let project = self
+            .record
+            .project
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        bar.on_mouse_down(MouseButton::Left, |e, w, _| {
+            if e.click_count == 2 {
+                w.zoom_window()
+            }
+        })
+        .child(
+            div()
+                .truncate()
+                .max_w(relative(0.23))
+                .text_color(rgb(0xaaa7b7))
+                .child(project),
+        )
+        .child(div().text_color(rgb(0x888593)).child("/"))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(self.record.title.clone()),
+        )
+        .child(
+            button("rename", "Rename")
+                .on_click(cx.listener(|this, _, w, cx| this.start_rename(w, cx))),
+        )
+        .when(!self.busy(), |s| {
+            s.child(
+                button(
+                    "archive",
+                    if self.archived() {
+                        "Restore"
+                    } else {
+                        "Archive"
+                    },
+                )
+                .on_click(cx.listener(|this, _, w, cx| this.toggle_archive(w, cx))),
+            )
+        })
+    }
+
+    fn welcome(&self) -> Div {
+        div()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(10.))
+            .child(
+                div()
+                    .text_color(rgb(0xb6abdf))
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child("Claude Code"),
+            )
+            .child(
+                div()
+                    .text_size(px(28.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("What are we working on?"),
+            )
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(rgb(0xaaa7b7))
+                    .child("Claude can read and change files directly in this folder."),
+            )
+            .child(
+                div()
+                    .truncate()
+                    .text_size(px(12.))
+                    .text_color(rgb(0xaaa7b7))
+                    .child(self.record.project.display().to_string()),
+            )
+    }
+
+    fn composer(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let busy = self.busy();
+        let (state, color) = self.badge();
+        let action = if busy {
+            button("stop", if self.stopping { "Stopping…" } else { "Stop" })
+                .bg(rgb(0x6e3e46))
+                .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
+        } else {
+            button("send", "Send  ↑")
+                .bg(rgb(0xd5cafc))
+                .text_color(rgb(0x231b34))
+                .font_weight(FontWeight::SEMIBOLD)
+                .on_click(cx.listener(|this, _, w, cx| this.submit(w, cx)))
+        };
+        div()
+            .debug_selector(|| "composer".into())
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .border_1()
+            .border_color(rgba(0xffffff22))
+            .rounded(px(16.))
+            .bg(rgb(0x26262c))
+            .px(px(14.))
+            .py(px(12.))
+            .gap(px(9.))
+            .child(
+                Textarea::new(&self.draft)
+                    .appearance(false)
+                    .bordered(false)
+                    .aria_label("Message Claude Code")
+                    .w_full()
+                    .text_size(px(15.)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(9.))
+                    .text_size(px(12.))
+                    .child(div().text_color(rgb(0xd2d0dc)).child("Claude Code"))
+                    .when(busy, |s| s.child(div().text_color(rgb(color)).child(state)))
+                    .child(div().flex_1())
+                    .when(window.viewport_size().width > px(820.) && !busy, |s| {
+                        s.child(
+                            div()
+                                .text_color(rgb(0xaaa7b7))
+                                .child("Shift + Enter for a new line"),
+                        )
+                    })
+                    .child(action),
+            )
+    }
+}
+
+impl Render for Chat {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let empty = self.record.session.turns().is_empty();
+        if self.needs_sync && !empty {
+            self.live
+                .update(cx, |live, cx| live.sync(&self.record.session, cx));
+            self.needs_sync = false;
+        }
+        let inset = if window.viewport_size().width < px(900.) {
+            px(14.)
+        } else {
+            px(30.)
+        };
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .max_w(px(900.))
+            .px(inset)
+            .pb(inset)
+            .gap(px(10.));
+        body = if empty {
+            body.child(self.welcome())
+        } else {
+            body.child(div().flex_1().min_h_0().child(self.live.clone()))
+        };
+        if let Some(error) = &self.error {
+            body = body.child(
+                div()
+                    .id("error")
+                    .max_h(px(65.))
+                    .overflow_y_scroll()
+                    .text_size(px(13.))
+                    .text_color(rgb(0xffafa8))
+                    .child(error.clone()),
+            );
+        }
+        if self.save_error {
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .text_size(px(13.))
+                    .text_color(rgb(0xffafa8))
+                    .child("Couldn’t save thread.")
+                    .child(
+                        button("retry", "Retry")
+                            .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
+                    ),
+            );
+        }
+        if self.archived() {
+            body = body.child(
+                div()
+                    .text_center()
+                    .text_color(rgb(0xbab6ca))
+                    .text_size(px(13.))
+                    .child("Archived · Restore this thread to continue."),
+            );
+        } else {
+            if let Some(request) = self.request_panel(window, cx) {
+                body = body.child(request);
+            }
+            body = body.child(self.composer(window, cx));
+        }
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(self.header(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .flex_1()
+                    .min_h_0()
+                    .child(body),
+            )
+    }
+}

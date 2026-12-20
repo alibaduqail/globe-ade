@@ -117,11 +117,51 @@ fn real_claude_approval_and_resume(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn shutdown_saves_the_sent_prompt_before_the_next_ui_batch(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let project = tempfile::tempdir().unwrap();
+    let program = project.path().join("replay");
+    fs::write(
+        &program,
+        "#!/bin/sh\nset -e\nread -r line\n: > received\nread -r line\n",
+    )
+    .unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut worker = Worker::start(project.path().into());
+    let (chat, view) = open(cx, Record::new(project.path().into()), &worker);
+    chat.update(view, |chat, _| chat.executable = Some(program));
+    view.simulate_input("test prompt");
+    view.update(|w, cx| chat.update(cx, |chat, cx| chat.submit(w, cx)));
+
+    // Wait for the child without letting GPUI process the acknowledgement.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !project.path().join("received").exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the child never received the prompt"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    chat.update(view, |chat, _| chat.shutdown());
+    worker.finish();
+    let saved = History::new(project.path().into())
+        .load(project.path())
+        .unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].title, "test prompt");
+    let turns = saved[0].session.turns();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].prompt.as_deref(), Some("test prompt"));
+}
+
+#[gpui::test]
 fn failed_launch_keeps_multiline_draft_and_allows_retry(cx: &mut TestAppContext) {
     cx.update(crate::initialize);
     cx.executor().allow_parking();
     let dir = tempfile::tempdir().unwrap();
-    let worker = Worker::start(dir.path().into());
+    let mut worker = Worker::start(dir.path().into());
     let (chat, cx) = open(cx, Record::new(dir.path().to_owned()), &worker);
     chat.update(cx, |chat, _| {
         chat.executable = Some(dir.path().join("missing"))
@@ -137,6 +177,41 @@ fn failed_launch_keeps_multiline_draft_and_allows_retry(cx: &mut TestAppContext)
         assert!(chat.record.session.turns().is_empty());
     });
     assert!(cx.debug_bounds("send").is_some());
+    chat.update(cx, |chat, _| chat.shutdown());
+    worker.finish();
+    assert!(
+        History::new(dir.path().into())
+            .load(dir.path())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+impl Chat {
+    pub(crate) fn receive_partial_reply(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        use globe_core::{
+            runtime::Update,
+            session::{BlockId, BlockKind, Command, Event},
+        };
+        let block: BlockId = serde_json::from_str("1").unwrap();
+        for event in [
+            Event::Sent(Command::Prompt("What happened?".into())),
+            Event::BlockStarted {
+                block,
+                kind: BlockKind::Text,
+            },
+            Event::BlockDelta {
+                block,
+                text: "So far".into(),
+            },
+        ] {
+            self.receive(std::iter::once(Update::Event(event)), window, cx);
+        }
+    }
 }
 
 // Replay the real exchanges through the controls. Capture the command the

@@ -1,5 +1,9 @@
 // A glob import would bring in `gpui::test` and make `#[gpui::test]` expand into itself.
 use super::{CARD_INSET, SIDEBAR_WIDTH, Shell};
+use crate::{
+    archive::Worker,
+    history::{History, Record},
+};
 use gpui::{Entity, TestAppContext, px, size};
 
 fn setup(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
@@ -400,4 +404,79 @@ fn drafts_rename_and_archive_follow_the_selected_thread(cx: &mut TestAppContext)
     click(cx, "space-0");
     assert_eq!(selected(cx), (2, "First change".into(), false));
     assert!(cx.debug_bounds("composer").is_some());
+}
+
+#[gpui::test]
+fn quitting_saves_the_partial_reply(cx: &mut TestAppContext) {
+    check_partial_reply(cx, false);
+}
+
+#[gpui::test]
+fn closing_the_window_saves_the_partial_reply(cx: &mut TestAppContext) {
+    check_partial_reply(cx, true);
+}
+
+fn check_partial_reply(cx: &mut TestAppContext, close_window: bool) {
+    use globe_core::session::ItemContent;
+    cx.executor().allow_parking();
+    let storage = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let path = project.path().canonicalize().unwrap();
+    let (shell, view) = setup(cx);
+    view.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.worker = Some(Worker::start(storage.path().into()));
+            s.open_folders(vec![path.clone()], w, cx);
+            s.spaces[s.active].threads[0].update(cx, |chat, cx| chat.receive_partial_reply(w, cx));
+        });
+    });
+    drop(shell);
+    view.run_until_parked();
+    if close_window {
+        view.update(|w, _| w.remove_window());
+        view.run_until_parked();
+    }
+    cx.quit();
+    let records = History::new(storage.path().into()).load(&path).unwrap();
+    assert_eq!(records.len(), 1);
+    let items = &records[0].session.turns()[0].items;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].content, ItemContent::Text("So far".into()));
+}
+
+#[gpui::test]
+fn loading_history_respects_a_new_thread_selection(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let storage = tempfile::tempdir().unwrap();
+    let automatic = tempfile::tempdir().unwrap();
+    let explicit = tempfile::tempdir().unwrap();
+    let paths = [automatic.path(), explicit.path()].map(|p| p.canonicalize().unwrap());
+    let history = History::new(storage.path().into());
+    for path in &paths {
+        let mut saved = Record::new(path.clone());
+        saved.title = "Previous conversation".into();
+        history.save(&saved).unwrap();
+    }
+    let (shell, view) = setup(cx);
+    view.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.worker = Some(Worker::start(storage.path().into()));
+            s.open_folders(paths.into(), w, cx);
+            s.new_thread(w, cx);
+            // Finish the queued reads before GPUI handles their results.
+            s.worker.as_mut().unwrap().finish();
+        });
+    });
+    view.run_until_parked();
+    shell.read_with(view, |s, cx| {
+        let restored = &s.spaces[1];
+        assert_eq!(
+            restored.threads[restored.selected].read(cx).title(),
+            "Previous conversation"
+        );
+        let space = &s.spaces[s.active];
+        assert_eq!(space.threads.len(), 2);
+        assert!(space.threads[space.selected].read(cx).blank(cx));
+        assert_eq!(space.threads[1].read(cx).title(), "Previous conversation");
+    });
 }

@@ -4,7 +4,15 @@
 
 An app for running and supervising coding agents. Native on macOS, written in Rust with [GPUI](https://github.com/zed-industries/gpui).
 
-Globe runs Claude Code in the selected project folder. Check the folder path before sending a prompt. Threads in the same project share the same files, including uncommitted edits.
+New Git threads run in separate worktrees. Older conversations and folders without Git still use the original files. Check the folder and branch before sending a prompt.
+
+## Git worktrees
+
+**New thread** proposes a branch based on the current commit. Send a prompt to create the worktree, or choose **Set up…** to name the branch and pick a different local base. Uncommitted edits stay in your original folder. A worktree separates edits but does not restrict what an agent can access.
+
+When the agent is idle, choose **Changes** to review diffs, stage files and commit. **Discard…** restores a tracked edit from the index. **Push…** publishes the thread branch to `origin`. **Merge…** brings the reviewed commit into the original checkout when both folders are clean and the base branch is checked out. Globe asks for confirmation before discarding, pushing or merging.
+
+Use **Finder** to locate the checkout. Archiving preserves it under `~/Library/Application Support/Globe ADE/worktrees/`. The project graph follows the selected thread.
 
 ## Claude Code threads
 

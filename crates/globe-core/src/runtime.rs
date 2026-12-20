@@ -4,11 +4,13 @@
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::env;
+use std::future::poll_fn;
 use std::io::{self, Error, ErrorKind};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command as Process, Stdio};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -322,6 +324,7 @@ async fn drive(
 enum Ready {
     Command(Command),
     Line(usize),
+    Exit,
 }
 
 async fn exchange(
@@ -341,7 +344,7 @@ async fn exchange(
     emit(output, Event::ProcessStarted).await?;
 
     let mut line = Vec::new();
-    let mut answer = None;
+    let mut pending = None;
     let mut backlog = 0;
     loop {
         // Even an uninterrupted stream of ready lines must yield to the process check.
@@ -352,28 +355,34 @@ async fn exchange(
             let n = reader.read_until(b'\n', &mut line).await?;
             backlog -= n as u64;
             Ready::Line(n)
-        } else if let Some(command) = answer.take() {
-            Ready::Command(command)
+        } else if let Some(action) = pending.take() {
+            action
         } else {
-            // read_until appends to line. Keep a partial line across commands.
-            let mut reader = (&mut stdout).take(available);
-            let command = async {
+            // The supervisor resumes this future after reaping the child. Check
+            // for that even if the current read is still waiting for a newline.
+            let exit = poll_fn(|_| {
                 if exited.get() {
-                    return std::future::pending().await;
+                    Poll::Ready(Ok(Ready::Exit))
+                } else {
+                    Poll::Pending
                 }
+            });
+            let command = async {
                 input
                     .recv()
                     .await
                     .map(Ready::Command)
                     .map_err(|_| ErrorKind::BrokenPipe.into())
             };
+            // read_until appends to line. Keep a partial line across commands.
+            let mut reader = (&mut stdout).take(available);
             let read = async { reader.read_until(b'\n', &mut line).await.map(Ready::Line) };
-            let ready = command.or(read).await?;
-            if let Ready::Command(command @ Command::Answer { .. }) = ready {
-                // A withdrawal may already be in the reader or kernel pipe. Only
-                // drain this snapshot so a busy writer cannot postpone commands.
+            let ready = exit.or(command).or(read).await?;
+            if matches!(ready, Ready::Command(Command::Answer { .. }) | Ready::Exit) {
+                // A withdrawal or final result may already be in the reader or
+                // kernel pipe. Don't wait for future writes or inherited handles.
                 backlog = stdout.buffer().len() as u64 + ioctl_fionread(stdout.get_ref())?;
-                answer = Some(command);
+                pending = Some(ready);
                 continue;
             }
             ready
@@ -406,15 +415,11 @@ async fn exchange(
                 emit(output, Event::Sent(command)).await?;
                 continue;
             }
-            Ready::Line(0) if line.is_empty() => return Ok(()),
-            Ready::Line(_) => {}
-        }
-        if line.len() as u64 >= LINE_LIMIT {
-            return Err(Error::other("The CLI exceeded the 16 MiB message limit."));
-        }
-        if matches!(ready, Ready::Line(n) if n > 0) && !line.ends_with(b"\n") {
-            // A snapshot may end partway through the next message.
-            continue;
+            Ready::Line(_) if line.len() as u64 >= LINE_LIMIT => {
+                return Err(Error::other("The CLI exceeded the 16 MiB message limit."));
+            }
+            Ready::Line(1..) if !line.ends_with(b"\n") => continue,
+            Ready::Line(_) | Ready::Exit => {}
         }
         let text = std::str::from_utf8(&line).map_err(Error::other)?.trim();
         let events = if text.is_empty() {
@@ -442,6 +447,9 @@ async fn exchange(
                 _ => {}
             }
             emit(output, event).await?;
+        }
+        if matches!(ready, Ready::Exit | Ready::Line(0)) {
+            return Ok(());
         }
     }
 }

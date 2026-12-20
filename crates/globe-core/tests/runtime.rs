@@ -161,6 +161,16 @@ fn stop_terminates_an_unresponsive_cli() {
     assert_eq!(event(&updates), Event::ProcessExited { code: None });
 }
 
+// Enough updates to leave subsequent messages waiting in stdout.
+const BURST: &str = "i=0\nwhile [ $i -lt 1100 ]; do echo '{}'; i=$((i+1)); done\n";
+
+fn expect_burst(updates: &Receiver<Update>) {
+    for _ in 0..1100 {
+        assert!(matches!(event(updates), Event::Unrecognized { .. }));
+    }
+}
+
+#[track_caller]
 fn wait_until(seconds: u64, ready: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(seconds);
     while !ready() {
@@ -170,6 +180,12 @@ fn wait_until(seconds: u64, ready: impl Fn() -> bool) {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+fn wait_for_reap(dir: &Path, seconds: u64) {
+    let pid = fs::read_to_string(dir.join("pid")).expect("read test process ID");
+    let pid = Pid::from_raw(pid.trim().parse().expect("numeric ID")).expect("valid process ID");
+    wait_until(seconds, || test_kill_process(pid).is_err());
 }
 
 #[test]
@@ -187,13 +203,25 @@ fn stop_reaps_the_cli_while_the_update_queue_is_full() {
     assert_eq!(event(&updates), Event::Sent(prompt));
     assert_eq!(event(&updates), Event::Sent(Command::Interrupt));
     wait_until(3, || updates.is_full());
-    let pid = fs::read_to_string(dir.path().join("pid")).unwrap();
-    let pid = Pid::from_raw(pid.trim().parse().unwrap()).unwrap();
-    wait_until(7, || test_kill_process(pid).is_err());
+    wait_for_reap(dir.path(), 7);
     while let Update::Event(event) = next(&updates) {
         assert!(matches!(event, Event::Unrecognized { .. }));
     }
     assert_eq!(event(&updates), Event::ProcessExited { code: None });
+}
+
+#[test]
+fn stop_can_be_queued_after_the_consumer_has_already_paused() {
+    let dir = tempdir().unwrap();
+    let program = executable(
+        dir.path(),
+        "echo $$ > pid\nread -r prompt\nwhile :; do echo '{}'; done",
+    );
+    let (runtime, updates) = start(program, dir.path().into(), &Session::new());
+    runtime.send(Command::Prompt("hello".into())).unwrap();
+    wait_until(3, || updates.is_full());
+    runtime.send(Command::Interrupt).unwrap();
+    wait_for_reap(dir.path(), 7);
 }
 
 #[test]
@@ -205,20 +233,20 @@ fn a_descendant_writing_to_stdout_cannot_hide_the_exit_or_final_result() {
     let program = executable(
         dir.path(),
         &format!(
-            "(while :; do echo; sleep 0.05; done) &\necho $! > pid\nprintf '%s\\n' '{result}'\nexit 17"
+            "{BURST}printf '%s\\n' '{result}'\n(while :; do echo; sleep 0.05; done) &\necho $! > pid\ntouch done\nexit 17"
         ),
     );
     let (_runtime, updates) = start(program, dir.path().into(), &Session::new());
     assert_eq!(event(&updates), Event::ProcessStarted);
+    wait_until(3, || updates.is_full() && dir.path().join("done").exists());
+    wait_for_reap(dir.path(), 3);
+    expect_burst(&updates);
     assert_eq!(
         event(&updates),
         Event::TurnFinished {
             outcome: Outcome::Completed
         }
     );
-    let pid = fs::read_to_string(dir.path().join("pid")).unwrap();
-    let pid = Pid::from_raw(pid.trim().parse().unwrap()).unwrap();
-    wait_until(3, || test_kill_process(pid).is_err());
     assert!(matches!(next(&updates), Update::Error(message) if message.contains("code 17")));
     assert_eq!(event(&updates), Event::ProcessExited { code: Some(17) });
 }
@@ -263,7 +291,7 @@ fn a_click_after_a_withdrawal_never_reaches_the_child() {
                 decoder.decode(claude::parse(&line).unwrap()).as_slice()
         {
             if matches!(event, Event::RequestWithdrawn { .. }) {
-                script.push_str("i=0\nwhile [ $i -lt 1100 ]; do echo '{}'; i=$((i+1)); done\n");
+                script.push_str(BURST);
             }
             let escaped = line.replace('\'', "'\\''");
             script.push_str(&format!("printf '%s\\n' '{escaped}'\n"));
@@ -290,9 +318,7 @@ fn a_click_after_a_withdrawal_never_reaches_the_child() {
         updates.is_full() && dir.path().join("withdrawn").exists()
     });
     runtime.send(answer.clone()).unwrap();
-    for _ in 0..1100 {
-        assert!(matches!(event(&updates), Event::Unrecognized { .. }));
-    }
+    expect_burst(&updates);
     assert_eq!(event(&updates), Event::RequestWithdrawn { request });
     runtime.send(answer).unwrap();
     let prompt = Command::Prompt("a new\nmultiline prompt".into());

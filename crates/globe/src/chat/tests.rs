@@ -202,6 +202,9 @@ fn request_buttons_send_the_displayed_decision(cx: &mut TestAppContext) {
         let panel = view.debug_bounds("request").unwrap();
         assert!(panel.bottom() <= view.debug_bounds("composer").unwrap().top());
         assert!(view.debug_bounds("stop").unwrap().bottom() <= px(484.));
+        if matches!(button, "allow" | "deny") {
+            release_over_replacement(&chat, view, button);
+        }
         if button == "question" {
             click(view, "allow");
             assert!(view.debug_bounds("request").is_some());
@@ -231,4 +234,39 @@ fn request_buttons_send_the_displayed_decision(cx: &mut TestAppContext) {
             if button == "stop" { "Stopped" } else { "Done" }
         );
     }
+}
+
+// Put an earlier request under the pointer, then restore the recorded one
+// between press and release. Only the next, complete click may answer it.
+fn release_over_replacement(
+    chat: &Entity<Chat>,
+    view: &mut VisualTestContext,
+    button: &'static str,
+) {
+    use globe_core::session::{Event, RequestId};
+    use gpui::MouseButton;
+
+    let replace = |view: &mut VisualTestContext, request| {
+        chat.update(view, |chat, cx| {
+            let session = &mut chat.record.session;
+            let old = session.requests()[0].clone();
+            session.apply(Event::RequestWithdrawn { request: old.id });
+            session.apply(Event::RequestOpened {
+                request,
+                call: old.call,
+                ask: old.ask,
+            });
+            cx.notify();
+        });
+        view.run_until_parked();
+    };
+
+    let recorded = chat.read_with(view, |chat, _| chat.request_id().unwrap());
+    replace(view, RequestId::new("earlier"));
+    let pressed = view.debug_bounds(button).unwrap().center();
+    view.simulate_mouse_down(pressed, MouseButton::Left, Modifiers::default());
+    replace(view, recorded);
+    assert_eq!(pressed, view.debug_bounds(button).unwrap().center());
+    view.simulate_mouse_up(pressed, MouseButton::Left, Modifiers::default());
+    assert!(view.debug_bounds("request").is_some());
 }

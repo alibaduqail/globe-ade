@@ -1,6 +1,14 @@
 //! globe, an app for running and supervising coding agents.
 
+mod accounts;
+mod example;
+mod flow;
+mod graph;
+mod index;
 mod shell;
+mod spaces;
+mod theme;
+mod transcript;
 
 use gpui::{prelude::*, *};
 use shell::Shell;
@@ -8,6 +16,7 @@ use shell::Shell;
 /// Starts the app and blocks until it quits.
 pub fn run() {
     gpui_platform::application().run(|cx: &mut App| {
+        shell::register_menu(cx);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         let bounds = Bounds::centered(None, size(px(1320.), px(840.)), cx);
         cx.open_window(
@@ -22,7 +31,7 @@ pub fn run() {
                 window_background: WindowBackgroundAppearance::Blurred,
                 ..Default::default()
             },
-            |_, cx| cx.new(|_| Shell),
+            |window, cx| cx.new(|cx| Shell::new(window, cx)),
         )
         .detach_and_log_err(cx);
         cx.activate(true);

@@ -1,0 +1,312 @@
+// A glob import would bring in `gpui::test` and make `#[gpui::test]` expand into itself.
+use super::{CARD_INSET, SIDEBAR_WIDTH, Shell};
+use gpui::{TestAppContext, px, size};
+
+#[gpui::test]
+fn the_card_takes_the_width_the_sidebar_leaves(cx: &mut TestAppContext) {
+    let (_, cx) = cx.add_window_view(Shell::new);
+
+    for width in [720., 1320.] {
+        cx.simulate_resize(size(px(width), px(600.)));
+        cx.run_until_parked();
+
+        let sidebar = cx.debug_bounds("sidebar").unwrap();
+        let card = cx.debug_bounds("card").unwrap();
+        assert_eq!(sidebar.left(), px(0.));
+        assert_eq!(sidebar.size.width, SIDEBAR_WIDTH);
+        assert_eq!(card.left(), sidebar.right());
+        assert_eq!(card.right(), px(width) - CARD_INSET);
+        assert_eq!(card.size.height, px(600.) - CARD_INSET * 2.);
+    }
+}
+
+#[gpui::test]
+fn example_and_prompt_navigation(cx: &mut TestAppContext) {
+    let (shell, cx) = cx.add_window_view(Shell::new);
+    cx.simulate_resize(size(px(1320.), px(840.)));
+    cx.run_until_parked();
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    for (button, expected) in [("prompt-2", 2), ("previous", 1), ("next", 2)] {
+        let position = cx.debug_bounds(button).unwrap().center();
+        cx.simulate_click(position, gpui::Modifiers::default());
+        assert_eq!(
+            shell.read_with(cx, |s, cx| s.spaces[s.active].example.read(cx).current),
+            expected
+        );
+    }
+    for (button, is_open) in [("close-example", false), ("example", true)] {
+        let position = cx.debug_bounds(button).unwrap().center();
+        cx.simulate_click(position, gpui::Modifiers::default());
+        assert_eq!(cx.debug_bounds("transcript").is_some(), is_open);
+    }
+}
+use crate::theme::{Grain, Hue};
+use gpui::{Modifiers, ScrollDelta, ScrollEvent, TouchPhase, VisualTestContext, point};
+use std::{path::PathBuf, time::Duration};
+
+fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    let p = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("missing {selector}"))
+        .center();
+    cx.simulate_click(p, Modifiers::default());
+}
+
+fn swipe(cx: &mut VisualTestContext, x: f32, y: f32, phase: TouchPhase) {
+    let position = cx
+        .debug_bounds("card")
+        .or_else(|| cx.debug_bounds("settings-panel"))
+        .unwrap()
+        .center();
+    cx.simulate_mouse_move(position, None, Modifiers::default());
+    cx.simulate_event(ScrollEvent {
+        position,
+        delta: ScrollDelta::Pixels(point(px(x), px(y))),
+        touch_phase: phase,
+        ..Default::default()
+    });
+}
+
+fn finish_slide(cx: &mut VisualTestContext) {
+    cx.executor().advance_clock(Duration::from_millis(380));
+    cx.update(|w, cx| w.simulate_next_frame(cx));
+    cx.run_until_parked();
+}
+
+fn add_project(cx: &mut VisualTestContext) {
+    click(cx, "open-folder");
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|options| {
+        assert!(options.directories && !options.files);
+        Some(vec![PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")])
+    });
+    cx.run_until_parked();
+    finish_slide(cx);
+}
+
+#[gpui::test]
+fn swiping_changes_space_but_vertical_flow_keeps_its_place(cx: &mut TestAppContext) {
+    let (shell, cx) = cx.add_window_view(Shell::new);
+    cx.simulate_resize(size(px(1320.), px(840.)));
+    cx.run_until_parked();
+    add_project(cx);
+    assert_eq!(shell.read_with(cx, |s, _| s.active), 1);
+    assert!(cx.debug_bounds("back").is_some());
+    cx.simulate_event(ScrollEvent {
+        position: point(px(100.), px(390.)),
+        delta: ScrollDelta::Pixels(point(px(110.), px(-1.))),
+        touch_phase: TouchPhase::Started,
+        ..Default::default()
+    });
+    finish_slide(cx);
+    assert_eq!(shell.read_with(cx, |s, _| s.active), 0);
+    // A diagonal gesture that began vertically stays in the transcript.
+    swipe(cx, -3., -900., TouchPhase::Started);
+    swipe(cx, -120., -2., TouchPhase::Moved);
+    assert_eq!(
+        shell.read_with(cx, |s, cx| (s.active, s.spaces[0].example.read(cx).current)),
+        (0, 1)
+    );
+    swipe(cx, -40., -1., TouchPhase::Started);
+    swipe(cx, -60., -2., TouchPhase::Moved);
+    swipe(cx, -400., 0., TouchPhase::Moved);
+    finish_slide(cx);
+    assert_eq!(shell.read_with(cx, |s, _| s.active), 1);
+    click(cx, "space-0");
+    finish_slide(cx);
+    assert_eq!(
+        shell.read_with(cx, |s, cx| (s.active, s.spaces[0].example.read(cx).current)),
+        (0, 1)
+    );
+}
+
+#[gpui::test]
+fn preferences_and_pages_are_independent_on_a_small_window(cx: &mut TestAppContext) {
+    let (shell, cx) = cx.add_window_view(Shell::new);
+    cx.simulate_resize(size(px(720.), px(500.)));
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    cx.run_until_parked();
+    let original = shell.read_with(cx, |s, _| s.spaces[0].project.theme);
+    click(cx, "graph-preview");
+    assert!(cx.debug_bounds("back").is_some());
+    let graph_control = cx.debug_bounds("graph-preview").unwrap();
+    let project = cx.debug_bounds("space-0").unwrap();
+    assert!(graph_control.size.height >= px(33.));
+    assert!(graph_control.bottom() <= project.top());
+    click(cx, "back");
+    assert!(cx.debug_bounds("transcript").is_some());
+    add_project(cx);
+    add_project(cx);
+    click(cx, "settings");
+    click(cx, "Top-2");
+    click(cx, "Bottom-3");
+    click(cx, "dither");
+    cx.simulate_keystrokes("end");
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.spaces.len(), 2);
+        assert!(s.slide.is_none());
+        let theme = s.spaces[1].project.theme;
+        assert_eq!(
+            (theme.top, theme.bottom, theme.grain),
+            (Hue::Honey, Hue::Moss, Grain::new(100))
+        );
+        assert_eq!(s.spaces[0].project.theme, original);
+    });
+    click(cx, "spaces");
+    click(cx, "remove");
+    click(cx, "done");
+    assert_eq!(shell.read_with(cx, |s, _| s.spaces.len()), 1);
+    assert!(cx.debug_bounds("transcript").is_some());
+}
+
+#[gpui::test]
+fn command_comma_and_escape_restore_the_active_page(cx: &mut TestAppContext) {
+    cx.update(super::register_menu);
+    let (shell, cx) = cx.add_window_view(Shell::new);
+    cx.simulate_resize(size(px(1240.), px(820.)));
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    cx.run_until_parked();
+    click(cx, "prompt-2");
+    cx.simulate_keystrokes("cmd-,");
+    assert!(cx.debug_bounds("settings-panel").is_some());
+    click(cx, "subscriptions");
+    assert!(cx.debug_bounds("accounts").is_some());
+    cx.simulate_keystrokes("escape");
+    assert!(cx.debug_bounds("transcript").is_some());
+    assert_eq!(
+        shell.read_with(cx, |shell, cx| shell.spaces[0].example.read(cx).current),
+        2
+    );
+    click(cx, "graph-preview");
+    cx.simulate_keystrokes("cmd-,");
+    assert!(cx.debug_bounds("appearance").is_some());
+    click(cx, "done");
+    assert!(cx.debug_bounds("back").is_some());
+}
+
+#[gpui::test]
+fn settings_ignore_swipes_and_apply_changes_to_only_the_selected_space(cx: &mut TestAppContext) {
+    let (shell, cx) = cx.add_window_view(Shell::new);
+    cx.simulate_resize(size(px(720.), px(500.)));
+    cx.run_until_parked();
+    add_project(cx);
+    click(cx, "settings");
+    let active = |cx: &VisualTestContext| shell.read_with(cx, |s, _| s.active);
+    swipe(cx, 160., 0., TouchPhase::Started);
+    assert_eq!(active(cx), 1);
+    click(cx, "spaces");
+    click(cx, "activate-0");
+    assert_eq!(active(cx), 0);
+    click(cx, "appearance");
+    click(cx, "Bottom-7");
+    click(cx, "dither");
+    cx.simulate_keystrokes("end");
+    click(cx, "reset-theme");
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.spaces[0].project.theme, super::Theme::for_space(0));
+        assert_eq!(s.spaces[1].project.theme, super::Theme::for_space(1));
+    });
+    click(cx, "done");
+    swipe(cx, -110., 0., TouchPhase::Started);
+    assert_eq!(active(cx), 1);
+}
+
+#[gpui::test]
+fn two_finger_rotation_owns_the_graph_but_the_sidebar_still_switches_spaces(
+    cx: &mut TestAppContext,
+) {
+    let (shell, cx) = cx.add_window_view(Shell::new);
+    cx.simulate_resize(size(px(1320.), px(840.)));
+    cx.run_until_parked();
+    add_project(cx);
+    let orientation = |cx: &VisualTestContext| {
+        shell.read_with(cx, |s, cx| {
+            assert_eq!(s.active, 1);
+            s.spaces[1].graph.read(cx).orientation()
+        })
+    };
+    let before = orientation(cx);
+    swipe(cx, 120., 0., TouchPhase::Started);
+    let horizontal = orientation(cx);
+    assert_ne!(before, horizontal);
+    cx.executor().advance_clock(Duration::from_millis(16));
+    swipe(cx, 0., 90., TouchPhase::Moved);
+    let vertical = orientation(cx);
+    assert_ne!(vertical, horizontal);
+    swipe(cx, 0., 0., TouchPhase::Ended);
+    // The OS can send a momentum tail as another Moved event after lift.
+    swipe(cx, 220., 0., TouchPhase::Moved);
+    assert_eq!(orientation(cx), vertical);
+    finish_slide(cx);
+    let spun = orientation(cx);
+    assert_ne!(spun, vertical);
+    click(cx, "graph");
+    finish_slide(cx);
+    assert_eq!(orientation(cx), spun);
+    cx.update(|_, app| app.set_reduce_motion(true));
+    swipe(cx, 95., -30., TouchPhase::Started);
+    swipe(cx, 0., 0., TouchPhase::Ended);
+    let direct = orientation(cx);
+    assert_ne!(spun, direct);
+    finish_slide(cx);
+    assert_eq!(direct, orientation(cx));
+    cx.simulate_event(ScrollEvent {
+        position: point(px(90.), px(240.)),
+        delta: ScrollDelta::Pixels(point(px(120.), px(0.))),
+        touch_phase: TouchPhase::Started,
+        ..Default::default()
+    });
+    assert_eq!(shell.read_with(cx, |s, _| s.active), 0);
+}
+
+#[gpui::test]
+fn dither_supports_dragging_past_the_edge_and_keyboard_adjustments(cx: &mut TestAppContext) {
+    use gpui::MouseButton;
+    let (shell, cx) = cx.add_window_view(Shell::new);
+    cx.simulate_resize(size(px(720.), px(500.)));
+    cx.run_until_parked();
+    click(cx, "settings");
+    let bounds = cx.debug_bounds("dither").unwrap();
+    assert!(
+        cx.debug_bounds("settings-panel")
+            .unwrap()
+            .contains(&bounds.bottom_right())
+    );
+    let percent = |cx: &VisualTestContext| {
+        shell.read_with(cx, |s, _| s.spaces[0].project.theme.grain.percent())
+    };
+    let from = bounds.center();
+    let to = from - point(px(0.), px(60.));
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+    assert_eq!(percent(cx), 50);
+    assert_eq!(
+        shell.read_with(cx, |s, _| s
+            .dial
+            .preview(s.spaces[0].project.theme)
+            .grain
+            .percent()),
+        89
+    );
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+    assert_eq!(percent(cx), 89);
+    cx.simulate_keystrokes("right shift-down");
+    assert_eq!(percent(cx), 80);
+    let rim = point(bounds.right() - px(4.), from.y);
+    cx.simulate_click(rim, Modifiers::default());
+    assert_eq!(percent(cx), 83);
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+    cx.simulate_keystrokes("escape");
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+    assert_eq!(percent(cx), 83);
+    assert!(cx.debug_bounds("dither").is_some());
+    cx.simulate_event(gpui::MouseDownEvent {
+        button: MouseButton::Left,
+        position: from,
+        click_count: 2,
+        ..Default::default()
+    });
+    cx.simulate_mouse_up(from, MouseButton::Left, Modifiers::default());
+    assert_eq!(percent(cx), 50);
+}

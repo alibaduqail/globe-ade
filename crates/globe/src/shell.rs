@@ -1,89 +1,561 @@
-//! The window's frame: a tinted sidebar over the native blur, beside a rounded content card.
+//! Each space keeps its own transcript, graph camera and theme. Only the
+//! foreground folder is watched. Returning to a space refreshes its graph.
 
+use crate::{
+    example,
+    graph::Graph,
+    spaces::{Intent, Project, Settings, Swipe},
+    theme::{self, Theme},
+    transcript::{PromptChanged, Transcript, reduce_motion},
+};
 use gpui::{prelude::*, *};
+use settings::Panel;
+use std::{path::PathBuf, sync::Arc, time::Instant};
+use subscriptions::Subscriptions;
+
+actions!(globe, [OpenSettings, Quit]);
+
+pub(crate) fn register_menu(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("cmd-q", Quit, None),
+    ]);
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.set_menus([Menu::new("globe").items([
+        MenuItem::action("Settings…", OpenSettings),
+        MenuItem::separator(),
+        MenuItem::action("Quit globe", Quit),
+    ])]);
+}
 
 const SIDEBAR_WIDTH: Pixels = px(264.);
 const CARD_INSET: Pixels = px(8.);
+const EXAMPLE: &str = "Event name migration";
 
-pub struct Shell;
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    Example,
+    Graph,
+    Empty,
+}
 
-impl Render for Shell {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
+struct Space {
+    project: Project,
+    graph: Entity<Graph>,
+    example: Entity<Transcript>,
+    page: Page,
+}
+
+struct Slide {
+    from: usize,
+    direction: f32,
+    start: Instant,
+    offset: f32,
+}
+
+pub struct Shell {
+    spaces: Vec<Space>,
+    active: usize,
+    preferences: Option<PathBuf>,
+    watcher: Option<Task<()>>,
+    grain: Arc<RenderImage>,
+    panel: Option<Panel>,
+    dial: dial::Dial,
+    focus: FocusHandle,
+    subscriptions: Entity<Subscriptions>,
+    swipe: Swipe,
+    slide: Option<Slide>,
+    error: Option<&'static str>,
+}
+
+impl Shell {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let test = cx.background_executor().is_test();
+        let preferences = if test { None } else { Settings::path() };
+        let mut settings = preferences
+            .as_deref()
+            .and_then(|path| Settings::load(path).ok())
+            .unwrap_or_default();
+        if settings.projects.is_empty() {
+            let root = std::env::current_dir()
+                .ok()
+                .filter(|p| p.parent().is_some() && Some(p) != dirs::home_dir().as_ref())
+                .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
+            settings.projects.push(Project {
+                root: root.canonicalize().unwrap_or(root),
+                theme: Theme::for_space(0),
+            });
+        }
+        let mut this = Self {
+            spaces: Vec::new(),
+            active: settings.active,
+            preferences,
+            watcher: None,
+            grain: theme::dither(),
+            panel: None,
+            dial: dial::Dial::new(cx),
+            focus: cx.focus_handle(),
+            subscriptions: cx.new(Subscriptions::new),
+            swipe: Swipe::default(),
+            slide: None,
+            error: None,
+        };
+        for project in settings.projects {
+            this.insert(project, cx);
+        }
+        this.activate(window, cx);
+        if !test {
+            let paths = std::env::args_os()
+                .skip(1)
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir())
+                .collect();
+            this.open_folders(paths, window, cx);
+        }
+        this
+    }
+
+    fn insert(&mut self, project: Project, cx: &mut Context<Self>) {
+        let example = cx.new(|cx| Transcript::new(example::conversation(), cx));
+        cx.subscribe(&example, |_, _, _: &PromptChanged, cx| cx.notify())
+            .detach();
+        let page = if self.spaces.is_empty() {
+            Page::Example
+        } else {
+            Page::Graph
+        };
+        let graph = cx.new(|_| {
+            let mut graph = Graph::new(project.theme);
+            graph.expanded = page == Page::Graph;
+            graph
+        });
+        self.spaces.push(Space {
+            project,
+            graph,
+            example,
+            page,
+        });
+    }
+
+    fn save(&mut self) {
+        if let Some(file) = &self.preferences {
+            let snapshot = Settings {
+                active: self.active,
+                projects: self.spaces.iter().map(|s| s.project.clone()).collect(),
+            };
+            self.error = snapshot.save(file).err().map(|_| "Couldn’t save spaces");
+        }
+    }
+
+    fn activate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let space = &self.spaces[self.active];
+        if !cx.background_executor().is_test() {
+            let root = space.project.root.clone();
+            self.watcher = Some(space.graph.update(cx, |g, cx| g.watch(root, cx)));
+        }
+        self.focus_page(window, cx);
+    }
+
+    fn switch(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index == self.active || index >= self.spaces.len() {
+            return;
+        }
+        let from = self.active;
+        self.spaces[from].graph.update(cx, |g, _| g.stop());
+        self.active = index;
+        self.activate(window, cx);
+        self.slide = (self.panel.is_none() && !reduce_motion(cx)).then(|| Slide {
+            from,
+            direction: if index > from { 1. } else { -1. },
+            start: cx.background_executor().now(),
+            offset: if index > from { 1. } else { -1. } * f32::from(window.viewport_size().width),
+        });
+        self.save();
+        cx.notify();
+    }
+
+    fn open_folders(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.spaces.len();
+        let mut target = self.active;
+        for path in paths {
+            let Ok(root) = path.canonicalize() else {
+                continue;
+            };
+            if !root.is_dir() {
+                continue;
+            }
+            target = if let Some(i) = self.spaces.iter().position(|s| s.project.root == root) {
+                i
+            } else {
+                let i = self.spaces.len();
+                self.insert(
+                    Project {
+                        root,
+                        theme: Theme::for_space(i),
+                    },
+                    cx,
+                );
+                i
+            };
+        }
+        if self.spaces.len() != count && target == self.active {
+            self.save();
+            cx.notify();
+        } else {
+            self.switch(target, window, cx);
+        }
+    }
+
+    fn add(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let result = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: true,
+            prompt: Some("Open in Globe".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let paths = result.await;
+            let _ = cx.update(|window, cx| {
+                let _ = this.update(cx, |shell, cx| match paths {
+                    Ok(Ok(Some(folders))) => shell.open_folders(folders, window, cx),
+                    Ok(Ok(None)) => {}
+                    _ => {
+                        shell.error = Some("Couldn’t open folder");
+                        cx.notify();
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn remove(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.spaces.len() == 1 {
+            return;
+        }
+        self.slide = None;
+        self.spaces.remove(self.active);
+        self.active = self.active.min(self.spaces.len() - 1);
+        self.activate(window, cx);
+        self.save();
+        cx.notify();
+    }
+
+    fn on_swipe(&mut self, e: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let space = &self.spaces[self.active];
+        if self.spaces.len() < 2 && space.page != Page::Graph {
+            return;
+        }
+        let now = cx.background_executor().now();
+        let over_globe = space.page == Page::Graph && space.graph.read(cx).contains(e.position);
+        match self.swipe.feed(e, now, over_globe) {
+            Intent::Rotate => space.graph.update(cx, |g, cx| g.scroll(e, now, cx)),
+            Intent::Pass => return,
+            Intent::Preview(dx) => {
+                if !reduce_motion(cx) {
+                    let direction = if dx < 0. { 1 } else { -1 };
+                    if let Some(index) = self
+                        .active
+                        .checked_add_signed(direction)
+                        .filter(|&i| i < self.spaces.len())
+                    {
+                        self.slide = Some(Slide {
+                            from: index,
+                            direction: -(direction as f32),
+                            start: now,
+                            offset: dx,
+                        });
+                        cx.notify();
+                    }
+                }
+            }
+            Intent::Switch(direction) => {
+                let offset = self.slide.as_ref().map(|s| s.offset).unwrap_or(0.);
+                if let Some(index) = self
+                    .active
+                    .checked_add_signed(direction)
+                    .filter(|&i| i < self.spaces.len())
+                {
+                    self.switch(index, window, cx);
+                    if let Some(slide) = self.slide.as_mut() {
+                        slide.offset += offset.clamp(-84., 84.);
+                    }
+                }
+            }
+            Intent::Consume => {}
+        }
+        cx.stop_propagation();
+    }
+
+    fn show(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        let space = &mut self.spaces[self.active];
+        self.swipe = Swipe::default();
+        space.page = page;
+        space
+            .graph
+            .update(cx, |g, cx| g.toggle(page == Page::Graph, cx));
+        self.focus_page(window, cx);
+        cx.notify();
+    }
+
+    fn jump(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.show(Page::Example, window, cx);
+        self.spaces[self.active]
+            .example
+            .update(cx, |view, cx| view.jump(index, window, cx));
+    }
+
+    fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        let space = &mut self.spaces[self.active];
+        space.project.theme = theme;
+        space.graph.update(cx, |g, cx| {
+            g.theme = theme;
+            cx.notify()
+        });
+        self.save();
+        cx.notify();
+    }
+
+    fn content(&self, index: usize, cx: &mut Context<Self>) -> Div {
+        let space = &self.spaces[index];
+        let card = div()
+            .debug_selector(|| "card".into())
             .size_full()
             .flex()
-            .font_family(".SystemUIFont")
-            .text_color(rgb(0xf2f2f4))
-            .bg(linear_gradient(
-                165.,
-                linear_color_stop(rgba(0x73383ab9), 0.),
-                linear_color_stop(rgba(0x372260b9), 1.),
-            ))
+            .flex_col()
+            .bg(rgb(0x1b1b1f))
+            .rounded(px(12.))
+            .shadow_lg()
+            .overflow_hidden();
+        if space.page == Page::Empty {
+            return card
+                .items_center()
+                .justify_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(22.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("globe"),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(rgba(0xffffff99))
+                        .child(concat!(
+                            "Version ",
+                            env!("CARGO_PKG_VERSION"),
+                            ". No sessions yet."
+                        )),
+                );
+        }
+        let current = space.example.read(cx).current;
+        let total = space.example.read(cx).titles().len();
+        let arrow = |name: &'static str, glyph: &'static str, target: Option<usize>| {
+            div()
+                .id(name)
+                .debug_selector(move || name.into())
+                .size(px(28.))
+                .rounded(px(7.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(17.))
+                .child(glyph)
+                .when_some(target, |s, i| {
+                    s.cursor_pointer()
+                        .hover(|s| s.bg(rgba(0xffffff14)))
+                        .on_click(cx.listener(move |this, _, window, cx| this.jump(i, window, cx)))
+                })
+                .when(target.is_none(), |s| s.opacity(0.3))
+        };
+        let expanded = space.page == Page::Graph;
+        let header = div()
+            .h(px(53.))
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(rgba(0xffffff13))
+            .flex()
+            .items_center()
+            .pl(px(23.))
+            .pr(px(14.))
+            .text_size(px(13.))
             .child(
                 div()
-                    .debug_selector(|| "sidebar".into())
-                    .w(SIDEBAR_WIDTH)
-                    .h_full()
-                    .flex_shrink_0(),
+                    .truncate()
+                    .max_w(relative(0.28))
+                    .text_color(rgb(0xaaa7b7))
+                    .child(space.project.name()),
             )
+            .child(div().text_color(rgb(0xaaa7b7)).child("   /   "))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(if expanded {
+                "Project graph"
+            } else {
+                EXAMPLE
+            }))
+            .child(div().flex_1());
+        if expanded {
+            return card
+                .child(
+                    header.child(
+                        div()
+                            .id("back")
+                            .debug_selector(|| "back".into())
+                            .cursor_pointer()
+                            .text_color(rgb(0xbab8cc))
+                            .hover(|s| s.text_color(white()))
+                            .child("View example")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.show(Page::Example, window, cx)
+                            })),
+                    ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .pb(px(10.))
+                        .bg(rgb(0x17171e))
+                        .child(space.graph.clone()),
+                )
+                .child(
+                    div()
+                        .text_center()
+                        .pb(px(18.))
+                        .text_size(px(12.))
+                        .text_color(rgb(0xaba9b7))
+                        .bg(rgb(0x17171e))
+                        .child("Two-finger scroll to spin  ·  Click to stop  ·  Hover for a path"),
+                );
+        }
+        card.child(
+            header
+                .child(div().mr(px(9.)).text_color(rgb(0xaaa7b7)).child(format!(
+                    "{} / {}",
+                    current + 1,
+                    total
+                )))
+                .child(arrow("previous", "↑", current.checked_sub(1)))
+                .child(arrow(
+                    "next",
+                    "↓",
+                    (current + 1 < total).then_some(current + 1),
+                ))
+                .child(
+                    div()
+                        .id("close-example")
+                        .debug_selector(|| "close-example".into())
+                        .cursor_pointer()
+                        .size(px(28.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(7.))
+                        .hover(|s| s.bg(rgba(0xffffff12)))
+                        .text_color(rgb(0xbab8cc))
+                        .text_size(px(18.))
+                        .child("×")
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.show(Page::Empty, window, cx)),
+                        ),
+                ),
+        )
+        .child(space.example.clone())
+    }
+
+    fn page(&self, index: usize, x: f32, height: Pixels, cx: &mut Context<Self>) -> Stateful<Div> {
+        div()
+            .id(("page", index))
+            .absolute()
+            .top_0()
+            .left(px(x))
+            .size_full()
+            .overflow_hidden()
+            .child(self.spaces[index].project.theme.backdrop(&self.grain))
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .py(CARD_INSET)
-                    .pr(CARD_INSET)
+                    .relative()
+                    .size_full()
+                    .flex()
+                    .child(self.sidebar(index, height, cx))
                     .child(
                         div()
-                            .debug_selector(|| "card".into())
-                            .size_full()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(6.))
-                            .bg(rgb(0x1b1b1f))
-                            .rounded(px(12.))
-                            .shadow_lg()
-                            .child(
-                                div()
-                                    .text_size(px(22.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("globe"),
-                            )
-                            .child(div().text_size(px(13.)).text_color(rgba(0xffffff99)).child(
-                                concat!(
-                                    "Version ",
-                                    env!("CARGO_PKG_VERSION"),
-                                    ". No sessions yet."
-                                ),
-                            )),
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .py(CARD_INSET)
+                            .pr(CARD_INSET)
+                            .child(self.content(index, cx)),
                     ),
             )
     }
 }
 
-#[cfg(test)]
-mod tests {
-    // A glob import would bring in `gpui::test` and make `#[gpui::test]` expand into itself.
-    use super::{CARD_INSET, SIDEBAR_WIDTH, Shell};
-    use gpui::{TestAppContext, px, size};
-
-    #[gpui::test]
-    fn the_card_takes_the_width_the_sidebar_leaves(cx: &mut TestAppContext) {
-        let (_, cx) = cx.add_window_view(|_, _| Shell);
-
-        for width in [720., 1320.] {
-            cx.simulate_resize(size(px(width), px(600.)));
-            cx.run_until_parked();
-
-            let sidebar = cx.debug_bounds("sidebar").unwrap();
-            let card = cx.debug_bounds("card").unwrap();
-            assert_eq!(sidebar.left(), px(0.));
-            assert_eq!(sidebar.size.width, SIDEBAR_WIDTH);
-            assert_eq!(card.left(), sidebar.right());
-            assert_eq!(card.right(), px(width) - CARD_INSET);
-            assert_eq!(card.size.height, px(600.) - CARD_INSET * 2.);
+impl Render for Shell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        let mut root = div()
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .font_family(".SystemUIFont")
+            .text_color(rgb(0xf2f2f4))
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &OpenSettings, w, cx| this.open_settings(w, cx)));
+        if let Some(panel) = self.panel {
+            return root
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" {
+                        this.close_settings(window, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(self.settings_view(panel, viewport, cx));
         }
+        let listener = cx.listener(Self::on_swipe);
+        root = root.child(
+            canvas(
+                |_, _, _| (),
+                move |_, _, window, _| {
+                    window.on_mouse_event(move |e: &ScrollEvent, phase, w, cx| {
+                        if phase == DispatchPhase::Capture {
+                            listener(e, w, cx);
+                        }
+                    })
+                },
+            )
+            .absolute()
+            .size_full(),
+        );
+        let mut x = 0.;
+        if let Some(slide) = &self.slide {
+            let progress = cx
+                .background_executor()
+                .now()
+                .saturating_duration_since(slide.start)
+                .as_secs_f32()
+                / 0.32;
+            if progress < 1. && !reduce_motion(cx) {
+                x = slide.offset * (1. - progress).powi(3);
+                root = root.child(self.page(
+                    slide.from,
+                    x - slide.direction * f32::from(viewport.width),
+                    viewport.height,
+                    cx,
+                ));
+                window.request_animation_frame();
+            } else {
+                self.slide = None;
+            }
+        }
+        root.child(self.page(self.active, x, viewport.height, cx))
     }
 }
+
+mod dial;
+mod settings;
+mod sidebar;
+mod subscriptions;
+
+#[cfg(test)]
+mod tests;

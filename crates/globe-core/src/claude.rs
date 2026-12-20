@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::session::{
     Ask, BlockContent, BlockId, BlockKind, Choice, Command, Decision, Event, Outcome, Question,
-    RequestId, SessionId, ToolCallId,
+    RequestId, Session, SessionId, ToolCallId,
 };
 
 /// One stdout line, parsed. A line of a type this module does not know still
@@ -100,6 +100,21 @@ impl Decoder {
 
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// After a restart, new blocks must not replace items from the old process.
+    pub(crate) fn continuing(session: &Session) -> Self {
+        let next_block = session
+            .turns()
+            .iter()
+            .flat_map(|turn| &turn.items)
+            .map(|item| item.block.next_number())
+            .max()
+            .unwrap_or(0);
+        Self {
+            next_block,
+            ..Self::default()
+        }
     }
 
     pub fn decode(&mut self, incoming: Incoming) -> Vec<Event> {

@@ -3,6 +3,7 @@
 //! [`Session::apply`] is the only way state changes, and it numbers every
 //! event. Everything else is a read.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// The number globe gives an event when it applies it. Strictly increasing.
@@ -12,7 +13,7 @@ pub struct Seq(u64);
 macro_rules! string_id {
     ($(#[$doc:meta])* $name:ident) => {
         $(#[$doc])*
-        #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+        #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
         pub struct $name(String);
 
         impl $name {
@@ -42,12 +43,16 @@ string_id! {
 
 /// Names one block of a reply. Opaque: the decoder assigns it, unique within
 /// one process.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct BlockId(u64);
 
 impl BlockId {
     pub(crate) fn new(n: u64) -> Self {
         Self(n)
+    }
+
+    pub(crate) fn next_number(self) -> u64 {
+        self.0 + 1
     }
 }
 
@@ -169,7 +174,7 @@ pub struct Choice {
     pub description: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Outcome {
     Completed,
     Failed {
@@ -181,14 +186,14 @@ pub enum Outcome {
 }
 
 /// Facts about the session, refreshed at the start of every turn.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionInfo {
     pub id: SessionId,
     pub model: String,
     pub cwd: String,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Process {
     #[default]
     Running,
@@ -197,7 +202,7 @@ pub enum Process {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Turn {
     /// What the user sent. `None` for a turn the agent started unprompted.
     pub prompt: Option<String>,
@@ -205,7 +210,7 @@ pub struct Turn {
     pub items: Vec<Item>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TurnState {
     Queued,
     Running { interrupt_requested: bool },
@@ -213,14 +218,14 @@ pub enum TurnState {
 }
 
 /// One block of a turn's transcript.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Item {
     pub block: BlockId,
     pub state: BlockState,
     pub content: ItemContent,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BlockState {
     Streaming,
     /// Settled by the agent. The content is authoritative.
@@ -229,14 +234,14 @@ pub enum BlockState {
     Aborted,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ItemContent {
     Text(String),
     Thinking(String),
     ToolCall(ToolCall),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolCall {
     pub call: ToolCallId,
     pub name: String,
@@ -244,14 +249,14 @@ pub struct ToolCall {
     pub result: Option<ToolResult>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToolInput {
     /// The input as JSON text, as far as it has streamed.
     Partial(String),
     Complete(Value),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolResult {
     pub output: String,
     pub is_error: bool,
@@ -275,7 +280,7 @@ pub enum Status {
 }
 
 /// Counts of events that did not fit. All zero for a well-formed stream.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Diagnostics {
     /// Blocks whose streamed content disagreed with how they completed.
     pub discrepancies: u64,
@@ -284,12 +289,14 @@ pub struct Diagnostics {
     pub unmatched: u64,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Session {
     next_seq: u64,
     info: Option<SessionInfo>,
     process: Process,
     turns: Vec<Turn>,
+    // Requests can only be answered in the process that opened them.
+    #[serde(skip)]
     requests: Vec<Request>,
     diagnostics: Diagnostics,
 }

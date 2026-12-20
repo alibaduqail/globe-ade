@@ -1,0 +1,603 @@
+#!/usr/bin/env python3
+"""Records real Claude Code sessions as fixtures.
+
+Each scenario starts `claude` in print mode with JSON streaming in both
+directions, plays a short script against it, and writes what crossed the pipe
+to <out>/<scenario>.jsonl, one JSON object per line:
+
+    {"t": 1847, "dir": "out", "msg": {...}}     a line Claude Code emitted
+    {"t": 1850, "dir": "in", "msg": {...}}      a line the host sent
+    {"t": 2741, "dir": "host", "msg": {...}}    something the host did to the process
+    {"t": 2790, "dir": "end", "msg": {...}}     how the process ended
+
+`t` is milliseconds since the process was started, as the host saw it. An "out"
+line is stamped when the host finished reading it and an "in" line when the
+host finished writing it, so two lines a few milliseconds apart may have
+crossed in the pipe.
+
+Recordings are committed, so nothing personal may reach them. Sessions run in
+/tmp/globe-fixture/<scenario>, whose path names no user. Before writing, the
+recorder removes the installed plugin and skill lists, the account's rate-limit
+figures and the encrypted thinking payload, renumbers every id, and moves every
+timestamp to start at 2026-01-01. It then scans the result, and refuses to
+write if anything that looks personal is left.
+
+Usage: scripts/record-claude-session.py <out-dir> [scenario ...]
+
+Each run spends a little of the signed-in account's usage. The scenarios use
+the cheapest model to keep that small.
+"""
+
+import datetime
+import json
+import os
+import queue
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+MODEL = "haiku"
+TIMEOUT_S = 120
+ROOT = "/tmp/globe-fixture"
+
+# Variables Claude Code sets for its own children. A recorded session must
+# look like one a separate host started, so they are removed.
+INHERITED = (
+    "CLAUDECODE",
+    "CLAUDE_AGENT_SDK_VERSION",
+    "CLAUDE_CODE_CHILD_NOTES_DIR",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS",
+    "CLAUDE_CODE_TASK_LIST_ID",
+    "CLAUDE_EFFORT",
+    "CLAUDE_PID",
+)
+
+# Routes permission prompts to the host over the same pipe.
+ASK_HOST = ("--permission-prompt-tool", "stdio")
+
+EOF = object()
+
+
+class Failed(Exception):
+    """The session did not do what the scenario's script expected."""
+
+
+class Session:
+    def __init__(self, workdir, extra_args):
+        env = {k: v for k, v in os.environ.items() if k not in INHERITED}
+        self.workdir = workdir
+        self.log = []
+        self.lock = threading.Lock()
+        self.inbox = queue.Queue()
+        self.stderr = []
+        self.started = time.monotonic()
+        self.proc = subprocess.Popen(
+            [
+                "claude",
+                "--print",
+                "--model", MODEL,
+                "--safe-mode",
+                "--strict-mcp-config",
+                "--input-format", "stream-json",
+                "--output-format", "stream-json",
+                "--include-partial-messages",
+                "--verbose",
+                *extra_args,
+            ],
+            cwd=workdir,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+        self.reader = threading.Thread(target=self._read_stdout, daemon=True)
+        self.errors = threading.Thread(target=self._read_stderr, daemon=True)
+        self.reader.start()
+        self.errors.start()
+
+    def _stamp(self, direction, msg):
+        with self.lock:
+            ms = round((time.monotonic() - self.started) * 1000)
+            self.log.append({"t": ms, "dir": direction, "msg": msg})
+
+    def _read_stdout(self):
+        try:
+            for line in self.proc.stdout:
+                line = line.strip()
+                if not line:
+                    continue
+                msg = json.loads(line)
+                self._stamp("out", msg)
+                self.inbox.put(msg)
+        except Exception as error:  # reported to the waiting script
+            self.inbox.put(Failed(f"could not read Claude Code's output: {error}"))
+        self.inbox.put(EOF)
+
+    def _read_stderr(self):
+        # Read continuously so a chatty process cannot fill the pipe and stall.
+        for line in self.proc.stderr:
+            self.stderr.append(line)
+            del self.stderr[:-40]
+
+    def send(self, msg):
+        self.proc.stdin.write(json.dumps(msg) + "\n")
+        self.proc.stdin.flush()
+        self._stamp("in", msg)
+
+    def say(self, text):
+        self.send({"type": "user", "message": {"role": "user", "content": text}})
+
+    def note(self, action, **details):
+        self._stamp("host", {"action": action, **details})
+
+    def next(self, deadline, what):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise Failed(f"timed out waiting for {what}")
+        try:
+            msg = self.inbox.get(timeout=remaining)
+        except queue.Empty:
+            raise Failed(f"timed out waiting for {what}") from None
+        if isinstance(msg, Failed):
+            raise msg
+        return msg
+
+    def wait(self, wanted, what, timeout=TIMEOUT_S):
+        """Returns the next emitted message for which wanted(msg) is true.
+
+        Fails if the turn or the process ends first.
+        """
+        deadline = time.monotonic() + timeout
+        while True:
+            msg = self.next(deadline, what)
+            if msg is EOF:
+                raise Failed(f"claude exited while the script waited for {what}")
+            if wanted(msg):
+                return msg
+            if msg.get("type") == "result":
+                raise Failed(f"the turn ended before {what}: {msg.get('subtype')}")
+
+    def wait_result(self, timeout=TIMEOUT_S):
+        return self.wait(lambda m: m.get("type") == "result", "the turn's result", timeout)
+
+    def wait_deltas(self, count):
+        for _ in range(count):
+            self.wait(
+                lambda m: m.get("type") == "stream_event"
+                and m["event"].get("type") == "content_block_delta",
+                "streamed content",
+            )
+
+    def wait_exit(self, timeout=30):
+        deadline = time.monotonic() + timeout
+        while self.next(deadline, "the process to exit") is not EOF:
+            pass
+
+    def interrupt(self, request_id):
+        self.send(
+            {
+                "type": "control_request",
+                "request_id": request_id,
+                "request": {"subtype": "interrupt"},
+            }
+        )
+
+    def signal(self, sig):
+        self.proc.send_signal(sig)
+        self.note("signal", name=signal.Signals(sig).name)
+
+    def close(self):
+        """Ends the process and records how it ended."""
+        forced = False
+        if self.proc.poll() is None:
+            self.proc.stdin.close()
+            self.note("stdin_closed")
+        try:
+            self.proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            forced = True
+            self.proc.kill()
+            self.proc.wait()
+        self.reader.join(timeout=10)
+        self.errors.join(timeout=10)
+        code = self.proc.returncode
+        self._stamp(
+            "end",
+            {
+                "exit_code": code if code >= 0 else None,
+                "signal": signal.Signals(-code).name if code < 0 else None,
+                "killed_by_recorder": forced,
+                "stderr": "".join(self.stderr),
+            },
+        )
+
+
+def is_permission_request(msg):
+    return (
+        msg.get("type") == "control_request"
+        and msg.get("request", {}).get("subtype") == "can_use_tool"
+    )
+
+
+def wait_permission(session, tool_names, must_mention):
+    """Waits for a permission request and checks it is the one the script expects.
+
+    The scripts approve requests, so an unexpected one must stop the run.
+    """
+    msg = session.wait(is_permission_request, "a permission request")
+    request = msg["request"]
+    text = json.dumps(request.get("input"))
+    outside = [
+        path
+        for path in re.findall(r"(?<![\w.])/[\w./-]+", text)
+        if not path.startswith(("/private" + session.workdir, session.workdir, "/dev/null"))
+    ]
+    if request.get("tool_name") not in tool_names or must_mention not in text or outside:
+        answer(session, msg, {"behavior": "deny", "message": "Not the expected request."})
+        raise Failed(f"unexpected permission request: {request.get('tool_name')} {text}")
+    return msg
+
+
+def answer(session, request, decision):
+    session.send(
+        {
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": request["request_id"],
+                "response": decision,
+            },
+        }
+    )
+
+
+def allow(session, request, **extra):
+    answer(
+        session,
+        request,
+        {"behavior": "allow", "updatedInput": {**request["request"]["input"], **extra}},
+    )
+
+
+WRITE_HELLO = "Create a file named hello.txt that contains only the word hi."
+COUNT = "Count from 1 to 300, one number per line, with no other text."
+
+
+def text(session):
+    session.say("In two sentences, say what a git worktree is.")
+    session.wait_result()
+
+
+def tool(session):
+    session.say("Read notes.txt and tell me its first line.")
+    session.wait_result()
+
+
+def permission_allow(session):
+    session.say(WRITE_HELLO)
+    request = wait_permission(session, ("Bash", "Write"), "hello.txt")
+    # A person takes time to decide. Wait, to record what the stream does meanwhile.
+    time.sleep(1.5)
+    allow(session, request)
+    session.wait_result()
+
+
+def permission_deny(session):
+    session.say(WRITE_HELLO)
+    request = wait_permission(session, ("Bash", "Write"), "hello.txt")
+    answer(session, request, {"behavior": "deny", "message": "The user declined this change."})
+    session.wait_result()
+
+
+def permission_interrupt(session):
+    session.say(WRITE_HELLO)
+    wait_permission(session, ("Bash", "Write"), "hello.txt")
+    time.sleep(0.5)
+    session.interrupt("interrupt-1")
+    session.wait_result()
+
+
+def interrupt(session):
+    session.say(COUNT)
+    session.wait_deltas(12)
+    session.interrupt("interrupt-1")
+    session.wait_result()
+
+
+def interrupt_then_continue(session):
+    interrupt(session)
+    session.say("Reply with only the word: resumed.")
+    session.wait_result()
+
+
+def interrupt_tool(session):
+    session.say("Run the shell command `sleep 20` and then reply with only: done.")
+    # A plain sleep runs without a permission request.
+    session.wait(
+        lambda m: m.get("type") == "assistant"
+        and any(block.get("type") == "tool_use" for block in m["message"]["content"]),
+        "the tool call",
+    )
+    time.sleep(1.5)
+    session.interrupt("interrupt-1")
+    session.wait_result()
+
+
+def two_turns(session):
+    session.say("Reply with only the word: one.")
+    session.wait_result()
+    session.say("Reply with only the word: two.")
+    session.wait_result()
+
+
+def queued_prompt(session):
+    session.say("Count from 1 to 40, one number per line, with no other text.")
+    session.wait_deltas(5)
+    session.say("Reply with only the word: second.")
+    session.wait_result()
+    # The second prompt may be folded into the first turn or get its own.
+    try:
+        session.wait_result(timeout=30)
+    except Failed:
+        session.note("no_second_result_within_30s")
+
+
+def ask_question(session):
+    session.say(
+        "Use the AskUserQuestion tool to ask me whether I prefer tabs or spaces, "
+        "with exactly those two options. Then reply with only my answer."
+    )
+    msg = session.wait(is_permission_request, "the question")
+    request = msg["request"]
+    if request.get("tool_name") != "AskUserQuestion":
+        answer(session, msg, {"behavior": "deny", "message": "Not the expected request."})
+        raise Failed(f"expected AskUserQuestion, got {request.get('tool_name')}")
+    question = request["input"]["questions"][0]
+    allow(session, msg, answers={question["question"]: question["options"][0]["label"]})
+    session.wait_result()
+
+
+def kill_mid_turn(session):
+    session.say(COUNT)
+    session.wait_deltas(12)
+    session.signal(signal.SIGTERM)
+    session.wait_exit()
+
+
+def resume_missing(session):
+    session.say("Reply with only the word: hello.")
+    session.wait_exit()
+
+
+def resume_first(session):
+    session.say("Remember the word marigold. Reply with only: noted.")
+    session.wait_result()
+
+
+def resume_second(session):
+    session.say("Which word did I ask you to remember? Reply with only that word.")
+    session.wait_result()
+
+
+# name -> list of (output file, script, extra arguments). A later entry may
+# use the session id of the first through the "{session}" placeholder.
+SCENARIOS = {
+    "text": [("text", text, ())],
+    "tool": [("tool", tool, ())],
+    "permission-allow": [("permission-allow", permission_allow, ASK_HOST)],
+    "permission-deny": [("permission-deny", permission_deny, ASK_HOST)],
+    "permission-interrupt": [("permission-interrupt", permission_interrupt, ASK_HOST)],
+    "ask-question": [("ask-question", ask_question, ASK_HOST)],
+    "interrupt": [("interrupt", interrupt, ())],
+    "interrupt-then-continue": [("interrupt-then-continue", interrupt_then_continue, ())],
+    "interrupt-tool": [("interrupt-tool", interrupt_tool, ())],
+    "two-turns": [("two-turns", two_turns, ())],
+    "queued-prompt": [("queued-prompt", queued_prompt, ())],
+    "kill-mid-turn": [("kill-mid-turn", kill_mid_turn, ())],
+    "resume": [
+        ("resume-1", resume_first, ()),
+        ("resume-2", resume_second, ("--resume", "{session}")),
+    ],
+    "resume-missing": [
+        ("resume-missing", resume_missing, ("--resume", "00000000-0000-4000-8000-000000000000")),
+    ],
+}
+
+
+UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+ID = re.compile(rf"\b(?:{UUID}|(?:msg|req|toolu)_[A-Za-z0-9]{{8,}})\b")
+STAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z")
+EPOCH = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
+LEAKS = (
+    re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+"),
+    re.compile(r"/(?:Users|home)/"),
+    re.compile(r"sk-ant-|Bearer |/var/folders/"),
+)
+
+
+class Scrubber:
+    """Removes what is personal from a recording, the same way every time."""
+
+    def __init__(self):
+        self.ids = {}
+        self.first_stamp = None
+        self.signed_blocks = set()
+
+    def _id(self, match):
+        found = match.group(0)
+        if found == "00000000-0000-4000-8000-000000000000":
+            return found
+        if found not in self.ids:
+            n = len(self.ids) + 1
+            prefix = found.split("_")[0] + "_" if "_" in found else None
+            self.ids[found] = (
+                f"{prefix}{n:06d}" if prefix else f"00000000-0000-4000-8000-{n:012d}"
+            )
+        return self.ids[found]
+
+    def _stamp(self, match):
+        at = datetime.datetime.strptime(match.group(0), "%Y-%m-%dT%H:%M:%S.%fZ").replace(
+            tzinfo=datetime.timezone.utc
+        )
+        if self.first_stamp is None:
+            self.first_stamp = at
+        moved = EPOCH + (at - self.first_stamp)
+        return moved.strftime("%Y-%m-%dT%H:%M:%S.") + f"{moved.microsecond // 1000:03d}Z"
+
+    def message(self, msg):
+        if msg.get("type") == "system" and msg.get("subtype") == "init":
+            msg = {
+                **msg,
+                "plugins": [],
+                "skills": [],
+                "slash_commands": [],
+                "terminal_slash_commands": [],
+                "messaging_socket_path": "/tmp/cc-socks/0.sock",
+            }
+        if msg.get("type") == "rate_limit_event":
+            info = msg.get("rate_limit_info", {})
+            msg = {
+                **msg,
+                "rate_limit_info": {
+                    "status": info.get("status"),
+                    "rateLimitType": info.get("rateLimitType"),
+                },
+            }
+        # A thinking block's signature holds the model's thinking, encrypted.
+        if msg.get("type") == "stream_event":
+            delta = msg["event"].get("delta", {})
+            if delta.get("type") == "signature_delta":
+                # Joined, a block's pieces must still equal its snapshot.
+                block = (msg.get("api_message_id"), msg["event"].get("index"))
+                piece = "" if block in self.signed_blocks else "scrubbed"
+                self.signed_blocks.add(block)
+                event = {**msg["event"], "delta": {**delta, "signature": piece}}
+                msg = {**msg, "event": event}
+        if msg.get("type") == "assistant":
+            content = [
+                {**block, "signature": "scrubbed"} if "signature" in block else block
+                for block in msg["message"]["content"]
+            ]
+            msg = {**msg, "message": {**msg["message"], "content": content}}
+
+        text = json.dumps(msg, ensure_ascii=False)
+        text = STAMP.sub(self._stamp, ID.sub(self._id, text))
+        msg = json.loads(text)
+        if "credential_expires_at" in msg:
+            msg["credential_expires_at"] = "2027-01-01T00:00:00.000Z"
+        return msg
+
+
+def streamed_text(log):
+    """Everything the model streamed, joined, so a leak split across chunks shows."""
+    parts = []
+    for entry in log:
+        delta = entry["msg"].get("event", {}).get("delta", {})
+        parts.append(delta.get("text") or delta.get("partial_json") or delta.get("thinking") or "")
+    return "".join(parts)
+
+
+def check_clean(log):
+    user = os.path.basename(os.path.expanduser("~"))
+    haystack = json.dumps(log, ensure_ascii=False) + streamed_text(log)
+    if user and user in haystack:
+        raise Failed("the recording names the home directory")
+    for leak in LEAKS:
+        found = leak.search(haystack)
+        if found and found.group(0) != "fixture@example.com":
+            raise Failed(f"the recording contains {found.group(0)!r}")
+
+
+def make_workdir(name):
+    workdir = os.path.join(ROOT, name)
+    os.mkdir(workdir)
+    with open(os.path.join(workdir, "notes.txt"), "w") as f:
+        f.write("First line of the notes.\nSecond line.\n")
+    git = ["git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.com"]
+    subprocess.run(["git", "init", "-q", workdir], check=True)
+    subprocess.run([*git, "-C", workdir, "add", "-A"], check=True)
+    subprocess.run([*git, "-C", workdir, "commit", "-q", "-m", "Add notes"], check=True)
+    return workdir
+
+
+def record(file_name, script, extra_args, workdir, out_dir, scrubber):
+    session = Session(workdir, extra_args)
+    failure = None
+    try:
+        script(session)
+    except Failed as error:
+        failure = error
+    finally:
+        session.close()
+    if failure:
+        tail = session.log[-1]["msg"]["stderr"].strip()
+        raise Failed(f"{file_name}: {failure}" + (f"\n{tail}" if tail else ""))
+
+    raw_session = next(
+        (e["msg"]["session_id"] for e in session.log if e["msg"].get("session_id")), None
+    )
+    log = [{**entry, "msg": scrubber.message(entry["msg"])} for entry in session.log]
+    check_clean(log)
+
+    # Write beside the target and rename, so a failed run never damages a good file.
+    path = os.path.join(out_dir, f"{file_name}.jsonl")
+    with open(path + ".tmp", "w") as f:
+        for entry in log:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    os.replace(path + ".tmp", path)
+    end = log[-1]["msg"]
+    print(f"{file_name}: {len(log)} lines, exit {end['exit_code']}, signal {end['signal']}")
+    return raw_session
+
+
+def run(names, out_dir):
+    unknown = [name for name in names if name not in SCENARIOS]
+    if unknown:
+        raise SystemExit(f"unknown scenario: {', '.join(unknown)}\nknown: {', '.join(SCENARIOS)}")
+    os.makedirs(out_dir, exist_ok=True)
+    try:
+        os.mkdir(ROOT)
+    except FileExistsError:
+        raise SystemExit(
+            f"{ROOT} exists. Another recording is running, or one crashed. "
+            "Remove it if no recording is running."
+        ) from None
+
+    failures = []
+    try:
+        for name in names:
+            workdir = make_workdir(name)
+            scrubber = Scrubber()
+            first_session = None
+            try:
+                for file_name, script, extra_args in SCENARIOS[name]:
+                    args = [arg.replace("{session}", first_session or "") for arg in extra_args]
+                    session = record(file_name, script, args, workdir, out_dir, scrubber)
+                    first_session = first_session or session
+            except Failed as error:
+                failures.append(str(error))
+                print(f"FAILED {error}", file=sys.stderr)
+    finally:
+        shutil.rmtree(ROOT, ignore_errors=True)
+    if failures:
+        raise SystemExit(f"{len(failures)} scenario(s) failed")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2 or sys.argv[1].startswith("-"):
+        raise SystemExit(__doc__)
+    run(sys.argv[2:] or list(SCENARIOS), sys.argv[1])

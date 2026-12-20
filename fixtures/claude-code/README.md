@@ -1,0 +1,181 @@
+# Claude Code session recordings
+
+Real sessions with the Claude Code CLI, recorded on 2026-12-20 from version 2.1.353 with the `haiku` model. They are the ground truth for how globe talks to Claude Code. Build the core types and their tests against these files, not against memory of the protocol.
+
+These are examples, not a contract. Every statement below is true of these files. None is a promise about other tools, other models, or a later CLI version. Parse leniently: keep unknown message types and unknown fields instead of failing on them.
+
+Re-record with `scripts/record-claude-session.py fixtures/claude-code`. It spends a little of the signed-in account's usage, about two cents for all scenarios.
+
+## File format
+
+One JSON object per line:
+
+```json
+{"t": 1847, "dir": "out", "msg": { ... }}
+```
+
+| `dir` | `msg` is |
+|---|---|
+| `out` | A line the CLI wrote to stdout. |
+| `in` | A line the host wrote to the CLI's stdin. |
+| `host` | Something the host did to the process: `{"action": "stdin_closed"}` or `{"action": "signal", "name": "SIGTERM"}`. |
+| `end` | How the process ended: `exit_code`, `signal`, `killed_by_recorder`, and `stderr`. Always the last line. |
+
+`t` is milliseconds since the process was started, as the host saw it. An `out` line is stamped when the host finished reading it and an `in` line when the host finished writing it. Two lines a few milliseconds apart may have crossed in the pipe, so do not read their order as cause and effect.
+
+## Scenarios
+
+| File | What happens |
+|---|---|
+| `text.jsonl` | One prompt, one streamed text reply. |
+| `tool.jsonl` | The agent runs `Bash` and `Read` without asking, then answers. |
+| `permission-allow.jsonl` | The agent asks to run a command that writes a file. The host waits 1.5 seconds, then allows it. |
+| `permission-deny.jsonl` | The same request. The host denies it and the agent carries on. |
+| `permission-interrupt.jsonl` | The same request. The host interrupts instead of answering. |
+| `ask-question.jsonl` | The agent asks the user a multiple-choice question. The host answers it. |
+| `interrupt.jsonl` | The host interrupts a long text reply after 12 chunks. |
+| `interrupt-then-continue.jsonl` | The same interrupt, then a second prompt in the same process. |
+| `interrupt-tool.jsonl` | The host interrupts while a `sleep 20` command is running. |
+| `two-turns.jsonl` | Two prompts in one process, the second sent after the first finished. |
+| `queued-prompt.jsonl` | Two prompts in one process, the second sent while the first reply was streaming. |
+| `kill-mid-turn.jsonl` | The host sends SIGTERM while a reply is streaming. |
+| `resume-1.jsonl`, `resume-2.jsonl` | Two processes. The second starts with `--resume <session id>` and remembers the first. |
+| `resume-missing.jsonl` | A process started with `--resume` and a session id that does not exist. |
+
+## How the CLI was started
+
+```sh
+claude --print --model haiku --safe-mode --strict-mcp-config \
+  --input-format stream-json --output-format stream-json \
+  --include-partial-messages --verbose
+```
+
+Scenarios in which the host answers a request add `--permission-prompt-tool stdio`. That flag changes what the session offers. With it, `init` lists 30 tools instead of 25. The extra ones are `AskUserQuestion`, `EnterPlanMode`, `ExitPlanMode`, `SendToProject` and `SendToProjectContext`.
+
+`--safe-mode` and `--strict-mcp-config` turn off the user's plugins, skills, hooks, and MCP servers. A normal session in a real project will have more tools and may emit messages these files do not contain.
+
+## What the recordings show
+
+### The process
+
+- One process holds one session and takes many turns. The host writes a `user` line to stdin for each prompt and closes stdin to end the process.
+- The process ended 0.3 to 0.5 seconds after stdin closed.
+- The `end` line records the exit code: 0 when the last turn succeeded, 1 when the last turn was interrupted or startup failed, 143 after SIGTERM.
+- A process that is killed emits no `result` for the open turn. In `kill-mid-turn.jsonl`, 14 more stream events arrived after the signal, then the output ended. A turn can therefore end without a `result`.
+- A resumed process reports the same `session_id` as the one it resumed, and its `result_index` starts again at 0.
+- Resuming a session that does not exist emits a single `result` with `subtype: "error_during_execution"`, `startup_failure_reason: "resume_target_not_found"` and the reason in `errors`. There is no `init`. The same reason is written to stderr and the exit code is 1.
+
+### Messages the CLI emits
+
+| `type` | `subtype` or event | Meaning |
+|---|---|---|
+| `system` | `init` | Session facts: `session_id`, `cwd`, `model`, `tools`, `permissionMode`, `capabilities`. |
+| `system` | `status` | `status: "requesting"` when a model request starts. |
+| `system` | `thinking_tokens` | A running estimate of thinking tokens. |
+| `stream_event` | `message_start`, `content_block_start`, `content_block_delta`, `content_block_stop`, `message_delta`, `message_stop` | The model's reply as it streams. |
+| `assistant` | | A content block as a full message snapshot. |
+| `user` | | A tool result, or a note that the user interrupted. |
+| `control_request` | `can_use_tool` | The CLI asks the host to approve a tool call or answer a question. |
+| `control_cancel_request` | | The CLI withdraws a request it sent. |
+| `control_response` | `success` | The CLI's answer to a host request such as an interrupt. |
+| `rate_limit_event` | | The account's rate-limit state. |
+| `result` | `success`, `error_during_execution` | The end of a turn. |
+
+- `init` is emitted at the start of every turn, not once per process. The 17 turns that started have 17 `init` lines.
+- `uuid` and `session_id` are on most lines but not all. Lines the host writes have neither, and neither do `control_request`, `control_response` and `control_cancel_request`. A control line is tied to its exchange by `request_id`.
+- No line carries a sequence number. `result_index` numbers results within one process and says nothing about the lines between them. globe must number events itself as it reads them.
+
+### Streaming
+
+- Every `stream_event` carries `api_message_id`. Only the three block events carry `event.index`. `message_start`, `message_delta` and `message_stop` do not.
+- Delta kinds seen: `text_delta`, `input_json_delta`, `thinking_delta`, `signature_delta`. Block kinds seen: `text`, `tool_use`, `thinking`.
+- A tool call's input streams as fragments of JSON text in `input_json_delta.partial_json`. A fragment can split a string anywhere, including in the middle of a file path.
+- One model message with several blocks produces several `assistant` lines with the same `message.id`, one per block.
+- In every case here, the `assistant` line for a block arrives just before that block's `content_block_stop`.
+- Joining a block's deltas reproduces its `assistant` snapshot. This held for all 22 blocks in these files. The one thinking block has empty visible thinking, so joining real thinking text is not tested.
+- Pace in `text.jsonl`: 24 chunks in 0.47 seconds, about 51 chunks per second and 13.5 characters per chunk.
+
+### Tools
+
+- A tool call is a `tool_use` block with `id`, `name` and `input`.
+- Its result comes back as a `user` line whose content is a `tool_result` block with the matching `tool_use_id`.
+- `is_error` on a `tool_result` is sometimes absent. It is missing on the successful `Read` result.
+- The same line may carry `tool_use_result`. Treat it as optional and of unknown shape. It was an object for a successful call (`stdout`, `stderr` and `interrupted` for `Bash`, a `file` object for `Read`), a plain string for a denied or interrupted call, and absent on interruption notes.
+- `Read`, a read-only `Bash` command, and `sleep 20` ran without a permission request.
+
+### Requests to the host
+
+- The request is a `control_request` with `request.subtype: "can_use_tool"`. All four requests here have `tool_name`, `display_name`, `input` and `tool_use_id`. The `Bash` requests also have `description` and `permission_suggestions`, and two of the three have `blocked_path`. Treat every field beyond the first four as optional.
+- The request arrives around the end of the tool call's block. The model's message then finishes at once: `message_delta` and `message_stop` follow within 2 milliseconds, before the host has answered.
+- While the host decides, the CLI emits nothing. In `permission-allow.jsonl` there is a silent gap of 1.5 seconds between the request and the answer.
+- To allow, the host writes:
+  ```json
+  {"type": "control_response", "response": {"subtype": "success", "request_id": "<from the request>", "response": {"behavior": "allow", "updatedInput": { ... }}}}
+  ```
+- To deny, the inner response is `{"behavior": "deny", "message": "<reason>"}`. The agent receives a `tool_result` with `is_error: true` and the reason as its content. The turn still ends in `result` with `subtype: "success"`, and the denial is listed in `permission_denials`.
+- The tool result's `tool_result_meta` records the decision: `accept` after an allow, `reject` after a deny.
+- A question to the user uses the same request, with `tool_name: "AskUserQuestion"`, `requires_user_interaction: true`, and the questions and their options in `input`. The host answers with `allow` and an `updatedInput` that repeats the input and adds `answers`, a map from each question's text to the chosen option's label.
+
+### Interrupt
+
+The host writes `{"type": "control_request", "request_id": "<any>", "request": {"subtype": "interrupt"}}`. Use a different `request_id` for each request that is still open. The CLI answers with a `control_response` whose response is `{"still_queued": []}`. What follows depends on what the agent was doing.
+
+| Interrupted while | What the CLI emits next | `result.terminal_reason` |
+|---|---|---|
+| Streaming text | The partial `assistant` block with `aborted: true`, `content_block_stop`, `message_delta` with a null `stop_reason`, `message_stop`, a `user` note `[Request interrupted by user]` | `aborted_streaming` |
+| Waiting for the host's answer | `control_cancel_request` naming the open request, a `tool_result` with `is_error: true`, a `user` note `[Request interrupted by user for tool use]` | `aborted_tools` |
+| Running a tool | A `tool_result` with `is_error: true` saying the call was stopped while running, the same `user` note | `aborted_tools` |
+
+- In all three the turn ends with `result` of `subtype: "error_during_execution"` and `is_error: true`, with no `result` text.
+- When the host interrupts instead of answering, `control_cancel_request` arrives before the interrupt's own `control_response`. After it, the host must not answer the withdrawn request.
+- The process stays alive after an interrupt. In `interrupt-then-continue.jsonl` the next prompt works and its `result` has `result_index: 1`.
+
+### A prompt sent during a turn
+
+- A second prompt written while a reply is streaming does not join the open turn. The first reply finishes and gets its `result`. Then the second prompt runs as its own turn, with its own `init` and a `result` with `result_index: 1`.
+
+### The end of a turn
+
+- A turn that the process survives ends with exactly one `result`. It carries `subtype`, `is_error`, `terminal_reason`, `stop_reason`, `num_turns`, `result_index`, `total_cost_usd`, `usage` and `duration_ms`. A success also has the final text in `result`, equal to the last text block.
+
+## What this means for globe's model
+
+Four things are separate and need separate state:
+
+- **The session**, named by `session_id`. It outlives a process.
+- **The process**, which can exit or be killed at any moment, with or without a `result`.
+- **The turn**, which ends in success, in an error, in an interrupt, or with no `result` at all.
+- **Open requests to the user**, which the host answers or the CLI withdraws.
+
+## What these recordings do not cover
+
+- Subagents, where `parent_tool_use_id` is set, and tools that run in parallel.
+- MCP tools, images, file attachments, hooks, and context compaction.
+- Failures after startup: an API error, a retry, a rate limit that blocks, a crash.
+- A request to the host that is never answered and never interrupted.
+- Several requests open at once, plan approval, and a late answer to a withdrawn request.
+- Changing the model or the permission mode in the middle of a session.
+- A model with long visible thinking, or a reply longer than a few hundred characters.
+- Any model but `haiku`, and a session started with the user's normal settings.
+
+## Risks
+
+- `--permission-prompt-tool stdio` has no entry of its own in `claude --help`, which mentions the flag only under `--permission-prompts`. It worked on this version.
+- The `control_request`, `control_response` and `control_cancel_request` lines are the channel Anthropic's Agent SDK uses to drive the CLI. The supported way to use that channel is the SDK, which exists for TypeScript and Python and not for Rust. globe speaks it directly, so a CLI update can break globe.
+- Keep the wire types in one module, ignore what is unknown, and re-record after each CLI update and read the diff.
+
+An independent review on 2026-12-20 reported that the prompt line, the allow and deny decisions, and interrupt are described in Anthropic's Agent SDK documentation, and that the exact request and response lines match the SDK's Python source. Those references were not rechecked when this file was written.
+
+## Scrubbing
+
+These files are committed, so the recorder removes what is personal before writing, and then refuses to write if a home path, an email address or a token prefix is left anywhere, including in text joined across stream chunks.
+
+- Sessions run in `/tmp/globe-fixture/<scenario>`, so no path names a user. Paths are left as recorded, because a streamed tool call can split a path across chunks.
+- Every UUID, message id, request id and tool id is renumbered in order of appearance. Equal ids stay equal within a scenario, including across the two resume files.
+- Every timestamp is moved so the scenario starts at 2026-01-01T00:00:00Z. Gaps between timestamps are kept.
+- In `init`, the lists `plugins`, `skills`, `slash_commands` and `terminal_slash_commands` are emptied, and `messaging_socket_path` is replaced.
+- In `rate_limit_event`, `rate_limit_info` keeps only `status` and `rateLimitType`.
+- A thinking block's `signature` holds the model's thinking in encrypted form. It is replaced with the word `scrubbed`.
+- In `result`, `credential_expires_at` is replaced with a fixed date.
+
+Token counts and the cost of each turn are left as recorded. They describe these tiny sessions, not the account.

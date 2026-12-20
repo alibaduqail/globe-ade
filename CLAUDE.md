@@ -67,6 +67,12 @@ Run `. "$HOME/.cargo/env"` first in a fresh shell.
 
 Use the `verify-globe` skill in `.claude/skills/` to prove any change a user can see.
 
+## Talking to Claude Code
+
+`fixtures/claude-code/` holds real recorded sessions with the Claude Code CLI, and its `README.md` lists what they show: the messages, the permission exchange, interrupt, and resume. Design and test against those files. Do not write protocol code from memory.
+
+Re-record with `scripts/record-claude-session.py fixtures/claude-code` after a CLI update, and read the diff.
+
 ## Code rules
 
 - `gpui` and `gpui_platform` are pinned exactly in the root `Cargo.toml`. Upgrade them on purpose, never as a side effect.

@@ -1,0 +1,645 @@
+//! Claude Code's stream-json lines. No other module knows a field name of
+//! them.
+//!
+//! [`parse`] reads one line from stdout, and a [`Decoder`] turns it into
+//! session events. [`encode`] writes a [`Command`] as a line for stdin, and
+//! [`parse_host_line`] reads such a line back.
+
+use std::collections::HashMap;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::session::{
+    Ask, BlockContent, BlockId, BlockKind, Choice, Command, Decision, Event, Outcome, Question,
+    RequestId, SessionId, ToolCallId,
+};
+
+/// One stdout line, parsed. A line of a type this module does not know still
+/// parses, and decodes to [`Event::Unrecognized`].
+#[derive(Debug)]
+pub struct Incoming(Parsed);
+
+#[derive(Debug)]
+enum Parsed {
+    Known(Wire),
+    Unknown(String),
+}
+
+/// The line is not JSON.
+#[derive(Debug)]
+pub struct NotJson(serde_json::Error);
+
+impl fmt::Display for NotJson {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "line is not JSON: {}", self.0)
+    }
+}
+
+impl std::error::Error for NotJson {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+pub fn parse(line: &str) -> Result<Incoming, NotJson> {
+    if let Ok(wire) = serde_json::from_str::<Wire>(line) {
+        return Ok(Incoming(Parsed::Known(wire)));
+    }
+    let value: Value = serde_json::from_str(line).map_err(NotJson)?;
+    Ok(Incoming(Parsed::Unknown(kind_of(&value))))
+}
+
+/// Names a line this module does not know by its discriminating fields, such
+/// as `system/compact_boundary`.
+fn kind_of(value: &Value) -> String {
+    const PATHS: [&str; 7] = [
+        "/type",
+        "/subtype",
+        "/event/type",
+        "/event/delta/type",
+        "/event/content_block/type",
+        "/message/content/0/type",
+        "/request/subtype",
+    ];
+    let parts: Vec<&str> = PATHS
+        .iter()
+        .filter_map(|path| value.pointer(path)?.as_str())
+        .collect();
+    if parts.is_empty() {
+        "untyped".to_owned()
+    } else {
+        parts.join("/")
+    }
+}
+
+/// Decoding state for one session: which wire block each [`BlockId`] names.
+/// Keep one for the life of the session, so block ids never repeat.
+#[derive(Debug, Default)]
+pub struct Decoder {
+    next_block: u64,
+    /// Blocks that streamed, by the API message they belong to, in the order
+    /// they started.
+    messages: HashMap<String, Vec<StreamedBlock>>,
+}
+
+#[derive(Debug)]
+struct StreamedBlock {
+    index: u64,
+    id: BlockId,
+    settled: bool,
+}
+
+impl Decoder {
+    /// Forgets the wire blocks of the process that ended. Call it when a new
+    /// process takes over the session.
+    pub fn restart(&mut self) {
+        self.messages.clear();
+    }
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn decode(&mut self, incoming: Incoming) -> Vec<Event> {
+        let wire = match incoming.0 {
+            Parsed::Known(wire) => wire,
+            Parsed::Unknown(kind) => return vec![Event::Unrecognized { kind }],
+        };
+        match wire {
+            Wire::System(System::Init {
+                session_id,
+                model,
+                cwd,
+            }) => vec![Event::TurnStarted {
+                session: SessionId::new(session_id),
+                model,
+                cwd,
+            }],
+            Wire::System(System::Status | System::ThinkingTokens) => Vec::new(),
+            Wire::StreamEvent {
+                api_message_id,
+                event,
+            } => self
+                .stream_event(api_message_id, event)
+                .into_iter()
+                .collect(),
+            Wire::Assistant { message, aborted } => message
+                .content
+                .into_iter()
+                .map(|content| Event::BlockCompleted {
+                    block: self.settle(&message.id),
+                    content: content.into(),
+                    aborted,
+                })
+                .collect(),
+            Wire::User { message } => message
+                .content
+                .into_iter()
+                .filter_map(|block| match block {
+                    UserBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        is_error,
+                    } => Some(Event::ToolFinished {
+                        call: ToolCallId::new(tool_use_id),
+                        output: content.into_text(),
+                        is_error,
+                    }),
+                    UserBlock::Text { text } if INTERRUPTION_NOTES.contains(&text.as_str()) => None,
+                    UserBlock::Text { .. } => Some(Event::Unrecognized {
+                        kind: "user/text".to_owned(),
+                    }),
+                })
+                .collect(),
+            Wire::ControlRequest {
+                request_id,
+                request:
+                    ControlRequest::CanUseTool {
+                        tool_name,
+                        input,
+                        tool_use_id,
+                        description,
+                    },
+            } => vec![Event::RequestOpened {
+                request: RequestId::new(request_id),
+                call: ToolCallId::new(tool_use_id),
+                ask: ask(tool_name, input, description),
+            }],
+            Wire::ControlCancelRequest { request_id } => vec![Event::RequestWithdrawn {
+                request: RequestId::new(request_id),
+            }],
+            Wire::ControlResponse | Wire::RateLimitEvent => Vec::new(),
+            Wire::Result(result) => vec![Event::TurnFinished {
+                outcome: result.outcome(),
+            }],
+        }
+    }
+
+    fn stream_event(&mut self, message: String, event: StreamEvent) -> Option<Event> {
+        match event {
+            StreamEvent::ContentBlockStart {
+                index,
+                content_block,
+            } => Some(Event::BlockStarted {
+                block: self.block_at(message, index),
+                kind: match content_block {
+                    StartBlock::Text => BlockKind::Text,
+                    StartBlock::Thinking => BlockKind::Thinking,
+                    StartBlock::ToolUse { id, name } => BlockKind::ToolCall {
+                        call: ToolCallId::new(id),
+                        name,
+                    },
+                },
+            }),
+            StreamEvent::ContentBlockDelta { index, delta } => {
+                let text = match delta {
+                    Delta::Text { text }
+                    | Delta::Thinking { thinking: text }
+                    | Delta::InputJson { partial_json: text } => text,
+                    Delta::Signature => return None,
+                };
+                Some(Event::BlockDelta {
+                    block: self.block_at(message, index),
+                    text,
+                })
+            }
+            StreamEvent::MessageStart
+            | StreamEvent::MessageDelta
+            | StreamEvent::MessageStop
+            | StreamEvent::ContentBlockStop => None,
+        }
+    }
+
+    fn block_at(&mut self, message: String, index: u64) -> BlockId {
+        let blocks = self.messages.entry(message).or_default();
+        if let Some(block) = blocks.iter().find(|b| b.index == index) {
+            return block.id;
+        }
+        let id = BlockId::new(self.next_block);
+        self.next_block += 1;
+        blocks.push(StreamedBlock {
+            index,
+            id,
+            settled: false,
+        });
+        id
+    }
+
+    /// The block an `assistant` snapshot settles. A snapshot names its message
+    /// but not the block's index, so it belongs to the message's first block
+    /// that started and is not settled, or else to a new block.
+    fn settle(&mut self, message: &str) -> BlockId {
+        let open = self
+            .messages
+            .get_mut(message)
+            .and_then(|blocks| blocks.iter_mut().find(|b| !b.settled));
+        if let Some(block) = open {
+            block.settled = true;
+            return block.id;
+        }
+        let id = BlockId::new(self.next_block);
+        self.next_block += 1;
+        id
+    }
+}
+
+const INTERRUPTION_NOTES: [&str; 2] = [
+    "[Request interrupted by user]",
+    "[Request interrupted by user for tool use]",
+];
+
+fn ask(tool: String, input: Value, description: Option<String>) -> Ask {
+    if tool == "AskUserQuestion"
+        && let Ok(parsed) = QuestionsInput::deserialize(&input)
+    {
+        return Ask::Question {
+            questions: parsed.questions.into_iter().map(Into::into).collect(),
+            input,
+        };
+    }
+    Ask::Permission {
+        tool,
+        input,
+        description,
+    }
+}
+
+/// Encodes `command` as the line the host writes to stdin, without the
+/// newline. `interrupt_id` names an interrupt, and is unused for other
+/// commands. Give each interrupt that is still open a different one.
+pub fn encode(command: &Command, interrupt_id: &str) -> String {
+    let line = match command {
+        Command::Prompt(text) => HostWire::User {
+            message: Prompt {
+                role: Role::User,
+                content: text.clone(),
+            },
+        },
+        Command::Answer { request, decision } => HostWire::ControlResponse {
+            response: Reply::Success {
+                request_id: request.as_str().to_owned(),
+                response: match decision {
+                    Decision::Allow { input } => Behavior::Allow {
+                        updated_input: input.clone(),
+                    },
+                    Decision::Deny { message } => Behavior::Deny {
+                        message: message.clone(),
+                    },
+                },
+            },
+        },
+        Command::Interrupt => HostWire::ControlRequest {
+            request_id: interrupt_id.to_owned(),
+            request: HostRequest::Interrupt,
+        },
+    };
+    serde_json::to_string(&line).expect("host lines hold only strings and JSON values")
+}
+
+/// The decision that answers a question request. `input` is the request's
+/// own input, and `chosen` pairs each question's text with the label of the
+/// option picked.
+pub fn answer_questions(input: &Value, chosen: &[(&str, &str)]) -> Decision {
+    let mut input = input.clone();
+    let answers: serde_json::Map<String, Value> = chosen
+        .iter()
+        .map(|(question, label)| ((*question).to_owned(), Value::from(*label)))
+        .collect();
+    if let Some(fields) = input.as_object_mut() {
+        fields.insert("answers".to_owned(), Value::Object(answers));
+    }
+    Decision::Allow { input }
+}
+
+/// A line the host wrote to stdin, read back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostLine {
+    pub command: Command,
+    /// The interrupt's id, to give [`encode`] when writing the line again.
+    pub interrupt_id: Option<String>,
+}
+
+/// Reads back a line [`encode`] could have written. `None` for anything else.
+pub fn parse_host_line(line: &str) -> Option<HostLine> {
+    let (command, interrupt_id) = match serde_json::from_str(line).ok()? {
+        HostWire::User { message } => (Command::Prompt(message.content), None),
+        HostWire::ControlResponse {
+            response:
+                Reply::Success {
+                    request_id,
+                    response,
+                },
+        } => (
+            Command::Answer {
+                request: RequestId::new(request_id),
+                decision: match response {
+                    Behavior::Allow { updated_input } => Decision::Allow {
+                        input: updated_input,
+                    },
+                    Behavior::Deny { message } => Decision::Deny { message },
+                },
+            },
+            None,
+        ),
+        HostWire::ControlRequest {
+            request_id,
+            request: HostRequest::Interrupt,
+        } => (Command::Interrupt, Some(request_id)),
+    };
+    Some(HostLine {
+        command,
+        interrupt_id,
+    })
+}
+
+// What the CLI writes.
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Wire {
+    System(System),
+    StreamEvent {
+        api_message_id: String,
+        event: StreamEvent,
+    },
+    Assistant {
+        message: AssistantMessage,
+        #[serde(default)]
+        aborted: bool,
+    },
+    User {
+        message: UserMessage,
+    },
+    ControlRequest {
+        request_id: String,
+        request: ControlRequest,
+    },
+    ControlCancelRequest {
+        request_id: String,
+    },
+    ControlResponse,
+    RateLimitEvent,
+    Result(TurnResult),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "subtype", rename_all = "snake_case")]
+enum System {
+    Init {
+        session_id: String,
+        model: String,
+        cwd: String,
+    },
+    Status,
+    ThinkingTokens,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum StreamEvent {
+    MessageStart,
+    MessageDelta,
+    MessageStop,
+    ContentBlockStart {
+        index: u64,
+        content_block: StartBlock,
+    },
+    ContentBlockDelta {
+        index: u64,
+        delta: Delta,
+    },
+    ContentBlockStop,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum StartBlock {
+    Text,
+    Thinking,
+    ToolUse { id: String, name: String },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type")]
+enum Delta {
+    #[serde(rename = "text_delta")]
+    Text { text: String },
+    #[serde(rename = "thinking_delta")]
+    Thinking { thinking: String },
+    #[serde(rename = "input_json_delta")]
+    InputJson { partial_json: String },
+    #[serde(rename = "signature_delta")]
+    Signature,
+}
+
+#[derive(Debug, Deserialize)]
+struct AssistantMessage {
+    id: String,
+    content: Vec<ContentBlock>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ContentBlock {
+    Text {
+        text: String,
+    },
+    Thinking {
+        thinking: String,
+    },
+    ToolUse {
+        id: String,
+        name: String,
+        input: Value,
+    },
+}
+
+impl From<ContentBlock> for BlockContent {
+    fn from(block: ContentBlock) -> Self {
+        match block {
+            ContentBlock::Text { text } => BlockContent::Text(text),
+            ContentBlock::Thinking { thinking } => BlockContent::Thinking(thinking),
+            ContentBlock::ToolUse { id, name, input } => BlockContent::ToolCall {
+                call: ToolCallId::new(id),
+                name,
+                input,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct UserMessage {
+    content: Vec<UserBlock>,
+}
+
+/// A tool result's content: plain text, or a list of parts such as text and
+/// images.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ToolOutput {
+    Text(String),
+    Parts(Vec<Value>),
+}
+
+impl ToolOutput {
+    /// The text a transcript shows. A part that is not text is named in
+    /// brackets, so the reader can tell something was there.
+    fn into_text(self) -> String {
+        match self {
+            ToolOutput::Text(text) => text,
+            ToolOutput::Parts(parts) => parts
+                .iter()
+                .map(
+                    |part| match (part["type"].as_str(), part["text"].as_str()) {
+                        (Some("text"), Some(text)) => text.to_owned(),
+                        (kind, _) => format!("[{}]", kind.unwrap_or("unknown")),
+                    },
+                )
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum UserBlock {
+    ToolResult {
+        tool_use_id: String,
+        content: ToolOutput,
+        #[serde(default)]
+        is_error: bool,
+    },
+    Text {
+        text: String,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "subtype", rename_all = "snake_case")]
+enum ControlRequest {
+    CanUseTool {
+        tool_name: String,
+        input: Value,
+        tool_use_id: String,
+        description: Option<String>,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+struct QuestionsInput {
+    questions: Vec<WireQuestion>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireQuestion {
+    question: String,
+    header: Option<String>,
+    options: Vec<WireChoice>,
+    #[serde(default)]
+    multi_select: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireChoice {
+    label: String,
+    description: Option<String>,
+}
+
+impl From<WireQuestion> for Question {
+    fn from(q: WireQuestion) -> Self {
+        Question {
+            text: q.question,
+            header: q.header,
+            options: q
+                .options
+                .into_iter()
+                .map(|c| Choice {
+                    label: c.label,
+                    description: c.description,
+                })
+                .collect(),
+            multi_select: q.multi_select,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TurnResult {
+    #[serde(default)]
+    is_error: bool,
+    terminal_reason: Option<String>,
+    errors: Option<Vec<String>>,
+}
+
+impl TurnResult {
+    fn outcome(self) -> Outcome {
+        match self.terminal_reason.as_deref() {
+            Some("aborted_streaming" | "aborted_tools") => Outcome::Interrupted,
+            _ if self.is_error => Outcome::Failed {
+                errors: self.errors.unwrap_or_default(),
+            },
+            _ => Outcome::Completed,
+        }
+    }
+}
+
+// What the host writes.
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum HostWire {
+    User {
+        message: Prompt,
+    },
+    ControlResponse {
+        response: Reply,
+    },
+    ControlRequest {
+        request_id: String,
+        request: HostRequest,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Prompt {
+    role: Role,
+    content: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Role {
+    User,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "subtype", rename_all = "snake_case")]
+enum Reply {
+    Success {
+        request_id: String,
+        response: Behavior,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "behavior", rename_all = "snake_case")]
+enum Behavior {
+    Allow {
+        #[serde(rename = "updatedInput")]
+        updated_input: Value,
+    },
+    Deny {
+        message: String,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "subtype", rename_all = "snake_case")]
+enum HostRequest {
+    Interrupt,
+}

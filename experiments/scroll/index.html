@@ -1,0 +1,1284 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scroll motion · globe</title>
+<style>
+  * { box-sizing:border-box }
+  body { margin:0; font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; -webkit-font-smoothing:antialiased }
+  button { font:inherit; color:inherit; padding:0; border:0; background:none; cursor:pointer; border-radius:7px; touch-action:manipulation }
+  button:focus-visible, [tabindex]:focus-visible { outline:2px solid #bfafff; outline-offset:-2px }
+  button:disabled { opacity:.36; cursor:default }
+  svg { display:block; width:18px; height:18px; stroke:currentColor; stroke-width:1.6; stroke-linecap:round; stroke-linejoin:round; fill:none; flex-shrink:0 }
+  .defs { position:absolute; width:0; height:0; overflow:hidden }
+  .study {
+    --paper:#1b1b20; --sub:#a09eac; --type:#efedf5; --stroke:#ffffff12;
+    --mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace;
+    display:grid; grid-template-columns:clamp(236px,21vw,286px) minmax(0,1fr);
+    height:100dvh; padding:9px 9px 9px 0; color:var(--type); color-scheme:dark;
+    background:
+      radial-gradient(ellipse 68% 76% at 0 112%,#8179d3 0%,#6255a080 44%,transparent 78%),
+      radial-gradient(ellipse 55% 74% at -13% -20%,#f3a583 2%,#b06564 50%,transparent 92%),
+      linear-gradient(150deg,#804656,#503958 32%,#332a49 65%,#604376);
+  }
+  aside { position:relative; display:flex; flex-direction:column; overflow:hidden; padding:0 16px; color:#fffbfc; user-select:none }
+  .brand { display:flex; align-items:center; gap:8px; margin:21px 10px 32px; font-size:23px; line-height:1; letter-spacing:-.05em; font-weight:650 }
+  .brand svg { width:27px; height:27px; transform:rotate(-27deg); stroke-width:1.4 }
+  aside h1 { margin:0 11px 10px; font-size:12px; color:#ffffffc9; font-weight:550 }
+  .modes { border:none; margin:0; padding:0; min-width:0; display:grid; gap:2px }
+  .modes :where(button), .play { display:flex; align-items:center; padding:0 12px; height:39px; border-radius:11px; gap:12px; font-size:14px; font-weight:500 }
+  .divider { height:1px; background:#ffffff26; margin:8px 10px }
+  .modes :where(button) svg { width:21px; height:21px; stroke-width:1.5 }
+  .modes :where(button:hover) { background:#ffffff12 }
+  .modes [aria-pressed=true] { background:#ffffff24; box-shadow:inset 0 1px 0 #ffffff18,0 2px 5px #2214410a }
+  kbd { font:500 11px/18px -apple-system,BlinkMacSystemFont,sans-serif; width:18px; border-radius:5px; color:#ffffffe0; margin-left:auto; background:#ffffff12; box-shadow:0 0 0 1px #ffffff0d }
+  .description { margin:18px 11px 22px; min-height:60px; font-size:13px; line-height:20px; color:#fff9ffdb; text-wrap:pretty }
+  .transport { display:flex; gap:6px; margin-left:10px }
+  .rate { font-size:13px; min-width:42px; font-variant-numeric:tabular-nums; font-weight:500; border:1px solid #ffffff30; border-radius:9px }
+  .rate:hover,.rate[aria-pressed=true] { background:#ffffff1a }
+  .play { background:#fffcfc; color:#4a334b; box-shadow:0 2px 6px #23123621; font-weight:600; gap:8px; align-self:flex-start; height:35px; font-size:13px; position:relative; border-radius:9px }
+  .play:hover { background:#ffedf3 }
+  .play:active { transform:scale(.98) }
+  .play svg { width:14px; height:14px; fill:currentColor; stroke:none }
+  .play[aria-pressed=true] .start, .play[aria-pressed=false] .stop { display:none }
+  .planet { flex:1; position:relative; margin:0 -16px -9px; pointer-events:none; overflow:hidden; mask-image:linear-gradient(transparent,black 21%) }
+  .planet canvas { position:absolute; width:100%; height:100%; left:0; bottom:0 }
+  main { min-width:0; min-height:0; display:grid; grid-template-columns:minmax(0,1fr); grid-template-rows:54px minmax(0,1fr); background:var(--paper);
+    box-shadow:0 6px 36px #1d102c54,0 1px 4px #1409243d,0 0 0 1px #ffffff13; border-radius:15px; overflow:hidden; isolation:isolate }
+  header { display:flex; align-items:center; gap:10px; padding:0 18px 0 23px; font-size:13px; user-select:none; border-bottom:1px solid var(--stroke); color:var(--sub) }
+  .title { font-size:13px; font-weight:550; color:var(--type); min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; letter-spacing:-.01em; margin:0 }
+  .project,.turns { display:flex; align-items:center; gap:8px; white-space:nowrap }
+  .project svg:where(:last-child) { width:14px; color:#73717e }
+  .turns { margin-left:auto; font-variant-numeric:tabular-nums; font-size:12px; gap:2px }
+  .turns span { margin-right:7px }
+  .turns button, .copy { width:27px; height:27px; display:grid; place-items:center; color:#c9c6d2 }
+  header button:hover:enabled, .copy:hover { background:#ffffff0e; color:white }
+  .stage { position:relative; min-height:0; overflow:hidden; --gutter:clamp(84px,10vw,148px); --indent:clamp(38px,6vw,100px) }
+  .viewport { height:100%; overflow:auto; overscroll-behavior:contain; scrollbar-width:none; overflow-anchor:none }
+  .viewport::-webkit-scrollbar { display:none }
+  .viewport:focus-visible { outline-width:1px; outline-color:#c2beff61 }
+  .sheet { overflow:clip }
+  article { position:relative; width:min(740px,100% - var(--gutter) - var(--indent)); margin-left:max(var(--indent),(100% - 740px - var(--gutter) + var(--indent)) / 2); padding:34px 0 70px;
+    font-size:15px; line-height:1.62; letter-spacing:-.005em; overflow:clip }
+  .block { position:relative; transform-origin:50% 0; width:100% }
+  .question { display:flow-root; margin-top:38px }
+  .question:first-child { margin-top:0 }
+  .bubble { width:fit-content; max-width:88%; margin-left:auto; background:linear-gradient(115deg,#383442,#393547); color:#f7f5fd; padding:13px 18px; border-radius:18px 18px 5px 18px; box-shadow:inset 0 0 0 1px #ffffff09 }
+  .author { display:flex; align-items:center; gap:8px; font-size:14px; font-weight:580; margin:26px 0 9px }
+  .author svg { color:#ffa678; width:21px; height:21px; stroke-width:2.6 }
+  .author time { font-size:12px; font-weight:400; color:var(--sub); margin-left:2px }
+  .prose { margin:9px 0; color:#e5e3eb; text-wrap:pretty }
+  code { font-family:var(--mono); font-size:.88em; padding:.13em .32em; border-radius:5px; color:#d7c9ff; background:#b49af71b; overflow-wrap:anywhere }
+  .file,.line { background:#141419; border-inline:1px solid #ffffff14; --inset:16px }
+  .file { display:flex; gap:9px; align-items:center; padding:0 10px 0 var(--inset); height:42px; font-size:12.5px; margin-top:19px;
+    border-top:1px solid #ffffff12; border-radius:12px 12px 0 0; background:#26262d; color:#d4d2db; font-weight:500 }
+  .file>svg { width:16px; color:#bab1f8 }
+  .file .delta { display:flex; margin-left:auto; gap:7px; font:12px var(--mono) }
+  .delta b { font-weight:500; color:#86d6b2 }
+  .delta b+b { color:#f398a6 }
+  .copy svg { width:15px }
+  .line { display:flex; font:13px/22px var(--mono); padding-right:var(--inset); letter-spacing:0; color:#e0dfeb; white-space:pre-wrap; overflow-wrap:anywhere; tab-size:2; font-variant-ligatures:none }
+  .line .num { color:#737380; text-align:right; margin-right:16px; width:44px; flex:none; user-select:none }
+  .pad { height:13px }
+  .end { border-bottom:1px solid var(--stroke); margin-bottom:18px; border-radius:0 0 12px 12px }
+  .plus { background:#1d302a }
+  .minus { background:#35242a }
+  .plus .num,.ok { color:#83d9b3 }
+  .minus .num { color:#ffa0a8 }
+  .kw { color:#c8a8ff }
+  .str { color:#ffc599 }
+  .fn { color:#94c9fb }
+  .type { color:#76d2cc }
+  .cm { color:#9b99a7 }
+  .term { padding-left:var(--inset) }
+  .result { display:flex; align-items:center; gap:8px; font-size:13px; color:#b2b1bf; margin:14px 0 6px; letter-spacing:0 }
+  .result svg { width:16px; height:16px; color:#85d7b4 }
+  .stage>canvas,.light { position:absolute; inset:0; width:100%; height:100%; pointer-events:none }
+  .stage>canvas { left:auto }
+  .light { opacity:0; background:linear-gradient(to bottom,#ffa98366, #e093ff16 2%,transparent 12%,transparent 88%,#90a1ff1c 98%,#b894ff75); mix-blend-mode:screen }
+  .rail-holder { position:sticky; top:0; height:0; z-index:1 }
+  .rail { position:absolute; right:0; width:44px; cursor:ns-resize; touch-action:none; user-select:none }
+  .native .rail { display:none }
+  .native .viewport { scrollbar-width:auto }
+  .native .viewport::-webkit-scrollbar { display:initial }
+  .tip,.return { padding:6px 11px; background:#34313deb; border:1px solid #ffffff21; border-radius:9px; font-size:12px }
+  .tip { position:absolute; right:49px; pointer-events:none; transform:translateY(-50%); backdrop-filter:blur(14px); box-shadow:0 4px 20px #0003 }
+  .return { display:flex; flex:none; max-width:min(40%,330px); align-items:center; gap:8px; margin-left:auto; height:30px; border-radius:15px; font-weight:500; color:#ffdecb; background:#403332; border-color:#ffbf9629; transform-origin:100% 50% }
+  .return svg { color:#ffc29e; width:16px }
+  .return span { padding-left:8px; border-left:1px solid #ffffff38; color:#f2d8cc; min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-weight:400 }
+  .return:hover { background:#53403d }
+  .return:not([hidden]) + .turns { margin-left:0 }
+  .return[hidden], [hidden] { display:none }
+  .mark { position:absolute; height:25px; border-radius:5px; pointer-events:none; box-shadow:inset 2px 0 #ffbc90; background:linear-gradient(90deg,#ffc49726,#ffb88808); top:0 }
+  .overview { width:28px; height:27px; flex:none; color:#bbb7cc; display:grid; place-items:center }
+  .overview[aria-pressed=true] { background:#b89cff21; color:#d9c9ff }
+  .overview svg { width:16px }
+  .atlas,.deck { position:absolute; inset:0 0 auto; height:var(--pane-height); pointer-events:none; user-select:none }
+  .atlas[hidden],.deck[hidden],.overview[hidden],.tab[hidden],.pigment canvas[hidden] { display:none }
+  .miniature canvas { width:100%; height:100%; display:block }
+  .tab i { font:500 11px var(--mono); flex:none; color:#cfbaff }
+  .atlas-on article { transform-origin:0 0 }
+  .miniature { position:absolute; border-radius:9px; background:#150f260c; box-shadow:0 0 0 1px #ffffff12,0 8px 32px #0002 }
+  .locator { position:absolute; top:0; left:-3px; right:-3px; border-radius:6px; background:#baa1ff12; border:1px solid #b8a1ffad; box-shadow:0 0 15px #ae8aff15,inset 0 0 12px #aa88ff0c }
+  .locator::before { content:""; position:absolute; top:20%; bottom:20%; width:3px; left:-2px; background:#d7c9ff; border-radius:4px }
+  .chapters { position:absolute; left:42%; right:9%; top:var(--pad); bottom:var(--pad); display:grid; grid-auto-rows:1fr }
+  .chapter { display:flex; align-items:center; min-width:0; min-height:0; padding:0 5%; gap:14px; text-align:left; position:relative; color:#ccc9d5 }
+  .chapter::before { content:""; position:absolute; inset:5% 0; border-radius:12px; z-index:-1 }
+  .chapter:hover::before { background:#ffffff08 }
+  .chapter[aria-current=true]::before { background:linear-gradient(100deg,#b89cff24,#b89cff0b); box-shadow:inset 0 0 0 1px #d3beff1c }
+  .chapter[aria-current=true] { color:white }
+  .chapter i { display:grid; place-items:center; width:27px; height:27px; flex:none; border-radius:50%; font:500 12px var(--mono); font-style:normal; border:1px solid #ffffff26; color:#b2acbd }
+  .chapter[aria-current=true] i { background:#d2c0ff; color:#342942; border-color:transparent; box-shadow:0 0 20px #ba9aff33 }
+  .chapter strong { display:block; font-size:15px; font-weight:540; letter-spacing:-.015em }
+  .chapter small { font-size:12px; color:var(--sub) }
+  .chapter time { margin-left:auto; color:var(--sub); font-size:12px; white-space:nowrap }
+  .chapter span,.chapter strong,.chapter small { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+  .atlas.ready .chapter { pointer-events:auto }
+  .atlas.ready .miniature { pointer-events:auto; cursor:ns-resize; touch-action:none }
+  .atlas.dense .chapter small { display:none }
+  .atlas.dense .chapter i { width:19px; height:19px; font-size:10px }
+  .atlas.compact .chapter time { display:none }
+  .atlas.compact .chapters { right:7%; left:38% }
+  .atlas.compact .chapter { gap:7px; padding:0 4% }
+  .atlas.compact .chapter i { width:18px; height:18px; font-size:10px }
+  .atlas.compact .chapter strong { font-size:12px }
+  .atlas.compact .chapter small { font-size:10.5px }
+  .deck { height:74px; background:linear-gradient(var(--paper),#1b1b20de 45%,transparent) }
+  .tab { display:flex; align-items:center; gap:9px; position:absolute; top:0; left:0; color:#eae5f7; border:1px solid #ffffff1f; padding:0 12px; border-radius:12px; white-space:nowrap; transform-origin:0 0; text-align:left; font-size:13px; font-weight:550; box-shadow:0 5px 15px #0004; overflow:hidden }
+  .tab span { overflow:hidden; text-overflow:ellipsis }
+  .tab:focus-visible { z-index:2 }
+  .tab:hover { border-color:#d9c6ff73 }
+  .pigment { position:absolute; top:0; left:0; pointer-events:none }
+  .pigment canvas { display:block }
+  .silk-on article { overflow:visible }
+  ::selection { background:#8d71d68a; color:white }
+  @media(max-height:660px) {
+    .brand { margin:12px 10px 20px }
+    .description { margin:10px 10px 14px }
+    .modes button { height:34px }
+  }
+  @media(max-width:910px), (max-height:585px) {
+    .study { grid-template-columns:minmax(0,1fr); grid-template-rows:auto minmax(0,1fr); padding:0 7px 7px }
+    aside { overflow:visible; padding:12px 8px 10px; display:grid; grid-template-columns:1fr auto; gap:8px }
+    .modes { display:flex; gap:1px; align-items:center }
+    .brand,aside h1,kbd,.planet,.modes :where(button) svg { display:none }
+    .modes button,.play { height:34px; gap:7px; font-size:13px; padding:0 7px; border-radius:9px }
+    .modes button { justify-content:center }
+    .modes [data-mode="flow"] svg { display:block; width:17px; height:17px }
+    .divider { width:1px; height:17px; margin:0 5px }
+    .transport { margin:0 }
+    .description { margin:0 0 1px 4px; min-height:0; grid-column:1/-1; grid-row:2; font-size:12px; line-height:17px }
+    .stage { --gutter:94px; --indent:32px }
+    main { grid-template-rows:45px minmax(0,1fr) }
+    .play { margin:0; justify-content:center }
+    header { padding:0 12px 0 18px }
+    article { font-size:14px; padding-top:24px }
+    .line { font-size:12px; line-height:21px }
+  }
+  @media(max-width:690px) {
+    .modes { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:2px }
+    .modes [data-mode="flow"] { grid-row:span 2; height:100%; flex-direction:column; gap:4px }
+    .modes [data-mode="flow"] svg { width:21px; height:21px }
+    .divider { display:none }
+    .transport { display:grid; gap:3px; grid-template-rows:1fr 1fr }
+    .rate { min-width:34px }
+    .modes button,.play { height:31px; padding:0 4px }
+  }
+  @media(max-width:600px) {
+    .study { padding:0 4px 4px }
+    .project { display:none }
+    aside { padding:9px 5px; gap:6px }
+    .modes button { padding:0 3px; font-size:12px }
+    .play { width:34px; padding:0 }
+    .play span { display:none }
+    .stage { --gutter:54px; --indent:16px }
+    .rail { width:32px }
+    .return span { display:none }
+    .description { min-height:34px; font-size:12px; margin:0 4px }
+    .bubble { padding:10px 13px; max-width:96% }
+    .line { font-size:11px; line-height:18px }
+    .line .num { width:26px; margin-right:9px }
+    .line,.file { --inset:9px }
+    .author { margin-top:19px }
+    article { padding-top:18px }
+    .file { margin-top:13px; height:36px; font-size:12px; gap:7px }
+    header { gap:4px; padding:0 9px 0 16px }
+  }
+  @media(max-width:365px) {
+    .modes button { padding:0 1px; font-size:11.5px }
+    .title,.turns { font-size:11px }
+  }
+  @media(max-height:390px) { .description { display:none } }
+  .inline .study { height:auto; padding:0; background:none; color:var(--foreground); color-scheme:normal }
+  .inline aside { color:var(--foreground); padding:0 0 10px; overflow:visible }
+  .inline .modes button:hover { background:var(--secondary) }
+  .inline .modes [aria-pressed=true] { background:color-mix(in srgb,var(--foreground) 12%,transparent) }
+  .inline .description { color:color-mix(in srgb,var(--foreground) 74%,transparent); display:block }
+  .inline .viewport { overscroll-behavior:auto }
+  .inline main { height:465px; background:var(--paper); color:var(--type); border-radius:var(--radius,14px); box-shadow:none; color-scheme:dark }
+  .inline .play { color:var(--background); background:var(--foreground) }
+  .inline .rate { border-color:var(--border) }
+  .inline .rate:hover,.inline .rate[aria-pressed=true],.inline .divider { background:color-mix(in srgb,var(--foreground) 13%,transparent) }
+</style>
+</head>
+<body>
+<svg class="defs" aria-hidden="true"><defs>
+  <symbol id="world" viewBox="0 0 24 24">
+    <circle cx="12" cy="12" r="10"/><ellipse cx="12" cy="12" rx="4.8" ry="10"/><path d="M2 12h20M4.2 5.9q7.8 3.3 15.6 0M4.2 18.1q7.8-3.3 15.6 0"/>
+  </symbol>
+  <symbol id="spark" viewBox="0 0 24 24">
+    <path d="M12 2v20M2 12h20M7 3.34l10 17.32M3.34 7l17.32 10M7 20.66L17 3.34M3.34 17L20.66 7"/>
+  </symbol>
+  <symbol id="code" viewBox="0 0 24 24"><path d="M8 7l-5 5 5 5M16 7l5 5-5 5M14 4l-4 16"/></symbol>
+  <symbol id="command" viewBox="0 0 24 24"><path d="m4 6 6 6-6 6M13 18h7"/></symbol>
+  <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" rx="2" width="12" height="13"/><path d="M5 16H4a1 1 0 0 1-1-1V5a2 2 0 0 1 2-2h10a1 1 0 0 1 1 1v1"/></symbol>
+  <symbol id="check" viewBox="0 0 24 24"><path d="M5 12l4 4L19 6"/></symbol>
+  <symbol id="done" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></symbol>
+</defs></svg>
+<div class="study">
+  <aside>
+    <div class="brand"><svg aria-hidden="true"><use href="#world"/></svg>globe</div>
+    <h1>Scroll motion</h1>
+    <fieldset class="modes" aria-label="Scroll motion">
+      <button type="button" data-mode="flow" aria-pressed="true" aria-keyshortcuts="9"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 5h3c8 0 6 10 17 10M2 10h3c7 0 8 8 17 8M2 15h3c7 0 8-9 17-9M2 20h3c8 0 6-11 17-11"/></svg>Flow<kbd aria-hidden="true">9</kbd></button>
+      <button type="button" data-mode="silk" aria-pressed="false" aria-keyshortcuts="7"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 7C8 7 9 1 15 4q4 2 7 1M2 13c6 2 10-7 15-4q3 2 5 1M2 18c7 5 12-6 16-3q2 2 4 1"/></svg>Silk<kbd aria-hidden="true">7</kbd></button>
+      <button type="button" data-mode="ink" aria-pressed="false" aria-keyshortcuts="6"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h4m4 0h10M3 10h11m4 0h3M3 15h6m4 0h5M3 20h13" stroke-width="2.4"/></svg>Ink<kbd aria-hidden="true">6</kbd></button>
+      <button type="button" data-mode="weave" aria-pressed="false" aria-keyshortcuts="1"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 4c11 0 9 8 20 8M2 20c11 0 9-8 20-8M2 9c11 0 9 3 20 3M2 15c11 0 9-3 20-3"/></svg>Weave<kbd aria-hidden="true">1</kbd></button>
+      <div class="divider"></div>
+      <button type="button" data-mode="atlas" aria-pressed="false" aria-keyshortcuts="5"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5l6-2 6 2 6-2v16l-6 2-6-2-6 2zM9 3v16M15 5v16"/></svg>Atlas<kbd aria-hidden="true">5</kbd></button>
+      <button type="button" data-mode="deck" aria-pressed="false" aria-keyshortcuts="8"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="10" width="18" height="11" rx="3"/><path d="M5 6.5h14M8 3h8"/></svg>Deck<kbd aria-hidden="true">8</kbd></button>
+      <button type="button" data-mode="horizon" aria-pressed="false" aria-keyshortcuts="2"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 10q9-9 18 0M2 14q10-6 20 0M3 18q9-3 18 0"/></svg>Horizon<kbd aria-hidden="true">2</kbd></button>
+      <button type="button" data-mode="trace" aria-pressed="false" aria-keyshortcuts="3"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 12a8 8 0 1 1 6 8M2 9l3 3 3-3"/><circle cx="13" cy="12" r="2.3"/></svg>Trace<kbd aria-hidden="true">3</kbd></button>
+      <button type="button" data-mode="native" aria-pressed="false" aria-keyshortcuts="4"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg>Native<kbd aria-hidden="true">4</kbd></button>
+    </fieldset>
+    <p class="description" aria-live="polite"></p>
+    <div class="transport">
+      <button type="button" class="play" aria-pressed="false" aria-label="Play scroll">
+        <svg aria-hidden="true" viewBox="0 0 16 16"><path class="start" d="M3 2q0-1.8 1.7-.85L14 7q1.4 1 0 2L4.7 14.85Q3 15.8 3 14Z"/><rect class="stop" x="2" y="2" width="12" height="12" rx="2.5"/></svg>
+        <span>Play scroll</span>
+      </button>
+      <button type="button" class="rate" aria-pressed="false" aria-label="Half-speed replay" title="Toggle half-speed replay">1×</button>
+    </div>
+    <div class="planet"><canvas aria-hidden="true"></canvas></div>
+  </aside>
+  <main>
+    <header>
+      <div class="project"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 4v12M18 9c0 7-12 3-12 8"/><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="6" r="2.5"/></svg>globe-ade<svg aria-hidden="true" viewBox="0 0 24 24"><path d="m10 6 6 6-6 6"/></svg></div>
+      <h2 class="title">Event name migration</h2>
+      <button type="button" class="overview" hidden aria-pressed="false" aria-label="Conversation overview" title="Toggle conversation overview">
+        <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="4" width="7" height="16" rx="1.5"/><path d="M14 6h7M14 12h7M14 18h7"/></svg>
+      </button>
+      <button type="button" class="return" aria-keyshortcuts="Escape" hidden title="Return to your reading position (Esc)"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 10h10a6 6 0 0 1 0 12H9M9 5l-5 5 5 5" transform="translate(0 -1)"/></svg>Return<span></span></button>
+      <div class="turns">
+        <span></span>
+        <button type="button" class="prev" title="Previous prompt" aria-label="Previous prompt"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 15 6-6 6 6"/></svg></button>
+        <button type="button" class="next" title="Next prompt" aria-label="Next prompt"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></button>
+      </div>
+    </header>
+    <div class="stage">
+      <!-- biome-ignore lint/a11y/noNoninteractiveTabindex: The scrolling region needs keyboard access in WebKit. -->
+      <section class="viewport" tabindex="0" aria-label="Sample agent transcript">
+        <div class="rail-holder">
+          <div class="atlas" hidden>
+            <div class="miniature" aria-hidden="true"><canvas></canvas><div class="locator"></div></div>
+            <div class="chapters"></div>
+          </div>
+          <div class="deck" hidden></div>
+          <div class="rail" aria-hidden="true"></div>
+        </div>
+        <div class="sheet"><article></article></div>
+      </section>
+      <div class="light"></div>
+      <div class="mark" hidden></div>
+      <div class="pigment"><canvas aria-hidden="true"></canvas></div>
+      <canvas aria-hidden="true"></canvas>
+      <div class="tip" hidden></div>
+    </div>
+  </main>
+</div>
+<script>
+"use strict";
+const $ = selector => document.querySelector(selector);
+const article = $("article");
+const viewport = $(".viewport");
+const modes = [...document.querySelectorAll("[data-mode]")];
+const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+const descriptions = {
+  flow: "Silk follows your gesture. Flick faster to see Weave connect messages to the scrollbar.",
+  atlas: "Flick to pull back and see the full conversation. Pick a title to jump there.",
+  ink: "At speed, words turn into strokes of their own color around a clear reading line.",
+  silk: "Scroll over a message. Nearby blocks follow first, then the rest catch up.",
+  deck: "Prompts fold into a stack as you pass them. Click a tab to revisit a prompt.",
+  weave: "Scroll to see each message thread into its spot on the right. Drag the threads to skim.",
+  horizon: "The transcript curves over the edges as you flick. The middle stays flat for reading.",
+  trace: "Flick away from a line, then click Return or press Esc to land where you left off.",
+  native: "Use the same transcript with your device’s usual scrolling and no added motion."
+};
+
+// One short, fixed conversation. Blocks are also the units of the scroll map.
+const ink = {question:"#cbabff", author:"#ffab80", prose:"#e4cee1", code:"#9aaeff", plus:"#77dfba", minus:"#ff92a4", result:"#87dcbd"};
+const blocks = [];
+const turns = [];
+function block(css, content, kind = css) {
+  const el = document.createElement("div");
+  el.className = `block ${css}`;
+  el.innerHTML = content;
+  article.append(el);
+  blocks.push({el, color:ink[kind], kind});
+  return el;
+}
+const icon = name => `<svg aria-hidden="true"><use href="#${name}"/></svg>`;
+function turn(name, question, time) {
+  const el = block("question", `<div class="bubble"><span class="words">${question}</span></div>`);
+  turns.push({name, el, time});
+  block("author", `${icon("spark")}Claude<time>${time}</time>`);
+}
+const say = text => block("prose", `<span class="words">${text}</span>`);
+const done = text => block("result", icon("done") + text);
+const escapeHTML = text => text.replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;");
+function syntax(text) {
+  return text.split(/(\/\/.*|"[^"]*"|\b\w+\b(?=\()|\b(?:pub|fn|impl|let|const|if|else|match|return|for|in|mut|use|struct|u16|str|as)\b|\b[A-Z]\w*)/g)
+    .map((token,i,parts) => {
+      if (i%2===0) return escapeHTML(token);
+      const style = token.startsWith("//") ? "cm" : token.startsWith('"') ? "str"
+        : /^[A-Z]/.test(token) ? "type" : parts[i+1].startsWith("(") ? "fn" : "kw";
+      return `<span class="${style}">${escapeHTML(token)}</span>`;
+    }).join("");
+}
+function snippet(name, start, source) {
+  turns.at(-1).file ??= name;
+  const lines = source.split("\n");
+  const terminal = start === 0;
+  const added = lines.filter(line=>line.startsWith("+")).length;
+  const removed = lines.filter(line=>line.startsWith("-")).length;
+  const diff = added ? `<b>+${added}</b><b>−${removed}</b>` : "";
+  const heading = block("file", `${icon(terminal ? "command" : "code")}${name}<span class="delta">${diff}</span><button type="button" class="copy" title="Copy ${name}" aria-label="Copy ${name}">${icon("copy")}</button>`, "code");
+  const button = heading.querySelector("button");
+  button.onclick = async () => {
+    const content = terminal ? source : lines.filter(line=>!line.startsWith("-")).map(line=>line.replace(/^\+/,"")).join("\n");
+    try {
+      await navigator.clipboard.writeText(content);
+      button.innerHTML = icon("check");
+    } catch {
+      // Local previews can deny clipboard access. Leave the snippet selected for manual copy.
+      const range = document.createRange();
+      range.setStartAfter(heading);
+      range.setEndBefore(end);
+      getSelection().removeAllRanges();
+      getSelection().addRange(range);
+      button.textContent = "⌘C";
+    }
+    setTimeout(()=>button.innerHTML=icon("copy"), 1400);
+  };
+  block("line pad", "", "code");
+  let number = start;
+  for (const line of lines) {
+    if (terminal) {
+      const ok = line.startsWith("ok ") || line.includes("passed");
+      const terminalLine = escapeHTML(line).replace(/(^ok|passed|^✓)/, '<span class="ok">$1</span>');
+      block("line term", `<span class="words">${terminalLine}</span>`,ok?"result":"code");
+    } else {
+      const kind = line[0] === "+" ? "plus" : line[0] === "-" ? "minus" : "code";
+      const label = kind==="minus" ? "−" : kind==="plus" ? "+" : number;
+      if (kind!=="minus") number++;
+      block(`line ${kind}`, `<span class="num" aria-hidden="true">${label}</span><span class="words">${syntax(kind==="code" ? line : line.slice(1))}</span>`, kind);
+    }
+  }
+  const end = block("line pad end", "", "code");
+}
+
+turn("Event names", "Switch the event names to dotted notation. Can we still open traces from older builds?", "2:14 PM");
+say("Yes. I’ll keep the numeric IDs stable and accept both spellings in the reader. That way <code>tool_spawn</code> and <code>tool.spawn</code> resolve to the same event.");
+snippet("src/events.rs", 24, `impl Label {
+    pub fn from_wire(key: &str) -> Option<&'static Self> {
+-        LABELS.iter().find(|l| l.wire == key)
++        LABELS.iter().find(|label| {
++            label.wire == key || label.legacy == key
++        })
+    }
+}`);
+say("The writer has a single path. It always emits the dotted name, even when the input came from an old recording.");
+done("Updated the reader and writer in src/events.rs");
+
+turn("Stable IDs", "Show me what happens to the IDs for tool events.", "2:16 PM");
+say("The four tool events keep IDs <code>121</code> through <code>124</code>. Both names live next to each other in the registry so we can check for collisions in one place.");
+snippet("src/registry.rs", 68, `pub const TOOLS: &[Label] = &[
+    Label::new(121, "tool.spawn",  "tool_spawn"),
+    Label::new(122, "tool.stdout", "tool_stdout"),
+    Label::new(123, "tool.stderr", "tool_stderr"),
+    Label::new(124, "tool.exit",   "tool_exit"),
+];`);
+say("Reading an event by ID still uses the sorted numeric column. There’s no string conversion in that path.");
+snippet("src/events.rs", 32, `pub fn from_id(id: u16) -> Option<&'static Self> {
+    let index = LABELS
+        .binary_search_by_key(&id, |label| label.id)
+        .ok()?;
+
+    LABELS.get(index)
+}`);
+
+turn("Mixed recordings", "What if a session has both spellings? Make sure they end up in one counter.", "2:19 PM");
+say("I found a second lookup in the replay summary. It counted the raw string, so a session spanning the migration showed two rows for one operation.");
+snippet("src/replay.rs", 87, `impl Summary {
+    pub fn record(&mut self, key: &str) {
+-        *self.counts.entry(key.to_owned()).or_default() += 1;
++        match Label::from_wire(key) {
++            Some(label) => {
++                *self.counts.entry(label.id).or_default() += 1;
++            }
++            None => self.unknown += 1,
++        }
+    }
+}`);
+say("The summary now counts by ID. It tracks unknown events separately without holding on to the original text.");
+done("Updated src/replay.rs");
+
+turn("Replay tests", "Add a regression test for that case and run the replay suite.", "2:23 PM");
+say("I used a short recording that crosses the format change midway through a tool call.");
+snippet("tests/replay.rs", 114, `#[test]
+fn mixed_names_share_a_counter() {
+    let mut summary = Summary::default();
+    for key in ["tool_spawn", "tool.stdout", "tool.spawn"] {
+        summary.record(key);
+    }
+
+    assert_eq!(summary.count(121), 2);
+    assert_eq!(summary.count(122), 1);
+    assert_eq!(summary.unknown, 0);
+}`);
+snippet("cargo test --test replay", 0, `running 6 tests
+ok  replay::opens_old_recording
+ok  replay::opens_new_recording
+ok  replay::mixed_names_share_a_counter
+ok  replay::keeps_stable_ids
+ok  replay::counts_unknown_events
+ok  replay::writes_dotted_names
+
+6 passed · 0 failed · 0 ignored`);
+say("All six replay tests passed. The mixed recording produced two spawns and one output event.");
+
+turn("Export format", "Will exporting an old recording change its timestamps or the order of the events?", "2:25 PM");
+say("Only the names change. The exporter walks the original sequence and copies the timestamp and payload directly.");
+snippet("src/export.rs", 41, `for event in recording.events() {
+    let label = Label::from_id(event.id)?;
+    writer.write(Event {
+        name: label.wire,
+        timestamp: event.timestamp,
+        sequence: event.sequence,
+        payload: &event.payload,
+    })?;
+}`);
+say("I compared the original recording with a fresh export, including two events that share a timestamp.");
+snippet("Replay comparison", 0, `✓  Event count         1,284 / 1,284
+✓  Sequence            identical
+✓  Timestamps          identical
+✓  Payloads            identical
+
+   Names normalized    326`);
+done("Verified the round trip");
+
+turn("Migration notes", "Leave a short migration note for anyone using the trace viewer.", "2:28 PM");
+say("<strong>Opening older recordings</strong>");
+say("Open the trace as usual. The viewer groups legacy names like <code>tool_spawn</code> with their new spelling, <code>tool.spawn</code>. Your original recording stays untouched.");
+say("New exports use dotted names. If you filter by event name outside the viewer, update those filters before switching to the new exporter.");
+done("Added a compatibility note to docs/traces.md");
+</script>
+<script>
+const clamp = (v, lo=0, hi=1) => Math.min(hi, Math.max(lo, v));
+const mix = (a,b,t) => a + (b-a)*t;
+const smooth = t => t*t*(3-2*t);
+const canvas = $(".stage>canvas");
+const ctx = canvas.getContext("2d");
+const planet = $(".planet canvas");
+const sphere = planet.getContext("2d");
+const rail = $(".rail");
+const tip = $(".tip");
+const light = $(".light");
+const mark = $(".mark");
+const restore = $(".return");
+const play = $(".play");
+const rate = $(".rate");
+const overview = $(".overview");
+const atlas = $(".atlas"), miniature = $(".miniature"), locator = $(".locator");
+const thumbnail = $(".miniature canvas");
+const deck = $(".deck");
+const pigment = $(".pigment canvas"), brush = pigment.getContext("2d");
+const previous = $(".prev"), next = $(".next"), count = $(".turns span");
+let mode, frame, lastFrame, position, velocity, movement, hovered, drag, trip, pin;
+let height, width, gutter, max, total, track, thumb, compact, globeWidth, globeHeight;
+let offset = 0, touching = false;
+let currentTurn = -1;
+let columnX, columnW, mapX, mapW, mapPad, mapH, focusY;
+let pinned = false, zoom = 0, hold = 0, travel = 0, scrubbing = false;
+const groups = [];
+
+// Keep one code panel together, even when the messages above and below it move.
+for (const b of blocks) {
+  b.words = b.el.querySelector(".words");
+  if (!b.el.classList.contains("line")) groups.push({parts:[]});
+  groups.at(-1).parts.push(b);
+}
+turns.forEach((turn,index)=>{
+  const button = document.createElement("button");
+  button.type="button";
+  button.className="chapter";
+  button.innerHTML=`<i>${index+1}</i><span><strong>${turn.name}</strong><small>${turn.file ?? "docs/traces.md"}</small></span><time>${turn.time}</time>`;
+  $(".chapters").append(button);
+  turn.chapter=button;
+  const tab=document.createElement("button");
+  tab.type="button";
+  tab.className="tab";
+  tab.title=turn.name;
+  tab.innerHTML=`<i>${index+1}</i><span>${turn.name}</span>`;
+  deck.append(tab);
+  turn.tab=tab;
+  tab.onclick=button.onclick=()=>{
+    viewport.focus({preventScroll:true});
+    jump(index);
+  };
+});
+
+function sizeCanvas(element, context, w, h) {
+  const dpr = Math.min(devicePixelRatio, 2);
+  element.width = Math.round(w*dpr);
+  element.height = Math.round(h*dpr);
+  context.setTransform(dpr,0,0,dpr,0,0);
+}
+function measure() {
+  stopTrip();
+  clearPin();
+  resetBlocks();
+  position = viewport.scrollTop;
+  height = viewport.clientHeight;
+  $(".rail-holder").style.setProperty("--pane-height",`${height}px`);
+  rail.style.height = `${height}px`;
+  width = viewport.clientWidth;
+  compact = width < 585;
+  columnX = article.offsetLeft;
+  columnW = article.offsetWidth;
+  gutter = width - columnX - columnW;
+  focusY=height*.45;
+  total = article.offsetHeight;
+  max = Math.max(0,total-height);
+  track = height - 32;
+  thumb = track*height/total;
+  for (const b of blocks) {
+    b.y = b.el.offsetTop;
+    b.h = b.el.offsetHeight;
+    b.content = b.el.querySelector(".num + span")?.textContent.trim() ?? b.el.textContent.trim();
+    b.length = clamp(b.content.length / 60);
+    b.strokes = null;
+  }
+  for (const turn of turns) {
+    turn.y = turn.el.offsetTop;
+    turn.target = clamp(turn.y-turns[0].y,0,max);
+    const bubble = turn.el.firstElementChild;
+    turn.x=columnX+bubble.offsetLeft;
+    turn.w=bubble.offsetWidth;
+    turn.h=bubble.offsetHeight;
+  }
+  for (const group of groups) {
+    group.y=group.parts[0].y;
+    const last=group.parts.at(-1);
+    group.bottom=last.y+last.h;
+  }
+  mapX = Math.round(width*(compact ? .056 : .09));
+  mapW = Math.round(width*(compact ? .24 : .26));
+  mapPad = Math.round(Math.min(32,height*.05));
+  mapH=height-2*mapPad;
+  atlas.classList.toggle("compact",compact);
+  atlas.classList.toggle("dense",height<330);
+  atlas.style.setProperty("--pad",`${mapPad}px`);
+  Object.assign(miniature.style,{left:`${mapX-5}px`,width:`${mapW+10}px`,top:`${mapPad}px`,height:`${mapH}px`});
+  locator.style.height=`${mapH*height/total}px`;
+  if(mode==="ink" || mode==="atlas") measureWords();
+  mark.style.left = `${article.offsetLeft-5}px`;
+  mark.style.width = `${article.offsetWidth+10}px`;
+  canvas.style.width = `${gutter}px`;
+  sizeCanvas(canvas, ctx, gutter, height);
+  globeWidth = planet.clientWidth;
+  globeHeight = planet.clientHeight;
+  sizeCanvas(planet,sphere,globeWidth,globeHeight);
+  drawPlanet();
+  velocity = movement = 0;
+  currentTurn = -1;
+  hovered = null;
+  tip.hidden = true;
+  schedule();
+}
+function turnAt(y) {
+  return Math.max(0,turns.findLastIndex(t=>t.y<=y));
+}
+function updateControls() {
+  const index = position >= max-1 ? turns.length-1 : turnAt(position+height*.25);
+  if (currentTurn!==index) {
+    currentTurn = index;
+    count.textContent = `${index+1} / ${turns.length}`;
+    next.disabled = index===turns.length-1;
+  }
+  previous.disabled = position<=1;
+}
+
+// A section of the globe in the sidebar turns with the transcript.
+const tau = Math.PI*2;
+function drawPlanet() {
+  if (!globeWidth || !globeHeight) return;
+  const g = sphere, r = globeWidth*.87, cy = globeHeight + r*.21;
+  const spin = mode==="native" ? .2 : position/total*1.55;
+  g.clearRect(0,0,globeWidth,globeHeight);
+  g.save();
+  g.translate(globeWidth*.34,cy);
+  g.rotate(-.42);
+  const glow = g.createRadialGradient(0,0,r*.33,0,0,r*1.24);
+  glow.addColorStop(0,"#9d80ed00");
+  glow.addColorStop(.70,"#ddbcff0e");
+  glow.addColorStop(.735,"#ffdeff21");
+  glow.addColorStop(.74,"#ffe9ff0e");
+  glow.addColorStop(1,"#c2a1ff00");
+  g.fillStyle=glow;
+  g.fillRect(-1.3*r,-1.3*r,2.6*r,2.6*r);
+  g.beginPath();
+  g.arc(0,0,r,0,tau);
+  g.strokeStyle="#fff3ff70";
+  g.lineWidth=.9;
+  g.stroke();
+  g.clip();
+  const tilt = .44 + .08*Math.sin(spin*2);
+  const a = Math.sin(tilt), b = Math.cos(tilt);
+  g.beginPath();
+  for (let j=-6;j<=6;j++) {
+    const lat = j*Math.PI/14;
+    const y = r*Math.sin(lat), rx = r*Math.cos(lat);
+    const end = Math.asin(clamp(-y*a/(rx*b),-1,1));
+    g.moveTo(rx*Math.cos(end),y*b-rx*a*Math.sin(end));
+    g.ellipse(0,y*b,rx,rx*a,0,-end,Math.PI+end,true);
+  }
+  for (let i=0;i<32;i++) {
+    const lon = i*tau/32 + spin, c = Math.cos(lon), s = Math.sin(lon);
+    const angle = Math.atan2(-s*b,a);
+    for (let k=0;k<=48;k++) {
+      const lat = angle+(Math.PI/2-angle)*k/48;
+      const x = r*Math.cos(lat)*c;
+      const y = r*(Math.sin(lat)*b - Math.cos(lat)*s*a);
+      if (k===0) g.moveTo(x,y);
+      else g.lineTo(x,y);
+    }
+  }
+  g.lineWidth=.75;
+  g.strokeStyle="#f6e4ff40";
+  g.stroke();
+  g.restore();
+}
+
+// Compress each real block into its matching interval on the right.
+const mapY = y => 16 + track*y/total;
+function roundRect(x,y,w,h,r,color) {
+  ctx.fillStyle=color;
+  ctx.beginPath();
+  ctx.roundRect(x,y,w,h,r);
+  ctx.fill();
+}
+function drawMap(energy) {
+  ctx.clearRect(0,0,gutter,height);
+  if(mode==="native") return;
+  const visual = position-offset;
+  const head = mapY(visual);
+  const edge = gutter - (compact ? 7 : 12);
+  const on = mode==="weave" || mode==="flow";
+  const open = on ? Math.max(energy,hovered!==null ? .94 : 0) : 0;
+  const spread = compact ? 10 : 18;
+  const tail = edge-spread-6;
+  const start = Math.max(0, tail-320);
+  const reach = tail-start;
+  if (mode==="trace" && pin) {
+    const y = mapY(pin.y);
+    const end = mapY(position + pin.y-pin.start);
+    roundRect(edge-3,Math.min(y,end),2,Math.abs(y-end)+1,1,"#f4bd9588");
+    roundRect(edge-5,y-2,6,4,2,"#ffc49b");
+  }
+  if (on) {
+    roundRect(tail-4,head-3,spread+9,thumb+6,5,"#c4b3ff0e");
+  }
+  for (const b of blocks) {
+    const local = b.y-visual+b.shift;
+    const visible = local+b.h>0 && local<height;
+    const y = mapY(b.y);
+    const span = track*b.h/total;
+    const lines = Math.max(1, Math.floor(span/3.25));
+    const size = spread*(b.kind==="question" ? 1 : .28+.64*b.length);
+    const x = edge-5-size;
+    if (on) {
+      ctx.globalAlpha=visible ? .87 : b.kind==="question" ? .58 : .24;
+      for (let i=0; i<lines; i++) {
+        roundRect(x,y+i*span/lines,size,Math.max(1, Math.min(1.8,span*.45)),1,b.color);
+      }
+      ctx.globalAlpha=1;
+    }
+    if (!visible || open<=0) continue;
+
+    // The moving end rides the spring. Its destination stays fixed in the map.
+    const from = Math.max(local,0);
+    const to = Math.min(local+b.h,height);
+    const step = reach<40 ? 15 : reach<70 ? 10 : 7;
+    const tint = ctx.createLinearGradient(start,0,x,0);
+    tint.addColorStop(0,`${b.color}00`);
+    tint.addColorStop(.23,`${b.color}66`);
+    tint.addColorStop(.65,`${b.color}ac`);
+    tint.addColorStop(1,`${b.color}55`);
+    ctx.strokeStyle = tint;
+    ctx.lineWidth = .87;
+    ctx.globalAlpha = open*(reach < 60 ? .63 : .82);
+    ctx.beginPath();
+    for (let p=local+step/2+Math.ceil((from-local-step/2)/step)*step;p<to;p+=step) {
+      const dest = mapY(visual+p-b.shift);
+      const lead = Math.tanh(velocity*.55);
+      const t = p/height;
+      const bow = .55+.2*(.5-t) + .08*lead;
+      ctx.moveTo(start,p);
+      ctx.bezierCurveTo(start+reach*bow,p,tail-reach*(1-bow),dest,tail,dest);
+      ctx.lineTo(x+.5,dest);
+    }
+    ctx.stroke();
+  }
+  ctx.globalAlpha=1;
+  if (!on) {
+    for (const turn of turns) roundRect(edge-6,mapY(turn.y),5,1.5,1,"#ccc0ed77");
+  }
+  const fill = on ? "#ddd2ff" : mode==="trace" ? "#ebbb9e" : "#c2c4d9";
+  ctx.globalAlpha=.62+.38*Math.max(energy,hovered!==null?1:0);
+  roundRect(edge,head,3,thumb,1.5,fill);
+  ctx.globalAlpha=1;
+  if (hovered!==null) {
+    roundRect(tail-4,hovered-1,spread+11,2,1,"#ffffffd9");
+  }
+}
+
+function resetBlocks() {
+  offset = 0;
+  article.style.transform = "";
+  article.style.opacity = "";
+  article.inert=false;
+  deck.hidden=atlas.hidden=true;
+  pigment.hidden=true;
+  zoom=pinned?1:0;
+  hold=travel=0;
+  for (const group of groups) {
+    group.lag=group.speed=0;
+  }
+  for (const turn of turns) turn.el.style.opacity="";
+  for (const b of blocks) {
+    b.shift=0;
+    if (b.words) b.words.style.opacity="";
+    if (!b.active) continue;
+    b.el.style.cssText="";
+    b.active=false;
+  }
+  light.style.opacity=0;
+}
+// Let a sharp step settle over a few frames, with less than two lines in reserve.
+// Slow motion, touch panning and scrollbar drags stay under the pointer.
+function settle(delta,dt) {
+  const excess = Math.sign(delta)*Math.max(0,Math.abs(delta)-.5*dt);
+  const limit = Math.min(34,height*.055);
+  let pending = offset*Math.exp(-dt/36) + excess*.56;
+  if (touching || drag!==undefined || Math.abs(pending)<.35) pending=0;
+  const nextOffset = clamp(pending,-Math.min(limit,max-position),Math.min(limit,position));
+  if (offset===nextOffset) return;
+  offset=nextOffset;
+  const pixels = Math.round(offset*devicePixelRatio)/devicePixelRatio;
+  article.style.transform = pixels ? `translate3d(0,${pixels}px,0)` : "";
+}
+function roll(energy) {
+  // Tangent to the flat middle, then follow the sine of a quarter turn.
+  const depth = Math.min(235,height*.31);
+  const arc = depth*Math.PI/2;
+  function project(value) {
+    const top = value < height/2;
+    const d = depth-(top ? value : height-value);
+    if (d<=0) return [value,1];
+    const angle = Math.min(d,arc)/depth;
+    const amount = energy * clamp((top?position:max-position)/depth);
+    const shift = (d-depth*Math.sin(angle))*amount;
+    return [value+(top?shift:-shift),1-.17*(1-Math.cos(angle))*amount];
+  }
+  light.style.opacity = energy;
+  for (const b of blocks) {
+    const y = b.y-position, end=y+b.h;
+    if (y>height+arc-depth || end<depth-arc || y>=depth && end<=height-depth || !energy) {
+      if (b.active) b.el.style.cssText="";
+      b.active=false;
+      continue;
+    }
+    const [y0,w0] = project(y);
+    const [y1,w1] = project(end);
+    // The two shared edges of adjacent strips need exactly the same scale and elevation.
+    const perspective = (w0/w1-1)/b.h;
+    const scale = Math.max(.001,(y1-y0)/b.h*w0/w1);
+    b.el.style.transform = `translateY(${y0-y}px) matrix3d(${w0},0,0,0, 0,${scale},0,${perspective}, 0,0,1,0, 0,0,0,1)`;
+    b.el.style.opacity = clamp(1-4*(1-Math.min(w0,w1)));
+    b.active = true;
+  }
+}
+</script>
+<script>
+// Scale the existing transcript about the current scroll position. The locator
+// represents exactly the slice that will fill the viewport on release.
+function drawAtlas(delta,dt) {
+  // Ignore a single wheel notch. Open on a sustained flick or a deliberate scrub.
+  travel=travel*Math.exp(-dt/170)+delta;
+  hold=Math.max(0,hold-dt);
+  const fast = Math.abs(velocity)>clamp(height*.00155,.78,1.5);
+  if (fast && Math.abs(travel)>Math.max(136,height*.17) && (!trip || trip.replay)) hold=270;
+  const goal = pinned || scrubbing || drag!==undefined || hold || trip?.fly ? 1 : 0;
+  zoom=mix(zoom,goal,1-Math.exp(-dt/(goal?82:96)));
+  if(Math.abs(zoom-goal)<.004) zoom=goal;
+  atlas.hidden=zoom===0;
+  overview.setAttribute("aria-pressed",String(pinned));
+  const t=smooth(zoom);
+  const shown=smooth(clamp((t-.5)*2));
+  const ready=shown>.88;
+  atlas.classList.toggle("ready",ready);
+  article.inert=ready;
+  atlas.style.opacity=shown;
+  article.style.transform=t ? `translate3d(${(mapX-columnX)*t}px,${(position+mapPad)*t}px,0) scale(${mix(1,mapW/columnW,t)},${mix(1,mapH/total,t)})` : "";
+  const miniatureOpacity=smooth(clamp((t-.88)/.12));
+  thumbnail.style.opacity=miniatureOpacity;
+  article.style.opacity=t ? 1-miniatureOpacity : "";
+  locator.style.transform=`translateY(${position*mapH/total}px)`;
+  for(const [i,turn] of turns.entries()){
+    turn.chapter.setAttribute("aria-current",String(i===currentTurn));
+    turn.chapter.tabIndex=ready?0:-1;
+  }
+  return zoom!==goal || hold>0;
+}
+overview.onclick=()=>{
+  stopTrip();
+  pinned = zoom<.5 && !pinned;
+  hold=travel=velocity=0;
+  schedule();
+};
+function scrubMap(e) {
+  const y=e.clientY-miniature.getBoundingClientRect().top;
+  viewport.scrollTop=total*y/mapH-height/2;
+}
+miniature.onpointerdown=e=>{
+  if (e.button!==0) return;
+  miniature.setPointerCapture(e.pointerId);
+  scrubbing=true;
+  scrubMap(e);
+};
+miniature.onpointermove=e=>{if(scrubbing) scrubMap(e)};
+miniature.onlostpointercapture=()=>{
+  scrubbing=pinned=false;
+  schedule();
+};
+
+const usesSilk = () => mode==="silk" || mode==="flow";
+
+// Only layout changes invalidate word positions. Retain syntax colors and
+// indentation when replacing glyphs with strokes during a fast pass.
+function measureWords() {
+  if (mode==="ink") {
+    pigment.style.width=`${columnW}px`;
+    pigment.style.height=`${height}px`;
+    pigment.style.marginLeft=`${columnX}px`;
+    sizeCanvas(pigment,brush,columnW,height);
+  }
+  const bounds=article.getBoundingClientRect();
+  const range=document.createRange();
+  for (const b of blocks) {
+    if (!b.words || b.strokes) continue;
+    b.strokes=[];
+    const nodes=document.createTreeWalker(b.words,NodeFilter.SHOW_TEXT);
+    for(let node=nodes.nextNode();node;node=nodes.nextNode()){
+      const color=getComputedStyle(node.parentElement).color;
+      for(const match of node.data.matchAll(/\S+/g)){
+        range.setStart(node,match.index);
+        range.setEnd(node,match.index+match[0].length);
+        for(const rect of range.getClientRects()){
+          b.strokes.push({x:rect.left-bounds.left,y:rect.top-bounds.top+rect.height/2,w:rect.width,color});
+        }
+      }
+    }
+  }
+  if (mode==="atlas") renderThumbnail();
+}
+// At the smallest scale individual glyphs alias. Draw their runs once at
+// device resolution using the same word geometry as Ink.
+function renderThumbnail() {
+  const g=thumbnail.getContext("2d");
+  sizeCanvas(thumbnail,g,mapW+10,mapH);
+  const sx=mapW/columnW, sy=mapH/total;
+  const stroke=clamp(sy*7,1.1,2.4);
+  for (const b of blocks) {
+    const y=b.y*sy;
+    if(b.kind==="question") {
+      const w=b.el.firstElementChild.offsetWidth*sx;
+      g.fillStyle="#473c60";
+      g.beginPath();
+      g.roundRect(5+mapW-w,y,w,b.h*sy,3);
+      g.fill();
+    } else if (b.el.classList.contains("line") || b.el.classList.contains("file")) {
+      g.fillStyle=({plus:"#1d392f",minus:"#40282f"})[b.kind] || (b.words?"#121218":"#252530");
+      g.fillRect(5,y,mapW,b.h*sy+.4);
+    }
+    if (!b.strokes) {
+      if (b.content) {
+        g.fillStyle=b.color;
+        g.fillRect(5,y+b.h*sy*.4,Math.min(mapW*.4,b.content.length*sx*5),stroke*1.2);
+      }
+      continue;
+    }
+    g.globalAlpha=b.kind==="prose" ? .47 : .77;
+    for(const word of b.strokes) {
+      g.fillStyle=word.color;
+      g.fillRect(5+word.x*sx,word.y*sy-stroke/2,Math.max(.5,word.w*sx-.5),stroke);
+    }
+    g.globalAlpha=1;
+  }
+}
+function drawInk(energy) {
+  const intensity=smooth(clamp((energy-.18)/.73));
+  if(!intensity && pigment.hidden) return;
+  pigment.hidden=!intensity;
+  brush.clearRect(0,0,columnW,height);
+  const center=height*.47;
+  const lead=Math.tanh(velocity);
+  for(const b of blocks) {
+    if(!b.words) continue;
+    const y=b.y-position;
+    const distance=Math.abs(y+b.h/2-center)/height;
+    const amount=y>height || y+b.h<0 ? 0 : intensity*smooth(clamp((distance-.075)/.235));
+    if(!amount) {
+      if(b.words.style.opacity) b.words.style.opacity="";
+      continue;
+    }
+    const morph=smooth(clamp((amount-.24)/.52));
+    b.words.style.opacity=1-smooth(clamp(amount*1.65));
+    if (!morph) continue;
+    for(const word of b.strokes) {
+      const mid=word.y-position+6*(1-morph);
+      const size=1+morph*(compact?3:4);
+      brush.fillStyle=word.color;
+      brush.globalAlpha=morph*(b.kind==="prose" ? .48 : .72);
+      brush.beginPath();
+      brush.roundRect(word.x+.6,mid-size/2,Math.max(1,word.w-1.2),size,size/2);
+      brush.fill();
+      brush.globalAlpha=morph*.09;
+      brush.beginPath();
+      brush.roundRect(word.x,mid-size+lead*size*.45,word.w,2*size,size);
+      brush.fill();
+    }
+  }
+}
+
+// An underdamped spring per message. Constrain adjacent panels to leave
+// breathing room as the direction of travel reverses.
+function drawSilk(dt,delta) {
+  const limit = Math.min(58,height*.09);
+  let pending=false, bottom=-Infinity;
+  for(const g of groups){
+    const y=g.y-position;
+    const end=g.bottom-position;
+    const distance=Math.abs((y+end)/2-focusY);
+    const weight=smooth(clamp(distance/(height*.58)));
+    if (y>height+limit || end<-limit || drag!==undefined) g.lag=g.speed=0;
+    else {
+      const target=clamp(delta/dt,-2.8,2.8)*(limit/2.8)*(.06+.94*weight);
+      // Use short integration steps even after a missed frame.
+      const steps=Math.ceil(dt/6), step=dt*.001/steps;
+      const frequency=36-13*weight;
+      for(let i=0;i<steps;i++){
+        g.speed+=((target-g.lag)*frequency**2-1.34*frequency*g.speed)*step;
+        g.lag+=g.speed*step;
+      }
+      if(Math.abs(g.lag)<.08 && Math.abs(g.speed)<2) g.lag=g.speed=0;
+    }
+    const shift=Math.round(Math.max(bottom-y+3,g.lag)*devicePixelRatio)/devicePixelRatio;
+    bottom=end+shift;
+    if(g.lag || g.speed) pending=true;
+    for(const b of g.parts) {
+      b.shift=shift;
+      if(!b.active && !shift) continue;
+      b.el.style.transform=shift?`translate3d(0,${shift}px,0)`:"";
+      b.active=shift!==0;
+    }
+  }
+  return pending;
+}
+function trackFocus(e) {
+  if(usesSilk()) focusY=clamp(e.clientY-viewport.getBoundingClientRect().top,0,height);
+}
+viewport.addEventListener("pointermove",trackFocus);
+viewport.addEventListener("pointerdown",trackFocus);
+viewport.addEventListener("wheel",trackFocus,{passive:true});
+
+// As prompts leave the reading area their bubbles become overlapping tabs.
+function drawDeck() {
+  const fullW=Math.min(columnW,480), step=compact?28:39;
+  const start=columnX+(columnW-fullW)/2;
+  let depth=0;
+  for(let i=turns.length-1;i>=0;i--){
+    const turn=turns[i];
+    const y=turn.y-position;
+    const tab=turn.tab;
+    const fold=smooth(clamp((turns[0].y-y)/Math.min(turn.h+18,72)));
+    const back=Math.max(0,depth-2);
+    const opacity=smooth(clamp(fold*2))*(1-clamp(back));
+    turn.el.style.opacity=fold ? 1-smooth(clamp(fold*2.2)) : "";
+    tab.hidden=!opacity;
+    if(!opacity) continue;
+    const index=Math.min(i,Math.max(0,2-depth));
+    const x=mix(turn.x,start+step*index,fold);
+    const top=mix(Math.max(0,y),13-4*depth,fold);
+    tab.style.transform=`translate3d(${x}px,${top}px,0)`;
+    tab.style.width=`${mix(turn.w,fullW-step*index-step*depth*.36,fold)}px`;
+    tab.style.height=`${mix(turn.h,35,fold)}px`;
+    tab.style.opacity=opacity;
+    tab.style.backgroundColor=`hsl(${252+depth*12} 16% ${26-depth*3}%)`;
+    tab.style.pointerEvents=opacity>.7?"auto":"none";
+    tab.tabIndex=opacity>.7?0:-1;
+    tab.lastElementChild.style.opacity=clamp(1-depth*2);
+    depth+=fold;
+  }
+  deck.hidden=!depth;
+  deck.style.opacity=clamp(depth*2);
+}
+
+function clearPin() {
+  pin = null;
+  restore.hidden = mark.hidden = true;
+}
+function capturePin(start) {
+  const focus = start + height*.32;
+  let anchor, distance=Infinity;
+  for (const b of blocks) {
+    if (!/[a-z]/i.test(b.content) || b.kind==="author" || b.el.classList.contains("file")) continue;
+    const d = Math.abs(b.y+b.h/2-focus);
+    if (d<distance) {
+      distance=d;
+      anchor=b;
+    }
+  }
+  pin = {start, y:anchor.y+anchor.h/2, active:false};
+  restore.querySelector("span").textContent = anchor.content;
+  mark.style.height = `${anchor.h}px`;
+  mark.style.top = `${-anchor.h/2}px`;
+}
+function drawTrace(energy) {
+  if (!pin) return;
+  const distance = position-pin.start;
+  const local = pin.y-position;
+  const delta = Math.abs(distance);
+  if (delta>height*.24) pin.active=true;
+  if (pin.active && delta<2 && !trip) {
+    clearPin();
+    return;
+  }
+  const progress = smooth(clamp((delta-height*.19)/(height*.16)));
+  restore.hidden = progress <= .02;
+  restore.style.opacity = progress;
+  restore.style.transform = `translateY(${(1-progress)*8}px) scale(${.94+.06*progress})`;
+  mark.hidden = local < -80 || local>height+80;
+  mark.style.transform = `translateY(${local}px)`;
+  mark.style.opacity = (1-progress) * Math.max(energy,trip?.returning?1:0);
+}
+function goBack() {
+  if (!pin) return;
+  startTrip(pin.start,false,true);
+  viewport.focus({preventScroll:true});
+}
+restore.onclick = goBack;
+
+function stopTrip() {
+  if (!trip) return;
+  trip = null;
+  play.setAttribute("aria-pressed","false");
+  play.setAttribute("aria-label","Play scroll");
+  play.querySelector("span").textContent="Play scroll";
+}
+function startTrip(destination, replay=false, returning=false) {
+  stopTrip();
+  pinned=false;
+  travel=0;
+  hold=mode==="atlas" && replay && zoom>.5 ? 450 : 0;
+  const from=viewport.scrollTop;
+  if (!returning) clearPin();
+  if (mode==="trace" && !pin) capturePin(from);
+  if (!replay && reduced.matches && mode==="native") {
+    viewport.scrollTop=destination;
+    return;
+  }
+  const fly=mode==="atlas" && !replay && zoom>.55;
+  trip={from,destination,replay,returning,fly,last:performance.now(),elapsed:0};
+  if (replay) {
+    focusY=height*.45;
+    play.setAttribute("aria-pressed","true");
+    play.setAttribute("aria-label","Stop scroll");
+    play.querySelector("span").textContent="Stop scroll";
+  }
+  schedule();
+}
+// A repeatable flick, a reading pause and a slower return. Real input always takes over.
+function stepTrip(now) {
+  const {last,from,destination,replay,returning}=trip;
+  trip.elapsed+=Math.max(0,now-last)*(replay?replayRate:1);
+  trip.last=now;
+  const elapsed=trip.elapsed;
+  const duration = replay ? 1360 : 460;
+  const back = replay && elapsed>=2110;
+  const t = clamp(back?(elapsed-2110)/1490:elapsed/duration);
+  const eased = 1-(1+4*t)*(1-t)**4;
+  viewport.scrollTop = back ? mix(destination,from,smooth(t)) : mix(from,destination,eased);
+  if (t>=1 && (!replay || back)) {
+    stopTrip();
+    if (returning || back) clearPin();
+  }
+}
+let replayRate=1;
+rate.onclick=()=>{
+  replayRate=replayRate===1 ? .5 : 1;
+  rate.textContent=replayRate===1?"1×":"½×";
+  rate.setAttribute("aria-pressed",String(replayRate===.5));
+};
+play.onclick = () => {
+  if (trip?.replay) {stopTrip();return}
+  const start = viewport.scrollTop;
+  const direction = max-start >= Math.min(max/2,1.5*height) ? 1 : -1;
+  startTrip(clamp(start+direction*height*1.85,0,max),true);
+};
+function jump(index) {
+  const turn=turns[clamp(index,0,turns.length-1)];
+  startTrip(mode==="deck" ? clamp(turn.y-65,0,max) : turn.target);
+}
+previous.onclick = () => jump(position>turns[currentTurn].target+12 ? currentTurn : currentTurn-1);
+next.onclick = () => jump(currentTurn+1);
+
+function schedule() {
+  if (!frame) frame=requestAnimationFrame(tick);
+}
+function tick(now) {
+  frame=0;
+  const speed=trip?.replay?replayRate:1;
+  if (trip) stepTrip(now);
+  const dt=(lastFrame ? clamp(now-lastFrame,1,50) : 16)*speed;
+  const nextY=clamp(viewport.scrollTop,0,max);
+  const delta=nextY-position;
+  if (mode==="trace" && delta && !trip && !pin?.active && (!pin || now-movement>350)) capturePin(position);
+  if (delta) movement=now;
+  position=nextY;
+  // Only the demo and explicit navigation set scrollTop. All other movement is native.
+  velocity = mix(velocity,delta/dt,1-Math.exp(-dt/(delta ? 52 : 94)));
+  if (Math.abs(velocity)<.004) velocity=0;
+  const energy=1-Math.exp(-Math.abs(velocity)*1.42);
+  updateControls();
+  let moving=false;
+  if (mode==="atlas") moving=drawAtlas(delta,dt);
+  if (usesSilk()) moving=drawSilk(dt,delta);
+  if (mode==="ink") drawInk(energy);
+  if (mode==="deck") drawDeck();
+  if (mode==="weave") settle(delta,dt);
+  if (mode==="horizon") roll(energy);
+  if (mode==="trace") drawTrace(energy);
+  if (mode==="flow") {
+    const pace=Math.abs(velocity)*1000/clamp(height,360,920);
+    drawMap(smooth(clamp((pace-.32)/1.35)));
+  } else drawMap(energy);
+  if (delta && mode!=="native") drawPlanet();
+  lastFrame=now;
+  if (velocity!==0 || offset || trip || moving) schedule();
+}
+function choose(name) {
+  pinned = name==="atlas" && !trip;
+  mode=name;
+  resetBlocks();
+  clearPin();
+  overview.hidden=mode!=="atlas";
+  $(".study").classList.toggle("atlas-on",mode==="atlas");
+  $(".study").classList.toggle("silk-on",usesSilk());
+  if((mode==="ink" || mode==="atlas") && height) measureWords();
+  if (mode==="trace" && trip) capturePin(trip.from);
+  hovered=null;
+  tip.hidden=true;
+  $(".study").classList.toggle("native",mode==="native");
+  $(".description").textContent=descriptions[mode];
+  for(const button of modes) button.setAttribute("aria-pressed",button.dataset.mode===mode);
+  if (height) drawPlanet();
+  velocity=0;
+  schedule();
+}
+for(const button of modes) button.onclick=()=>choose(button.dataset.mode);
+window.addEventListener("keydown",e=>{
+  if (e.metaKey || e.ctrlKey || e.altKey || e.defaultPrevented) return;
+  const choice=modes.find(button=>button.getAttribute("aria-keyshortcuts")===e.key);
+  if (choice) choose(choice.dataset.mode);
+  if (e.key==="Escape") {
+    if (mode==="atlas") {
+      pinned=false;
+      hold=travel=velocity=0;
+      stopTrip();
+      schedule();
+    } else if (pin?.active) goBack();
+    else stopTrip();
+  }
+  if (["PageDown","PageUp","Home","End","ArrowUp","ArrowDown"," "].includes(e.key)) {
+    if (e.key===" " && e.target.closest("button")) return;
+    stopTrip();
+    if(e.target!==viewport) viewport.focus({preventScroll:true});
+  }
+});
+viewport.addEventListener("scroll",()=>{
+  if (pinned && !scrubbing) pinned=false;
+  schedule();
+},{passive:true});
+for(const event of ["wheel","pointerdown"]) {
+  viewport.addEventListener(event,stopTrip,{passive:true});
+}
+viewport.addEventListener("touchstart",()=>{touching=true;stopTrip()},{passive:true});
+for (const event of ["touchend","touchcancel"]) {
+  viewport.addEventListener(event,e=>{touching=e.touches.length>0},{passive:true});
+}
+
+function skim(e) {
+  const y=e.clientY-rail.getBoundingClientRect().top;
+  hovered=clamp(y,16,16+track);
+  const target = clamp((hovered-16)*total/track,0,total);
+  tip.textContent=turns[turnAt(target)].name;
+  tip.style.top=`${clamp(y,22,height-22)}px`;
+  tip.hidden=false;
+  if (drag!==undefined) viewport.scrollTop = target-drag;
+  schedule();
+}
+function leave() {
+  if (drag!==undefined) return;
+  hovered=null;
+  tip.hidden=true;
+  schedule();
+}
+rail.onpointerdown=e=>{
+  if(e.button!==0) return;
+  rail.setPointerCapture(e.pointerId);
+  stopTrip();
+  const y=e.clientY-rail.getBoundingClientRect().top;
+  const anchor=(y-mapY(position))*total/track;
+  drag=anchor>=0 && anchor<height ? anchor : height/2;
+  skim(e);
+};
+rail.onpointermove=skim;
+rail.onlostpointercapture=()=>{drag=undefined;leave()};
+rail.onpointerleave=leave;
+
+function applyMotionPreference() {
+  stopTrip();
+  choose(reduced.matches?"native":"flow");
+}
+reduced.addEventListener("change",applyMotionPreference);
+applyMotionPreference();
+measure();
+const observer=new ResizeObserver(measure);
+observer.observe(viewport);
+observer.observe(article);
+</script>
+</body>
+</html>

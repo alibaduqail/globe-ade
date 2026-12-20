@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[workspace.dependencies]
+# gpui is pre-1.0. Pin it exactly and upgrade on purpose.
+gpui = "=0.3.0"
+# runtime_shaders builds without the Metal compiler from full Xcode.
+# font-kit is required for any text to be drawn.
+gpui_platform = { version = "=0.3.0", features = ["runtime_shaders", "font-kit"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"

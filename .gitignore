@@ -1,0 +1,4 @@
+target/
+node_modules/
+.verify/
+.DS_Store

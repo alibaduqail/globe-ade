@@ -1,0 +1,505 @@
+//! Settings replace the workspace temporarily. Keep each space's active page,
+//! selection and scroll position alive when switching sections or closing.
+use super::{CARD_INSET, Page, SIDEBAR_WIDTH, Shell, Theme, sidebar::globe_mark};
+use crate::{spaces::Swipe, theme::HUES};
+use gpui::{prelude::*, *};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Panel {
+    Appearance,
+    Spaces,
+    Subscriptions,
+}
+
+impl Panel {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Appearance => "Appearance",
+            Self::Spaces => "Spaces",
+            Self::Subscriptions => "AI subscriptions",
+        }
+    }
+}
+
+pub(super) fn button(id: impl Into<ElementId>, name: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .px(px(12.))
+        .h(px(30.))
+        .rounded(px(8.))
+        .bg(rgba(0xffffff12))
+        .text_size(px(13.))
+        .text_color(rgb(0xf2f1f7))
+        .font_weight(FontWeight::MEDIUM)
+        .cursor_pointer()
+        .hover(|s| s.bg(rgba(0xffffff22)))
+        .child(name)
+}
+
+impl Shell {
+    pub(super) fn focus_page(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let space = &self.spaces[self.active];
+        if self.panel.is_none() && space.page == Page::Example {
+            cx.focus_view(&space.example, window);
+        } else {
+            window.focus(&self.focus, cx);
+        }
+    }
+
+    pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.panel.is_none() {
+            self.spaces[self.active].graph.update(cx, |g, _| g.stop());
+            self.slide = None;
+            self.swipe = Swipe::default();
+            self.panel = Some(Panel::Appearance);
+            self.focus_page(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dial.cancel();
+        self.panel = None;
+        self.focus_page(window, cx);
+        cx.notify();
+    }
+
+    fn select_panel(&mut self, panel: Panel, cx: &mut Context<Self>) {
+        if self.panel == Some(panel) {
+            return;
+        }
+        self.dial.cancel();
+        self.panel = Some(panel);
+        if panel == Panel::Subscriptions {
+            self.subscriptions.update(cx, |view, cx| view.refresh(cx));
+        }
+        cx.notify();
+    }
+
+    fn navigation(&self, panel: Panel, cx: &mut Context<Self>) -> Div {
+        let project = &self.spaces[self.active].project;
+        div()
+            .w(SIDEBAR_WIDTH)
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .px(px(14.))
+            .pt(px(51.))
+            .pb(px(18.))
+            .gap(px(4.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(9.))
+                    .px(px(8.))
+                    .mb(px(24.))
+                    .child(globe_mark())
+                    .child(
+                        div()
+                            .font_weight(FontWeight::BOLD)
+                            .text_size(px(23.))
+                            .child("globe"),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        button("done", "Done")
+                            .debug_selector(|| "done".into())
+                            .bg(rgba(0xffffff26))
+                            .on_click(cx.listener(|this, _, w, cx| this.close_settings(w, cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .px(px(10.))
+                    .mb(px(4.))
+                    .text_size(px(12.))
+                    .text_color(rgba(0xffffffc7))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Settings"),
+            )
+            .children(
+                [
+                    (Panel::Appearance, "appearance", "◐"),
+                    (Panel::Spaces, "spaces", "❖"),
+                    (Panel::Subscriptions, "subscriptions", "✦"),
+                ]
+                .into_iter()
+                .map(|(item, id, icon)| {
+                    div()
+                        .id(id)
+                        .debug_selector(move || id.into())
+                        .h(px(39.))
+                        .rounded(px(10.))
+                        .px(px(11.))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(0xffffff14)))
+                        .when(item == panel, |s| {
+                            s.bg(rgba(0xffffff28)).font_weight(FontWeight::MEDIUM)
+                        })
+                        .child(
+                            div()
+                                .w(px(20.))
+                                .text_size(px(19.))
+                                .text_center()
+                                .child(icon),
+                        )
+                        .child(item.title())
+                        .on_click(cx.listener(move |this, _, _, cx| this.select_panel(item, cx)))
+                }),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .px(px(10.))
+                    .text_color(rgba(0xffffffb5))
+                    .text_size(px(12.))
+                    .child("Active space"),
+            )
+            .child(
+                div()
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .size(px(10.))
+                            .rounded_full()
+                            .bg(rgb(project.theme.bottom.colors().1)),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(project.name()),
+                    ),
+            )
+    }
+
+    pub(super) fn settings_view(
+        &self,
+        panel: Panel,
+        viewport: Size<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = self.dial.preview(self.spaces[self.active].project.theme);
+        let compact = viewport.width < px(915.) || viewport.height < px(640.);
+        let mut heading = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.))
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(if compact { 22. } else { 27. }))
+                    .child(panel.title()),
+            );
+        let body = match panel {
+            Panel::Appearance => {
+                heading = heading.child(
+                    button("reset-theme", "Reset theme")
+                        .debug_selector(|| "reset-theme".into())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_theme(Theme::for_space(this.active), cx)
+                        })),
+                );
+                self.appearance(theme, compact, cx)
+            }
+            Panel::Spaces => {
+                heading = heading.child(
+                    button("add-space", "+ Project")
+                        .debug_selector(|| "add-space".into())
+                        .on_click(cx.listener(Self::add)),
+                );
+                self.space_list(cx)
+            }
+            Panel::Subscriptions => {
+                heading = heading.child(
+                    button("refresh", "Refresh")
+                        .debug_selector(|| "refresh".into())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.subscriptions.update(cx, |view, cx| view.refresh(cx));
+                        })),
+                );
+                div().w_full().child(self.subscriptions.clone())
+            }
+        };
+        let content = div()
+            .w_full()
+            .max_w(px(668.))
+            .flex()
+            .flex_col()
+            .gap(px(if compact { 18. } else { 27. }))
+            .child(heading)
+            .when_some(self.error, |s, message| {
+                s.child(div().text_color(rgb(0xffbba3)).child(message))
+            })
+            .child(body);
+        let section = div()
+            .id(panel.title())
+            .debug_selector(|| "settings-panel".into())
+            .size_full()
+            .overflow_y_scroll()
+            .px(px(if compact { 24. } else { 40. }))
+            .py(px(if compact { 26. } else { 52. }))
+            .child(div().w_full().flex().justify_center().child(content));
+        div()
+            .size_full()
+            .relative()
+            .text_size(px(14.))
+            .child(theme.backdrop(&self.grain))
+            .child(
+                div()
+                    .relative()
+                    .size_full()
+                    .flex()
+                    .child(self.navigation(panel, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .py(CARD_INSET)
+                            .pr(CARD_INSET)
+                            .child(
+                                div()
+                                    .size_full()
+                                    .bg(rgb(0x1b1b1f))
+                                    .rounded(px(12.))
+                                    .shadow_lg()
+                                    .overflow_hidden()
+                                    .child(section),
+                            ),
+                    ),
+            )
+    }
+
+    fn space_list(&self, cx: &mut Context<Self>) -> Div {
+        let instructions = "Switch spaces to customize another project. Removing a space keeps its folder and files on this Mac.";
+        let rows = self.spaces.iter().enumerate().map(|(index, space)| {
+            let project = &space.project;
+            let theme = project.theme;
+            let icon = div()
+                .size(px(32.))
+                .flex_shrink_0()
+                .rounded(px(10.))
+                .bg(linear_gradient(
+                    150.,
+                    linear_color_stop(rgb(theme.top.colors().1), 0.),
+                    linear_color_stop(rgb(theme.bottom.colors().1), 1.),
+                ));
+            let path = project.root.to_string_lossy().replace(['\n', '\r'], " ");
+            let description = div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .truncate()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(project.name()),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .truncate()
+                        .text_ellipsis_start()
+                        .text_color(rgb(0xaaa9b5))
+                        .child(path),
+                );
+            let row = div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .py(px(13.))
+                .border_b_1()
+                .border_color(rgba(0xffffff14))
+                .child(icon)
+                .child(description);
+            if index == self.active {
+                row.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(0xc1b4f3))
+                        .child("Active"),
+                )
+                .when(self.spaces.len() > 1, |s| {
+                    s.child(
+                        button("remove", "Remove")
+                            .debug_selector(|| "remove".into())
+                            .on_click(cx.listener(Self::remove)),
+                    )
+                })
+            } else {
+                row.child(
+                    button(("activate", index), "Switch")
+                        .debug_selector(move || format!("activate-{index}"))
+                        .on_click(cx.listener(move |this, _, w, cx| this.switch(index, w, cx))),
+                )
+            }
+        });
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .line_height(px(20.))
+                    .text_color(rgb(0xb5b4bf))
+                    .child(instructions),
+            )
+            .children(rows)
+    }
+
+    fn appearance(&self, theme: Theme, compact: bool, cx: &mut Context<Self>) -> Div {
+        let project = &self.spaces[self.active].project;
+        let h = if compact { 118. } else { 192. };
+        let preview = div()
+            .relative()
+            .w_full()
+            .h(px(h))
+            .rounded(px(16.))
+            .overflow_hidden()
+            .bg(rgb(0x282733))
+            .child(theme.backdrop(&self.grain))
+            .child(horizon())
+            .child(
+                div()
+                    .absolute()
+                    .left(px(22.))
+                    .bottom(px(19.))
+                    .max_w(relative(0.57))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgba(0xffffffe0))
+                            .child("Current space"),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(if compact { 20. } else { 24. }))
+                            .child(project.name()),
+                    ),
+            );
+        let mut controls = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(preview)
+            .child(div().h(px(12.)));
+        for (name, selected) in [("Top", theme.top), ("Bottom", theme.bottom)] {
+            controls = controls.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .h(px(if compact { 59. } else { 72. }))
+                    .border_b_1()
+                    .border_color(rgba(0xffffff16))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(format!("{name} color")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(if compact { 5. } else { 10. }))
+                            .items_center()
+                            .children(HUES.into_iter().enumerate().map(|(i, hue)| {
+                                let color = rgb(hue.colors().1);
+                                div()
+                                    .id((name, i))
+                                    .debug_selector(move || format!("{name}-{i}"))
+                                    .cursor_pointer()
+                                    .size(px(if compact { 29. } else { 36. }))
+                                    .rounded_full()
+                                    .p(px(3.5))
+                                    .border_2()
+                                    .border_color(transparent_black())
+                                    .hover(|s| s.border_color(rgba(0xffffff55)))
+                                    .when(hue == selected, |s| s.border_color(color))
+                                    .child(div().size_full().rounded_full().bg(color))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let mut next = this.spaces[this.active].project.theme;
+                                        if name == "Top" {
+                                            next.top = hue;
+                                        } else {
+                                            next.bottom = hue;
+                                        }
+                                        this.set_theme(next, cx);
+                                    }))
+                            })),
+                    ),
+            );
+        }
+        controls.child(self.dither_control(theme, compact, cx))
+    }
+}
+
+// A wireframe horizon lets the preview show contrast against the space's
+// actual two-color background and dither, without drawing a second file graph.
+fn horizon() -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        |bounds, _, window, _| {
+            let radius = f32::from(bounds.size.height) * 0.94;
+            let center = bounds.bottom_right() - point(px(radius * 0.68), px(radius * 0.14));
+            let at = |x: f32, y: f32| {
+                center
+                    + point(
+                        px((x * 0.91 + y * 0.41) * radius),
+                        px((y * 0.91 - x * 0.41) * radius),
+                    )
+            };
+            let mut path = PathBuilder::stroke(px(0.85));
+            for i in -5..=5 {
+                let y = (i as f32 * 0.26).sin();
+                let r = (1. - y * y).sqrt();
+                path.move_to(at(-r, y));
+                path.curve_to(at(r, y), at(0., y * 0.72));
+            }
+            for i in -6..=6 {
+                let x = (i as f32 * std::f32::consts::PI / 12.).sin();
+                path.move_to(at(0., -1.));
+                path.cubic_bezier_to(at(x, 0.), at(x * 0.55, -1.), at(x, -0.55));
+                path.cubic_bezier_to(at(0., 1.), at(x, 0.55), at(x * 0.55, 1.));
+            }
+            if let Ok(mesh) = path.build() {
+                window.paint_path(mesh, rgba(0xfff7ff55));
+            }
+            // GPUI clips canvas children to a rectangle. Round the four corners
+            // after painting the gradient, texture and globe together.
+            window.paint_quad(
+                outline(bounds.dilate(px(16.)), rgb(0x1b1b1f), BorderStyle::Solid)
+                    .border_widths(px(16.))
+                    .corner_radii(px(32.)),
+            );
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}

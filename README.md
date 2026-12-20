@@ -23,6 +23,8 @@ The first build takes about five minutes.
 ## Layout
 
 - `crates/globe/` is the app.
+- `crates/globe-core/` is the session model, with no UI in it.
+- `fixtures/claude-code/` holds recorded Claude Code sessions that the model is tested against.
 - `scripts/` holds helpers for checking the real window.
 - `experiments/` holds throwaway prototypes. Nothing there ships.
 

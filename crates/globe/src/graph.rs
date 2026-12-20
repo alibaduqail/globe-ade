@@ -1,0 +1,825 @@
+//! A project is a globe of files. Real imports and folder membership are
+//! separate kinds of edges. Only the active space needs a filesystem watcher.
+mod orbit;
+use crate::{
+    index::{self, Snapshot},
+    theme::Theme,
+    transcript::reduce_motion,
+};
+use euclid::default::{Vector2D, Vector3D};
+use gpui::{prelude::*, *};
+use notify::{RecursiveMode, Watcher};
+use orbit::Orbit;
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+type Position = [f32; 3];
+
+#[derive(Default)]
+struct Atlas {
+    data: Snapshot,
+    paths: Vec<PathBuf>,
+    folders: Vec<(usize, usize)>,
+    points: Vec<Position>,
+    degree: Vec<usize>,
+}
+
+fn direction(path: &Path) -> Position {
+    let mut seed = path
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .fold(2166136261u32, |s, b| {
+            (s ^ (*b as u32)).wrapping_mul(16777619)
+        });
+    let mut next = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed as f32 / u32::MAX as f32
+    };
+    let az = next() * std::f32::consts::TAU;
+    let y = next() * 2. - 1.;
+    let r = (1. - y * y).sqrt();
+    [r * az.cos(), y, r * az.sin()]
+}
+
+impl Atlas {
+    fn simplify(data: &mut Snapshot) {
+        // The drawing is undirected. Reciprocal imports share a single arc.
+        for (a, b) in &mut data.links {
+            if *a > *b {
+                std::mem::swap(a, b);
+            }
+        }
+        data.links.sort_unstable();
+        data.links.dedup();
+    }
+    fn build(data: Snapshot) -> Self {
+        let mut paths = data.files.clone();
+        let mut parents = BTreeMap::new();
+        let mut folders = Vec::new();
+        for (i, path) in data.files.iter().enumerate() {
+            let parent = path.parent().unwrap_or(Path::new(""));
+            let j = *parents.entry(parent).or_insert_with(|| {
+                paths.push(parent.to_owned());
+                paths.len() - 1
+            });
+            folders.push((i, j));
+        }
+        for (folder, &i) in &parents {
+            if let Some(j) = folder.parent().and_then(|parent| parents.get(parent)) {
+                folders.push((i, *j));
+            }
+        }
+        let mut points: Vec<_> = paths.iter().map(|p| direction(p)).collect();
+        let mut degree = vec![0; paths.len()];
+        for &(i, j) in &data.links {
+            degree[i] += 1;
+            degree[j] += 1;
+        }
+        // Relax on a sphere, pulling connected files closer. Above 100 files
+        // use a rotating sample of repelling nodes to bound background work.
+        let n = points.len();
+        let mut force = vec![[0.; 3]; n];
+        for pass in 0..36 {
+            force.fill([0.; 3]);
+            let mut pair = |i: usize, j: usize, attraction: f32| {
+                let [x, y, z] = [0, 1, 2].map(|k| points[i][k] - points[j][k]);
+                let strength = if attraction > 0. {
+                    -attraction
+                } else {
+                    0.065 / (x * x + y * y + z * z + 0.003)
+                };
+                for (k, d) in [x, y, z].into_iter().enumerate() {
+                    force[i][k] += strength * d;
+                    force[j][k] -= strength * d;
+                }
+            };
+            let step = n.div_ceil(100).max(1);
+            let pull = (n as f32 / 65.).clamp(0.08, 1.);
+            for i in 0..n {
+                for j in (i + 1 + pass % step..n).step_by(step) {
+                    pair(i, j, 0.);
+                }
+            }
+            for &(i, j) in &folders {
+                pair(i, j, 0.19 * pull);
+            }
+            for &(i, j) in &data.links {
+                pair(i, j, 0.34 * pull);
+            }
+            for (p, f) in points.iter_mut().zip(&force) {
+                let rate = 0.115 * (1. - pass as f32 / 40.);
+                let q = [0, 1, 2].map(|k| p[k] + f[k] * rate);
+                let length = q.iter().map(|v| v * v).sum::<f32>().sqrt().max(0.001);
+                *p = q.map(|x| x / length);
+            }
+        }
+        Self {
+            data,
+            points,
+            paths,
+            degree,
+            folders,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Arrival {
+    origins: Vec<Position>,
+    fresh: Vec<bool>,
+    since: Option<Instant>,
+}
+
+pub struct Graph {
+    atlas: Arc<Atlas>,
+    arrival: Arrival,
+    pub expanded: bool,
+    pub theme: Theme,
+    orbit: Orbit,
+    drag: Option<Point<Pixels>>,
+    hover: Option<usize>,
+    bounds: Bounds<Pixels>,
+    status: Option<&'static str>,
+}
+
+fn watch_folder(
+    root: &Path,
+    tx: async_channel::Sender<PathBuf>,
+) -> notify::Result<notify::RecommendedWatcher> {
+    let base = root.to_owned();
+    let mut watcher =
+        notify::recommended_watcher(move |result: notify::Result<notify::Event>| match result {
+            Ok(event) if !event.kind.is_access() => {
+                for path in event.paths {
+                    let Ok(rel) = path.strip_prefix(&base) else {
+                        continue;
+                    };
+                    if rel.components().any(|s| {
+                        matches!(
+                            s.as_os_str().to_str(),
+                            Some(".git" | "target" | ".verify" | "node_modules" | "dist")
+                        )
+                    }) {
+                        continue;
+                    }
+                    let _ = tx.try_send(rel.to_owned());
+                }
+            }
+            Err(_) => {
+                let _ = tx.try_send(PathBuf::new());
+            }
+            _ => {}
+        })?;
+    watcher.watch(root, RecursiveMode::Recursive)?;
+    Ok(watcher)
+}
+
+impl Graph {
+    pub fn new(theme: Theme) -> Self {
+        Self {
+            atlas: Arc::default(),
+            arrival: Arrival::default(),
+            expanded: false,
+            theme,
+            orbit: Orbit::facing(0.24, -0.18),
+            drag: None,
+            hover: None,
+            bounds: Bounds::default(),
+            status: Some("Reading files…"),
+        }
+    }
+
+    pub fn watch(&mut self, root: PathBuf, cx: &mut Context<Self>) -> Task<()> {
+        let mut previous = self.atlas.clone();
+        cx.spawn(async move |this, cx| {
+            let (tx, rx) = async_channel::bounded(128);
+            let path = root.clone();
+            let watcher = cx
+                .background_spawn(async move { watch_folder(&path, tx) })
+                .await;
+            let mut changed = Vec::new();
+            loop {
+                let path = root.clone();
+                let old = previous.clone();
+                let result = cx
+                    .background_spawn(async move {
+                        index::scan(&path).map(|mut data| {
+                            Atlas::simplify(&mut data);
+                            if data == old.data {
+                                old
+                            } else {
+                                Arc::new(Atlas::build(data))
+                            }
+                        })
+                    })
+                    .await;
+                if let Ok(atlas) = &result {
+                    previous = atlas.clone();
+                }
+                if this
+                    .update(cx, |graph, cx| {
+                        match result {
+                            Ok(atlas) => {
+                                graph.install(atlas, &changed, cx.background_executor().now())
+                            }
+                            Err(_) => graph.status = Some("Folder unavailable"),
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                changed.clear();
+                if watcher.is_ok() {
+                    let Ok(first) = rx.recv().await else { break };
+                    changed.push(first);
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+                    while let Ok(path) = rx.try_recv() {
+                        changed.push(path);
+                    }
+                } else {
+                    cx.background_executor().timer(Duration::from_secs(3)).await;
+                }
+            }
+        })
+    }
+
+    fn install(&mut self, atlas: Arc<Atlas>, changes: &[PathBuf], now: Instant) {
+        // Start facing a hub. Preserve the camera as the project grows.
+        if self.atlas.paths.is_empty()
+            && let Some((i, _)) = atlas
+                .degree
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, degree)| *degree)
+        {
+            let [x, y, z] = atlas.points[i];
+            self.orbit = Orbit::facing((-x).atan2(z) + 0.14, y.atan2(x.hypot(z)) + 0.12);
+        }
+        let initial = self.atlas.paths.is_empty() && changes.is_empty();
+        self.status = atlas.data.files.is_empty().then_some("No files yet");
+        let elapsed = self.animation_time(now);
+        let old: HashMap<_, _> = self
+            .atlas
+            .paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.as_path(), self.position(i, elapsed)))
+            .collect();
+        let mut arrival = Arrival::default();
+        for (i, path) in atlas.paths.iter().enumerate() {
+            let start = old.get(path.as_path()).copied();
+            let added = start.is_none() && !initial;
+            arrival.fresh.push(added || changes.contains(path));
+            let origin = start.or_else(|| path.parent().and_then(|p| old.get(p).copied()));
+            arrival.origins.push(if added {
+                origin.unwrap_or_default()
+            } else {
+                start.unwrap_or(atlas.points[i])
+            });
+        }
+        if arrival.fresh.contains(&true) || !old.is_empty() && self.atlas.data != atlas.data {
+            arrival.since = Some(now);
+        }
+        if !Arc::ptr_eq(&self.atlas, &atlas) {
+            self.hover = None;
+        }
+        self.arrival = arrival;
+        self.atlas = atlas;
+    }
+
+    fn animation_time(&self, now: Instant) -> f32 {
+        self.arrival.since.map_or(1., |start| {
+            (now.saturating_duration_since(start).as_secs_f32() / 1.2).min(1.)
+        })
+    }
+
+    // A second change can arrive during the first animation. Continue from
+    // the displayed positions, including when file indices have changed.
+    fn position(&self, i: usize, t: f32) -> Position {
+        let to = self.atlas.points[i];
+        if t >= 1. {
+            return to;
+        }
+        let from = self.arrival.origins[i];
+        let ease = 1. - (1. - (t * 1.6).min(1.)).powi(3);
+        [0, 1, 2].map(|k| from[k] + (to[k] - from[k]) * ease)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn orientation(&self) -> euclid::default::Rotation3D<f32> {
+        self.orbit.orientation
+    }
+
+    pub fn contains(&self, point: Point<Pixels>) -> bool {
+        self.expanded && self.bounds.contains(&point)
+    }
+
+    pub fn stop(&mut self) {
+        self.orbit.stop();
+        self.drag = None;
+        self.hover = None;
+    }
+
+    fn rotation_delta(&self, d: Point<Pixels>) -> Vector2D<f32> {
+        Vector2D::new(f32::from(d.x), f32::from(d.y)) / self.radius()
+    }
+
+    pub fn scroll(&mut self, e: &ScrollEvent, now: Instant, cx: &mut Context<Self>) {
+        if !self.expanded {
+            return;
+        }
+        self.drag = None;
+        self.hover = None;
+        let delta = self.rotation_delta(e.delta.pixel_delta(px(22.)));
+        self.orbit.track(delta, e.touch_phase, now);
+        if reduce_motion(cx) {
+            self.orbit.stop();
+        }
+        cx.notify();
+    }
+
+    fn radius(&self) -> f32 {
+        let w = f32::from(self.bounds.size.width);
+        let h = f32::from(self.bounds.size.height);
+        (w.min(h) * if self.expanded { 0.415 } else { 0.46 }).max(1.)
+    }
+
+    fn screen(&self, p: Position) -> (Point<Pixels>, f32) {
+        let v = self.orbit.orientation.transform_vector3d(Vector3D::from(p));
+        let scale = self.radius() * (0.95 + v.z * 0.07);
+        (
+            self.bounds.center() + point(px(v.x * scale), px(v.y * scale)),
+            v.z,
+        )
+    }
+
+    fn pointer(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.expanded
+            && ev.dragging()
+            && let Some(from) = self.drag
+        {
+            let delta = ev.position - from;
+            self.orbit.rotate(self.rotation_delta(delta));
+            self.drag = Some(ev.position);
+            self.hover = None;
+            cx.notify();
+            return;
+        }
+        self.drag = None;
+        if self.orbit.label_opacity(cx.background_executor().now()) < 1. {
+            return;
+        }
+        let hit = self
+            .atlas
+            .points
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &p)| {
+                let d = ev.position - self.screen(p).0;
+                let dist = f32::from(d.x).hypot(f32::from(d.y));
+                (dist < if self.expanded { 14. } else { 8. }).then_some((i, dist))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i);
+        if self.hover != hit {
+            self.hover = hit;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle(&mut self, expanded: bool, cx: &mut Context<Self>) {
+        self.expanded = expanded;
+        self.stop();
+        cx.notify();
+    }
+}
+
+fn dot(window: &mut Window, center: Point<Pixels>, radius: f32, color: Hsla) {
+    let r = px(radius);
+    window.paint_quad(
+        fill(
+            Bounds::new(center - point(r, r), size(r * 2., r * 2.)),
+            color,
+        )
+        .corner_radii(r),
+    );
+}
+
+// These hairlines move on every frame. Trace their two sides directly to
+// avoid expanding hundreds of path strokes and joins during a spin.
+fn ribbon(
+    path: &mut PathBuilder,
+    from: Point<Pixels>,
+    via: Point<Pixels>,
+    to: Point<Pixels>,
+    width: f32,
+) {
+    let normal = |d: Point<Pixels>| {
+        let len = f32::from(d.x).hypot(f32::from(d.y)).max(0.001);
+        point(-d.y, d.x) * (0.5 * width / len)
+    };
+    let a = normal(via - from);
+    let b = normal(to - via);
+    let mid = (a + b) * 0.5;
+    path.move_to(from + a);
+    path.curve_to(to + b, via + mid);
+    path.line_to(to - b);
+    path.curve_to(from - a, via - mid);
+    path.close();
+}
+
+fn paint_lines(window: &mut Window, path: PathBuilder, color: Hsla) {
+    if let Ok(path) = path.build() {
+        window.paint_path(path, color);
+    }
+}
+
+impl Graph {
+    fn paint(&self, t: f32, label_opacity: f32, window: &mut Window, cx: &mut App) {
+        let world = &self.atlas;
+        let center = self.bounds.center();
+        let warm = Hsla::from(rgb(self.theme.top.colors().1));
+        let cool = Hsla::from(rgb(self.theme.bottom.colors().1));
+        let white = gpui::white();
+        let big = self.expanded;
+        let rim = px(self.radius() * 0.95);
+        let sphere = Bounds::new(center - point(rim, rim), size(rim * 2., rim * 2.));
+        if big {
+            window.paint_drop_shadows(
+                sphere,
+                Corners::all(rim),
+                &[BoxShadow::new(px(0.), px(0.), cool.opacity(0.13)).blur_radius(rim * 0.18)],
+            );
+        }
+        window.paint_quad(
+            fill(
+                sphere,
+                linear_gradient(
+                    145.,
+                    linear_color_stop(warm.opacity(0.10), 0.),
+                    linear_color_stop(cool.opacity(0.04), 0.75),
+                ),
+            )
+            .corner_radii(rim),
+        );
+        window
+            .paint_quad(outline(sphere, white.opacity(0.17), BorderStyle::Solid).corner_radii(rim));
+        // Project the graticule in the same coordinate system as the files.
+        let mut grid = PathBuilder::fill();
+        let mut circle = |latitude: f32, longitude: Option<f32>| {
+            // Interpolate projected midpoints with quadratic arcs. This keeps
+            // the grid smooth with far fewer stroke joins per rotation.
+            let project = |k: usize| {
+                let a = k as f32 * std::f32::consts::TAU / 32.;
+                let (lat, lon) = longitude.map_or((latitude, a), |lon| (a, lon));
+                let (x, z) = lon.sin_cos();
+                let (y, r) = lat.sin_cos();
+                self.screen([x * r, y, z * r]).0
+            };
+            let mut start = project(0);
+            for k in 0..16 {
+                let mid = project(2 * k + 1);
+                let end = project(2 * k + 2);
+                ribbon(&mut grid, start, mid * 2. - (start + end) * 0.5, end, 0.65);
+                start = end;
+            }
+        };
+        for i in -3..=3 {
+            circle(i as f32 * 0.39, None);
+        }
+        for i in 0..7 {
+            circle(0., Some(i as f32 * std::f32::consts::PI / 7.));
+        }
+        paint_lines(window, grid, white.opacity(if big { 0.115 } else { 0.17 }));
+        let coords = (0..world.points.len())
+            .map(|i| self.screen(self.position(i, t)))
+            .collect::<Vec<_>>();
+        let mut active = vec![false; coords.len()];
+        let mut emphasis = PathBuilder::fill();
+        for (edges, files) in [(&world.folders, false), (&world.data.links, true)] {
+            let mut lines = PathBuilder::fill();
+            // On dense graphs sample the background, but always show every
+            // edge touching the hovered file.
+            let stride = edges.len().div_ceil(if big { 1500 } else { 500 }).max(1);
+            for (ix, &(i, j)) in edges.iter().enumerate() {
+                let (p, q) = (coords[i].0, coords[j].0);
+                let (path, width) = if self.hover == Some(i) || self.hover == Some(j) {
+                    active[i] = true;
+                    active[j] = true;
+                    (&mut emphasis, if big { 1.5 } else { 1. })
+                } else if ix % stride != 0 {
+                    continue;
+                } else {
+                    (&mut lines, if files { 1.15 } else { 0.7 })
+                };
+                let mid = (p + q) * 0.5;
+                // Short links at the limb should not curl back on themselves.
+                let bow = if files {
+                    0.12 * (f32::from((p.x - q.x).abs() + (p.y - q.y).abs()) / self.radius())
+                        .min(1.)
+                } else {
+                    0.
+                };
+                ribbon(path, p, mid + (mid - center) * bow, q, width);
+            }
+            let dim = if self.hover.is_some() { 0.45 } else { 1. };
+            paint_lines(
+                window,
+                lines,
+                if files {
+                    cool.opacity(0.85 * dim)
+                } else {
+                    white.opacity(0.28 * dim)
+                },
+            );
+        }
+        paint_lines(window, emphasis, white.opacity(0.92));
+        let mut labels = Vec::new();
+        for (i, &(p, z)) in coords.iter().enumerate() {
+            let front = (1. + z) / 2.;
+            let folder = i >= world.data.files.len();
+            let hub = world.degree[i] > 1;
+            let selected = self.hover == Some(i);
+            let bright = selected || active[i];
+            let fresh = self.arrival.fresh[i] && t < 1.;
+            let pulse = if fresh { (1. - t).powi(2) } else { 0. };
+            let strength = if bright || fresh {
+                1.
+            } else if self.hover.is_some() {
+                0.26
+            } else {
+                0.48 + 0.52 * front
+            };
+            let tint = if selected || fresh {
+                white
+            } else if folder {
+                cool
+            } else if hub {
+                warm
+            } else if world.degree[i] > 0 {
+                cool
+            } else {
+                white
+            };
+            let scale = if big { 1. } else { 0.68 };
+            let r = (2.
+                + front * 1.9
+                + (world.degree[i] as f32).sqrt() * 1.4
+                + if bright { 2. } else { 0. })
+                * scale;
+            if fresh {
+                dot(window, p, r * (2. + 5. * t), warm.opacity(0.29 * pulse));
+            }
+            if hub || bright || fresh {
+                let radius = px(r * 1.5);
+                window.paint_drop_shadows(
+                    Bounds::new(p - point(radius, radius), size(radius * 2., radius * 2.)),
+                    Corners::all(radius),
+                    &[
+                        BoxShadow::new(px(0.), px(0.), tint.opacity(0.48 * strength))
+                            .blur_radius(radius * 0.97),
+                    ],
+                );
+                dot(window, p, r * 1.9, tint.opacity(0.13 * strength));
+            }
+            dot(window, p, r, tint.opacity(strength));
+            if hub {
+                dot(window, p, r * 0.36, white.opacity(strength * 0.85));
+            }
+            if folder {
+                dot(window, p, r * 0.55, Hsla::from(rgb(0x262231)));
+            }
+            if big
+                && label_opacity > 0.
+                && (bright || (self.hover.is_none() && !folder && (hub || world.paths.len() < 14)))
+            {
+                labels.push((i, p));
+            }
+        }
+        // Reserve room for the hovered file before placing other labels.
+        labels.sort_by_key(|(i, _)| (self.hover != Some(*i), std::cmp::Reverse(world.degree[*i])));
+        let mut occupied = Vec::new();
+        for (i, p) in labels.into_iter().take(20) {
+            let Some(name) = world.paths[i].file_name() else {
+                continue;
+            };
+            let text: SharedString = name
+                .to_string_lossy()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(32)
+                .collect::<String>()
+                .into();
+            let mut style = window.text_style();
+            style.color = white.opacity(0.92 * label_opacity);
+            let run = style.to_run(text.len());
+            let line = window.text_system().shape_line(text, px(12.), &[run], None);
+            let width = line.width() + px(12.);
+            let x = if p.x + width + px(12.) < self.bounds.right() {
+                p.x + px(10.)
+            } else {
+                p.x - width - px(10.)
+            };
+            let bounds = Bounds::new(point(x, p.y - px(10.)), size(width, px(21.)));
+            if !self.bounds.contains(&bounds.origin)
+                || !self.bounds.contains(&bounds.bottom_right())
+                || occupied.iter().any(|other| bounds.intersects(other))
+            {
+                continue;
+            }
+            occupied.push(bounds);
+            window.paint_quad(
+                fill(
+                    bounds,
+                    Hsla::from(rgb(0x17171e)).opacity(0.85 * label_opacity),
+                )
+                .corner_radii(px(6.)),
+            );
+            let _ = line.paint(
+                bounds.origin + point(px(6.), px(0.)),
+                px(21.),
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+        }
+    }
+}
+
+impl Render for Graph {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = cx.background_executor().now();
+        let reduced = reduce_motion(cx);
+        if reduced || !self.expanded {
+            self.orbit.stop();
+        }
+        let t = if reduced {
+            1.
+        } else {
+            self.animation_time(now)
+        };
+        if self.orbit.advance(now) || t < 1. {
+            window.request_animation_frame();
+        }
+        let label_opacity = self.orbit.label_opacity(now);
+        let view = cx.entity();
+        let data = &self.atlas.data;
+        let detail = if let Some(status) = self.status {
+            status.to_owned()
+        } else if let Some(path) = self.hover.and_then(|i| self.atlas.paths.get(i)) {
+            if path.as_os_str().is_empty() {
+                "Project root".to_owned()
+            } else {
+                path.to_string_lossy().replace(['\n', '\r'], " ")
+            }
+        } else {
+            format!(
+                "{}{} {}  ·  {} {}",
+                data.files.len(),
+                if data.limited { "+" } else { "" },
+                if data.files.len() == 1 && !data.limited {
+                    "file"
+                } else {
+                    "files"
+                },
+                data.links.len(),
+                if data.links.len() == 1 {
+                    "link"
+                } else {
+                    "links"
+                }
+            )
+        };
+        let big = self.expanded;
+        div()
+            .id("graph")
+            .debug_selector(|| "graph".into())
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .overflow_hidden()
+            .on_hover(cx.listener(|this, over: &bool, _, cx| {
+                if !over {
+                    this.hover = None;
+                    this.drag = None;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_move(cx.listener(Self::pointer))
+            .when(big, |s| {
+                s.cursor(CursorStyle::OpenHand)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            this.stop();
+                            this.drag = Some(event.position);
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, _| this.drag = None),
+                    )
+            })
+            .child(
+                canvas(
+                    cx.processor(|this, bounds: Bounds<Pixels>, _, _| this.bounds = bounds),
+                    move |_, _, window, cx| {
+                        view.update(cx, |graph, cx| graph.paint(t, label_opacity, window, cx));
+                    },
+                )
+                .flex_1()
+                .min_h_0()
+                .w_full(),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(if big { 13. } else { 11.5 }))
+                    .line_height(px(20.))
+                    .text_color(rgba(0xffffffc0))
+                    .max_w(relative(0.94))
+                    .truncate()
+                    .child(detail),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Atlas, Graph, Snapshot, Theme};
+    use gpui::{Modifiers, MouseButton, TestAppContext, point, px};
+    use std::{
+        sync::Arc,
+        time::{Duration, Instant},
+    };
+
+    fn project(names: &[&str]) -> Arc<Atlas> {
+        let mut snapshot = Snapshot {
+            files: names.iter().map(|name| name.into()).collect(),
+            links: vec![(0, 1), (1, 0)],
+            limited: false,
+        };
+        Atlas::simplify(&mut snapshot);
+        Arc::new(Atlas::build(snapshot))
+    }
+
+    #[test]
+    fn new_files_begin_at_their_folder_and_keep_the_camera() {
+        let mut graph = Graph::new(Theme::for_space(0));
+        let now = Instant::now();
+        let base = project(&["b.rs", "c.rs"]);
+        graph.install(base.clone(), &[], now);
+        assert_eq!(graph.atlas.data.links.len(), 1);
+        let angles = graph.orbit.orientation;
+        graph.install(project(&["a.rs", "b.rs", "c.rs"]), &["a.rs".into()], now);
+        assert_eq!(graph.orbit.orientation, angles);
+        assert_eq!(graph.position(0, 0.), base.points[2]);
+        assert_eq!(graph.position(1, 0.), base.points[0]);
+        let between = graph.position(0, 0.25);
+        graph.install(
+            project(&["a.rs", "b.rs", "c.rs", "d.rs"]),
+            &["d.rs".into()],
+            now + Duration::from_millis(300),
+        );
+        assert_eq!(between, graph.position(0, 0.));
+        graph.install(base, &[], now + Duration::from_secs(2));
+        assert_eq!(graph.atlas.data.files.len(), 2);
+    }
+
+    #[gpui::test]
+    fn files_respond_to_hover_and_the_globe_rotates(cx: &mut TestAppContext) {
+        let (graph, cx) = cx.add_window_view(|_, cx| {
+            let mut graph = Graph::new(Theme::for_space(0));
+            graph.expanded = true;
+            graph.install(
+                project(&["a.rs", "b.rs", "c.rs"]),
+                &[],
+                cx.background_executor().now(),
+            );
+            graph
+        });
+        cx.run_until_parked();
+        let (p, angles) = graph.read_with(cx, |g, _| {
+            (g.screen(g.atlas.points[0]).0, g.orbit.orientation)
+        });
+        cx.simulate_mouse_move(p, None, Modifiers::default());
+        assert_eq!(graph.read_with(cx, |g, _| g.hover), Some(0));
+        cx.simulate_mouse_down(p, MouseButton::Left, Modifiers::default());
+        let to = p + point(px(25.), px(10.));
+        cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        assert_ne!(graph.read_with(cx, |g, _| g.orbit.orientation), angles);
+    }
+}

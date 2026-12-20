@@ -262,6 +262,27 @@ mod tests {
     }
 
     #[test]
+    fn deeply_nested_tool_input_survives_a_thread_snapshot() {
+        use globe_core::session::{BlockContent, ToolCallId};
+
+        let mut record = Record::new("/a".into());
+        let nested = format!("{}0{}", "[".repeat(120), "]".repeat(120));
+        record.session.apply(Event::BlockCompleted {
+            block: serde_json::from_str("1").unwrap(),
+            content: BlockContent::ToolCall {
+                call: ToolCallId::new("call"),
+                name: "Inspect".into(),
+                input: serde_json::from_str(&nested).unwrap(),
+            },
+            aborted: false,
+        });
+        record.session.apply(Event::TurnFinished {
+            outcome: Outcome::Completed,
+        });
+        assert_eq!(round_trip(&record).turns(), record.session.turns());
+    }
+
+    #[test]
     fn preserves_completed_tool_results_and_agent_identity_for_resume() {
         let mut record = Record::new("/a".into());
         replay_until(

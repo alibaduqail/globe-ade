@@ -1,4 +1,7 @@
-use globe_core::session::{Event, Process, Session};
+use globe_core::{
+    git::Worktree,
+    session::{Event, Process, Session},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -13,6 +16,8 @@ use uuid::Uuid;
 pub(crate) struct Record {
     pub id: String,
     pub project: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<Worktree>,
     pub title: String,
     pub archived: bool,
     pub session: Session,
@@ -23,6 +28,7 @@ impl Record {
         Self {
             id: Uuid::new_v4().to_string(),
             project,
+            worktree: None,
             title: "New thread".into(),
             archived: false,
             session: Session::new(),
@@ -115,8 +121,15 @@ fn read_snapshot(path: &Path, project: &Path) -> io::Result<(SystemTime, Record)
     if record.project != project
         || !record.valid_id()
         || path.file_stem() != Some(record.id.as_ref())
+        || record.worktree.as_ref().is_some_and(|tree| {
+            !tree
+                .subdir
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
+                || !project.ends_with(&tree.subdir)
+        })
     {
-        return Err(io::Error::other("Thread id or project mismatch"));
+        return Err(io::Error::other("Thread id or project path mismatch"));
     }
     if record.session.process() == Process::Running {
         record.session.apply(Event::ProcessExited { code: None });

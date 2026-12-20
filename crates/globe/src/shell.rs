@@ -77,7 +77,7 @@ pub struct Shell {
     active: usize,
     preferences: Option<PathBuf>,
     worker: Option<Worker>,
-    watcher: Option<Task<()>>,
+    watcher: Option<(PathBuf, Task<()>)>,
     grain: Arc<RenderImage>,
     panel: Option<Panel>,
     dial: dial::Dial,
@@ -184,12 +184,20 @@ impl Shell {
         }
     }
 
-    fn activate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let space = &self.spaces[self.active];
-        if !cx.background_executor().is_test() {
-            let root = space.project.root.clone();
-            self.watcher = Some(space.graph.update(cx, |g, cx| g.watch(root, cx)));
+    fn watch_selected(&mut self, cx: &mut Context<Self>) {
+        if cx.background_executor().is_test() {
+            return;
         }
+        let space = &self.spaces[self.active];
+        let root = space.threads[space.selected].read(cx).working_directory();
+        if self.watcher.as_ref().is_none_or(|(path, _)| path != &root) {
+            let task = space.graph.update(cx, |g, cx| g.watch(root.clone(), cx));
+            self.watcher = Some((root, task));
+        }
+    }
+
+    fn activate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.watch_selected(cx);
         self.focus_page(window, cx);
     }
 

@@ -317,3 +317,5 @@ fn release_over_replacement(
     view.simulate_mouse_up(pressed, MouseButton::Left, Modifiers::default());
     assert!(view.debug_bounds("request").is_some());
 }
+
+mod worktrees;

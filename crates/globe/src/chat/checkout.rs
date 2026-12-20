@@ -1,0 +1,294 @@
+use super::{Changed, Chat, Record};
+use crate::review::{Closed, Review};
+use globe_core::git::{self, Repository, Target};
+use gpui::{prelude::*, *};
+use gpui_component::input::InputState;
+use std::path::PathBuf;
+
+mod view;
+
+pub(super) struct Checkout {
+    pub page: Page,
+    pub preparing: Option<Preparation>,
+    pub repository: bool,
+}
+
+pub(super) enum Page {
+    Chat,
+    Loading(FocusHandle),
+    Setup(Box<Setup>),
+    Review(Entity<Review>),
+}
+
+pub(super) struct Setup {
+    repo: Repository,
+    base: Option<String>,
+    pub name: Entity<InputState>,
+}
+
+pub(super) enum Preparation {
+    Creating(Option<String>),
+    Checking(Option<String>),
+}
+
+impl Preparation {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Creating(None) | Self::Checking(None) => "Finishing setup…",
+            Self::Creating(_) => "Creating worktree…",
+            Self::Checking(_) => "Checking worktree…",
+        }
+    }
+
+    pub fn cancel_prompt(&mut self) {
+        match self {
+            Self::Creating(prompt) | Self::Checking(prompt) => *prompt = None,
+        }
+    }
+}
+
+impl Checkout {
+    pub fn new(record: &Record) -> Self {
+        Self {
+            page: Page::Chat,
+            preparing: None,
+            repository: record.worktree.is_some() || git::checkout_root(&record.project).is_some(),
+        }
+    }
+}
+
+impl Chat {
+    pub(super) fn default_branch(&self) -> String {
+        format!("globe/{}", &self.record.id[..8])
+    }
+
+    pub(super) fn needs_worktree(&self) -> bool {
+        self.record.session.turns().is_empty()
+            && self.record.worktree.is_none()
+            && (self.checkout.repository || git::checkout_root(&self.record.project).is_some())
+    }
+
+    fn target(&self) -> Option<Target> {
+        Some(Target {
+            root: self.archive.as_ref()?.worktree_root(&self.record),
+            project: self.record.project.clone(),
+            tree: self.record.worktree.clone()?,
+        })
+    }
+
+    pub fn working_directory(&self) -> PathBuf {
+        self.target().map_or_else(
+            || self.record.project.clone(),
+            |t| t.root.join(t.tree.subdir),
+        )
+    }
+
+    pub fn branch_name(&self) -> Option<&str> {
+        self.record
+            .worktree
+            .as_ref()
+            .map(|tree| tree.branch.as_str())
+    }
+
+    fn checkout_error(&mut self, message: String, cx: &mut Context<Self>) {
+        self.error = Some(message);
+        cx.emit(Changed);
+        cx.notify();
+    }
+
+    pub(super) fn create_checkout(
+        &mut self,
+        branch: String,
+        base: Option<String>,
+        prompt: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.archived() || self.busy() || !self.needs_worktree() {
+            return;
+        }
+        let Some(archive) = &self.archive else {
+            self.checkout_error(
+                "Globe storage is unavailable. Cannot create a worktree.".into(),
+                cx,
+            );
+            return;
+        };
+        self.error = None;
+        self.checkout.preparing = Some(Preparation::Creating(prompt));
+        let reply = archive.create(&self.record, branch, base);
+        cx.emit(Changed);
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = reply
+                .recv()
+                .await
+                .unwrap_or_else(|_| Err("Worktree setup stopped.".into()));
+            let _ = cx.update(|window, cx| {
+                this.update(cx, |chat, cx| {
+                    let Some(Preparation::Creating(prompt)) = chat.checkout.preparing.take() else {
+                        return;
+                    };
+                    let created = match result {
+                        Ok(created) => created,
+                        Err(error) => return chat.checkout_error(error, cx),
+                    };
+                    chat.record.worktree = Some(created.tree);
+                    chat.checkout.repository = true;
+                    if let Page::Setup(form) = &chat.checkout.page {
+                        let focused = form.name.focus_handle(cx).is_focused(window);
+                        chat.checkout.page = Page::Chat;
+                        if focused {
+                            chat.focus(window, cx);
+                        }
+                    }
+                    chat.save_error = created.save_error.is_some();
+                    if let Some(error) = created.save_error {
+                        chat.checkout_error(error, cx);
+                    } else if let Some(prompt) = prompt {
+                        chat.check_before_send(prompt, window, cx);
+                    }
+                    cx.emit(Changed);
+                    cx.notify();
+                })
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn check_before_send(
+        &mut self,
+        prompt: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self.target() else {
+            self.checkout_error("Cannot locate this thread’s worktree.".into(), cx);
+            return;
+        };
+        if self.save_error {
+            self.checkout_error(
+                "Save this thread before continuing in its worktree.".into(),
+                cx,
+            );
+            return;
+        }
+        self.checkout.preparing = Some(Preparation::Checking(Some(prompt)));
+        cx.emit(Changed);
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { git::validate(&target) })
+                .await;
+            let _ = cx.update(|window, cx| {
+                this.update(cx, |chat, cx| {
+                    let Some(Preparation::Checking(prompt)) = chat.checkout.preparing.take() else {
+                        return;
+                    };
+                    match (result, prompt) {
+                        (Ok(cwd), Some(text)) => chat.submit_in(cwd, text, window, cx),
+                        (Err(error), _) => {
+                            chat.agent = None;
+                            chat.checkout_error(
+                                format!("Couldn’t verify the worktree. {error}"),
+                                cx,
+                            );
+                        }
+                        _ => {}
+                    }
+                    cx.emit(Changed);
+                    cx.notify();
+                })
+            });
+        })
+        .detach();
+    }
+
+    fn open_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.needs_worktree() || self.busy() {
+            return;
+        }
+        self.error = None;
+        let loading = cx.focus_handle();
+        loading.focus(window, cx);
+        self.checkout.page = Page::Loading(loading.clone());
+        cx.notify();
+        let project = self.record.project.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { git::discover(&project) })
+                .await;
+            let _ = cx.update(|window, cx| {
+                this.update(cx, |chat, cx| {
+                    if !matches!(&chat.checkout.page, Page::Loading(active) if active == &loading) {
+                        return;
+                    }
+                    let mut repo = match result {
+                        Ok(Some(repo)) => repo,
+                        result => {
+                            chat.checkout.page = Page::Chat;
+                            if loading.is_focused(window) {
+                                chat.focus(window, cx);
+                            }
+                            return chat.checkout_error(
+                                result
+                                    .err()
+                                    .unwrap_or_else(|| "No Git repository found.".into()),
+                                cx,
+                            );
+                        }
+                    };
+                    let name = cx
+                        .new(|cx| InputState::new(window, cx).default_value(chat.default_branch()));
+                    if loading.is_focused(window) {
+                        name.update(cx, |input, cx| input.select_all(window, cx));
+                        name.focus_handle(cx).focus(window, cx);
+                    }
+                    let base = repo.branch.clone();
+                    if let Some(current) = &base {
+                        repo.branches.retain(|branch| branch != current);
+                    }
+                    chat.checkout.page = Page::Setup(Box::new(Setup { repo, base, name }));
+                    cx.notify();
+                })
+            });
+        })
+        .detach();
+    }
+
+    fn confirm_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Page::Setup(setup) = &self.checkout.page {
+            let name = setup.name.read(cx).value().trim().to_owned();
+            self.create_checkout(name, setup.base.clone(), None, window, cx);
+        }
+    }
+
+    fn open_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy() || self.archived() {
+            return;
+        }
+        let Some(target) = self.target() else { return };
+        let review = cx.new(|cx| Review::new(target, window, cx));
+        cx.subscribe_in(&review, window, |this, _, _: &Closed, w, cx| {
+            this.back_to_chat(w, cx)
+        })
+        .detach();
+        self.checkout.page = Page::Review(review);
+        self.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn back_to_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.checkout.preparing.is_some() {
+            return;
+        }
+        if let Page::Review(review) = &self.checkout.page
+            && review.read(cx).busy()
+        {
+            return;
+        }
+        self.checkout.page = Page::Chat;
+        self.focus(window, cx);
+        cx.notify();
+    }
+}

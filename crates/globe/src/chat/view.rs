@@ -1,4 +1,4 @@
-use super::Chat;
+use super::{Chat, Page};
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, Textarea};
 
@@ -86,8 +86,11 @@ impl Chat {
                 .child(self.record.title.clone()),
         )
         .child(
-            button("rename", "Rename")
-                .on_click(cx.listener(|this, _, w, cx| this.start_rename(w, cx))),
+            button("rename", "Rename").on_click(cx.listener(|this, _, w, cx| {
+                if this.checkout.preparing.is_none() {
+                    this.start_rename(w, cx);
+                }
+            })),
         )
         .when(!self.busy(), |s| {
             s.child(
@@ -126,18 +129,21 @@ impl Chat {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("What are we working on?"),
             )
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .text_color(rgb(0xaaa7b7))
-                    .child("Claude can read and change files directly in this folder."),
-            )
+            .child(div().text_size(px(13.)).text_color(rgb(0xaaa7b7)).child(
+                if self.record.worktree.is_some() {
+                    "Claude will work on this thread’s branch in its own folder."
+                } else if self.checkout.repository {
+                    "Sending creates an isolated branch from HEAD. Uncommitted edits stay here."
+                } else {
+                    "Claude can read and change files directly in this folder."
+                },
+            ))
             .child(
                 div()
                     .truncate()
                     .text_size(px(12.))
                     .text_color(rgb(0xaaa7b7))
-                    .child(self.record.project.display().to_string()),
+                    .child(self.working_directory().display().to_string()),
             )
     }
 
@@ -198,6 +204,26 @@ impl Chat {
 
 impl Render for Chat {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        match &self.checkout.page {
+            Page::Review(view) => return div().size_full().child(view.clone()),
+            Page::Setup(form) => return self.setup_view(form, cx),
+            Page::Loading(focus) => {
+                return div()
+                    .track_focus(focus)
+                    .size_full()
+                    .flex()
+                    .justify_center()
+                    .items_center()
+                    .text_color(rgb(0xaaa7b7))
+                    .gap(px(16.))
+                    .child("Reading branches…")
+                    .child(
+                        button("git-cancel-setup", "Cancel")
+                            .on_click(cx.listener(|this, _, w, cx| this.back_to_chat(w, cx))),
+                    );
+            }
+            Page::Chat => {}
+        }
         let empty = self.record.session.turns().is_empty();
         if self.needs_sync && !empty {
             self.live
@@ -269,6 +295,7 @@ impl Render for Chat {
             .flex()
             .flex_col()
             .child(self.header(cx))
+            .children(self.checkout_bar(cx))
             .child(
                 div()
                     .flex()

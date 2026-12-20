@@ -9,6 +9,7 @@ mod graph;
 mod history;
 mod index;
 mod live;
+mod review;
 mod shell;
 mod spaces;
 mod theme;

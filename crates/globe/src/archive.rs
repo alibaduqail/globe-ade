@@ -1,5 +1,6 @@
 use crate::history::{History, Record};
 use async_channel::{Receiver, Sender};
+use globe_core::git::{self, Worktree};
 use std::{path::PathBuf, thread};
 
 type Reply<T> = Sender<Result<T, String>>;
@@ -7,10 +8,25 @@ type Reply<T> = Sender<Result<T, String>>;
 enum Job {
     Load(PathBuf, Reply<Vec<Record>>),
     Save(Box<Record>, Reply<()>),
+    Create {
+        record: Box<Record>,
+        root: PathBuf,
+        branch: String,
+        base: Option<String>,
+        reply: Reply<Created>,
+    },
+}
+
+pub(crate) struct Created {
+    pub tree: Worktree,
+    pub save_error: Option<String>,
 }
 
 #[derive(Clone)]
-pub(crate) struct Archive(Sender<Job>);
+pub(crate) struct Archive {
+    queue: Sender<Job>,
+    worktrees: PathBuf,
+}
 
 pub(crate) struct Worker {
     pub archive: Archive,
@@ -20,6 +36,7 @@ pub(crate) struct Worker {
 impl Worker {
     pub fn start(root: PathBuf) -> Self {
         let (tx, rx) = async_channel::unbounded();
+        let worktrees = root.join("worktrees");
         let handle = thread::spawn(move || {
             let history = History::new(root);
             while let Ok(job) = rx.recv_blocking() {
@@ -30,17 +47,38 @@ impl Worker {
                     Job::Save(record, reply) => {
                         let _ = reply.try_send(history.save(&record));
                     }
+                    Job::Create {
+                        mut record,
+                        root,
+                        branch,
+                        base,
+                        reply,
+                    } => {
+                        // A space can close and reopen before the UI receives the checkout.
+                        let result = git::create(&record.project, &root, &branch, base.as_deref())
+                            .map(|tree| {
+                                record.worktree = Some(tree.clone());
+                                Created {
+                                    tree,
+                                    save_error: history.save(&record).err(),
+                                }
+                            });
+                        let _ = reply.try_send(result);
+                    }
                 }
             }
         });
         Self {
-            archive: Archive(tx),
+            archive: Archive {
+                queue: tx,
+                worktrees,
+            },
             handle: Some(handle),
         }
     }
 
     pub fn finish(&mut self) {
-        self.archive.0.close();
+        self.archive.queue.close();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -54,15 +92,36 @@ impl Drop for Worker {
 }
 
 impl Archive {
+    pub fn worktree_root(&self, record: &Record) -> PathBuf {
+        self.worktrees.join(&record.id)
+    }
+
+    pub fn create(
+        &self,
+        record: &Record,
+        branch: String,
+        base: Option<String>,
+    ) -> Receiver<Result<Created, String>> {
+        let (reply, rx) = async_channel::bounded(1);
+        let _ = self.queue.try_send(Job::Create {
+            record: Box::new(record.clone()),
+            root: self.worktree_root(record),
+            branch,
+            base,
+            reply,
+        });
+        rx
+    }
+
     pub fn load(&self, project: PathBuf) -> Receiver<Result<Vec<Record>, String>> {
         let (tx, rx) = async_channel::bounded(1);
-        let _ = self.0.try_send(Job::Load(project, tx));
+        let _ = self.queue.try_send(Job::Load(project, tx));
         rx
     }
 
     pub fn save(&self, record: &Record) -> Receiver<Result<(), String>> {
         let (tx, rx) = async_channel::bounded(1);
-        let _ = self.0.try_send(Job::Save(Box::new(record.clone()), tx));
+        let _ = self.queue.try_send(Job::Save(Box::new(record.clone()), tx));
         rx
     }
 }

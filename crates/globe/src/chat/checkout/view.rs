@@ -1,0 +1,272 @@
+use super::{Chat, Page, Setup};
+use crate::chat::view::button;
+use gpui::{prelude::*, *};
+use gpui_component::input::Input;
+
+fn branch_icon() -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        |bounds, _, window, _| {
+            let at = |x, y| bounds.origin + point(px(x), px(y));
+            let mut path = PathBuilder::stroke(px(1.5));
+            path.move_to(at(4., 5.));
+            path.line_to(at(4., 13.));
+            path.move_to(at(4., 12.));
+            path.cubic_bezier_to(at(13., 6.), at(4., 8.), at(13., 11.));
+            for (x, y) in [(4., 3.), (4., 15.), (13., 4.)] {
+                path.move_to(at(x + 2., y));
+                for s in [1., -1.] {
+                    path.cubic_bezier_to(
+                        at(x - 2. * s, y),
+                        at(x + 2. * s, y + 2.67 * s),
+                        at(x - 2. * s, y + 2.67 * s),
+                    );
+                }
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, rgb(0xc6bafa));
+            }
+        },
+    )
+    .w(px(18.))
+    .h(px(18.))
+    .flex_shrink_0()
+}
+
+impl Chat {
+    pub(in crate::chat) fn checkout_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.checkout.repository {
+            return None;
+        }
+        let bar = div()
+            .debug_selector(|| "git-bar".into())
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .px(px(20.))
+            .gap(px(8.))
+            .h(px(44.))
+            .bg(rgb(0x212127))
+            .text_size(px(12.))
+            .text_color(rgb(0xb3aebf))
+            .child(branch_icon());
+        let title = div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(0xe0daee));
+        let can_edit = !self.busy() && !self.archived() && self.rename.is_none();
+        Some(if let Some(tree) = &self.record.worktree {
+            let path = self.working_directory();
+            bar.child(title.child(tree.branch.clone()))
+                .child(
+                    button("show-worktree", "Finder")
+                        .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                )
+                .when(can_edit, |bar| {
+                    bar.child(
+                        button("git-changes", "Changes")
+                            .bg(rgb(0x433b5d))
+                            .text_color(rgb(0xf0ecff))
+                            .on_click(cx.listener(|this, _, w, cx| this.open_review(w, cx))),
+                    )
+                })
+        } else if self.record.session.turns().is_empty() {
+            bar.child("New worktree")
+                .child(title.child(self.default_branch()))
+                .when(can_edit, |bar| {
+                    bar.child(
+                        button("git-setup", "Set up…")
+                            .on_click(cx.listener(|this, _, w, cx| this.open_setup(w, cx))),
+                    )
+                })
+        } else {
+            bar.child(title.child("Original folder · Shared files"))
+                .child("New threads are isolated")
+        })
+    }
+
+    pub(in crate::chat) fn setup_view(&self, form: &Setup, cx: &mut Context<Self>) -> Div {
+        let creating = self.checkout.preparing.is_some();
+        let repo = &form.repo;
+        let chat = cx.entity();
+        let branches = uniform_list("git-bases", repo.branches.len() + 1, move |range, _, cx| {
+            let Page::Setup(form) = &chat.read(cx).checkout.page else {
+                return Vec::new();
+            };
+            range.map(|i| form.branch_row(i, chat.clone())).collect()
+        });
+        let bases = div()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(rgba(0xffffff19))
+            .bg(rgb(0x18181d))
+            .child(branches.size_full());
+        let note = if repo.dirty {
+            "Your project has uncommitted changes. They’ll stay in the original folder."
+        } else {
+            "The new branch starts at the selected commit. Your project folder stays on its current branch."
+        };
+        let card = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .h_full()
+            .max_h(px(520.))
+            .max_w(px(560.))
+            .gap(px(12.))
+            .text_size(px(14.))
+            .text_color(rgb(0xeae7f2))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(branch_icon())
+                    .child(
+                        div()
+                            .text_size(px(22.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("New worktree"),
+                    ),
+            )
+            .child(
+                div()
+                    .truncate()
+                    .text_size(px(12.))
+                    .text_color(rgb(0xaaa7b7))
+                    .child(repo.root.display().to_string()),
+            )
+            .child("New branch")
+            .child(
+                div().debug_selector(|| "git-branch-name".into()).child(
+                    Input::new(&form.name)
+                        .disabled(creating)
+                        .aria_label("New branch"),
+                ),
+            )
+            .child("Base branch")
+            .child(bases)
+            .child(
+                div()
+                    .text_color(rgb(if repo.dirty { 0xe6bf89 } else { 0xaaa7b7 }))
+                    .text_size(px(13.))
+                    .child(note),
+            )
+            .when_some(self.error.clone(), |s, err| {
+                s.child(
+                    div()
+                        .id("setup-error")
+                        .debug_selector(|| "git-setup-error".into())
+                        .max_h(px(45.))
+                        .overflow_y_scroll()
+                        .text_size(px(13.))
+                        .text_color(rgb(0xffafa8))
+                        .child(err),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.))
+                    .when(!creating, |row| {
+                        row.child(button("git-cancel-setup", "Cancel").on_click(cx.listener(
+                            |this, _, w, cx| {
+                                this.error = None;
+                                this.back_to_chat(w, cx)
+                            },
+                        )))
+                    })
+                    .child(
+                        button(
+                            "git-create",
+                            if creating {
+                                "Creating…"
+                            } else {
+                                "Create worktree"
+                            },
+                        )
+                        .bg(rgb(0xd5cafc))
+                        .text_color(rgb(0x231b34))
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.confirm_setup(w, cx);
+                        })),
+                    ),
+            );
+        div()
+            .debug_selector(|| "git-setup-view".into())
+            .size_full()
+            .p(px(25.))
+            .flex()
+            .justify_center()
+            .items_center()
+            .child(card)
+            .on_key_down(cx.listener(
+                |this, e: &KeyDownEvent, w, cx| match e.keystroke.key.as_str() {
+                    "escape" => {
+                        this.error = None;
+                        this.back_to_chat(w, cx);
+                    }
+                    "enter" => this.confirm_setup(w, cx),
+                    _ => {}
+                },
+            ))
+    }
+}
+
+impl Setup {
+    fn branch_row(&self, i: usize, chat: Entity<Chat>) -> Stateful<Div> {
+        let base = if i == 0 {
+            self.repo.branch.clone()
+        } else {
+            Some(self.repo.branches[i - 1].clone())
+        };
+        let selected = base == self.base;
+        let label = base
+            .clone()
+            .unwrap_or_else(|| format!("HEAD · {}", &self.repo.head[..8]));
+        div()
+            .id(("base", i))
+            .debug_selector(move || format!("git-base-{i}"))
+            .flex()
+            .w_full()
+            .h(px(34.))
+            .items_center()
+            .gap(px(8.))
+            .px(px(12.))
+            .cursor_pointer()
+            .when(selected, |s| s.bg(rgb(0x3b3550)))
+            .when(!selected, |s| s.hover(|s| s.bg(rgba(0xffffff0b))))
+            .child(
+                div()
+                    .w(px(16.))
+                    .text_color(rgb(0xc6bafa))
+                    .child(if selected { "✓" } else { "" }),
+            )
+            .child(div().min_w_0().flex_1().truncate().child(label))
+            .when(i == 0, |s| {
+                s.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(0xbdb4d6))
+                        .child("Current"),
+                )
+            })
+            .on_click(move |_, _, cx| {
+                chat.update(cx, |this, cx| {
+                    if this.checkout.preparing.is_none()
+                        && let Page::Setup(form) = &mut this.checkout.page
+                    {
+                        form.base = base.clone();
+                        cx.notify();
+                    }
+                });
+            })
+    }
+}

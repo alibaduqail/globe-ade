@@ -10,7 +10,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod checkout;
 mod requests;
+use checkout::{Checkout, Page};
 mod view;
 
 pub(crate) struct Changed;
@@ -24,6 +26,7 @@ struct Agent {
 
 pub(crate) struct Chat {
     record: Record,
+    checkout: Checkout,
     archive: Option<Archive>,
     last_save: Instant,
     dirty: bool,
@@ -60,6 +63,7 @@ impl Chat {
         })
         .detach();
         Self {
+            checkout: Checkout::new(&record),
             record,
             archive,
             last_save: Instant::now(),
@@ -85,7 +89,9 @@ impl Chat {
         self.record.archived
     }
     pub fn blank(&self, cx: &App) -> bool {
-        self.record.session.turns().is_empty()
+        self.record.worktree.is_none()
+            && matches!(self.checkout.page, Page::Chat)
+            && self.record.session.turns().is_empty()
             && self.rename.is_none()
             && self.record.title == "New thread"
             && self.draft.read(cx).value().is_empty()
@@ -93,7 +99,8 @@ impl Chat {
             && !self.archived()
     }
     pub fn busy(&self) -> bool {
-        self.pending.is_some()
+        self.checkout.preparing.is_some()
+            || self.pending.is_some()
             || self.stopping
             || matches!(
                 self.record.session.status(),
@@ -102,6 +109,9 @@ impl Chat {
     }
 
     pub fn badge(&self) -> (&'static str, u32) {
+        if let Some(pending) = &self.checkout.preparing {
+            return (pending.label(), 0xc8bafb);
+        }
         if self.stopping {
             return ("Stopping", 0xf4c779);
         }
@@ -123,7 +133,13 @@ impl Chat {
     }
 
     pub fn draft_focus(&self, cx: &App) -> FocusHandle {
-        if let Some(name) = &self.rename {
+        if let Page::Loading(focus) = &self.checkout.page {
+            focus.clone()
+        } else if let Page::Review(review) = &self.checkout.page {
+            review.read(cx).focus_handle(cx)
+        } else if let Page::Setup(form) = &self.checkout.page {
+            form.name.focus_handle(cx)
+        } else if let Some(name) = &self.rename {
             name.focus_handle(cx)
         } else {
             self.draft.focus_handle(cx)
@@ -137,6 +153,7 @@ impl Chat {
     }
 
     pub fn shutdown(&mut self) {
+        self.checkout.preparing = None;
         if let Some(agent) = self.agent.take() {
             // Join the writer before draining the events GPUI hasn't applied yet.
             drop(agent.receiver);
@@ -175,10 +192,36 @@ impl Chat {
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.draft.read(cx).value();
-        if self.archived() || self.busy() || text.trim().is_empty() {
+        if self.archived()
+            || self.busy()
+            || !matches!(self.checkout.page, Page::Chat)
+            || text.trim().is_empty()
+        {
             return;
         }
         self.error = None;
+        if self.record.worktree.is_some() {
+            self.check_before_send(text.to_string(), window, cx);
+        } else if self.needs_worktree() {
+            self.create_checkout(
+                self.default_branch(),
+                None,
+                Some(text.to_string()),
+                window,
+                cx,
+            );
+        } else {
+            self.submit_in(self.record.project.clone(), text.to_string(), window, cx);
+        }
+    }
+
+    fn submit_in(
+        &mut self,
+        cwd: PathBuf,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.agent.is_none() {
             let Some(program) = self
                 .executable
@@ -193,8 +236,7 @@ impl Chat {
                 cx.notify();
                 return;
             };
-            let (runtime, updates) =
-                runtime::start(program, self.record.project.clone(), &self.record.session);
+            let (runtime, updates) = runtime::start(program, cwd, &self.record.session);
             let queued = updates.clone();
             let receiver = cx.spawn_in(window, async move |this, cx| {
                 while let Ok(first) = updates.recv().await {
@@ -220,7 +262,7 @@ impl Chat {
                 receiver,
             });
         }
-        self.send(Command::Prompt(text.to_string()), cx);
+        self.send(Command::Prompt(text), cx);
     }
 
     fn send(&mut self, command: Command, cx: &mut Context<Self>) {
@@ -235,7 +277,11 @@ impl Chat {
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
-        if self.busy() && !self.stopping {
+        if let Some(pending) = &mut self.checkout.preparing {
+            pending.cancel_prompt();
+            cx.emit(Changed);
+            cx.notify();
+        } else if self.busy() && !self.stopping {
             self.send(Command::Interrupt, cx);
         }
     }

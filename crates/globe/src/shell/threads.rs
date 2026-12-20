@@ -14,8 +14,11 @@ impl Shell {
     ) -> Entity<Chat> {
         let archive = self.worker.as_ref().map(|w| w.archive.clone());
         let chat = cx.new(|cx| Chat::new(record, archive, window, cx));
-        cx.subscribe(&chat, |_, _, _: &Changed, cx| cx.notify())
-            .detach();
+        cx.subscribe(&chat, |shell, _, _: &Changed, cx| {
+            shell.watch_selected(cx);
+            cx.notify();
+        })
+        .detach();
         chat
     }
 
@@ -56,7 +59,9 @@ impl Shell {
                     {
                         space.threads = chats;
                         space.selected = newest;
-                        if i == shell.active && space.page == Page::Chat {
+                        let active_chat = i == shell.active && space.page == Page::Chat;
+                        shell.watch_selected(cx);
+                        if active_chat {
                             shell.focus_page(window, cx);
                         }
                     } else {
@@ -81,6 +86,7 @@ impl Shell {
         }
         space.restore_latest = false;
         space.selected = index;
+        self.watch_selected(cx);
         self.show(Page::Chat, window, cx);
     }
 
@@ -138,11 +144,12 @@ impl Shell {
                     continue;
                 }
                 let (label, color) = chat.badge();
+                let branch = chat.branch_name().map(str::to_owned);
                 list = list.child(
                     div()
                         .id(("thread", i))
                         .debug_selector(move || format!("thread-{i}"))
-                        .h(px(35.))
+                        .h(px(if branch.is_some() { 49. } else { 35. }))
                         .px(px(10.))
                         .flex()
                         .items_center()
@@ -158,8 +165,17 @@ impl Shell {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .truncate()
-                                .child(chat.title().to_owned()),
+                                .overflow_hidden()
+                                .child(div().truncate().child(chat.title().to_owned()))
+                                .when_some(branch, |s, branch| {
+                                    s.child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(11.))
+                                            .text_color(rgba(0xffffffaa))
+                                            .child(branch),
+                                    )
+                                }),
                         )
                         .child(
                             div()

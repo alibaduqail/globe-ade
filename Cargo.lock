@@ -1642,6 +1642,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "globe-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "glow"
 version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

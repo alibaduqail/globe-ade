@@ -14,6 +14,8 @@ gpui = "=0.3.0"
 # runtime_shaders builds without the Metal compiler from full Xcode.
 # font-kit is required for any text to be drawn.
 gpui_platform = { version = "=0.3.0", features = ["runtime_shaders", "font-kit"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

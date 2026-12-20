@@ -24,7 +24,7 @@ use rustix::process::{
 };
 
 use crate::claude::{self, Decoder};
-use crate::session::{Command, Event, Session, SessionId};
+use crate::session::{Command, Event, RequestExpiry, Session, SessionId};
 
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const LINE_LIMIT: u64 = 16 * 1024 * 1024;
@@ -429,22 +429,22 @@ async fn exchange(
         };
         line.clear();
         for event in events {
-            match &event {
-                Event::RequestOpened { request, .. } => {
-                    requests.insert(request.clone());
+            match event.request_expiry() {
+                RequestExpiry::One(id) => {
+                    requests.remove(id);
                 }
-                Event::RequestWithdrawn { request } => {
-                    requests.remove(request);
+                RequestExpiry::All => requests.clear(),
+                RequestExpiry::None => {}
+            }
+            if let Event::RequestOpened { request, .. } = &event {
+                requests.insert(request.clone());
+            }
+            if matches!(event, Event::TurnFinished { .. }) {
+                if stopping {
+                    stopping = false;
+                    *stop.lock().expect("stop deadline") = None;
                 }
-                Event::TurnFinished { .. } => {
-                    if stopping {
-                        stopping = false;
-                        *stop.lock().expect("stop deadline") = None;
-                    }
-                    prompts = prompts.saturating_sub(1);
-                    requests.clear();
-                }
-                _ => {}
+                prompts = prompts.saturating_sub(1);
             }
             emit(output, event).await?;
         }

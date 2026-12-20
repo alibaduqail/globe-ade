@@ -166,7 +166,11 @@ const BURST: &str = "i=0\nwhile [ $i -lt 1100 ]; do echo '{}'; i=$((i+1)); done\
 
 fn expect_burst(updates: &Receiver<Update>) {
     for _ in 0..1100 {
-        assert!(matches!(event(updates), Event::Unrecognized { .. }));
+        let actual = event(updates);
+        assert!(
+            matches!(actual, Event::Unrecognized { .. }),
+            "unexpected event during backlog: {actual:?}"
+        );
     }
 }
 
@@ -282,51 +286,81 @@ fn drop_stops_the_group_even_while_the_pipe_is_full() {
 
 #[test]
 fn a_click_after_a_withdrawal_never_reaches_the_child() {
-    let dir = tempdir().unwrap();
+    check_expired_answer(|e| matches!(e, Event::RequestWithdrawn { .. }));
+}
+
+#[test]
+fn a_turn_ending_without_a_withdrawal_also_expires_the_answer() {
+    check_expired_answer(|e| matches!(e, Event::TurnFinished { .. }));
+}
+
+fn check_expired_answer(closes: impl Fn(&Event) -> bool) {
+    let dir = tempdir().expect("create project");
     let mut decoder = claude::Decoder::new();
     let mut script = String::new();
     for line in recording("permission-interrupt") {
-        if let Line::Out(line) = line
-            && let [event @ (Event::RequestOpened { .. } | Event::RequestWithdrawn { .. })] =
-                decoder.decode(claude::parse(&line).unwrap()).as_slice()
-        {
-            if matches!(event, Event::RequestWithdrawn { .. }) {
-                script.push_str(BURST);
-            }
-            let escaped = line.replace('\'', "'\\''");
-            script.push_str(&format!("printf '%s\\n' '{escaped}'\n"));
+        let Line::Out(line) = line else { continue };
+        let events = decoder.decode(claude::parse(&line).expect("parse recorded CLI output"));
+        let [event] = events.as_slice() else { continue };
+        if closes(event) {
+            script.push_str(BURST);
+        } else if !matches!(
+            event,
+            Event::TurnStarted { .. } | Event::RequestOpened { .. }
+        ) {
+            continue;
         }
+        let escaped = line.replace('\'', "'\\''");
+        script.push_str(&format!("printf '%s\\n' '{escaped}'\n"));
     }
-    script.push_str("touch withdrawn\nIFS= read -r msg\nprintf '%s\\n' \"$msg\" > received");
+    script.push_str("touch expired\nIFS= read -r msg\nprintf '%s\\n' \"$msg\" > received");
     let program = executable(dir.path(), &script);
-    let (runtime, updates) = start(program, dir.path().into(), &Session::new());
-    assert_eq!(event(&updates), Event::ProcessStarted);
-    let Event::RequestOpened {
-        request,
-        ask: globe_core::session::Ask::Permission { input, .. },
-        ..
-    } = event(&updates)
-    else {
-        panic!("expected a permission request")
+    let mut session = Session::new();
+    let (runtime, updates) = start(program, dir.path().into(), &session);
+    while session.requests().is_empty() {
+        session.apply(event(&updates));
+    }
+    let [request] = session.requests() else {
+        panic!("expected one permission request")
+    };
+    let globe_core::session::Ask::Permission { input, .. } = &request.ask else {
+        panic!("expected permission input")
     };
     let answer = Command::Answer {
-        request: request.clone(),
-        decision: globe_core::session::Decision::Allow { input },
+        request: request.id.clone(),
+        decision: globe_core::session::Decision::Allow {
+            input: input.clone(),
+        },
     };
-    // The child withdrew the request but the caller has yet to see it.
+
+    // The CLI has closed the request, but the UI has yet to see the event.
     wait_until(3, || {
-        updates.is_full() && dir.path().join("withdrawn").exists()
+        updates.is_full() && dir.path().join("expired").exists()
     });
-    runtime.send(answer.clone()).unwrap();
+    runtime
+        .send(answer.clone())
+        .expect("queue answer before UI catches up");
     expect_burst(&updates);
-    assert_eq!(event(&updates), Event::RequestWithdrawn { request });
-    runtime.send(answer).unwrap();
+    let end = event(&updates);
+    assert!(closes(&end), "unexpected event {end:?}");
+    session.apply(end);
+    assert!(session.requests().is_empty());
+
+    runtime
+        .send(answer)
+        .expect("queue answer after request expires");
     let prompt = Command::Prompt("a new\nmultiline prompt".into());
-    runtime.send(prompt.clone()).unwrap();
+    runtime.send(prompt.clone()).expect("queue next prompt");
     assert_eq!(event(&updates), Event::Sent(prompt.clone()));
     assert_eq!(event(&updates), Event::ProcessExited { code: Some(0) });
-    let line = fs::read_to_string(dir.path().join("received")).unwrap();
-    assert_eq!(claude::parse_host_line(&line).unwrap().command, prompt);
+    let line = fs::read_to_string(dir.path().join("received"))
+        .expect("read the command received by the CLI");
+    assert_eq!(
+        claude::parse_host_line(&line)
+            .expect("decode the command")
+            .command,
+        prompt
+    );
 }
 
 #[test]

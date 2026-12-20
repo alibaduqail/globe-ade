@@ -288,14 +288,6 @@ impl Chat {
                     self.pending = None;
                     checkpoint = true;
                 }
-                Event::Sent(Command::Answer { .. }) => self.pending = None,
-                Event::RequestWithdrawn { request } => {
-                    if let Some(Command::Answer { request: id, .. }) = &self.pending
-                        && id == request
-                    {
-                        self.pending = None;
-                    }
-                }
                 Event::TurnStarted { .. } | Event::RequestOpened { .. } => checkpoint = true,
                 Event::TurnFinished { .. } => {
                     self.pending = None;
@@ -311,6 +303,11 @@ impl Chat {
                 _ => {}
             }
             self.record_event(event);
+            if let Some(Command::Answer { request, .. }) = &self.pending
+                && self.record.session.request(request).is_none()
+            {
+                self.pending = None;
+            }
         }
         if old_request != self.request_id() {
             self.choices.clear();

@@ -126,6 +126,24 @@ pub enum Event {
     },
 }
 
+pub(crate) enum RequestExpiry<'a> {
+    One(&'a RequestId),
+    All,
+    None,
+}
+
+impl Event {
+    pub(crate) fn request_expiry(&self) -> RequestExpiry<'_> {
+        match self {
+            Self::Sent(Command::Answer { request, .. }) | Self::RequestWithdrawn { request } => {
+                RequestExpiry::One(request)
+            }
+            Self::TurnFinished { .. } | Self::ProcessExited { .. } => RequestExpiry::All,
+            _ => RequestExpiry::None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BlockKind {
     Text,
@@ -316,13 +334,18 @@ impl Session {
     pub fn apply(&mut self, event: Event) -> Seq {
         let seq = Seq(self.next_seq);
         self.next_seq += 1;
+        match event.request_expiry() {
+            RequestExpiry::One(id) => self.close_request(id),
+            RequestExpiry::All => self.requests.clear(),
+            RequestExpiry::None => {}
+        }
         match event {
             Event::Sent(Command::Prompt(text)) => self.turns.push(Turn {
                 prompt: Some(text),
                 state: TurnState::Queued,
                 items: Vec::new(),
             }),
-            Event::Sent(Command::Answer { request, .. }) => self.close_request(&request),
+            Event::Sent(Command::Answer { .. }) | Event::RequestWithdrawn { .. } => {}
             Event::Sent(Command::Interrupt) => {
                 if let Some(TurnState::Running {
                     interrupt_requested,
@@ -360,9 +383,7 @@ impl Session {
                 call,
                 ask,
             }),
-            Event::RequestWithdrawn { request } => self.close_request(&request),
             Event::TurnFinished { outcome } => {
-                self.requests.clear();
                 let index = self.running_index().or_else(|| self.oldest_queued());
                 match index {
                     Some(i) => finish(&mut self.turns[i], outcome),
@@ -377,7 +398,6 @@ impl Session {
                         finish(turn, Outcome::Abandoned);
                     }
                 }
-                self.requests.clear();
             }
             Event::Unrecognized { .. } => self.diagnostics.unrecognized += 1,
         }

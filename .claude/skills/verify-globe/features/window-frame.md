@@ -1,6 +1,6 @@
 # Window frame
 
-The window is a tinted, translucent sidebar beside a rounded dark content card. With no sessions, the card shows the app name and version.
+The window has a tinted, translucent sidebar beside a rounded dark content card. It opens on an example transcript. Closing the example shows the app name and version.
 
 ## Sub-features
 
@@ -16,7 +16,7 @@ Start the app. It is the first thing shown.
 
 - Selectors: `sidebar`, `card`.
 - Layout: `cargo test the_card_takes_the_width_the_sidebar_leaves` checks both at 720 and 1,320 points wide.
-- Appearance: `scripts/screenshot.sh "$PWD/.verify/globe/window-frame.png"`, then look for the gradient sidebar, the rounded card, and the text "Version 0.1.0. No sessions yet."
+- Appearance: `scripts/screenshot.sh "$PWD/.verify/globe/window-frame.png"`, then look for the gradient sidebar, the rounded card and the example conversation.
 
 ## Gotchas
 

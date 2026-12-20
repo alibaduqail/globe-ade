@@ -53,7 +53,16 @@ struct Space {
     previous: Page,
     threads: Vec<Entity<Chat>>,
     selected: usize,
+    restore_latest: bool,
     show_archived: bool,
+}
+
+impl Space {
+    fn shutdown(&self, cx: &mut App) {
+        for thread in &self.threads {
+            thread.update(cx, |chat, _| chat.shutdown());
+        }
+    }
 }
 
 struct Slide {
@@ -118,15 +127,9 @@ impl Shell {
         for project in settings.projects {
             this.insert(project, window, cx);
         }
+        cx.on_release(Self::shutdown).detach();
         cx.on_app_quit(|this, cx| {
-            for space in &this.spaces {
-                for chat in &space.threads {
-                    chat.update(cx, |chat, _| chat.shutdown());
-                }
-            }
-            if let Some(worker) = &mut this.worker {
-                worker.finish();
-            }
+            this.shutdown(cx);
             async {}
         })
         .detach();
@@ -140,6 +143,15 @@ impl Shell {
             this.open_folders(paths, window, cx);
         }
         this
+    }
+
+    fn shutdown(&mut self, cx: &mut App) {
+        for space in &self.spaces {
+            space.shutdown(cx);
+        }
+        if let Some(worker) = &mut self.worker {
+            worker.finish();
+        }
     }
 
     fn insert(&mut self, project: Project, window: &mut Window, cx: &mut Context<Self>) {
@@ -156,6 +168,7 @@ impl Shell {
             previous: Page::Chat,
             threads: vec![chat],
             selected: 0,
+            restore_latest: true,
             show_archived: false,
         });
         self.load_threads(self.spaces.len() - 1, window, cx);
@@ -259,10 +272,7 @@ impl Shell {
             return;
         }
         self.slide = None;
-        for thread in &self.spaces[self.active].threads {
-            thread.update(cx, |chat, _| chat.shutdown());
-        }
-        self.spaces.remove(self.active);
+        self.spaces.remove(self.active).shutdown(cx);
         self.active = self.active.min(self.spaces.len() - 1);
         self.activate(window, cx);
         self.save();

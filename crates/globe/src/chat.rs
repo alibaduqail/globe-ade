@@ -19,6 +19,12 @@ mod view;
 pub(crate) struct Changed;
 impl EventEmitter<Changed> for Chat {}
 
+struct Agent {
+    runtime: Runtime,
+    updates: async_channel::Receiver<Update>,
+    receiver: Task<()>,
+}
+
 pub(crate) struct Chat {
     record: Record,
     archive: Option<Archive>,
@@ -26,8 +32,7 @@ pub(crate) struct Chat {
     dirty: bool,
     save_error: bool,
     executable: Option<PathBuf>,
-    runtime: Option<Runtime>,
-    receiver: Option<Task<()>>,
+    agent: Option<Agent>,
     pending: Option<Command>,
     stopping: bool,
     error: Option<String>,
@@ -64,8 +69,7 @@ impl Chat {
             dirty: false,
             save_error: false,
             executable: None,
-            runtime: None,
-            receiver: None,
+            agent: None,
             pending: None,
             stopping: false,
             error: None,
@@ -136,8 +140,16 @@ impl Chat {
     }
 
     pub fn shutdown(&mut self) {
-        self.receiver.take();
-        self.runtime.take();
+        if let Some(agent) = self.agent.take() {
+            // Join the writer before draining the events GPUI hasn't applied yet.
+            drop(agent.receiver);
+            drop(agent.runtime);
+            while let Ok(update) = agent.updates.try_recv() {
+                if let Update::Event(event) = update {
+                    self.record_event(event);
+                }
+            }
+        }
         if self.dirty
             && let Some(archive) = &self.archive
         {
@@ -170,7 +182,7 @@ impl Chat {
             return;
         }
         self.error = None;
-        if self.runtime.is_none() {
+        if self.agent.is_none() {
             let Some(program) = self
                 .executable
                 .clone()
@@ -186,8 +198,8 @@ impl Chat {
             };
             let (runtime, updates) =
                 runtime::start(program, self.record.project.clone(), &self.record.session);
-            self.runtime = Some(runtime);
-            self.receiver = Some(cx.spawn_in(window, async move |this, cx| {
+            let queued = updates.clone();
+            let receiver = cx.spawn_in(window, async move |this, cx| {
                 while let Ok(first) = updates.recv().await {
                     // Batch the wire traffic. The live view is synchronized only on render.
                     let batch = std::iter::once(first)
@@ -205,14 +217,19 @@ impl Chat {
                         .timer(Duration::from_millis(12))
                         .await;
                 }
-            }));
+            });
+            self.agent = Some(Agent {
+                runtime,
+                updates: queued,
+                receiver,
+            });
         }
         self.send(Command::Prompt(text.to_string()), cx);
     }
 
     fn send(&mut self, command: Command, cx: &mut Context<Self>) {
-        let Some(runtime) = &self.runtime else { return };
-        match runtime.send(command.clone()) {
+        let Some(agent) = &self.agent else { return };
+        match agent.runtime.send(command.clone()) {
             Ok(()) if command == Command::Interrupt => self.stopping = true,
             Ok(()) => self.pending = Some(command),
             Err(error) => self.error = Some(error),
@@ -229,6 +246,24 @@ impl Chat {
 
     fn request_id(&self) -> Option<RequestId> {
         self.record.session.requests().first().map(|r| r.id.clone())
+    }
+
+    fn record_event(&mut self, event: Event) {
+        if let Event::Sent(Command::Prompt(text)) = &event
+            && self.record.session.turns().is_empty()
+            && self.title() == "New thread"
+        {
+            self.record.title = text
+                .split_whitespace()
+                .take(12)
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(64)
+                .collect();
+        }
+        self.record.session.apply(event);
+        self.dirty = !self.record.session.turns().is_empty();
     }
 
     fn receive(
@@ -250,16 +285,6 @@ impl Chat {
             };
             match &event {
                 Event::Sent(Command::Prompt(text)) => {
-                    if self.record.session.turns().is_empty() && self.title() == "New thread" {
-                        self.record.title = text
-                            .split_whitespace()
-                            .take(12)
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                            .chars()
-                            .take(64)
-                            .collect();
-                    }
                     if self.draft.read(cx).value().as_ref() == text {
                         self.draft
                             .update(cx, |draft, cx| draft.set_value("", window, cx));
@@ -282,15 +307,14 @@ impl Chat {
                     checkpoint = true;
                 }
                 Event::ProcessExited { .. } => {
-                    self.runtime = None;
+                    self.agent = None;
                     self.stopping = false;
                     self.pending = None;
                     checkpoint = true;
                 }
                 _ => {}
             }
-            self.record.session.apply(event);
-            self.dirty = !self.record.session.turns().is_empty();
+            self.record_event(event);
         }
         if old_request != self.request_id() {
             self.choices.clear();
@@ -339,8 +363,7 @@ impl Chat {
         if self.busy() {
             return;
         }
-        self.runtime = None;
-        self.receiver = None;
+        self.agent = None;
         self.record.archived = !self.record.archived;
         self.save(cx);
         self.focus(window, cx);

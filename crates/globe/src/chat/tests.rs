@@ -170,7 +170,7 @@ fn failed_launch_keeps_multiline_draft_and_allows_retry(cx: &mut TestAppContext)
     cx.simulate_keystrokes("shift-enter");
     cx.simulate_input("two");
     click(cx, "send");
-    wait(&chat, cx, |chat| chat.runtime.is_none());
+    wait(&chat, cx, |chat| chat.agent.is_none());
     chat.read_with(cx, |chat, cx| {
         assert_eq!(chat.draft.read(cx).value(), "one\ntwo");
         assert!(chat.error.is_some());
@@ -288,7 +288,7 @@ fn request_buttons_send_the_displayed_decision(cx: &mut TestAppContext) {
         } else {
             click(view, button)
         }
-        wait(&chat, view, |chat| chat.runtime.is_none());
+        wait(&chat, view, |chat| chat.agent.is_none());
         let sent = fs::read_to_string(project.path().join("received")).unwrap();
         let actual = claude::parse_host_line(&sent).unwrap().command;
         if button == "deny" {

@@ -51,6 +51,7 @@ impl Shell {
                         .collect::<Vec<_>>();
                     let space = &mut shell.spaces[i];
                     if let Some(newest) = newest
+                        && space.restore_latest
                         && space.threads.len() == 1
                         && space.threads[0].read(cx).blank(cx)
                     {
@@ -79,6 +80,7 @@ impl Shell {
         if index >= space.threads.len() {
             return;
         }
+        space.restore_latest = false;
         space.selected = index;
         self.show(Page::Chat, window, cx);
     }

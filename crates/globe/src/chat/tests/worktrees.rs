@@ -34,7 +34,7 @@ fn git(path: &Path, args: &[&str]) -> String {
         .to_owned()
 }
 
-fn project(temp: &Path) -> PathBuf {
+pub(super) fn project(temp: &Path) -> PathBuf {
     let root = temp.join("sample project");
     fs::create_dir(&root).expect("project");
     let root = root.canonicalize().expect("project path");
@@ -386,4 +386,86 @@ fn terminal_opens_in_a_persistent_isolated_checkout(cx: &mut TestAppContext) {
     click(w, "terminal-end");
     assert!(w.debug_bounds("tool-back").is_none());
     assert_eq!(chat.read_with(w, |chat, _| chat.working_directory()), cwd);
+}
+
+fn run_and_exit(w: &mut gpui::VisualTestContext, command: &str) {
+    use std::time::{Duration, Instant};
+
+    w.simulate_input(command);
+    w.simulate_keystrokes("enter ctrl-d");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while w.debug_bounds("terminal-exited").is_none() {
+        assert!(Instant::now() < deadline, "shell did not exit after Ctrl+D");
+        std::thread::sleep(Duration::from_millis(10));
+        w.executor().advance_clock(Duration::from_millis(20));
+        w.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn terminal_restart_rejects_a_switched_worktree(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let temp = tempfile::tempdir().unwrap();
+    let root = project(temp.path());
+    let worker = Worker::start(temp.path().join("support"));
+    let (chat, w) = open(cx, Record::new(root), &worker);
+    click(w, "terminal");
+    wait(&chat, w, |chat| !chat.busy());
+    let cwd = chat.read_with(w, |chat, _| chat.working_directory());
+    run_and_exit(w, "git branch --show-current > first");
+    let branch = git(&cwd, &["branch", "--show-current"]);
+    assert_eq!(
+        fs::read_to_string(cwd.join("first")).unwrap().trim(),
+        branch
+    );
+
+    git(&cwd, &["switch", "alternative"]);
+    click(w, "terminal-restart");
+    wait(&chat, w, |chat| !chat.busy());
+    if w.debug_bounds("terminal-pane").is_some() && w.debug_bounds("terminal-exited").is_none() {
+        run_and_exit(w, "git branch --show-current > restarted");
+        panic!(
+            "Restart ran a shell on branch {}",
+            fs::read_to_string(cwd.join("restarted")).unwrap().trim()
+        );
+    }
+    assert!(chat.read_with(w, |chat, _| chat.error.is_some()));
+
+    git(&cwd, &["switch", &branch]);
+    click(w, "terminal");
+    wait(&chat, w, |chat| !chat.busy());
+    run_and_exit(w, "true");
+    click(w, "terminal-restart");
+    wait(&chat, w, |chat| !chat.busy());
+    run_and_exit(w, "git branch --show-current > restored");
+    assert_eq!(
+        fs::read_to_string(cwd.join("restored")).unwrap().trim(),
+        branch
+    );
+}
+
+#[gpui::test]
+fn terminal_retry_and_restart_run_an_interactive_shell_in_a_non_git_project(
+    cx: &mut TestAppContext,
+) {
+    cx.update(crate::initialize);
+    let project = tempfile::tempdir().unwrap();
+    let cwd = project.path().join("worktree ' $HOME");
+    let worker = Worker::start(project.path().join("support"));
+    let (_chat, w) = open(cx, Record::new(cwd.clone()), &worker);
+    click(w, "terminal");
+    assert!(w.debug_bounds("terminal-error").is_some());
+    fs::create_dir(&cwd).unwrap();
+
+    for name in ["first", "second"] {
+        click(w, "terminal-restart");
+        assert!(w.debug_bounds("terminal-error").is_none());
+        assert!(w.debug_bounds("terminal-exited").is_none());
+        run_and_exit(
+            w,
+            &format!("test -t 0 && test -t 1 && printf ready > {name}"),
+        );
+        assert_eq!(fs::read_to_string(cwd.join(name)).unwrap(), "ready");
+    }
 }

@@ -10,8 +10,11 @@ mod rio {
 }
 use rio::Terminal;
 
-pub(crate) struct Closed;
-impl EventEmitter<Closed> for TerminalPane {}
+pub(crate) enum TerminalAction {
+    Restart,
+    End,
+}
+impl EventEmitter<TerminalAction> for TerminalPane {}
 
 pub(crate) struct TerminalPane {
     cwd: PathBuf,
@@ -40,14 +43,14 @@ fn style() -> TerminalStyle {
 
 impl TerminalPane {
     pub fn new(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let shell = std::env::var("SHELL")
-            .ok()
-            .filter(|shell| Path::new(shell).is_absolute())
-            .unwrap_or_else(|| "/bin/zsh".into());
-        Self::start(shell, cwd, window, cx)
-    }
-
-    fn start(shell: String, cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let shell = if cfg!(test) {
+            "/bin/sh".into()
+        } else {
+            std::env::var("SHELL")
+                .ok()
+                .filter(|shell| Path::new(shell).is_absolute())
+                .unwrap_or_else(|| "/bin/zsh".into())
+        };
         let options = TerminalOptions::new(&shell, &cwd, style());
         let terminal = Terminal::spawn(options, cx).map_err(|error| error.to_string());
         let focus = match &terminal {
@@ -130,14 +133,13 @@ impl Render for TerminalPane {
                         .child("Exited"),
                 )
             })
-            .child(button("terminal-restart", "Restart").on_click(cx.listener(
-                |this, _, window, cx| {
-                    *this = Self::start(this.shell.clone(), this.cwd.clone(), window, cx);
-                    cx.notify();
-                },
-            )))
             .child(
-                button("terminal-end", "End").on_click(cx.listener(|_, _, _, cx| cx.emit(Closed))),
+                button("terminal-restart", "Restart")
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(TerminalAction::Restart))),
+            )
+            .child(
+                button("terminal-end", "End")
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(TerminalAction::End))),
             );
 
         let body = div()
@@ -164,50 +166,5 @@ impl Render for TerminalPane {
                     .text_color(rgb(0xffafa8))
                     .child(format!("Could not start {}. {error}", self.shell)),
             })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::TerminalPane;
-    use gpui::{Modifiers, TestAppContext, VisualTestContext};
-    use std::{
-        fs,
-        time::{Duration, Instant},
-    };
-
-    fn restart(cx: &mut VisualTestContext) {
-        let button = cx.debug_bounds("terminal-restart").unwrap();
-        cx.simulate_click(button.center(), Modifiers::default());
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("terminal-error").is_none());
-        assert!(cx.debug_bounds("terminal-exited").is_none());
-    }
-
-    #[gpui::test]
-    fn retry_and_restart_run_an_interactive_shell_in_the_checkout(cx: &mut TestAppContext) {
-        cx.update(crate::initialize);
-        let project = tempfile::tempdir().unwrap();
-        let cwd = project.path().join("worktree ' $HOME");
-        let (_pane, cx) = cx.add_window_view(|window, cx| {
-            TerminalPane::start("/bin/sh".into(), cwd.clone(), window, cx)
-        });
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("terminal-error").is_some());
-        fs::create_dir(&cwd).unwrap();
-
-        for name in ["first", "second"] {
-            restart(cx);
-            cx.simulate_input(&format!("test -t 0 && test -t 1 && printf ready > {name}"));
-            cx.simulate_keystrokes("enter ctrl-d");
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while cx.debug_bounds("terminal-exited").is_none() {
-                assert!(Instant::now() < deadline, "shell did not exit after Ctrl+D");
-                std::thread::sleep(Duration::from_millis(10));
-                cx.executor().advance_clock(Duration::from_millis(20));
-                cx.run_until_parked();
-            }
-            assert_eq!(fs::read_to_string(cwd.join(name)).unwrap(), "ready");
-        }
     }
 }

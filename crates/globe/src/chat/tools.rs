@@ -1,5 +1,5 @@
 use super::{Chat, Page, view::button};
-use crate::terminal::{Closed, TerminalPane};
+use crate::terminal::{TerminalAction, TerminalPane};
 use gpui::{prelude::*, *};
 use std::path::PathBuf;
 
@@ -133,9 +133,18 @@ impl Chat {
             Intent::Open(Tool::Terminal) => {
                 if self.tools.terminal.is_none() {
                     let pane = cx.new(|cx| TerminalPane::new(cwd, window, cx));
-                    cx.subscribe_in(&pane, window, |this, _, _: &Closed, w, cx| {
-                        this.tools.terminal = None;
-                        this.hide_tool(w, cx);
+                    cx.subscribe_in(&pane, window, |chat, _, action, w, cx| match action {
+                        TerminalAction::End => {
+                            chat.tools.terminal = None;
+                            chat.hide_tool(w, cx);
+                        }
+                        TerminalAction::Restart => {
+                            if chat.can_open_tool() {
+                                chat.tools.terminal = None;
+                                chat.tools.active = None;
+                                chat.open_tool(Tool::Terminal, w, cx);
+                            }
+                        }
                     })
                     .detach();
                     self.tools.terminal = Some(pane);

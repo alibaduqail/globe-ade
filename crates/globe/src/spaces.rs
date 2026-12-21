@@ -13,6 +13,7 @@ pub struct Profile {
     pub name: String,
     pub symbol: String,
     pub model: Model,
+    pub environment: crate::environment::Environment,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

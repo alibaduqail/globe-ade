@@ -75,6 +75,7 @@ enum Page {
 
 struct Space {
     project: Project,
+    environment: Entity<crate::environment::Environment>,
     graph: Entity<Graph>,
     example: Entity<Transcript>,
     page: Page,
@@ -201,15 +202,26 @@ impl Shell {
         let example = cx.new(|cx| Transcript::new(example::conversation(), cx));
         cx.subscribe(&example, |_, _, _: &PromptChanged, cx| cx.notify())
             .detach();
+        let environment = cx.new(|_| project.profile.environment.clone());
+        cx.observe(&environment, |shell, settings, cx| {
+            if let Some(space) = shell.spaces.iter_mut().find(|s| s.environment == settings) {
+                space.project.profile.environment = settings.read(cx).clone();
+                shell.save();
+                cx.notify();
+            }
+        })
+        .detach();
         let chat = self.chat(
             Record::new(project.root.clone()),
             &project.profile.model,
+            environment.clone(),
             window,
             cx,
         );
         let graph = cx.new(|_| Graph::new(project.theme));
         self.spaces.push(Space {
             project,
+            environment,
             graph,
             example,
             page: Page::Chat,

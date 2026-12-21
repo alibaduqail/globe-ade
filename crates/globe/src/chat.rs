@@ -42,6 +42,7 @@ pub(crate) struct Chat {
     picker: Option<Entity<ModelPicker>>,
     checkout: Checkout,
     tools: Tools,
+    environment: Entity<crate::environment::Environment>,
     archive: Option<Archive>,
     last_save: Instant,
     dirty: bool,
@@ -66,13 +67,21 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::with_default(record, archive, Model::default(), window, cx)
+        Self::with_default(
+            record,
+            archive,
+            Model::default(),
+            cx.new(|_| Default::default()),
+            window,
+            cx,
+        )
     }
 
     pub fn with_default(
         record: Record,
         archive: Option<Archive>,
         default_model: Model,
+        environment: Entity<crate::environment::Environment>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -91,6 +100,7 @@ impl Chat {
         Self {
             checkout: Checkout::new(&record),
             tools: Tools::default(),
+            environment,
             record,
             default_model,
             picker: None,

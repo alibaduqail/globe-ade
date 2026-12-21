@@ -3,6 +3,7 @@
 mod accounts;
 mod archive;
 mod chat;
+mod environment;
 mod example;
 mod flow;
 mod graph;
@@ -13,6 +14,7 @@ mod live;
 mod model_picker;
 mod models;
 mod review;
+mod runner;
 mod shell;
 mod spaces;
 mod terminal;

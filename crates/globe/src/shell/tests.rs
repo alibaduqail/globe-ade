@@ -700,3 +700,27 @@ fn loading_history_respects_a_new_thread_selection(cx: &mut TestAppContext) {
         assert_eq!(space.threads[1].read(cx).title(), "Previous conversation");
     });
 }
+
+#[gpui::test]
+fn commands_persist_for_only_their_space(cx: &mut TestAppContext) {
+    let (shell, w) = setup(cx);
+    w.simulate_resize(size(px(1200.), px(800.)));
+    w.run_until_parked();
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("spaces.json");
+    shell.update(w, |s, _| s.preferences = Some(file.clone()));
+    click(w, "open-folder");
+    w.simulate_path_prompt_response(|_| Some(vec![tmp.path().to_path_buf()]));
+    w.run_until_parked();
+    finish_slide(w);
+    click(w, "run");
+    w.simulate_input("echo setup");
+    click(w, "run-save");
+    let settings = crate::spaces::Settings::load(&file).unwrap();
+    assert_eq!(settings.projects[1].profile.environment.setup, "echo setup");
+    assert!(settings.projects[0].profile.environment.setup.is_empty());
+    click(w, "tool-back");
+    click(w, "new-thread");
+    w.run_until_parked();
+    shell.read_with(w, |s, _| assert_eq!(s.spaces[1].threads.len(), 2));
+}

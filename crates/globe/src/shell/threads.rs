@@ -10,11 +10,14 @@ impl Shell {
         &self,
         record: Record,
         default: &crate::models::Model,
+        environment: Entity<crate::environment::Environment>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<Chat> {
         let archive = self.worker.as_ref().map(|w| w.archive.clone());
-        let chat = cx.new(|cx| Chat::with_default(record, archive, default.clone(), window, cx));
+        let chat = cx.new(|cx| {
+            Chat::with_default(record, archive, default.clone(), environment, window, cx)
+        });
         cx.subscribe(&chat, |shell, _, _: &Changed, cx| {
             shell.watch_selected(cx);
             cx.notify();
@@ -55,7 +58,15 @@ impl Shell {
                     let default = &shell.spaces[i].project.profile.model;
                     let chats = records
                         .into_iter()
-                        .map(|record| shell.chat(record, default, window, cx))
+                        .map(|record| {
+                            shell.chat(
+                                record,
+                                default,
+                                shell.spaces[i].environment.clone(),
+                                window,
+                                cx,
+                            )
+                        })
                         .collect::<Vec<_>>();
                     let space = &mut shell.spaces[i];
                     if let Some(newest) = newest
@@ -107,6 +118,7 @@ impl Shell {
         let chat = self.chat(
             Record::new(space.project.root.clone()),
             &space.project.profile.model,
+            space.environment.clone(),
             window,
             cx,
         );

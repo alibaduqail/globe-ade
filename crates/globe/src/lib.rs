@@ -15,6 +15,7 @@ mod models;
 mod review;
 mod shell;
 mod spaces;
+mod terminal;
 mod theme;
 mod transcript;
 

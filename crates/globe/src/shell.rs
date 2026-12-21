@@ -23,6 +23,7 @@ actions!(
     [
         OpenSettings,
         ToggleSidebar,
+        ToggleTerminal,
         NewThread,
         PreviousSpace,
         NextSpace,
@@ -34,6 +35,7 @@ actions!(
 pub(crate) fn register_menu(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("ctrl-`", ToggleTerminal, None),
         KeyBinding::new("cmd-s", ToggleSidebar, None),
         KeyBinding::new("cmd-n", NewThread, None),
         KeyBinding::new("ctrl-tab", NextSpace, None),
@@ -44,6 +46,7 @@ pub(crate) fn register_menu(cx: &mut App) {
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.set_menus([Menu::new("globe").items([
         MenuItem::action("New thread", NewThread),
+        MenuItem::action("Toggle terminal", ToggleTerminal),
         MenuItem::action("Toggle sidebar", ToggleSidebar),
         MenuItem::action("Next space", NextSpace),
         MenuItem::action("Previous space", PreviousSpace),
@@ -698,6 +701,13 @@ impl Render for Shell {
         }
         root = root
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
+            .on_action(cx.listener(|this, _: &ToggleTerminal, w, cx| {
+                this.show(Page::Chat, w, cx);
+                let space = &this.spaces[this.active];
+                space.threads[space.selected].update(cx, |chat, cx| {
+                    chat.open_tool(crate::chat::Tool::Terminal, w, cx)
+                });
+            }))
             .on_action(cx.listener(|this, _: &NewThread, w, cx| this.new_thread(w, cx)))
             .on_action(cx.listener(|this, _: &EditSpace, w, cx| this.open_profile(w, cx)))
             .on_action(cx.listener(|this, _: &NextSpace, w, cx| {

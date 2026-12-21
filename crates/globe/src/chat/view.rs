@@ -234,6 +234,14 @@ impl Render for Chat {
             }
             Page::Chat => {}
         }
+        if let Some(tool) = self.tool_view() {
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(self.tool_bar(cx))
+                .child(tool);
+        }
         let empty = self.record.session.turns().is_empty();
         if self.needs_sync && !empty {
             self.live.update(cx, |live, cx| {
@@ -309,6 +317,7 @@ impl Render for Chat {
             .flex_col()
             .relative()
             .child(self.header(cx))
+            .when(!self.archived(), |root| root.child(self.tool_bar(cx)))
             .children(self.checkout_bar(cx))
             .child(
                 div()

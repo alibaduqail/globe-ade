@@ -361,3 +361,29 @@ echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t",
         "user changes"
     );
 }
+
+#[gpui::test]
+fn terminal_opens_in_a_persistent_isolated_checkout(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let temp = tempfile::tempdir().unwrap();
+    let root = project(temp.path());
+    let worker = Worker::start(temp.path().join("support"));
+    let (chat, w) = open(cx, Record::new(root.clone()), &worker);
+    w.simulate_input("pending question");
+    click(w, "terminal");
+    wait(&chat, w, |chat| !chat.busy());
+    assert!(w.debug_bounds("terminal-pane").is_some());
+    let cwd = chat.read_with(w, |chat, _| chat.working_directory());
+    assert_ne!(cwd, root);
+    assert_eq!(fs::read_to_string(cwd.join("module")).unwrap(), "base");
+    click(w, "tool-back");
+    chat.read_with(w, |chat, cx| {
+        assert_eq!(chat.draft.read(cx).value().as_ref(), "pending question")
+    });
+    click(w, "terminal");
+    wait(&chat, w, |chat| !chat.busy());
+    click(w, "terminal-end");
+    assert!(w.debug_bounds("tool-back").is_none());
+    assert_eq!(chat.read_with(w, |chat, _| chat.working_directory()), cwd);
+}

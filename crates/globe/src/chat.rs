@@ -21,7 +21,10 @@ mod checkout;
 mod requests;
 mod selection;
 use checkout::{Checkout, Page};
+mod tools;
 mod view;
+pub(crate) use tools::Tool;
+use tools::{Intent, Tools};
 
 pub(crate) struct Changed;
 impl EventEmitter<Changed> for Chat {}
@@ -38,6 +41,7 @@ pub(crate) struct Chat {
     default_model: Model,
     picker: Option<Entity<ModelPicker>>,
     checkout: Checkout,
+    tools: Tools,
     archive: Option<Archive>,
     last_save: Instant,
     dirty: bool,
@@ -86,6 +90,7 @@ impl Chat {
         .detach();
         Self {
             checkout: Checkout::new(&record),
+            tools: Tools::default(),
             record,
             default_model,
             picker: None,
@@ -131,6 +136,7 @@ impl Chat {
     }
     pub fn blank(&self, cx: &App) -> bool {
         self.record.worktree.is_none()
+            && self.tools.is_empty()
             && !self.pinned()
             && self.record.model.is_none()
             && self.picker.is_none()
@@ -184,7 +190,9 @@ impl Chat {
     }
 
     pub fn draft_focus(&self, cx: &App) -> FocusHandle {
-        if let Some(picker) = &self.picker {
+        if let Some(handle) = self.tool_focus(cx) {
+            handle
+        } else if let Some(picker) = &self.picker {
             picker.read(cx).focus_handle(cx)
         } else if let Page::Loading(focus) = &self.checkout.page {
             focus.clone()
@@ -206,6 +214,7 @@ impl Chat {
     }
 
     pub fn shutdown(&mut self) {
+        self.tools = Tools::default();
         self.checkout.preparing = None;
         if let Some(agent) = self.agent.take() {
             // Join the writer before draining the events GPUI hasn't applied yet.
@@ -268,19 +277,7 @@ impl Chat {
                 .model
                 .get_or_insert_with(|| self.default_model.clone());
         }
-        if self.record.worktree.is_some() {
-            self.check_before_send(text.to_string(), window, cx);
-        } else if self.needs_worktree() {
-            self.create_checkout(
-                self.default_branch(),
-                None,
-                Some(text.to_string()),
-                window,
-                cx,
-            );
-        } else {
-            self.submit_in(self.record.project.clone(), text.to_string(), window, cx);
-        }
+        self.in_workspace(Intent::Prompt(text.to_string()), window, cx);
     }
 
     fn submit_in(
@@ -511,6 +508,7 @@ impl Chat {
             return;
         }
         self.agent = None;
+        self.tools = Tools::default();
         self.record.archived = !self.record.archived;
         self.save(cx);
         self.focus(window, cx);

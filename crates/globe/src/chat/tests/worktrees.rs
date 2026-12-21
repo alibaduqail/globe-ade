@@ -151,7 +151,11 @@ fn setup_selects_a_base_and_review_round_trips_to_the_draft(cx: &mut TestAppCont
     w.run_until_parked();
     click(w, "git-base-1");
     click(w, "git-branch-name");
-    w.simulate_keystrokes("cmd-a");
+    w.simulate_keystrokes(if cfg!(target_os = "linux") {
+        "ctrl-a"
+    } else {
+        "cmd-a"
+    });
     w.simulate_input("feature/small");
     click(w, "git-create");
     wait(&chat, w, |chat| !chat.busy());

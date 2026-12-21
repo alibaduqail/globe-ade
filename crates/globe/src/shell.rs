@@ -41,6 +41,14 @@ pub(crate) fn register_menu(cx: &mut App) {
         KeyBinding::new("cmd-shift-,", EditSpace, None),
         KeyBinding::new("cmd-q", Quit, None),
     ]);
+    #[cfg(target_os = "linux")]
+    cx.bind_keys([
+        KeyBinding::new("ctrl-,", OpenSettings, None),
+        KeyBinding::new("ctrl-s", ToggleSidebar, None),
+        KeyBinding::new("ctrl-n", NewThread, None),
+        KeyBinding::new("ctrl-shift-,", EditSpace, None),
+        KeyBinding::new("ctrl-q", Quit, None),
+    ]);
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.set_menus([Menu::new("globe").items([
         MenuItem::action("New thread", NewThread),
@@ -712,10 +720,9 @@ impl Render for Shell {
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
                 let key = &event.keystroke;
-                if key.modifiers.platform
+                if (key.modifiers.platform || cfg!(target_os = "linux") && key.modifiers.control)
                     && !key.modifiers.alt
                     && !key.modifiers.shift
-                    && !key.modifiers.control
                     && let Ok(number @ 1..=9) = key.key.parse::<usize>()
                 {
                     this.switch(number - 1, w, cx);

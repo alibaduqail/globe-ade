@@ -1,6 +1,11 @@
 use super::{EXAMPLE, Page, Shell, Theme, fit_sidebar};
 use gpui::{prelude::*, *};
 
+#[cfg(target_os = "linux")]
+const PRIMARY_KEY: &str = "Ctrl+";
+#[cfg(not(target_os = "linux"))]
+const PRIMARY_KEY: &str = "⌘";
+
 impl Shell {
     pub(super) fn title_bar(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
         let theme = self.spaces[self.active].project.theme;
@@ -75,15 +80,37 @@ impl Shell {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         };
         let (label, tip) = if self.sidebar_collapsed {
-            ("Show sidebar", "Show sidebar  ⌘S")
+            (
+                "Show sidebar",
+                if cfg!(target_os = "linux") {
+                    "Show sidebar  Ctrl+S"
+                } else {
+                    "Show sidebar  ⌘S"
+                },
+            )
         } else {
-            ("Hide sidebar", "Hide sidebar  ⌘S")
+            (
+                "Hide sidebar",
+                if cfg!(target_os = "linux") {
+                    "Hide sidebar  Ctrl+S"
+                } else {
+                    "Hide sidebar  ⌘S"
+                },
+            )
         };
         bar.child(
-            control("settings", "Settings", "Settings  ⌘,")
-                .text_size(px(19.))
-                .child("⚙")
-                .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
+            control(
+                "settings",
+                "Settings",
+                if cfg!(target_os = "linux") {
+                    "Settings  Ctrl+,"
+                } else {
+                    "Settings  ⌘,"
+                },
+            )
+            .text_size(px(19.))
+            .child("⚙")
+            .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
         )
         .child(
             control("toggle-sidebar", label, tip)
@@ -213,7 +240,7 @@ impl Shell {
                 if selected {
                     tip.push_str(" · Edit profile");
                 } else if i < 9 {
-                    tip.push_str(&format!("  ⌘{}", i + 1));
+                    tip.push_str(&format!("  {PRIMARY_KEY}{}", i + 1));
                 }
                 let tip = SharedString::from(tip);
                 div()
@@ -319,8 +346,17 @@ impl Shell {
                             .role(Role::Button)
                             .aria_label(format!("Edit {} space profile", space.project.name()))
                             .tooltip(|_, cx| {
-                                cx.new(|_| SpaceTip("Edit space profile  ⇧⌘,".into()))
-                                    .into()
+                                cx.new(|_| {
+                                    SpaceTip(
+                                        if cfg!(target_os = "linux") {
+                                            "Edit space profile  Ctrl+Shift+,"
+                                        } else {
+                                            "Edit space profile  ⇧⌘,"
+                                        }
+                                        .into(),
+                                    )
+                                })
+                                .into()
                             })
                             .flex_1()
                             .min_w_0()
@@ -406,12 +442,13 @@ impl Shell {
                     .child(div().text_size(px(18.)).child("+"))
                     .child("New thread")
                     .child(div().flex_1())
-                    .child(
-                        div()
-                            .text_color(rgba(0xffffffad))
-                            .text_size(px(12.))
-                            .child("⌘N"),
-                    ),
+                    .child(div().text_color(rgba(0xffffffad)).text_size(px(12.)).child(
+                        if cfg!(target_os = "linux") {
+                            "Ctrl+N"
+                        } else {
+                            "⌘N"
+                        },
+                    )),
             )
             .child(
                 div()

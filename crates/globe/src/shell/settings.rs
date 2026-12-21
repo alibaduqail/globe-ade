@@ -285,7 +285,7 @@ impl Shell {
     }
 
     fn space_list(&self, cx: &mut Context<Self>) -> Div {
-        let instructions = "Use the arrows to change swipe order. Removing a space keeps its folder and files on this Mac.";
+        let instructions = "Use the arrows to change swipe order. Removing a space keeps its folder and files on this computer.";
         let rows = self.spaces.iter().enumerate().map(|(index, space)| {
             let project = &space.project;
             let active = index == self.active;
@@ -508,7 +508,9 @@ impl Shell {
         }
         controls
             .child(self.dither_control(theme, compact, cx))
-            .child(self.icon_picker(compact, cx))
+            .when(!cfg!(target_os = "linux"), |view| {
+                view.child(self.icon_picker(compact, cx))
+            })
     }
 
     fn icon_picker(&self, compact: bool, cx: &mut Context<Self>) -> Div {

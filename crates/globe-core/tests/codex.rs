@@ -18,6 +18,50 @@ use globe_core::session::{
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
+#[test]
+#[ignore = "uses the signed-in Codex account and sends a prompt"]
+fn real_codex_answers_in_a_temporary_project() {
+    let dir = tempdir().expect("temporary project");
+    let program = std::env::var_os("CODEX_TEST_BIN")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .map(|home| home.join(".local/bin/codex"))
+        })
+        .expect("set CODEX_TEST_BIN or HOME");
+    let session = Session::new();
+    let (runtime, updates) =
+        start_codex(program, dir.path().to_owned(), &session, None, None, None);
+    runtime
+        .send(Command::Prompt(
+            "Reply with exactly: Linux verification successful".into(),
+        ))
+        .expect("queue prompt");
+    let mut text = String::new();
+    loop {
+        let update = block_on(updates.recv().or(async {
+            Timer::after(Duration::from_secs(120)).await;
+            panic!("Codex did not finish within 120 seconds")
+        }))
+        .expect("runtime stopped");
+        match update {
+            Update::Error(error) => panic!("{error}"),
+            Update::Event(Event::BlockDelta { text: delta, .. }) => text.push_str(&delta),
+            Update::Event(Event::TurnFinished {
+                outcome: Outcome::Completed,
+            }) => break,
+            Update::Event(Event::TurnFinished { outcome }) => panic!("Codex turn: {outcome:?}"),
+            Update::Event(Event::ProcessExited { code }) => panic!("Codex exited: {code:?}"),
+            _ => {}
+        }
+    }
+    assert!(
+        text.contains("Linux verification successful"),
+        "unexpected response: {text:?}"
+    );
+}
+
 fn start(dir: &Path, session: &Session, model: &str, body: &str) -> (Runtime, Receiver<Update>) {
     start_with_reviewer(dir, session, model, body, "user")
 }

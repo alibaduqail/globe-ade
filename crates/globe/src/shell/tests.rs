@@ -104,7 +104,11 @@ fn collapsing_the_sidebar_keeps_focus_and_restores_the_resized_width(cx: &mut Te
     assert!(saved.sidebar_collapsed);
     assert_eq!(saved.sidebar_width, px(360.));
 
-    cx.simulate_keystrokes("cmd-s");
+    cx.simulate_keystrokes(if cfg!(target_os = "linux") {
+        "ctrl-s"
+    } else {
+        "cmd-s"
+    });
     assert!(cx.update(|w, _| focus.is_focused(w)));
     assert_eq!(cx.debug_bounds("sidebar").unwrap().right(), px(360.));
     assert_eq!(cx.debug_bounds("card").unwrap().left(), px(360.));
@@ -153,6 +157,7 @@ fn sidebar_limits_keep_settings_usable_and_restore_the_preferred_width(cx: &mut 
     assert_eq!(panel.left(), px(480.));
     assert_eq!(cx.debug_bounds("globe-brand").unwrap().center().x, px(240.));
     assert!(cx.debug_bounds("dither").unwrap().size.width < dial.size.width);
+    #[cfg(not(target_os = "linux"))]
     assert!(cx.debug_bounds("app-icon-11").unwrap().right() <= panel.right());
     click(cx, "done");
 
@@ -309,6 +314,7 @@ fn preferences_and_pages_are_independent_on_a_small_window(cx: &mut TestAppConte
     assert!(cx.debug_bounds("transcript").is_some());
 }
 
+#[cfg(not(target_os = "linux"))]
 #[gpui::test]
 fn app_icon_persists_across_spaces_and_theme_resets(cx: &mut TestAppContext) {
     let (shell, cx) = setup(cx);
@@ -347,7 +353,11 @@ fn command_comma_and_escape_restore_the_active_page(cx: &mut TestAppContext) {
     cx.run_until_parked();
     click(cx, "example");
     click(cx, "prompt-2");
-    cx.simulate_keystrokes("cmd-,");
+    cx.simulate_keystrokes(if cfg!(target_os = "linux") {
+        "ctrl-,"
+    } else {
+        "cmd-,"
+    });
     assert!(cx.debug_bounds("settings-panel").is_some());
     click(cx, "subscriptions");
     assert!(cx.debug_bounds("accounts").is_some());
@@ -538,7 +548,11 @@ fn drafts_rename_and_archive_follow_the_selected_thread(cx: &mut TestAppContext)
     cx.simulate_keystrokes("shift-enter");
     cx.simulate_input("second line");
     assert!(cx.debug_bounds("send").is_some());
-    cx.simulate_keystrokes("cmd-n");
+    cx.simulate_keystrokes(if cfg!(target_os = "linux") {
+        "ctrl-n"
+    } else {
+        "cmd-n"
+    });
     assert_eq!(selected(cx).0, 2);
     click(cx, "thread-1");
     click(cx, "rename");

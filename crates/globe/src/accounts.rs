@@ -2,6 +2,7 @@
 //!
 //! Their output can hold an email address or part of a key. None of it leaves this file.
 
+use rustix::process::{Pid, Signal, kill_process_group};
 use serde::{Deserialize, Serialize};
 use std::{
     io::Read,
@@ -99,7 +100,7 @@ impl Provider {
             Self::Claude => "claude",
             Self::Codex => "codex",
         };
-        ["/opt/homebrew/bin", "/usr/local/bin"]
+        ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
             .into_iter()
             .map(PathBuf::from)
             .chain(dirs::home_dir().map(|home| home.join(".local/bin")))
@@ -170,12 +171,7 @@ fn drain(stream: impl Read + Send + 'static) -> Receiver<String> {
 /// Kills the whole process group. An npm install runs the real CLI as a child of a wrapper, and
 /// that child would keep the sign-in port open.
 pub(crate) fn stop(child: &mut Child) {
-    let _ = Command::new("/bin/kill")
-        .args(["-KILL", &format!("-{}", child.id())])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    let _ = kill_process_group(Pid::from_child(child), Signal::KILL);
     let _ = child.kill();
     let _ = child.wait();
 }

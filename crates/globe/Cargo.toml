@@ -20,6 +20,7 @@ ignore = "0.4"
 image = { version = "0.25", default-features = false }
 notify = "9"
 regex = "1"
+rustix = { version = "1", features = ["process"] }
 serde.workspace = true
 serde_json.workspace = true
 uuid = { version = "1", features = ["v4", "v5"] }
@@ -29,6 +30,9 @@ tempfile = "3"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSData"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSWorkspace", "NSAccessibility", "NSApplication", "NSDockTile", "NSImage", "NSImageView", "NSView", "NSControl", "NSResponder"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { workspace = true, features = ["wayland", "x11"] }
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

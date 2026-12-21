@@ -260,12 +260,21 @@ fn a_detached_process_holding_stdout_cannot_delay_cli_exit() {
     let dir = tempdir().unwrap();
     // Job control puts the background job outside the CLI's process group.
     // Stop if the tempdir disappears or the test runner dies.
+    #[cfg(not(target_os = "linux"))]
     let program = executable(
         dir.path(),
         "set -m
          runner=$PPID
          touch hold
          (while [ -e hold ] && kill -0 $runner; do sleep 0.05; done; touch released) &",
+    );
+    #[cfg(target_os = "linux")]
+    let program = executable(
+        dir.path(),
+        "runner=$PPID
+         touch hold
+         setsid sh -c 'touch ready; while [ -e hold ] && kill -0 \"$1\"; do sleep 0.05; done; touch released' sh \"$runner\" &
+         while [ ! -e ready ]; do sleep 0.01; done",
     );
     let (_runtime, updates) = start(program, dir.path().into(), &Session::new());
     assert_eq!(event(&updates), Event::ProcessStarted);

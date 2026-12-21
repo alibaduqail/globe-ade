@@ -61,8 +61,15 @@ impl Chat {
             let path = self.working_directory();
             bar.child(title.child(tree.branch.clone()))
                 .child(
-                    button("show-worktree", "Finder")
-                        .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                    button(
+                        "show-worktree",
+                        if cfg!(target_os = "linux") {
+                            "Show folder"
+                        } else {
+                            "Finder"
+                        },
+                    )
+                    .on_click(move |_, _, cx| cx.reveal_path(&path)),
                 )
                 .when(can_edit, |bar| {
                     bar.child(

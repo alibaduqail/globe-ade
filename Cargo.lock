@@ -2133,8 +2133,6 @@ dependencies = [
 [[package]]
 name = "gpui-rio"
 version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89022313abd7e93ffc3b3eaae605d91a84686fdbe115493f6319f46e551fca45"
 dependencies = [
  "anyhow",
  "rio-vt",
@@ -5031,9 +5029,9 @@ checksum = "ac2f4612a6d26adb275436095fc297f0a19fd3573be6dd1b0ebc999fb47b6571"
 
 [[package]]
 name = "rio-vt"
-version = "0.5.28"
+version = "0.5.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f80220ae32041e4cef8719cab57d3579cbe0dc26dd1cb1ca0693f85491e1696"
+checksum = "28b1c817c56394ca5777f25a66925e9700e6d395154c7f55f1100a5f8cb0ef39"
 dependencies = [
  "base64",
  "bitflags 2.13.2",

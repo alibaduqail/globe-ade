@@ -32,6 +32,19 @@ use tools::{Intent, Tools};
 pub(crate) struct Changed;
 impl EventEmitter<Changed> for Chat {}
 
+#[derive(Clone)]
+struct Submission {
+    text: String,
+    model: Model,
+    effort: Option<String>,
+}
+
+impl Submission {
+    fn matches(&self, chat: &Chat) -> bool {
+        &self.model == chat.model() && self.effort == chat.effort
+    }
+}
+
 struct Agent {
     effort: Option<String>,
     model: Model,
@@ -277,6 +290,14 @@ impl Chat {
         .detach();
     }
 
+    fn submission(&self, text: String) -> Submission {
+        Submission {
+            text,
+            model: self.model().clone(),
+            effort: self.effort.clone(),
+        }
+    }
+
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.draft.read(cx).value();
         if self.can_queue()
@@ -311,21 +332,38 @@ impl Chat {
         }
         self.effort_choices = None;
         self.mentions = Default::default();
-        self.in_workspace(Intent::Prompt(text.to_string()), window, cx);
+        self.in_workspace(
+            Intent::Prompt(self.submission(text.to_string())),
+            window,
+            cx,
+        );
     }
 
     fn submit_in(
         &mut self,
         cwd: PathBuf,
-        text: String,
+        submission: Submission,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let model = self.model().clone();
+        if !submission.matches(self) {
+            self.pause_queue();
+            self.error = Some(
+                "Model or effort changed during checkout. Review the message before sending."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        let Submission {
+            text,
+            model,
+            effort,
+        } = submission;
         if self
             .agent
             .as_ref()
-            .is_some_and(|agent| agent.model != model || agent.effort != self.effort)
+            .is_some_and(|agent| agent.model != model || agent.effort != effort)
         {
             self.agent = None;
         }
@@ -343,7 +381,7 @@ impl Chat {
                     &self.record.session,
                     resume,
                     model.id.clone(),
-                    self.effort.clone(),
+                    effort.clone(),
                 ),
                 Provider::Codex => runtime::start_codex_with_effort(
                     program,
@@ -352,7 +390,7 @@ impl Chat {
                     resume,
                     model.id.clone(),
                     model.backend.clone(),
-                    self.effort.clone(),
+                    effort.clone(),
                 ),
             };
             let queued = updates.clone();
@@ -375,7 +413,7 @@ impl Chat {
                 }
             });
             self.agent = Some(Agent {
-                effort: self.effort.clone(),
+                effort,
                 model,
                 runtime,
                 updates: queued,

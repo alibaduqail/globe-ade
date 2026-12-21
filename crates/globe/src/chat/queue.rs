@@ -1,17 +1,11 @@
-use super::{Chat, Intent, Model, view::button};
+use super::{Chat, Intent, Submission, view::button};
 use globe_core::session::Status;
 use gpui::{prelude::*, *};
 use std::collections::VecDeque;
 
-struct FollowUp {
-    text: String,
-    model: Model,
-    effort: Option<String>,
-}
-
 #[derive(Default)]
 pub(super) struct Queue {
-    messages: VecDeque<FollowUp>,
+    messages: VecDeque<Submission>,
     pub sending: bool,
     pub paused: bool,
 }
@@ -38,11 +32,7 @@ impl Chat {
         if self.queue.messages.is_empty() {
             self.queue.paused = false;
         }
-        self.queue.messages.push_back(FollowUp {
-            text,
-            model: self.model().clone(),
-            effort: self.effort.clone(),
-        });
+        self.queue.messages.push_back(self.submission(text));
         self.draft
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.mentions = Default::default();
@@ -60,14 +50,13 @@ impl Chat {
             || self.picker.is_some()
             || self.error.is_some()
             || self.save_error
-            || self.model() != &next.model
-            || self.effort != next.effort
+            || !next.matches(self)
         {
             self.queue.paused = true;
             return;
         }
         self.queue.sending = true;
-        self.in_workspace(Intent::Prompt(next.text.clone()), window, cx);
+        self.in_workspace(Intent::Prompt(next.clone()), window, cx);
         if !self.busy() {
             self.pause_queue();
         }
@@ -117,7 +106,7 @@ impl Chat {
                 ),
             );
         if !self.queue.sending {
-            if !self.busy() && self.model() == &next.model && self.effort == next.effort {
+            if !self.busy() && next.matches(self) {
                 row = row.child(button("queue-resume", "Resume").on_click(cx.listener(
                     |this, _, w, cx| {
                         this.queue.paused = false;

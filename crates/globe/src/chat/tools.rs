@@ -12,7 +12,7 @@ pub(crate) enum Tool {
 }
 
 pub(super) enum Intent {
-    Prompt(String),
+    Prompt(super::Submission),
     Open(Tool),
     File(PathBuf),
 }
@@ -59,7 +59,7 @@ impl Chat {
         let previous = window.focused(cx);
         let foreground = previous.as_ref() == Some(&self.draft_focus(cx));
         match intent {
-            Intent::Prompt(text) => return self.submit_in(cwd, text, window, cx),
+            Intent::Prompt(submission) => return self.submit_in(cwd, submission, window, cx),
             Intent::File(path) => {
                 self.ready(cwd, Intent::Open(Tool::Files), window, cx);
                 if let Some(view) = &self.tools.files {

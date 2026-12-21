@@ -5,6 +5,8 @@ mod archive;
 mod chat;
 mod environment;
 mod example;
+mod explorer;
+mod files;
 mod flow;
 mod graph;
 mod history;

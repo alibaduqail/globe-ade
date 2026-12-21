@@ -7,6 +7,7 @@ use std::path::PathBuf;
 pub(crate) enum Tool {
     Terminal,
     Run,
+    Files,
 }
 
 pub(super) enum Intent {
@@ -17,13 +18,14 @@ pub(super) enum Intent {
 #[derive(Default)]
 pub(super) struct Tools {
     active: Option<Tool>,
+    files: Option<Entity<crate::explorer::Explorer>>,
     run: Option<Entity<crate::environment::RunPanel>>,
     terminal: Option<Entity<TerminalPane>>,
 }
 
 impl Tools {
     pub fn is_empty(&self) -> bool {
-        self.terminal.is_none() && self.run.is_none()
+        self.terminal.is_none() && self.run.is_none() && self.files.is_none()
     }
 }
 
@@ -54,6 +56,22 @@ impl Chat {
         let foreground = previous.as_ref() == Some(&self.draft_focus(cx));
         match intent {
             Intent::Prompt(text) => return self.submit_in(cwd, text, window, cx),
+            Intent::Open(Tool::Files) => {
+                if self.tools.files.is_none() {
+                    let files = cx.new(|cx| crate::explorer::Explorer::new(cwd, window, cx));
+                    cx.subscribe_in(
+                        &files,
+                        window,
+                        |chat, _, event: &crate::explorer::Attach, w, cx| {
+                            chat.append_draft(&crate::files::mention(&event.0), w, cx);
+                            chat.hide_tool(w, cx);
+                        },
+                    )
+                    .detach();
+                    self.tools.files = Some(files);
+                }
+                self.tools.active = Some(Tool::Files);
+            }
             Intent::Open(Tool::Run) => {
                 let target = self.target();
                 self.tools.run.get_or_insert_with(|| {
@@ -91,6 +109,19 @@ impl Chat {
         cx.notify();
     }
 
+    pub(super) fn append_draft(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.draft.update(cx, |draft, cx| {
+            let value = draft.value();
+            let before = value.get(..draft.cursor()).unwrap_or_default();
+            let separator = if before.is_empty() || before.ends_with(char::is_whitespace) {
+                ""
+            } else {
+                " "
+            };
+            draft.insert(format!("{separator}{text} "), window, cx);
+        });
+    }
+
     fn hide_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.tools.active = None;
         self.focus(window, cx);
@@ -117,6 +148,7 @@ impl Chat {
 
     pub(super) fn tool_focus(&self, cx: &App) -> Option<FocusHandle> {
         match self.tools.active? {
+            Tool::Files => Some(self.tools.files.as_ref()?.read(cx).focus_handle(cx)),
             Tool::Run => Some(self.tools.run.as_ref()?.read(cx).focus_handle(cx)),
             Tool::Terminal => Some(self.tools.terminal.as_ref()?.read(cx).focus_handle(cx)),
         }
@@ -125,6 +157,7 @@ impl Chat {
     pub(super) fn tool_view(&self) -> Option<Div> {
         let panel = div().flex_1().min_h_0().min_w_0().overflow_hidden();
         Some(match self.tools.active? {
+            Tool::Files => panel.child(self.tools.files.clone()?),
             Tool::Run => panel.child(self.tools.run.clone()?),
             Tool::Terminal => panel.child(self.tools.terminal.clone()?),
         })
@@ -149,6 +182,7 @@ impl Chat {
         for (id, title, tool) in [
             ("terminal", "Terminal", Tool::Terminal),
             ("run", "Run", Tool::Run),
+            ("files", "Files", Tool::Files),
         ] {
             bar = bar.child(
                 button(id, title)
@@ -159,5 +193,42 @@ impl Chat {
             );
         }
         bar
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        archive::Worker,
+        chat::tests::{click, open},
+        history::Record,
+    };
+    use gpui::TestAppContext;
+    #[gpui::test]
+    fn explorer_reference_preserves_draft_and_cursor(cx: &mut TestAppContext) {
+        cx.update(crate::initialize);
+        cx.executor().allow_parking();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("design spec.md"), "Design notes").unwrap();
+        let worker = Worker::start(tmp.path().join("support"));
+        let (chat, w) = open(cx, Record::new(root), &worker);
+        w.simulate_input("Explain");
+        click(w, "files");
+        w.run_until_parked();
+        click(w, "explorer-row-0");
+        w.run_until_parked();
+        click(w, "explorer-attach");
+        w.run_until_parked();
+        w.simulate_input("please");
+        chat.read_with(w, |chat, cx| {
+            assert_eq!(
+                chat.draft.read(cx).value().as_ref(),
+                r#"Explain @"design spec.md" please"#
+            );
+            assert!(chat.tools.active.is_none());
+            assert!(chat.record.session.turns().is_empty());
+        });
     }
 }

@@ -143,7 +143,7 @@ impl Chat {
                 if self.record.worktree.is_some() {
                     "The agent will work on this thread’s branch in its own folder."
                 } else if self.checkout.repository {
-                    "Sending creates an isolated branch from HEAD. Uncommitted edits stay here."
+                    "Sending or opening a tool creates an isolated branch from HEAD. Uncommitted edits stay here."
                 } else {
                     "The agent can read and change files directly in this folder."
                 },

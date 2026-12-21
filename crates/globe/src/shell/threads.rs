@@ -44,6 +44,15 @@ impl Shell {
                         cx.notify();
                         return;
                     };
+                    let records: Vec<_> = records
+                        .into_iter()
+                        .filter(|record| {
+                            !shell.spaces[i]
+                                .threads
+                                .iter()
+                                .any(|chat| chat.read(cx).id() == record.id)
+                        })
+                        .collect();
                     if records.is_empty() {
                         return;
                     }
@@ -80,16 +89,11 @@ impl Shell {
         .detach();
     }
 
-    pub(super) fn select_thread(
-        &mut self,
-        index: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn select_thread(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
         let space = &mut self.spaces[self.active];
-        if index >= space.threads.len() {
+        let Some(index) = space.threads.iter().position(|t| t.entity_id() == id) else {
             return;
-        }
+        };
         space.restore_latest = false;
         space.selected = index;
         space.project.last_thread = Some(space.threads[index].read(cx).id().to_owned());
@@ -100,8 +104,8 @@ impl Shell {
 
     pub(super) fn new_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let space = &self.spaces[self.active];
-        if let Some(i) = space.threads.iter().position(|t| t.read(cx).blank(cx)) {
-            self.select_thread(i, window, cx);
+        if let Some(thread) = space.threads.iter().find(|t| t.read(cx).blank(cx)) {
+            self.select_thread(thread.entity_id(), window, cx);
             return;
         }
         let chat = self.chat(
@@ -110,8 +114,9 @@ impl Shell {
             window,
             cx,
         );
+        let id = chat.entity_id();
         self.spaces[self.active].threads.insert(0, chat);
-        self.select_thread(0, window, cx);
+        self.select_thread(id, window, cx);
     }
 
     pub(super) fn thread_list(&self, index: usize, cx: &mut Context<Self>) -> Div {
@@ -175,6 +180,7 @@ impl Shell {
                 }
             }
             for (i, thread) in space.threads.iter().enumerate() {
+                let id = thread.entity_id();
                 let chat = thread.read(cx);
                 if chat.archived() != hidden || (!hidden && chat.pinned() != pinned) {
                     continue;
@@ -183,7 +189,7 @@ impl Shell {
                 let branch = chat.branch_name().map(str::to_owned);
                 list = list.child(
                     div()
-                        .id(("thread", i))
+                        .id(("thread", id))
                         .debug_selector(move || format!("thread-{i}"))
                         .h(px(if branch.is_some() { 49. } else { 35. }))
                         .px(px(10.))
@@ -219,7 +225,7 @@ impl Shell {
                                 .text_color(rgba(0xffffffcb))
                                 .child(label),
                         )
-                        .on_click(cx.listener(move |this, _, w, cx| this.select_thread(i, w, cx))),
+                        .on_click(cx.listener(move |this, _, w, cx| this.select_thread(id, w, cx))),
                 );
             }
         }

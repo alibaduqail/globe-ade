@@ -404,6 +404,22 @@ impl Session {
         seq
     }
 
+    /// Replay a saved exchange without reviving tool calls or permission requests.
+    pub fn import_exchange(&mut self, prompt: String, reply: String) {
+        let block = BlockId::new(self.next_block_number());
+        self.apply(Event::Sent(Command::Prompt(prompt)));
+        if !reply.is_empty() {
+            self.apply(Event::BlockCompleted {
+                block,
+                content: BlockContent::Text(reply),
+                aborted: false,
+            });
+        }
+        self.apply(Event::TurnFinished {
+            outcome: Outcome::Completed,
+        });
+    }
+
     /// `None` until the first turn starts.
     pub fn info(&self) -> Option<&SessionInfo> {
         self.info.as_ref()

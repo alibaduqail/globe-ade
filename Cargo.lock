@@ -1975,6 +1975,7 @@ dependencies = [
  "gpui_platform",
  "ignore",
  "image",
+ "jiff 0.2.46",
  "notify",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -1984,6 +1985,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "toml 1.2.3+spec-1.1.0",
  "uuid",
 ]
 

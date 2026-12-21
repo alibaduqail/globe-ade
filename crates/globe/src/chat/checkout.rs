@@ -63,7 +63,14 @@ impl Chat {
     }
 
     pub(super) fn needs_worktree(&self) -> bool {
-        self.record.session.turns().is_empty()
+        (self.record.session.turns().is_empty()
+            || self.record.origin.as_ref().is_some_and(|origin| {
+                self.record
+                    .sources
+                    .last_key_value()
+                    .is_some_and(|(i, _)| *i < origin.turns)
+                    && self.record.resume(self.model()).is_none()
+            }))
             && self.record.worktree.is_none()
             && (self.checkout.repository || git::checkout_root(&self.record.project).is_some())
     }
@@ -244,8 +251,15 @@ impl Chat {
                         name.update(cx, |input, cx| input.select_all(window, cx));
                         name.focus_handle(cx).focus(window, cx);
                     }
-                    let base = repo.branch.clone();
-                    if let Some(current) = &base {
+                    let base = chat
+                        .record
+                        .origin
+                        .as_ref()
+                        .and_then(|o| o.branch.as_ref())
+                        .filter(|branch| repo.branches.contains(branch))
+                        .cloned()
+                        .or_else(|| repo.branch.clone());
+                    if let Some(current) = &repo.branch {
                         repo.branches.retain(|branch| branch != current);
                     }
                     chat.checkout.page = Page::Setup(Box::new(Setup { repo, base, name }));

@@ -34,7 +34,7 @@ The first build can take a few minutes. To open Globe from Finder later, run `sc
 The Linux build supports Wayland and X11. Install Rust with [rustup](https://rustup.rs/) and, on Ubuntu, the build and graphics dependencies:
 
 ```sh
-sudo apt install build-essential pkg-config libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libfreetype-dev libvulkan1 mesa-vulkan-drivers
+sudo apt install build-essential pkg-config sqlite3 libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libfreetype-dev libvulkan1 mesa-vulkan-drivers
 cargo run --locked
 ```
 

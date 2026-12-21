@@ -1,4 +1,4 @@
-use crate::models::Model;
+use crate::{accounts::Provider, models::Model};
 use globe_core::{
     git::Worktree,
     session::{Event, Process, Session, SessionId},
@@ -17,12 +17,26 @@ use uuid::Uuid;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Source {
     pub model: Model,
-    pub session: SessionId,
+    pub session: Option<SessionId>,
     pub resolved: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Origin {
+    #[serde(default)]
+    pub t3: bool,
+    #[serde(default)]
+    pub native_ids: Vec<(Provider, String)>,
+    pub updated_ms: i64,
+    pub turns: usize,
+    pub branch: Option<String>,
+    pub linked_root: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Record {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
     pub id: String,
     pub project: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -41,6 +55,7 @@ pub(crate) struct Record {
 impl Record {
     pub fn new(project: PathBuf) -> Self {
         Self {
+            origin: None,
             id: Uuid::new_v4().to_string(),
             project,
             worktree: None,
@@ -58,7 +73,7 @@ impl Record {
             .values()
             .next_back()
             .filter(|source| source.model.same_provider(model))
-            .map(|source| source.session.clone())
+            .and_then(|source| source.session.clone())
     }
 
     fn valid_id(&self) -> bool {
@@ -90,6 +105,29 @@ impl History {
         let path = directory.join(format!("{}.json", record.id));
         write_snapshot(&directory, &path, record)
             .map_err(|error| format!("Couldn’t save thread at {}: {error}", path.display()))
+    }
+
+    pub fn import(&self, record: &Record, updated_ms: i64) -> io::Result<bool> {
+        if !record.valid_id() {
+            return Err(io::Error::other("Invalid thread id"));
+        }
+        let directory = self.directory(&record.project);
+        let path = directory.join(format!("{}.json", record.id));
+        if path.try_exists()? {
+            return Ok(false);
+        }
+        let temp = snapshot(&directory, record)?;
+        if updated_ms > 0
+            && let Some(time) = SystemTime::UNIX_EPOCH
+                .checked_add(std::time::Duration::from_millis(updated_ms as u64))
+        {
+            temp.as_file().set_modified(time)?;
+        }
+        match temp.persist_noclobber(path) {
+            Ok(_) => Ok(true),
+            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e.error),
+        }
     }
 
     pub fn load(&self, project: &Path) -> Result<Vec<Record>, String> {
@@ -124,6 +162,11 @@ impl History {
 }
 
 fn write_snapshot(directory: &Path, path: &Path, record: &Record) -> io::Result<()> {
+    snapshot(directory, record)?.persist(path)?;
+    Ok(())
+}
+
+fn snapshot(directory: &Path, record: &Record) -> io::Result<NamedTempFile> {
     fs::create_dir_all(directory)?;
     // The private temporary file is on the same volume as the destination.
     // Only replace the previous snapshot once the new one is fully written.
@@ -134,8 +177,7 @@ fn write_snapshot(directory: &Path, path: &Path, record: &Record) -> io::Result<
         writer.flush()?;
     }
     temp.as_file().sync_all()?;
-    temp.persist(path)?;
-    Ok(())
+    Ok(temp)
 }
 
 fn read_snapshot(path: &Path, project: &Path) -> io::Result<(SystemTime, Record)> {
@@ -165,7 +207,7 @@ fn read_snapshot(path: &Path, project: &Path) -> io::Result<(SystemTime, Record)
                 record.session.turns().len() - 1,
                 Source {
                     model: Model::default(),
-                    session: info.id.clone(),
+                    session: Some(info.id.clone()),
                     resolved: info.model.clone(),
                 },
             );

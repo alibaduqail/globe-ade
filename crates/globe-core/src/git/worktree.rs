@@ -223,6 +223,30 @@ pub(super) fn ancestor(dir: &Path, earlier: &str, later: &str) -> Result<bool, S
     }
 }
 
+/// Recognize an existing linked checkout without creating or switching branches.
+pub fn linked_target(project: &Path, cwd: &Path, expected: Option<&str>) -> Result<Target, String> {
+    let checkout = Checkout::open(cwd)?;
+    let branch = branch(&checkout.root)?.ok_or("Detached worktree")?;
+    if expected.is_some_and(|name| name != branch) {
+        return Err("Imported branch has changed.".into());
+    }
+    let target = Target {
+        project: project.to_owned(),
+        root: checkout.root,
+        tree: Worktree {
+            branch,
+            base: None,
+            start: head(cwd)?,
+            subdir: Checkout::open(project)?.subdir,
+        },
+    };
+    let verified = validate(&target)?;
+    if verified != cwd && target.root != cwd {
+        return Err("Imported folder does not match the project.".into());
+    }
+    Ok(target)
+}
+
 pub fn validate(target: &Target) -> Result<PathBuf, String> {
     let project = Checkout::open(&target.project)?;
     let root = canonical(&target.root)?;

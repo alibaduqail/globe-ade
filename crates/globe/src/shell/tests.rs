@@ -714,3 +714,313 @@ fn loading_history_respects_a_new_thread_selection(cx: &mut TestAppContext) {
         assert_eq!(space.threads[1].read(cx).title(), "Previous conversation");
     });
 }
+
+fn show_imports(shell: &Entity<Shell>, cx: &mut VisualTestContext, roots: &[PathBuf]) {
+    use crate::discovery::{Candidate, Discovery};
+
+    shell.update(cx, |s, cx| {
+        let mut projects = vec![Candidate {
+            root: s.spaces[0].project.root.clone(),
+            sources: vec!["T3 Code"],
+        }];
+        projects.extend(roots.iter().enumerate().map(|(i, root)| Candidate {
+            root: root.clone(),
+            sources: match i {
+                0 => vec!["T3 Code", "Claude Code"],
+                1 => vec!["Claude Code"],
+                _ => vec!["Codex"],
+            },
+        }));
+        s.show_projects(
+            Discovery {
+                projects,
+                errors: vec![],
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn import_projects_saves_only_selected_folders_across_filters(cx: &mut TestAppContext) {
+    let (shell, cx) = setup(cx);
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let folders = ["one", "two", "three"].map(|name| root.join(name));
+    for folder in &folders {
+        std::fs::create_dir(folder).unwrap();
+    }
+    let file = root.join("spaces.json");
+    shell.update(cx, |s, _| s.preferences = Some(file.clone()));
+    cx.simulate_resize(size(px(720.), px(500.)));
+    cx.run_until_parked();
+    click(cx, "settings");
+    click(cx, "import-projects");
+    show_imports(&shell, cx, &folders);
+    let list = cx.debug_bounds("import-list").unwrap();
+    let button = cx.debug_bounds("import-selected").unwrap();
+    assert!(list.size.height > px(60.));
+    assert!(button.right() <= px(712.) && button.bottom() <= px(492.));
+    click(cx, "import-selected");
+    assert!(!file.exists());
+    click(cx, "import-claude");
+    click(cx, "import-toggle-all");
+    click(cx, "import-toggle-all");
+    click(cx, "import-t3");
+    click(cx, "import-row-0");
+    click(cx, "import-codex");
+    click(cx, "import-toggle-all");
+    click(cx, "import-selected");
+    cx.run_until_parked();
+
+    let saved = super::Settings::load(&file).unwrap();
+    assert_eq!(saved.projects.len(), 3);
+    assert_eq!(saved.projects[1].root, folders[0]);
+    assert_eq!(saved.projects[2].root, folders[2]);
+    assert_eq!(saved.active, 2);
+    assert!(cx.debug_bounds("settings-panel").is_none());
+    click(cx, "settings");
+    click(cx, "import-projects");
+    show_imports(&shell, cx, &[folders[0].clone(), folders[2].clone()]);
+    assert!(cx.debug_bounds("import-empty").is_some());
+}
+
+#[gpui::test]
+fn import_projects_dismisses_without_opening_and_rechecks_moved_folders(cx: &mut TestAppContext) {
+    cx.update(super::register_menu);
+    let (shell, cx) = setup(cx);
+    let folder = tempfile::tempdir().unwrap();
+    let folders = [folder.path().canonicalize().unwrap()];
+    cx.simulate_resize(size(px(1320.), px(840.)));
+    cx.run_until_parked();
+    let import_shortcut = if cfg!(target_os = "linux") {
+        "ctrl-shift-i"
+    } else {
+        "cmd-shift-i"
+    };
+    cx.simulate_keystrokes(import_shortcut);
+    show_imports(&shell, cx, &folders);
+    click(cx, "import-row-0");
+    cx.simulate_keystrokes("escape");
+    shell.read_with(cx, |s, _| {
+        assert!(s.panel.is_none() && s.picker.is_none());
+        assert_eq!(s.spaces.len(), 1);
+    });
+
+    cx.simulate_keystrokes(import_shortcut);
+    show_imports(&shell, cx, &folders);
+    click(cx, "import-row-0");
+    folder.close().unwrap();
+    click(cx, "import-selected");
+    shell.read_with(cx, |s, _| {
+        assert_eq!(s.spaces.len(), 1);
+        assert!(s.error.is_some());
+    });
+}
+
+#[gpui::test]
+fn welcome_import_restores_a_chat_and_drops_the_placeholder(cx: &mut TestAppContext) {
+    use crate::discovery::{Candidate, Discovery};
+    use serde_json::json;
+    cx.executor().allow_parking();
+    let (shell, cx) = setup(cx);
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let project = home.join("Atlas");
+    std::fs::create_dir(&project).unwrap();
+    let key = project
+        .to_string_lossy()
+        .replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+    let sessions = home.join(".claude/projects").join(key);
+    std::fs::create_dir_all(&sessions).unwrap();
+    let id = "00000000-1111-4222-8333-444444444444";
+    let lines = [
+        json!({"type":"user","sessionId":id,"cwd":project,"message":{"role":"user","content":"Help me plan"}}),
+        json!({"type":"assistant","sessionId":id,"cwd":project,"message":{"role":"assistant","model":"sonnet","content":[{"type":"text","text":"Here is a plan."}]}}),
+    ];
+    std::fs::write(
+        sessions.join(format!("{id}.jsonl")),
+        format!("{}\n{}\n", lines[0], lines[1]),
+    )
+    .unwrap();
+    let settings = home.join("spaces.json");
+    cx.simulate_resize(size(px(720.), px(500.)));
+    cx.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.preferences = Some(settings.clone());
+            s.worker = Some(Worker::start(home.clone()));
+            s.placeholder = true;
+            s.welcome_step(super::welcome::Step::Accounts, w, cx);
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("accounts").is_some());
+    assert!(cx.debug_bounds("settings").is_none());
+    click(cx, "welcome-next");
+    shell.update(cx, |s, cx| {
+        s.show_projects(
+            Discovery {
+                projects: vec![Candidate {
+                    root: project.clone(),
+                    sources: vec!["Claude Code"],
+                }],
+                errors: vec![],
+            },
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("welcome-card").unwrap().right() <= px(720.));
+    click(cx, "import-row-0");
+    click(cx, "welcome-back");
+    click(cx, "welcome-next");
+    assert!(!settings.exists());
+    click(cx, "import-selected");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("welcome").is_none());
+    let saved = super::Settings::load(&settings).unwrap();
+    assert_eq!(saved.projects.len(), 1);
+    assert_eq!(saved.projects[0].root, project);
+    assert_eq!(
+        saved.projects[0].profile.model.id.as_deref(),
+        Some("sonnet")
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while cx.debug_bounds("fresh-session").is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "The imported conversation did not open"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+        cx.run_until_parked();
+    }
+    assert!(cx.debug_bounds("live-answer").is_some());
+    let chats = History::new(home).load(&project).unwrap();
+    assert_eq!(chats.len(), 1);
+    assert_eq!(
+        chats[0].session.turns()[0].prompt.as_deref(),
+        Some("Help me plan")
+    );
+    assert_eq!(
+        chats[0]
+            .resume(&saved.projects[0].profile.model)
+            .unwrap()
+            .as_str(),
+        id
+    );
+}
+
+#[gpui::test]
+fn welcome_can_skip_both_sign_in_and_import(cx: &mut TestAppContext) {
+    let (shell, cx) = setup(cx);
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("spaces.json");
+    cx.simulate_resize(size(px(1320.), px(840.)));
+    cx.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.preferences = Some(file.clone());
+            s.placeholder = true;
+            s.welcome_step(super::welcome::Step::Accounts, w, cx);
+        })
+    });
+    cx.run_until_parked();
+    click(cx, "welcome-next");
+    click(cx, "welcome-skip");
+    assert_eq!(super::Settings::load(&file).unwrap().projects.len(), 1);
+    assert!(cx.debug_bounds("welcome").is_none());
+    assert!(cx.debug_bounds("settings").is_some());
+}
+
+#[gpui::test]
+fn replaying_welcome_preserves_existing_spaces_and_honors_import_options(cx: &mut TestAppContext) {
+    let (shell, cx) = setup(cx);
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let file = home.join("spaces.json");
+    let project = home.join("Second");
+    std::fs::create_dir(&project).unwrap();
+    cx.simulate_resize(size(px(720.), px(500.)));
+    let original = shell.update(cx, |s, cx| {
+        s.preferences = Some(file.clone());
+        s.spaces[0].project.profile.name = "My setup".into();
+        s.save();
+        cx.notify();
+        s.spaces[0].project.clone()
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.dispatch_action(Box::new(super::ShowWelcome), cx));
+    cx.run_until_parked();
+    click(cx, "welcome-next");
+    show_imports(&shell, cx, std::slice::from_ref(&project));
+    click(cx, "import-options");
+    click(cx, "migration-option-0");
+    click(cx, "migration-option-5");
+    click(cx, "import-options");
+    click(cx, "import-toggle-all");
+    click(cx, "import-selected");
+    cx.run_until_parked();
+    let saved = super::Settings::load(&file).unwrap();
+    assert_eq!(saved.projects.len(), 2);
+    assert_eq!(saved.projects[0], original);
+    assert_eq!(saved.projects[1].root, project);
+    assert!(cx.debug_bounds("welcome").is_none());
+    assert!(!home.join("threads").exists());
+}
+
+#[gpui::test]
+fn a_click_cannot_select_a_different_thread_after_restore(cx: &mut TestAppContext) {
+    use gpui::MouseButton::Left;
+    cx.executor().allow_parking();
+    let (shell, cx) = setup(cx);
+    let storage = tempfile::tempdir().unwrap();
+    let root = shell.read_with(cx, |s, _| s.spaces[0].project.root.clone());
+    let mut saved = Record::new(root.clone());
+    saved.title = "Previous conversation".into();
+    History::new(storage.path().into()).save(&saved).unwrap();
+    cx.simulate_resize(size(px(1200.), px(800.)));
+    cx.run_until_parked();
+    let row = cx.debug_bounds("thread-0").unwrap().center();
+    cx.simulate_mouse_down(row, Left, Modifiers::default());
+    cx.update(|w, cx| {
+        shell.update(cx, |s, cx| {
+            s.worker = Some(Worker::start(storage.path().into()));
+            s.load_threads(0, w, cx);
+            s.worker.as_mut().unwrap().finish();
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        shell.read_with(cx, |s, cx| s.spaces[0].threads[0].read(cx).id().to_owned()),
+        saved.id
+    );
+    assert_eq!(cx.debug_bounds("thread-0").unwrap().center(), row);
+    cx.simulate_mouse_up(row, Left, Modifiers::default());
+    let selected = |cx: &VisualTestContext| {
+        shell.read_with(cx, |s, _| s.spaces[0].project.last_thread.clone())
+    };
+    assert_eq!(selected(cx), None);
+    click(cx, "thread-0");
+    assert_eq!(selected(cx), Some(saved.id));
+}
+
+#[gpui::test]
+fn a_click_cannot_select_a_different_project_after_refresh(cx: &mut TestAppContext) {
+    use gpui::MouseButton::Left;
+    let (shell, cx) = setup(cx);
+    cx.simulate_resize(size(px(1200.), px(800.)));
+    cx.run_until_parked();
+    click(cx, "settings");
+    click(cx, "import-projects");
+    show_imports(&shell, cx, &["/old".into()]);
+    let row = cx.debug_bounds("import-row-0").unwrap().center();
+    cx.simulate_mouse_down(row, Left, Modifiers::default());
+    show_imports(&shell, cx, &["/new".into()]);
+    assert_eq!(cx.debug_bounds("import-row-0").unwrap().center(), row);
+    cx.simulate_mouse_up(row, Left, Modifiers::default());
+    let selected =
+        |cx: &VisualTestContext| shell.read_with(cx, |s, _| s.picker.as_ref().unwrap().selected());
+    assert!(selected(cx).is_empty());
+    click(cx, "import-row-0");
+    assert_eq!(selected(cx), [PathBuf::from("/new")]);
+}

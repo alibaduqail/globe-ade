@@ -2,8 +2,23 @@
 
 Use **+ Project** to add a folder. Horizontal trackpad scrolling and the bottom controls switch spaces. Open **Settings → Appearance** to change the two colors and dither. The sidebar graph expands when clicked. In the expanded graph, two-finger scrolling rotates the globe, and a flick starts a coast. Click to brake. Swipe in the sidebar to switch spaces.
 
+## Import projects
+
+On the first launch, check the Claude Code and Codex sign-in rows. **Continue** also works without signing in. Choose **Open folder**, **Skip for now**, or select projects to migrate. Reopen the wizard from **globe → Welcome to Globe…**. It should preserve existing spaces.
+
+Open **Settings → Import projects** or press **Command+Shift+I** in the workspace. Select folders from T3 Code, Claude Code, or Codex. Switch filters to check that selections persist. Filters control which folders appear. Import reads all supported local histories for the selected folders.
+
+**Options** controls chat history, pinned and archived chats, models, branch and worktree references, and project names. Enable **Include existing spaces** to add missing chats to a space. Repeat imports keep existing Globe copies. Globe copies text exchanges and available thread metadata. It skips credentials, permissions, attachments, and tool output.
+
+Open a migrated chat. A resume notice means that sending a message will try the original provider session. **Start fresh** keeps the transcript and switches to a new session. **Insert last exchange** adds editable context to the draft. Verify that switching providers never sends history automatically.
+
 ## Verification
 
+- `cargo test --locked -p globe --lib -- welcome_ import_projects imported_chat migration::` covers first launch, replay, temporary histories, deduplication, a linked worktree, and continuation with a scripted CLI.
+- `cargo test --locked -p globe --lib installed_import_metadata -- --ignored --nocapture` reads local registries and transcripts and prints counts. It does not save chats or contact an agent.
+
+- `cargo test --locked -p globe discovery` checks local project lists with temporary databases and configuration files.
+- `cargo test --locked -p globe import_projects` checks selection, cancellation, missing folders, and saved spaces. Reopen the picker and verify that existing spaces no longer appear.
 - `cargo test shell::` exercises the picker, theme controls, graph navigation and swipe routing. `cargo test spaces::` checks gesture momentum and the local settings file.
 - `cargo test graph::` checks rotation, momentum, braking, hover and file arrivals. `cargo test index::` checks the supported file links. On a Mac, compare a fast diagonal flick to a slow pan, then hold still before lifting. Check that a new gesture catches the spinning globe and that Reduce Motion disables the coast.
 - `scripts/screenshot.sh "$PWD/.verify/globe/spaces.png"` captures the window. A capture while the background scan is starting may still show “Reading files…”.

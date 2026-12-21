@@ -3,6 +3,7 @@
 mod accounts;
 mod archive;
 mod chat;
+mod discovery;
 mod example;
 mod flow;
 mod graph;
@@ -10,6 +11,7 @@ mod history;
 mod icon;
 mod index;
 mod live;
+mod migration;
 mod model_picker;
 mod models;
 mod review;

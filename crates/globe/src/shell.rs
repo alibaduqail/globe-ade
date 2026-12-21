@@ -22,6 +22,8 @@ actions!(
     globe,
     [
         OpenSettings,
+        ImportProjects,
+        ShowWelcome,
         ToggleSidebar,
         NewThread,
         PreviousSpace,
@@ -34,6 +36,7 @@ actions!(
 pub(crate) fn register_menu(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("cmd-shift-i", ImportProjects, None),
         KeyBinding::new("cmd-s", ToggleSidebar, None),
         KeyBinding::new("cmd-n", NewThread, None),
         KeyBinding::new("ctrl-tab", NextSpace, None),
@@ -44,6 +47,7 @@ pub(crate) fn register_menu(cx: &mut App) {
     #[cfg(target_os = "linux")]
     cx.bind_keys([
         KeyBinding::new("ctrl-,", OpenSettings, None),
+        KeyBinding::new("ctrl-shift-i", ImportProjects, None),
         KeyBinding::new("ctrl-s", ToggleSidebar, None),
         KeyBinding::new("ctrl-n", NewThread, None),
         KeyBinding::new("ctrl-shift-,", EditSpace, None),
@@ -52,6 +56,8 @@ pub(crate) fn register_menu(cx: &mut App) {
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.set_menus([Menu::new("globe").items([
         MenuItem::action("New thread", NewThread),
+        MenuItem::action("Import projects…", ImportProjects),
+        MenuItem::action("Welcome to Globe…", ShowWelcome),
         MenuItem::action("Toggle sidebar", ToggleSidebar),
         MenuItem::action("Next space", NextSpace),
         MenuItem::action("Previous space", PreviousSpace),
@@ -116,7 +122,12 @@ pub struct Shell {
     worker: Option<Worker>,
     watcher: Option<(PathBuf, Task<()>)>,
     grain: Arc<RenderImage>,
+    welcome: Option<welcome::Step>,
+    placeholder: bool,
+    importing: Option<&'static str>,
     panel: Option<Panel>,
+    scan: Option<Task<()>>,
+    picker: Option<imports::Picker>,
     profile: Option<profile::Editor>,
     dial: dial::Dial,
     focus: FocusHandle,
@@ -130,6 +141,7 @@ impl Shell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let test = cx.background_executor().is_test();
         let preferences = if test { None } else { Settings::path() };
+        let first_run = preferences.as_ref().is_some_and(|path| !path.exists());
         let mut settings = preferences
             .as_deref()
             .and_then(|path| Settings::load(path).ok())
@@ -141,6 +153,11 @@ impl Shell {
             let root = std::env::current_dir()
                 .ok()
                 .filter(|p| p.parent().is_some() && Some(p) != dirs::home_dir().as_ref())
+                .or_else(|| {
+                    let scratch = preferences.as_ref()?.parent()?.join("Workspace");
+                    std::fs::create_dir_all(&scratch).ok()?;
+                    Some(scratch)
+                })
                 .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
             settings.projects.push(Project {
                 root: root.canonicalize().unwrap_or(root),
@@ -163,7 +180,12 @@ impl Shell {
             preferences,
             watcher: None,
             grain: theme::dither(),
+            welcome: None,
+            placeholder: first_run,
+            importing: None,
             panel: None,
+            scan: None,
+            picker: None,
             profile: None,
             dial: dial::Dial::new(cx),
             focus: cx.focus_handle(),
@@ -181,13 +203,15 @@ impl Shell {
             async {}
         })
         .detach();
-        this.activate(window, cx);
-        if !test {
-            let paths = std::env::args_os()
-                .skip(1)
-                .map(PathBuf::from)
-                .filter(|p| p.is_dir())
-                .collect();
+        let paths: Vec<_> = std::env::args_os()
+            .skip(1)
+            .map(PathBuf::from)
+            .filter(|p| !test && p.is_dir())
+            .collect();
+        if first_run && paths.is_empty() {
+            this.welcome_step(welcome::Step::Accounts, window, cx);
+        } else {
+            this.activate(window, cx);
             this.open_folders(paths, window, cx);
         }
         this
@@ -238,6 +262,9 @@ impl Shell {
     }
 
     fn save(&mut self) {
+        if self.welcome.is_some() {
+            return;
+        }
         if let Some(file) = &self.preferences {
             let snapshot = Settings {
                 active: self.active,
@@ -307,7 +334,18 @@ impl Shell {
     }
 
     fn open_folders(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_projects(paths, Default::default(), window, cx);
+    }
+
+    fn add_projects(
+        &mut self,
+        paths: Vec<PathBuf>,
+        mut profiles: std::collections::BTreeMap<PathBuf, crate::spaces::Profile>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let count = self.spaces.len();
+        let mut opened = false;
         let mut target = self.active;
         for path in paths {
             let Ok(root) = path.canonicalize() else {
@@ -316,15 +354,20 @@ impl Shell {
             if !root.is_dir() {
                 continue;
             }
+            if self.placeholder && !opened {
+                self.spaces.remove(0).shutdown(cx);
+                self.watcher = None;
+            }
+            opened = true;
             target = if let Some(i) = self.spaces.iter().position(|s| s.project.root == root) {
                 i
             } else {
                 let i = self.spaces.len();
                 self.insert(
                     Project {
+                        profile: profiles.remove(&root).unwrap_or_default(),
                         root,
                         theme: Theme::for_space(i),
-                        profile: Default::default(),
                         last_thread: None,
                     },
                     window,
@@ -333,7 +376,16 @@ impl Shell {
                 i
             };
         }
-        if self.spaces.len() != count && target == self.active {
+        if !opened {
+            return;
+        }
+        if self.placeholder {
+            self.active = target;
+            self.finish_welcome(window, cx);
+        } else if self.welcome.is_some() {
+            self.switch(target, window, cx);
+            self.finish_welcome(window, cx);
+        } else if self.spaces.len() != count && target == self.active {
             self.save();
             cx.notify();
         } else {
@@ -686,8 +738,58 @@ impl Render for Shell {
             .overflow_hidden()
             .font_family(".SystemUIFont")
             .text_color(rgb(0xf2f2f4))
-            .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &OpenSettings, w, cx| this.open_settings(w, cx)));
+            .track_focus(&self.focus);
+        if let Some(stage) = self.importing {
+            return root
+                .bg(rgb(0x1b1b1f))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(15.))
+                .child(
+                    self.spaces[self.active]
+                        .project
+                        .theme
+                        .backdrop(&self.grain, None),
+                )
+                .child(
+                    svg()
+                        .data(include_bytes!("../../../assets/globe-mark.svg"))
+                        .size(px(68.))
+                        .text_color(rgb(0xd1ffed)),
+                )
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(24.))
+                        .child("Importing projects"),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "import-progress".into())
+                        .text_size(px(14.))
+                        .child(stage),
+                );
+        }
+        if let Some(step) = self.welcome {
+            return root
+                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, w, cx| {
+                    match (step, event.keystroke.key.as_str()) {
+                        (welcome::Step::Accounts, "enter") => {
+                            this.welcome_step(welcome::Step::Projects, w, cx)
+                        }
+                        (welcome::Step::Projects, "escape") => {
+                            this.welcome_step(welcome::Step::Accounts, w, cx)
+                        }
+                        _ => return,
+                    }
+                    cx.stop_propagation();
+                }))
+                .child(self.welcome_view(step, viewport, cx));
+        }
+        root =
+            root.on_action(cx.listener(|this, _: &OpenSettings, w, cx| this.open_settings(w, cx)));
         if let Some(panel) = self.panel {
             return root
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -705,6 +807,14 @@ impl Render for Shell {
                 .child(self.sidebar_handle(width, cx));
         }
         root = root
+            .on_action(cx.listener(|this, _: &ShowWelcome, w, cx| {
+                this.slide = None;
+                this.welcome_step(welcome::Step::Accounts, w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ImportProjects, w, cx| {
+                this.open_settings(w, cx);
+                this.select_panel(Panel::Import, w, cx);
+            }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
             .on_action(cx.listener(|this, _: &NewThread, w, cx| this.new_thread(w, cx)))
             .on_action(cx.listener(|this, _: &EditSpace, w, cx| this.open_profile(w, cx)))
@@ -779,11 +889,13 @@ impl Render for Shell {
 }
 
 mod dial;
+mod imports;
 mod profile;
 mod settings;
 mod sidebar;
 mod subscriptions;
 mod threads;
+mod welcome;
 
 #[cfg(test)]
 mod tests;

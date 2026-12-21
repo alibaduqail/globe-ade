@@ -23,7 +23,7 @@ const POLL: Duration = Duration::from_millis(50);
 const OUTPUT_LIMIT: u64 = 64 * 1024;
 const CHILD_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) enum Provider {
     #[default]
     Claude,

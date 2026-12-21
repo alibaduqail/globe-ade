@@ -1,13 +1,19 @@
 //! Settings replace the workspace temporarily. Keep each space's active page,
 //! selection and scroll position alive when switching sections or closing.
-use super::{CARD_INSET, Page, Shell, Theme};
-use crate::{icon::Icon, spaces::Swipe, theme::HUES};
+use super::{CARD_INSET, Page, Shell, Theme, imports::Picker};
+use crate::{
+    discovery::{self, Discovery},
+    icon::Icon,
+    spaces::Swipe,
+    theme::HUES,
+};
 use gpui::{prelude::*, *};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Panel {
     Appearance,
     Spaces,
+    Import,
     Subscriptions,
 }
 
@@ -16,6 +22,7 @@ impl Panel {
         match self {
             Self::Appearance => "Appearance",
             Self::Spaces => "Spaces",
+            Self::Import => "Import projects",
             Self::Subscriptions => "AI subscriptions",
         }
     }
@@ -74,23 +81,58 @@ impl Shell {
 
     pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dial.cancel();
+        self.scan = None;
+        self.picker = None;
         self.profile = None;
         self.panel = None;
         self.focus_page(window, cx);
         cx.notify();
     }
 
-    fn select_panel(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn select_panel(
+        &mut self,
+        panel: Panel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.panel == Some(panel) && self.profile.is_none() {
             return;
         }
         self.dial.cancel();
+        self.scan = None;
+        self.picker = None;
         self.profile = None;
         self.panel = Some(panel);
         self.focus_page(window, cx);
         if panel == Panel::Subscriptions {
             self.subscriptions.update(cx, |view, cx| view.refresh(cx));
+        } else if panel == Panel::Import {
+            self.refresh_projects(cx);
         }
+        cx.notify();
+    }
+
+    pub(super) fn refresh_projects(&mut self, cx: &mut Context<Self>) {
+        self.picker = None;
+        if !cx.background_executor().is_test() {
+            self.scan = Some(cx.spawn(async move |this, cx| {
+                let data = cx.background_spawn(async { discovery::discover() }).await;
+                let _ = this.update(cx, |shell, cx| shell.show_projects(data, cx));
+            }));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn show_projects(&mut self, data: Discovery, cx: &mut Context<Self>) {
+        let existing = if self.placeholder {
+            vec![]
+        } else {
+            self.spaces
+                .iter()
+                .map(|space| space.project.root.clone())
+                .collect()
+        };
+        self.picker = Some(Picker::new(data, existing));
         cx.notify();
     }
 
@@ -120,6 +162,7 @@ impl Shell {
                 [
                     (Panel::Appearance, "appearance", "◐"),
                     (Panel::Spaces, "spaces", "❖"),
+                    (Panel::Import, "import-projects", "↓"),
                     (Panel::Subscriptions, "subscriptions", "✦"),
                 ]
                 .into_iter()
@@ -223,6 +266,20 @@ impl Shell {
                     self.space_list(cx)
                 }
             }
+            Panel::Import => {
+                if let Some(picker) = &self.picker {
+                    heading = heading.child(
+                        button("refresh-projects", "Refresh")
+                            .debug_selector(|| "refresh-projects".into())
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh_projects(cx))),
+                    );
+                    picker.view(cx)
+                } else {
+                    div()
+                        .text_color(rgb(0xb5b4bf))
+                        .child("Looking for local projects…")
+                }
+            }
             Panel::Subscriptions => {
                 heading = heading.child(
                     button("refresh", "Refresh")
@@ -236,6 +293,7 @@ impl Shell {
         };
         let content = div()
             .w_full()
+            .when(panel == Panel::Import, |s| s.h_full())
             .max_w(px(if self.profile.is_some() { 480. } else { 668. }))
             .flex()
             .flex_col()
@@ -249,10 +307,17 @@ impl Shell {
             .id(title)
             .debug_selector(|| "settings-panel".into())
             .size_full()
-            .overflow_y_scroll()
+            .when(panel != Panel::Import, |s| s.overflow_y_scroll())
             .px(px(if compact { 24. } else { 40. }))
             .py(px(if compact { 26. } else { 52. }))
-            .child(div().w_full().flex().justify_center().child(content));
+            .child(
+                div()
+                    .w_full()
+                    .when(panel == Panel::Import, |s| s.h_full())
+                    .flex()
+                    .justify_center()
+                    .child(content),
+            );
         div()
             .size_full()
             .relative()

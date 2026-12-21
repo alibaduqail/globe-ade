@@ -244,7 +244,7 @@ impl Drop for Subscriptions {
 
 impl Render for Subscriptions {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let description = "Globe checks the sign-ins used by the command-line tools on this computer. They apply across all spaces.";
+        let description = "Sign in with Claude or ChatGPT for all your spaces. Globe checks for existing CLI sign-ins on this computer.";
         let note = "Each tool manages its own credentials. Globe doesn’t save tokens or API keys.";
         let sources = [
             (Provider::Claude, &self.claude),

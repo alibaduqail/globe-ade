@@ -47,7 +47,7 @@ pub fn run() {
                 titlebar: Some(TitlebarOptions {
                     title: Some("globe".into()),
                     appears_transparent: true,
-                    traffic_light_position: Some(point(px(15.), px(15.))),
+                    traffic_light_position: Some(point(px(10.), px(15.))),
                 }),
                 window_background: WindowBackgroundAppearance::Blurred,
                 ..Default::default()

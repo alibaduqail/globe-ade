@@ -12,31 +12,38 @@ impl Shell {
         let ink = rgb(theme.top.colors().1)
             .blend(rgb(theme.bottom.colors().1).opacity(0.2))
             .blend(rgba(0xffffff40));
-        // Leave room for the macOS window buttons at the narrowest sidebar widths.
-        let scale = (f32::from(width - px(220.)) / 24.).clamp(0., 1.);
         let brand = div()
             .debug_selector(|| "globe-brand".into())
             .flex()
             .items_center()
-            .gap(px(4. + 2. * scale))
-            .text_size(px(13. + 5. * scale))
+            .gap(px(5.))
+            .text_size(px(15.))
+            .line_height(px(24.))
             .font_weight(FontWeight::BOLD)
             .text_color(ink)
             .child(
                 svg()
+                    .debug_selector(|| "globe-symbol".into())
                     .data(include_bytes!("../../../../assets/globe-mark.svg"))
-                    .size(px(16. + 6. * scale))
+                    .size(px(18.))
                     .text_color(ink),
             )
-            .child("globe");
+            .child(
+                div()
+                    .debug_selector(|| "globe-wordmark".into())
+                    .relative()
+                    .bottom(px(1.))
+                    .child("globe"),
+            );
         let bar = div()
             .absolute()
             .top_0()
             .left_0()
             .w(width)
             .h(super::SIDEBAR_TOP)
-            .pr(px(8. + 4. * scale))
+            .pr(px(16.))
             .flex()
+            .gap(px(10.))
             .items_center()
             .justify_end()
             .child(
@@ -68,7 +75,8 @@ impl Shell {
                 .role(Role::Button)
                 .aria_label(label)
                 .tooltip(move |_, cx| cx.new(|_| SpaceTip(tip.into())).into())
-                .size(px(28.))
+                .w(px(24.))
+                .h(px(28.))
                 .flex_shrink_0()
                 .flex()
                 .items_center()
@@ -109,7 +117,7 @@ impl Shell {
                 },
             )
             .text_size(px(19.))
-            .child("⚙")
+            .child(div().relative().bottom(px(1.)).child("⚙"))
             .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
         )
         .child(

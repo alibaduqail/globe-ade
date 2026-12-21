@@ -80,6 +80,30 @@ fn drag_sidebar(cx: &mut VisualTestContext, x: f32) {
 }
 
 #[gpui::test]
+fn sidebar_brand_moves_without_scaling_as_the_divider_moves(cx: &mut TestAppContext) {
+    use gpui::MouseButton::Left;
+    let (_, cx) = setup(cx);
+    cx.simulate_resize(size(px(1200.), px(800.)));
+    cx.run_until_parked();
+    let initial = cx.debug_bounds("globe-wordmark").unwrap().size;
+    let start = cx.debug_bounds("sidebar-handle").unwrap().center();
+    cx.simulate_mouse_down(start, Left, Modifiers::default());
+    for width in [220., 232., 244., 264., 360., 480.] {
+        cx.simulate_mouse_move(point(px(width), start.y), Left, Modifiers::default());
+        let brand = cx.debug_bounds("globe-brand").unwrap();
+        let symbol = cx.debug_bounds("globe-symbol").unwrap();
+        let wordmark = cx.debug_bounds("globe-wordmark").unwrap();
+        assert_eq!(symbol.size, size(px(18.), px(18.)));
+        assert_eq!(wordmark.size, initial);
+        assert_eq!(wordmark.left() - symbol.right(), px(5.));
+        assert_eq!(brand.center(), point(px(width / 2.), px(22.)));
+        assert!(brand.left() >= px(75.));
+        assert!(brand.right() <= cx.debug_bounds("settings").unwrap().left());
+    }
+    cx.simulate_mouse_up(point(px(480.), start.y), Left, Modifiers::default());
+}
+
+#[gpui::test]
 fn collapsing_the_sidebar_keeps_focus_and_restores_the_resized_width(cx: &mut TestAppContext) {
     cx.update(super::register_menu);
     let (shell, cx) = setup(cx);
@@ -144,7 +168,6 @@ fn sidebar_limits_keep_settings_usable_and_restore_the_preferred_width(cx: &mut 
     assert_eq!(cx.debug_bounds("card").unwrap().left(), px(220.));
     let brand = cx.debug_bounds("globe-brand").unwrap();
     assert_eq!(brand.center().x, px(110.));
-    assert!(brand.left() >= px(80.));
     assert!(brand.bottom() <= px(44.));
     assert!(brand.right() <= cx.debug_bounds("settings").unwrap().left());
     add_project(cx);

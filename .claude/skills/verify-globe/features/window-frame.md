@@ -7,7 +7,7 @@ The window has a tinted, translucent sidebar beside a rounded dark content card.
 - Drag the sidebar's right edge to resize it. It starts at 264 points and fits between 220 and 480 points. The card keeps at least 448 points of width.
 - Click the sidebar button beside the gear or press **⌘S** to hide or show the sidebar. Globe remembers both visibility and width across launches.
 - With the sidebar hidden, the card fills the window below the 44-point title bar. **Settings** still opens with its navigation visible.
-- The striped icon and **globe** stay centered over the sidebar as you resize it. Both follow the active space's theme. The Dock icon keeps its own palette.
+- The striped icon and **globe** stay centered as a group. Their size and spacing stay fixed while you resize the sidebar. Both follow the active space's theme. The Dock icon keeps its own palette.
 - Double-click the title bar to zoom the window. Double-click again to restore its size.
 
 ## How to get to it (user POV)
@@ -16,7 +16,7 @@ Start the app. It is the first thing shown.
 
 ## Driving it with headless tests and screenshots
 
-- Use the selectors `sidebar`, `sidebar-handle`, `toggle-sidebar`, `globe-brand`, `settings` and `card`.
+- Use the selectors `sidebar`, `sidebar-handle`, `toggle-sidebar`, `globe-brand`, `globe-symbol`, `globe-wordmark`, `settings` and `card`.
 - Run `cargo test --locked -p globe --lib sidebar` to check resizing, collapse, focus and Settings access.
 - Switch between spaces with different colors while the sidebar is hidden. Check the title bar tint, then press **⌘S** to restore the previous width.
 - Run `scripts/screenshot.sh "$PWD/.verify/globe/window-frame.png"` and check the gradient sidebar, rounded card and composer.

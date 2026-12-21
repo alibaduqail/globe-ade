@@ -443,6 +443,28 @@ fn paint_lines(window: &mut Window, path: PathBuilder, color: Hsla) {
     }
 }
 
+const PREVIEW_LINKS: usize = 120;
+const EXPANDED_LINKS: usize = 288;
+
+fn visible_edges(
+    edges: &[(usize, usize)],
+    budget: usize,
+    hover: Option<usize>,
+) -> impl Iterator<Item = (usize, usize, bool)> {
+    // Spread the sample over the sorted list so late files also get links.
+    let count = budget.min(edges.len());
+    let background = (0..count).filter_map(move |k| {
+        let (i, j) = edges[k * edges.len() / count];
+        (hover != Some(i) && hover != Some(j)).then_some((i, j, false))
+    });
+    let highlighted = hover.into_iter().flat_map(move |h| {
+        edges
+            .iter()
+            .filter_map(move |&(i, j)| (i == h || j == h).then_some((i, j, true)))
+    });
+    background.chain(highlighted)
+}
+
 impl Graph {
     fn paint(&self, t: f32, label_opacity: f32, window: &mut Window, cx: &mut App) {
         let world = &self.atlas;
@@ -505,19 +527,21 @@ impl Graph {
             .collect::<Vec<_>>();
         let mut active = vec![false; coords.len()];
         let mut emphasis = PathBuilder::fill();
-        for (edges, files) in [(&world.folders, false), (&world.data.links, true)] {
+        for (edges, files, budget) in [
+            (&world.folders, false, if big { 1500 } else { 500 }),
+            (
+                &world.data.links,
+                true,
+                if big { EXPANDED_LINKS } else { PREVIEW_LINKS },
+            ),
+        ] {
             let mut lines = PathBuilder::fill();
-            // On dense graphs sample the background, but always show every
-            // edge touching the hovered file.
-            let stride = edges.len().div_ceil(if big { 1500 } else { 500 }).max(1);
-            for (ix, &(i, j)) in edges.iter().enumerate() {
+            for (i, j, highlighted) in visible_edges(edges, budget, self.hover) {
                 let (p, q) = (coords[i].0, coords[j].0);
-                let (path, width) = if self.hover == Some(i) || self.hover == Some(j) {
+                let (path, width) = if highlighted {
                     active[i] = true;
                     active[j] = true;
                     (&mut emphasis, if big { 1.5 } else { 1. })
-                } else if ix % stride != 0 {
-                    continue;
                 } else {
                     (&mut lines, if files { 1.15 } else { 0.7 })
                 };
@@ -544,6 +568,7 @@ impl Graph {
         }
         paint_lines(window, emphasis, white.opacity(0.92));
         let mut labels = Vec::new();
+        let crowded = world.data.links.len() > PREVIEW_LINKS;
         for (i, &(p, z)) in coords.iter().enumerate() {
             let front = (1. + z) / 2.;
             let folder = i >= world.data.files.len();
@@ -579,7 +604,7 @@ impl Graph {
             if fresh {
                 dot(window, p, r * (2. + 5. * t), warm.opacity(0.29 * pulse));
             }
-            if hub || bright || fresh {
+            if selected || fresh || (!crowded && (hub || bright)) {
                 let radius = px(r * 1.5);
                 window.paint_drop_shadows(
                     Bounds::new(p - point(radius, radius), size(radius * 2., radius * 2.)),
@@ -589,6 +614,8 @@ impl Graph {
                             .blur_radius(radius * 0.97),
                     ],
                 );
+            }
+            if hub || bright || fresh {
                 dot(window, p, r * 1.9, tint.opacity(0.13 * strength));
             }
             dot(window, p, r, tint.opacity(strength));
@@ -758,7 +785,7 @@ impl Render for Graph {
 
 #[cfg(test)]
 mod tests {
-    use super::{Atlas, Graph, Snapshot, Theme};
+    use super::{Atlas, Graph, Snapshot, Theme, visible_edges};
     use gpui::{Modifiers, MouseButton, TestAppContext, point, px};
     use std::{
         sync::Arc,
@@ -773,6 +800,36 @@ mod tests {
         };
         Atlas::simplify(&mut snapshot);
         Arc::new(Atlas::build(snapshot))
+    }
+
+    #[test]
+    fn background_links_cover_the_project_within_budget() {
+        let edges = (0..101).map(|i| (i, i + 1)).collect::<Vec<_>>();
+        let sample = visible_edges(&edges, 10, None).collect::<Vec<_>>();
+        assert_eq!(sample.len(), 10);
+        for group in edges.as_chunks::<10>().0 {
+            assert!(sample.iter().any(|&(i, j, _)| group.contains(&(i, j))));
+        }
+        assert_eq!(sample, visible_edges(&edges, 10, None).collect::<Vec<_>>());
+        assert_eq!(visible_edges(&edges[..3], 10, None).count(), 3);
+        assert_eq!(visible_edges(&[], 10, None).count(), 0);
+    }
+
+    #[test]
+    fn hover_shows_every_incident_link_once_even_when_sampled() {
+        let edges = [(0, 2), (1, 2), (2, 3), (2, 4), (3, 4), (4, 5)];
+        let mut drawn = visible_edges(&edges, 3, Some(2)).collect::<Vec<_>>();
+        drawn.sort_unstable();
+        assert_eq!(
+            drawn,
+            [
+                (0, 2, true),
+                (1, 2, true),
+                (2, 3, true),
+                (2, 4, true),
+                (3, 4, false)
+            ]
+        );
     }
 
     #[test]

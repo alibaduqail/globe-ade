@@ -1,5 +1,5 @@
 //! One foreground process group per thread. Only the Run panel starts commands.
-use async_channel::{Receiver, Sender, bounded};
+use async_channel::{Sender, bounded};
 use gpui::{prelude::*, *};
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 use std::{
@@ -7,6 +7,7 @@ use std::{
     os::unix::process::CommandExt,
     path::PathBuf,
     process::{Command, Stdio},
+    sync::{Arc, Mutex},
     thread,
     time::Duration,
 };
@@ -17,14 +18,36 @@ enum Update {
     Finished(String),
 }
 
+// Stop must signal a live group synchronously. The worker might be blocked
+// on output, or the application may exit before its next poll.
+#[derive(Default)]
+struct Control {
+    cancelled: bool,
+    pid: Option<Pid>,
+}
+
+#[derive(Clone, Default)]
+struct Stop(Arc<Mutex<Control>>);
+
+impl Stop {
+    fn cancel(&self) {
+        let mut control = self.0.lock().expect("run control");
+        control.cancelled = true;
+        if let Some(pid) = control.pid {
+            let _ = kill_process_group(pid, Signal::KILL);
+        }
+    }
+}
+
 fn execute(
     cwd: PathBuf,
     command: String,
     variables: Vec<(String, String)>,
     updates: Sender<Update>,
-    stop: Receiver<()>,
+    stop: Stop,
 ) -> io::Result<String> {
-    if stop.is_closed() {
+    let mut control = stop.0.lock().expect("run control");
+    if control.cancelled {
         return Ok("Stopped".into());
     }
     let (mut input, output) = io::pipe()?;
@@ -39,6 +62,8 @@ fn execute(
         .stderr(output)
         .spawn()?;
     let pid = Pid::from_child(&process);
+    control.pid = Some(pid);
+    drop(control);
     let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
     let mut buffer = [0; 8192];
     let mut drain = || -> io::Result<bool> {
@@ -56,11 +81,8 @@ fn execute(
         Ok(count > 0)
     };
     let outcome = loop {
-        if stop.is_closed() {
-            break Ok(true);
-        }
         match waitid(WaitId::Pid(pid), options) {
-            Ok(Some(_)) => break Ok(false),
+            Ok(Some(_)) => break Ok(()),
             Ok(None) => match drain() {
                 Ok(false) => thread::sleep(Duration::from_millis(20)),
                 Ok(true) => {}
@@ -71,14 +93,20 @@ fn execute(
     };
     // Keep the leader's PID reserved through group cleanup, including on normal exit.
     let _ = kill_process_group(pid, Signal::KILL);
+    let cancelled = {
+        let mut control = stop.0.lock().expect("run control");
+        control.pid = None;
+        control.cancelled
+    };
     let status = process.wait()?;
+    outcome?;
     // Drain buffered bytes without waiting for descendants holding an open descriptor.
     for _ in 0..128 {
         if !drain()? {
             break;
         }
     }
-    Ok(if outcome? {
+    Ok(if cancelled {
         "Stopped".into()
     } else if status.success() {
         "Succeeded".into()
@@ -91,12 +119,27 @@ fn execute(
 pub(crate) struct Runner {
     output: Vec<u8>,
     status: String,
-    stop: Option<Sender<()>>,
+    stop: Option<Stop>,
     scroll: ScrollHandle,
 }
 
+impl Drop for Runner {
+    fn drop(&mut self) {
+        if let Some(stop) = &self.stop {
+            stop.cancel();
+        }
+    }
+}
+
 impl Runner {
-    pub fn new(_: &mut Context<Self>) -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        cx.on_app_quit(|runner, _| {
+            if let Some(stop) = &runner.stop {
+                stop.cancel();
+            }
+            async {}
+        })
+        .detach();
         Self::default()
     }
 
@@ -117,8 +160,8 @@ impl Runner {
         }
         self.output.clear();
         self.status = "Running…".into();
-        let (cancel, stop) = bounded(1);
-        self.stop = Some(cancel);
+        let stop = Stop::default();
+        self.stop = Some(stop.clone());
         let (tx, rx) = bounded(32);
         thread::spawn(move || {
             let status = target
@@ -197,7 +240,7 @@ impl Render for Runner {
                                 .child("Stop")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(stop) = &this.stop {
-                                        stop.close();
+                                        stop.cancel();
                                         this.status = "Stopping…".into();
                                         cx.notify();
                                     }
@@ -224,12 +267,12 @@ impl Render for Runner {
 
 #[cfg(test)]
 mod tests {
-    use super::{Update, bounded, execute};
+    use super::{Runner, Stop, Update, bounded, execute};
     #[test]
     fn commands_use_thread_cwd_environment_and_both_streams() {
         let tmp = tempfile::tempdir().unwrap();
         let (tx, rx) = bounded(8);
-        let (_cancel, stop) = bounded(1);
+        let stop = Stop::default();
         let result = execute(
             tmp.path().into(),
             "printf %s \"$ANSWER\" > result; echo one; echo two >&2; exit 4".into(),
@@ -253,10 +296,11 @@ mod tests {
     fn stop_ends_the_process_group() {
         let tmp = tempfile::tempdir().unwrap();
         let (tx, _rx) = bounded(8);
-        let (cancel, stop) = bounded(1);
+        let stop = Stop::default();
+        let cancel = stop.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(80));
-            cancel.close();
+            cancel.cancel();
         });
         let before = std::time::Instant::now();
         assert_eq!(
@@ -271,5 +315,32 @@ mod tests {
             "Stopped"
         );
         assert!(before.elapsed().as_secs() < 5);
+    }
+
+    #[test]
+    fn dropping_a_runner_stops_a_shell_even_when_output_is_blocked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (tx, rx) = bounded(1);
+        let stop = Stop::default();
+        let mut runner = Runner::default();
+        runner.stop = Some(stop.clone());
+        let dir = tmp.path().to_owned();
+        let task = std::thread::spawn(move || {
+            execute(
+                dir,
+                "while true; do echo running; done".into(),
+                vec![],
+                tx,
+                stop,
+            )
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while rx.is_empty() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        drop(runner);
+        while rx.recv_blocking().is_ok() {}
+        assert_eq!(task.join().unwrap().unwrap(), "Stopped");
     }
 }

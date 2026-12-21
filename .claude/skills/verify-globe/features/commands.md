@@ -1,6 +1,6 @@
 # Space commands
 
-Open Run. Setup, Build and Launch each take a shell command. Run executes the visible draft using a noninteractive zsh login shell in the displayed thread folder. Output keeps the last 64 KiB. Use Terminal for interactive tools.
+Open Run. Setup, Build and Launch each take a shell command. Run executes the visible draft using a noninteractive login shell (zsh on macOS, bash on Linux) in the displayed thread folder. Output keeps the last 64 KiB. Use Terminal for interactive tools.
 
 Save shares the commands and environment overrides across this space's threads. Overrides use one literal KEY=VALUE per line and apply only to commands. Globe stores settings locally in plain text. Keep credentials out of these fields.
 

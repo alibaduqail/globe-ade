@@ -501,7 +501,11 @@ mod tests {
         let preview = cx.debug_bounds("explorer-preview").unwrap();
         assert!(preview.size.height > px(300.));
         assert!(preview.top() >= cx.debug_bounds("explorer-attach").unwrap().bottom());
-        cx.simulate_keystrokes("cmd-a x cmd-a cmd-c");
+        cx.simulate_keystrokes(if cfg!(target_os = "linux") {
+            "ctrl-a x ctrl-a ctrl-c"
+        } else {
+            "cmd-a x cmd-a cmd-c"
+        });
         assert_eq!(
             cx.read_from_clipboard().unwrap().text().as_deref(),
             Some("second")
@@ -525,7 +529,11 @@ mod tests {
         fs::write(root.join("large.txt"), "example text\n".repeat(12000)).unwrap();
         click(cx, "explorer-refresh");
         click(cx, "explorer-row-0");
-        cx.simulate_keystrokes("cmd-a cmd-c");
+        cx.simulate_keystrokes(if cfg!(target_os = "linux") {
+            "ctrl-a ctrl-c"
+        } else {
+            "cmd-a cmd-c"
+        });
         assert!(
             cx.read_from_clipboard()
                 .unwrap()

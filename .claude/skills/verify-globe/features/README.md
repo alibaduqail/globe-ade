@@ -14,3 +14,4 @@ One file per thing a user can see or do. Add a file when a feature lands, and ke
 | Terminal | [terminal.md](terminal.md) |
 | Space commands | [commands.md](commands.md) |
 | File explorer | [files.md](files.md) |
+| Composer | [composer.md](composer.md) |

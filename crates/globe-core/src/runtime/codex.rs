@@ -52,12 +52,15 @@ pub(super) async fn exchange(
                 if stop.lock().expect("stop deadline").is_some() {
                     return Err(Error::other("Stopped before sending the prompt."));
                 }
-                let params = json!({
+                let mut params = json!({
                     "threadId": thread.id, "cwd": thread.cwd, "model": thread.model,
                     "approvalPolicy": "on-request", "approvalsReviewer": "user",
                     "sandboxPolicy": { "type":"workspaceWrite", "networkAccess":false },
                     "input":[{"type":"text","text":text}]
                 });
+                if let Some(effort) = &launch.effort {
+                    params["effort"] = json!(effort);
+                }
                 server
                     .write(json!({"id":serial,"method":"turn/start","params":params}))
                     .await?;

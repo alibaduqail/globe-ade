@@ -91,6 +91,7 @@ impl Chat {
     }
 
     fn checkout_error(&mut self, message: String, cx: &mut Context<Self>) {
+        self.pause_queue();
         self.error = Some(message);
         cx.emit(Changed);
         cx.notify();

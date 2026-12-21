@@ -318,4 +318,5 @@ fn release_over_replacement(
     assert!(view.debug_bounds("request").is_some());
 }
 
+mod composer;
 mod worktrees;

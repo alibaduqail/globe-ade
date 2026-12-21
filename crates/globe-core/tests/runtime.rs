@@ -10,7 +10,7 @@ use async_io::{Timer, block_on};
 use common::{Line, recording, replay, transcript};
 use futures_lite::future::FutureExt;
 use globe_core::claude;
-use globe_core::runtime::{Update, start};
+use globe_core::runtime::{Update, start, start_claude_with_effort};
 use globe_core::session::{Command, Diagnostics, Event, Outcome, Session};
 use rustix::process::{Pid, test_kill_process};
 use tempfile::tempdir;
@@ -89,8 +89,29 @@ fn play(session: &mut Session, scenario: &str) {
             .any(|a| a == ["--permission-prompt-tool", "stdio"])
     );
     assert!(args.contains(&"--safe-mode") && args.contains(&"--strict-mcp-config"));
+    assert!(!args.contains(&"--effort"));
     let target = args.windows(2).find(|a| a[0] == "--resume").map(|a| a[1]);
     assert_eq!(target, resume.as_ref().map(|id| id.as_str()));
+}
+
+#[test]
+fn claude_receives_the_selected_effort() {
+    let dir = tempdir().expect("project");
+    let program = executable(dir.path(), "printf '%s\\n' \"$@\" > args");
+    let (_runtime, updates) = start_claude_with_effort(
+        program,
+        dir.path().into(),
+        &Session::new(),
+        None,
+        Some("opus".into()),
+        Some("xhigh".into()),
+    );
+    assert_eq!(event(&updates), Event::ProcessStarted);
+    assert_eq!(event(&updates), Event::ProcessExited { code: Some(0) });
+    let args = fs::read_to_string(dir.path().join("args")).expect("read CLI arguments");
+    let args: Vec<_> = args.lines().collect();
+    assert!(args.windows(2).any(|a| a == ["--model", "opus"]));
+    assert!(args.windows(2).any(|a| a == ["--effort", "xhigh"]));
 }
 
 #[test]

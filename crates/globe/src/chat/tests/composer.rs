@@ -1,0 +1,136 @@
+use super::{Record, Worker, click, open, wait};
+use gpui::{TestAppContext, px, size};
+use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+
+#[gpui::test]
+fn mentions_text_attachments_and_effort_stay_in_the_draft(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let tmp = tempfile::tempdir().unwrap();
+    let worker = Worker::start(tmp.path().join("support"));
+    let path = tmp.path().join("notes here.md");
+    fs::write(&path, "remember this").unwrap();
+    let (chat, w) = open(cx, Record::new(tmp.path().into()), &worker);
+    w.simulate_resize(size(px(448.), px(484.)));
+    w.simulate_input("Check @not");
+    w.run_until_parked();
+    assert!(w.debug_bounds("mention-0").is_some());
+    w.simulate_keystrokes("enter");
+    chat.read_with(w, |c, cx| {
+        assert_eq!(
+            c.draft.read(cx).value().as_ref(),
+            r#"Check @"notes here.md" "#
+        )
+    });
+    click(w, "attach");
+    w.simulate_path_prompt_response(|opts| {
+        assert!(opts.files && opts.multiple && !opts.directories);
+        Some(vec![path])
+    });
+    w.run_until_parked();
+    click(w, "effort");
+    click(w, "effort-high");
+    chat.read_with(w, |c, cx| {
+        assert!(c.draft.read(cx).value().contains("remember this"));
+        assert_eq!(c.effort.as_deref(), Some("high"));
+        assert!(c.record.session.turns().is_empty());
+    });
+    assert!(w.debug_bounds("send").unwrap().right() <= px(448.));
+}
+
+fn program(dir: &Path) -> std::path::PathBuf {
+    let path = dir.join("replay");
+    let mut script = String::from(
+        "#!/bin/sh\nset -eu\nwhile IFS= read -r line; do\nprintf '%s\\n' \"$line\" >> prompts\nwhile ! test -f release; do sleep 0.02; done\n",
+    );
+    for line in include_str!("../../../../../fixtures/claude-code/text.jsonl").lines() {
+        let step: serde_json::Value = serde_json::from_str(line).unwrap();
+        if step["dir"] == "out" {
+            script.push_str(&format!(
+                "printf '%s\\n' '{}'\n",
+                step["msg"].to_string().replace('\'', "'\\''")
+            ));
+        }
+    }
+    script.push_str("done\n");
+    fs::write(&path, script).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    path
+}
+
+#[gpui::test]
+fn queued_turns_wait_for_success_and_keep_the_new_draft(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    for pause in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let worker = Worker::start(tmp.path().join("support"));
+        let (chat, w) = open(cx, Record::new(tmp.path().into()), &worker);
+        chat.update(w, |c, _| c.executable = Some(program(tmp.path())));
+        w.simulate_input("first");
+        click(w, "send");
+        wait(&chat, w, |c| c.can_queue() || !c.busy());
+        w.simulate_input("second");
+        click(w, "queue");
+        assert!(w.debug_bounds("queue-bar").is_some());
+        if pause {
+            click(w, "effort");
+            click(w, "effort-low");
+        } else {
+            w.simulate_input("third");
+            w.simulate_keystrokes("enter");
+        }
+        w.simulate_input("unsent");
+        fs::write(tmp.path().join("release"), "").unwrap();
+        wait(&chat, w, |c| !c.busy());
+        let lines = fs::read_to_string(tmp.path().join("prompts")).unwrap();
+        chat.read_with(w, |c, cx| {
+            assert_eq!(c.draft.read(cx).value().as_ref(), "unsent")
+        });
+        if pause {
+            assert_eq!(lines.lines().count(), 1);
+            click(w, "queue-edit");
+            chat.read_with(w, |c, cx| {
+                assert!(c.draft.read(cx).value().contains("second"))
+            });
+        } else {
+            assert_eq!(lines.lines().count(), 3);
+            assert!(lines.lines().nth(1).unwrap().contains("second"));
+            assert!(lines.lines().nth(2).unwrap().contains("third"));
+        }
+        assert!(w.debug_bounds("queue-bar").is_none());
+        chat.update(w, |c, _| c.shutdown());
+    }
+}
+
+#[gpui::test]
+fn failed_turn_leaves_followup_for_review(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let tmp = tempfile::tempdir().unwrap();
+    let worker = Worker::start(tmp.path().join("support"));
+    let (chat, w) = open(cx, Record::new(tmp.path().into()), &worker);
+    let script = program(tmp.path());
+    let source = fs::read_to_string(&script)
+        .unwrap()
+        .replace("sleep 0.02; done", "sleep 0.02; done\nexit 5");
+    fs::write(&script, source).unwrap();
+    chat.update(w, |c, _| c.executable = Some(script));
+    w.simulate_input("first");
+    click(w, "send");
+    wait(&chat, w, |c| c.can_queue() || !c.busy());
+    w.simulate_input("follow-up");
+    click(w, "queue");
+    fs::write(tmp.path().join("release"), "").unwrap();
+    wait(&chat, w, |c| c.agent.is_none());
+    assert!(w.debug_bounds("queue-resume").is_some());
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("prompts"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    click(w, "queue-remove");
+    assert!(w.debug_bounds("queue-bar").is_none());
+}

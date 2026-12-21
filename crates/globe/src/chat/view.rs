@@ -171,7 +171,7 @@ impl Chat {
                 .font_weight(FontWeight::SEMIBOLD)
                 .on_click(cx.listener(|this, _, w, cx| this.submit(w, cx)))
         };
-        div()
+        let root = div()
             .debug_selector(|| "composer".into())
             .flex()
             .flex_col()
@@ -183,6 +183,9 @@ impl Chat {
             .px(px(14.))
             .py(px(12.))
             .gap(px(9.))
+            .children(self.queue_bar(cx))
+            .children(self.effort_bar(cx));
+        self.with_mentions(root, cx)
             .child(
                 Textarea::new(&self.draft)
                     .appearance(false)
@@ -195,16 +198,43 @@ impl Chat {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(9.))
+                    .gap(px(5.))
                     .text_size(px(12.))
                     .child(self.selector(cx))
-                    .when(busy, |s| s.child(div().text_color(rgb(color)).child(state)))
-                    .child(div().flex_1())
-                    .when(window.viewport_size().width > px(820.) && !busy, |s| {
+                    .child(self.effort_button(cx))
+                    .child(
+                        button("attach", "Attach text")
+                            .px(px(7.))
+                            .text_size(px(12.))
+                            .on_click(cx.listener(|this, _, w, cx| this.attach_text(w, cx))),
+                    )
+                    .when(busy, |s| {
                         s.child(
                             div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(rgb(color))
+                                .child(state),
+                        )
+                    })
+                    .when(
+                        self.can_queue() && !self.draft.read(cx).value().trim().is_empty(),
+                        |s| {
+                            s.child(
+                                button("queue", "Queue")
+                                    .px(px(7.))
+                                    .on_click(cx.listener(|this, _, w, cx| this.enqueue(w, cx))),
+                            )
+                        },
+                    )
+                    .child(div().flex_1())
+                    .when(window.viewport_size().width > px(1100.) && !busy, |s| {
+                        s.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
                                 .text_color(rgb(0xaaa7b7))
-                                .child("Shift + Enter for a new line"),
+                                .child("@ files · Shift + Enter for a new line"),
                         )
                     })
                     .child(action),

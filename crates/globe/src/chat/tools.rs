@@ -13,6 +13,7 @@ pub(crate) enum Tool {
 pub(super) enum Intent {
     Prompt(String),
     Open(Tool),
+    File(PathBuf),
 }
 
 #[derive(Default)]
@@ -57,6 +58,12 @@ impl Chat {
         let foreground = previous.as_ref() == Some(&self.draft_focus(cx));
         match intent {
             Intent::Prompt(text) => return self.submit_in(cwd, text, window, cx),
+            Intent::File(path) => {
+                self.ready(cwd, Intent::Open(Tool::Files), window, cx);
+                if let Some(view) = &self.tools.files {
+                    view.update(cx, |view, cx| view.open(path, cx));
+                }
+            }
             Intent::Open(Tool::Files) => {
                 if self.tools.files.is_none() {
                     let files = cx.new(|cx| crate::explorer::Explorer::new(cwd, window, cx));
@@ -134,12 +141,26 @@ impl Chat {
         cx.notify();
     }
 
+    pub(crate) fn can_open_tool(&self) -> bool {
+        self.checkout.preparing.is_none()
+            && !self.archived()
+            && matches!(self.checkout.page, Page::Chat)
+            && self.rename.is_none()
+    }
+
+    pub(crate) fn open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_open_tool() {
+            return;
+        }
+        self.picker = None;
+        self.tools.active = None;
+        self.focus(window, cx);
+        self.error = None;
+        self.in_workspace(Intent::File(path), window, cx);
+    }
+
     pub(crate) fn open_tool(&mut self, tool: Tool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.checkout.preparing.is_some()
-            || self.archived()
-            || !matches!(self.checkout.page, Page::Chat)
-            || self.rename.is_some()
-        {
+        if !self.can_open_tool() {
             return;
         }
         if self.tools.active == Some(tool) {

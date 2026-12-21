@@ -21,6 +21,7 @@ use subscriptions::Subscriptions;
 actions!(
     globe,
     [
+        OpenCommands,
         OpenSettings,
         ToggleSidebar,
         ToggleTerminal,
@@ -34,6 +35,7 @@ actions!(
 
 pub(crate) fn register_menu(cx: &mut App) {
     cx.bind_keys([
+        KeyBinding::new("cmd-k", OpenCommands, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("ctrl-`", ToggleTerminal, None),
         KeyBinding::new("cmd-s", ToggleSidebar, None),
@@ -45,6 +47,7 @@ pub(crate) fn register_menu(cx: &mut App) {
     ]);
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.set_menus([Menu::new("globe").items([
+        MenuItem::action("Command bar…", OpenCommands),
         MenuItem::action("New thread", NewThread),
         MenuItem::action("Toggle terminal", ToggleTerminal),
         MenuItem::action("Toggle sidebar", ToggleSidebar),
@@ -115,6 +118,7 @@ pub struct Shell {
     watcher: Option<(PathBuf, Task<()>)>,
     grain: Arc<RenderImage>,
     panel: Option<Panel>,
+    commands: Option<commands::Commands>,
     profile: Option<profile::Editor>,
     dial: dial::Dial,
     focus: FocusHandle,
@@ -162,6 +166,7 @@ impl Shell {
             watcher: None,
             grain: theme::dither(),
             panel: None,
+            commands: None,
             profile: None,
             dial: dial::Dial::new(cx),
             focus: cx.focus_handle(),
@@ -353,6 +358,10 @@ impl Shell {
     }
 
     fn add(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.choose_folder(window, cx);
+    }
+
+    fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let result = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -389,6 +398,9 @@ impl Shell {
     }
 
     fn on_swipe(&mut self, e: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.commands.is_some() {
+            return;
+        }
         if self.sidebar_drag_offset.is_some() {
             cx.stop_propagation();
             return;
@@ -750,7 +762,10 @@ impl Render for Shell {
             .font_family(".SystemUIFont")
             .text_color(rgb(0xf2f2f4))
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &OpenSettings, w, cx| this.open_settings(w, cx)));
+            .on_action(cx.listener(|this, _: &OpenSettings, w, cx| {
+                this.commands = None;
+                this.open_settings(w, cx)
+            }));
         if let Some(panel) = self.panel {
             return root
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -767,41 +782,47 @@ impl Render for Shell {
                 .child(self.title_bar(width, cx))
                 .child(self.sidebar_handle(width, cx));
         }
-        root = root
-            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
-            .on_action(cx.listener(|this, _: &ToggleTerminal, w, cx| {
-                let chat = this.focused_chat(w, cx);
-                if this.spaces[this.active].page != Page::Chat {
-                    this.show(Page::Chat, w, cx);
-                }
-                chat.update(cx, |chat, cx| {
-                    chat.open_tool(crate::chat::Tool::Terminal, w, cx)
-                });
-            }))
-            .on_action(cx.listener(|this, _: &NewThread, w, cx| this.new_thread(w, cx)))
-            .on_action(cx.listener(|this, _: &EditSpace, w, cx| this.open_profile(w, cx)))
-            .on_action(cx.listener(|this, _: &NextSpace, w, cx| {
-                this.switch((this.active + 1) % this.spaces.len(), w, cx)
-            }))
-            .on_action(cx.listener(|this, _: &PreviousSpace, w, cx| {
-                this.switch(
-                    (this.active + this.spaces.len() - 1) % this.spaces.len(),
-                    w,
-                    cx,
-                )
-            }))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
-                let key = &event.keystroke;
-                if key.modifiers.platform
-                    && !key.modifiers.alt
-                    && !key.modifiers.shift
-                    && !key.modifiers.control
-                    && let Ok(number @ 1..=9) = key.key.parse::<usize>()
-                {
-                    this.switch(number - 1, w, cx);
-                    cx.stop_propagation();
-                }
-            }));
+        root = root.capture_action(cx.listener(|this, _: &OpenCommands, w, cx| {
+            cx.stop_propagation();
+            this.toggle_commands(w, cx);
+        }));
+        if self.commands.is_none() {
+            root = root
+                .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
+                .on_action(cx.listener(|this, _: &ToggleTerminal, w, cx| {
+                    let chat = this.focused_chat(w, cx);
+                    if this.spaces[this.active].page != Page::Chat {
+                        this.show(Page::Chat, w, cx);
+                    }
+                    chat.update(cx, |chat, cx| {
+                        chat.open_tool(crate::chat::Tool::Terminal, w, cx)
+                    });
+                }))
+                .on_action(cx.listener(|this, _: &NewThread, w, cx| this.new_thread(w, cx)))
+                .on_action(cx.listener(|this, _: &EditSpace, w, cx| this.open_profile(w, cx)))
+                .on_action(cx.listener(|this, _: &NextSpace, w, cx| {
+                    this.switch((this.active + 1) % this.spaces.len(), w, cx)
+                }))
+                .on_action(cx.listener(|this, _: &PreviousSpace, w, cx| {
+                    this.switch(
+                        (this.active + this.spaces.len() - 1) % this.spaces.len(),
+                        w,
+                        cx,
+                    )
+                }))
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
+                    let key = &event.keystroke;
+                    if key.modifiers.platform
+                        && !key.modifiers.alt
+                        && !key.modifiers.shift
+                        && !key.modifiers.control
+                        && let Ok(number @ 1..=9) = key.key.parse::<usize>()
+                    {
+                        this.switch(number - 1, w, cx);
+                        cx.stop_propagation();
+                    }
+                }));
+        }
         let listener = cx.listener(Self::on_swipe);
         root = root.child(
             canvas(
@@ -848,9 +869,11 @@ impl Render for Shell {
         .when(!collapsed && self.slide.is_none(), |s| {
             s.child(self.sidebar_handle(width, cx))
         })
+        .children(self.command_overlay(cx))
     }
 }
 
+mod commands;
 mod dial;
 mod profile;
 mod settings;

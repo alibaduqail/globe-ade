@@ -266,11 +266,12 @@ impl Chat {
         }
     }
 
-    fn open_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy() || self.archived() {
             return;
         }
         let Some(target) = self.target() else { return };
+        self.picker = None;
         let review = cx.new(|cx| Review::new(target, window, cx));
         cx.subscribe_in(&review, window, |this, _, _: &Closed, w, cx| {
             this.back_to_chat(w, cx)

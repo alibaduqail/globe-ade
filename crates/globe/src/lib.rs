@@ -15,6 +15,7 @@ mod index;
 mod live;
 mod model_picker;
 mod models;
+mod palette;
 mod review;
 mod runner;
 mod shell;

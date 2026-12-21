@@ -16,3 +16,4 @@ One file per thing a user can see or do. Add a file when a feature lands, and ke
 | File explorer | [files.md](files.md) |
 | Composer | [composer.md](composer.md) |
 | Split views | [split.md](split.md) |
+| Command bar | [commands-search.md](commands-search.md) |

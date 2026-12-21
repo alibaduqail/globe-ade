@@ -70,7 +70,3 @@ Agents can take some actions without asking. When an agent asks for permission, 
 Globe saves your chats on your computer without encrypting them. Each provider can send your messages and relevant project content to its online service.
 
 GitHub Actions builds an ad-hoc signed macOS app and a Linux x86-64 binary. Download them from the artifacts attached to a successful CI run. The Linux binary requires compatible system graphics libraries; the macOS app is not notarized.
-
----
-
-Created in [T3 Code](https://t3.codes/).

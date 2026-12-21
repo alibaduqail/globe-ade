@@ -109,7 +109,7 @@ pub(crate) fn catalog() -> Result<Vec<OptionRow>, String> {
         let _ = tx.send(discover(stdin, BufReader::new(stdout)));
     });
     let result = rx.recv_timeout(Duration::from_secs(10));
-    accounts::stop(&mut child);
+    let _ = globe_core::process::stop_group(&mut child);
     result
         .map_err(|_| "Model discovery timed out.")?
         .map_err(|_| "Couldn’t load Codex models. Check your CLI and sign-in.".into())

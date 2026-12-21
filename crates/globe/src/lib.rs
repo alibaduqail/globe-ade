@@ -3,6 +3,7 @@
 mod accounts;
 mod archive;
 mod chat;
+mod discovery;
 mod environment;
 mod example;
 mod explorer;
@@ -14,6 +15,7 @@ mod history;
 mod icon;
 mod index;
 mod live;
+mod migration;
 mod model_picker;
 mod models;
 mod palette;
@@ -53,7 +55,7 @@ pub fn run() {
                 titlebar: Some(TitlebarOptions {
                     title: Some("globe".into()),
                     appears_transparent: true,
-                    traffic_light_position: Some(point(px(15.), px(15.))),
+                    traffic_light_position: Some(point(px(10.), px(15.))),
                 }),
                 window_background: WindowBackgroundAppearance::Blurred,
                 ..Default::default()

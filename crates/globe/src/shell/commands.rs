@@ -148,16 +148,16 @@ impl Shell {
                 }
             }
             Some(Destination::Thread(thread)) => {
-                if let Some((i, j)) =
-                    self.spaces.iter().enumerate().find_map(|(i, s)| {
-                        s.threads.iter().position(|t| t == thread).map(|j| (i, j))
-                    })
+                if let Some(i) = self
+                    .spaces
+                    .iter()
+                    .position(|space| space.threads.contains(thread))
                 {
                     self.switch(i, w, cx);
                     if thread.read(cx).archived() {
                         self.spaces[i].show_archived = true;
                     }
-                    self.select_thread(j, w, cx);
+                    self.select_thread(thread.entity_id(), w, cx);
                 }
             }
             _ => {

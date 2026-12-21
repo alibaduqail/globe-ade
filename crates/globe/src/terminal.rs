@@ -49,7 +49,13 @@ impl TerminalPane {
             std::env::var("SHELL")
                 .ok()
                 .filter(|shell| Path::new(shell).is_absolute())
-                .unwrap_or_else(|| "/bin/zsh".into())
+                .unwrap_or_else(|| {
+                    if cfg!(target_os = "linux") {
+                        "/bin/bash".into()
+                    } else {
+                        "/bin/zsh".into()
+                    }
+                })
         };
         let options = TerminalOptions::new(&shell, &cwd, style());
         let terminal = Terminal::spawn(options, cx).map_err(|error| error.to_string());

@@ -93,7 +93,11 @@ impl Drop for Worker {
 
 impl Archive {
     pub fn worktree_root(&self, record: &Record) -> PathBuf {
-        self.worktrees.join(&record.id)
+        record
+            .origin
+            .as_ref()
+            .and_then(|o| o.linked_root.clone())
+            .unwrap_or_else(|| self.worktrees.join(&record.id))
     }
 
     pub fn create(

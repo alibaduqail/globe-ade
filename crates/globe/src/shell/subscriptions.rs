@@ -1,4 +1,4 @@
-//! Provider sessions belong to the Mac, not to a project or its settings file.
+//! Provider sign-ins belong to the computer, not to a project or its settings file.
 use super::settings::button;
 use crate::accounts::{Provider, Status};
 use gpui::{prelude::*, *};
@@ -244,8 +244,8 @@ impl Drop for Subscriptions {
 
 impl Render for Subscriptions {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let description = "Globe checks the sign-ins used by the command-line tools on this Mac. They apply across all spaces.";
-        let note = "Each tool manages its own credentials. Globe doesn’t save tokens or API keys. Live agent sessions are still in development.";
+        let description = "Sign in with Claude or ChatGPT for all your spaces. Globe checks for existing CLI sign-ins on this computer.";
+        let note = "Each tool manages its own credentials. Globe doesn’t save tokens or API keys.";
         let sources = [
             (Provider::Claude, &self.claude),
             (Provider::Codex, &self.codex),

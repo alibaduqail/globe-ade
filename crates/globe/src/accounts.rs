@@ -16,7 +16,7 @@ const LOGIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const OUTPUT_LIMIT: usize = 64 * 1024;
 const CHILD_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) enum Provider {
     #[default]
     Claude,
@@ -93,7 +93,7 @@ impl Provider {
             Self::Claude => "claude",
             Self::Codex => "codex",
         };
-        ["/opt/homebrew/bin", "/usr/local/bin"]
+        ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
             .into_iter()
             .map(PathBuf::from)
             .chain(dirs::home_dir().map(|home| home.join(".local/bin")))

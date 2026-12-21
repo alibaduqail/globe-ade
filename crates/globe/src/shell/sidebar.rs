@@ -1,37 +1,49 @@
 use super::{EXAMPLE, Page, Shell, Theme, fit_sidebar};
 use gpui::{prelude::*, *};
 
+#[cfg(target_os = "linux")]
+const PRIMARY_KEY: &str = "Ctrl+";
+#[cfg(not(target_os = "linux"))]
+const PRIMARY_KEY: &str = "⌘";
+
 impl Shell {
     pub(super) fn title_bar(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
         let theme = self.spaces[self.active].project.theme;
         let ink = rgb(theme.top.colors().1)
             .blend(rgb(theme.bottom.colors().1).opacity(0.2))
             .blend(rgba(0xffffff40));
-        // Leave room for the macOS window buttons at the narrowest sidebar widths.
-        let scale = (f32::from(width - px(220.)) / 24.).clamp(0., 1.);
         let brand = div()
             .debug_selector(|| "globe-brand".into())
             .flex()
             .items_center()
-            .gap(px(4. + 2. * scale))
-            .text_size(px(13. + 5. * scale))
+            .gap(px(5.))
+            .text_size(px(15.))
+            .line_height(px(24.))
             .font_weight(FontWeight::BOLD)
             .text_color(ink)
             .child(
                 svg()
+                    .debug_selector(|| "globe-symbol".into())
                     .data(include_bytes!("../../../../assets/globe-mark.svg"))
-                    .size(px(16. + 6. * scale))
+                    .size(px(18.))
                     .text_color(ink),
             )
-            .child("globe");
+            .child(
+                div()
+                    .debug_selector(|| "globe-wordmark".into())
+                    .relative()
+                    .bottom(px(1.))
+                    .child("globe"),
+            );
         let bar = div()
             .absolute()
             .top_0()
             .left_0()
             .w(width)
             .h(super::SIDEBAR_TOP)
-            .pr(px(8. + 4. * scale))
+            .pr(px(16.))
             .flex()
+            .gap(px(10.))
             .items_center()
             .justify_end()
             .child(
@@ -63,7 +75,8 @@ impl Shell {
                 .role(Role::Button)
                 .aria_label(label)
                 .tooltip(move |_, cx| cx.new(|_| SpaceTip(tip.into())).into())
-                .size(px(28.))
+                .w(px(24.))
+                .h(px(28.))
                 .flex_shrink_0()
                 .flex()
                 .items_center()
@@ -75,15 +88,37 @@ impl Shell {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         };
         let (label, tip) = if self.sidebar_collapsed {
-            ("Show sidebar", "Show sidebar  ⌘S")
+            (
+                "Show sidebar",
+                if cfg!(target_os = "linux") {
+                    "Show sidebar  Ctrl+S"
+                } else {
+                    "Show sidebar  ⌘S"
+                },
+            )
         } else {
-            ("Hide sidebar", "Hide sidebar  ⌘S")
+            (
+                "Hide sidebar",
+                if cfg!(target_os = "linux") {
+                    "Hide sidebar  Ctrl+S"
+                } else {
+                    "Hide sidebar  ⌘S"
+                },
+            )
         };
         bar.child(
-            control("settings", "Settings", "Settings  ⌘,")
-                .text_size(px(19.))
-                .child("⚙")
-                .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
+            control(
+                "settings",
+                "Settings",
+                if cfg!(target_os = "linux") {
+                    "Settings  Ctrl+,"
+                } else {
+                    "Settings  ⌘,"
+                },
+            )
+            .text_size(px(19.))
+            .child(div().relative().bottom(px(1.)).child("⚙"))
+            .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
         )
         .child(
             control("toggle-sidebar", label, tip)
@@ -213,7 +248,7 @@ impl Shell {
                 if selected {
                     tip.push_str(" · Edit profile");
                 } else if i < 9 {
-                    tip.push_str(&format!("  ⌘{}", i + 1));
+                    tip.push_str(&format!("  {PRIMARY_KEY}{}", i + 1));
                 }
                 let tip = SharedString::from(tip);
                 div()
@@ -319,8 +354,17 @@ impl Shell {
                             .role(Role::Button)
                             .aria_label(format!("Edit {} space profile", space.project.name()))
                             .tooltip(|_, cx| {
-                                cx.new(|_| SpaceTip("Edit space profile  ⇧⌘,".into()))
-                                    .into()
+                                cx.new(|_| {
+                                    SpaceTip(
+                                        if cfg!(target_os = "linux") {
+                                            "Edit space profile  Ctrl+Shift+,"
+                                        } else {
+                                            "Edit space profile  ⇧⌘,"
+                                        }
+                                        .into(),
+                                    )
+                                })
+                                .into()
                             })
                             .flex_1()
                             .min_w_0()
@@ -413,12 +457,13 @@ impl Shell {
                             .child(div().text_size(px(18.)).child("+"))
                             .child("New thread")
                             .child(div().flex_1())
-                            .child(
-                                div()
-                                    .text_color(rgba(0xffffffad))
-                                    .text_size(px(12.))
-                                    .child("⌘N"),
-                            ),
+                            .child(div().text_color(rgba(0xffffffad)).text_size(px(12.)).child(
+                                if cfg!(target_os = "linux") {
+                                    "Ctrl+N"
+                                } else {
+                                    "⌘N"
+                                },
+                            )),
                     )
                     .child(
                         div()
@@ -435,7 +480,11 @@ impl Shell {
                             .justify_center()
                             .w(px(40.))
                             .text_size(px(12.))
-                            .child("⌘K")
+                            .child(if cfg!(target_os = "linux") {
+                                "Ctrl+K"
+                            } else {
+                                "⌘K"
+                            })
                             .on_click(cx.listener(|this, _, w, cx| this.toggle_commands(w, cx))),
                     ),
             )

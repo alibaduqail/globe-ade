@@ -61,8 +61,15 @@ impl Chat {
             let path = self.working_directory();
             bar.child(title.child(tree.branch.clone()))
                 .child(
-                    button("show-worktree", "Finder")
-                        .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                    button(
+                        "show-worktree",
+                        if cfg!(target_os = "linux") {
+                            "Show folder"
+                        } else {
+                            "Finder"
+                        },
+                    )
+                    .on_click(move |_, _, cx| cx.reveal_path(&path)),
                 )
                 .when(can_edit, |bar| {
                     bar.child(
@@ -72,7 +79,7 @@ impl Chat {
                             .on_click(cx.listener(|this, _, w, cx| this.open_review(w, cx))),
                     )
                 })
-        } else if self.record.session.turns().is_empty() {
+        } else if self.needs_worktree() {
             bar.child("New worktree")
                 .child(title.child(self.default_branch()))
                 .when(can_edit, |bar| {
@@ -82,8 +89,16 @@ impl Chat {
                     )
                 })
         } else {
+            let branch = self
+                .record
+                .origin
+                .as_ref()
+                .and_then(|o| o.branch.as_deref());
             bar.child(title.child("Original folder · Shared files"))
-                .child("New threads are isolated")
+                .child(branch.map_or_else(
+                    || "New threads are isolated".to_owned(),
+                    |name| format!("Imported from {name}"),
+                ))
         })
     }
 

@@ -471,7 +471,7 @@ impl Chat {
                 index,
                 Source {
                     model: model.clone(),
-                    session: session.clone(),
+                    session: Some(session.clone()),
                     resolved: resolved.clone(),
                 },
             );

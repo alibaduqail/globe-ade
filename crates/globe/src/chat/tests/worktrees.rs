@@ -151,7 +151,11 @@ fn setup_selects_a_base_and_review_round_trips_to_the_draft(cx: &mut TestAppCont
     w.run_until_parked();
     click(w, "git-base-1");
     click(w, "git-branch-name");
-    w.simulate_keystrokes("cmd-a");
+    w.simulate_keystrokes(if cfg!(target_os = "linux") {
+        "ctrl-a"
+    } else {
+        "cmd-a"
+    });
     w.simulate_input("feature/small");
     click(w, "git-create");
     wait(&chat, w, |chat| !chat.busy());
@@ -468,4 +472,79 @@ fn terminal_retry_and_restart_run_an_interactive_shell_in_a_non_git_project(
         );
         assert_eq!(fs::read_to_string(cwd.join(name)).unwrap(), "ready");
     }
+}
+
+#[gpui::test]
+fn imported_chat_resumes_in_a_verified_worktree_or_offers_an_editable_handoff(
+    cx: &mut TestAppContext,
+) {
+    use crate::history::{Origin, Source};
+    use globe_core::session::SessionId;
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let temp = tempfile::tempdir().unwrap();
+    let root = project(temp.path());
+    let linked = root.parent().unwrap().join("external");
+    git(
+        &root,
+        &["worktree", "add", linked.to_str().unwrap(), "alternative"],
+    );
+    let target = globe_core::git::linked_target(&root, &linked, Some("alternative")).unwrap();
+    assert!(globe_core::git::linked_target(&root, &linked, Some("wrong")).is_err());
+    let storage = temp.path().join("storage");
+    let worker = Worker::start(storage);
+    let mut record = Record::new(root);
+    record.origin = Some(Origin {
+        t3: true,
+        native_ids: vec![],
+        updated_ms: 100,
+        turns: 1,
+        linked_root: Some(linked.clone()),
+        branch: Some("alternative".into()),
+    });
+    record.worktree = Some(target.tree);
+    record
+        .session
+        .import_exchange("Previous question".into(), "Previous answer".into());
+    let id = "00000000-1111-4222-8333-444444444444";
+    record.sources.insert(
+        0,
+        Source {
+            model: Default::default(),
+            session: Some(SessionId::new(id)),
+            resolved: "sonnet".into(),
+        },
+    );
+    let claude = agent(temp.path());
+    let replay = fs::read_to_string(&claude).unwrap();
+    fs::write(
+        &claude,
+        replay.replace("set -eu", "set -eu\nprintf '%s\\n' \"$@\" > args"),
+    )
+    .unwrap();
+    let (chat, w) = open(cx, record.clone(), &worker);
+    chat.update(w, |chat, _| chat.executable = Some(claude));
+    assert!(w.debug_bounds("fresh-session").is_some());
+    w.simulate_input("Continue");
+    click(w, "send");
+    wait(&chat, w, |chat| !chat.busy() && chat.agent.is_none());
+    assert!(
+        fs::read_to_string(linked.join("args"))
+            .unwrap()
+            .contains(&format!("--resume\n{id}\n"))
+    );
+    assert!(
+        !fs::read_to_string(linked.join("module"))
+            .unwrap()
+            .contains("Previous question")
+    );
+    let (other, w) = open(cx, record, &worker);
+    click(w, "fresh-session");
+    click(w, "handoff");
+    other.read_with(w, |chat, cx| {
+        assert!(chat.record.resume(chat.model()).is_none());
+        let draft = chat.draft.read(cx).value();
+        assert!(draft.contains("Previous question") && draft.contains("Previous answer"));
+        assert!(!chat.busy());
+    });
 }

@@ -170,7 +170,7 @@ impl Chat {
         let Some((&index, source)) = self.record.sources.last_key_value() else {
             return;
         };
-        if self.busy() || source.model.same_provider(self.model()) {
+        if self.busy() || (source.session.is_some() && source.model.same_provider(self.model())) {
             return;
         }
         let Some(last) = self.record.session.turns().get(index) else {
@@ -204,9 +204,46 @@ impl Chat {
     }
 
     pub(super) fn handoff_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let (_, last) = self.record.sources.last_key_value()?;
-        if self.busy() || last.model.same_provider(self.model()) {
+        let (&index, last) = self.record.sources.last_key_value()?;
+        if self.busy() {
             return None;
+        }
+        if last.session.is_some() && last.model.same_provider(self.model()) {
+            let origin = self.record.origin.as_ref()?;
+            if index >= origin.turns {
+                return None;
+            }
+            return Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(12.))
+                    .text_color(rgb(0xc6badf))
+                    .flex_shrink_0()
+                    .child(div().min_w_0().flex_1().child(format!(
+                        "Send to resume the original {} chat",
+                        last.model.provider.name()
+                    )))
+                    .child(button("fresh-session", "Start fresh").on_click(cx.listener(
+                        move |this, _, w, cx| {
+                            if this.busy()
+                                || this.record.sources.last_key_value().map(|(i, _)| *i)
+                                    != Some(index)
+                            {
+                                return;
+                            }
+                            if let Some(source) = this.record.sources.get_mut(&index) {
+                                source.session = None;
+                            }
+                            this.agent = None;
+                            this.error = None;
+                            this.save(cx);
+                            this.focus(w, cx);
+                            cx.notify();
+                        },
+                    ))),
+            );
         }
         Some(
             div()
@@ -217,10 +254,12 @@ impl Chat {
                 .text_size(px(12.))
                 .text_color(rgb(0xc6badf))
                 .flex_shrink_0()
-                .child(div().min_w_0().flex_1().child(format!(
-                    "Fresh {} session · Same files",
-                    self.model().provider.name()
-                )))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .child(format!("Fresh {} session", self.model().provider.name())),
+                )
                 .child(
                     button("handoff", "Insert last exchange")
                         .on_click(cx.listener(|this, _, w, cx| this.handoff(w, cx))),

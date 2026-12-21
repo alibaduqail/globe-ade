@@ -8,7 +8,7 @@ pub mod github;
 mod worktree;
 
 pub use changes::{changes, commit, diff, discard, push, stage, unstage};
-pub use worktree::{checkout_root, create, discover, merge, validate};
+pub use worktree::{checkout_root, create, discover, linked_target, merge, validate};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Repository {

@@ -51,16 +51,20 @@ fn execute(
         return Ok("Stopped".into());
     }
     let (mut input, output) = io::pipe()?;
-    let mut process = Command::new("/bin/zsh")
-        .args(["-lc", &command])
-        .current_dir(&cwd)
-        .env("PWD", &cwd)
-        .envs(variables)
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(output.try_clone()?)
-        .stderr(output)
-        .spawn()?;
+    let mut process = Command::new(if cfg!(target_os = "linux") {
+        "/bin/bash"
+    } else {
+        "/bin/zsh"
+    })
+    .args(["-lc", &command])
+    .current_dir(&cwd)
+    .env("PWD", &cwd)
+    .envs(variables)
+    .process_group(0)
+    .stdin(Stdio::null())
+    .stdout(output.try_clone()?)
+    .stderr(output)
+    .spawn()?;
     let pid = Pid::from_child(&process);
     control.pid = Some(pid);
     drop(control);

@@ -373,7 +373,8 @@ impl Transcript {
     fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
         let page = self.height() * 0.9;
-        match (key.modifiers.platform, key.key.as_str()) {
+        let primary = key.modifiers.platform || cfg!(target_os = "linux") && key.modifiers.control;
+        match (primary, key.key.as_str()) {
             (true, "c") => {
                 let text = self.selected_text();
                 if !text.is_empty() {

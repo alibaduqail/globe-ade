@@ -4,9 +4,10 @@ The window has a tinted, translucent sidebar beside a rounded dark content card.
 
 ## Sub-features
 
-- The sidebar keeps a fixed width of 264 points.
-- The card takes all remaining width and keeps an 8 point inset from the top, right and bottom edges.
-- The title bar is transparent, with the traffic lights over the sidebar.
+- Drag the sidebar's right edge to resize it. It starts at 264 points and fits between 220 and 480 points. The card keeps at least 448 points of width.
+- Click the sidebar button beside the gear or press **⌘S** to hide or show the sidebar. Globe remembers both visibility and width across launches.
+- With the sidebar hidden, the card fills the window below the 44-point title bar. **Settings** still opens with its navigation visible.
+- The striped icon and **globe** stay centered over the sidebar as you resize it. Both follow the active space's theme. The Dock icon keeps its own palette.
 - Double-click the title bar to zoom the window. Double-click again to restore its size.
 
 ## How to get to it (user POV)
@@ -15,8 +16,9 @@ Start the app. It is the first thing shown.
 
 ## Driving it with headless tests and screenshots
 
-- Selectors: `sidebar`, `card`.
-- Layout: `cargo test the_card_takes_the_width_the_sidebar_leaves` checks both at 720 and 1,320 points wide.
+- Use the selectors `sidebar`, `sidebar-handle`, `toggle-sidebar`, `globe-brand`, `settings` and `card`.
+- Run `cargo test --locked -p globe --lib sidebar` to check resizing, collapse, focus and Settings access.
+- Switch between spaces with different colors while the sidebar is hidden. Check the title bar tint, then press **⌘S** to restore the previous width.
 - Run `scripts/screenshot.sh "$PWD/.verify/globe/window-frame.png"` and check the gradient sidebar, rounded card and composer.
 - Run `cargo test single_clicks_and_navigation_do_not_zoom_the_window` to check navigation. Test zoom and restore in the native window. GPUI's headless window cannot zoom.
 

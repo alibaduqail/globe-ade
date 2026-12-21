@@ -5,7 +5,8 @@ One file per thing a user can see or do. Add a file when a feature lands, and ke
 | Feature | File |
 |---|---|
 | Window frame | [window-frame.md](window-frame.md) |
-| Claude Code threads | [threads.md](threads.md) |
+| Agent threads | [threads.md](threads.md) |
+| Space profiles and model selection | [profiles.md](profiles.md) |
 | Git worktrees and change review | [git.md](git.md) |
 | Transcript and Flow scrolling | [transcript.md](transcript.md) |
 | Project spaces and graph | [spaces.md](spaces.md) |

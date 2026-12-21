@@ -1,6 +1,6 @@
-# Claude Code threads
+# Agent threads
 
-Open a project, choose **New thread** and check the project path. New Git threads use [separate worktrees](git.md). Sending a prompt uses the signed-in Claude account. Use a temporary project for live checks.
+Open a project, choose **New thread** and check the project path. New Git threads use [separate worktrees](git.md). Sending a prompt uses the [selected provider and model](profiles.md). Use a temporary project for live checks.
 
 ## Offline checks
 

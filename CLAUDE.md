@@ -73,6 +73,12 @@ Use the `verify-globe` skill in `.claude/skills/` to prove any change a user can
 
 Re-record with `scripts/record-claude-session.py fixtures/claude-code` after a CLI update, and read the diff.
 
+## Talking to Codex
+
+Globe drives [Codex app-server](https://developers.openai.com/codex/app-server/) over stdio. Check the installed CLI with `codex app-server generate-json-schema --out <temporary-directory>` when updating the adapter. Keep execution messages in `globe_core::runtime::codex` and model discovery in `models.rs`. Run `cargo test --locked -p globe-core --test codex` against the scripted app server.
+
+Space profiles supply defaults. The composer owns the selection for its chat. Only resume a provider session when the last turn belongs to that provider and backend. Changing providers keeps the worktree and local transcript. Earlier conversation text enters a new provider's prompt only through an explicit, editable handoff. [Profile checks](.claude/skills/verify-globe/features/profiles.md) cover this boundary.
+
 ## Code rules
 
 The [CI workflow](.github/workflows/ci.yml) runs the tests below with `cargo test --locked`. Rows marked for review still need human or agent judgment.

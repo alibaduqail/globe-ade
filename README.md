@@ -1,91 +1,63 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<img src="assets/icon.svg" align="right" width="72" height="72" alt="">
 
-# globe ADE
+# Globe
 
-An app for running and supervising coding agents. Native on macOS, written in Rust with [GPUI](https://github.com/zed-industries/gpui).
+Globe is a Mac app for working with Claude Code and Codex. Open a project folder and ask an agent to explain the code, fix a bug, or add a feature.
 
-New Git threads run in separate worktrees. Older conversations and folders without Git still use the original files. Check the folder and branch before sending a prompt.
+Each project has its own space with pinned chats, a default model and a map of how its files connect. Swipe sideways in the sidebar to switch projects while agents keep working.
 
-## Git worktrees
+![Globe showing three chats for a bakery website and a map of its files. In the open chat, Claude suggests a change to Saturday's closing time.](assets/globe-example.png)
 
-**New thread** proposes a branch based on the current commit. Send a prompt to create the worktree, or choose **Set up…** to name the branch and pick a different local base. Uncommitted edits stay in your original folder. A worktree separates edits but does not restrict what an agent can access.
+*In this sample chat, Claude shows how one edit would update the bakery's hours on two pages.*
 
-When the agent is idle, choose **Changes** to review diffs, stage files and commit. **Discard…** restores a tracked edit from the index. **Push…** publishes the thread branch to `origin`. **Merge…** brings the reviewed commit into the original checkout when both folders are clean and the base branch is checked out. Globe asks for confirmation before discarding, pushing or merging.
+## Try Globe on your Mac
 
-Use **Finder** to locate the checkout. Archiving preserves it under `~/Library/Application Support/Globe ADE/worktrees/`. The project graph follows the selected thread.
+Globe runs on Macs with Apple silicon. You can explore the file map and read the built-in example without signing in.
 
-## Claude Code threads
+<details>
+<summary>Build and open Globe</summary>
 
-1. Open a folder with **+ Project** and check **Settings → AI subscriptions** for Claude Code. Codex currently supports sign-in checks only.
-2. Choose **New thread** or press **⌘N**. **Enter** sends the prompt and **Shift+Enter** adds a line. Sending uses the local Claude CLI’s account and default model.
-3. Read the streamed reply or expand a tool to inspect its input and output. Scrolling up pauses automatic scrolling. **Latest** jumps back to the reply.
-4. When Claude asks for permission, review the input and choose **Allow once** or **Deny**. For a question, select the requested options and click **Answer**. Claude can run some tools without asking. **Stop** interrupts the turn and leaves any changes already made on disk.
-
-Switching threads or spaces leaves work running. The sidebar shows which threads need attention. Use **Rename** to change a title or **Archive** to move an idle thread out of the list. Open **Archived** and click **Restore** to continue it.
-
-Globe saves prompts, replies and tool details as private, unencrypted JSON files under `~/Library/Application Support/Globe ADE/threads/v1/`. These files can contain sensitive project data. Unsent drafts last only while the space stays open. Quitting Globe or removing a space stops its processes. Reopening the same folder loads the most recently saved unarchived thread. The next prompt resumes the session using Claude’s own history. If that history is missing, the saved transcript remains readable and you can start a new thread.
-
-Globe uses the CLI’s `--safe-mode` and `--strict-mcp-config` flags to disable plugins, hooks and MCP servers. It sends an interrupt on Stop and terminates an unresponsive process group after five seconds. A single CLI message must fit within 16 MiB. Links and images in agent replies are inactive, and Markdown formatting can break across very long blocks.
-
-## Project spaces
-
-Use **+ Project** to open one or more folders. Swipe horizontally, click the colored dots or use the arrows at the bottom of the sidebar to switch spaces. Vertical scrolling stays in the transcript. Each space keeps its own reading position and camera while Globe is running.
-
-Click **Project graph** to expand the globe. Slide two fingers anywhere over the graph to rotate it in any direction. Flick and lift to let it coast. Click to stop, or pause before lifting for a precise adjustment. Click-drag still works. Swipe over the sidebar to switch spaces while the graph is open. Reduce Motion keeps rotation direct and disables coasting.
-
-Hover over a file to see its path and connections. Bright lines show detected references, and faint ones show folder membership. The active folder is watched for edits by any tool. Returning to another space refreshes its graph.
-
-The graph is a visual preview. It follows common local references in Rust, Python, JavaScript, TypeScript, stylesheets, HTML, Markdown and Cargo manifests. It can miss aliases and unusual syntax. It skips ignored files and common build outputs, examines up to 20,000 entries and shows up to 320 files, reading the first 128 KiB of each supported file. Dense views sample background links.
-
-## Settings
-
-Click **Settings** or press **⌘,**. Press **Esc** or click **Done** to return to your workspace.
-
-- **Appearance** previews the active space’s gradient and dither. Turn the dial’s rim or drag its face up and down to adjust the texture from 0 to 100%. Release to save, or press Esc during a drag to cancel. Arrow keys adjust by one point and Shift plus an arrow adjusts by ten. Double-click to reset just the dial to 50%. **Reset theme** restores all defaults for that space.
-- **Spaces** lets you add a folder, switch the active space or remove its shortcut. Project files stay on disk. Globe stores the paths, themes and active space in `~/Library/Application Support/Globe ADE/spaces.json`.
-- **AI subscriptions** checks [Claude Code](https://code.claude.com/docs/en/authentication) and [Codex](https://developers.openai.com/codex/auth/) on this Mac. An existing sign-in applies across spaces. For a signed-out tool, **Sign in** starts that tool’s own browser flow. Use **Refresh** after signing in elsewhere.
-
-Globe looks for the CLIs in `/opt/homebrew/bin`, `/usr/local/bin` and `~/.local/bin`. It reads sign-in status on demand and keeps credentials out of its settings file. A sign-in confirms the tool’s local status. It does not verify billing, quota or model access.
-
-## Example transcript
-
-Scroll slowly to read, or flick to see messages connect to the map on the right. Drag the map to skim, or choose a prompt in the sidebar to jump to it. The × button returns to the selected thread. The **Event name migration** entry reopens the example.
-
-Flow combines Silk's spring motion with Weave's colored map. macOS Reduce Motion keeps the map and turns off the springs, threads and animated jumps.
-
-## Develop
-
-You need macOS on Apple Silicon, the Xcode Command Line Tools, and [rustup](https://rustup.rs). `rust-toolchain.toml` selects the compiler.
+In Terminal, run `xcode-select --install` to install the Xcode Command Line Tools. Install [Rust using rustup](https://rustup.rs/), then open a new Terminal window and run these commands.
 
 ```sh
-cargo run                                      # start the app
-cargo run -- /path/to/project                  # open a folder as a space
-cargo test                                     # headless view tests
-cargo fmt --all --check                        # formatting
-cargo clippy --all-targets -- -D warnings      # lints
-scripts/screenshot.sh "$PWD/.verify/globe/window.png"   # picture of the real window
+git clone https://github.com/alibaduqail/globe-ade.git
+cd globe-ade
+cargo run --locked
 ```
 
-The first build takes about five minutes. The regular tests use recorded CLI exchanges. To exercise a real Write approval and resume in a temporary project, run `cargo test -p globe --lib real_claude_approval_and_resume -- --ignored`. This sends two prompts using the signed-in Claude account.
+The first build can take a few minutes. To open Globe from Finder later, run `scripts/bundle.sh` in the same folder. It creates `target/release/Globe ADE.app`.
 
-### CI checks
+</details>
 
-Pull requests and pushes to `main` run the tests, formatting and lint checks above. They also build the macOS release binary and check dependencies. The vulnerability scan runs daily as well.
+Use the account for the agent you want to run.
 
-```sh
-cargo build --release --locked
-cargo audit
-cargo deny --locked check licenses
-```
+1. Install [Claude Code](https://code.claude.com/docs/en/quickstart) or [Codex](https://developers.openai.com/codex/cli/). In Globe, open **Settings**, then **AI subscriptions**, and sign in if needed.
+2. Click **+ Project** and choose your project folder.
+3. Click **New thread**, choose a model beside **Send**, and ask, "What does this project do, and which file should I read first?"
 
-The [dependency workflow](.github/workflows/dependencies.yml) pins the versions of `cargo-audit` and `cargo-deny`. The audit fails on known vulnerabilities and reports unmaintained crates as warnings. [The license policy](deny.toml) covers runtime, build and development dependencies. Review the license before updating a version-specific allowance.
+Click **Project graph** to open the map. Rotate the globe and hover over a file to see its connections.
 
-## Layout
+To change project colors or Globe's Dock icon, open **Settings** and choose **Appearance**.
 
-- `crates/globe/` is the app.
-- `crates/globe-core/` holds the session model and Claude Code runtime, with no UI in it.
-- `fixtures/claude-code/` holds recorded Claude Code sessions that the model is tested against.
-- `scripts/` holds helpers for checking the real window.
-- `experiments/` holds throwaway prototypes. Nothing there ships.
+## Make a space your own
 
-Created in [T3 Code](https://t3.codes).
+Click the project name to set its name, symbol and default model. Reorder spaces in **Settings → Spaces**. Use **Control+Tab** to cycle through them or **Command+1** through **Command+9** to jump directly. **Pin** keeps a chat at the top of its space.
+
+Every composer has its own model picker. Search for a model or enter an exact model ID and choose its provider. You can return to **Use space default**. Changing models during a reply affects the next prompt.
+
+Switching providers keeps the transcript and working folder but starts a fresh provider session. To give the new agent context, click **Insert last exchange**. Review or edit the text before sending. Globe never transfers earlier messages automatically.
+
+## Before an agent makes changes
+
+Check which folder the agent will work in.
+
+- **With Git**, Globe gives each new chat a separate folder based on the last version you saved in Git. Newer edits stay in your original folder. When the agent finishes, click **Changes** to review its work.
+- **Without Git**, agents edit files directly in the folder you opened. All chats for that project share those files.
+
+Agents can take some actions without asking. When an agent asks for permission, choose **Allow once** or **Deny**. Clicking **Stop** interrupts the agent. It doesn't undo earlier edits.
+
+Globe saves your chats on your Mac without encrypting them. Each provider can send your messages and relevant project content to its online service.
+
+---
+
+Created in [T3 Code](https://t3.codes/).

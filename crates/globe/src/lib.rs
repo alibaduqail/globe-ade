@@ -8,6 +8,7 @@ mod example;
 mod explorer;
 mod files;
 mod flow;
+mod github;
 mod graph;
 mod history;
 mod icon;

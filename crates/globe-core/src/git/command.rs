@@ -19,7 +19,7 @@ async fn read(pipe: impl AsyncRead + Unpin) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     pipe.take(LIMIT + 1).read_to_end(&mut bytes).await?;
     if bytes.len() as u64 > LIMIT {
-        return Err(io::Error::other("Git output exceeds 16 MiB."));
+        return Err(io::Error::other("Command output exceeds 16 MiB."));
     }
     Ok(bytes)
 }
@@ -54,14 +54,17 @@ pub(super) fn run(dir: &Path, args: &[&OsStr]) -> Result<Output, String> {
     ) {
         cmd.args(["-c", "core.hooksPath=/dev/null"]);
     }
+    bounded(cmd.args(args), "Git", Duration::from_secs(90))
+}
+
+pub(super) fn bounded(cmd: &mut Command, name: &str, timeout: Duration) -> Result<Output, String> {
     let mut child = cmd
-        .args(args)
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("Could not start Git in {}. {e}", dir.display()))?;
+        .map_err(|e| format!("Could not start {name}. {e}"))?;
     let result = block_on(
         async {
             let stdout = Async::new(child.stdout.take().expect("piped stdout"))?;
@@ -79,17 +82,17 @@ pub(super) fn run(dir: &Path, args: &[&OsStr]) -> Result<Output, String> {
             }
         }
         .or(async {
-            Timer::after(Duration::from_secs(90)).await;
+            Timer::after(timeout).await;
             Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "Git timed out. Check the checkout before retrying.",
+                format!("{name} timed out. Check the result before retrying."),
             ))
         }),
     );
     result.map_err(|e| {
         let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
         let _ = child.wait();
-        format!("Git failed. {e}")
+        format!("{name} failed. {e}")
     })
 }
 

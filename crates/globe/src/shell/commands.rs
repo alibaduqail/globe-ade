@@ -62,6 +62,13 @@ impl Shell {
                 Destination::Open(Tool::Run),
             );
             add("Browse files", "Action", Destination::Open(Tool::Files));
+            if current.supports_github() {
+                add(
+                    "GitHub pull request",
+                    "Action · CI checks and review comments",
+                    Destination::Open(Tool::GitHub),
+                );
+            }
             if current.branch_name().is_some() && !current.busy() {
                 add("Review changes", "Action · Git", Destination::Changes);
             }

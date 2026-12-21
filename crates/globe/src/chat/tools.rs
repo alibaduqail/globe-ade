@@ -8,6 +8,7 @@ pub(crate) enum Tool {
     Terminal,
     Run,
     Files,
+    GitHub,
 }
 
 pub(super) enum Intent {
@@ -20,6 +21,7 @@ pub(super) enum Intent {
 pub(super) struct Tools {
     active: Option<Tool>,
     pub docked: bool,
+    github: Option<Entity<crate::github::GitHub>>,
     files: Option<Entity<crate::explorer::Explorer>>,
     run: Option<Entity<crate::environment::RunPanel>>,
     terminal: Option<Entity<TerminalPane>>,
@@ -63,6 +65,35 @@ impl Chat {
                 if let Some(view) = &self.tools.files {
                     view.update(cx, |view, cx| view.open(path, cx));
                 }
+            }
+            Intent::Open(Tool::GitHub) => {
+                let Some(target) = self.target() else {
+                    self.error =
+                        Some("Open GitHub from a thread with its own Git worktree.".into());
+                    cx.notify();
+                    return;
+                };
+                if let Some(view) = &self.tools.github {
+                    view.update(cx, |view, cx| view.refresh(cx));
+                } else {
+                    let view =
+                        cx.new(|cx| crate::github::GitHub::new(target, self.title(), window, cx));
+                    cx.subscribe_in(
+                        &view,
+                        window,
+                        |chat, _, event: &crate::github::Address, w, cx| {
+                            chat.append_draft(&event.0, w, cx);
+                            if chat.tools.docked {
+                                chat.draft.focus_handle(cx).focus(w, cx);
+                            } else {
+                                chat.hide_tool(w, cx);
+                            }
+                        },
+                    )
+                    .detach();
+                    self.tools.github = Some(view);
+                }
+                self.tools.active = Some(Tool::GitHub);
             }
             Intent::Open(Tool::Files) => {
                 if self.tools.files.is_none() {
@@ -141,6 +172,10 @@ impl Chat {
         cx.notify();
     }
 
+    pub(crate) fn supports_github(&self) -> bool {
+        self.record.worktree.is_some() || self.needs_worktree()
+    }
+
     pub(crate) fn can_open_tool(&self) -> bool {
         self.checkout.preparing.is_none()
             && !self.archived()
@@ -175,6 +210,7 @@ impl Chat {
 
     pub(super) fn tool_focus(&self, cx: &App) -> Option<FocusHandle> {
         match self.tools.active? {
+            Tool::GitHub => Some(self.tools.github.as_ref()?.read(cx).focus_handle()),
             Tool::Files => Some(self.tools.files.as_ref()?.read(cx).focus_handle(cx)),
             Tool::Run => Some(self.tools.run.as_ref()?.read(cx).focus_handle(cx)),
             Tool::Terminal => Some(self.tools.terminal.as_ref()?.read(cx).focus_handle(cx)),
@@ -184,6 +220,7 @@ impl Chat {
     pub(super) fn tool_view(&self) -> Option<Div> {
         let panel = div().flex_1().min_h_0().min_w_0().overflow_hidden();
         Some(match self.tools.active? {
+            Tool::GitHub => panel.child(self.tools.github.clone()?),
             Tool::Files => panel.child(self.tools.files.clone()?),
             Tool::Run => panel.child(self.tools.run.clone()?),
             Tool::Terminal => panel.child(self.tools.terminal.clone()?),
@@ -210,9 +247,14 @@ impl Chat {
             ("terminal", "Terminal", Tool::Terminal),
             ("run", "Run", Tool::Run),
             ("files", "Files", Tool::Files),
+            ("github", "GitHub", Tool::GitHub),
         ] {
+            if tool == Tool::GitHub && !self.supports_github() {
+                continue;
+            }
             bar = bar.child(
                 button(id, title)
+                    .px(px(8.))
                     .text_size(px(12.))
                     .h(px(25.))
                     .when(self.tools.active == Some(tool), |b| b.bg(rgb(0x473e64)))

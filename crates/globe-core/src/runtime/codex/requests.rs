@@ -1,0 +1,214 @@
+use std::io::{self, Error};
+
+use serde_json::{Value, json};
+
+use super::{Items, field};
+use crate::session::{Ask, Choice, Decision, Event, Question, RequestId, ToolCallId};
+
+#[derive(Default)]
+pub(super) struct Requests {
+    next: u64,
+    open: Vec<Pending>,
+}
+
+struct Pending {
+    request: RequestId,
+    wire_id: Value,
+    reply: Reply,
+}
+
+enum Reply {
+    Approval,
+    Permissions(Value),
+    Questions(Vec<(String, String)>),
+}
+
+impl Requests {
+    pub fn open(
+        &mut self,
+        wire_id: &Value,
+        method: &str,
+        params: &Value,
+        items: &Items,
+    ) -> io::Result<Option<Event>> {
+        let Some(id) = params["itemId"].as_str() else {
+            return Ok(None);
+        };
+        if !(wire_id.is_i64() || wire_id.is_string())
+            || self.open.iter().any(|r| r.wire_id == *wire_id)
+        {
+            return Err(Error::other(
+                "Codex sent an invalid or duplicate request ID.",
+            ));
+        }
+        let reason = params["reason"].as_str().map(str::to_owned);
+        let permission = |tool: &str, input: Value| Ask::Permission {
+            tool: tool.to_owned(),
+            input,
+            description: reason.clone(),
+        };
+        let (ask, reply) = match method {
+            "item/commandExecution/requestApproval" => {
+                let mut input = items
+                    .input(id)
+                    .filter(|input| input.is_object())
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                for k in [
+                    "command",
+                    "cwd",
+                    "kind",
+                    "networkApprovalContext",
+                    "additionalPermissions",
+                    "environmentId",
+                ] {
+                    if !params[k].is_null() {
+                        input[k] = params[k].clone();
+                    }
+                }
+                if !input["command"].is_string() && !input["networkApprovalContext"].is_object() {
+                    return Ok(None);
+                }
+                (permission("Shell", input), Reply::Approval)
+            }
+            "item/fileChange/requestApproval" => {
+                // The panel promises one operation. A grantRoot may grant access for the session.
+                let Some(input) = items.input(id).filter(|v| {
+                    v["changes"]
+                        .as_array()
+                        .is_some_and(|changes| !changes.is_empty())
+                }) else {
+                    return Ok(None);
+                };
+                if !params["grantRoot"].is_null() {
+                    return Ok(None);
+                }
+                (permission("Edit files", input.clone()), Reply::Approval)
+            }
+            "item/permissions/requestApproval" if params["permissions"].is_object() => {
+                let input = json!({"cwd":params["cwd"], "permissions":params["permissions"], "environmentId":params["environmentId"]});
+                (
+                    permission("extra permissions for this turn", input),
+                    Reply::Permissions(params["permissions"].clone()),
+                )
+            }
+            "item/tool/requestUserInput" => {
+                let Some(pair) = questions(params) else {
+                    return Ok(None);
+                };
+                pair
+            }
+            _ => return Ok(None),
+        };
+        let request = RequestId::new(format!("codex-{}-{}", field(params, "turnId")?, self.next));
+        self.next += 1;
+        self.open.push(Pending {
+            request: request.clone(),
+            wire_id: wire_id.clone(),
+            reply,
+        });
+        Ok(Some(Event::RequestOpened {
+            request,
+            call: ToolCallId::new(id),
+            ask,
+        }))
+    }
+
+    pub fn withdraw(&mut self, wire_id: &Value) -> Option<Event> {
+        let i = self
+            .open
+            .iter()
+            .position(|pending| pending.wire_id == *wire_id)?;
+        Some(Event::RequestWithdrawn {
+            request: self.open.remove(i).request,
+        })
+    }
+
+    pub fn answer(&mut self, request: &RequestId, decision: &Decision) -> Option<Value> {
+        let i = self
+            .open
+            .iter()
+            .position(|pending| pending.request == *request)?;
+        let pending = self.open.remove(i);
+        let result = match (pending.reply, decision) {
+            (Reply::Approval, Decision::Allow { .. }) => json!({"decision":"accept"}),
+            (Reply::Approval, Decision::Deny { .. }) => json!({"decision":"decline"}),
+            (Reply::Permissions(permissions), Decision::Allow { .. }) => {
+                json!({"permissions":permissions,"scope":"turn"})
+            }
+            (Reply::Permissions(_), Decision::Deny { .. }) => {
+                json!({"permissions":{},"scope":"turn"})
+            }
+            (Reply::Questions(questions), decision) => {
+                let mut answers = json!({});
+                if let Decision::Allow { input } = decision {
+                    for (id, text) in questions {
+                        if let Some(label) = input["answers"][&text].as_str() {
+                            answers[&id] = json!({"answers":[label]});
+                        }
+                    }
+                }
+                json!({"answers":answers})
+            }
+        };
+        Some(json!({"id":pending.wire_id,"result":result}))
+    }
+}
+
+// Globe's choice panel keys answers by question text. Codex uses question IDs.
+fn questions(params: &Value) -> Option<(Ask, Reply)> {
+    let mut keys = Vec::new();
+    let mut questions = Vec::new();
+    for q in params["questions"].as_array()? {
+        let id = q["id"].as_str()?;
+        let text = q["question"].as_str()?;
+        if q["isSecret"] == true || keys.iter().any(|(i, t)| i == id || t == text) {
+            return None;
+        }
+        let options = q["options"]
+            .as_array()?
+            .iter()
+            .map(|option| {
+                Some(Choice {
+                    label: option["label"].as_str()?.to_owned(),
+                    description: option["description"].as_str().map(str::to_owned),
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        if options.is_empty() {
+            return None;
+        }
+        keys.push((id.to_owned(), text.to_owned()));
+        questions.push(Question {
+            text: text.to_owned(),
+            header: q["header"].as_str().map(str::to_owned),
+            options,
+            multi_select: false,
+        });
+    }
+    (!questions.is_empty()).then(|| {
+        (
+            Ask::Question {
+                questions,
+                input: json!({}),
+            },
+            Reply::Questions(keys),
+        )
+    })
+}
+
+pub(super) fn reject(id: &Value, method: &str) -> Value {
+    match method {
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+            json!({"id":id,"result":{"decision":"decline"}})
+        }
+        "item/permissions/requestApproval" => {
+            json!({"id":id,"result":{"permissions":{},"scope":"turn"}})
+        }
+        "item/tool/requestUserInput" => json!({"id":id,"result":{"answers":{}}}),
+        "mcpServer/elicitation/request" => {
+            json!({"id":id,"result":{"action":"decline","content":null}})
+        }
+        _ => json!({"id":id,"error":{"code":-32601,"message":"Unsupported Codex request."}}),
+    }
+}

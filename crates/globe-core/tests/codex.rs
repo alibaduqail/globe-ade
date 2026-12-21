@@ -1,0 +1,315 @@
+//! Script a local app-server. Record the actual requests and replay v2 responses
+//! without signing in, contacting a provider or running any tool.
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::time::Duration;
+
+use async_channel::Receiver;
+use async_io::{Timer, block_on};
+use futures_lite::future::FutureExt;
+use globe_core::claude;
+use globe_core::runtime::{Runtime, Update, start_codex};
+use globe_core::session::{
+    Ask, BlockState, Command, Decision, Diagnostics, Event, ItemContent, Outcome, Session,
+    ToolInput, TurnState,
+};
+use serde_json::{Value, json};
+use tempfile::tempdir;
+
+fn start(dir: &Path, session: &Session, model: &str, body: &str) -> (Runtime, Receiver<Update>) {
+    start_with_reviewer(dir, session, model, body, "user")
+}
+
+fn start_with_reviewer(
+    dir: &Path,
+    session: &Session,
+    model: &str,
+    body: &str,
+    reviewer: &str,
+) -> (Runtime, Receiver<Update>) {
+    let program = dir.join("mock codex");
+    let config = json!({
+        "thread":{"id":"thread"}, "model":model,"modelProvider":"local", "cwd":dir,
+        "sandbox":{"type":"workspaceWrite"},"approvalPolicy":"on-request","approvalsReviewer":reviewer
+    });
+    let script = r#"#!/bin/sh
+set -eu
+[ "$*" = 'app-server --listen stdio://' ]
+: > received
+recv() { IFS= read -r msg; printf '%s\n' "$msg" >> received; }
+recv
+echo '{"id":0,"result":{"userAgent":"codex"}}'
+recv
+recv
+echo '{"id":1,"result":CONFIG}'
+recv
+echo '{"id":2,"result":{"turn":{"id":"t","status":"inProgress"}}}'
+echo '{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"t","status":"inProgress"}}}'
+"#.replace("CONFIG",&config.to_string());
+    fs::write(&program, script + body).expect("write mock");
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).expect("chmod");
+    let (runtime, updates) = start_codex(
+        program,
+        dir.to_owned(),
+        session,
+        session.info().map(|i| i.id.clone()),
+        Some(model.into()),
+        Some("local".into()),
+    );
+    runtime
+        .send(Command::Prompt("prompt\nwith newline".into()))
+        .expect("send prompt");
+    (runtime, updates)
+}
+
+fn received(dir: &Path) -> Vec<Value> {
+    fs::read_to_string(dir.join("received"))
+        .expect("read requests")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("JSON line"))
+        .collect()
+}
+
+fn drain(updates: &Receiver<Update>, session: &mut Session, mut on_event: impl FnMut(&Event)) {
+    loop {
+        let update = block_on(updates.recv().or(async {
+            Timer::after(Duration::from_secs(8)).await;
+            panic!("no Codex update")
+        }))
+        .expect("runtime closed early");
+        let event = match update {
+            Update::Error(error) => panic!("{error}"),
+            Update::Event(event) => event,
+        };
+        let exited = matches!(event, Event::ProcessExited { code: Some(0) });
+        on_event(&event);
+        session.apply(event);
+        if exited {
+            break;
+        }
+    }
+    assert_eq!(session.diagnostics(), Diagnostics::default());
+}
+
+#[test]
+fn stream_and_resume_the_same_thread_with_a_new_model() {
+    let dir = tempdir().expect("worktree");
+    let mut session = Session::new();
+    for (i, model) in ["first", "second"].into_iter().enumerate() {
+        let (_runtime, updates) = start(
+            dir.path(),
+            &session,
+            model,
+            r#"
+cat <<'JSON'
+{"method":"item/started","params":{"threadId":"thread","turnId":"t","item":{"type":"agentMessage","id":"a","text":""}}}
+{"method":"item/agentMessage/delta","params":{"threadId":"other","turnId":"t","itemId":"a","delta":"another thread"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"t","itemId":"a","delta":"Hi"}}
+{"method":"item/completed","params":{"threadId":"thread","turnId":"t","item":{"type":"agentMessage","id":"a","text":"Hi"}}}
+{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t","status":"completed"}}}
+JSON
+"#,
+        );
+        let mut streamed = String::new();
+        drain(&updates, &mut session, |event| {
+            if let Event::BlockDelta { text, .. } = event {
+                streamed.push_str(text);
+            }
+        });
+        assert_eq!(streamed, "Hi");
+        let lines = received(dir.path());
+        assert_eq!(lines[0]["method"], "initialize");
+        assert_eq!(lines[1]["method"], "initialized");
+        assert_eq!(
+            lines[2]["method"],
+            if i == 0 {
+                "thread/start"
+            } else {
+                "thread/resume"
+            }
+        );
+        assert_eq!(lines[2]["params"]["modelProvider"], "local");
+        assert_eq!(lines[2]["params"]["sandbox"], "workspace-write");
+        if i == 1 {
+            assert_eq!(lines[2]["params"]["threadId"], "thread");
+        }
+        assert_eq!(lines[3]["method"], "turn/start");
+        assert_eq!(lines[3]["params"]["threadId"], "thread");
+        assert_eq!(
+            lines[3]["params"]["input"][0]["text"],
+            "prompt\nwith newline"
+        );
+        assert_eq!(
+            lines[3]["params"]["sandboxPolicy"]["type"],
+            "workspaceWrite"
+        );
+        for line in &lines[2..] {
+            assert_eq!(line["params"]["model"], model);
+            assert_eq!(line["params"]["approvalPolicy"], "on-request");
+            assert_eq!(line["params"]["approvalsReviewer"], "user");
+            assert_eq!(line["params"]["cwd"], json!(dir.path()));
+        }
+        assert_eq!(session.info().expect("thread").model, model);
+        let turn = &session.turns()[i];
+        assert_eq!(turn.state, TurnState::Finished(Outcome::Completed));
+        assert_eq!(turn.items.len(), 1);
+        assert_eq!(turn.items[0].content, ItemContent::Text("Hi".into()));
+        assert_eq!(turn.items[0].state, BlockState::Completed);
+    }
+}
+
+#[test]
+fn approval_is_one_time_by_request_and_denial_is_honored() {
+    let dir = tempdir().expect("worktree");
+    let mut session = Session::new();
+    let (runtime, updates) = start(
+        dir.path(),
+        &session,
+        "test",
+        r#"
+cat <<'JSON'
+{"method":"item/started","params":{"threadId":"thread","turnId":"t","item":{"type":"commandExecution","id":"cmd","command":"pwd","cwd":"/tmp"}}}
+{"id":7,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread","turnId":"t","itemId":"cmd"}}
+JSON
+recv
+cat <<'JSON'
+{"method":"serverRequest/resolved","params":{"threadId":"thread","requestId":7}}
+{"method":"item/completed","params":{"threadId":"thread","turnId":"t","item":{"type":"commandExecution","id":"cmd","command":"pwd","cwd":"/tmp","status":"completed","aggregatedOutput":"/tmp"}}}
+{"method":"item/started","params":{"threadId":"thread","turnId":"t","item":{"type":"fileChange","id":"file","changes":[{"path":"x","diff":"+foo"}]}}}
+{"id":"7","method":"item/fileChange/requestApproval","params":{"threadId":"thread","turnId":"t","itemId":"file"}}
+JSON
+recv
+echo '{"id":9,"method":"item/tool/requestUserInput","params":{"threadId":"thread","turnId":"t","itemId":"q","questions":[{"id":"q1","question":"Color?","options":[{"label":"Blue"}]}]}}'
+recv
+echo '{"id":10,"method":"item/permissions/requestApproval","params":{"threadId":"thread","turnId":"t","itemId":"p","permissions":{"network":{"enabled":true}}}}'
+recv
+echo '{"id":11,"method":"item/tool/requestUserInput","params":{"threadId":"thread","turnId":"t","itemId":"s","questions":[{"question":"Password?","isSecret":true,"id":"q2"}]}}'
+recv
+echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t","status":"completed"}}}'
+"#,
+    );
+    drain(&updates, &mut session, |event| {
+        if let Event::RequestOpened { request, call, ask } = event {
+            let decision = match (call.as_str(), ask) {
+                ("cmd", Ask::Permission { input, .. }) => {
+                    assert_eq!(input["command"], "pwd");
+                    Decision::Allow {
+                        input: input.clone(),
+                    }
+                }
+                ("file", Ask::Permission { input, .. }) => {
+                    assert_eq!(input["changes"][0]["path"], "x");
+                    Decision::Deny {
+                        message: "no".into(),
+                    }
+                }
+                ("q", Ask::Question { input, .. }) => {
+                    claude::answer_questions(input, &[("Color?", "Blue")])
+                }
+                ("p", Ask::Permission { input, .. }) => Decision::Allow {
+                    input: input.clone(),
+                },
+                _ => panic!("unexpected request"),
+            };
+            let command = Command::Answer {
+                request: request.clone(),
+                decision,
+            };
+            runtime.send(command.clone()).expect("answer");
+            runtime.send(command).expect("duplicate");
+        }
+    });
+    let lines = received(dir.path());
+    assert_eq!(lines[4], json!({"id":7,"result":{"decision":"accept"}}));
+    assert_eq!(lines[5], json!({"id":"7","result":{"decision":"decline"}}));
+    assert_eq!(
+        lines[6],
+        json!({"id":9,"result":{"answers":{"q1":{"answers":["Blue"]}}}})
+    );
+    assert_eq!(
+        lines[7],
+        json!({"id":10,"result":{"permissions":{"network":{"enabled":true}},"scope":"turn"}})
+    );
+    assert_eq!(lines[8], json!({"id":11,"result":{"answers":{}}}));
+    let ItemContent::ToolCall(tool) = &session.turns()[0].items[0].content else {
+        panic!("missing shell command")
+    };
+    assert!(matches!(&tool.input,ToolInput::Complete(input) if input["command"]=="pwd"));
+    assert_eq!(tool.result.as_ref().expect("output").output, "/tmp");
+    assert!(session.requests().is_empty());
+}
+
+#[test]
+fn withdrawn_request_stop_then_failed_turn() {
+    let dir = tempdir().expect("worktree");
+    let mut session = Session::new();
+    let (runtime, updates) = start(
+        dir.path(),
+        &session,
+        "test",
+        r#"
+cat <<'JSON'
+{"id":5,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread","turnId":"t","itemId":"cmd","command":"pwd"}}
+{"method":"serverRequest/resolved","params":{"threadId":"thread","requestId":5}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"t","itemId":"a","delta":"partial"}}
+JSON
+recv
+echo '{"id":3,"result":{}}'
+echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t","status":"interrupted"}}}'
+recv
+echo '{"id":4,"result":{"turn":{"id":"next"}}}'
+echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"next","status":"failed","error":{"message":"local failure"}}}}'
+"#,
+    );
+    drain(&updates, &mut session, |event| match event {
+        Event::RequestWithdrawn { request } => runtime
+            .send(Command::Answer {
+                request: request.clone(),
+                decision: Decision::Allow { input: json!({}) },
+            })
+            .expect("stale answer"),
+        Event::BlockDelta { .. } => runtime.send(Command::Interrupt).expect("stop"),
+        Event::TurnFinished {
+            outcome: Outcome::Interrupted,
+        } => runtime
+            .send(Command::Prompt("next".into()))
+            .expect("continue"),
+        _ => {}
+    });
+    let lines = received(dir.path());
+    assert_eq!(lines[4]["method"], "turn/interrupt");
+    assert_eq!(
+        lines[4]["params"],
+        json!({"threadId":"thread","turnId":"t"})
+    );
+    assert_eq!(lines[5]["method"], "turn/start");
+    assert_eq!(session.turns()[0].items[0].state, BlockState::Aborted);
+    assert_eq!(
+        session.turns()[1].state,
+        TurnState::Finished(Outcome::Failed {
+            errors: vec!["local failure".into()]
+        })
+    );
+}
+
+#[test]
+fn never_send_a_prompt_if_codex_substitutes_automatic_review() {
+    let dir = tempdir().expect("worktree");
+    let (_runtime, updates) =
+        start_with_reviewer(dir.path(), &Session::new(), "test", "", "auto_review");
+    let mut error = false;
+    while let Ok(update) = updates.recv_blocking() {
+        match update {
+            Update::Event(Event::ProcessStarted | Event::ProcessExited { .. }) => {}
+            Update::Error(message) => {
+                assert!(message.contains("manual approval"), "{message}");
+                error = true;
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert!(error);
+    assert_eq!(received(dir.path()).len(), 3);
+}

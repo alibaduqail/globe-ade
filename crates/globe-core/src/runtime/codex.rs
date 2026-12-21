@@ -1,0 +1,324 @@
+//! Codex app-server v2 over stdio. Wire fields follow the schemas generated
+//! by `codex app-server generate-json-schema` with codex-cli 0.179.0.
+
+mod items;
+mod requests;
+
+use std::cell::Cell;
+use std::io::{self, Error};
+use std::path::Path;
+use std::process::{ChildStdin, ChildStdout};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use async_channel::{Receiver, Sender};
+use async_io::{Async, Timer};
+use futures_lite::future::FutureExt;
+use futures_lite::io::AsyncWriteExt;
+use serde_json::{Value, json};
+
+use super::{CodexLaunch, Incoming, LINE_LIMIT, Reader, STOP_TIMEOUT, Update, emit};
+use crate::session::{Command, Event, Outcome, SessionId, SessionInfo};
+use items::Items;
+use requests::Requests;
+
+pub(super) async fn exchange(
+    stdin: Async<ChildStdin>,
+    stdout: Async<ChildStdout>,
+    launch: CodexLaunch,
+    input: &Receiver<Command>,
+    output: &Sender<Update>,
+    stop: &Mutex<Option<Instant>>,
+    exited: &Cell<bool>,
+) -> io::Result<()> {
+    emit(output, Event::ProcessStarted).await?;
+    let mut server = Server {
+        stdin,
+        reader: Reader::new(stdout),
+        exited,
+    };
+    let thread = server.connect(&launch).await?;
+    let mut items = Items::new(launch.next_block);
+    let mut active: Option<Turn> = None;
+    let mut serial = 2;
+    while let Some(incoming) = server.reader.next(Some(input), exited).await? {
+        match incoming {
+            Incoming::Command(Command::Prompt(text)) => {
+                if active.is_some() {
+                    return Err(Error::other(
+                        "Wait for Codex to finish before sending another prompt.",
+                    ));
+                }
+                if stop.lock().expect("stop deadline").is_some() {
+                    return Err(Error::other("Stopped before sending the prompt."));
+                }
+                let params = json!({
+                    "threadId": thread.id, "cwd": thread.cwd, "model": thread.model,
+                    "approvalPolicy": "on-request", "approvalsReviewer": "user",
+                    "sandboxPolicy": { "type":"workspaceWrite", "networkAccess":false },
+                    "input":[{"type":"text","text":text}]
+                });
+                server
+                    .write(json!({"id":serial,"method":"turn/start","params":params}))
+                    .await?;
+                emit(output, Event::Sent(Command::Prompt(text))).await?;
+                let reply = server.reply(serial).await?;
+                serial += 1;
+                if let Some(error) = reply.get("error") {
+                    emit(
+                        output,
+                        Event::TurnFinished {
+                            outcome: failed(error),
+                        },
+                    )
+                    .await?;
+                    continue;
+                }
+                let id = field(&reply["result"]["turn"], "id")?.to_owned();
+                active = Some(Turn {
+                    id,
+                    interrupt: None,
+                    requests: Requests::default(),
+                });
+                emit(
+                    output,
+                    Event::TurnStarted {
+                        session: thread.id.clone(),
+                        model: thread.model.clone(),
+                        cwd: thread.cwd.clone(),
+                    },
+                )
+                .await?;
+            }
+            Incoming::Command(Command::Interrupt) => {
+                let Some(turn) = &mut active else {
+                    *stop.lock().expect("stop deadline") = None;
+                    continue;
+                };
+                if turn.interrupt.is_none() {
+                    let params = json!({"threadId": thread.id, "turnId": turn.id});
+                    server
+                        .write(json!({"id":serial, "method":"turn/interrupt", "params":params}))
+                        .await?;
+                    turn.interrupt = Some(serial);
+                    serial += 1;
+                    emit(output, Event::Sent(Command::Interrupt)).await?;
+                }
+            }
+            Incoming::Command(Command::Answer { request, decision }) => {
+                if let Some(turn) = &mut active
+                    && turn.interrupt.is_none()
+                    && let Some(reply) = turn.requests.answer(&request, &decision)
+                {
+                    server.write(reply).await?;
+                    emit(output, Event::Sent(Command::Answer { request, decision })).await?;
+                }
+            }
+            Incoming::Line(line) => {
+                let message: Value = serde_json::from_str(&line)?;
+                let Some(method) = message["method"].as_str() else {
+                    // turn/interrupt is acknowledged separately from turn/completed.
+                    if message.get("error").is_some()
+                        && let Some(id) = active.as_ref().and_then(|turn| turn.interrupt)
+                        && message["id"] == id
+                    {
+                        return Err(Error::other("Codex could not interrupt this turn."));
+                    }
+                    continue;
+                };
+                let params = &message["params"];
+                let current = active
+                    .as_mut()
+                    .filter(|_| params["threadId"] == thread.id.as_str());
+                if let Some(id) = message.get("id") {
+                    if exited.get() {
+                        continue;
+                    }
+                    if let Some(turn) = current
+                        && turn.interrupt.is_none()
+                        && params["turnId"] == turn.id
+                        && let Some(event) = turn.requests.open(id, method, params, &items)?
+                    {
+                        emit(output, event).await?;
+                    } else {
+                        server.write(requests::reject(id, method)).await?;
+                    }
+                    continue;
+                }
+                let Some(turn) = current else { continue };
+                match method {
+                    "turn/completed" if params["turn"]["id"] == turn.id => {
+                        let outcome = match params["turn"]["status"].as_str() {
+                            Some("completed") => Outcome::Completed,
+                            Some("interrupted") => Outcome::Interrupted,
+                            _ => failed(&params["turn"]["error"]),
+                        };
+                        if turn.interrupt.is_some() {
+                            *stop.lock().expect("stop deadline") = None;
+                        }
+                        active = None;
+                        items.clear();
+                        emit(output, Event::TurnFinished { outcome }).await?;
+                    }
+                    "serverRequest/resolved" => {
+                        if let Some(event) = turn.requests.withdraw(&params["requestId"]) {
+                            emit(output, event).await?;
+                        }
+                    }
+                    _ if params["turnId"] == turn.id => {
+                        for event in items.decode(method, params)? {
+                            emit(output, event).await?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+struct Turn {
+    id: String,
+    interrupt: Option<u64>,
+    requests: Requests,
+}
+
+struct Server<'a> {
+    stdin: Async<ChildStdin>,
+    reader: Reader,
+    exited: &'a Cell<bool>,
+}
+
+impl Server<'_> {
+    async fn connect(&mut self, launch: &CodexLaunch) -> io::Result<SessionInfo> {
+        self.write(json!({"method":"initialize","id":0,"params":{
+            "clientInfo":{"name":"globe","title":"Globe","version":env!("CARGO_PKG_VERSION")}
+        }}))
+        .await?;
+        if !self.reply(0).await?["result"].is_object() {
+            return Err(Error::other(
+                "Codex initialization failed. Check your CLI version.",
+            ));
+        }
+        self.write(json!({"method":"initialized","params":{}}))
+            .await?;
+        let cwd = launch
+            .cwd
+            .to_str()
+            .ok_or_else(|| Error::other("Codex requires a UTF-8 project path."))?;
+        let mut params = json!({
+            "cwd":cwd,"sandbox":"workspace-write","approvalPolicy":"on-request","approvalsReviewer":"user"
+        });
+        if let Some(model) = &launch.model {
+            params["model"] = json!(model);
+        }
+        if let Some(provider) = &launch.backend {
+            params["modelProvider"] = json!(provider);
+        }
+        let method = if let Some(id) = &launch.resume {
+            params["threadId"] = json!(id);
+            params["excludeTurns"] = json!(true);
+            "thread/resume"
+        } else {
+            "thread/start"
+        };
+        self.write(json!({"method":method,"id":1,"params":params}))
+            .await?;
+        let reply = self.reply(1).await?;
+        if reply.get("error").is_some() {
+            return Err(Error::other(
+                "Codex could not open the thread. Check the selected model, provider and sign-in.",
+            ));
+        }
+        let result = &reply["result"];
+        let id = SessionId::new(field(&result["thread"], "id")?);
+        let model = field(result, "model")?;
+        let actual_cwd = field(result, "cwd")?;
+        if launch.resume.as_ref().is_some_and(|saved| saved != &id)
+            || launch
+                .model
+                .as_ref()
+                .is_some_and(|requested| requested != model)
+            || launch
+                .backend
+                .as_ref()
+                .is_some_and(|provider| result["modelProvider"] != *provider)
+            || (cwd != actual_cwd
+                && launch.cwd.canonicalize()? != Path::new(actual_cwd).canonicalize()?)
+        {
+            return Err(Error::other(
+                "Codex opened a different thread, project, model or provider.",
+            ));
+        }
+        if result["sandbox"]["type"] != "workspaceWrite"
+            || result["approvalPolicy"] != "on-request"
+            || result["approvalsReviewer"] != "user"
+        {
+            return Err(Error::other(
+                "Codex did not apply the workspace sandbox and manual approval settings.",
+            ));
+        }
+        Ok(SessionInfo {
+            id,
+            model: model.to_owned(),
+            cwd: cwd.to_owned(),
+        })
+    }
+
+    async fn write(&mut self, message: Value) -> io::Result<()> {
+        let mut line = serde_json::to_vec(&message)?;
+        line.push(b'\n');
+        if line.len() as u64 >= LINE_LIMIT {
+            return Err(Error::other(
+                "The Codex request exceeded the 16 MiB message limit.",
+            ));
+        }
+        self.stdin
+            .write_all(&line)
+            .or(async {
+                Timer::after(STOP_TIMEOUT).await;
+                Err(Error::other("Codex stopped reading requests."))
+            })
+            .await
+    }
+
+    // A prompt remains queued until Codex accepts the thread configuration.
+    // The process supervisor still handles Stop while a reply is pending.
+    async fn reply(&mut self, id: u64) -> io::Result<Value> {
+        let read = async {
+            while let Some(Incoming::Line(line)) = self.reader.next(None, self.exited).await? {
+                let message: Value = serde_json::from_str(&line)?;
+                if let Some(method) = message["method"].as_str() {
+                    if let Some(request) = message.get("id") {
+                        self.write(requests::reject(request, method)).await?;
+                    }
+                } else if message["id"] == id {
+                    return Ok(message);
+                }
+            }
+            Err(Error::other("Codex closed the connection before replying."))
+        };
+        read.or(async {
+            Timer::after(Duration::from_secs(30)).await;
+            Err(Error::other("Codex did not reply within 30 seconds."))
+        })
+        .await
+    }
+}
+
+fn field<'a>(object: &'a Value, key: &str) -> io::Result<&'a str> {
+    object[key]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| Error::other(format!("Codex omitted {key}.")))
+}
+
+fn failed(error: &Value) -> Outcome {
+    let message = error["message"]
+        .as_str()
+        .unwrap_or("Codex could not finish this turn.");
+    Outcome::Failed {
+        errors: vec![message.to_owned()],
+    }
+}

@@ -103,13 +103,7 @@ impl Decoder {
     }
 
     pub(crate) fn continuing(session: &Session) -> Self {
-        let next_block = session
-            .turns()
-            .iter()
-            .flat_map(|turn| &turn.items)
-            .map(|item| item.block.next_number())
-            .max()
-            .unwrap_or(0);
+        let next_block = session.next_block_number();
         Self {
             next_block,
             ..Self::default()

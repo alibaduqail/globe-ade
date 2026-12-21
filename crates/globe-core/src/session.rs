@@ -413,6 +413,15 @@ impl Session {
         self.process
     }
 
+    pub(crate) fn next_block_number(&self) -> u64 {
+        self.turns
+            .iter()
+            .flat_map(|turn| &turn.items)
+            .map(|item| item.block.next_number())
+            .max()
+            .unwrap_or(0)
+    }
+
     pub fn turns(&self) -> &[Turn] {
         &self.turns
     }

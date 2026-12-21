@@ -9,11 +9,12 @@ impl Shell {
     pub(super) fn chat(
         &self,
         record: Record,
+        default: &crate::models::Model,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<Chat> {
         let archive = self.worker.as_ref().map(|w| w.archive.clone());
-        let chat = cx.new(|cx| Chat::new(record, archive, window, cx));
+        let chat = cx.new(|cx| Chat::with_default(record, archive, default.clone(), window, cx));
         cx.subscribe(&chat, |shell, _, _: &Changed, cx| {
             shell.watch_selected(cx);
             cx.notify();
@@ -46,10 +47,15 @@ impl Shell {
                     if records.is_empty() {
                         return;
                     }
-                    let newest = records.iter().position(|r| !r.archived);
+                    let last = shell.spaces[i].project.last_thread.as_deref();
+                    let newest = records
+                        .iter()
+                        .position(|r| !r.archived && Some(r.id.as_str()) == last)
+                        .or_else(|| records.iter().position(|r| !r.archived));
+                    let default = &shell.spaces[i].project.profile.model;
                     let chats = records
                         .into_iter()
-                        .map(|record| shell.chat(record, window, cx))
+                        .map(|record| shell.chat(record, default, window, cx))
                         .collect::<Vec<_>>();
                     let space = &mut shell.spaces[i];
                     if let Some(newest) = newest
@@ -86,6 +92,8 @@ impl Shell {
         }
         space.restore_latest = false;
         space.selected = index;
+        space.project.last_thread = Some(space.threads[index].read(cx).id().to_owned());
+        self.save();
         self.watch_selected(cx);
         self.show(Page::Chat, window, cx);
     }
@@ -96,7 +104,12 @@ impl Shell {
             self.select_thread(i, window, cx);
             return;
         }
-        let chat = self.chat(Record::new(space.project.root.clone()), window, cx);
+        let chat = self.chat(
+            Record::new(space.project.root.clone()),
+            &space.project.profile.model,
+            window,
+            cx,
+        );
         self.spaces[self.active].threads.insert(0, chat);
         self.select_thread(0, window, cx);
     }
@@ -109,7 +122,30 @@ impl Shell {
             .iter()
             .filter(|t| t.read(cx).archived())
             .count();
-        for hidden in [false, true] {
+        let has_pins = space.threads.iter().any(|t| {
+            let chat = t.read(cx);
+            chat.pinned() && !chat.archived()
+        });
+        for (hidden, pinned) in [(false, true), (false, false), (true, false)] {
+            if has_pins && !hidden {
+                list = list.child(
+                    div()
+                        .debug_selector(move || {
+                            if pinned {
+                                "pinned-threads".into()
+                            } else {
+                                "other-threads".into()
+                            }
+                        })
+                        .px(px(10.))
+                        .pt(px(if pinned { 2. } else { 8. }))
+                        .pb(px(4.))
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgba(0xffffffc8))
+                        .child(if pinned { "Pinned" } else { "Threads" }),
+                );
+            }
             if hidden {
                 if archived == 0 {
                     break;
@@ -140,7 +176,7 @@ impl Shell {
             }
             for (i, thread) in space.threads.iter().enumerate() {
                 let chat = thread.read(cx);
-                if chat.archived() != hidden {
+                if chat.archived() != hidden || (!hidden && chat.pinned() != pinned) {
                     continue;
                 }
                 let (label, color) = chat.badge();

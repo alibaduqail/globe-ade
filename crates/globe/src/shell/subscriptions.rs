@@ -29,13 +29,6 @@ struct Login {
 }
 
 impl Provider {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Claude => "Claude Code",
-            Self::Codex => "Codex",
-        }
-    }
-
     fn guide(self, install: bool) -> &'static str {
         match (self, install) {
             (Self::Claude, true) => "https://code.claude.com/docs/en/quickstart",

@@ -241,3 +241,123 @@ fn cancelling_a_queued_prompt_keeps_the_checkout_and_never_starts_the_agent(
     assert!(record.archived && record.worktree.is_some());
     assert!(record.session.turns().is_empty());
 }
+
+fn use_model(w: &mut gpui::VisualTestContext, selector: &'static str) {
+    click(w, "choose-model");
+    assert!(w.debug_bounds("model-picker").is_some());
+    click(w, selector);
+    assert!(w.debug_bounds("model-picker").is_none());
+}
+
+#[gpui::test]
+fn provider_change_keeps_the_worktree_but_separates_histories(cx: &mut TestAppContext) {
+    use crate::accounts::Provider;
+    use serde_json::Value;
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let temp = tempfile::tempdir().unwrap();
+    let root = project(temp.path());
+    let storage = temp.path().join("support");
+    let mut worker = Worker::start(storage.clone());
+    let claude = agent(temp.path());
+    let replay = fs::read_to_string(&claude).unwrap();
+    fs::write(
+        &claude,
+        replay.replace("set -eu", "set -eu\nprintf '%s\\n' \"$@\" > args"),
+    )
+    .unwrap();
+    let (chat, w) = open(cx, Record::new(root.clone()), &worker);
+    chat.update(w, |chat, _| chat.executable = Some(claude.clone()));
+    w.simulate_input("first provider private context");
+    use_model(w, "model-sonnet");
+    click(w, "send");
+    wait(&chat, w, |chat| !chat.busy() && chat.agent.is_none());
+    let cwd = chat.read_with(w, |chat, _| chat.working_directory());
+    let args = fs::read_to_string(cwd.join("args")).unwrap();
+    assert!(args.contains("--model\nsonnet\n"));
+    assert!(!args.contains("--resume"));
+    assert!(w.debug_bounds("live-answer").is_some());
+    use_model(w, "model-opus");
+    w.simulate_input("second request");
+    click(w, "send");
+    wait(&chat, w, |chat| !chat.busy() && chat.agent.is_none());
+    let args = fs::read_to_string(cwd.join("args")).unwrap();
+    assert!(args.contains("--model\nopus\n") && args.contains("--resume\n"));
+    let program = temp.path().join("mock codex");
+    let result = serde_json::json!({"model":"local-model","modelProvider":"openai","thread":{"id":"thread"},"cwd":cwd,
+        "sandbox":{"type":"workspaceWrite"},"approvalPolicy":"on-request","approvalsReviewer":"user"});
+    let script = r#"#!/bin/sh
+set -eu
+[ "$1" = "app-server" ]
+recv() { IFS= read -r line; printf '%s\n' "$line" >> codex-input; }
+recv
+echo '{"id":0,"result":{}}'
+recv
+recv
+echo '{"id":1,"result":CONFIG}'
+recv
+echo '{"id":2,"result":{"turn":{"id":"t","status":"inProgress"}}}'
+echo '{"method":"item/started","params":{"threadId":"thread","turnId":"t","item":{"type":"agentMessage","id":"a","text":""}}}'
+echo '{"method":"item/completed","params":{"threadId":"thread","turnId":"t","item":{"type":"agentMessage","id":"a","text":"Codex reply"}}}'
+echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t","status":"completed"}}}'
+"#;
+    fs::write(&program, script.replace("CONFIG", &result.to_string())).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    chat.update(w, |chat, _| chat.executable = Some(program));
+    w.simulate_input("use this draft");
+    click(w, "choose-model");
+    w.simulate_input("local-model");
+    click(w, "model-custom-codex");
+    assert!(w.debug_bounds("handoff").is_some());
+    chat.read_with(w, |chat, cx| {
+        assert_eq!(chat.draft.read(cx).value(), "use this draft")
+    });
+    click(w, "send");
+    wait(&chat, w, |chat| !chat.busy() && chat.agent.is_none());
+    chat.read_with(w, |chat, _| {
+        assert_eq!(chat.badge().0, "Done", "{:?}", chat.error);
+        assert_eq!(chat.working_directory(), cwd);
+        assert_eq!(chat.turns().len(), 3);
+        assert_eq!(chat.record.sources[&0].model.provider, Provider::Claude);
+        assert_eq!(chat.record.sources[&2].model.provider, Provider::Codex);
+    });
+    let transmitted = fs::read_to_string(cwd.join("codex-input")).unwrap();
+    let wire: Vec<Value> = transmitted
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(wire[2]["method"], "thread/start");
+    assert_eq!(wire[3]["params"]["model"], "local-model");
+    assert_eq!(wire[3]["params"]["input"][0]["text"], "use this draft");
+    assert!(!transmitted.contains("private context"));
+    assert!(w.debug_bounds("handoff").is_none());
+    worker.finish();
+    let saved = History::new(storage.clone()).load(&root).unwrap().remove(0);
+    assert_eq!(saved.model.as_ref().unwrap().provider, Provider::Codex);
+    let worker = Worker::start(storage);
+    let (chat, w) = open(cx, saved, &worker);
+    chat.update(w, |chat, _| chat.executable = Some(claude));
+    w.simulate_input("next request");
+    use_model(w, "model-claude");
+    click(w, "handoff");
+    chat.read_with(w, |chat, cx| {
+        let draft = chat.draft.read(cx).value();
+        assert!(draft.contains("Codex reply"));
+        assert!(draft.ends_with("next request"));
+        assert_eq!(chat.turns().len(), 3);
+    });
+    click(w, "send");
+    wait(&chat, w, |chat| !chat.busy() && chat.agent.is_none());
+    let args = fs::read_to_string(cwd.join("args")).unwrap();
+    assert!(!args.contains("--resume"), "{args}");
+    assert!(!args.contains("--model"));
+    assert!(
+        fs::read_to_string(cwd.join("module"))
+            .unwrap()
+            .contains("Codex reply")
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("module")).unwrap(),
+        "user changes"
+    );
+}

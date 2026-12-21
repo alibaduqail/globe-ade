@@ -1,9 +1,11 @@
+use crate::models::Model;
 use globe_core::{
     git::Worktree,
-    session::{Event, Process, Session},
+    session::{Event, Process, Session, SessionId},
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs,
     io::{self, BufWriter, Write},
     path::{Path, PathBuf},
@@ -13,6 +15,13 @@ use tempfile::NamedTempFile;
 use uuid::Uuid;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Source {
+    pub model: Model,
+    pub session: SessionId,
+    pub resolved: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Record {
     pub id: String,
     pub project: PathBuf,
@@ -20,7 +29,13 @@ pub(crate) struct Record {
     pub worktree: Option<Worktree>,
     pub title: String,
     pub archived: bool,
+    #[serde(default)]
+    pub pinned: bool,
     pub session: Session,
+    #[serde(default)]
+    pub model: Option<Model>,
+    #[serde(default)]
+    pub sources: BTreeMap<usize, Source>,
 }
 
 impl Record {
@@ -31,8 +46,19 @@ impl Record {
             worktree: None,
             title: "New thread".into(),
             archived: false,
+            pinned: false,
             session: Session::new(),
+            model: None,
+            sources: BTreeMap::new(),
         }
+    }
+
+    pub fn resume(&self, model: &Model) -> Option<SessionId> {
+        self.sources
+            .values()
+            .next_back()
+            .filter(|source| source.model.same_provider(model))
+            .map(|source| source.session.clone())
     }
 
     fn valid_id(&self) -> bool {
@@ -130,6 +156,20 @@ fn read_snapshot(path: &Path, project: &Path) -> io::Result<(SystemTime, Record)
         })
     {
         return Err(io::Error::other("Thread id or project path mismatch"));
+    }
+    // Snapshots predating model selection contain Claude sessions only.
+    if record.sources.is_empty() && !record.session.turns().is_empty() {
+        record.model.get_or_insert_with(Model::default);
+        if let Some(info) = record.session.info() {
+            record.sources.insert(
+                record.session.turns().len() - 1,
+                Source {
+                    model: Model::default(),
+                    session: info.id.clone(),
+                    resolved: info.model.clone(),
+                },
+            );
+        }
     }
     if record.session.process() == Process::Running {
         record.session.apply(Event::ProcessExited { code: None });
@@ -302,6 +342,46 @@ mod tests {
         assert_eq!(restored.process(), Process::Exited { code: Some(0) });
         assert!(restored.apply(Event::ProcessStarted) > last);
         assert_eq!(restored.status(), Status::Idle);
+    }
+
+    #[test]
+    fn legacy_threads_resume_only_on_claude_even_in_a_codex_space() {
+        use crate::{accounts::Provider, models::Model};
+        let root = tempfile::tempdir().unwrap();
+        let history = History::new(root.path().to_owned());
+        let mut legacy = Record::new("/previous".into());
+        replay_until(
+            &mut legacy,
+            include_str!("../../../fixtures/claude-code/text.jsonl"),
+            |e| matches!(e, Event::TurnFinished { .. }),
+        );
+        let mut data = serde_json::to_value(&legacy).unwrap();
+        for field in ["model", "sources", "pinned"] {
+            data.as_object_mut().unwrap().remove(field);
+        }
+        let dir = history.directory(&legacy.project);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(format!("{}.json", legacy.id)),
+            serde_json::to_vec(&data).unwrap(),
+        )
+        .unwrap();
+        let restored = history.load(&legacy.project).unwrap().remove(0);
+        assert_eq!(restored.session.turns(), legacy.session.turns());
+        assert_eq!(restored.model, Some(Model::default()));
+        assert_eq!(
+            restored.resume(&Model::default()).as_ref(),
+            Some(&legacy.session.info().unwrap().id)
+        );
+        assert!(
+            restored
+                .resume(&Model {
+                    provider: Provider::Codex,
+                    ..Model::default()
+                })
+                .is_none()
+        );
+        assert!(!restored.pinned);
     }
 
     #[test]

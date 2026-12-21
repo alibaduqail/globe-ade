@@ -85,6 +85,16 @@ impl Chat {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(self.record.title.clone()),
         )
+        .when(
+            !self.archived() && self.checkout.preparing.is_none(),
+            |bar| {
+                bar.child(
+                    button("pin", if self.pinned() { "Unpin" } else { "Pin" })
+                        .when(self.pinned(), |b| b.text_color(rgb(0xd5c0ff)))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_pin(cx))),
+                )
+            },
+        )
         .child(
             button("rename", "Rename").on_click(cx.listener(|this, _, w, cx| {
                 if this.checkout.preparing.is_none() {
@@ -121,7 +131,7 @@ impl Chat {
                     .text_color(rgb(0xb6abdf))
                     .text_size(px(13.))
                     .font_weight(FontWeight::MEDIUM)
-                    .child("Claude Code"),
+                    .child(self.model().provider.name()),
             )
             .child(
                 div()
@@ -131,11 +141,11 @@ impl Chat {
             )
             .child(div().text_size(px(13.)).text_color(rgb(0xaaa7b7)).child(
                 if self.record.worktree.is_some() {
-                    "Claude will work on this thread’s branch in its own folder."
+                    "The agent will work on this thread’s branch in its own folder."
                 } else if self.checkout.repository {
                     "Sending creates an isolated branch from HEAD. Uncommitted edits stay here."
                 } else {
-                    "Claude can read and change files directly in this folder."
+                    "The agent can read and change files directly in this folder."
                 },
             ))
             .child(
@@ -177,7 +187,7 @@ impl Chat {
                 Textarea::new(&self.draft)
                     .appearance(false)
                     .bordered(false)
-                    .aria_label("Message Claude Code")
+                    .aria_label("Message agent")
                     .w_full()
                     .text_size(px(15.)),
             )
@@ -187,7 +197,7 @@ impl Chat {
                     .items_center()
                     .gap(px(9.))
                     .text_size(px(12.))
-                    .child(div().text_color(rgb(0xd2d0dc)).child("Claude Code"))
+                    .child(self.selector(cx))
                     .when(busy, |s| s.child(div().text_color(rgb(color)).child(state)))
                     .child(div().flex_1())
                     .when(window.viewport_size().width > px(820.) && !busy, |s| {
@@ -226,8 +236,9 @@ impl Render for Chat {
         }
         let empty = self.record.session.turns().is_empty();
         if self.needs_sync && !empty {
-            self.live
-                .update(cx, |live, cx| live.sync(&self.record.session, cx));
+            self.live.update(cx, |live, cx| {
+                live.sync(&self.record.session, &self.record.sources, cx)
+            });
             self.needs_sync = false;
         }
         let inset = if window.viewport_size().width < px(900.) {
@@ -288,12 +299,15 @@ impl Render for Chat {
             if let Some(request) = self.request_panel(window, cx) {
                 body = body.child(request);
             }
-            body = body.child(self.composer(window, cx));
+            body = body
+                .children(self.handoff_bar(cx))
+                .child(self.composer(window, cx));
         }
         div()
             .size_full()
             .flex()
             .flex_col()
+            .relative()
             .child(self.header(cx))
             .children(self.checkout_bar(cx))
             .child(
@@ -305,5 +319,8 @@ impl Render for Chat {
                     .min_h_0()
                     .child(body),
             )
+            .when_some(self.picker.as_ref(), |root, picker| {
+                root.child(self.model_overlay(picker, cx))
+            })
     }
 }

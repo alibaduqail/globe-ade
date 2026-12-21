@@ -133,7 +133,7 @@ impl Theme {
         }
     }
 
-    pub fn backdrop(self, tile: &Arc<RenderImage>) -> Div {
+    pub fn backdrop(self, tile: &Arc<RenderImage>, sidebar_width: Option<Pixels>) -> Div {
         let color = |h: Hue| Hsla::from(rgb(h.colors().0)).opacity(0.81);
         div()
             .absolute()
@@ -159,12 +159,13 @@ impl Theme {
                             |_, _, _| (),
                             move |bounds, _, window, _| {
                                 let side = px(TILE as f32 * pitch);
+                                let exposed = sidebar_width.unwrap_or(bounds.size.width);
                                 let mut y = bounds.top();
                                 while y < bounds.bottom() {
                                     let mut x = bounds.left();
                                     while x < bounds.right() {
                                         // The content card covers the interior of the window.
-                                        if x < bounds.left() + px(264.)
+                                        if x < bounds.left() + exposed
                                             || x + side > bounds.right() - px(8.)
                                             || y == bounds.top()
                                             || y + side > bounds.bottom() - px(8.)

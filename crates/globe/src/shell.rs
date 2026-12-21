@@ -7,6 +7,8 @@ use crate::{
     example,
     graph::Graph,
     history::Record,
+    icon::Icon,
+    models::Model,
     spaces::{Intent, Project, Settings, Swipe},
     theme::{self, Theme},
     transcript::{PromptChanged, Transcript, reduce_motion},
@@ -16,27 +18,50 @@ use settings::Panel;
 use std::{path::PathBuf, sync::Arc, time::Instant};
 use subscriptions::Subscriptions;
 
-actions!(globe, [OpenSettings, NewThread, Quit]);
+actions!(
+    globe,
+    [
+        OpenSettings,
+        ToggleSidebar,
+        NewThread,
+        PreviousSpace,
+        NextSpace,
+        EditSpace,
+        Quit
+    ]
+);
 
 pub(crate) fn register_menu(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("cmd-s", ToggleSidebar, None),
         KeyBinding::new("cmd-n", NewThread, None),
+        KeyBinding::new("ctrl-tab", NextSpace, None),
+        KeyBinding::new("ctrl-shift-tab", PreviousSpace, None),
+        KeyBinding::new("cmd-shift-,", EditSpace, None),
         KeyBinding::new("cmd-q", Quit, None),
     ]);
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.set_menus([Menu::new("globe").items([
         MenuItem::action("New thread", NewThread),
+        MenuItem::action("Toggle sidebar", ToggleSidebar),
+        MenuItem::action("Next space", NextSpace),
+        MenuItem::action("Previous space", PreviousSpace),
+        MenuItem::action("Space profile…", EditSpace),
         MenuItem::action("Settings…", OpenSettings),
         MenuItem::separator(),
         MenuItem::action("Quit globe", Quit),
     ])]);
 }
 
-const SIDEBAR_WIDTH: Pixels = px(264.);
-const SIDEBAR_TOP: Pixels = px(51.);
+const SIDEBAR_TOP: Pixels = px(44.);
 const CARD_INSET: Pixels = px(8.);
 const EXAMPLE: &str = "Event name migration";
+
+fn fit_sidebar(width: Pixels, viewport: Pixels) -> Pixels {
+    let room = viewport - CARD_INSET - px(448.);
+    width.min(room).clamp(px(220.), px(480.))
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
@@ -75,11 +100,16 @@ struct Slide {
 pub struct Shell {
     spaces: Vec<Space>,
     active: usize,
+    icon: Icon,
+    sidebar_width: Pixels,
+    sidebar_collapsed: bool,
+    sidebar_drag_offset: Option<Pixels>,
     preferences: Option<PathBuf>,
     worker: Option<Worker>,
     watcher: Option<(PathBuf, Task<()>)>,
     grain: Arc<RenderImage>,
     panel: Option<Panel>,
+    profile: Option<profile::Editor>,
     dial: dial::Dial,
     focus: FocusHandle,
     subscriptions: Entity<Subscriptions>,
@@ -96,6 +126,9 @@ impl Shell {
             .as_deref()
             .and_then(|path| Settings::load(path).ok())
             .unwrap_or_default();
+        if !test {
+            settings.icon.apply();
+        }
         if settings.projects.is_empty() {
             let root = std::env::current_dir()
                 .ok()
@@ -104,11 +137,17 @@ impl Shell {
             settings.projects.push(Project {
                 root: root.canonicalize().unwrap_or(root),
                 theme: Theme::for_space(0),
+                profile: Default::default(),
+                last_thread: None,
             });
         }
         let mut this = Self {
             spaces: Vec::new(),
             active: settings.active,
+            icon: settings.icon,
+            sidebar_width: settings.sidebar_width,
+            sidebar_collapsed: settings.sidebar_collapsed,
+            sidebar_drag_offset: None,
             worker: preferences
                 .as_ref()
                 .and_then(|p| p.parent())
@@ -117,6 +156,7 @@ impl Shell {
             watcher: None,
             grain: theme::dither(),
             panel: None,
+            profile: None,
             dial: dial::Dial::new(cx),
             focus: cx.focus_handle(),
             subscriptions: cx.new(Subscriptions::new),
@@ -158,7 +198,12 @@ impl Shell {
         let example = cx.new(|cx| Transcript::new(example::conversation(), cx));
         cx.subscribe(&example, |_, _, _: &PromptChanged, cx| cx.notify())
             .detach();
-        let chat = self.chat(Record::new(project.root.clone()), window, cx);
+        let chat = self.chat(
+            Record::new(project.root.clone()),
+            &project.profile.model,
+            window,
+            cx,
+        );
         let graph = cx.new(|_| Graph::new(project.theme));
         self.spaces.push(Space {
             project,
@@ -174,10 +219,23 @@ impl Shell {
         self.load_threads(self.spaces.len() - 1, window, cx);
     }
 
+    fn set_default(&mut self, model: Model, cx: &mut Context<Self>) {
+        let space = &mut self.spaces[self.active];
+        space.project.profile.model = model.clone();
+        for chat in &space.threads {
+            chat.update(cx, |chat, cx| chat.set_space_default(model.clone(), cx));
+        }
+        self.save();
+        cx.notify();
+    }
+
     fn save(&mut self) {
         if let Some(file) = &self.preferences {
             let snapshot = Settings {
                 active: self.active,
+                icon: self.icon,
+                sidebar_width: self.sidebar_width,
+                sidebar_collapsed: self.sidebar_collapsed,
                 projects: self.spaces.iter().map(|s| s.project.clone()).collect(),
             };
             self.error = snapshot.save(file).err().map(|_| "Couldn’t save spaces");
@@ -201,19 +259,40 @@ impl Shell {
         self.focus_page(window, cx);
     }
 
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+        self.sidebar_drag_offset = None;
+        self.swipe = Swipe::default();
+        self.slide = None;
+        self.save();
+        cx.notify();
+    }
+
+    fn can_slide(&self, cx: &App) -> bool {
+        !self.sidebar_collapsed
+            && self.panel.is_none()
+            && self.sidebar_drag_offset.is_none()
+            && !reduce_motion(cx)
+    }
+
     fn switch(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index == self.active || index >= self.spaces.len() {
             return;
         }
+        self.profile = None;
         let from = self.active;
         self.spaces[from].graph.update(cx, |g, _| g.stop());
         self.active = index;
         self.activate(window, cx);
-        self.slide = (self.panel.is_none() && !reduce_motion(cx)).then(|| Slide {
+        self.slide = self.can_slide(cx).then(|| Slide {
             from,
             direction: if index > from { 1. } else { -1. },
             start: cx.background_executor().now(),
-            offset: if index > from { 1. } else { -1. } * f32::from(window.viewport_size().width),
+            offset: if index > from { 1. } else { -1. }
+                * f32::from(fit_sidebar(
+                    self.sidebar_width,
+                    window.viewport_size().width,
+                )),
         });
         self.save();
         cx.notify();
@@ -237,6 +316,8 @@ impl Shell {
                     Project {
                         root,
                         theme: Theme::for_space(i),
+                        profile: Default::default(),
+                        last_thread: None,
                     },
                     window,
                     cx,
@@ -280,6 +361,7 @@ impl Shell {
             return;
         }
         self.slide = None;
+        self.profile = None;
         self.spaces.remove(self.active).shutdown(cx);
         self.active = self.active.min(self.spaces.len() - 1);
         self.activate(window, cx);
@@ -288,6 +370,10 @@ impl Shell {
     }
 
     fn on_swipe(&mut self, e: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sidebar_drag_offset.is_some() {
+            cx.stop_propagation();
+            return;
+        }
         let space = &self.spaces[self.active];
         if self.spaces.len() < 2 && space.page != Page::Graph {
             return;
@@ -298,7 +384,8 @@ impl Shell {
             Intent::Rotate => space.graph.update(cx, |g, cx| g.scroll(e, now, cx)),
             Intent::Pass => return,
             Intent::Preview(dx) => {
-                if !reduce_motion(cx) {
+                if self.can_slide(cx) {
+                    self.slide = None;
                     let direction = if dx < 0. { 1 } else { -1 };
                     if let Some(index) = self
                         .active
@@ -316,7 +403,12 @@ impl Shell {
                 }
             }
             Intent::Switch(direction) => {
-                let offset = self.slide.as_ref().map(|s| s.offset).unwrap_or(0.);
+                let offset = self
+                    .slide
+                    .as_ref()
+                    .filter(|s| s.direction == -(direction as f32))
+                    .map(|s| s.offset)
+                    .unwrap_or(0.);
                 if let Some(index) = self
                     .active
                     .checked_add_signed(direction)
@@ -504,42 +596,79 @@ impl Shell {
         .child(space.example.clone())
     }
 
-    fn page(&self, index: usize, x: f32, height: Pixels, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn space_sidebar(
+        &self,
+        index: usize,
+        x: f32,
+        sidebar: Size<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         div()
-            .id(("page", index))
+            .id(("space-panel", index))
             .absolute()
             .top_0()
             .left(px(x))
             .size_full()
             .overflow_hidden()
-            .child(self.spaces[index].project.theme.backdrop(&self.grain))
-            .child(
-                div()
-                    .relative()
-                    .size_full()
-                    .flex()
-                    .child(self.sidebar(index, height, cx))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .py(CARD_INSET)
-                            .pr(CARD_INSET)
-                            .child(self.content(index, cx)),
-                    ),
-            )
+            .when(index != self.active, |panel| {
+                panel.child(self.spaces[index].project.theme.backdrop(&self.grain, None))
+            })
+            .child(self.sidebar(index, sidebar, cx))
+    }
+
+    fn sidebar_rail(
+        &mut self,
+        sidebar: Size<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let width = sidebar.width;
+        let mut rail = div()
+            .relative()
+            .h_full()
+            .w(width)
+            .flex_shrink_0()
+            .overflow_hidden();
+        let mut x = 0.;
+        if let Some(slide) = &self.slide {
+            let progress = cx
+                .background_executor()
+                .now()
+                .saturating_duration_since(slide.start)
+                .as_secs_f32()
+                / 0.24;
+            if progress < 1. && !reduce_motion(cx) {
+                x = slide.offset * (1. - progress).powi(3);
+                rail = rail.child(self.space_sidebar(
+                    slide.from,
+                    x - slide.direction * f32::from(width),
+                    sidebar,
+                    cx,
+                ));
+                window.request_animation_frame();
+            } else {
+                self.slide = None;
+            }
+        }
+        rail.child(self.space_sidebar(self.active, x, sidebar, cx))
     }
 }
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport = window.viewport_size();
+        let requested = self
+            .sidebar_drag_offset
+            .map_or(self.sidebar_width, |offset| {
+                window.mouse_position().x - offset
+            });
+        let width = fit_sidebar(requested, viewport.width);
+        let collapsed = self.sidebar_collapsed && self.panel.is_none();
         let mut root = div()
             .on_mouse_down(MouseButton::Left, move |event, window, _| {
                 let pos = event.position;
                 if event.click_count == 2
-                    && (pos.y < CARD_INSET || (pos.y < SIDEBAR_TOP && pos.x < SIDEBAR_WIDTH))
+                    && (pos.y < CARD_INSET || (pos.y < SIDEBAR_TOP && (collapsed || pos.x < width)))
                 {
                     window.zoom_window();
                 }
@@ -555,13 +684,44 @@ impl Render for Shell {
             return root
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                     if event.keystroke.key == "escape" {
-                        this.close_settings(window, cx);
+                        if this.profile.is_some() {
+                            this.escape_profile(window, cx);
+                        } else {
+                            this.close_settings(window, cx);
+                        }
                         cx.stop_propagation();
                     }
                 }))
-                .child(self.settings_view(panel, viewport, cx));
+                .child(self.settings_view(panel, viewport, width, cx))
+                .child(self.title_bar(width, cx))
+                .child(self.sidebar_handle(width, cx));
         }
-        root = root.on_action(cx.listener(|this, _: &NewThread, w, cx| this.new_thread(w, cx)));
+        root = root
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
+            .on_action(cx.listener(|this, _: &NewThread, w, cx| this.new_thread(w, cx)))
+            .on_action(cx.listener(|this, _: &EditSpace, w, cx| this.open_profile(w, cx)))
+            .on_action(cx.listener(|this, _: &NextSpace, w, cx| {
+                this.switch((this.active + 1) % this.spaces.len(), w, cx)
+            }))
+            .on_action(cx.listener(|this, _: &PreviousSpace, w, cx| {
+                this.switch(
+                    (this.active + this.spaces.len() - 1) % this.spaces.len(),
+                    w,
+                    cx,
+                )
+            }))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
+                let key = &event.keystroke;
+                if key.modifiers.platform
+                    && !key.modifiers.alt
+                    && !key.modifiers.shift
+                    && !key.modifiers.control
+                    && let Ok(number @ 1..=9) = key.key.parse::<usize>()
+                {
+                    this.switch(number - 1, w, cx);
+                    cx.stop_propagation();
+                }
+            }));
         let listener = cx.listener(Self::on_swipe);
         root = root.child(
             canvas(
@@ -577,32 +737,42 @@ impl Render for Shell {
             .absolute()
             .size_full(),
         );
-        let mut x = 0.;
-        if let Some(slide) = &self.slide {
-            let progress = cx
-                .background_executor()
-                .now()
-                .saturating_duration_since(slide.start)
-                .as_secs_f32()
-                / 0.32;
-            if progress < 1. && !reduce_motion(cx) {
-                x = slide.offset * (1. - progress).powi(3);
-                root = root.child(self.page(
-                    slide.from,
-                    x - slide.direction * f32::from(viewport.width),
-                    viewport.height,
-                    cx,
-                ));
-                window.request_animation_frame();
-            } else {
-                self.slide = None;
-            }
-        }
-        root.child(self.page(self.active, x, viewport.height, cx))
+        let left = if collapsed { CARD_INSET } else { width };
+        root.child(
+            self.spaces[self.active]
+                .project
+                .theme
+                .backdrop(&self.grain, Some(left)),
+        )
+        .child(
+            div()
+                .relative()
+                .size_full()
+                .flex()
+                .when(!collapsed, |s| {
+                    s.child(self.sidebar_rail(size(width, viewport.height), window, cx))
+                })
+                .child(
+                    div()
+                        .id(("space-content", self.active))
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .py(CARD_INSET)
+                        .pr(CARD_INSET)
+                        .when(collapsed, |s| s.pl(CARD_INSET).pt(SIDEBAR_TOP))
+                        .child(self.content(self.active, cx)),
+                ),
+        )
+        .child(self.title_bar(width, cx))
+        .when(!collapsed && self.slide.is_none(), |s| {
+            s.child(self.sidebar_handle(width, cx))
+        })
     }
 }
 
 mod dial;
+mod profile;
 mod settings;
 mod sidebar;
 mod subscriptions;

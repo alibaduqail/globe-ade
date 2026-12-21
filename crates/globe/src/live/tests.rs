@@ -12,7 +12,7 @@ fn open(cx: &mut TestAppContext) -> (Entity<Live>, &mut VisualTestContext) {
 }
 
 fn sync(view: &Entity<Live>, session: &Session, cx: &mut VisualTestContext) {
-    view.update(cx, |live, cx| live.sync(session, cx));
+    view.update(cx, |live, cx| live.sync(session, &Default::default(), cx));
     cx.run_until_parked();
 }
 

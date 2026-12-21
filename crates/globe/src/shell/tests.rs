@@ -1,5 +1,5 @@
 // A glob import would bring in `gpui::test` and make `#[gpui::test]` expand into itself.
-use super::{CARD_INSET, SIDEBAR_WIDTH, Shell};
+use super::{CARD_INSET, Shell};
 use crate::{
     archive::Worker,
     history::{History, Record},
@@ -26,11 +26,144 @@ fn the_card_takes_the_width_the_sidebar_leaves(cx: &mut TestAppContext) {
         let sidebar = cx.debug_bounds("sidebar").unwrap();
         let card = cx.debug_bounds("card").unwrap();
         assert_eq!(sidebar.left(), px(0.));
-        assert_eq!(sidebar.size.width, SIDEBAR_WIDTH);
+        assert_eq!(sidebar.size.width, px(264.));
         assert_eq!(card.left(), sidebar.right());
         assert_eq!(card.right(), px(width) - CARD_INSET);
         assert_eq!(card.size.height, px(600.) - CARD_INSET * 2.);
     }
+}
+
+#[gpui::test]
+fn sidebar_drag_previews_the_width_and_saves_only_a_changed_release(cx: &mut TestAppContext) {
+    use gpui::MouseButton::Left;
+    let (shell, cx) = setup(cx);
+    let storage = tempfile::tempdir().unwrap();
+    let file = storage.path().join("spaces.json");
+    shell.update(cx, |s, _| s.preferences = Some(file.clone()));
+    cx.simulate_resize(size(px(1200.), px(800.)));
+    cx.run_until_parked();
+
+    let start = point(px(262.), px(30.));
+    cx.simulate_event(gpui::MouseDownEvent {
+        button: Left,
+        position: start,
+        click_count: 2,
+        ..Default::default()
+    });
+    cx.simulate_mouse_up(start, Left, Modifiers::default());
+    assert!(!file.exists());
+
+    cx.simulate_mouse_down(start, Left, Modifiers::default());
+    cx.simulate_mouse_move(point(px(362.), px(180.)), Left, Modifiers::default());
+    assert_eq!(cx.debug_bounds("sidebar").unwrap().right(), px(364.));
+    assert_eq!(cx.debug_bounds("globe-brand").unwrap().center().x, px(182.));
+    assert_eq!(cx.debug_bounds("card").unwrap().left(), px(364.));
+    assert!(!file.exists());
+    cx.simulate_mouse_up(point(px(398.), px(240.)), Left, Modifiers::default());
+    assert_eq!(
+        super::Settings::load(&file).unwrap().sidebar_width,
+        px(400.)
+    );
+    cx.simulate_mouse_move(point(px(500.), px(300.)), None, Modifiers::default());
+    assert_eq!(cx.debug_bounds("card").unwrap().left(), px(400.));
+    add_project(cx);
+    assert_eq!(cx.debug_bounds("card").unwrap().left(), px(400.));
+}
+
+fn drag_sidebar(cx: &mut VisualTestContext, x: f32) {
+    use gpui::MouseButton::Left;
+    let start = cx.debug_bounds("sidebar-handle").unwrap().center();
+    let end = point(px(x), start.y);
+    cx.simulate_mouse_down(start, Left, Modifiers::default());
+    cx.simulate_mouse_move(end, Left, Modifiers::default());
+    cx.simulate_mouse_up(end, Left, Modifiers::default());
+}
+
+#[gpui::test]
+fn collapsing_the_sidebar_keeps_focus_and_restores_the_resized_width(cx: &mut TestAppContext) {
+    cx.update(super::register_menu);
+    let (shell, cx) = setup(cx);
+    let storage = tempfile::tempdir().unwrap();
+    let file = storage.path().join("spaces.json");
+    shell.update(cx, |s, _| s.preferences = Some(file.clone()));
+    cx.simulate_resize(size(px(960.), px(800.)));
+    cx.run_until_parked();
+    drag_sidebar(cx, 360.);
+    let focus = cx.update(|w, cx| w.focused(cx).unwrap());
+    let toggle = cx.debug_bounds("toggle-sidebar").unwrap();
+    click(cx, "toggle-sidebar");
+    assert!(cx.update(|w, _| focus.is_focused(w)));
+    assert_eq!(cx.debug_bounds("toggle-sidebar").unwrap(), toggle);
+    assert!(cx.debug_bounds("sidebar").is_none());
+    assert!(cx.debug_bounds("sidebar-handle").is_none());
+    let card = cx.debug_bounds("card").unwrap();
+    assert_eq!(card.origin, point(px(8.), px(44.)));
+    assert_eq!(card.right(), px(952.));
+    assert_eq!(card.bottom(), px(792.));
+    let saved = super::Settings::load(&file).unwrap();
+    assert!(saved.sidebar_collapsed);
+    assert_eq!(saved.sidebar_width, px(360.));
+
+    cx.simulate_keystrokes("cmd-s");
+    assert!(cx.update(|w, _| focus.is_focused(w)));
+    assert_eq!(cx.debug_bounds("sidebar").unwrap().right(), px(360.));
+    assert_eq!(cx.debug_bounds("card").unwrap().left(), px(360.));
+    assert!(!super::Settings::load(&file).unwrap().sidebar_collapsed);
+    cx.simulate_keystrokes("cmd-s");
+    assert!(cx.debug_bounds("sidebar").is_none());
+}
+
+#[gpui::test]
+fn settings_stay_accessible_with_the_workspace_sidebar_hidden(cx: &mut TestAppContext) {
+    let (_, cx) = setup(cx);
+    cx.simulate_resize(size(px(720.), px(500.)));
+    cx.run_until_parked();
+    click(cx, "example");
+    click(cx, "toggle-sidebar");
+    click(cx, "settings");
+    assert_eq!(cx.debug_bounds("settings-panel").unwrap().left(), px(264.));
+    assert!(cx.debug_bounds("sidebar-handle").is_some());
+    click(cx, "spaces");
+    click(cx, "done");
+    assert!(cx.debug_bounds("transcript").is_some());
+    assert!(cx.debug_bounds("sidebar").is_none());
+    click(cx, "toggle-sidebar");
+    assert!(cx.debug_bounds("sidebar").is_some());
+}
+
+#[gpui::test]
+fn sidebar_limits_keep_settings_usable_and_restore_the_preferred_width(cx: &mut TestAppContext) {
+    let (_, cx) = setup(cx);
+    cx.simulate_resize(size(px(960.), px(800.)));
+    cx.run_until_parked();
+    drag_sidebar(cx, 80.);
+    assert_eq!(cx.debug_bounds("card").unwrap().left(), px(220.));
+    let brand = cx.debug_bounds("globe-brand").unwrap();
+    assert_eq!(brand.center().x, px(110.));
+    assert!(brand.left() >= px(80.));
+    assert!(brand.bottom() <= px(44.));
+    assert!(brand.right() <= cx.debug_bounds("settings").unwrap().left());
+    add_project(cx);
+    click(cx, "settings");
+    assert_eq!(cx.debug_bounds("settings-panel").unwrap().left(), px(220.));
+    assert_eq!(cx.debug_bounds("globe-brand").unwrap(), brand);
+    let dial = cx.debug_bounds("dither").unwrap();
+    drag_sidebar(cx, 800.);
+    let panel = cx.debug_bounds("settings-panel").unwrap();
+    assert_eq!(panel.left(), px(480.));
+    assert_eq!(cx.debug_bounds("globe-brand").unwrap().center().x, px(240.));
+    assert!(cx.debug_bounds("dither").unwrap().size.width < dial.size.width);
+    assert!(cx.debug_bounds("app-icon-11").unwrap().right() <= panel.right());
+    click(cx, "done");
+
+    cx.simulate_resize(size(px(720.), px(500.)));
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("card").unwrap().size.width, px(448.));
+    assert_eq!(cx.debug_bounds("globe-brand").unwrap().center().x, px(132.));
+    click(cx, "sidebar-handle");
+    cx.simulate_resize(size(px(1200.), px(800.)));
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("card").unwrap().left(), px(480.));
 }
 
 #[gpui::test]
@@ -174,6 +307,35 @@ fn preferences_and_pages_are_independent_on_a_small_window(cx: &mut TestAppConte
     click(cx, "done");
     assert_eq!(shell.read_with(cx, |s, _| s.spaces.len()), 1);
     assert!(cx.debug_bounds("transcript").is_some());
+}
+
+#[gpui::test]
+fn app_icon_persists_across_spaces_and_theme_resets(cx: &mut TestAppContext) {
+    let (shell, cx) = setup(cx);
+    let storage = tempfile::tempdir().unwrap();
+    let file = storage.path().join("spaces.json");
+    shell.update(cx, |s, _| s.preferences = Some(file.clone()));
+    cx.simulate_resize(size(px(1240.), px(820.)));
+    cx.run_until_parked();
+    add_project(cx);
+    click(cx, "settings");
+    click(cx, "app-icon-11");
+    let chosen = crate::icon::Icon::ALL[11];
+    assert_eq!(super::Settings::load(&file).unwrap().icon, chosen);
+    click(cx, "spaces");
+    click(cx, "activate-0");
+    click(cx, "appearance");
+    click(cx, "reset-theme");
+    assert_eq!(shell.read_with(cx, |s, _| s.icon), chosen);
+    assert_eq!(super::Settings::load(&file).unwrap().icon, chosen);
+
+    cx.simulate_resize(size(px(720.), px(500.)));
+    cx.run_until_parked();
+    let panel = cx.debug_bounds("settings-panel").unwrap();
+    let last = cx.debug_bounds("app-icon-11").unwrap();
+    assert!(last.right() <= panel.right());
+    assert!(last.size.width >= px(28.));
+    assert!(last.size.height >= px(28.));
 }
 
 #[gpui::test]

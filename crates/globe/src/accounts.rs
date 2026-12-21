@@ -2,7 +2,7 @@
 //!
 //! Their output can hold an email address or part of a key. None of it leaves this file.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     io::Read,
     os::unix::process::CommandExt,
@@ -22,8 +22,9 @@ const POLL: Duration = Duration::from_millis(50);
 const OUTPUT_LIMIT: u64 = 64 * 1024;
 const CHILD_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Provider {
+    #[default]
     Claude,
     Codex,
 }
@@ -42,6 +43,13 @@ pub(crate) enum Status {
 }
 
 impl Provider {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude Code",
+            Self::Codex => "Codex",
+        }
+    }
+
     /// Blocks for up to 10 seconds. Call it off the main thread.
     pub(crate) fn status(self) -> Status {
         let Some(program) = self.program() else {
@@ -101,7 +109,7 @@ impl Provider {
 }
 
 /// Runs from `/` so the CLI cannot pick up a project's settings.
-fn command(program: PathBuf) -> Command {
+pub(crate) fn command(program: PathBuf) -> Command {
     let mut command = Command::new(program);
     command
         .current_dir("/")
@@ -161,7 +169,7 @@ fn drain(stream: impl Read + Send + 'static) -> Receiver<String> {
 
 /// Kills the whole process group. An npm install runs the real CLI as a child of a wrapper, and
 /// that child would keep the sign-in port open.
-fn stop(child: &mut Child) {
+pub(crate) fn stop(child: &mut Child) {
     let _ = Command::new("/bin/kill")
         .args(["-KILL", &format!("-{}", child.id())])
         .stdin(Stdio::null())

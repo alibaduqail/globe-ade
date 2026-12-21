@@ -1,86 +1,292 @@
-use super::{EXAMPLE, Page, SIDEBAR_WIDTH, Shell, Theme};
+use super::{EXAMPLE, Page, Shell, Theme, fit_sidebar};
 use gpui::{prelude::*, *};
 
 impl Shell {
-    fn switcher(&self, index: usize, cx: &mut Context<Self>) -> Div {
-        let start = index
-            .saturating_sub(3)
-            .min(self.spaces.len().saturating_sub(7));
+    pub(super) fn title_bar(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
+        let theme = self.spaces[self.active].project.theme;
+        let ink = rgb(theme.top.colors().1)
+            .blend(rgb(theme.bottom.colors().1).opacity(0.2))
+            .blend(rgba(0xffffff40));
+        // Leave room for the macOS window buttons at the narrowest sidebar widths.
+        let scale = (f32::from(width - px(220.)) / 24.).clamp(0., 1.);
+        let brand = div()
+            .debug_selector(|| "globe-brand".into())
+            .flex()
+            .items_center()
+            .gap(px(4. + 2. * scale))
+            .text_size(px(13. + 5. * scale))
+            .font_weight(FontWeight::BOLD)
+            .text_color(ink)
+            .child(
+                svg()
+                    .data(include_bytes!("../../../../assets/globe-mark.svg"))
+                    .size(px(16. + 6. * scale))
+                    .text_color(ink),
+            )
+            .child("globe");
+        let bar = div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .w(width)
+            .h(super::SIDEBAR_TOP)
+            .pr(px(8. + 4. * scale))
+            .flex()
+            .items_center()
+            .justify_end()
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(brand),
+            );
+        if self.panel.is_some() {
+            return bar.when(self.profile.is_none(), |bar| {
+                bar.child(
+                    super::settings::button("done", "Done")
+                        .debug_selector(|| "done".into())
+                        .px(px(9.))
+                        .h(px(26.))
+                        .bg(rgba(0xffffff26))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, w, cx| this.close_settings(w, cx))),
+                )
+            });
+        }
+        let control = |id: &'static str, label: &'static str, tip: &'static str| {
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .role(Role::Button)
+                .aria_label(label)
+                .tooltip(move |_, cx| cx.new(|_| SpaceTip(tip.into())).into())
+                .size(px(28.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(7.))
+                .text_color(rgba(0xffffffe6))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgba(0xffffff22)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        };
+        let (label, tip) = if self.sidebar_collapsed {
+            ("Show sidebar", "Show sidebar  ⌘S")
+        } else {
+            ("Hide sidebar", "Hide sidebar  ⌘S")
+        };
+        bar.child(
+            control("settings", "Settings", "Settings  ⌘,")
+                .text_size(px(19.))
+                .child("⚙")
+                .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
+        )
+        .child(
+            control("toggle-sidebar", label, tip)
+                .child(
+                    svg()
+                        .data(include_bytes!("../../../../assets/sidebar-toggle.svg"))
+                        .size(px(19.))
+                        .text_color(rgba(0xffffffe6)),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
+        )
+    }
+
+    pub(super) fn sidebar_handle(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
+        let dragging = self.sidebar_drag_offset.is_some();
+        let motion = cx.listener(|_, _: &MouseMoveEvent, _, cx| {
+            cx.stop_propagation();
+            cx.notify();
+        });
+        let release = cx.listener(|this, e: &MouseUpEvent, window, cx| {
+            if let Some(offset) = this.sidebar_drag_offset.take() {
+                let viewport = window.viewport_size().width;
+                let next = fit_sidebar(e.position.x - offset, viewport);
+                if next != fit_sidebar(this.sidebar_width, viewport) {
+                    this.sidebar_width = next;
+                    this.save();
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }
+        });
         div()
-            .h(px(36.))
+            .debug_selector(|| "sidebar-handle".into())
+            .absolute()
+            .top_0()
+            .left(width - px(4.))
+            .w(px(8.))
+            .h_full()
+            .block_mouse_except_scroll()
+            .cursor(CursorStyle::ResizeLeftRight)
+            .border_l_2()
+            .border_color(transparent_black())
+            .hover(|s| s.border_color(rgba(0xffffff4d)))
+            .when(dragging, |s| s.border_color(rgba(0xffffff70)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                    this.sidebar_drag_offset = Some(e.position.x - width);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, _| {
+                        if dragging {
+                            window.set_window_cursor_style(CursorStyle::ResizeLeftRight);
+                            window.on_mouse_event(move |e: &MouseMoveEvent, phase, w, cx| {
+                                if phase == DispatchPhase::Capture && e.dragging() {
+                                    motion(e, w, cx);
+                                }
+                            });
+                        }
+                        window.on_mouse_event(move |e: &MouseUpEvent, phase, w, cx| {
+                            if phase == DispatchPhase::Capture && e.button == MouseButton::Left {
+                                release(e, w, cx);
+                            }
+                        });
+                    },
+                )
+                .size_full(),
+            )
+    }
+
+    fn switcher(&self, index: usize, width: Pixels, cx: &mut Context<Self>) -> Div {
+        let capacity = (f32::from(width - px(28.) - px(48.)) / 34.) as usize;
+        let start = index
+            .saturating_sub(capacity / 2)
+            .min(self.spaces.len().saturating_sub(capacity));
+        let arrow = |id: &'static str, label, glyph: &'static str, target: Option<usize>| {
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .role(Role::Button)
+                .aria_label(label)
+                .w(px(24.))
+                .h(px(30.))
+                .rounded(px(8.))
+                .text_center()
+                .text_size(px(20.))
+                .child(glyph)
+                .when_some(target, |s, to| {
+                    s.cursor_pointer()
+                        .hover(|s| s.bg(rgba(0xffffff14)))
+                        .on_click(cx.listener(move |this, _, w, cx| this.switch(to, w, cx)))
+                })
+                .when(target.is_none(), |s| s.opacity(0.35))
+        };
+        let spaces = self
+            .spaces
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(capacity)
+            .map(|(i, space)| {
+                let selected = index == i;
+                let mut tip = space.project.name();
+                let mut status = None;
+                for chat in &space.threads {
+                    let chat = chat.read(cx);
+                    if chat.archived() {
+                        continue;
+                    }
+                    if chat.needs_attention() {
+                        status = Some(("Needs attention", 0xffcc81));
+                        break;
+                    }
+                    if chat.busy() {
+                        status = Some(("Running", 0x9ed6ff));
+                    }
+                }
+                if let Some((label, _)) = status {
+                    tip.push_str(&format!(" · {label}"));
+                }
+                if selected {
+                    tip.push_str(" · Edit profile");
+                } else if i < 9 {
+                    tip.push_str(&format!("  ⌘{}", i + 1));
+                }
+                let tip = SharedString::from(tip);
+                div()
+                    .id(("space", i))
+                    .debug_selector(move || format!("space-{i}"))
+                    .role(Role::Button)
+                    .aria_selected(selected)
+                    .aria_label(tip.clone())
+                    .tooltip(move |_, cx| cx.new(|_| SpaceTip(tip.clone())).into())
+                    .size(px(34.))
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(11.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(0xffffff24)))
+                    .child(
+                        div()
+                            .size(px(30.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(10.))
+                            .when(selected, |s| s.border_2().border_color(white()))
+                            .child(space.project.emblem(if selected { 22. } else { 20. })),
+                    )
+                    .when_some(status, |s, (_, color)| {
+                        s.child(
+                            div()
+                                .debug_selector(move || format!("space-status-{i}"))
+                                .absolute()
+                                .top(px(1.))
+                                .right(px(1.))
+                                .size(px(10.))
+                                .rounded_full()
+                                .border_2()
+                                .border_color(rgb(0x272032))
+                                .bg(rgb(color)),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.active == i {
+                            this.open_profile(window, cx);
+                        } else {
+                            this.switch(i, window, cx);
+                        }
+                    }))
+            });
+        div()
+            .h(px(42.))
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_between()
-            .child(
-                div()
-                    .id("prev-space")
-                    .debug_selector(|| "prev-space".into())
-                    .w(px(24.))
-                    .text_center()
-                    .text_size(px(20.))
-                    .child("‹")
-                    .when(index > 0, |s| {
-                        s.cursor_pointer()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.switch(index - 1, window, cx)
-                            }))
-                    })
-                    .when(index == 0, |s| s.opacity(0.35)),
-            )
-            .child(
-                div().flex().items_center().children(
-                    self.spaces
-                        .iter()
-                        .enumerate()
-                        .skip(start)
-                        .take(7)
-                        .map(|(i, space)| {
-                            let theme = space.project.theme;
-                            let name = SharedString::from(space.project.name());
-                            div()
-                                .id(("space", i))
-                                .debug_selector(move || format!("space-{i}"))
-                                .tooltip(move |_, cx| cx.new(|_| SpaceTip(name.clone())).into())
-                                .w(px(24.))
-                                .h(px(30.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .child(
-                                    div()
-                                        .size(px(if index == i { 16. } else { 11. }))
-                                        .rounded_full()
-                                        .bg(linear_gradient(
-                                            135.,
-                                            linear_color_stop(rgb(theme.top.colors().1), 0.),
-                                            linear_color_stop(rgb(theme.bottom.colors().1), 1.),
-                                        ))
-                                        .when(i == index, |s| s.border_2().border_color(white())),
-                                )
-                                .on_click(cx.listener(move |this, _, w, cx| this.switch(i, w, cx)))
-                        }),
-                ),
-            )
-            .child(
-                div()
-                    .id("next-space")
-                    .debug_selector(|| "next-space".into())
-                    .w(px(24.))
-                    .text_center()
-                    .text_size(px(20.))
-                    .child("›")
-                    .when(index + 1 < self.spaces.len(), |s| {
-                        s.cursor_pointer()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.switch(index + 1, window, cx)
-                            }))
-                    })
-                    .when(index + 1 == self.spaces.len(), |s| s.opacity(0.35)),
-            )
+            .child(arrow(
+                "prev-space",
+                "Previous space",
+                "‹",
+                index.checked_sub(1),
+            ))
+            .child(div().flex().items_center().children(spaces))
+            .child(arrow(
+                "next-space",
+                "Next space",
+                "›",
+                (index + 1 < self.spaces.len()).then_some(index + 1),
+            ))
     }
-    pub(super) fn sidebar(&self, index: usize, height: Pixels, cx: &mut Context<Self>) -> Div {
+
+    pub(super) fn sidebar(&self, index: usize, size: Size<Pixels>, cx: &mut Context<Self>) -> Div {
+        let narrow = size.width < px(250.);
+        let height = size.height;
         let space = &self.spaces[index];
         let example = space.example.read(cx);
         let current = example.current;
@@ -89,25 +295,9 @@ impl Shell {
         let previous = space.previous;
         let theme = space.project.theme;
         let show_prompts = space.page == Page::Example && height > px(680.);
-        let settings_button = div()
-            .id("settings")
-            .debug_selector(|| "settings".into())
-            .flex()
-            .items_center()
-            .gap(px(5.))
-            .text_size(px(12.))
-            .px(px(9.))
-            .h(px(27.))
-            .rounded(px(8.))
-            .cursor_pointer()
-            .bg(rgba(0xffffff14))
-            .hover(|s| s.bg(rgba(0xffffff29)))
-            .child(div().text_size(px(16.)).child("⚙"))
-            .child("Settings")
-            .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx)));
         div()
             .debug_selector(|| "sidebar".into())
-            .w(SIDEBAR_WIDTH)
+            .w(size.width)
             .h_full()
             .flex_shrink_0()
             .flex()
@@ -120,44 +310,80 @@ impl Shell {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(9.))
-                    .px(px(8.))
-                    .mb(px(19.))
-                    .child(globe_mark())
+                    .mb(px(9.))
+                    .gap(px(4.))
                     .child(
                         div()
-                            .font_weight(FontWeight::BOLD)
-                            .text_size(px(23.))
-                            .child("globe"),
-                    )
-                    .child(div().flex_1())
-                    .child(settings_button),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .px(px(9.))
-                    .mb(px(15.))
-                    .gap(px(8.))
-                    .child(
-                        div()
+                            .id("profile")
+                            .debug_selector(|| "profile".into())
+                            .role(Role::Button)
+                            .aria_label(format!("Edit {} space profile", space.project.name()))
+                            .tooltip(|_, cx| {
+                                cx.new(|_| SpaceTip("Edit space profile  ⇧⌘,".into()))
+                                    .into()
+                            })
                             .flex_1()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(16.))
-                            .child(space.project.name()),
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .px(px(6.))
+                            .h(px(48.))
+                            .rounded(px(10.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgba(0xffffff15)))
+                            .child(space.project.emblem(31.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_size(px(15.))
+                                            .child(space.project.name()),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(11.))
+                                            .text_color(rgba(0xffffffcd))
+                                            .child(space.project.profile.model.label()),
+                                    ),
+                            )
+                            .child(div().text_color(rgba(0xffffffcd)).child("›"))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.open_profile(window, cx)),
+                            ),
                     )
                     .child(
                         div()
                             .id("open-folder")
                             .debug_selector(|| "open-folder".into())
+                            .role(Role::Button)
+                            .aria_label("Add project")
+                            .flex_shrink_0()
+                            .h(px(30.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .px(px(5.))
+                            .rounded(px(8.))
                             .text_size(px(12.))
                             .text_color(rgba(0xffffffd9))
                             .cursor_pointer()
-                            .hover(|s| s.text_color(white()))
+                            .when(narrow, |s| {
+                                s.w(px(30.))
+                                    .text_size(px(19.))
+                                    .bg(rgba(0xffffff10))
+                                    .tooltip(|_, cx| {
+                                        cx.new(|_| SpaceTip("Add project".into())).into()
+                                    })
+                            })
+                            .hover(|s| s.text_color(white()).bg(rgba(0xffffff14)))
                             .on_click(cx.listener(Self::add))
-                            .child("+ Project"),
+                            .child(if narrow { "+" } else { "+ Project" }),
                     ),
             )
             .when_some(self.error, |s, message| s.child(label(message)))
@@ -217,7 +443,7 @@ impl Shell {
                                     .rounded_full()
                                     .bg(rgb(theme.bottom.colors().1)),
                             )
-                            .child(EXAMPLE),
+                            .child(div().truncate().child(EXAMPLE)),
                     )
                     .when(expanded, |s| s.child(graph_key(theme, height < px(590.))))
                     .when(show_prompts, |s| {
@@ -251,7 +477,7 @@ impl Shell {
                                             .text_color(rgba(0xffffffae))
                                             .child((i + 1).to_string()),
                                     )
-                                    .child(title)
+                                    .child(div().truncate().child(title))
                             }),
                         )
                     }),
@@ -302,7 +528,7 @@ impl Shell {
                         )
                     }),
             )
-            .child(self.switcher(index, cx))
+            .child(self.switcher(index, size.width, cx))
     }
 }
 fn label(name: &'static str) -> Div {
@@ -315,43 +541,6 @@ fn label(name: &'static str) -> Div {
         .child(name)
 }
 
-pub(super) fn globe_mark() -> impl IntoElement {
-    canvas(
-        |_, _, _| (),
-        |bounds, _, window, _| {
-            let mut path = PathBuilder::stroke(px(1.5));
-            let p = |x: f32, y: f32| {
-                bounds.center() + point(px(x * 0.9 + y * 0.436), px(y * 0.9 - x * 0.436))
-            };
-            for radius in [12., 5.6] {
-                path.move_to(p(0., -12.));
-                for sign in [1., -1.] {
-                    let side = radius * sign;
-                    path.cubic_bezier_to(
-                        p(side, 0.),
-                        p(0.55 * side, -12. * sign),
-                        p(side, -6.6 * sign),
-                    );
-                    path.cubic_bezier_to(
-                        p(0., 12. * sign),
-                        p(side, 6.6 * sign),
-                        p(0.55 * side, 12. * sign),
-                    );
-                }
-            }
-            for y in [-7., 0., 7.] {
-                let x = if y == 0. { 12. } else { 9.7 };
-                path.move_to(p(-x, y));
-                path.curve_to(p(x, y), p(0., y * 0.6));
-            }
-            if let Ok(path) = path.build() {
-                window.paint_path(path, gpui::white());
-            }
-        },
-    )
-    .size(px(27.))
-}
-
 struct SpaceTip(SharedString);
 
 impl Render for SpaceTip {
@@ -361,6 +550,8 @@ impl Render for SpaceTip {
             .px(px(10.))
             .py(px(6.))
             .bg(rgb(0x292731))
+            .max_w(px(420.))
+            .truncate()
             .text_color(white())
             .font_family(".SystemUIFont")
             .text_size(px(12.))

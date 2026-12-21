@@ -1,11 +1,13 @@
 mod chunks;
 
+use crate::{accounts::Provider, history::Source};
 use chunks::Chunks;
 use globe_core::session::{
     BlockId, BlockState, Item, ItemContent, Outcome, Session, ToolInput, TurnState,
 };
 use gpui::{prelude::*, *};
 use gpui_component::text::TextView;
+use std::collections::BTreeMap;
 
 pub(crate) struct Live {
     list: ListState,
@@ -27,6 +29,7 @@ struct Section {
     start: usize,
     body: Chunks,
     details: Option<Details>,
+    author: Option<(Provider, SharedString)>,
     // Completing the block and receiving its tool result are separate events.
     version: Option<(BlockState, bool)>,
 }
@@ -45,6 +48,7 @@ impl Section {
             start: 0,
             body: Chunks::default(),
             details: None,
+            author: None,
             version: None,
         }
     }
@@ -138,7 +142,12 @@ impl Live {
         &mut self.sections[index]
     }
 
-    pub(crate) fn sync(&mut self, session: &Session, cx: &mut Context<Self>) {
+    pub(crate) fn sync(
+        &mut self,
+        session: &Session,
+        sources: &BTreeMap<usize, Source>,
+        cx: &mut Context<Self>,
+    ) {
         let old = self.list.item_count();
         let mut first_changed_row = old;
         let mut next = self.finished_sections;
@@ -150,7 +159,18 @@ impl Live {
                 }
             }
             if !turn.items.is_empty() {
-                self.section(&mut next, Key::Author(i));
+                let author = self.section(&mut next, Key::Author(i));
+                if author.author.is_none()
+                    && let Some(source) = sources.get(&i)
+                {
+                    let provider = source.model.provider;
+                    let label = if source.resolved.is_empty() {
+                        source.model.label()
+                    } else {
+                        format!("{} · {}", provider.name(), source.resolved)
+                    };
+                    author.author = Some((provider, label.into()));
+                }
             }
             for item in &turn.items {
                 if let Some(row) = self
@@ -240,20 +260,33 @@ impl Live {
                         .text_color(rgb(0xf7f5fd))
                         .child(section.body.parts[part].clone()),
                 ),
-            Key::Author(_) => row
-                .pt(px(20.))
-                .flex_row()
-                .items_center()
-                .gap(px(8.))
-                .text_size(px(14.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(
-                    div()
-                        .text_size(px(20.))
-                        .text_color(rgb(0xffa678))
-                        .child("✳"),
-                )
-                .child("Claude"),
+            Key::Author(_) => {
+                let (provider, label) = section
+                    .author
+                    .clone()
+                    .unwrap_or((Provider::Claude, "Claude Code".into()));
+                row.pt(px(20.))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(
+                        div()
+                            .text_size(px(20.))
+                            .text_color(rgb(if provider == Provider::Claude {
+                                0xffa678
+                            } else {
+                                0x83d3be
+                            }))
+                            .child(if provider == Provider::Claude {
+                                "✳"
+                            } else {
+                                "◇"
+                            }),
+                    )
+                    .child(div().min_w_0().truncate().child(label))
+            }
             Key::Notice(_) => row
                 .pt(px(12.))
                 .text_size(px(13.))

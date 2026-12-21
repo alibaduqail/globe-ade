@@ -1,0 +1,357 @@
+use super::{Panel, Project, Shell, Theme, settings::button};
+use crate::{
+    model_picker::{ModelPicker, Picked},
+    models::Model,
+};
+use gpui::{prelude::*, *};
+use gpui_component::input::{Input, InputEvent, InputState};
+
+const SYMBOLS: [(&str, &str); 10] = [
+    ("", "Initials"),
+    ("✦", "Spark"),
+    ("☾", "Moon"),
+    ("☀", "Sun"),
+    ("◆", "Diamond"),
+    ("✿", "Flower"),
+    ("♞", "Knight"),
+    ("⌘", "Command"),
+    ("∞", "Infinity"),
+    ("⚑", "Flag"),
+];
+
+pub(super) struct Editor {
+    name: Entity<InputState>,
+    symbol: String,
+    model: Model,
+    picker: Option<Entity<ModelPicker>>,
+    from_sidebar: bool,
+}
+
+fn initials(name: &str) -> String {
+    let letters: String = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter_map(|part| part.chars().next())
+        .flat_map(char::to_uppercase)
+        .take(2)
+        .collect();
+    if letters.is_empty() {
+        "✦".into()
+    } else {
+        letters
+    }
+}
+
+impl Project {
+    pub(super) fn emblem(&self, edge: f32) -> Div {
+        let symbol = if self.profile.symbol.is_empty() {
+            initials(&self.name())
+        } else {
+            self.profile.symbol.clone()
+        };
+        emblem(self.theme, symbol, edge)
+    }
+}
+
+fn emblem(theme: Theme, symbol: String, edge: f32) -> Div {
+    let scale = if symbol.chars().count() == 1 {
+        0.56
+    } else {
+        0.4
+    };
+    div()
+        .size(px(edge))
+        .flex_shrink_0()
+        .rounded(px(edge * 0.31))
+        .flex()
+        .items_center()
+        .justify_center()
+        .overflow_hidden()
+        .text_color(rgb(0x272032))
+        .text_size(px(edge * scale))
+        .font_weight(FontWeight::BOLD)
+        .bg(linear_gradient(
+            145.,
+            linear_color_stop(rgb(theme.top.colors().1), 0.),
+            linear_color_stop(rgb(theme.bottom.colors().1), 1.),
+        ))
+        .child(symbol)
+}
+
+impl Shell {
+    pub(super) fn open_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.profile.is_some() {
+            return;
+        }
+        let from_sidebar = self.panel.is_none();
+        self.open_settings(window, cx);
+        self.panel = Some(Panel::Spaces);
+        let project = &self.spaces[self.active].project;
+        let name = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(project.folder_name())
+                .default_value(project.profile.name.clone())
+                .validate(|s, _| s.chars().count() <= 120)
+        });
+        cx.subscribe_in(
+            &name,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => this.finish_profile(true, window, cx),
+                _ => {}
+            },
+        )
+        .detach();
+        name.update(cx, |field, cx| field.select_all(window, cx));
+        name.focus_handle(cx).focus(window, cx);
+        self.profile = Some(Editor {
+            name,
+            symbol: project.profile.symbol.clone(),
+            model: project.profile.model.clone(),
+            picker: None,
+            from_sidebar,
+        });
+        cx.notify();
+    }
+
+    fn finish_profile(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.profile.take() else {
+            return;
+        };
+        if save {
+            let profile = &mut self.spaces[self.active].project.profile;
+            profile.name = editor.name.read(cx).value().trim().to_owned();
+            profile.symbol = editor.symbol;
+            self.set_default(editor.model, cx);
+        }
+        if editor.from_sidebar {
+            self.close_settings(window, cx);
+        } else {
+            self.focus_page(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn escape_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editor) = &mut self.profile
+            && editor.picker.take().is_some()
+        {
+            editor.name.focus_handle(cx).focus(window, cx);
+            cx.notify();
+        } else {
+            self.finish_profile(false, window, cx);
+        }
+    }
+
+    fn choose_default(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = &mut self.profile else {
+            return;
+        };
+        let picker = cx.new(|cx| ModelPicker::new(editor.model.clone(), None, window, cx));
+        cx.subscribe_in(
+            &picker,
+            window,
+            |this, picker, event: &Picked, window, cx| {
+                if let Some(editor) = &mut this.profile
+                    && editor.picker.as_ref() == Some(picker)
+                {
+                    if let Picked::Model(model) = event {
+                        editor.model = model.clone();
+                    }
+                    this.escape_profile(window, cx);
+                }
+            },
+        )
+        .detach();
+        picker.read(cx).focus_handle(cx).focus(window, cx);
+        editor.picker = Some(picker);
+        cx.notify();
+    }
+}
+
+impl Editor {
+    pub(super) fn view(&self, project: &Project, cx: &mut Context<Shell>) -> Div {
+        if let Some(picker) = &self.picker {
+            return div()
+                .debug_selector(|| "profile-picker".into())
+                .w_full()
+                .max_w(px(480.))
+                .h(px(360.))
+                .child(picker.clone());
+        }
+
+        let theme = project.theme;
+        let name = self.name.read(cx).value();
+        let name = match name.trim() {
+            "" => project.folder_name(),
+            name => name.to_owned(),
+        };
+        let letters = initials(&name);
+        let symbol = if self.symbol.is_empty() {
+            letters.clone()
+        } else {
+            self.symbol.clone()
+        };
+        let path = project.root.to_string_lossy().replace(['\n', '\r'], " ");
+        let caption = |label: &'static str| {
+            div()
+                .text_size(px(13.))
+                .text_color(rgb(0xc9c7d3))
+                .font_weight(FontWeight::MEDIUM)
+                .mb(px(7.))
+                .child(label)
+        };
+        let preview = div()
+            .flex()
+            .items_center()
+            .gap(px(14.))
+            .rounded(px(14.))
+            .p(px(15.))
+            .bg(linear_gradient(
+                130.,
+                linear_color_stop(rgb(theme.top.colors().0), 0.),
+                linear_color_stop(rgb(theme.bottom.colors().0), 1.),
+            ))
+            .child(emblem(theme, symbol, 48.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(19.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(rgba(0xffffffe0))
+                            .child(format!("{:?} · {:?}", theme.top, theme.bottom)),
+                    ),
+            );
+        let symbols = div()
+            .flex()
+            .gap(px(5.))
+            .children(SYMBOLS.into_iter().enumerate().map(|(i, (symbol, label))| {
+                let selected = self.symbol == symbol;
+                div()
+                    .id(("profile-symbol", i))
+                    .debug_selector(move || format!("profile-symbol-{i}"))
+                    .role(Role::Button)
+                    .aria_label(label)
+                    .aria_selected(selected)
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(35.))
+                    .rounded(px(9.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_size(px(if i == 0 { 13. } else { 18. }))
+                    .bg(rgba(0xffffff0e))
+                    .when(!selected, |s| s.hover(|s| s.bg(rgba(0xffffff24))))
+                    .when(selected, |s| {
+                        s.bg(rgb(theme.bottom.colors().1)).text_color(rgb(0x272032))
+                    })
+                    .child(if i == 0 {
+                        letters.clone()
+                    } else {
+                        symbol.to_owned()
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(editor) = &mut this.profile {
+                            editor.symbol = symbol.to_owned();
+                            cx.notify();
+                        }
+                    }))
+            }));
+        div()
+            .debug_selector(|| "profile-editor".into())
+            .w_full()
+            .max_w(px(480.))
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .child(
+                div().child(preview).child(
+                    div()
+                        .mt(px(6.))
+                        .text_size(px(12.))
+                        .text_color(rgb(0xaaa9b5))
+                        .truncate()
+                        .text_ellipsis_start()
+                        .child(path),
+                ),
+            )
+            .child(
+                div().child(caption("Space name")).child(
+                    div()
+                        .debug_selector(|| "profile-name".into())
+                        .child(Input::new(&self.name).aria_label("Space name")),
+                ),
+            )
+            .child(div().child(caption("Symbol")).child(symbols))
+            .child(
+                div().child(caption("Default model for new threads")).child(
+                    button("profile-model", "")
+                        .debug_selector(|| "profile-model".into())
+                        .role(Role::Button)
+                        .aria_label("Choose default model")
+                        .h(px(36.))
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(self.model.label()),
+                        )
+                        .child("⌄")
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.choose_default(window, cx)),
+                        ),
+                ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        button("profile-cancel", "Cancel")
+                            .debug_selector(|| "profile-cancel".into())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.finish_profile(false, window, cx)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("profile-save")
+                            .debug_selector(|| "profile-save".into())
+                            .role(Role::Button)
+                            .h(px(30.))
+                            .px(px(16.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(8.))
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .bg(rgb(0xd5cafc))
+                            .hover(|s| s.bg(rgb(0xe4dcff)))
+                            .text_color(rgb(0x231b34))
+                            .child("Save")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.finish_profile(true, window, cx)
+                            })),
+                    ),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,5 +1,5 @@
-use crate::theme::Theme;
-use gpui::{ScrollEvent, TouchPhase, px};
+use crate::{icon::Icon, models::Model, theme::Theme};
+use gpui::{Pixels, ScrollEvent, TouchPhase, px};
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
@@ -7,14 +7,33 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Profile {
+    pub name: String,
+    pub symbol: String,
+    pub model: Model,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
     pub root: PathBuf,
     pub theme: Theme,
+    #[serde(default)]
+    pub profile: Profile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_thread: Option<String>,
 }
 
 impl Project {
     pub fn name(&self) -> String {
+        match self.profile.name.trim() {
+            "" => self.folder_name(),
+            name => name.replace(['\n', '\r'], " "),
+        }
+    }
+
+    pub fn folder_name(&self) -> String {
         self.root
             .file_name()
             .unwrap_or(self.root.as_os_str())
@@ -23,10 +42,32 @@ impl Project {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct Settings {
     pub projects: Vec<Project>,
     pub active: usize,
+    #[serde(default)]
+    pub icon: Icon,
+    #[serde(default = "default_sidebar_width")]
+    pub sidebar_width: Pixels,
+    #[serde(default)]
+    pub sidebar_collapsed: bool,
+}
+
+fn default_sidebar_width() -> Pixels {
+    px(264.)
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            projects: Vec::new(),
+            active: 0,
+            icon: Icon::default(),
+            sidebar_width: default_sidebar_width(),
+            sidebar_collapsed: false,
+        }
+    }
 }
 
 impl Settings {
@@ -144,7 +185,7 @@ impl Swipe {
 
 #[cfg(test)]
 mod tests {
-    use super::{Intent, Project, Settings, Swipe, Theme};
+    use super::{Icon, Intent, Project, Settings, Swipe, Theme};
     use gpui::{ScrollDelta, ScrollEvent, TouchPhase, point, px};
     use std::time::Instant;
     #[test]
@@ -186,14 +227,38 @@ mod tests {
                 .map(|i| Project {
                     root: dir.join(i.to_string()),
                     theme: Theme::for_space(i),
+                    profile: Default::default(),
+                    last_thread: None,
                 })
                 .collect(),
             active: 1,
+            icon: Icon::ALL[1],
+            sidebar_width: px(366.),
+            sidebar_collapsed: true,
         };
         saved.save(&file).unwrap();
         let read = Settings::load(&file).unwrap();
         assert_eq!(read.projects, saved.projects);
         assert_eq!(read.active, 1);
+        assert_eq!(read.icon, saved.icon);
+        assert_eq!(read.sidebar_width, saved.sidebar_width);
+        assert!(read.sidebar_collapsed);
+
+        let mut legacy = serde_json::to_value(&saved).unwrap();
+        for project in legacy["projects"].as_array_mut().unwrap() {
+            project.as_object_mut().unwrap().remove("profile");
+        }
+        legacy.as_object_mut().unwrap().remove("icon");
+        legacy.as_object_mut().unwrap().remove("sidebar_width");
+        legacy.as_object_mut().unwrap().remove("sidebar_collapsed");
+        std::fs::write(&file, legacy.to_string()).unwrap();
+        let read = Settings::load(&file).unwrap();
+        assert_eq!(read.projects, saved.projects);
+        assert_eq!(read.projects[1].name(), "1");
+        assert_eq!(read.active, 1);
+        assert_eq!(read.icon, Icon::default());
+        assert_eq!(read.sidebar_width, px(264.));
+        assert!(!read.sidebar_collapsed);
         std::fs::remove_file(file).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }

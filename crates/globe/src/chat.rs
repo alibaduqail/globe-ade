@@ -1,4 +1,11 @@
-use crate::{accounts::Provider, archive::Archive, history::Record, live::Live};
+use crate::{
+    accounts::Provider,
+    archive::Archive,
+    history::{Record, Source},
+    live::Live,
+    model_picker::ModelPicker,
+    models::Model,
+};
 use globe_core::{
     runtime::{self, Runtime, Update},
     session::{Command, Event, Outcome, RequestId, Status, TurnState},
@@ -12,6 +19,7 @@ use std::{
 
 mod checkout;
 mod requests;
+mod selection;
 use checkout::{Checkout, Page};
 mod view;
 
@@ -19,6 +27,7 @@ pub(crate) struct Changed;
 impl EventEmitter<Changed> for Chat {}
 
 struct Agent {
+    model: Model,
     runtime: Runtime,
     updates: async_channel::Receiver<Update>,
     receiver: Task<()>,
@@ -26,6 +35,8 @@ struct Agent {
 
 pub(crate) struct Chat {
     record: Record,
+    default_model: Model,
+    picker: Option<Entity<ModelPicker>>,
     checkout: Checkout,
     archive: Option<Archive>,
     last_save: Instant,
@@ -44,9 +55,20 @@ pub(crate) struct Chat {
 }
 
 impl Chat {
+    #[cfg(test)]
     pub fn new(
         record: Record,
         archive: Option<Archive>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::with_default(record, archive, Model::default(), window, cx)
+    }
+
+    pub fn with_default(
+        record: Record,
+        archive: Option<Archive>,
+        default_model: Model,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -54,7 +76,7 @@ impl Chat {
             TextareaState::new(window, cx)
                 .auto_grow(2, 5)
                 .submit_on_enter(true)
-                .placeholder("Ask Claude to work on this project…")
+                .placeholder("Ask the agent to work on this project…")
         });
         cx.subscribe_in(&draft, window, |this, _, event: &InputEvent, window, cx| {
             if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
@@ -65,6 +87,8 @@ impl Chat {
         Self {
             checkout: Checkout::new(&record),
             record,
+            default_model,
+            picker: None,
             archive,
             last_save: Instant::now(),
             dirty: false,
@@ -82,6 +106,23 @@ impl Chat {
         }
     }
 
+    pub fn id(&self) -> &str {
+        &self.record.id
+    }
+
+    pub fn pinned(&self) -> bool {
+        self.record.pinned
+    }
+
+    fn toggle_pin(&mut self, cx: &mut Context<Self>) {
+        if !self.archived() && self.checkout.preparing.is_none() {
+            self.record.pinned = !self.record.pinned;
+            self.save(cx);
+            cx.emit(Changed);
+            cx.notify();
+        }
+    }
+
     pub fn title(&self) -> &str {
         &self.record.title
     }
@@ -90,6 +131,9 @@ impl Chat {
     }
     pub fn blank(&self, cx: &App) -> bool {
         self.record.worktree.is_none()
+            && !self.pinned()
+            && self.record.model.is_none()
+            && self.picker.is_none()
             && matches!(self.checkout.page, Page::Chat)
             && self.record.session.turns().is_empty()
             && self.rename.is_none()
@@ -98,6 +142,13 @@ impl Chat {
             && !self.busy()
             && !self.archived()
     }
+    pub fn needs_attention(&self) -> bool {
+        !self.archived()
+            && !self.stopping
+            && self.pending.is_none()
+            && self.record.session.status() == Status::WaitingOnUser
+    }
+
     pub fn busy(&self) -> bool {
         self.checkout.preparing.is_some()
             || self.pending.is_some()
@@ -133,7 +184,9 @@ impl Chat {
     }
 
     pub fn draft_focus(&self, cx: &App) -> FocusHandle {
-        if let Page::Loading(focus) = &self.checkout.page {
+        if let Some(picker) = &self.picker {
+            picker.read(cx).focus_handle(cx)
+        } else if let Page::Loading(focus) = &self.checkout.page {
             focus.clone()
         } else if let Page::Review(review) = &self.checkout.page {
             review.read(cx).focus_handle(cx)
@@ -160,7 +213,7 @@ impl Chat {
             drop(agent.runtime);
             while let Ok(update) = agent.updates.try_recv() {
                 if let Update::Event(event) = update {
-                    self.record_event(event);
+                    self.record_event(event, &agent.model);
                 }
             }
         }
@@ -194,12 +247,27 @@ impl Chat {
         let text = self.draft.read(cx).value();
         if self.archived()
             || self.busy()
+            || self.picker.is_some()
             || !matches!(self.checkout.page, Page::Chat)
             || text.trim().is_empty()
         {
             return;
         }
         self.error = None;
+        if let Err(error) = self.model().validate() {
+            self.error = Some(error);
+            cx.notify();
+            return;
+        }
+        if self.executable.is_none() && self.model().provider.program().is_none() {
+            self.missing_provider(cx);
+            return;
+        }
+        if self.record.session.turns().is_empty() {
+            self.record
+                .model
+                .get_or_insert_with(|| self.default_model.clone());
+        }
         if self.record.worktree.is_some() {
             self.check_before_send(text.to_string(), window, cx);
         } else if self.needs_worktree() {
@@ -222,21 +290,37 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let model = self.model().clone();
+        if self
+            .agent
+            .as_ref()
+            .is_some_and(|agent| agent.model != model)
+        {
+            self.agent = None;
+        }
         if self.agent.is_none() {
-            let Some(program) = self
-                .executable
-                .clone()
-                .or_else(|| Provider::Claude.program())
-            else {
-                self.error = Some(
-                    "Claude Code is missing. Open Settings → AI subscriptions to install it."
-                        .into(),
-                );
-                cx.emit(Changed);
-                cx.notify();
+            let Some(program) = self.executable.clone().or_else(|| model.provider.program()) else {
+                self.missing_provider(cx);
                 return;
             };
-            let (runtime, updates) = runtime::start(program, cwd, &self.record.session);
+            let resume = self.record.resume(&model);
+            let (runtime, updates) = match model.provider {
+                Provider::Claude => runtime::start_claude(
+                    program,
+                    cwd,
+                    &self.record.session,
+                    resume,
+                    model.id.clone(),
+                ),
+                Provider::Codex => runtime::start_codex(
+                    program,
+                    cwd,
+                    &self.record.session,
+                    resume,
+                    model.id.clone(),
+                    model.backend.clone(),
+                ),
+            };
             let queued = updates.clone();
             let receiver = cx.spawn_in(window, async move |this, cx| {
                 while let Ok(first) = updates.recv().await {
@@ -257,6 +341,7 @@ impl Chat {
                 }
             });
             self.agent = Some(Agent {
+                model,
                 runtime,
                 updates: queued,
                 receiver,
@@ -290,7 +375,29 @@ impl Chat {
         self.record.session.requests().first().map(|r| r.id.clone())
     }
 
-    fn record_event(&mut self, event: Event) {
+    fn record_event(&mut self, event: Event, model: &Model) {
+        if let Event::TurnStarted {
+            session,
+            model: resolved,
+            ..
+        } = &event
+        {
+            let index = self
+                .record
+                .session
+                .turns()
+                .iter()
+                .position(|turn| !matches!(turn.state, TurnState::Finished(_)))
+                .unwrap_or(self.record.session.turns().len());
+            self.record.sources.insert(
+                index,
+                Source {
+                    model: model.clone(),
+                    session: session.clone(),
+                    resolved: resolved.clone(),
+                },
+            );
+        }
         if let Event::Sent(Command::Prompt(text)) = &event
             && self.record.session.turns().is_empty()
             && self.title() == "New thread"
@@ -315,6 +422,7 @@ impl Chat {
         cx: &mut Context<Self>,
     ) {
         let before = self.badge();
+        let model = self.active_model().clone();
         let old_request = self.request_id();
         let mut checkpoint = false;
         for update in updates {
@@ -348,7 +456,7 @@ impl Chat {
                 }
                 _ => {}
             }
-            self.record_event(event);
+            self.record_event(event, &model);
             if let Some(Command::Answer { request, .. }) = &self.pending
                 && self.record.session.request(request).is_none()
             {

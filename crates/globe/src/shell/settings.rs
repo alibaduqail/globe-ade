@@ -1,7 +1,7 @@
 //! Settings replace the workspace temporarily. Keep each space's active page,
 //! selection and scroll position alive when switching sections or closing.
-use super::{CARD_INSET, Page, SIDEBAR_WIDTH, Shell, Theme, sidebar::globe_mark};
-use crate::{spaces::Swipe, theme::HUES};
+use super::{CARD_INSET, Page, Shell, Theme};
+use crate::{icon::Icon, spaces::Swipe, theme::HUES};
 use gpui::{prelude::*, *};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -42,6 +42,9 @@ pub(super) fn button(id: impl Into<ElementId>, name: &'static str) -> Stateful<D
 
 impl Shell {
     pub(super) fn focus_page(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.profile.is_some() {
+            return;
+        }
         let space = &self.spaces[self.active];
         if self.panel.is_none()
             && space.page == Page::Chat
@@ -71,27 +74,31 @@ impl Shell {
 
     pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dial.cancel();
+        self.profile = None;
         self.panel = None;
         self.focus_page(window, cx);
         cx.notify();
     }
 
-    fn select_panel(&mut self, panel: Panel, cx: &mut Context<Self>) {
-        if self.panel == Some(panel) {
+    fn select_panel(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
+        if self.panel == Some(panel) && self.profile.is_none() {
             return;
         }
         self.dial.cancel();
+        self.profile = None;
         self.panel = Some(panel);
+        self.focus_page(window, cx);
         if panel == Panel::Subscriptions {
             self.subscriptions.update(cx, |view, cx| view.refresh(cx));
         }
         cx.notify();
     }
 
-    fn navigation(&self, panel: Panel, cx: &mut Context<Self>) -> Div {
+    fn navigation(&self, panel: Panel, width: Pixels, cx: &mut Context<Self>) -> Div {
         let project = &self.spaces[self.active].project;
         div()
-            .w(SIDEBAR_WIDTH)
+            .debug_selector(|| "sidebar".into())
+            .w(width)
             .h_full()
             .flex_shrink_0()
             .flex()
@@ -100,28 +107,6 @@ impl Shell {
             .pt(super::SIDEBAR_TOP)
             .pb(px(18.))
             .gap(px(4.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(9.))
-                    .px(px(8.))
-                    .mb(px(24.))
-                    .child(globe_mark())
-                    .child(
-                        div()
-                            .font_weight(FontWeight::BOLD)
-                            .text_size(px(23.))
-                            .child("globe"),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        button("done", "Done")
-                            .debug_selector(|| "done".into())
-                            .bg(rgba(0xffffff26))
-                            .on_click(cx.listener(|this, _, w, cx| this.close_settings(w, cx))),
-                    ),
-            )
             .child(
                 div()
                     .px(px(10.))
@@ -161,7 +146,7 @@ impl Shell {
                                 .child(icon),
                         )
                         .child(item.title())
-                        .on_click(cx.listener(move |this, _, _, cx| this.select_panel(item, cx)))
+                        .on_click(cx.listener(move |this, _, w, cx| this.select_panel(item, w, cx)))
                 }),
             )
             .child(div().flex_1())
@@ -178,12 +163,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(
-                        div()
-                            .size(px(10.))
-                            .rounded_full()
-                            .bg(rgb(project.theme.bottom.colors().1)),
-                    )
+                    .child(project.emblem(24.))
                     .child(
                         div()
                             .truncate()
@@ -197,10 +177,17 @@ impl Shell {
         &self,
         panel: Panel,
         viewport: Size<Pixels>,
+        sidebar_width: Pixels,
         cx: &mut Context<Self>,
     ) -> Div {
         let theme = self.dial.preview(self.spaces[self.active].project.theme);
-        let compact = viewport.width < px(915.) || viewport.height < px(640.);
+        let card_width = viewport.width - sidebar_width - CARD_INSET;
+        let compact = card_width < px(643.) || viewport.height < px(640.);
+        let title = if self.profile.is_some() {
+            "Space profile"
+        } else {
+            panel.title()
+        };
         let mut heading = div()
             .w_full()
             .flex()
@@ -211,7 +198,7 @@ impl Shell {
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(if compact { 22. } else { 27. }))
-                    .child(panel.title()),
+                    .child(title),
             );
         let body = match panel {
             Panel::Appearance => {
@@ -225,12 +212,16 @@ impl Shell {
                 self.appearance(theme, compact, cx)
             }
             Panel::Spaces => {
-                heading = heading.child(
-                    button("add-space", "+ Project")
-                        .debug_selector(|| "add-space".into())
-                        .on_click(cx.listener(Self::add)),
-                );
-                self.space_list(cx)
+                if let Some(editor) = &self.profile {
+                    editor.view(&self.spaces[self.active].project, cx)
+                } else {
+                    heading = heading.child(
+                        button("add-space", "+ Project")
+                            .debug_selector(|| "add-space".into())
+                            .on_click(cx.listener(Self::add)),
+                    );
+                    self.space_list(cx)
+                }
             }
             Panel::Subscriptions => {
                 heading = heading.child(
@@ -245,7 +236,7 @@ impl Shell {
         };
         let content = div()
             .w_full()
-            .max_w(px(668.))
+            .max_w(px(if self.profile.is_some() { 480. } else { 668. }))
             .flex()
             .flex_col()
             .gap(px(if compact { 18. } else { 27. }))
@@ -255,7 +246,7 @@ impl Shell {
             })
             .child(body);
         let section = div()
-            .id(panel.title())
+            .id(title)
             .debug_selector(|| "settings-panel".into())
             .size_full()
             .overflow_y_scroll()
@@ -266,13 +257,13 @@ impl Shell {
             .size_full()
             .relative()
             .text_size(px(14.))
-            .child(theme.backdrop(&self.grain))
+            .child(theme.backdrop(&self.grain, Some(sidebar_width)))
             .child(
                 div()
                     .relative()
                     .size_full()
                     .flex()
-                    .child(self.navigation(panel, cx))
+                    .child(self.navigation(panel, sidebar_width, cx))
                     .child(
                         div()
                             .flex_1()
@@ -294,31 +285,45 @@ impl Shell {
     }
 
     fn space_list(&self, cx: &mut Context<Self>) -> Div {
-        let instructions = "Switch spaces to customize another project. Removing a space keeps its folder and files on this Mac.";
+        let instructions = "Use the arrows to change swipe order. Removing a space keeps its folder and files on this Mac.";
         let rows = self.spaces.iter().enumerate().map(|(index, space)| {
             let project = &space.project;
-            let theme = project.theme;
-            let icon = div()
-                .size(px(32.))
-                .flex_shrink_0()
-                .rounded(px(10.))
-                .bg(linear_gradient(
-                    150.,
-                    linear_color_stop(rgb(theme.top.colors().1), 0.),
-                    linear_color_stop(rgb(theme.bottom.colors().1), 1.),
-                ));
+            let active = index == self.active;
             let path = project.root.to_string_lossy().replace(['\n', '\r'], " ");
-            let description = div()
+            let info = div()
                 .flex_1()
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .gap(px(4.))
+                .gap(px(3.))
                 .child(
                     div()
+                        .flex()
+                        .gap(px(7.))
+                        .items_center()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(project.name()),
+                        )
+                        .when(active, |s| {
+                            s.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(0xc1b4f3))
+                                    .child("Active"),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
                         .truncate()
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(project.name()),
+                        .text_color(rgb(0xd0ceda))
+                        .child(project.profile.model.label()),
                 )
                 .child(
                     div()
@@ -328,47 +333,86 @@ impl Shell {
                         .text_color(rgb(0xaaa9b5))
                         .child(path),
                 );
-            let row = div()
-                .w_full()
-                .flex()
-                .items_center()
-                .gap(px(12.))
-                .py(px(13.))
-                .border_b_1()
-                .border_color(rgba(0xffffff14))
-                .child(icon)
-                .child(description);
-            if index == self.active {
-                row.child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgb(0xc1b4f3))
-                        .child("Active"),
-                )
-                .when(self.spaces.len() > 1, |s| {
-                    s.child(
-                        button("remove", "Remove")
-                            .debug_selector(|| "remove".into())
-                            .on_click(cx.listener(Self::remove)),
+
+            let arrow = |id: &'static str, label, direction: isize| {
+                let target = index
+                    .checked_add_signed(direction)
+                    .filter(|&i| i < self.spaces.len());
+                button((id, index), label)
+                    .debug_selector(move || format!("{id}-{index}"))
+                    .role(Role::Button)
+                    .aria_label(format!(
+                        "Move {} {}",
+                        project.name(),
+                        if direction < 0 { "up" } else { "down" }
+                    ))
+                    .w(px(26.))
+                    .px_0()
+                    .text_size(px(15.))
+                    .when(target.is_none(), |s| s.opacity(0.3).cursor_default())
+                    .when_some(target, |s, to| {
+                        s.on_click(cx.listener(move |this, _, _, cx| {
+                            this.spaces.swap(index, to);
+                            if this.active == index {
+                                this.active = to;
+                            } else if this.active == to {
+                                this.active = index;
+                            }
+                            this.save();
+                            cx.notify();
+                        }))
+                    })
+            };
+            let mut controls = div().flex().items_center().gap(px(5.));
+            if self.spaces.len() > 1 {
+                controls =
+                    controls
+                        .child(arrow("space-up", "↑", -1))
+                        .child(arrow("space-down", "↓", 1));
+            }
+            if active {
+                controls = controls
+                    .child(
+                        button("edit-profile", "Edit")
+                            .debug_selector(|| "edit-profile".into())
+                            .on_click(cx.listener(|this, _, w, cx| this.open_profile(w, cx))),
                     )
-                })
+                    .when(self.spaces.len() > 1, |s| {
+                        s.child(
+                            button("remove", "Remove")
+                                .debug_selector(|| "remove".into())
+                                .text_color(rgb(0xffb6b0))
+                                .on_click(cx.listener(Self::remove)),
+                        )
+                    })
             } else {
-                row.child(
+                controls = controls.child(
                     button(("activate", index), "Switch")
                         .debug_selector(move || format!("activate-{index}"))
                         .on_click(cx.listener(move |this, _, w, cx| this.switch(index, w, cx))),
                 )
             }
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .py(px(13.))
+                .border_b_1()
+                .border_color(rgba(0xffffff14))
+                .child(project.emblem(36.))
+                .child(info)
+                .child(controls)
         });
         div()
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(12.))
             .child(
                 div()
                     .line_height(px(20.))
                     .text_color(rgb(0xb5b4bf))
+                    .mb(px(8.))
                     .child(instructions),
             )
             .children(rows)
@@ -384,7 +428,7 @@ impl Shell {
             .rounded(px(16.))
             .overflow_hidden()
             .bg(rgb(0x282733))
-            .child(theme.backdrop(&self.grain))
+            .child(theme.backdrop(&self.grain, None))
             .child(horizon())
             .child(
                 div()
@@ -462,7 +506,59 @@ impl Shell {
                     ),
             );
         }
-        controls.child(self.dither_control(theme, compact, cx))
+        controls
+            .child(self.dither_control(theme, compact, cx))
+            .child(self.icon_picker(compact, cx))
+    }
+
+    fn icon_picker(&self, compact: bool, cx: &mut Context<Self>) -> Div {
+        let icons = Icon::ALL.into_iter().enumerate().map(|(index, icon)| {
+            let selected = self.icon == icon;
+            div()
+                .id(("app-icon", index))
+                .debug_selector(move || format!("app-icon-{index}"))
+                .role(Role::Button)
+                .aria_label(icon.name())
+                .aria_selected(selected)
+                .cursor_pointer()
+                .flex_1()
+                .min_w_0()
+                .aspect_square()
+                .rounded(px(if compact { 9. } else { 14. }))
+                .border_2()
+                .border_color(transparent_black())
+                .when(!selected, |s| s.hover(|s| s.border_color(rgba(0xffffff55))))
+                .when(selected, |s| s.border_color(rgb(0xffffff)))
+                .child(img(icon.preview()).size_full())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.icon = icon;
+                    if !cx.background_executor().is_test() {
+                        icon.apply();
+                    }
+                    this.save();
+                    cx.notify();
+                }))
+        });
+        div()
+            .w_full()
+            .mt(px(12.))
+            .border_t_1()
+            .border_color(rgba(0xffffff16))
+            .pt(px(16.))
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .child(div().font_weight(FontWeight::MEDIUM).child("App icon"))
+                    .child(div().text_color(rgba(0xffffffaa)).child(self.icon.name())),
+            )
+            .child(
+                div()
+                    .mt(px(10.))
+                    .flex()
+                    .gap(px(if compact { 2. } else { 4. }))
+                    .children(icons),
+            )
     }
 }
 

@@ -227,16 +227,17 @@ impl Chat {
                             )
                         },
                     )
-                    .child(div().flex_1())
-                    .when(window.viewport_size().width > px(1100.) && !busy, |s| {
-                        s.child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(rgb(0xaaa7b7))
-                                .child("@ files · Shift + Enter for a new line"),
-                        )
-                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_right()
+                            .text_color(rgb(0xaaa7b7))
+                            .when(window.viewport_size().width > px(1100.) && !busy, |s| {
+                                s.child("@ files · Shift + Enter for a new line")
+                            }),
+                    )
                     .child(action),
             )
     }
@@ -265,13 +266,29 @@ impl Render for Chat {
             Page::Chat => {}
         }
         if let Some(tool) = self.tool_view() {
-            return div()
+            let pane = div()
                 .size_full()
                 .flex()
                 .flex_col()
                 .child(self.tool_bar(cx))
                 .child(tool);
+            if !self.tools.docked {
+                return pane;
+            }
+            let chat = self.conversation(window, cx, false);
+            return crate::split::pair("chat-tool-split", chat, pane);
         }
+        self.conversation(window, cx, true)
+    }
+}
+
+impl Chat {
+    fn conversation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        show_tools: bool,
+    ) -> Div {
         let empty = self.record.session.turns().is_empty();
         if self.needs_sync && !empty {
             self.live.update(cx, |live, cx| {
@@ -347,7 +364,9 @@ impl Render for Chat {
             .flex_col()
             .relative()
             .child(self.header(cx))
-            .when(!self.archived(), |root| root.child(self.tool_bar(cx)))
+            .when(show_tools && !self.archived(), |root| {
+                root.child(self.tool_bar(cx))
+            })
             .children(self.checkout_bar(cx))
             .child(
                 div()

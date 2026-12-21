@@ -91,6 +91,48 @@ impl Shell {
         .detach();
     }
 
+    pub(super) fn focused_chat(&self, window: &Window, cx: &App) -> Entity<Chat> {
+        let space = &self.spaces[self.active];
+        if space.page == Page::Chat
+            && space.right_focus.contains_focused(window, cx)
+            && let Some(right) = &space.split
+        {
+            return right.clone();
+        }
+        space.threads[space.selected].clone()
+    }
+
+    fn split_thread(&mut self, thread: &Entity<Chat>, window: &mut Window, cx: &mut Context<Self>) {
+        let space = &mut self.spaces[self.active];
+        if !space.threads.contains(thread) || space.threads[space.selected] == *thread {
+            return;
+        }
+        space.restore_latest = false;
+        space.split = Some(thread.clone());
+        self.show(Page::Chat, window, cx);
+        if !thread.read(cx).archived() {
+            thread.read(cx).draft_focus(cx).focus(window, cx);
+        }
+    }
+
+    pub(super) fn swap_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let space = &mut self.spaces[self.active];
+        let Some(i) = space
+            .threads
+            .iter()
+            .position(|t| Some(t) == space.split.as_ref())
+        else {
+            return;
+        };
+        space.split = Some(space.threads[space.selected].clone());
+        space.selected = i;
+        space.project.last_thread = Some(space.threads[i].read(cx).id().to_owned());
+        self.save();
+        self.watch_selected(cx);
+        self.focus_page(window, cx);
+        cx.notify();
+    }
+
     pub(super) fn select_thread(
         &mut self,
         index: usize,
@@ -102,6 +144,7 @@ impl Shell {
             return;
         }
         space.restore_latest = false;
+        space.split = None;
         space.selected = index;
         space.project.last_thread = Some(space.threads[index].read(cx).id().to_owned());
         self.save();
@@ -231,6 +274,31 @@ impl Shell {
                                 .text_color(rgba(0xffffffcb))
                                 .child(label),
                         )
+                        .when(i != space.selected && !hidden, |s| {
+                            let target = thread.clone();
+                            s.child(
+                                div()
+                                    .id(("split-thread", i))
+                                    .debug_selector(|| format!("split-thread-{i}"))
+                                    .role(Role::Button)
+                                    .aria_label("Open beside current thread")
+                                    .text_size(px(11.))
+                                    .px(px(5.))
+                                    .py(px(3.))
+                                    .rounded(px(5.))
+                                    .bg(rgba(0xffffff10))
+                                    .hover(|s| s.bg(rgba(0xffffff24)))
+                                    .child(if space.split.as_ref() == Some(thread) {
+                                        "Right"
+                                    } else {
+                                        "Split"
+                                    })
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        cx.stop_propagation();
+                                        this.split_thread(&target, w, cx);
+                                    })),
+                            )
+                        })
                         .on_click(cx.listener(move |this, _, w, cx| this.select_thread(i, w, cx))),
                 );
             }

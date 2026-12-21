@@ -215,9 +215,7 @@ impl Chat {
     }
 
     pub fn draft_focus(&self, cx: &App) -> FocusHandle {
-        if let Some(handle) = self.tool_focus(cx) {
-            handle
-        } else if let Some(picker) = &self.picker {
+        if let Some(picker) = &self.picker {
             picker.read(cx).focus_handle(cx)
         } else if let Page::Loading(focus) = &self.checkout.page {
             focus.clone()
@@ -227,6 +225,8 @@ impl Chat {
             form.name.focus_handle(cx)
         } else if let Some(name) = &self.rename {
             name.focus_handle(cx)
+        } else if let Some(handle) = self.tool_focus(cx) {
+            handle
         } else {
             self.draft.focus_handle(cx)
         }

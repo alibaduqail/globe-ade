@@ -81,6 +81,8 @@ struct Space {
     page: Page,
     previous: Page,
     threads: Vec<Entity<Chat>>,
+    split: Option<Entity<Chat>>,
+    right_focus: FocusHandle,
     selected: usize,
     restore_latest: bool,
     show_archived: bool,
@@ -227,6 +229,8 @@ impl Shell {
             page: Page::Chat,
             previous: Page::Chat,
             threads: vec![chat],
+            split: None,
+            right_focus: cx.focus_handle(),
             selected: 0,
             restore_latest: true,
             show_archived: false,
@@ -484,7 +488,59 @@ impl Shell {
             .shadow_lg()
             .overflow_hidden();
         if space.page == Page::Chat {
-            return card.child(space.threads[space.selected].clone());
+            let left = space.threads[space.selected].clone();
+            if let Some(right) = &space.split {
+                let right = div()
+                    .track_focus(&space.right_focus)
+                    .size_full()
+                    .child(right.clone());
+                return card
+                    .child(
+                        div()
+                            .h(px(33.))
+                            .flex_shrink_0()
+                            .px(px(12.))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .border_b_1()
+                            .border_color(rgba(0xffffff12))
+                            .text_size(px(12.))
+                            .text_color(rgb(0xcac5dd))
+                            .child("Split view")
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .id("swap-panes")
+                                    .debug_selector(|| "swap-panes".into())
+                                    .cursor_pointer()
+                                    .px(px(8.))
+                                    .hover(|s| s.text_color(white()))
+                                    .child("Swap")
+                                    .on_click(cx.listener(|this, _, w, cx| this.swap_panes(w, cx))),
+                            )
+                            .child(
+                                div()
+                                    .id("close-split")
+                                    .debug_selector(|| "close-split".into())
+                                    .cursor_pointer()
+                                    .px(px(8.))
+                                    .hover(|s| s.text_color(white()))
+                                    .child("Close split")
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        this.spaces[this.active].split = None;
+                                        this.focus_page(w, cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(div().flex_1().min_h_0().child(crate::split::pair(
+                        "thread-split",
+                        left,
+                        right,
+                    )));
+            }
+            return card.child(left);
         }
         let previous = space.previous;
         let current = space.example.read(cx).current;
@@ -714,9 +770,11 @@ impl Render for Shell {
         root = root
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
             .on_action(cx.listener(|this, _: &ToggleTerminal, w, cx| {
-                this.show(Page::Chat, w, cx);
-                let space = &this.spaces[this.active];
-                space.threads[space.selected].update(cx, |chat, cx| {
+                let chat = this.focused_chat(w, cx);
+                if this.spaces[this.active].page != Page::Chat {
+                    this.show(Page::Chat, w, cx);
+                }
+                chat.update(cx, |chat, cx| {
                     chat.open_tool(crate::chat::Tool::Terminal, w, cx)
                 });
             }))

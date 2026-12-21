@@ -19,6 +19,7 @@ mod review;
 mod runner;
 mod shell;
 mod spaces;
+mod split;
 mod terminal;
 mod theme;
 mod transcript;

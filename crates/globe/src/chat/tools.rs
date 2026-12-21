@@ -18,6 +18,7 @@ pub(super) enum Intent {
 #[derive(Default)]
 pub(super) struct Tools {
     active: Option<Tool>,
+    pub docked: bool,
     files: Option<Entity<crate::explorer::Explorer>>,
     run: Option<Entity<crate::environment::RunPanel>>,
     terminal: Option<Entity<TerminalPane>>,
@@ -64,7 +65,11 @@ impl Chat {
                         window,
                         |chat, _, event: &crate::explorer::Attach, w, cx| {
                             chat.append_draft(&crate::files::mention(&event.0), w, cx);
-                            chat.hide_tool(w, cx);
+                            if chat.tools.docked {
+                                chat.draft.focus_handle(cx).focus(w, cx);
+                            } else {
+                                chat.hide_tool(w, cx);
+                            }
                         },
                     )
                     .detach();
@@ -124,6 +129,7 @@ impl Chat {
 
     fn hide_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.tools.active = None;
+        self.tools.docked = false;
         self.focus(window, cx);
         cx.notify();
     }
@@ -190,6 +196,22 @@ impl Chat {
                     .h(px(25.))
                     .when(self.tools.active == Some(tool), |b| b.bg(rgb(0x473e64)))
                     .on_click(cx.listener(move |this, _, w, cx| this.open_tool(tool, w, cx))),
+            );
+        }
+        if self.tools.active.is_some() {
+            bar = bar.child(div().flex_1()).child(
+                button(
+                    "tool-split",
+                    if self.tools.docked { "Expand" } else { "Split" },
+                )
+                .text_size(px(12.))
+                .h(px(25.))
+                .px(px(8.))
+                .on_click(cx.listener(|this, _, w, cx| {
+                    this.tools.docked = !this.tools.docked;
+                    this.focus(w, cx);
+                    cx.notify();
+                })),
             );
         }
         bar

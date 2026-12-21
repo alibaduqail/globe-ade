@@ -53,6 +53,7 @@ pub(crate) struct RunPanel {
     cwd: PathBuf,
     target: Option<globe_core::git::Target>,
     settings: Entity<Environment>,
+    revision: usize,
     base: Environment,
     commands: [Entity<InputState>; 3],
     variables: Entity<TextareaState>,
@@ -74,8 +75,9 @@ impl RunPanel {
                     .placeholder("Shell command")
                     .default_value(text.clone())
             });
-            cx.subscribe(&field, |_, _, event: &InputEvent, cx| {
+            cx.subscribe(&field, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
+                    this.revision += 1;
                     cx.notify();
                 }
             })
@@ -87,14 +89,16 @@ impl RunPanel {
                 .placeholder("KEY=VALUE, one per line")
                 .default_value(base.variables.clone())
         });
-        cx.subscribe(&variables, |_, _, event: &InputEvent, cx| {
+        cx.subscribe(&variables, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
+                this.revision += 1;
                 cx.notify();
             }
         })
         .detach();
 
         cx.observe_in(&settings, window, |this, settings, window, cx| {
+            this.revision += 1;
             if this.base != *settings.read(cx) && this.draft(cx) == this.base {
                 this.reload(window, cx);
             }
@@ -113,6 +117,7 @@ impl RunPanel {
             cwd,
             target,
             settings,
+            revision: 0,
             base,
             commands,
             variables,
@@ -144,6 +149,23 @@ impl RunPanel {
             field.set_value(self.base.variables.clone(), window, cx)
         });
         cx.notify();
+    }
+
+    fn button(
+        &self,
+        id: &'static str,
+        cx: &Context<Self>,
+        press: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Button {
+        // Draft edits and shared saves invalidate both a held press and its pre-redraw listener.
+        let revision = self.revision;
+        Button::new((id, revision))
+            .small()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if this.revision == revision {
+                    press(this, window, cx);
+                }
+            }))
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
@@ -199,22 +221,17 @@ impl Render for RunPanel {
             .child(div().flex_1())
             .when(conflict, |row| {
                 row.child(
-                    div().debug_selector(|| "run-reload".into()).child(
-                        Button::new("run-reload")
-                            .small()
-                            .label("Reload")
-                            .on_click(cx.listener(|this, _, w, cx| this.reload(w, cx))),
-                    ),
+                    div()
+                        .debug_selector(|| "run-reload".into())
+                        .child(self.button("run-reload", cx, Self::reload).label("Reload")),
                 )
             })
             .child(
                 div().debug_selector(|| "run-save".into()).child(
-                    Button::new("run-save")
-                        .small()
+                    self.button("run-save", cx, |this, _, cx| this.save(cx))
                         .primary()
                         .label(if conflict { "Overwrite" } else { "Save" })
-                        .disabled(!dirty || error.is_some())
-                        .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
+                        .disabled(!dirty || error.is_some()),
                 ),
             );
 
@@ -264,12 +281,10 @@ impl Render for RunPanel {
                     )
                     .child(
                         div().debug_selector(move || id.into()).child(
-                            Button::new(id)
-                                .small()
+                            self.button(id, cx, move |this, _, cx| this.run(index, cx))
                                 .label("Run")
                                 .accessibility_label(format!("Run {label}"))
-                                .disabled(busy || error.is_some() || command.trim().is_empty())
-                                .on_click(cx.listener(move |this, _, _, cx| this.run(index, cx))),
+                                .disabled(busy || error.is_some() || command.trim().is_empty()),
                         ),
                     ),
             );
@@ -314,7 +329,9 @@ impl Render for RunPanel {
 #[cfg(test)]
 mod tests {
     use super::{Environment, RunPanel};
-    use gpui::{AppContext, Modifiers, TestAppContext, VisualTestContext, px, size};
+    use gpui::{
+        AppContext, Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, px, size,
+    };
     use gpui_component::Root;
     use std::{
         fs,
@@ -358,8 +375,13 @@ mod tests {
         cx.run_until_parked();
     }
 
-    #[gpui::test]
-    fn only_save_shares_a_draft_and_only_run_starts_the_command(cx: &mut TestAppContext) {
+    fn open(
+        cx: &mut TestAppContext,
+    ) -> (
+        tempfile::TempDir,
+        Entity<Environment>,
+        &mut VisualTestContext,
+    ) {
         cx.update(crate::initialize);
         cx.executor().allow_parking();
         let dir = tempfile::tempdir().unwrap();
@@ -372,6 +394,89 @@ mod tests {
         });
         cx.simulate_resize(size(px(430.), px(450.)));
         cx.run_until_parked();
+        (dir, settings, cx)
+    }
+
+    fn replace_during_click(
+        cx: &mut VisualTestContext,
+        button: &'static str,
+        change: impl FnOnce(&mut VisualTestContext),
+    ) {
+        let point = cx.debug_bounds(button).unwrap().center();
+        cx.simulate_mouse_down(point, MouseButton::Left, Modifiers::default());
+        change(cx);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(button).unwrap().contains(&point));
+        cx.simulate_mouse_up(point, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn held_run_does_not_start_a_replacement_command(cx: &mut TestAppContext) {
+        let (_dir, settings, cx) = open(cx);
+        cx.simulate_input("echo setup");
+        click(cx, "run-save");
+        replace_during_click(cx, "run-setup", |cx| {
+            settings.update(cx, |s, cx| {
+                s.setup = "sleep 10".into();
+                cx.notify();
+            });
+        });
+        assert!(cx.debug_bounds("run-stop").is_none());
+        click(cx, "run-setup");
+        assert!(cx.debug_bounds("run-stop").is_some());
+        click(cx, "run-stop");
+    }
+
+    #[gpui::test]
+    fn held_run_does_not_start_with_edited_variables(cx: &mut TestAppContext) {
+        let (_dir, settings, cx) = open(cx);
+        cx.simulate_input("sleep 10");
+        click(cx, "run-save");
+        replace_during_click(cx, "run-setup", |cx| {
+            settings.update(cx, |s, cx| {
+                s.variables = "PORT=5678".into();
+                cx.notify();
+            });
+        });
+        assert!(cx.debug_bounds("run-stop").is_none());
+    }
+
+    #[gpui::test]
+    fn held_run_does_not_start_an_edited_draft(cx: &mut TestAppContext) {
+        let (_dir, settings, cx) = open(cx);
+        cx.simulate_input("sleep 1");
+        replace_during_click(cx, "run-setup", |cx| {
+            cx.simulate_input("0");
+            let point = cx.debug_bounds("run-setup").unwrap().center();
+            cx.simulate_mouse_move(point, Some(MouseButton::Left), Modifiers::default());
+        });
+        assert!(cx.debug_bounds("run-stop").is_none());
+        click(cx, "run-save");
+        assert_eq!(settings.read_with(cx, |s, _| s.setup.clone()), "sleep 10");
+    }
+
+    #[gpui::test]
+    fn held_save_does_not_overwrite_another_threads_changes(cx: &mut TestAppContext) {
+        let (_dir, settings, cx) = open(cx);
+        cx.simulate_input("echo setup");
+        for command in ["echo second", "echo third"] {
+            replace_during_click(cx, "run-save", |cx| {
+                settings.update(cx, |s, cx| {
+                    s.setup = command.into();
+                    cx.notify();
+                });
+            });
+            assert_eq!(settings.read_with(cx, |s, _| s.setup.clone()), command);
+            assert!(cx.debug_bounds("run-reload").is_some());
+        }
+        click(cx, "run-save");
+        assert_eq!(settings.read_with(cx, |s, _| s.setup.clone()), "echo setup");
+    }
+
+    #[gpui::test]
+    fn only_save_shares_a_draft_and_only_run_starts_the_command(cx: &mut TestAppContext) {
+        let (dir, settings, cx) = open(cx);
         cx.simulate_input("echo setup");
         click(cx, "run-build-input");
         cx.simulate_input("echo build");

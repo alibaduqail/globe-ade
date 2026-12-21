@@ -24,6 +24,8 @@ pub struct Project {
     pub profile: Profile,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_thread: Option<String>,
+    #[serde(default, skip_serializing_if = "crate::groups::ThreadGroups::is_empty")]
+    pub groups: crate::groups::ThreadGroups,
 }
 
 impl Project {
@@ -230,6 +232,7 @@ mod tests {
                     theme: Theme::for_space(i),
                     profile: Default::default(),
                     last_thread: None,
+                    groups: Default::default(),
                 })
                 .collect(),
             active: 1,

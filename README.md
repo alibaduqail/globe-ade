@@ -60,7 +60,11 @@ Switching providers keeps the transcript and working folder but starts a fresh p
 
 ## Work inside a thread
 
-Press **⌘K** to find a space, thread, file or action. The command bar looks for files in the focused thread. To keep two threads in view, click **Split** on another thread in the sidebar. **Swap** exchanges the panes. **Close split** keeps the left one.
+Drag one sidebar thread onto another in the same space. Globe opens a **Thread group** with the thread you dropped on at the left and the one you dragged at the right. Drop more threads onto the group to add panes. Each chat keeps its own model, worktree and draft.
+
+Click a member to return to the group and focus that pane. Drag one member onto another to swap them. Use **×** to remove a member or **Ungroup** to separate all the chats. Both keep the chats open. Globe remembers group membership and order when you reopen the space. Unsent drafts still live only in memory.
+
+Press **⌘K** to find a space, thread, file or action. The command bar looks for files in the focused thread.
 
 - **Terminal** opens a shell in the thread’s working folder. Return to chat or switch spaces to leave it running. **End** closes it. You can also toggle Terminal with Control and backtick.
 - **Run** saves setup, build and launch commands for the space. Each thread runs its own copy when you click **Run**. Environment overrides apply to those commands and are stored locally in plain text. Keep credentials out of these fields.

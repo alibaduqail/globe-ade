@@ -157,7 +157,7 @@ impl Chat {
             )
     }
 
-    fn composer(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn composer(&self, cx: &mut Context<Self>) -> Div {
         let busy = self.busy();
         let (state, color) = self.badge();
         let action = if busy {
@@ -228,15 +228,24 @@ impl Chat {
                         },
                     )
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_right()
-                            .text_color(rgb(0xaaa7b7))
-                            .when(window.viewport_size().width > px(1100.) && !busy, |s| {
-                                s.child("@ files · Shift + Enter for a new line")
-                            }),
+                        container_query(move |size, _, _| {
+                            let hint = if busy || size.width < px(48.) {
+                                ""
+                            } else if size.width < px(222.) {
+                                "@ files"
+                            } else {
+                                "@ files · Shift + Enter for a new line"
+                            };
+                            div()
+                                .w_full()
+                                .text_right()
+                                .text_size(px(12.))
+                                .text_color(rgb(0xaaa7b7))
+                                .child(hint)
+                        })
+                        .flex_1()
+                        .w(px(0.))
+                        .h(px(18.)),
                     )
                     .child(action),
             )
@@ -354,9 +363,7 @@ impl Chat {
             if let Some(request) = self.request_panel(window, cx) {
                 body = body.child(request);
             }
-            body = body
-                .children(self.handoff_bar(cx))
-                .child(self.composer(window, cx));
+            body = body.children(self.handoff_bar(cx)).child(self.composer(cx));
         }
         div()
             .size_full()

@@ -162,8 +162,10 @@ impl Shell {
             }
             _ => {
                 let space = &self.spaces[self.active];
-                if space.threads[space.selected] != commands.chat
-                    && space.split.as_ref() != Some(&commands.chat)
+                if !space
+                    .panes(cx)
+                    .iter()
+                    .any(|i| space.threads[*i] == commands.chat)
                 {
                     return;
                 }

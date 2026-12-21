@@ -616,7 +616,7 @@ fn label(name: &'static str) -> Div {
         .child(name)
 }
 
-struct SpaceTip(SharedString);
+pub(super) struct SpaceTip(pub(super) SharedString);
 
 impl Render for SpaceTip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {

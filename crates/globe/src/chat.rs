@@ -54,6 +54,7 @@ struct Agent {
 }
 
 pub(crate) struct Chat {
+    pub(crate) pane_focus: FocusHandle,
     mentions: mentions::Mentions,
     queue: queue::Queue,
     effort: Option<String>,
@@ -121,6 +122,7 @@ impl Chat {
         })
         .detach();
         Self {
+            pane_focus: cx.focus_handle(),
             mentions: Default::default(),
             queue: Default::default(),
             effort: None,
@@ -269,6 +271,14 @@ impl Chat {
         {
             let _ = archive.save(&self.record);
             self.dirty = false;
+        }
+    }
+
+    // New threads have no history entry until the first save. A persistent
+    // group needs the thread ID even when the composer still holds a draft.
+    pub(crate) fn remember_group_member(&mut self, cx: &mut Context<Self>) {
+        if self.record.session.turns().is_empty() && self.checkout.preparing.is_none() {
+            self.save(cx);
         }
     }
 

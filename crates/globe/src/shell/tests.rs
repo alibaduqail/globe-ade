@@ -771,7 +771,11 @@ fn commands_can_cancel_open_a_file_and_return_to_another_space(cx: &mut TestAppC
     w.run_until_parked();
     let previous = w.update(|window, cx| window.focused(cx).unwrap());
     let first = shell.read_with(w, |s, _| s.spaces[0].project.name());
-    w.simulate_keystrokes("cmd-k");
+    w.simulate_keystrokes(if cfg!(target_os = "linux") {
+        "ctrl-k"
+    } else {
+        "cmd-k"
+    });
     assert!(w.debug_bounds("palette").is_some());
     w.simulate_input("New thread");
     w.simulate_keystrokes("escape");
@@ -795,7 +799,11 @@ fn commands_can_cancel_open_a_file_and_return_to_another_space(cx: &mut TestAppC
     w.run_until_parked();
     assert!(w.debug_bounds("explorer-preview").is_some());
     click(w, "tool-back");
-    w.simulate_keystrokes("cmd-k");
+    w.simulate_keystrokes(if cfg!(target_os = "linux") {
+        "ctrl-k"
+    } else {
+        "cmd-k"
+    });
     w.simulate_input(&first);
     w.simulate_keystrokes("enter");
     finish_slide(w);
@@ -817,7 +825,11 @@ fn command_bar_targets_the_focused_split(cx: &mut TestAppContext) {
     click(w, "new-thread");
     w.simulate_input("second");
     click(w, "split-thread-1");
-    w.simulate_keystrokes("cmd-k");
+    w.simulate_keystrokes(if cfg!(target_os = "linux") {
+        "ctrl-k"
+    } else {
+        "cmd-k"
+    });
     w.simulate_input("Run space commands");
     w.simulate_keystrokes("enter");
     w.run_until_parked();
@@ -825,7 +837,7 @@ fn command_bar_targets_the_focused_split(cx: &mut TestAppContext) {
         w.debug_bounds("run-panel").unwrap().left()
             >= w.debug_bounds("split-right").unwrap().left()
     );
-    shell.read_with(w, |s, _| assert!(s.spaces[1].split.is_some()));
+    shell.read_with(w, |s, _| assert!(!s.spaces[1].project.groups.is_empty()));
 }
 
 #[gpui::test]
@@ -839,7 +851,11 @@ fn command_bar_finds_named_threads_across_spaces(cx: &mut TestAppContext) {
     click(w, "rename-save");
     click(w, "new-thread");
     add_project(w);
-    w.simulate_keystrokes("cmd-k");
+    w.simulate_keystrokes(if cfg!(target_os = "linux") {
+        "ctrl-k"
+    } else {
+        "cmd-k"
+    });
     w.simulate_input("compiler");
     w.simulate_keystrokes("enter");
     finish_slide(w);

@@ -11,6 +11,7 @@ mod files;
 mod flow;
 mod github;
 mod graph;
+mod groups;
 mod history;
 mod icon;
 mod index;

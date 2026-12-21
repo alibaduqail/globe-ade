@@ -99,8 +99,7 @@ struct Space {
     page: Page,
     previous: Page,
     threads: Vec<Entity<Chat>>,
-    split: Option<Entity<Chat>>,
-    right_focus: FocusHandle,
+    pane_scroll: ScrollHandle,
     selected: usize,
     restore_latest: bool,
     show_archived: bool,
@@ -175,6 +174,7 @@ impl Shell {
                 theme: Theme::for_space(0),
                 profile: Default::default(),
                 last_thread: None,
+                groups: Default::default(),
             });
         }
         let mut this = Self {
@@ -267,8 +267,7 @@ impl Shell {
             page: Page::Chat,
             previous: Page::Chat,
             threads: vec![chat],
-            split: None,
-            right_focus: cx.focus_handle(),
+            pane_scroll: ScrollHandle::new(),
             selected: 0,
             restore_latest: true,
             show_archived: false,
@@ -394,6 +393,7 @@ impl Shell {
                         root,
                         theme: Theme::for_space(i),
                         last_thread: None,
+                        groups: Default::default(),
                     },
                     window,
                     cx,
@@ -459,7 +459,7 @@ impl Shell {
     }
 
     fn on_swipe(&mut self, e: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.commands.is_some() {
+        if self.commands.is_some() || cx.has_active_drag() {
             return;
         }
         if self.sidebar_drag_offset.is_some() {
@@ -561,59 +561,7 @@ impl Shell {
             .shadow_lg()
             .overflow_hidden();
         if space.page == Page::Chat {
-            let left = space.threads[space.selected].clone();
-            if let Some(right) = &space.split {
-                let right = div()
-                    .track_focus(&space.right_focus)
-                    .size_full()
-                    .child(right.clone());
-                return card
-                    .child(
-                        div()
-                            .h(px(33.))
-                            .flex_shrink_0()
-                            .px(px(12.))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .border_b_1()
-                            .border_color(rgba(0xffffff12))
-                            .text_size(px(12.))
-                            .text_color(rgb(0xcac5dd))
-                            .child("Split view")
-                            .child(div().flex_1())
-                            .child(
-                                div()
-                                    .id("swap-panes")
-                                    .debug_selector(|| "swap-panes".into())
-                                    .cursor_pointer()
-                                    .px(px(8.))
-                                    .hover(|s| s.text_color(white()))
-                                    .child("Swap")
-                                    .on_click(cx.listener(|this, _, w, cx| this.swap_panes(w, cx))),
-                            )
-                            .child(
-                                div()
-                                    .id("close-split")
-                                    .debug_selector(|| "close-split".into())
-                                    .cursor_pointer()
-                                    .px(px(8.))
-                                    .hover(|s| s.text_color(white()))
-                                    .child("Close split")
-                                    .on_click(cx.listener(|this, _, w, cx| {
-                                        this.spaces[this.active].split = None;
-                                        this.focus_page(w, cx);
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(div().flex_1().min_h_0().child(crate::split::pair(
-                        "thread-split",
-                        left,
-                        right,
-                    )));
-            }
-            return card.child(left);
+            return card.child(self.thread_content(index, cx));
         }
         let previous = space.previous;
         let current = space.example.read(cx).current;
@@ -928,6 +876,12 @@ impl Render for Shell {
                         cx,
                     )
                 }))
+                .capture_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
+                    if event.keystroke.key == "escape" && cx.stop_active_drag(w) {
+                        this.focus_page(w, cx);
+                        cx.stop_propagation();
+                    }
+                }))
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
                     let key = &event.keystroke;
                     if (key.modifiers.platform
@@ -998,6 +952,7 @@ mod profile;
 mod settings;
 mod sidebar;
 mod subscriptions;
+mod thread_groups;
 mod threads;
 mod welcome;
 

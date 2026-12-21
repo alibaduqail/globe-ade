@@ -18,7 +18,30 @@ impl Shell {
         let chat = cx.new(|cx| {
             Chat::with_default(record, archive, default.clone(), environment, window, cx)
         });
-        cx.subscribe(&chat, |shell, _, _: &Changed, cx| {
+        let id = chat.entity_id();
+        let focus = chat.read(cx).pane_focus.clone();
+        cx.on_focus_in(&focus, window, move |shell, _, cx| {
+            let space = &mut shell.spaces[shell.active];
+            if space.page != Page::Chat || space.threads[space.selected].entity_id() == id {
+                return;
+            }
+            if let Some(index) = space
+                .panes(cx)
+                .into_iter()
+                .find(|i| space.threads[*i].entity_id() == id)
+            {
+                space.selected = index;
+                space.project.last_thread = Some(space.threads[index].read(cx).id().to_owned());
+                shell.save();
+                shell.watch_selected(cx);
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.subscribe_in(&chat, window, |shell, chat, _: &Changed, window, cx| {
+            if chat.read(cx).archived() {
+                shell.remove_archived_member(chat, window, cx);
+            }
             shell.watch_selected(cx);
             cx.notify();
         })
@@ -85,6 +108,7 @@ impl Shell {
                     {
                         space.threads = chats;
                         space.selected = newest;
+                        space.restore_groups(cx);
                         let active_chat = i == shell.active && space.page == Page::Chat;
                         shell.watch_selected(cx);
                         if active_chat {
@@ -92,54 +116,13 @@ impl Shell {
                         }
                     } else {
                         space.threads.extend(chats);
+                        space.restore_groups(cx);
                     }
                     cx.notify();
                 })
             });
         })
         .detach();
-    }
-
-    pub(super) fn focused_chat(&self, window: &Window, cx: &App) -> Entity<Chat> {
-        let space = &self.spaces[self.active];
-        if space.page == Page::Chat
-            && space.right_focus.contains_focused(window, cx)
-            && let Some(right) = &space.split
-        {
-            return right.clone();
-        }
-        space.threads[space.selected].clone()
-    }
-
-    fn split_thread(&mut self, thread: &Entity<Chat>, window: &mut Window, cx: &mut Context<Self>) {
-        let space = &mut self.spaces[self.active];
-        if !space.threads.contains(thread) || space.threads[space.selected] == *thread {
-            return;
-        }
-        space.restore_latest = false;
-        space.split = Some(thread.clone());
-        self.show(Page::Chat, window, cx);
-        if !thread.read(cx).archived() {
-            thread.read(cx).draft_focus(cx).focus(window, cx);
-        }
-    }
-
-    pub(super) fn swap_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let space = &mut self.spaces[self.active];
-        let Some(i) = space
-            .threads
-            .iter()
-            .position(|t| Some(t) == space.split.as_ref())
-        else {
-            return;
-        };
-        space.split = Some(space.threads[space.selected].clone());
-        space.selected = i;
-        space.project.last_thread = Some(space.threads[i].read(cx).id().to_owned());
-        self.save();
-        self.watch_selected(cx);
-        self.focus_page(window, cx);
-        cx.notify();
     }
 
     pub(super) fn select_thread(
@@ -153,8 +136,8 @@ impl Shell {
             return;
         };
         space.restore_latest = false;
-        space.split = None;
         space.selected = index;
+        space.reveal_selected(cx);
         space.project.last_thread = Some(space.threads[index].read(cx).id().to_owned());
         self.save();
         self.watch_selected(cx);
@@ -163,7 +146,9 @@ impl Shell {
 
     pub(super) fn new_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let space = &self.spaces[self.active];
-        if let Some(thread) = space.threads.iter().find(|t| t.read(cx).blank(cx)) {
+        if let Some(thread) = space.threads.iter().find(|t| {
+            t.read(cx).blank(cx) && space.project.groups.members(t.read(cx).id()).is_none()
+        }) {
             self.select_thread(thread.entity_id(), window, cx);
             return;
         }
@@ -240,78 +225,21 @@ impl Shell {
                 }
             }
             for (i, thread) in space.threads.iter().enumerate() {
-                let id = thread.entity_id();
                 let chat = thread.read(cx);
-                if chat.archived() != hidden || (!hidden && chat.pinned() != pinned) {
+                if chat.archived() != hidden {
                     continue;
                 }
-                let (label, color) = chat.badge();
-                let branch = chat.branch_name().map(str::to_owned);
-                list = list.child(
-                    div()
-                        .id(("thread", id))
-                        .debug_selector(move || format!("thread-{i}"))
-                        .h(px(if branch.is_some() { 49. } else { 35. }))
-                        .px(px(10.))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .rounded(px(9.))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgba(0xffffff19)))
-                        .when(space.page == Page::Chat && space.selected == i, |s| {
-                            s.bg(rgba(0xffffff26))
-                        })
-                        .child(div().size(px(7.)).rounded_full().bg(rgb(color)))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .child(div().truncate().child(chat.title().to_owned()))
-                                .when_some(branch, |s, branch| {
-                                    s.child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(11.))
-                                            .text_color(rgba(0xffffffaa))
-                                            .child(branch),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(rgba(0xffffffcb))
-                                .child(label),
-                        )
-                        .when(i != space.selected && !hidden, |s| {
-                            let target = thread.clone();
-                            s.child(
-                                div()
-                                    .id(("split-thread", id))
-                                    .debug_selector(|| format!("split-thread-{i}"))
-                                    .role(Role::Button)
-                                    .aria_label("Open beside current thread")
-                                    .text_size(px(11.))
-                                    .px(px(5.))
-                                    .py(px(3.))
-                                    .rounded(px(5.))
-                                    .bg(rgba(0xffffff10))
-                                    .hover(|s| s.bg(rgba(0xffffff24)))
-                                    .child(if space.split.as_ref() == Some(thread) {
-                                        "Right"
-                                    } else {
-                                        "Split"
-                                    })
-                                    .on_click(cx.listener(move |this, _, w, cx| {
-                                        cx.stop_propagation();
-                                        this.split_thread(&target, w, cx);
-                                    })),
-                            )
-                        })
-                        .on_click(cx.listener(move |this, _, w, cx| this.select_thread(id, w, cx))),
-                );
+                if let Some(group) = space.project.groups.members(chat.id()) {
+                    if group.first().is_none_or(|first| first != chat.id()) {
+                        continue;
+                    }
+                    let indices = space.indices(group, cx);
+                    if indices.iter().any(|j| space.threads[*j].read(cx).pinned()) == pinned {
+                        list = list.child(self.group_row(index, &indices, cx));
+                    }
+                } else if hidden || chat.pinned() == pinned {
+                    list = list.child(self.thread_row(index, i, false, cx));
+                }
             }
         }
         list

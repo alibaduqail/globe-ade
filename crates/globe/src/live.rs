@@ -1,13 +1,13 @@
 mod chunks;
 
 use crate::{accounts::Provider, history::Source};
-use chunks::Chunks;
+use chunks::{Body, Rows};
 use globe_core::session::{
     BlockId, BlockState, Item, ItemContent, Outcome, Session, ToolInput, TurnState,
 };
 use gpui::{prelude::*, *};
 use gpui_component::text::TextView;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 pub(crate) struct Live {
     list: ListState,
@@ -27,7 +27,7 @@ enum Key {
 struct Section {
     key: Key,
     start: usize,
-    body: Chunks,
+    body: Body,
     details: Option<Details>,
     author: Option<(Provider, SharedString)>,
     // Completing the block and receiving its tool result are separate events.
@@ -37,7 +37,10 @@ struct Section {
 struct Details {
     title: SharedString,
     expanded: bool,
-    output: Option<Chunks>,
+    /// The settled block, until someone expands it and its rows are needed.
+    unopened: Option<Arc<Item>>,
+    output: Option<Body>,
+    finished: bool,
     error: bool,
 }
 
@@ -46,7 +49,7 @@ impl Section {
         Self {
             key,
             start: 0,
-            body: Chunks::default(),
+            body: Body::default(),
             details: None,
             author: None,
             version: None,
@@ -58,64 +61,85 @@ impl Section {
             if !d.expanded {
                 return 1;
             }
-            return 1 + self.body.parts.len() + d.output.as_ref().map_or(0, |o| o.parts.len());
+            return 1 + self.body.len() + d.output.as_ref().map_or(0, Body::len);
         }
         if matches!(self.key, Key::Author(_)) {
             return 1;
         }
-        self.body.parts.len()
+        self.body.len()
     }
 
     fn end(&self) -> usize {
         self.start + self.len()
     }
 
-    fn update_item(&mut self, item: &Item) -> Option<usize> {
-        let has_result = matches!(&item.content, ItemContent::ToolCall(t) if t.result.is_some());
-        let version = (item.state, has_result);
-        if item.state != BlockState::Streaming && self.version == Some(version) {
+    fn update_item(&mut self, item: &Arc<Item>) -> Option<usize> {
+        let result = match &item.content {
+            ItemContent::ToolCall(tool) => tool.result.as_ref(),
+            _ => None,
+        };
+        let version = (item.state, result.is_some());
+        let settled = item.state != BlockState::Streaming;
+        if settled && self.version == Some(version) {
             return None;
         }
         let first_changed_row = if self.version == Some(version) {
             self.start + self.len().saturating_sub(1)
         } else {
             // The final block can correct any part of the streamed version.
-            self.body = Chunks::default();
+            self.body = Body::default();
             self.start
         };
         self.version = Some(version);
-        let expanded = self.details.as_ref().is_some_and(|d| d.expanded);
-        self.details = match &item.content {
+        let title = match &item.content {
             ItemContent::Text(text) => {
-                self.body.extend(text, true);
-                None
+                if settled {
+                    self.body = Body::Shared(Rows::new(item.clone()));
+                } else {
+                    self.body.extend(text, true);
+                }
+                self.details = None;
+                return Some(first_changed_row);
             }
-            ItemContent::Thinking(text) => {
-                self.body.extend(text, false);
-                Some(Details {
-                    title: "Thinking".into(),
-                    expanded,
-                    output: None,
-                    error: false,
-                })
-            }
+            ItemContent::Thinking(_) => "Thinking".into(),
+            ItemContent::ToolCall(tool) => tool.name.clone().into(),
+        };
+        let expanded = self.details.as_ref().is_some_and(|d| d.expanded);
+        // Keep settled blocks only. Holding a streaming one would make the
+        // session copy its text for the next delta.
+        let unopened = (settled && !expanded).then(|| item.clone());
+        let fill = unopened.is_none();
+        self.details = Some(Details {
+            title,
+            expanded,
+            unopened,
+            output: None,
+            finished: result.is_some(),
+            error: result.is_some_and(|r| r.is_error),
+        });
+        if fill {
+            self.fill_details(item);
+        }
+        Some(first_changed_row)
+    }
+
+    fn fill_details(&mut self, item: &Item) {
+        match &item.content {
+            ItemContent::Text(_) => {}
+            ItemContent::Thinking(text) => self.body.extend(text, false),
             ItemContent::ToolCall(tool) => {
                 match &tool.input {
                     ToolInput::Partial(text) => self.body.extend(text, false),
                     ToolInput::Complete(input) => {
                         self.body =
-                            Chunks::plain(&serde_json::to_string_pretty(input).unwrap_or_default());
+                            Body::plain(&serde_json::to_string_pretty(input).unwrap_or_default());
                     }
                 }
-                Some(Details {
-                    title: tool.name.clone().into(),
-                    expanded,
-                    output: tool.result.as_ref().map(|r| Chunks::plain(&r.output)),
-                    error: tool.result.as_ref().is_some_and(|r| r.is_error),
-                })
+                if let Some(details) = &mut self.details {
+                    details.output = tool.result.as_ref().map(|r| Body::plain(&r.output));
+                }
             }
-        };
-        Some(first_changed_row)
+        }
     }
 }
 
@@ -154,8 +178,8 @@ impl Live {
         for (i, turn) in session.turns().iter().enumerate().skip(self.finished_turns) {
             if let Some(prompt) = &turn.prompt {
                 let section = self.section(&mut next, Key::Prompt(i));
-                if section.body.parts.is_empty() {
-                    section.body = Chunks::plain(prompt);
+                if section.body.len() == 0 {
+                    section.body = Body::plain(prompt);
                 }
             }
             if !turn.items.is_empty() {
@@ -194,7 +218,7 @@ impl Live {
                     Outcome::Interrupted => Some("Stopped".to_owned()),
                 };
                 if let Some(text) = notice {
-                    self.section(&mut next, Key::Notice(i)).body = Chunks::plain(&text);
+                    self.section(&mut next, Key::Notice(i)).body = Body::plain(&text);
                 }
                 if i == self.finished_turns {
                     self.finished_turns += 1;
@@ -222,6 +246,9 @@ impl Live {
             return;
         };
         details.expanded = !details.expanded;
+        if let Some(item) = details.unopened.take() {
+            section.fill_details(&item);
+        }
         let after = section.len() - 1;
         self.list.pause_following_tail();
         self.list.splice(start..start + before, after);
@@ -258,7 +285,7 @@ impl Live {
                         .rounded_br(px(5.))
                         .bg(rgb(0x393547))
                         .text_color(rgb(0xf7f5fd))
-                        .child(section.body.parts[part].clone()),
+                        .child(section.body.part(part)),
                 ),
             Key::Author(_) => {
                 let (provider, label) = section
@@ -291,22 +318,19 @@ impl Live {
                 .pt(px(12.))
                 .text_size(px(13.))
                 .text_color(rgb(0xffbf9f))
-                .child(section.body.parts[part].clone()),
+                .child(section.body.part(part)),
             Key::Item(_) => match &section.details {
                 Some(details) if part == 0 => {
                     row.pt(px(9.)).child(details.header(section_ix, view))
                 }
                 Some(details) => {
                     let offset = part - 1;
-                    let (label, text, error) = if let Some(text) = section.body.parts.get(offset) {
-                        ("Input", text, false)
+                    let inputs = section.body.len();
+                    let (label, text, error) = if offset < inputs {
+                        ("Input", section.body.part(offset), false)
                     } else {
                         let output = details.output.as_ref().expect("output row");
-                        (
-                            "Output",
-                            &output.parts[offset - section.body.parts.len()],
-                            details.error,
-                        )
+                        ("Output", output.part(offset - inputs), details.error)
                     };
                     row.child(
                         div()
@@ -315,8 +339,7 @@ impl Live {
                             .px(px(14.))
                             .py(px(6.))
                             .when(
-                                details.output.is_some()
-                                    && (offset == 0 || offset == section.body.parts.len()),
+                                details.output.is_some() && (offset == 0 || offset == inputs),
                                 |el| {
                                     el.child(
                                         div()
@@ -332,7 +355,7 @@ impl Live {
                                     .text_size(px(13.))
                                     .line_height(px(20.))
                                     .when(error, |el| el.text_color(rgb(0xffafbc)))
-                                    .child(text.clone()),
+                                    .child(text),
                             ),
                     )
                 }
@@ -340,7 +363,7 @@ impl Live {
                     .debug_selector(|| "live-answer".into())
                     .pt(px(8.))
                     .child(
-                        TextView::markdown(("live-body", index), section.body.parts[part].clone())
+                        TextView::markdown(("live-body", index), section.body.part(part))
                             .link(|_, _| None)
                             .image_source(|_| ImageSource::from("disabled-image"))
                             .w_full(),
@@ -387,7 +410,7 @@ impl Details {
                     .truncate()
                     .child(self.title.clone()),
             )
-            .when(self.output.is_some(), |el| {
+            .when(self.finished, |el| {
                 el.child(if self.error {
                     div().text_color(rgb(0xffafbc)).child("Failed")
                 } else {

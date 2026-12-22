@@ -1,8 +1,10 @@
 //! Reducer rules that no recording exercises.
 
 use globe_core::session::{
-    Ask, Command, Event, Outcome, RequestId, Session, SessionId, Status, ToolCallId, TurnState,
+    Ask, BlockContent, BlockId, BlockKind, BlockState, Command, Event, ItemContent, Outcome,
+    RequestId, Session, SessionId, Status, ToolCallId, TurnState,
 };
+use std::sync::Arc;
 
 fn turn_started() -> Event {
     Event::TurnStarted {
@@ -66,5 +68,97 @@ fn finishing_a_turn_closes_requests_even_without_a_withdrawal() {
     });
     assert!(session.requests().is_empty());
     session.apply(turn_started());
+    assert_eq!(session.status(), Status::Working);
+}
+
+fn block(id: u64) -> BlockId {
+    serde_json::from_value(id.into()).expect("a block id is a number")
+}
+
+fn text(session: &Session, turn: usize, item: usize) -> &str {
+    match &session.turns()[turn].items[item].content {
+        ItemContent::Text(text) => text,
+        other => panic!("expected text, got {other:?}"),
+    }
+}
+
+fn delta(id: u64, text: &str) -> Event {
+    Event::BlockDelta {
+        block: block(id),
+        text: text.to_owned(),
+    }
+}
+
+fn started(id: u64) -> Event {
+    Event::BlockStarted {
+        block: block(id),
+        kind: BlockKind::Text,
+    }
+}
+
+#[test]
+fn a_snapshot_keeps_its_state_and_shares_what_later_events_leave_alone() {
+    let mut session = Session::new();
+    session.import_exchange("first".to_owned(), "reply".to_owned());
+    session.apply(Event::Sent(Command::Prompt("second".to_owned())));
+    session.apply(Event::BlockCompleted {
+        block: block(1),
+        content: BlockContent::Text("settled".to_owned()),
+        aborted: false,
+    });
+    session.apply(started(2));
+    session.apply(delta(2, "so far"));
+
+    let snapshot = session.clone();
+    session.apply(delta(2, ", and more"));
+    session.apply(Event::ProcessExited { code: None });
+
+    assert_eq!(text(&snapshot, 1, 1), "so far");
+    assert_eq!(snapshot.turns()[1].items[1].state, BlockState::Streaming);
+    assert_eq!(snapshot.status(), Status::Working);
+    assert_eq!(text(&session, 1, 1), "so far, and more");
+    assert_eq!(session.turns()[1].items[1].state, BlockState::Aborted);
+    assert!(Arc::ptr_eq(&snapshot.turns()[0], &session.turns()[0]));
+    assert!(Arc::ptr_eq(
+        &snapshot.turns()[1].items[0],
+        &session.turns()[1].items[0]
+    ));
+}
+
+/// Written by the build before turns were shared. Released builds must keep
+/// reading what this one writes, so the text has to match exactly.
+const SAVED: &str = r#"{"next_seq":9,"info":null,"process":"Running","turns":[{"prompt":"a","state":{"Finished":"Completed"},"items":[{"block":7,"state":"Completed","content":{"Text":"done"}},{"block":4,"state":"Completed","content":{"ToolCall":{"call":"c","name":"Bash","input":{"Complete":{"command":"ls"}},"result":{"output":"x","is_error":false}}}}]},{"prompt":null,"state":{"Running":{"interrupt_requested":false}},"items":[]},{"prompt":"b","state":"Queued","items":[]}],"diagnostics":{"discrepancies":0,"unrecognized":0,"unmatched":0}}"#;
+
+#[test]
+fn the_saved_form_does_not_show_that_turns_are_shared() {
+    let session: Session = serde_json::from_str(SAVED).unwrap();
+    assert_eq!(serde_json::to_string(&session).unwrap(), SAVED);
+}
+
+#[test]
+fn a_loaded_session_still_finds_its_blocks_and_open_turns() {
+    let mut session: Session = serde_json::from_str(SAVED).unwrap();
+    assert_eq!(session.status(), Status::Working);
+
+    // Both ids are taken, although 4 is not the largest.
+    session.apply(started(7));
+    session.apply(started(4));
+    assert_eq!(session.diagnostics().discrepancies, 2);
+    // 5 is new, although a larger id exists. 9 is new and unknown to a delta.
+    session.apply(started(5));
+    session.apply(delta(5, "late"));
+    session.apply(delta(9, "lost"));
+    assert_eq!(text(&session, 1, 0), "late");
+    assert_eq!(session.diagnostics().unmatched, 1);
+
+    for expected in [Status::Working, Status::Idle] {
+        session.apply(Event::TurnFinished {
+            outcome: Outcome::Completed,
+        });
+        assert_eq!(session.status(), expected);
+    }
+    // The next reply opens a turn of its own instead of joining a finished one.
+    session.apply(started(10));
+    assert_eq!(session.turns().len(), 4);
     assert_eq!(session.status(), Status::Working);
 }

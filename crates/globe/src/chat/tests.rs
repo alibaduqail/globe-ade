@@ -158,7 +158,7 @@ impl Chat {
         self.submit(window, cx);
     }
 
-    pub(crate) fn turns(&self) -> &[globe_core::session::Turn] {
+    pub(crate) fn turns(&self) -> &[std::sync::Arc<globe_core::session::Turn>] {
         self.record.session.turns()
     }
 

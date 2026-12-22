@@ -62,6 +62,8 @@ pub(crate) struct OptionRow {
     pub model: Model,
     pub title: String,
     pub group: String,
+    pub efforts: Vec<String>,
+    pub is_default: bool,
 }
 
 pub(crate) fn builtins() -> Vec<OptionRow> {
@@ -82,6 +84,8 @@ pub(crate) fn builtins() -> Vec<OptionRow> {
         },
         title: title.into(),
         group: provider.name().into(),
+        efforts: vec![],
+        is_default: false,
     })
     .collect()
 }
@@ -105,7 +109,7 @@ pub(crate) fn catalog() -> Result<Vec<OptionRow>, String> {
         let _ = tx.send(discover(stdin, BufReader::new(stdout)));
     });
     let result = rx.recv_timeout(Duration::from_secs(10));
-    accounts::stop(&mut child);
+    let _ = globe_core::process::stop_group(&mut child);
     result
         .map_err(|_| "Model discovery timed out.")?
         .map_err(|_| "Couldn’t load Codex models. Check your CLI and sign-in.".into())
@@ -176,6 +180,8 @@ fn discover(mut stdin: impl Write, mut stdout: impl BufRead) -> Result<Vec<Optio
             rows.push(OptionRow {
                 model,
                 title: "Default".into(),
+                efforts: vec![],
+                is_default: false,
                 group: group.clone(),
             });
         }
@@ -207,6 +213,16 @@ fn discover(mut stdin: impl Write, mut stdout: impl BufRead) -> Result<Vec<Optio
                 }
                 rows.push(OptionRow {
                     model,
+                    is_default: item["isDefault"] == true,
+                    efforts: item["supportedReasoningEfforts"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|e| e["reasoningEffort"].as_str())
+                        .filter(|e| !e.is_empty() && e.len() <= 32 && !e.contains(char::is_control))
+                        .take(12)
+                        .map(String::from)
+                        .collect(),
                     title: item["displayName"].as_str().unwrap_or(value).into(),
                     group: group.clone(),
                 });
@@ -231,7 +247,7 @@ mod tests {
             json!({"id":2,"result":{"defaultProviderId":"openai","data":[{"id":"openai"},{"id":"local","name":"Studio"}]}}),
             json!({"method":"status"}),
             json!({"id":3,"result":{"data":[{"model":"one"},{"model":"hidden","hidden":true}],"nextCursor":"next"}}),
-            json!({"id":4,"result":{"data":[{"model":"two","displayName":"Second"},{"model":"one"}]}}),
+            json!({"id":4,"result":{"data":[{"model":"two","displayName":"Second","isDefault":true,"supportedReasoningEfforts":[{"reasoningEffort":"high"}]},{"model":"one"}]}}),
             json!({"id":5,"result":{"data":[{"model":"one"}]}})
         ].map(|msg|format!("{msg}\n")).concat();
         let mut sent = Vec::new();
@@ -244,7 +260,10 @@ mod tests {
         assert_eq!(calls[1]["method"], "initialized");
         assert_eq!(calls[4]["params"]["cursor"], "next");
         assert_eq!(calls[5]["params"]["modelProvider"], "local");
-        assert!(rows.iter().any(|r| r.title == "Second"));
+        assert!(
+            rows.iter()
+                .any(|r| r.title == "Second" && r.is_default && r.efforts == ["high"])
+        );
         assert!(!rows.iter().any(|r| r.model.id.as_deref() == Some("hidden")));
         let ones = rows
             .iter()

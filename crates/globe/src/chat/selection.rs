@@ -16,6 +16,10 @@ impl Chat {
 
     pub fn set_space_default(&mut self, default: Model, cx: &mut Context<Self>) {
         if self.default_model != default {
+            if self.record.model.is_none() {
+                self.effort = None;
+                self.effort_choices = None;
+            }
             self.default_model = default;
             self.picker = None;
             cx.notify();
@@ -53,10 +57,16 @@ impl Chat {
             this.picker = None;
             this.focus(w, cx);
             if !matches!(pick, Picked::Cancel) {
+                let old = this.model().clone();
                 this.record.model = match pick {
                     Picked::Model(m) => Some(m.clone()),
                     _ => None,
                 };
+                if this.model() != &old {
+                    this.queue.paused = true;
+                    this.effort = None;
+                    this.effort_choices = None;
+                }
                 this.error = None;
                 this.save(cx);
                 cx.emit(Changed);

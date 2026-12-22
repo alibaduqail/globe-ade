@@ -7,7 +7,12 @@ use crate::{
 use gpui::{Entity, TestAppContext, px, size};
 
 fn setup(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
-    cx.update(crate::initialize);
+    cx.update(|cx| {
+        // The same order as the app. The later binding wins, and debug builds of
+        // gpui-component bind Ctrl+Shift+I on Linux.
+        crate::initialize(cx);
+        super::register_menu(cx);
+    });
     let (root, cx) = cx.add_window_view(crate::root);
     let shell = root.read_with(cx, |root, _| {
         root.view().clone().downcast::<Shell>().unwrap()
@@ -105,7 +110,6 @@ fn sidebar_brand_moves_without_scaling_as_the_divider_moves(cx: &mut TestAppCont
 
 #[gpui::test]
 fn collapsing_the_sidebar_keeps_focus_and_restores_the_resized_width(cx: &mut TestAppContext) {
-    cx.update(super::register_menu);
     let (shell, cx) = setup(cx);
     let storage = tempfile::tempdir().unwrap();
     let file = storage.path().join("spaces.json");
@@ -285,7 +289,6 @@ fn space_buttons_stay_put_while_the_sidebar_slides(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn the_window_gradient_follows_the_swipe_and_returns_or_commits(cx: &mut TestAppContext) {
-    cx.update(super::register_menu);
     let (_, cx) = setup(cx);
     let gradient = |cx: &mut VisualTestContext| {
         cx.update(|w, _| {
@@ -459,7 +462,6 @@ fn app_icon_persists_across_spaces_and_theme_resets(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn command_comma_and_escape_restore_the_active_page(cx: &mut TestAppContext) {
-    cx.update(super::register_menu);
     let (shell, cx) = setup(cx);
     cx.simulate_resize(size(px(1240.), px(820.)));
     cx.update(|_, cx| cx.set_reduce_motion(true));
@@ -641,7 +643,6 @@ fn single_clicks_and_navigation_do_not_zoom_the_window(cx: &mut TestAppContext) 
 
 #[gpui::test]
 fn drafts_rename_and_archive_follow_the_selected_thread(cx: &mut TestAppContext) {
-    cx.update(super::register_menu);
     let (shell, cx) = setup(cx);
     cx.simulate_resize(size(px(720.), px(500.)));
     cx.update(|_, app| app.set_reduce_motion(true));
@@ -828,6 +829,133 @@ fn loading_history_respects_a_new_thread_selection(cx: &mut TestAppContext) {
     });
 }
 
+#[gpui::test]
+fn commands_persist_for_only_their_space(cx: &mut TestAppContext) {
+    let (shell, w) = setup(cx);
+    w.simulate_resize(size(px(1200.), px(800.)));
+    w.run_until_parked();
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("spaces.json");
+    shell.update(w, |s, _| s.preferences = Some(file.clone()));
+    click(w, "open-folder");
+    w.simulate_path_prompt_response(|_| Some(vec![tmp.path().to_path_buf()]));
+    w.run_until_parked();
+    finish_slide(w);
+    click(w, "run");
+    w.simulate_input("echo setup");
+    click(w, "run-save");
+    let settings = crate::spaces::Settings::load(&file).unwrap();
+    assert_eq!(settings.projects[1].profile.environment.setup, "echo setup");
+    assert!(settings.projects[0].profile.environment.setup.is_empty());
+    click(w, "tool-back");
+    click(w, "new-thread");
+    w.run_until_parked();
+    shell.read_with(w, |s, _| assert_eq!(s.spaces[1].threads.len(), 2));
+}
+mod split;
+
+#[gpui::test]
+fn commands_can_cancel_open_a_file_and_return_to_another_space(cx: &mut TestAppContext) {
+    let (shell, w) = setup(cx);
+    w.simulate_resize(size(px(1320.), px(840.)));
+    w.run_until_parked();
+    let previous = w.update(|window, cx| window.focused(cx).unwrap());
+    let first = shell.read_with(w, |s, _| s.spaces[0].project.name());
+    w.simulate_keystrokes(if cfg!(target_os = "linux") {
+        "ctrl-k"
+    } else {
+        "cmd-k"
+    });
+    assert!(w.debug_bounds("palette").is_some());
+    w.simulate_input("New thread");
+    w.simulate_keystrokes("escape");
+    assert!(w.debug_bounds("palette").is_none());
+    assert!(w.update(|window, _| previous.is_focused(window)));
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("UniqueCommandPath.txt"), "quick open").unwrap();
+    click(w, "open-folder");
+    w.simulate_path_prompt_response(|_| Some(vec![tmp.path().to_path_buf()]));
+    w.run_until_parked();
+    finish_slide(w);
+    w.simulate_input("kept draft");
+    click(w, "command-bar");
+    w.simulate_input("UniqueCommandPath");
+    w.run_until_parked();
+    assert!(
+        w.debug_bounds("palette-file-UniqueCommandPath.txt")
+            .is_some()
+    );
+    w.simulate_keystrokes("enter");
+    w.run_until_parked();
+    assert!(w.debug_bounds("explorer-preview").is_some());
+    click(w, "tool-back");
+    w.simulate_keystrokes(if cfg!(target_os = "linux") {
+        "ctrl-k"
+    } else {
+        "cmd-k"
+    });
+    w.simulate_input(&first);
+    w.simulate_keystrokes("enter");
+    finish_slide(w);
+    assert_eq!(shell.read_with(w, |s, _| s.active), 0);
+}
+
+#[gpui::test]
+fn command_bar_targets_the_focused_split(cx: &mut TestAppContext) {
+    let (shell, w) = setup(cx);
+    w.simulate_resize(size(px(1320.), px(840.)));
+    w.run_until_parked();
+    let tmp = tempfile::tempdir().unwrap();
+    click(w, "open-folder");
+    w.simulate_path_prompt_response(|_| Some(vec![tmp.path().to_path_buf()]));
+    w.run_until_parked();
+    finish_slide(w);
+    w.simulate_input("first");
+    click(w, "new-thread");
+    w.simulate_input("second");
+    click(w, "split-thread-1");
+    w.simulate_keystrokes(if cfg!(target_os = "linux") {
+        "ctrl-k"
+    } else {
+        "cmd-k"
+    });
+    w.simulate_input("Run space commands");
+    w.simulate_keystrokes("enter");
+    w.run_until_parked();
+    assert!(
+        w.debug_bounds("run-panel").unwrap().left()
+            >= w.debug_bounds("split-right").unwrap().left()
+    );
+    shell.read_with(w, |s, _| assert!(!s.spaces[1].project.groups.is_empty()));
+}
+
+#[gpui::test]
+fn command_bar_finds_named_threads_across_spaces(cx: &mut TestAppContext) {
+    let (shell, w) = setup(cx);
+    w.simulate_resize(size(px(1320.), px(840.)));
+    w.run_until_parked();
+    click(w, "rename");
+    w.simulate_input("Compare compiler output");
+    click(w, "rename-save");
+    click(w, "new-thread");
+    add_project(w);
+    w.simulate_keystrokes(if cfg!(target_os = "linux") {
+        "ctrl-k"
+    } else {
+        "cmd-k"
+    });
+    w.simulate_input("compiler");
+    w.simulate_keystrokes("enter");
+    finish_slide(w);
+    shell.read_with(w, |s, cx| {
+        assert_eq!(s.active, 0);
+        assert_eq!(
+            s.spaces[0].threads[s.spaces[0].selected].read(cx).title(),
+            "Compare compiler output"
+        );
+    });
+}
+
 fn show_imports(shell: &Entity<Shell>, cx: &mut VisualTestContext, roots: &[PathBuf]) {
     use crate::discovery::{Candidate, Discovery};
 
@@ -902,7 +1030,6 @@ fn import_projects_saves_only_selected_folders_across_filters(cx: &mut TestAppCo
 
 #[gpui::test]
 fn import_projects_dismisses_without_opening_and_rechecks_moved_folders(cx: &mut TestAppContext) {
-    cx.update(super::register_menu);
     let (shell, cx) = setup(cx);
     let folder = tempfile::tempdir().unwrap();
     let folders = [folder.path().canonicalize().unwrap()];

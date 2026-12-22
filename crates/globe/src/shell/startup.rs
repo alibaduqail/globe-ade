@@ -42,6 +42,7 @@ impl Startup {
                 theme: Theme::for_space(0),
                 profile: Default::default(),
                 last_thread: None,
+                groups: Default::default(),
             });
         }
         let worker = preferences
@@ -103,6 +104,7 @@ mod tests {
                         theme: Theme::for_space(0),
                         profile: Default::default(),
                         last_thread: None,
+                        groups: Default::default(),
                     })
                     .collect(),
                 active: 2,

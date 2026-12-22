@@ -145,6 +145,8 @@ fn discovery_keeps_the_keyboard_choice_and_includes_gateway_models(cx: &mut Test
     cx.simulate_keystrokes("down down");
     let mut catalog = models::builtins();
     catalog.push(OptionRow {
+        efforts: vec![],
+        is_default: false,
         title: "Test model".into(),
         group: "Codex · Work".into(),
         model: Model {

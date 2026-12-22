@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 gpui.workspace = true
+gpui-rio = "=0.1.0"
 gpui-component = "=1.0.0"
 globe-core = { path = "../globe-core" }
 gpui_platform.workspace = true
@@ -21,7 +22,7 @@ jiff = { version = "0.2", default-features = false, features = ["std"] }
 image = { version = "0.25", default-features = false }
 notify = "9"
 regex = "1"
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["process", "fs"] }
 serde.workspace = true
 serde_json.workspace = true
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }

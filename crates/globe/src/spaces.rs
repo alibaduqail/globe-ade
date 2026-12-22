@@ -2,10 +2,12 @@ use crate::{icon::Icon, models::Model, theme::Theme};
 use gpui::{Pixels, ScrollEvent, TouchPhase, px};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs, io,
+    fs,
+    io::{self, Write},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+use tempfile::NamedTempFile;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -13,6 +15,7 @@ pub struct Profile {
     pub name: String,
     pub symbol: String,
     pub model: Model,
+    pub environment: crate::environment::Environment,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,6 +26,8 @@ pub struct Project {
     pub profile: Profile,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_thread: Option<String>,
+    #[serde(default, skip_serializing_if = "crate::groups::ThreadGroups::is_empty")]
+    pub groups: crate::groups::ThreadGroups,
 }
 
 impl Project {
@@ -87,12 +92,13 @@ impl Settings {
     }
 
     pub fn save(&self, file: &Path) -> io::Result<()> {
-        if let Some(parent) = file.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let temp = file.with_extension(format!("{}.tmp", std::process::id()));
-        fs::write(&temp, serde_json::to_vec_pretty(self)?)?;
-        fs::rename(temp, file)
+        let directory = file.parent().unwrap_or(Path::new("."));
+        fs::create_dir_all(directory)?;
+        // Only the owner can read this file. It can hold tokens in environment variables.
+        let mut temp = NamedTempFile::new_in(directory)?;
+        temp.write_all(&serde_json::to_vec_pretty(self)?)?;
+        temp.persist(file)?;
+        Ok(())
     }
 }
 
@@ -219,6 +225,20 @@ mod tests {
     }
 
     #[test]
+    fn saved_settings_are_private_because_they_hold_environment_variables() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Globe ADE/spaces.json");
+        Settings::default().save(&file).unwrap();
+        let mode = || file.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(), 0o600);
+        // An earlier version saved this file as readable by everyone.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        Settings::default().save(&file).unwrap();
+        assert_eq!(mode(), 0o600);
+    }
+
+    #[test]
     fn settings_restore_per_folder_colors_and_the_active_space() {
         let dir = std::env::temp_dir().join(format!("globe-prefs-{}", std::process::id()));
         let file = dir.join("spaces.json");
@@ -229,6 +249,7 @@ mod tests {
                     theme: Theme::for_space(i),
                     profile: Default::default(),
                     last_thread: None,
+                    groups: Default::default(),
                 })
                 .collect(),
             active: 1,

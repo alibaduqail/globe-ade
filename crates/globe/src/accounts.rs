@@ -2,25 +2,18 @@
 //!
 //! Their output can hold an email address or part of a key. None of it leaves this file.
 
-use rustix::process::{Pid, Signal, kill_process_group};
+use globe_core::process::{Leftovers, Limit, capture};
 use serde::{Deserialize, Serialize};
 use std::{
-    io::Read,
-    os::unix::process::CommandExt,
     path::PathBuf,
-    process::{Child, Command, Stdio},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver},
-    },
-    thread,
-    time::{Duration, Instant},
+    process::{Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
 };
 
 const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-const POLL: Duration = Duration::from_millis(50);
-const OUTPUT_LIMIT: u64 = 64 * 1024;
+const OUTPUT_LIMIT: usize = 64 * 1024;
 const CHILD_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -126,54 +119,20 @@ pub(crate) fn command(program: PathBuf) -> Command {
 ///
 /// Returns `None` if it did not start, was cancelled, or ran out of time.
 fn run(command: &mut Command, timeout: Duration, cancelled: &AtomicBool) -> Option<String> {
-    if cancelled.load(Ordering::Relaxed) {
-        return None;
-    }
-    let deadline = Instant::now() + timeout;
-    let mut child = command.process_group(0).spawn().ok()?;
-    let output = match (child.stdout.take(), child.stderr.take()) {
-        (Some(stdout), _) => Some(drain(stdout)),
-        (None, Some(stderr)) => Some(drain(stderr)),
-        (None, None) => None,
+    let output = capture(
+        command,
+        timeout,
+        Limit::Prefix(OUTPUT_LIMIT),
+        Leftovers::Stop,
+        || cancelled.load(Ordering::Relaxed),
+    )
+    .ok()?;
+    let bytes = if output.stdout.is_empty() {
+        output.stderr
+    } else {
+        output.stdout
     };
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if !cancelled.load(Ordering::Relaxed) && Instant::now() < deadline => {
-                thread::sleep(POLL);
-            }
-            _ => {
-                stop(&mut child);
-                return None;
-            }
-        }
-    }
-    match output {
-        Some(text) => text
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .ok(),
-        None => Some(String::new()),
-    }
-}
-
-/// Reads on its own thread, so a process that keeps the pipe open cannot block the caller.
-fn drain(stream: impl Read + Send + 'static) -> Receiver<String> {
-    let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || {
-        let mut text = String::new();
-        if stream.take(OUTPUT_LIMIT).read_to_string(&mut text).is_ok() {
-            let _ = sender.send(text);
-        }
-    });
-    receiver
-}
-
-/// Kills the whole process group. An npm install runs the real CLI as a child of a wrapper, and
-/// that child would keep the sign-in port open.
-pub(crate) fn stop(child: &mut Child) {
-    let _ = kill_process_group(Pid::from_child(child), Signal::KILL);
-    let _ = child.kill();
-    let _ = child.wait();
+    String::from_utf8(bytes).ok()
 }
 
 #[derive(Deserialize)]
@@ -322,6 +281,34 @@ mod tests {
         };
         assert_eq!(echo(false).as_deref(), Some("hello\n"));
         assert_eq!(echo(true), None);
+    }
+
+    #[test]
+    fn output_stops_at_the_limit_even_if_the_command_keeps_writing() {
+        let result = run(
+            command("/usr/bin/yes".into())
+                .arg("x")
+                .stdout(Stdio::piped()),
+            Duration::from_secs(3),
+            &AtomicBool::new(false),
+        );
+        assert_eq!(result.unwrap().len(), 64 * 1024);
+    }
+
+    #[test]
+    fn status_survives_a_child_holding_the_output_pipe_open() {
+        let (mut witness, writer) = pipe().expect("a pipe");
+        let mut cli = command("/bin/sh".into());
+        cli.args(["-c", "sleep 4 & echo 'Logged in using ChatGPT' >&2"])
+            .stdout(writer)
+            .stderr(Stdio::piped());
+        let start = Instant::now();
+        let result = run(&mut cli, Duration::from_secs(2), &AtomicBool::new(false));
+        drop(cli);
+        // The sleeper inherits both pipes. Its stdout closes when the group is gone.
+        witness.read_to_end(&mut Vec::new()).expect("a closed pipe");
+        assert_eq!(result.as_deref(), Some("Logged in using ChatGPT\n"));
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     /// `time` starts `sleep` as its own child, like the npm wrapper does with the real CLI.

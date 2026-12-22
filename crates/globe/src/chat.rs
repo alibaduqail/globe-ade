@@ -18,15 +18,35 @@ use std::{
 };
 
 mod checkout;
+mod composer;
+mod mentions;
+mod queue;
 mod requests;
 mod selection;
 use checkout::{Checkout, Page};
+mod tools;
 mod view;
+pub(crate) use tools::Tool;
+use tools::{Intent, Tools};
 
 pub(crate) struct Changed;
 impl EventEmitter<Changed> for Chat {}
 
+#[derive(Clone)]
+struct Submission {
+    text: String,
+    model: Model,
+    effort: Option<String>,
+}
+
+impl Submission {
+    fn matches(&self, chat: &Chat) -> bool {
+        &self.model == chat.model() && self.effort == chat.effort
+    }
+}
+
 struct Agent {
+    effort: Option<String>,
     model: Model,
     runtime: Runtime,
     updates: async_channel::Receiver<Update>,
@@ -34,10 +54,17 @@ struct Agent {
 }
 
 pub(crate) struct Chat {
+    pub(crate) pane_focus: FocusHandle,
+    mentions: mentions::Mentions,
+    queue: queue::Queue,
+    effort: Option<String>,
+    effort_choices: Option<Vec<String>>,
     record: Record,
     default_model: Model,
     picker: Option<Entity<ModelPicker>>,
     checkout: Checkout,
+    tools: Tools,
+    environment: Entity<crate::environment::Environment>,
     archive: Option<Archive>,
     last_save: Instant,
     dirty: bool,
@@ -58,17 +85,26 @@ pub(crate) struct Chat {
 impl Chat {
     #[cfg(test)]
     pub fn new(record: Record, archive: Option<Archive>, cx: &mut Context<Self>) -> Self {
-        Self::with_default(record, archive, Model::default(), cx)
+        let environment = cx.new(|_| Default::default());
+        Self::with_default(record, archive, Model::default(), environment, cx)
     }
 
     pub fn with_default(
         record: Record,
         archive: Option<Archive>,
         default_model: Model,
+        environment: Entity<crate::environment::Environment>,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
+            pane_focus: cx.focus_handle(),
+            mentions: Default::default(),
+            queue: Default::default(),
+            effort: None,
+            effort_choices: None,
             checkout: Checkout::new(&record),
+            tools: Tools::default(),
+            environment,
             record,
             default_model,
             picker: None,
@@ -102,6 +138,8 @@ impl Chat {
         cx.subscribe_in(&draft, window, |this, _, event: &InputEvent, window, cx| {
             if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
                 this.submit(window, cx);
+            } else if matches!(event, InputEvent::Change) {
+                this.draft_changed(cx);
             }
         })
         .detach();
@@ -135,6 +173,8 @@ impl Chat {
     }
     pub fn blank(&self, cx: &App) -> bool {
         self.record.worktree.is_none()
+            && self.effort.is_none()
+            && self.tools.is_empty()
             && !self.pinned()
             && self.record.model.is_none()
             && self.picker.is_none()
@@ -157,9 +197,11 @@ impl Chat {
     }
 
     pub fn busy(&self) -> bool {
-        self.checkout.preparing.is_some()
-            || self.pending.is_some()
-            || self.stopping
+        self.checkout.preparing.is_some() || self.stopping || self.agent_active()
+    }
+
+    fn agent_active(&self) -> bool {
+        self.pending.is_some()
             || matches!(
                 self.record.session.status(),
                 Status::Working | Status::WaitingOnUser | Status::Interrupting
@@ -201,6 +243,8 @@ impl Chat {
             form.name.focus_handle(cx)
         } else if let Some(name) = &self.rename {
             name.focus_handle(cx)
+        } else if let Some(handle) = self.tool_focus(cx) {
+            handle
         } else {
             self.draft(window, cx).focus_handle(cx)
         }
@@ -213,6 +257,7 @@ impl Chat {
     }
 
     pub fn shutdown(&mut self) {
+        self.tools = Tools::default();
         self.checkout.preparing = None;
         if let Some(agent) = self.agent.take() {
             // Join the writer before draining the events GPUI hasn't applied yet.
@@ -229,6 +274,14 @@ impl Chat {
         {
             let _ = archive.save(&self.record);
             self.dirty = false;
+        }
+    }
+
+    // New threads have no history entry until the first save. A persistent
+    // group needs the thread ID even when the composer still holds a draft.
+    pub(crate) fn remember_group_member(&mut self, cx: &mut Context<Self>) {
+        if self.record.session.turns().is_empty() && self.checkout.preparing.is_none() {
+            self.save(cx);
         }
     }
 
@@ -250,8 +303,23 @@ impl Chat {
         .detach();
     }
 
+    fn submission(&self, text: String) -> Submission {
+        Submission {
+            text,
+            model: self.model().clone(),
+            effort: self.effort.clone(),
+        }
+    }
+
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.draft(window, cx).read(cx).value();
+        if self.can_queue()
+            && !self.archived()
+            && self.picker.is_none()
+            && matches!(self.checkout.page, Page::Chat)
+        {
+            return self.enqueue(window, cx);
+        }
         if self.archived()
             || self.busy()
             || self.picker.is_some()
@@ -275,57 +343,67 @@ impl Chat {
                 .model
                 .get_or_insert_with(|| self.default_model.clone());
         }
-        if self.record.worktree.is_some() {
-            self.check_before_send(text.to_string(), window, cx);
-        } else if self.needs_worktree() {
-            self.create_checkout(
-                self.default_branch(),
-                None,
-                Some(text.to_string()),
-                window,
-                cx,
-            );
-        } else {
-            self.submit_in(self.record.project.clone(), text.to_string(), window, cx);
-        }
+        self.effort_choices = None;
+        self.mentions = Default::default();
+        self.in_workspace(
+            Intent::Prompt(self.submission(text.to_string())),
+            window,
+            cx,
+        );
     }
 
     fn submit_in(
         &mut self,
         cwd: PathBuf,
-        text: String,
+        submission: Submission,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let model = self.model().clone();
+        if !submission.matches(self) {
+            self.pause_queue();
+            self.error = Some(
+                "Model or effort changed during checkout. Review the message before sending."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
+        let Submission {
+            text,
+            model,
+            effort,
+        } = submission;
         if self
             .agent
             .as_ref()
-            .is_some_and(|agent| agent.model != model)
+            .is_some_and(|agent| agent.model != model || agent.effort != effort)
         {
             self.agent = None;
         }
         if self.agent.is_none() {
             let Some(program) = self.executable.clone().or_else(|| model.provider.program()) else {
+                self.pause_queue();
                 self.missing_provider(cx);
                 return;
             };
             let resume = self.record.resume(&model);
             let (runtime, updates) = match model.provider {
-                Provider::Claude => runtime::start_claude(
+                Provider::Claude => runtime::start_claude_with_effort(
                     program,
                     cwd,
                     &self.record.session,
                     resume,
                     model.id.clone(),
+                    effort.clone(),
                 ),
-                Provider::Codex => runtime::start_codex(
+                Provider::Codex => runtime::start_codex_with_effort(
                     program,
                     cwd,
                     &self.record.session,
                     resume,
                     model.id.clone(),
                     model.backend.clone(),
+                    effort.clone(),
                 ),
             };
             let queued = updates.clone();
@@ -348,6 +426,7 @@ impl Chat {
                 }
             });
             self.agent = Some(Agent {
+                effort,
                 model,
                 runtime,
                 updates: queued,
@@ -362,18 +441,25 @@ impl Chat {
         match agent.runtime.send(command.clone()) {
             Ok(()) if command == Command::Interrupt => self.stopping = true,
             Ok(()) => self.pending = Some(command),
-            Err(error) => self.error = Some(error),
+            Err(error) => {
+                self.pause_queue();
+                self.error = Some(error)
+            }
         }
         cx.emit(Changed);
         cx.notify();
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
+        self.queue.paused = true;
         if let Some(pending) = &mut self.checkout.preparing {
             pending.cancel_prompt();
+            self.pause_queue();
             cx.emit(Changed);
             cx.notify();
-        } else if self.busy() && !self.stopping {
+        }
+        // A tool can open during a turn, so the agent may need stopping too.
+        if self.agent_active() && !self.stopping {
             self.send(Command::Interrupt, cx);
         }
     }
@@ -432,6 +518,7 @@ impl Chat {
         let model = self.active_model().clone();
         let old_request = self.request_id();
         let mut checkpoint = false;
+        let mut completed = false;
         for update in updates {
             let event = match update {
                 Update::Error(error) => {
@@ -442,7 +529,8 @@ impl Chat {
             };
             match &event {
                 Event::Sent(Command::Prompt(text)) => {
-                    if let Some(draft) = &self.draft
+                    if !self.acknowledge_queued(text)
+                        && let Some(draft) = &self.draft
                         && draft.read(cx).value().as_ref() == text
                     {
                         draft.update(cx, |draft, cx| draft.set_value("", window, cx));
@@ -451,12 +539,21 @@ impl Chat {
                     checkpoint = true;
                 }
                 Event::TurnStarted { .. } | Event::RequestOpened { .. } => checkpoint = true,
-                Event::TurnFinished { .. } => {
+                Event::TurnFinished { outcome } => {
+                    completed = *outcome == Outcome::Completed && !self.stopping;
+                    if !completed {
+                        self.pause_queue();
+                    }
                     self.pending = None;
                     self.stopping = false;
                     checkpoint = true;
                 }
                 Event::ProcessExited { .. } => {
+                    // A follow-up still waiting on its worktree check starts a new process.
+                    let unsent = self.queue.sending && self.pending.is_none();
+                    if !completed && !unsent {
+                        self.pause_queue();
+                    }
                     self.agent = None;
                     self.stopping = false;
                     self.pending = None;
@@ -477,6 +574,9 @@ impl Chat {
         self.needs_sync = true;
         if self.dirty && (checkpoint || self.last_save.elapsed() >= Duration::from_secs(2)) {
             self.save(cx)
+        }
+        if completed {
+            self.advance(window, cx);
         }
         if before != self.badge() || checkpoint {
             cx.emit(Changed);
@@ -519,6 +619,8 @@ impl Chat {
             return;
         }
         self.agent = None;
+        self.tools = Tools::default();
+        self.queue.paused = true;
         self.record.archived = !self.record.archived;
         self.save(cx);
         self.focus(window, cx);

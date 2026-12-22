@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 mod changes;
 mod command;
+pub mod github;
 mod worktree;
 
 pub use changes::{changes, commit, diff, discard, push, stage, unstage};

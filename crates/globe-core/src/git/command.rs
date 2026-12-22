@@ -1,28 +1,12 @@
-use async_io::{Async, Timer, block_on};
-use futures_lite::{
-    future::{FutureExt, try_zip},
-    io::{AsyncRead, AsyncReadExt},
-};
-use rustix::process::{Pid, Signal, kill_process_group};
+use crate::process::{Leftovers, Limit, capture};
 use std::{
     ffi::OsStr,
-    io,
-    os::unix::process::CommandExt,
     path::Path,
     process::{Command, Output, Stdio},
     time::Duration,
 };
 
-const LIMIT: u64 = 16 * 1024 * 1024;
-
-async fn read(pipe: impl AsyncRead + Unpin) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    pipe.take(LIMIT + 1).read_to_end(&mut bytes).await?;
-    if bytes.len() as u64 > LIMIT {
-        return Err(io::Error::other("Git output exceeds 16 MiB."));
-    }
-    Ok(bytes)
-}
+const LIMIT: usize = 16 * 1024 * 1024;
 
 pub(super) fn run(dir: &Path, args: &[&OsStr]) -> Result<Output, String> {
     let mut cmd = Command::new("/usr/bin/git");
@@ -54,43 +38,21 @@ pub(super) fn run(dir: &Path, args: &[&OsStr]) -> Result<Output, String> {
     ) {
         cmd.args(["-c", "core.hooksPath=/dev/null"]);
     }
-    let mut child = cmd
-        .args(args)
-        .process_group(0)
-        .stdin(Stdio::null())
+    bounded(cmd.args(args), "Git", Duration::from_secs(90))
+}
+
+pub(super) fn bounded(cmd: &mut Command, name: &str, timeout: Duration) -> Result<Output, String> {
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Could not start Git in {}. {e}", dir.display()))?;
-    let result = block_on(
-        async {
-            let stdout = Async::new(child.stdout.take().expect("piped stdout"))?;
-            let stderr = Async::new(child.stderr.take().expect("piped stderr"))?;
-            let (stdout, stderr) = try_zip(read(stdout), read(stderr)).await?;
-            loop {
-                if let Some(status) = child.try_wait()? {
-                    return Ok(Output {
-                        status,
-                        stdout,
-                        stderr,
-                    });
-                }
-                Timer::after(Duration::from_millis(5)).await;
-            }
-        }
-        .or(async {
-            Timer::after(Duration::from_secs(90)).await;
-            Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "Git timed out. Check the checkout before retrying.",
-            ))
-        }),
-    );
-    result.map_err(|e| {
-        let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
-        let _ = child.wait();
-        format!("Git failed. {e}")
-    })
+        .stderr(Stdio::piped());
+    capture(
+        cmd,
+        timeout,
+        Limit::Complete(LIMIT),
+        Leftovers::Keep,
+        || false,
+    )
+    .map_err(|e| format!("{name} failed. {e}"))
 }
 
 pub(super) fn error(output: &Output) -> String {
@@ -123,4 +85,26 @@ pub(super) fn text(dir: &Path, args: &[&OsStr]) -> Result<String, String> {
         bytes.pop();
     }
     String::from_utf8(bytes).map_err(|_| "This Git name is not valid UTF-8.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bounded;
+    use std::{process::Command, time::Duration};
+
+    #[test]
+    fn command_result_survives_inherited_stdout_and_stderr() {
+        let output = bounded(
+            Command::new("/bin/sh").args([
+                "-c",
+                "sleep 5 & printf result; printf diagnostic >&2; exit 7",
+            ]),
+            "test",
+            Duration::from_secs(2),
+        )
+        .expect("parent exited with a result");
+        assert_eq!(output.status.code(), Some(7));
+        assert_eq!(output.stdout, b"result");
+        assert_eq!(output.stderr, b"diagnostic");
+    }
 }

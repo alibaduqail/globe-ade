@@ -1,4 +1,4 @@
-use super::{Changed, Chat, Record};
+use super::{Changed, Chat, Intent, Record};
 use crate::review::{Closed, Review};
 use globe_core::git::{self, Repository, Target};
 use gpui::{prelude::*, *};
@@ -27,8 +27,8 @@ pub(super) struct Setup {
 }
 
 pub(super) enum Preparation {
-    Creating(Option<String>),
-    Checking(Option<String>),
+    Creating(Option<Intent>),
+    Checking(Option<Intent>),
 }
 
 impl Preparation {
@@ -80,7 +80,7 @@ impl Chat {
             && (self.checkout.repository || git::checkout_root(&self.record.project).is_some())
     }
 
-    fn target(&self) -> Option<Target> {
+    pub(super) fn target(&self) -> Option<Target> {
         Some(Target {
             root: self.archive.as_ref()?.worktree_root(&self.record),
             project: self.record.project.clone(),
@@ -103,6 +103,7 @@ impl Chat {
     }
 
     fn checkout_error(&mut self, message: String, cx: &mut Context<Self>) {
+        self.pause_queue();
         self.error = Some(message);
         cx.emit(Changed);
         cx.notify();
@@ -112,7 +113,7 @@ impl Chat {
         &mut self,
         branch: String,
         base: Option<String>,
-        prompt: Option<String>,
+        prompt: Option<Intent>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -146,6 +147,7 @@ impl Chat {
                         Err(error) => return chat.checkout_error(error, cx),
                     };
                     chat.record.worktree = Some(created.tree);
+                    chat.close_tools(window, cx);
                     chat.checkout.repository = true;
                     if let Page::Setup(form) = &chat.checkout.page {
                         let focused = form.name.focus_handle(cx).is_focused(window);
@@ -158,7 +160,7 @@ impl Chat {
                     if let Some(error) = created.save_error {
                         chat.checkout_error(error, cx);
                     } else if let Some(prompt) = prompt {
-                        chat.check_before_send(prompt, window, cx);
+                        chat.check_workspace(prompt, window, cx);
                     }
                     cx.emit(Changed);
                     cx.notify();
@@ -168,9 +170,9 @@ impl Chat {
         .detach();
     }
 
-    pub(super) fn check_before_send(
+    pub(super) fn check_workspace(
         &mut self,
-        prompt: String,
+        prompt: Intent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -198,9 +200,11 @@ impl Chat {
                         return;
                     };
                     match (result, prompt) {
-                        (Ok(cwd), Some(text)) => chat.submit_in(cwd, text, window, cx),
+                        (Ok(cwd), Some(text)) => chat.ready(cwd, text, window, cx),
                         (Err(error), _) => {
-                            chat.agent = None;
+                            if !chat.busy() {
+                                chat.agent = None;
+                            }
                             chat.checkout_error(
                                 format!("Couldn’t verify the worktree. {error}"),
                                 cx,
@@ -282,11 +286,12 @@ impl Chat {
         }
     }
 
-    fn open_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy() || self.archived() {
             return;
         }
         let Some(target) = self.target() else { return };
+        self.picker = None;
         let review = cx.new(|cx| Review::new(target, window, cx));
         cx.subscribe_in(&review, window, |this, _, _: &Closed, w, cx| {
             this.back_to_chat(w, cx)

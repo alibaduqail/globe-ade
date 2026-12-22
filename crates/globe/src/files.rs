@@ -16,7 +16,9 @@ pub fn scan(root: &Path) -> Result<Vec<PathBuf>, String> {
     }
     let mut paths = Vec::new();
     let walk = WalkBuilder::new(root)
-        .require_git(false)
+        // Inside a repository, stop at its root like Git does. A folder outside Git
+        // still honors its own ignore files.
+        .require_git(globe_core::git::checkout_root(root).is_some())
         .sort_by_file_name(|a, b| a.cmp(b))
         .filter_entry(|e| {
             if e.depth() == 0 {
@@ -31,7 +33,14 @@ pub fn scan(root: &Path) -> Result<Vec<PathBuf>, String> {
         })
         .build();
     for entry in walk {
-        let entry = entry.map_err(|e| format!("Couldn’t list the folder. {e}"))?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) if e.depth() == Some(0) => {
+                return Err(format!("Couldn’t list the folder. {e}"));
+            }
+            // One unreadable subfolder should not hide the rest.
+            Err(_) => continue,
+        };
         if entry.file_type().is_some_and(|t| t.is_file())
             && let Ok(path) = entry.path().strip_prefix(root)
             && path.to_str().is_some_and(|s| !s.contains(char::is_control))
@@ -105,8 +114,9 @@ mod tests {
     use super::{PREVIEW_BYTES, mention, preview, scan};
     use std::{
         fs,
-        os::unix::fs::symlink,
+        os::unix::fs::{PermissionsExt, symlink},
         path::{Path, PathBuf},
+        process::Command,
     };
     #[test]
     fn ignored_hidden_and_redirected_files_stay_out() {
@@ -127,6 +137,33 @@ mod tests {
         for path in ["src/my file", "../moved/my file", "/etc/hosts", "src"] {
             assert!(preview(&root, Path::new(path)).is_err());
         }
+    }
+    #[test]
+    fn an_unreadable_folder_leaves_the_other_files_listed() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("main.rs"), "").unwrap();
+        let locked = tmp.path().join("database");
+        fs::create_dir(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let files = scan(tmp.path());
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(files.unwrap(), [PathBuf::from("main.rs")]);
+    }
+    #[test]
+    fn ignore_rules_above_a_repository_do_not_hide_its_files() {
+        let home = tempfile::tempdir().unwrap();
+        fs::write(home.path().join(".gitignore"), "*\n").unwrap();
+        let repo = home.path().join("repo");
+        let init = Command::new("/usr/bin/git")
+            .args(["init", "-q"])
+            .arg(&repo)
+            .status();
+        assert!(init.unwrap().success());
+        fs::write(repo.join(".gitignore"), "build\n").unwrap();
+        for file in ["main.rs", "build"] {
+            fs::write(repo.join(file), "").unwrap();
+        }
+        assert_eq!(scan(&repo).unwrap(), [PathBuf::from("main.rs")]);
     }
     #[test]
     fn preview_rejects_binary_and_truncates_at_utf8_boundary() {

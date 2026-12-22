@@ -282,7 +282,6 @@ fn swiping_overflowing_panes_scrolls_them_and_keeps_the_space(cx: &mut TestAppCo
 
 #[gpui::test]
 fn archiving_the_other_pane_keeps_shortcuts_working(cx: &mut TestAppContext) {
-    cx.update(super::super::register_menu);
     let (shell, w) = setup(cx);
     w.update(|w, _| w.activate_window());
     w.simulate_resize(size(px(1320.), px(840.)));
@@ -316,7 +315,6 @@ fn command_search_keeps_the_keyboard_while_saved_threads_load(cx: &mut TestAppCo
         history::{History, Record},
     };
     cx.executor().allow_parking();
-    cx.update(super::super::register_menu);
     let (shell, w) = setup(cx);
     let storage = tempfile::tempdir().unwrap();
     let root = shell.read_with(w, |s, _| s.spaces[0].project.root.clone());

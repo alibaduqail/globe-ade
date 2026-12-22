@@ -120,7 +120,8 @@ macro_rules! __bind_gpui {
                     // Use xterm's installed terminfo rather than requiring Rio's custom entry.
                     let pty = rio_vt::teletypewriter::create_pty_with_spawn(
                         Some(&command),
-                        vec![],
+                        // Globe change: a login shell reads the user's PATH setup.
+                        vec!["-l".into()],
                         &Some(
                             working_directory
                                 .to_str()

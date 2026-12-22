@@ -608,3 +608,29 @@ fn a_new_worktree_replaces_tools_opened_in_the_project_folder(cx: &mut TestAppCo
     assert!(checkout.join("opened-here").exists());
     chat.update(w, |c, _| c.shutdown());
 }
+
+// Needs the system shell to be bash, for its login_shell option.
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn terminal_is_a_login_shell_so_finder_launches_get_the_users_path(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let temp = tempfile::tempdir().unwrap();
+    let worker = Worker::start(temp.path().join("support"));
+    let (chat, w) = open(cx, Record::new(temp.path().into()), &worker);
+    click(w, "terminal");
+    wait(&chat, w, |c| !c.busy());
+    w.simulate_input("shopt login_shell > kind");
+    w.simulate_keystrokes("enter");
+    let file = temp.path().join("kind");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while fs::read_to_string(&file).unwrap_or_default().is_empty()
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        w.run_until_parked();
+    }
+    let kind = fs::read_to_string(file).unwrap();
+    assert_eq!(kind.split_whitespace().last(), Some("on"));
+    chat.update(w, |c, _| c.shutdown());
+}

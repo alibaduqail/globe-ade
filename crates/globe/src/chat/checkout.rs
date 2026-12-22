@@ -142,6 +142,7 @@ impl Chat {
                         Err(error) => return chat.checkout_error(error, cx),
                     };
                     chat.record.worktree = Some(created.tree);
+                    chat.close_tools(window, cx);
                     chat.checkout.repository = true;
                     if let Page::Setup(form) = &chat.checkout.page {
                         let focused = form.name.focus_handle(cx).is_focused(window);

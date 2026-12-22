@@ -548,3 +548,63 @@ fn imported_chat_resumes_in_a_verified_worktree_or_offers_an_editable_handoff(
         assert!(!chat.busy());
     });
 }
+
+#[gpui::test]
+fn a_new_worktree_replaces_tools_opened_in_the_project_folder(cx: &mut TestAppContext) {
+    use crate::history::{Origin, Source};
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let temp = tempfile::tempdir().unwrap();
+    let root = project(temp.path());
+    let worker = Worker::start(temp.path().join("support"));
+    let mut record = Record::new(root.clone());
+    record.origin = Some(Origin {
+        t3: true,
+        native_ids: vec![],
+        updated_ms: 100,
+        turns: 1,
+        linked_root: None,
+        branch: None,
+    });
+    record
+        .session
+        .import_exchange("Previous question".into(), "Previous answer".into());
+    record.sources.insert(
+        0,
+        Source {
+            model: Default::default(),
+            session: Some(globe_core::session::SessionId::new(
+                "00000000-1111-4222-8333-444444444444",
+            )),
+            resolved: "sonnet".into(),
+        },
+    );
+    let (chat, w) = open(cx, record, &worker);
+    chat.update(w, |c, _| c.executable = Some(agent(temp.path())));
+    click(w, "terminal");
+    wait(&chat, w, |c| !c.busy());
+    click(w, "tool-back");
+    click(w, "fresh-session");
+    w.simulate_input("start over");
+    click(w, "send");
+    wait(&chat, w, |c| !c.busy() && c.agent.is_none());
+    let checkout = chat.read_with(w, |c, _| c.working_directory());
+    assert_ne!(checkout, root);
+
+    click(w, "terminal");
+    wait(&chat, w, |c| !c.busy());
+    w.simulate_input("touch opened-here");
+    w.simulate_keystrokes("enter");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline
+        && ![&root, &checkout]
+            .iter()
+            .any(|dir| dir.join("opened-here").exists())
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        w.run_until_parked();
+    }
+    assert!(!root.join("opened-here").exists());
+    assert!(checkout.join("opened-here").exists());
+    chat.update(w, |c, _| c.shutdown());
+}

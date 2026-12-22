@@ -181,6 +181,17 @@ impl Chat {
         cx.notify();
     }
 
+    /// Tools keep the folder they opened in, so they close when the chat's folder changes.
+    pub(super) fn close_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focused = self
+            .tool_focus(cx)
+            .is_some_and(|focus| focus.contains_focused(window, cx));
+        self.tools = Tools::default();
+        if focused {
+            self.focus(window, cx);
+        }
+    }
+
     pub(crate) fn supports_github(&self) -> bool {
         self.record.worktree.is_some() || self.needs_worktree()
     }

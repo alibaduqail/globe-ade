@@ -11,3 +11,10 @@ One file per thing a user can see or do. Add a file when a feature lands, and ke
 | Transcript and Flow scrolling | [transcript.md](transcript.md) |
 | Project spaces and graph | [spaces.md](spaces.md) |
 | Settings and AI subscriptions | [settings.md](settings.md) |
+| Terminal | [terminal.md](terminal.md) |
+| Space commands | [commands.md](commands.md) |
+| File explorer | [files.md](files.md) |
+| Composer | [composer.md](composer.md) |
+| Thread groups and split views | [split.md](split.md) |
+| Command bar | [commands-search.md](commands-search.md) |
+| GitHub | [github.md](github.md) |

@@ -58,11 +58,31 @@ Every composer has its own model picker. Search for a model or enter an exact mo
 
 Switching providers keeps the transcript and working folder but starts a fresh provider session. To give the new agent context, click **Insert last exchange**. Review or edit the text before sending. Globe never transfers earlier messages automatically.
 
+## Work inside a thread
+
+Drag one sidebar thread onto another in the same space. Globe opens a **Thread group** with the thread you dropped on at the left and the one you dragged at the right. Drop more threads onto the group to add panes. Each chat keeps its own model, worktree and draft.
+
+Click a member to return to the group and focus that pane. Drag one member onto another to swap them. Use **×** to remove a member or **Ungroup** to separate all the chats. Both keep the chats open. Globe remembers group membership and order when you reopen the space. Unsent drafts still live only in memory.
+
+Press **⌘K** to find a space, thread, file or action. The command bar looks for files in the focused thread.
+
+- **Terminal** opens a shell in the thread’s working folder. Return to chat or switch spaces to leave it running. **End** closes it. You can also toggle Terminal with Control and backtick.
+- **Run** saves setup, build and launch commands for the space. Each thread runs its own copy when you click **Run**. Environment overrides apply to those commands and are stored locally in plain text. Keep credentials out of these fields.
+- **Files** previews text and adds an editable path to your draft. You can also type **@** and part of a filename. **Attach text** copies the contents of selected UTF-8 files into the draft, up to 64 KiB per selection. Check the text before sending.
+
+Click **Split** inside a tool to keep the conversation beside it. Narrow windows can scroll sideways across panes.
+
+**Effort** sets a reasoning preference for the next prompt. Inherit leaves the setting to the provider, which can retain an earlier choice in a resumed session. During a reply, press Enter to queue another message. The queue advances on success and pauses on Stop, failure or a model mismatch. Unsent drafts and queued messages are held in memory.
+
+## Review on GitHub
+
+For GitHub.com projects, install and sign in to the GitHub CLI. Use **Changes** to commit and push the thread branch, then open **GitHub**. Review the base branch and message before creating a draft or ready PR. Globe shows checks for the published commit and recent review feedback. **Add to chat** copies feedback into an editable draft. **Review comment** lets you check a PR comment before posting it.
+
 ## Before an agent makes changes
 
 Check which folder the agent will work in.
 
-- **With Git**, Globe gives each new chat a separate folder based on the last version you saved in Git. Newer edits stay in your original folder. When the agent finishes, click **Changes** to review its work.
+- **With Git**, sending the first message or opening a tool in a new chat creates a separate worktree from the selected base. Newer edits stay in your original folder. When the agent finishes, click **Changes** to review its work.
 - **Without Git**, agents edit files directly in the folder you opened. All chats for that project share those files.
 
 Agents can take some actions without asking. When an agent asks for permission, choose **Allow once** or **Deny**. Clicking **Stop** interrupts the agent. It doesn't undo earlier edits.

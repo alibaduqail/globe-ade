@@ -34,7 +34,7 @@ fn git(path: &Path, args: &[&str]) -> String {
         .to_owned()
 }
 
-fn project(temp: &Path) -> PathBuf {
+pub(super) fn project(temp: &Path) -> PathBuf {
     let root = temp.join("sample project");
     fs::create_dir(&root).expect("project");
     let root = root.canonicalize().expect("project path");
@@ -367,6 +367,114 @@ echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t",
 }
 
 #[gpui::test]
+fn terminal_opens_in_a_persistent_isolated_checkout(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let temp = tempfile::tempdir().unwrap();
+    let root = project(temp.path());
+    let worker = Worker::start(temp.path().join("support"));
+    let (chat, w) = open(cx, Record::new(root.clone()), &worker);
+    w.simulate_input("pending question");
+    click(w, "terminal");
+    wait(&chat, w, |chat| !chat.busy());
+    assert!(w.debug_bounds("terminal-pane").is_some());
+    let cwd = chat.read_with(w, |chat, _| chat.working_directory());
+    assert_ne!(cwd, root);
+    assert_eq!(fs::read_to_string(cwd.join("module")).unwrap(), "base");
+    click(w, "tool-back");
+    chat.read_with(w, |chat, cx| {
+        assert_eq!(chat.draft.read(cx).value().as_ref(), "pending question")
+    });
+    click(w, "terminal");
+    wait(&chat, w, |chat| !chat.busy());
+    click(w, "terminal-end");
+    assert!(w.debug_bounds("tool-back").is_none());
+    assert_eq!(chat.read_with(w, |chat, _| chat.working_directory()), cwd);
+}
+
+fn run_and_exit(w: &mut gpui::VisualTestContext, command: &str) {
+    use std::time::{Duration, Instant};
+
+    w.simulate_input(command);
+    w.simulate_keystrokes("enter ctrl-d");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while w.debug_bounds("terminal-exited").is_none() {
+        assert!(Instant::now() < deadline, "shell did not exit after Ctrl+D");
+        std::thread::sleep(Duration::from_millis(10));
+        w.executor().advance_clock(Duration::from_millis(20));
+        w.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn terminal_restart_rejects_a_switched_worktree(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let temp = tempfile::tempdir().unwrap();
+    let root = project(temp.path());
+    let worker = Worker::start(temp.path().join("support"));
+    let (chat, w) = open(cx, Record::new(root), &worker);
+    click(w, "terminal");
+    wait(&chat, w, |chat| !chat.busy());
+    let cwd = chat.read_with(w, |chat, _| chat.working_directory());
+    run_and_exit(w, "git branch --show-current > first");
+    let branch = git(&cwd, &["branch", "--show-current"]);
+    assert_eq!(
+        fs::read_to_string(cwd.join("first")).unwrap().trim(),
+        branch
+    );
+
+    git(&cwd, &["switch", "alternative"]);
+    click(w, "terminal-restart");
+    wait(&chat, w, |chat| !chat.busy());
+    if w.debug_bounds("terminal-pane").is_some() && w.debug_bounds("terminal-exited").is_none() {
+        run_and_exit(w, "git branch --show-current > restarted");
+        panic!(
+            "Restart ran a shell on branch {}",
+            fs::read_to_string(cwd.join("restarted")).unwrap().trim()
+        );
+    }
+    assert!(chat.read_with(w, |chat, _| chat.error.is_some()));
+
+    git(&cwd, &["switch", &branch]);
+    click(w, "terminal");
+    wait(&chat, w, |chat| !chat.busy());
+    run_and_exit(w, "true");
+    click(w, "terminal-restart");
+    wait(&chat, w, |chat| !chat.busy());
+    run_and_exit(w, "git branch --show-current > restored");
+    assert_eq!(
+        fs::read_to_string(cwd.join("restored")).unwrap().trim(),
+        branch
+    );
+}
+
+#[gpui::test]
+fn terminal_retry_and_restart_run_an_interactive_shell_in_a_non_git_project(
+    cx: &mut TestAppContext,
+) {
+    cx.update(crate::initialize);
+    let project = tempfile::tempdir().unwrap();
+    let cwd = project.path().join("worktree ' $HOME");
+    let worker = Worker::start(project.path().join("support"));
+    let (_chat, w) = open(cx, Record::new(cwd.clone()), &worker);
+    click(w, "terminal");
+    assert!(w.debug_bounds("terminal-error").is_some());
+    fs::create_dir(&cwd).unwrap();
+
+    for name in ["first", "second"] {
+        click(w, "terminal-restart");
+        assert!(w.debug_bounds("terminal-error").is_none());
+        assert!(w.debug_bounds("terminal-exited").is_none());
+        run_and_exit(
+            w,
+            &format!("test -t 0 && test -t 1 && printf ready > {name}"),
+        );
+        assert_eq!(fs::read_to_string(cwd.join(name)).unwrap(), "ready");
+    }
+}
+
+#[gpui::test]
 fn imported_chat_resumes_in_a_verified_worktree_or_offers_an_editable_handoff(
     cx: &mut TestAppContext,
 ) {
@@ -439,4 +547,90 @@ fn imported_chat_resumes_in_a_verified_worktree_or_offers_an_editable_handoff(
         assert!(draft.contains("Previous question") && draft.contains("Previous answer"));
         assert!(!chat.busy());
     });
+}
+
+#[gpui::test]
+fn a_new_worktree_replaces_tools_opened_in_the_project_folder(cx: &mut TestAppContext) {
+    use crate::history::{Origin, Source};
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let temp = tempfile::tempdir().unwrap();
+    let root = project(temp.path());
+    let worker = Worker::start(temp.path().join("support"));
+    let mut record = Record::new(root.clone());
+    record.origin = Some(Origin {
+        t3: true,
+        native_ids: vec![],
+        updated_ms: 100,
+        turns: 1,
+        linked_root: None,
+        branch: None,
+    });
+    record
+        .session
+        .import_exchange("Previous question".into(), "Previous answer".into());
+    record.sources.insert(
+        0,
+        Source {
+            model: Default::default(),
+            session: Some(globe_core::session::SessionId::new(
+                "00000000-1111-4222-8333-444444444444",
+            )),
+            resolved: "sonnet".into(),
+        },
+    );
+    let (chat, w) = open(cx, record, &worker);
+    chat.update(w, |c, _| c.executable = Some(agent(temp.path())));
+    click(w, "terminal");
+    wait(&chat, w, |c| !c.busy());
+    click(w, "tool-back");
+    click(w, "fresh-session");
+    w.simulate_input("start over");
+    click(w, "send");
+    wait(&chat, w, |c| !c.busy() && c.agent.is_none());
+    let checkout = chat.read_with(w, |c, _| c.working_directory());
+    assert_ne!(checkout, root);
+
+    click(w, "terminal");
+    wait(&chat, w, |c| !c.busy());
+    w.simulate_input("touch opened-here");
+    w.simulate_keystrokes("enter");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline
+        && ![&root, &checkout]
+            .iter()
+            .any(|dir| dir.join("opened-here").exists())
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        w.run_until_parked();
+    }
+    assert!(!root.join("opened-here").exists());
+    assert!(checkout.join("opened-here").exists());
+    chat.update(w, |c, _| c.shutdown());
+}
+
+// Needs the system shell to be bash, for its login_shell option.
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn terminal_is_a_login_shell_so_finder_launches_get_the_users_path(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let temp = tempfile::tempdir().unwrap();
+    let worker = Worker::start(temp.path().join("support"));
+    let (chat, w) = open(cx, Record::new(temp.path().into()), &worker);
+    click(w, "terminal");
+    wait(&chat, w, |c| !c.busy());
+    w.simulate_input("shopt login_shell > kind");
+    w.simulate_keystrokes("enter");
+    let file = temp.path().join("kind");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while fs::read_to_string(&file).unwrap_or_default().is_empty()
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        w.run_until_parked();
+    }
+    let kind = fs::read_to_string(file).unwrap();
+    assert_eq!(kind.split_whitespace().last(), Some("on"));
+    chat.update(w, |c, _| c.shutdown());
 }

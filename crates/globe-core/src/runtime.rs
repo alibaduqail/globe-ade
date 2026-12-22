@@ -31,6 +31,8 @@ mod codex;
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const LINE_LIMIT: u64 = 16 * 1024 * 1024;
 
+pub const CLAUDE_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
 #[derive(Debug)]
 pub enum Update {
     Event(Event),
@@ -41,6 +43,7 @@ struct CodexLaunch {
     resume: Option<SessionId>,
     model: Option<String>,
     backend: Option<String>,
+    effort: Option<String>,
     cwd: PathBuf,
     next_block: u64,
 }
@@ -49,6 +52,7 @@ enum Protocol {
     Claude {
         decoder: Decoder,
         model: Option<String>,
+        effort: Option<String>,
         resume: Option<SessionId>,
     },
     Codex(CodexLaunch),
@@ -106,12 +110,24 @@ pub fn start_claude(
     resume: Option<SessionId>,
     model: Option<String>,
 ) -> (Runtime, Receiver<Update>) {
+    start_claude_with_effort(executable, cwd, session, resume, model, None)
+}
+
+pub fn start_claude_with_effort(
+    executable: PathBuf,
+    cwd: PathBuf,
+    session: &Session,
+    resume: Option<SessionId>,
+    model: Option<String>,
+    effort: Option<String>,
+) -> (Runtime, Receiver<Update>) {
     spawn(
         executable,
         cwd,
         Protocol::Claude {
             decoder: Decoder::continuing(session),
             model,
+            effort,
             resume,
         },
     )
@@ -125,10 +141,23 @@ pub fn start_codex(
     model: Option<String>,
     backend: Option<String>,
 ) -> (Runtime, Receiver<Update>) {
+    start_codex_with_effort(executable, cwd, session, resume, model, backend, None)
+}
+
+pub fn start_codex_with_effort(
+    executable: PathBuf,
+    cwd: PathBuf,
+    session: &Session,
+    resume: Option<SessionId>,
+    model: Option<String>,
+    backend: Option<String>,
+    effort: Option<String>,
+) -> (Runtime, Receiver<Update>) {
     let launch = CodexLaunch {
         resume,
         model,
         backend,
+        effort,
         cwd: cwd.clone(),
         next_block: session.next_block_number(),
     };
@@ -238,7 +267,13 @@ fn launch(executable: &Path, cwd: &Path, protocol: &Protocol) -> io::Result<Chil
         .stdout(Stdio::piped())
         // CLI diagnostics can contain credentials. Use structured turn errors and exit status.
         .stderr(Stdio::null());
-    let Protocol::Claude { model, resume, .. } = protocol else {
+    let Protocol::Claude {
+        model,
+        effort,
+        resume,
+        ..
+    } = protocol
+    else {
         return process
             .args(["app-server", "--listen", "stdio://"])
             .env_remove("CODEX_THREAD_ID")
@@ -253,6 +288,15 @@ fn launch(executable: &Path, cwd: &Path, protocol: &Protocol) -> io::Result<Chil
             return Err(Error::new(ErrorKind::InvalidInput, "Invalid Claude model."));
         }
         process.args(["--model", id]);
+    }
+    if let Some(level) = effort {
+        if !CLAUDE_EFFORTS.contains(&level.as_str()) {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "Invalid Claude effort.",
+            ));
+        }
+        process.args(["--effort", level]);
     }
     process.args([
         "--print",

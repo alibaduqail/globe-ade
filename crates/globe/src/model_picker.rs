@@ -137,6 +137,8 @@ impl ModelPicker {
         if !self.catalog.iter().any(|row| row.model == self.selected) {
             let model = self.selected.clone();
             self.catalog.push(OptionRow {
+                efforts: vec![],
+                is_default: false,
                 title: model.id.clone().unwrap_or_else(|| "Default".into()),
                 group: match &model.backend {
                     Some(name) => format!("{} · {name}", model.provider.name()),

@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn open<'a>(
+pub(super) fn open<'a>(
     cx: &'a mut TestAppContext,
     record: Record,
     worker: &Worker,
@@ -28,7 +28,7 @@ fn open<'a>(
     (chat, cx)
 }
 
-fn click(cx: &mut VisualTestContext, name: &'static str) {
+pub(super) fn click(cx: &mut VisualTestContext, name: &'static str) {
     let position = cx
         .debug_bounds(name)
         .unwrap_or_else(|| panic!("missing {name}"))
@@ -318,4 +318,5 @@ fn release_over_replacement(
     assert!(view.debug_bounds("request").is_some());
 }
 
+mod composer;
 mod worktrees;

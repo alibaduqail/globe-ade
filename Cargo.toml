@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+exclude = ["vendor/gpui-rio"]
 
 [workspace.package]
 version = "0.1.0"
@@ -25,3 +26,7 @@ all = { level = "warn", priority = -1 }
 dbg_macro = "warn"
 todo = "warn"
 unwrap_used = "warn"
+
+[patch.crates-io]
+# gpui-rio 0.1.0 pins a vulnerable rio-vt. See vendor/gpui-rio/PATCH.md.
+gpui-rio = { path = "vendor/gpui-rio" }

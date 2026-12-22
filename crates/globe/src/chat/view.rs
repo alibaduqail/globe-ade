@@ -143,7 +143,7 @@ impl Chat {
                 if self.record.worktree.is_some() {
                     "The agent will work on this thread’s branch in its own folder."
                 } else if self.checkout.repository {
-                    "Sending creates an isolated branch from HEAD. Uncommitted edits stay here."
+                    "Sending or opening a tool creates an isolated branch from HEAD. Uncommitted edits stay here."
                 } else {
                     "The agent can read and change files directly in this folder."
                 },
@@ -157,7 +157,7 @@ impl Chat {
             )
     }
 
-    fn composer(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn composer(&self, cx: &mut Context<Self>) -> Div {
         let busy = self.busy();
         let (state, color) = self.badge();
         let action = if busy {
@@ -171,7 +171,7 @@ impl Chat {
                 .font_weight(FontWeight::SEMIBOLD)
                 .on_click(cx.listener(|this, _, w, cx| this.submit(w, cx)))
         };
-        div()
+        let root = div()
             .debug_selector(|| "composer".into())
             .flex()
             .flex_col()
@@ -183,6 +183,9 @@ impl Chat {
             .px(px(14.))
             .py(px(12.))
             .gap(px(9.))
+            .children(self.queue_bar(cx))
+            .children(self.effort_bar(cx));
+        self.with_mentions(root, cx)
             .child(
                 Textarea::new(&self.draft)
                     .appearance(false)
@@ -195,18 +198,55 @@ impl Chat {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(9.))
+                    .gap(px(5.))
                     .text_size(px(12.))
                     .child(self.selector(cx))
-                    .when(busy, |s| s.child(div().text_color(rgb(color)).child(state)))
-                    .child(div().flex_1())
-                    .when(window.viewport_size().width > px(820.) && !busy, |s| {
+                    .child(self.effort_button(cx))
+                    .child(
+                        button("attach", "Attach text")
+                            .px(px(7.))
+                            .text_size(px(12.))
+                            .on_click(cx.listener(|this, _, w, cx| this.attach_text(w, cx))),
+                    )
+                    .when(busy, |s| {
                         s.child(
                             div()
-                                .text_color(rgb(0xaaa7b7))
-                                .child("Shift + Enter for a new line"),
+                                .min_w_0()
+                                .truncate()
+                                .text_color(rgb(color))
+                                .child(state),
                         )
                     })
+                    .when(
+                        self.can_queue() && !self.draft.read(cx).value().trim().is_empty(),
+                        |s| {
+                            s.child(
+                                button("queue", "Queue")
+                                    .px(px(7.))
+                                    .on_click(cx.listener(|this, _, w, cx| this.enqueue(w, cx))),
+                            )
+                        },
+                    )
+                    .child(
+                        container_query(move |size, _, _| {
+                            let hint = if busy || size.width < px(48.) {
+                                ""
+                            } else if size.width < px(222.) {
+                                "@ files"
+                            } else {
+                                "@ files · Shift + Enter for a new line"
+                            };
+                            div()
+                                .w_full()
+                                .text_right()
+                                .text_size(px(12.))
+                                .text_color(rgb(0xaaa7b7))
+                                .child(hint)
+                        })
+                        .flex_1()
+                        .w(px(0.))
+                        .h(px(18.)),
+                    )
                     .child(action),
             )
     }
@@ -234,6 +274,30 @@ impl Render for Chat {
             }
             Page::Chat => {}
         }
+        if let Some(tool) = self.tool_view() {
+            let pane = div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(self.tool_bar(cx))
+                .child(tool);
+            if !self.tools.docked {
+                return pane;
+            }
+            let chat = self.conversation(window, cx, false);
+            return crate::split::pair("chat-tool-split", chat, pane);
+        }
+        self.conversation(window, cx, true)
+    }
+}
+
+impl Chat {
+    fn conversation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        show_tools: bool,
+    ) -> Div {
         let empty = self.record.session.turns().is_empty();
         if self.needs_sync && !empty {
             self.live.update(cx, |live, cx| {
@@ -299,9 +363,7 @@ impl Render for Chat {
             if let Some(request) = self.request_panel(window, cx) {
                 body = body.child(request);
             }
-            body = body
-                .children(self.handoff_bar(cx))
-                .child(self.composer(window, cx));
+            body = body.children(self.handoff_bar(cx)).child(self.composer(cx));
         }
         div()
             .size_full()
@@ -309,6 +371,9 @@ impl Render for Chat {
             .flex_col()
             .relative()
             .child(self.header(cx))
+            .when(show_tools && !self.archived(), |root| {
+                root.child(self.tool_bar(cx))
+            })
             .children(self.checkout_bar(cx))
             .child(
                 div()

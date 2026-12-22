@@ -21,10 +21,12 @@ use subscriptions::Subscriptions;
 actions!(
     globe,
     [
+        OpenCommands,
         OpenSettings,
         ImportProjects,
         ShowWelcome,
         ToggleSidebar,
+        ToggleTerminal,
         NewThread,
         PreviousSpace,
         NextSpace,
@@ -35,7 +37,9 @@ actions!(
 
 pub(crate) fn register_menu(cx: &mut App) {
     cx.bind_keys([
+        KeyBinding::new("cmd-k", OpenCommands, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("ctrl-`", ToggleTerminal, None),
         KeyBinding::new("cmd-shift-i", ImportProjects, None),
         KeyBinding::new("cmd-s", ToggleSidebar, None),
         KeyBinding::new("cmd-n", NewThread, None),
@@ -46,6 +50,7 @@ pub(crate) fn register_menu(cx: &mut App) {
     ]);
     #[cfg(target_os = "linux")]
     cx.bind_keys([
+        KeyBinding::new("ctrl-k", OpenCommands, None),
         KeyBinding::new("ctrl-,", OpenSettings, None),
         KeyBinding::new("ctrl-shift-i", ImportProjects, None),
         KeyBinding::new("ctrl-s", ToggleSidebar, None),
@@ -55,7 +60,9 @@ pub(crate) fn register_menu(cx: &mut App) {
     ]);
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.set_menus([Menu::new("globe").items([
+        MenuItem::action("Command bar…", OpenCommands),
         MenuItem::action("New thread", NewThread),
+        MenuItem::action("Toggle terminal", ToggleTerminal),
         MenuItem::action("Import projects…", ImportProjects),
         MenuItem::action("Welcome to Globe…", ShowWelcome),
         MenuItem::action("Toggle sidebar", ToggleSidebar),
@@ -86,11 +93,13 @@ enum Page {
 
 struct Space {
     project: Project,
+    environment: Entity<crate::environment::Environment>,
     graph: Entity<Graph>,
     example: Entity<Transcript>,
     page: Page,
     previous: Page,
     threads: Vec<Entity<Chat>>,
+    pane_scroll: ScrollHandle,
     selected: usize,
     restore_latest: bool,
     show_archived: bool,
@@ -126,6 +135,7 @@ pub struct Shell {
     placeholder: bool,
     importing: Option<&'static str>,
     panel: Option<Panel>,
+    commands: Option<commands::Commands>,
     scan: Option<Task<()>>,
     picker: Option<imports::Picker>,
     profile: Option<profile::Editor>,
@@ -164,6 +174,7 @@ impl Shell {
                 theme: Theme::for_space(0),
                 profile: Default::default(),
                 last_thread: None,
+                groups: Default::default(),
             });
         }
         let mut this = Self {
@@ -184,6 +195,7 @@ impl Shell {
             placeholder: first_run,
             importing: None,
             panel: None,
+            commands: None,
             scan: None,
             picker: None,
             profile: None,
@@ -230,20 +242,32 @@ impl Shell {
         let example = cx.new(|cx| Transcript::new(example::conversation(), cx));
         cx.subscribe(&example, |_, _, _: &PromptChanged, cx| cx.notify())
             .detach();
+        let environment = cx.new(|_| project.profile.environment.clone());
+        cx.observe(&environment, |shell, settings, cx| {
+            if let Some(space) = shell.spaces.iter_mut().find(|s| s.environment == settings) {
+                space.project.profile.environment = settings.read(cx).clone();
+                shell.save();
+                cx.notify();
+            }
+        })
+        .detach();
         let chat = self.chat(
             Record::new(project.root.clone()),
             &project.profile.model,
+            environment.clone(),
             window,
             cx,
         );
         let graph = cx.new(|_| Graph::new(project.theme));
         self.spaces.push(Space {
             project,
+            environment,
             graph,
             example,
             page: Page::Chat,
             previous: Page::Chat,
             threads: vec![chat],
+            pane_scroll: ScrollHandle::new(),
             selected: 0,
             restore_latest: true,
             show_archived: false,
@@ -369,6 +393,7 @@ impl Shell {
                         root,
                         theme: Theme::for_space(i),
                         last_thread: None,
+                        groups: Default::default(),
                     },
                     window,
                     cx,
@@ -394,6 +419,10 @@ impl Shell {
     }
 
     fn add(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.choose_folder(window, cx);
+    }
+
+    fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let result = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -430,12 +459,22 @@ impl Shell {
     }
 
     fn on_swipe(&mut self, e: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.commands.is_some() || cx.has_active_drag() {
+            return;
+        }
         if self.sidebar_drag_offset.is_some() {
             cx.stop_propagation();
             return;
         }
         let space = &self.spaces[self.active];
         if self.spaces.len() < 2 && space.page != Page::Graph {
+            return;
+        }
+        if space.page == Page::Chat
+            && space.panes(cx).len() > 1
+            && space.pane_scroll.max_offset().x > px(0.)
+            && space.pane_scroll.bounds().contains(&e.position)
+        {
             return;
         }
         let now = cx.background_executor().now();
@@ -529,7 +568,7 @@ impl Shell {
             .shadow_lg()
             .overflow_hidden();
         if space.page == Page::Chat {
-            return card.child(space.threads[space.selected].clone());
+            return card.child(self.thread_content(index, cx));
         }
         let previous = space.previous;
         let current = space.example.read(cx).current;
@@ -788,8 +827,10 @@ impl Render for Shell {
                 }))
                 .child(self.welcome_view(step, viewport, cx));
         }
-        root =
-            root.on_action(cx.listener(|this, _: &OpenSettings, w, cx| this.open_settings(w, cx)));
+        root = root.on_action(cx.listener(|this, _: &OpenSettings, w, cx| {
+            this.commands = None;
+            this.open_settings(w, cx)
+        }));
         if let Some(panel) = self.panel {
             return root
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -806,39 +847,61 @@ impl Render for Shell {
                 .child(self.title_bar(width, cx))
                 .child(self.sidebar_handle(width, cx));
         }
-        root = root
-            .on_action(cx.listener(|this, _: &ShowWelcome, w, cx| {
-                this.slide = None;
-                this.welcome_step(welcome::Step::Accounts, w, cx);
-            }))
-            .on_action(cx.listener(|this, _: &ImportProjects, w, cx| {
-                this.open_settings(w, cx);
-                this.select_panel(Panel::Import, w, cx);
-            }))
-            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
-            .on_action(cx.listener(|this, _: &NewThread, w, cx| this.new_thread(w, cx)))
-            .on_action(cx.listener(|this, _: &EditSpace, w, cx| this.open_profile(w, cx)))
-            .on_action(cx.listener(|this, _: &NextSpace, w, cx| {
-                this.switch((this.active + 1) % this.spaces.len(), w, cx)
-            }))
-            .on_action(cx.listener(|this, _: &PreviousSpace, w, cx| {
-                this.switch(
-                    (this.active + this.spaces.len() - 1) % this.spaces.len(),
-                    w,
-                    cx,
-                )
-            }))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
-                let key = &event.keystroke;
-                if (key.modifiers.platform || cfg!(target_os = "linux") && key.modifiers.control)
-                    && !key.modifiers.alt
-                    && !key.modifiers.shift
-                    && let Ok(number @ 1..=9) = key.key.parse::<usize>()
-                {
-                    this.switch(number - 1, w, cx);
-                    cx.stop_propagation();
-                }
-            }));
+        root = root.capture_action(cx.listener(|this, _: &OpenCommands, w, cx| {
+            cx.stop_propagation();
+            this.toggle_commands(w, cx);
+        }));
+        if self.commands.is_none() {
+            root = root
+                .on_action(cx.listener(|this, _: &ShowWelcome, w, cx| {
+                    this.slide = None;
+                    this.welcome_step(welcome::Step::Accounts, w, cx);
+                }))
+                .on_action(cx.listener(|this, _: &ImportProjects, w, cx| {
+                    this.open_settings(w, cx);
+                    this.select_panel(Panel::Import, w, cx);
+                }))
+                .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
+                .on_action(cx.listener(|this, _: &ToggleTerminal, w, cx| {
+                    let chat = this.focused_chat(w, cx);
+                    if this.spaces[this.active].page != Page::Chat {
+                        this.show(Page::Chat, w, cx);
+                    }
+                    chat.update(cx, |chat, cx| {
+                        chat.open_tool(crate::chat::Tool::Terminal, w, cx)
+                    });
+                }))
+                .on_action(cx.listener(|this, _: &NewThread, w, cx| this.new_thread(w, cx)))
+                .on_action(cx.listener(|this, _: &EditSpace, w, cx| this.open_profile(w, cx)))
+                .on_action(cx.listener(|this, _: &NextSpace, w, cx| {
+                    this.switch((this.active + 1) % this.spaces.len(), w, cx)
+                }))
+                .on_action(cx.listener(|this, _: &PreviousSpace, w, cx| {
+                    this.switch(
+                        (this.active + this.spaces.len() - 1) % this.spaces.len(),
+                        w,
+                        cx,
+                    )
+                }))
+                .capture_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
+                    if event.keystroke.key == "escape" && cx.stop_active_drag(w) {
+                        this.focus_page(w, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
+                    let key = &event.keystroke;
+                    if (key.modifiers.platform
+                        || cfg!(target_os = "linux") && key.modifiers.control)
+                        && !key.modifiers.alt
+                        && !key.modifiers.shift
+                        && let Ok(number @ 1..=9) = key.key.parse::<usize>()
+                    {
+                        this.switch(number - 1, w, cx);
+                        cx.stop_propagation();
+                    }
+                }));
+        }
         let listener = cx.listener(Self::on_swipe);
         root = root.child(
             canvas(
@@ -885,15 +948,18 @@ impl Render for Shell {
         .when(!collapsed && self.slide.is_none(), |s| {
             s.child(self.sidebar_handle(width, cx))
         })
+        .children(self.command_overlay(cx))
     }
 }
 
+mod commands;
 mod dial;
 mod imports;
 mod profile;
 mod settings;
 mod sidebar;
 mod subscriptions;
+mod thread_groups;
 mod threads;
 mod welcome;
 

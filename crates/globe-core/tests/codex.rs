@@ -10,7 +10,7 @@ use async_channel::Receiver;
 use async_io::{Timer, block_on};
 use futures_lite::future::FutureExt;
 use globe_core::claude;
-use globe_core::runtime::{Runtime, Update, start_codex};
+use globe_core::runtime::{Runtime, Update, start_codex, start_codex_with_effort};
 use globe_core::session::{
     Ask, BlockState, Command, Decision, Diagnostics, Event, ItemContent, Outcome, Session,
     ToolInput, TurnState,
@@ -63,15 +63,16 @@ fn real_codex_answers_in_a_temporary_project() {
 }
 
 fn start(dir: &Path, session: &Session, model: &str, body: &str) -> (Runtime, Receiver<Update>) {
-    start_with_reviewer(dir, session, model, body, "user")
+    start_with_options(dir, session, model, body, "user", None)
 }
 
-fn start_with_reviewer(
+fn start_with_options(
     dir: &Path,
     session: &Session,
     model: &str,
     body: &str,
     reviewer: &str,
+    effort: Option<&str>,
 ) -> (Runtime, Receiver<Update>) {
     let program = dir.join("mock codex");
     let config = json!({
@@ -94,13 +95,14 @@ echo '{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"t","s
 "#.replace("CONFIG",&config.to_string());
     fs::write(&program, script + body).expect("write mock");
     fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).expect("chmod");
-    let (runtime, updates) = start_codex(
+    let (runtime, updates) = start_codex_with_effort(
         program,
         dir.to_owned(),
         session,
         session.info().map(|i| i.id.clone()),
         Some(model.into()),
         Some("local".into()),
+        effort.map(str::to_owned),
     );
     runtime
         .send(Command::Prompt("prompt\nwith newline".into()))
@@ -138,11 +140,14 @@ fn drain(updates: &Receiver<Update>, session: &mut Session, mut on_event: impl F
 }
 
 #[test]
-fn stream_and_resume_the_same_thread_with_a_new_model() {
+fn stream_and_resume_the_same_thread_with_a_new_model_and_effort() {
     let dir = tempdir().expect("worktree");
     let mut session = Session::new();
-    for (i, model) in ["first", "second"].into_iter().enumerate() {
-        let (_runtime, updates) = start(
+    for (i, (model, effort)) in [("first", None), ("second", Some("high"))]
+        .into_iter()
+        .enumerate()
+    {
+        let (_runtime, updates) = start_with_options(
             dir.path(),
             &session,
             model,
@@ -155,6 +160,8 @@ cat <<'JSON'
 {"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t","status":"completed"}}}
 JSON
 "#,
+            "user",
+            effort,
         );
         let mut streamed = String::new();
         drain(&updates, &mut session, |event| {
@@ -180,6 +187,11 @@ JSON
             assert_eq!(lines[2]["params"]["threadId"], "thread");
         }
         assert_eq!(lines[3]["method"], "turn/start");
+        assert!(lines[2]["params"].get("effort").is_none());
+        assert_eq!(
+            lines[3]["params"].get("effort"),
+            effort.map(Value::from).as_ref()
+        );
         assert_eq!(lines[3]["params"]["threadId"], "thread");
         assert_eq!(
             lines[3]["params"]["input"][0]["text"],
@@ -342,7 +354,7 @@ echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"nex
 fn never_send_a_prompt_if_codex_substitutes_automatic_review() {
     let dir = tempdir().expect("worktree");
     let (_runtime, updates) =
-        start_with_reviewer(dir.path(), &Session::new(), "test", "", "auto_review");
+        start_with_options(dir.path(), &Session::new(), "test", "", "auto_review", None);
     let mut error = false;
     while let Ok(update) = updates.recv_blocking() {
         match update {

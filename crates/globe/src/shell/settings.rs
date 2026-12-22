@@ -49,7 +49,7 @@ pub(super) fn button(id: impl Into<ElementId>, name: &'static str) -> Stateful<D
 
 impl Shell {
     pub(super) fn focus_page(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.profile.is_some() {
+        if self.profile.is_some() || self.commands.is_some() {
             return;
         }
         let space = &self.spaces[self.active];

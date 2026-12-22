@@ -433,30 +433,60 @@ impl Shell {
             .when_some(self.error, |s, message| s.child(label(message)))
             .child(
                 div()
-                    .id("new-thread")
-                    .debug_selector(|| "new-thread".into())
                     .flex()
-                    .items_center()
-                    .gap(px(7.))
-                    .px(px(10.))
-                    .h(px(34.))
-                    .flex_shrink_0()
+                    .gap(px(5.))
                     .mb(px(9.))
-                    .rounded(px(9.))
-                    .bg(rgba(0xffffff14))
-                    .hover(|s| s.bg(rgba(0xffffff26)))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, w, cx| this.new_thread(w, cx)))
-                    .child(div().text_size(px(18.)).child("+"))
-                    .child("New thread")
-                    .child(div().flex_1())
-                    .child(div().text_color(rgba(0xffffffad)).text_size(px(12.)).child(
-                        if cfg!(target_os = "linux") {
-                            "Ctrl+N"
-                        } else {
-                            "⌘N"
-                        },
-                    )),
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .id("new-thread")
+                            .debug_selector(|| "new-thread".into())
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .px(px(10.))
+                            .h(px(34.))
+                            .flex_shrink_0()
+                            .rounded(px(9.))
+                            .bg(rgba(0xffffff14))
+                            .hover(|s| s.bg(rgba(0xffffff26)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, w, cx| this.new_thread(w, cx)))
+                            .child(div().text_size(px(18.)).child("+"))
+                            .child("New thread")
+                            .child(div().flex_1())
+                            .child(div().text_color(rgba(0xffffffad)).text_size(px(12.)).child(
+                                if cfg!(target_os = "linux") {
+                                    "Ctrl+N"
+                                } else {
+                                    "⌘N"
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("command-bar")
+                            .debug_selector(|| "command-bar".into())
+                            .role(Role::Button)
+                            .aria_label("Command bar")
+                            .rounded(px(9.))
+                            .bg(rgba(0xffffff14))
+                            .hover(|s| s.bg(rgba(0xffffff26)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(40.))
+                            .text_size(px(12.))
+                            .child(if cfg!(target_os = "linux") {
+                                "Ctrl+K"
+                            } else {
+                                "⌘K"
+                            })
+                            .on_click(cx.listener(|this, _, w, cx| this.toggle_commands(w, cx))),
+                    ),
             )
             .child(
                 div()
@@ -586,7 +616,7 @@ fn label(name: &'static str) -> Div {
         .child(name)
 }
 
-struct SpaceTip(SharedString);
+pub(super) struct SpaceTip(pub(super) SharedString);
 
 impl Render for SpaceTip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {

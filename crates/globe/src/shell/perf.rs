@@ -411,7 +411,9 @@ fn project_graph() {
 #[test]
 #[ignore = "fixture"]
 fn write_launch_store() {
-    let home = PathBuf::from(std::env::var_os("GLOBE_PERF_HOME").expect("GLOBE_PERF_HOME"));
+    let Some(home) = std::env::var_os("GLOBE_PERF_HOME").map(PathBuf::from) else {
+        return;
+    };
     let data = home.join("Library/Application Support/Globe ADE");
     fs::create_dir_all(data.parent().unwrap()).unwrap();
     let store = Store::new(28, 357, 1);

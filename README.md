@@ -25,7 +25,7 @@ cd globe-ade
 cargo run --locked
 ```
 
-The first build can take a few minutes. To open Globe from Finder later, run `scripts/bundle.sh` in the same folder. It creates `target/release/Globe ADE.app`.
+The first build can take five to ten minutes, because it optimizes the interface libraries. Later builds take seconds. To open Globe from Finder later, run `scripts/bundle.sh` in the same folder. It creates `target/release/Globe ADE.app`.
 
 </details>
 

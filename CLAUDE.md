@@ -65,6 +65,7 @@ Run `. "$HOME/.cargo/env"` first in a fresh shell.
 - `cargo run` starts the app.
 - `cargo test --locked` runs the headless views, session model and CLI simulations. `cargo test --locked -p globe-core` runs the model and runtime tests without GPUI.
 - `cargo fmt --all --check` and `cargo clippy --all-targets --locked -- -D warnings` must pass before work is called done.
+- `scripts/perf.sh` prints the UI thread cost of startup, streaming, saving, frames and the project graph. Compare two commits on the same machine, in alternating runs. `scripts/perf-launch.sh` times the real window.
 - `scripts/screenshot.sh "$PWD/.verify/globe/<name>.png"` saves a picture of the real window.
 
 Use the `verify-globe` skill in `.claude/skills/` to prove any change a user can see.
@@ -98,6 +99,7 @@ The [CI workflow](.github/workflows/ci.yml) runs the tests below with `cargo tes
 | Check the linked worktree again before restarting a terminal. | [TerminalPane](crates/globe/src/terminal.rs) sends Restart through the chat’s checkout path. [Worktree tests](crates/globe/src/chat/tests/worktrees.rs) switch branches between launches and verify recovery. |
 | Send a prompt only to the model, provider and effort selected when it was submitted. | [Submission](crates/globe/src/chat.rs) travels through checkout validation. [Composer tests](crates/globe/src/chat/tests/composer.rs) change space defaults while direct and queued messages are pending. |
 | A click on a project or thread must stay with the item pressed, even when a list reloads. | GPUI keys rows by canonical path or chat entity. [Shell tests](crates/globe/src/shell/tests.rs) replace each row between press and release, then check a fresh click. |
+| Streamed text must not redraw the sidebar, and the sidebar must never be stale. | Put anything new the sidebar shows of a chat in `Chat::summary`. `Space::row_height` must match what a row draws. [Pane tests](crates/globe/src/shell/pane/tests.rs) check both. |
 | Reimporting a chat through another app must preserve the local copy. | [Migration tests](crates/globe/src/migration.rs) check both import orders, project and provider boundaries, and saved session IDs after Start fresh. |
 | A damaged source record must leave unrelated chats available. | [T3 tests](crates/globe/src/migration/t3.rs) isolate project settings and malformed chat data. [Codex tests](crates/globe/src/migration/native/tests.rs) load a healthy chat beside a damaged one. |
 | Preserve acknowledged prompts and partial replies when a project or window closes. | `Space::shutdown` drains each chat before the archive worker finishes. [Shell tests](crates/globe/src/shell/tests.rs) reopen removed spaces and check window close and app quit. |

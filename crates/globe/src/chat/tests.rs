@@ -203,6 +203,10 @@ impl Chat {
         (words(reply), drawn.as_deref().map(words))
     }
 
+    pub(crate) fn draft_text(&self, cx: &gpui::App) -> Option<String> {
+        Some(self.draft.as_ref()?.read(cx).value().to_string())
+    }
+
     /// Blocks until the archive has finished every job queued before this one.
     pub(crate) fn drain(&self) {
         let archive = self.archive.as_ref().unwrap();

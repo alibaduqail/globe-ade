@@ -173,6 +173,28 @@ mod tests {
     }
 
     #[gpui::test]
+    fn typing_right_after_launch_goes_to_the_restored_thread(cx: &mut TestAppContext) {
+        let store = Store::new();
+        store.save(2, "Third", vec![]);
+        cx.update(crate::initialize);
+        let startup = store.begin();
+        let (root, cx) = cx.add_window_view(|window, cx| {
+            let shell = cx.new(|cx| Shell::new(startup, window, cx));
+            gpui_component::Root::new(shell, window, cx)
+        });
+        cx.run_until_parked();
+        cx.simulate_input("hello");
+        let shell = root.read_with(cx, |root, _| {
+            root.view().clone().downcast::<Shell>().unwrap()
+        });
+        shell.read_with(cx, |s, cx| {
+            let chat = s.spaces[2].threads[s.spaces[2].selected].read(cx);
+            assert_eq!(chat.title(), "Third");
+            assert_eq!(chat.draft_text(cx).as_deref(), Some("hello"));
+        });
+    }
+
+    #[gpui::test]
     fn only_a_visible_change_redraws_when_a_space_loads(cx: &mut TestAppContext) {
         let store = Store::new();
         let (shell, cx) = show(cx, store.begin());

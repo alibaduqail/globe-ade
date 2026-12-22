@@ -30,3 +30,12 @@ unwrap_used = "warn"
 [patch.crates-io]
 # gpui-rio 0.1.0 pins a vulnerable rio-vt. See vendor/gpui-rio/PATCH.md.
 gpui-rio = { path = "vendor/gpui-rio" }
+
+# `cargo run` is how people start Globe. Without optimization, one frame of a
+# streaming reply takes longer than a 60 Hz display allows.
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

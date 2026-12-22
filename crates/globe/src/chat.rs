@@ -196,9 +196,11 @@ impl Chat {
     }
 
     pub fn busy(&self) -> bool {
-        self.checkout.preparing.is_some()
-            || self.pending.is_some()
-            || self.stopping
+        self.checkout.preparing.is_some() || self.stopping || self.agent_active()
+    }
+
+    fn agent_active(&self) -> bool {
+        self.pending.is_some()
             || matches!(
                 self.record.session.status(),
                 Status::Working | Status::WaitingOnUser | Status::Interrupting
@@ -454,7 +456,9 @@ impl Chat {
             self.pause_queue();
             cx.emit(Changed);
             cx.notify();
-        } else if self.busy() && !self.stopping {
+        }
+        // A tool can open during a turn, so the agent may need stopping too.
+        if self.agent_active() && !self.stopping {
             self.send(Command::Interrupt, cx);
         }
     }
@@ -544,7 +548,9 @@ impl Chat {
                     checkpoint = true;
                 }
                 Event::ProcessExited { .. } => {
-                    if !completed {
+                    // A follow-up still waiting on its worktree check starts a new process.
+                    let unsent = self.queue.sending && self.pending.is_none();
+                    if !completed && !unsent {
                         self.pause_queue();
                     }
                     self.agent = None;

@@ -1,6 +1,8 @@
-use super::{Record, Worker, click, open, wait};
-use gpui::{TestAppContext, px, size};
-use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+use super::{Chat, Record, Worker, click, open, wait};
+use crate::chat::Changed;
+use globe_core::{runtime::Update, session::Event};
+use gpui::{Entity, TestAppContext, VisualTestContext, px, size};
+use std::{cell::Cell, fs, os::unix::fs::PermissionsExt, path::Path};
 
 #[gpui::test]
 fn mentions_text_attachments_and_effort_stay_in_the_draft(cx: &mut TestAppContext) {
@@ -210,5 +212,83 @@ fn check_submission(cx: &mut TestAppContext, queued: bool) {
             .unwrap()
             .contains("private follow-up")
     );
+    chat.update(w, |c, _| c.shutdown());
+}
+
+fn queue_behind_a_running_turn<'a>(
+    cx: &'a mut TestAppContext,
+    temp: &Path,
+    worker: &Worker,
+) -> (Entity<Chat>, &'a mut VisualTestContext) {
+    let root = super::worktrees::project(temp);
+    let (chat, w) = open(cx, Record::new(root), worker);
+    chat.update(w, |c, _| c.executable = Some(program(temp)));
+    w.simulate_input("first");
+    click(w, "send");
+    wait(&chat, w, |c| c.can_queue() || !c.busy());
+    w.simulate_input("deploy once");
+    click(w, "queue");
+    (chat, w)
+}
+
+#[gpui::test]
+fn a_cli_exit_during_the_worktree_check_sends_the_followup_once(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let tmp = tempfile::tempdir().unwrap();
+    let worker = Worker::start(tmp.path().join("support"));
+    let (chat, w) = queue_behind_a_running_turn(cx, tmp.path(), &worker);
+    let cwd = chat.read_with(w, |c, _| c.working_directory());
+    let exited = Cell::new(false);
+    let watch = w.update(|window, cx| {
+        let window = window.window_handle();
+        cx.subscribe(&chat, move |chat, _: &Changed, cx| {
+            let c = chat.read(cx);
+            if c.queue.sending && c.checkout.preparing.is_some() && !exited.replace(true) {
+                cx.defer(move |cx| {
+                    window
+                        .update(cx, |_, w, cx| {
+                            chat.update(cx, |c, cx| {
+                                assert!(c.checkout.preparing.is_some());
+                                let exit = Event::ProcessExited { code: Some(0) };
+                                c.receive(std::iter::once(Update::Event(exit)), w, cx);
+                            })
+                        })
+                        .unwrap();
+                });
+            }
+        })
+    });
+    fs::write(cwd.join("release"), "").unwrap();
+    wait(&chat, w, |c| c.turns().len() == 2 && !c.busy());
+    drop(watch);
+    assert!(w.debug_bounds("queue-bar").is_none());
+    let prompts = fs::read_to_string(cwd.join("prompts")).unwrap();
+    assert_eq!(prompts.matches("deploy once").count(), 1);
+    chat.update(w, |c, _| c.shutdown());
+}
+
+#[gpui::test]
+fn stop_reaches_the_agent_while_a_tool_is_opening(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let tmp = tempfile::tempdir().unwrap();
+    let worker = Worker::start(tmp.path().join("support"));
+    let (chat, w) = queue_behind_a_running_turn(cx, tmp.path(), &worker);
+    let pressed = Cell::new(false);
+    let watch = w.update(|_, cx| {
+        cx.subscribe(&chat, move |chat, _: &Changed, cx| {
+            chat.update(cx, |c, cx| {
+                if c.checkout.preparing.is_some() && !pressed.replace(true) {
+                    c.stop(cx);
+                }
+            });
+        })
+    });
+    click(w, "files");
+    wait(&chat, w, |c| c.checkout.preparing.is_none());
+    drop(watch);
+    chat.read_with(w, |c, _| assert!(c.stopping && c.queue.paused));
+    assert!(w.debug_bounds("tool-back").is_none());
     chat.update(w, |c, _| c.shutdown());
 }

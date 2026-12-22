@@ -7,7 +7,12 @@ use crate::{
 use gpui::{Entity, TestAppContext, px, size};
 
 fn setup(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
-    cx.update(crate::initialize);
+    cx.update(|cx| {
+        // The same order as the app. The later binding wins, and debug builds of
+        // gpui-component bind Ctrl+Shift+I on Linux.
+        crate::initialize(cx);
+        super::register_menu(cx);
+    });
     let (root, cx) = cx.add_window_view(crate::root);
     let shell = root.read_with(cx, |root, _| {
         root.view().clone().downcast::<Shell>().unwrap()
@@ -105,7 +110,6 @@ fn sidebar_brand_moves_without_scaling_as_the_divider_moves(cx: &mut TestAppCont
 
 #[gpui::test]
 fn collapsing_the_sidebar_keeps_focus_and_restores_the_resized_width(cx: &mut TestAppContext) {
-    cx.update(super::register_menu);
     let (shell, cx) = setup(cx);
     let storage = tempfile::tempdir().unwrap();
     let file = storage.path().join("spaces.json");
@@ -285,7 +289,6 @@ fn space_buttons_stay_put_while_the_sidebar_slides(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn the_window_gradient_follows_the_swipe_and_returns_or_commits(cx: &mut TestAppContext) {
-    cx.update(super::register_menu);
     let (_, cx) = setup(cx);
     let gradient = |cx: &mut VisualTestContext| {
         cx.update(|w, _| {
@@ -459,7 +462,6 @@ fn app_icon_persists_across_spaces_and_theme_resets(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn command_comma_and_escape_restore_the_active_page(cx: &mut TestAppContext) {
-    cx.update(super::register_menu);
     let (shell, cx) = setup(cx);
     cx.simulate_resize(size(px(1240.), px(820.)));
     cx.update(|_, cx| cx.set_reduce_motion(true));
@@ -641,7 +643,6 @@ fn single_clicks_and_navigation_do_not_zoom_the_window(cx: &mut TestAppContext) 
 
 #[gpui::test]
 fn drafts_rename_and_archive_follow_the_selected_thread(cx: &mut TestAppContext) {
-    cx.update(super::register_menu);
     let (shell, cx) = setup(cx);
     cx.simulate_resize(size(px(720.), px(500.)));
     cx.update(|_, app| app.set_reduce_motion(true));
@@ -855,7 +856,6 @@ mod split;
 
 #[gpui::test]
 fn commands_can_cancel_open_a_file_and_return_to_another_space(cx: &mut TestAppContext) {
-    cx.update(super::register_menu);
     let (shell, w) = setup(cx);
     w.simulate_resize(size(px(1320.), px(840.)));
     w.run_until_parked();
@@ -902,7 +902,6 @@ fn commands_can_cancel_open_a_file_and_return_to_another_space(cx: &mut TestAppC
 
 #[gpui::test]
 fn command_bar_targets_the_focused_split(cx: &mut TestAppContext) {
-    cx.update(super::register_menu);
     let (shell, w) = setup(cx);
     w.simulate_resize(size(px(1320.), px(840.)));
     w.run_until_parked();
@@ -932,7 +931,6 @@ fn command_bar_targets_the_focused_split(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn command_bar_finds_named_threads_across_spaces(cx: &mut TestAppContext) {
-    cx.update(super::register_menu);
     let (shell, w) = setup(cx);
     w.simulate_resize(size(px(1320.), px(840.)));
     w.run_until_parked();
@@ -1032,7 +1030,6 @@ fn import_projects_saves_only_selected_folders_across_filters(cx: &mut TestAppCo
 
 #[gpui::test]
 fn import_projects_dismisses_without_opening_and_rechecks_moved_folders(cx: &mut TestAppContext) {
-    cx.update(super::register_menu);
     let (shell, cx) = setup(cx);
     let folder = tempfile::tempdir().unwrap();
     let folders = [folder.path().canonicalize().unwrap()];

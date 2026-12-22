@@ -1,14 +1,55 @@
 //! Key the whole panel by request so GPUI cannot carry a mouse press over
 //! to a replacement request. Recheck the id if the model changed before redraw.
-use super::{Chat, view::button};
+use super::{Chat, Provider, view::button};
 use globe_core::{
     claude,
     session::{Ask, Command, Decision, RequestId},
 };
 use gpui::{prelude::*, *};
 
+/// Claude Code gives this to the model as the tool's result, so it says whose
+/// words these are.
+pub(super) fn denial(reply: &str) -> String {
+    match reply.trim() {
+        "" => "Declined by the user.".into(),
+        reply => format!("The user declined this request and said:\n{reply}"),
+    }
+}
+
 impl Chat {
-    fn answer(&mut self, id: &RequestId, allow: bool, cx: &mut Context<Self>) {
+    /// `InputState::set_value` emits no change event, so every caller that
+    /// clears the draft with it must also call this.
+    pub(super) fn track_reply(&mut self, cx: &App) {
+        if self.draft.read(cx).value().trim().is_empty() {
+            self.reply_to = self.request_id();
+        }
+    }
+
+    /// The displayed request, if the draft was written in answer to it.
+    pub(super) fn replying_to(&self, cx: &App) -> Option<RequestId> {
+        self.request_id().filter(|id| {
+            self.reply_to.as_ref() == Some(id)
+                && self.pending.is_none()
+                && self.can_queue()
+                && !self.draft.read(cx).value().trim().is_empty()
+        })
+    }
+
+    /// Codex's decline has no field for a reason.
+    fn decline_carries_reply(&self) -> bool {
+        match self.active_model().provider {
+            Provider::Claude => true,
+            Provider::Codex => false,
+        }
+    }
+
+    pub(super) fn answer(
+        &mut self,
+        id: &RequestId,
+        allow: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.stopping || self.pending.is_some() || self.request_id().as_ref() != Some(id) {
             return;
         }
@@ -16,9 +57,15 @@ impl Chat {
             return;
         };
         let decision = if !allow {
-            Decision::Deny {
-                message: "Declined by the user.".into(),
+            let mut message = denial("");
+            if self.replying_to(cx).is_some() {
+                if self.decline_carries_reply() {
+                    message = denial(&self.draft.read(cx).value());
+                } else {
+                    self.enqueue(window, cx);
+                }
             }
+            Decision::Deny { message }
         } else {
             match &request.ask {
                 Ask::Permission { input, .. } => Decision::Allow {
@@ -156,6 +203,11 @@ impl Chat {
                 )
             }
         };
+        let deny = match self.replying_to(cx) {
+            Some(_) if self.decline_carries_reply() => "Deny and send  ↵",
+            Some(_) => "Deny and queue  ↵",
+            None => "Deny",
+        };
         let yes = request.id.clone();
         let no = yes.clone();
         Some(
@@ -180,16 +232,16 @@ impl Chat {
                         .flex_shrink_0()
                         .justify_end()
                         .gap(px(8.))
-                        .child(button("deny", "Deny").on_click(
-                            cx.listener(move |this, _, _, cx| this.answer(&no, false, cx)),
+                        .child(button("deny", deny).on_click(
+                            cx.listener(move |this, _, w, cx| this.answer(&no, false, w, cx)),
                         ))
                         .child(
                             button("allow", label)
                                 .bg(rgb(0x615688))
                                 .when(!ready, |s| s.opacity(0.45))
-                                .on_click(
-                                    cx.listener(move |this, _, _, cx| this.answer(&yes, true, cx)),
-                                ),
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.answer(&yes, true, w, cx)
+                                })),
                         ),
                 ),
         )

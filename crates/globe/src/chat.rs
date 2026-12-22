@@ -8,7 +8,7 @@ use crate::{
 };
 use globe_core::{
     runtime::{self, Runtime, Update},
-    session::{Command, Event, Outcome, RequestId, Status, TurnState},
+    session::{Command, Decision, Event, Outcome, RequestId, Status, TurnState},
 };
 use gpui::{prelude::*, *};
 use gpui_component::input::{InputEvent, InputState, TextareaState};
@@ -28,6 +28,8 @@ mod tools;
 mod view;
 pub(crate) use tools::Tool;
 use tools::{Intent, Tools};
+
+const PLACEHOLDER: &str = "Ask the agent to work on this project…";
 
 pub(crate) struct Changed;
 impl EventEmitter<Changed> for Chat {}
@@ -75,6 +77,8 @@ pub(crate) struct Chat {
     stopping: bool,
     error: Option<String>,
     choices: Vec<Vec<String>>,
+    /// The request on screen when the draft was last blank.
+    reply_to: Option<RequestId>,
     live: Entity<Live>,
     needs_sync: bool,
     draft: Entity<TextareaState>,
@@ -111,7 +115,7 @@ impl Chat {
             TextareaState::new(window, cx)
                 .auto_grow(2, 5)
                 .submit_on_enter(true)
-                .placeholder("Ask the agent to work on this project…")
+                .placeholder(PLACEHOLDER)
         });
         cx.subscribe_in(&draft, window, |this, _, event: &InputEvent, window, cx| {
             if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
@@ -143,6 +147,7 @@ impl Chat {
             stopping: false,
             error: None,
             choices: Vec::new(),
+            reply_to: None,
             live: cx.new(Live::new),
             needs_sync: true,
             draft,
@@ -317,7 +322,10 @@ impl Chat {
             && self.picker.is_none()
             && matches!(self.checkout.page, Page::Chat)
         {
-            return self.enqueue(window, cx);
+            return match self.replying_to(cx) {
+                Some(request) => self.answer(&request, false, window, cx),
+                None => self.enqueue(window, cx),
+            };
         }
         if self.archived()
             || self.busy()
@@ -537,6 +545,13 @@ impl Chat {
                     self.pending = None;
                     checkpoint = true;
                 }
+                Event::Sent(Command::Answer {
+                    decision: Decision::Deny { message },
+                    ..
+                }) if *message == requests::denial(&self.draft.read(cx).value()) => {
+                    self.draft
+                        .update(cx, |draft, cx| draft.set_value("", window, cx));
+                }
                 Event::TurnStarted { .. } | Event::RequestOpened { .. } => checkpoint = true,
                 Event::TurnFinished { outcome } => {
                     completed = *outcome == Outcome::Completed && !self.stopping;
@@ -569,7 +584,14 @@ impl Chat {
         }
         if old_request != self.request_id() {
             self.choices.clear();
+            let hint = match self.request_id() {
+                Some(_) => "Or say what to do instead…",
+                None => PLACEHOLDER,
+            };
+            self.draft
+                .update(cx, |draft, cx| draft.set_placeholder(hint, window, cx));
         }
+        self.track_reply(cx);
         self.needs_sync = true;
         if self.dirty && (checkpoint || self.last_save.elapsed() >= Duration::from_secs(2)) {
             self.save(cx)

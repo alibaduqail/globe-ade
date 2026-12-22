@@ -1,5 +1,5 @@
 use super::{Chat, Intent, Submission, view::button};
-use globe_core::session::Status;
+use globe_core::session::{Command, Decision, Status};
 use gpui::{prelude::*, *};
 use std::collections::VecDeque;
 
@@ -15,6 +15,14 @@ impl Chat {
         self.checkout.preparing.is_none()
             && !self.stopping
             && !self.queue.sending
+            // The draft may be on its way to the agent as the reason for this decline.
+            && !matches!(
+                self.pending,
+                Some(Command::Answer {
+                    decision: Decision::Deny { .. },
+                    ..
+                })
+            )
             && matches!(
                 self.record.session.status(),
                 Status::Working | Status::WaitingOnUser
@@ -35,6 +43,7 @@ impl Chat {
         self.queue.messages.push_back(self.submission(text));
         self.draft
             .update(cx, |input, cx| input.set_value("", window, cx));
+        self.track_reply(cx);
         self.mentions = Default::default();
         cx.notify();
     }
@@ -124,6 +133,8 @@ impl Chat {
                         {
                             this.queue.paused = true;
                             this.append_draft(&next.text, w, cx);
+                            // Written as a follow-up, so it must not answer an open request.
+                            this.reply_to = None;
                             this.focus(w, cx);
                             cx.notify();
                         }

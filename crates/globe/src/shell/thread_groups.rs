@@ -1,8 +1,19 @@
 //! A group stores IDs in pane order. Sidebar rows and panes share the same chat entities.
-use super::{Page, Shell, Space, sidebar::SpaceTip};
+use super::{Page, Shell, Space, pane::reusable, sidebar::SpaceTip};
 use crate::chat::Chat;
 use gpui::{prelude::*, *};
 use std::collections::HashSet;
+
+const GROUP_GAP: Pixels = px(2.);
+const GROUP_HEADER: Pixels = px(26.);
+/// The padding and the border of a group, on one side.
+const GROUP_EDGE: Pixels = px(5.);
+
+/// One entry of the sidebar list, by index into the threads of its space.
+pub(super) enum Row {
+    Thread(usize),
+    Group(Vec<usize>),
+}
 
 #[derive(Clone, Copy)]
 struct DragThread {
@@ -66,6 +77,25 @@ impl Space {
                     .position(|thread| thread.read(cx).id() == id)
             })
             .collect()
+    }
+
+    fn thread_height(&self, i: usize, cx: &App) -> Pixels {
+        px(if self.threads[i].read(cx).branch_name().is_some() {
+            49.
+        } else {
+            35.
+        })
+    }
+
+    /// The list places rows without laying out the ones out of view, so this
+    /// must match what `thread_row` and `group_row` draw.
+    pub(super) fn row_height(&self, row: &Row, cx: &App) -> Pixels {
+        match row {
+            Row::Thread(i) => self.thread_height(*i, cx),
+            Row::Group(items) => items.iter().fold(GROUP_HEADER + GROUP_EDGE * 2., |sum, i| {
+                sum + GROUP_GAP + self.thread_height(*i, cx)
+            }),
+        }
     }
 
     pub(super) fn panes(&self, cx: &App) -> Vec<usize> {
@@ -199,13 +229,18 @@ impl Shell {
         }
     }
 
-    pub(super) fn thread_content(&self, index: usize, cx: &mut Context<Self>) -> Div {
+    pub(super) fn thread_content(
+        &self,
+        index: usize,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let space = &self.spaces[index];
         let panes = space.panes(cx);
         if panes.len() < 2 {
             return div()
                 .size_full()
-                .child(space.threads[space.selected].clone());
+                .child(reusable(&space.threads[space.selected], window));
         }
         let first = space.threads[panes[0]].entity_id();
         let second = space.threads[panes[1]].entity_id();
@@ -284,7 +319,7 @@ impl Shell {
                                 1 => "split-right".into(),
                                 _ => format!("split-{pos}"),
                             })
-                            .child(thread.clone()),
+                            .child(reusable(thread, window)),
                     ),
             );
         }
@@ -296,14 +331,15 @@ impl Shell {
         let active = space.page == Page::Chat && items.contains(&space.selected);
         let mut group = div()
             .debug_selector(|| "thread-group".into())
+            .w_full()
             .flex()
             .flex_col()
-            .gap(px(2.))
+            .gap(GROUP_GAP)
             .rounded(px(11.))
             .border_1()
             .border_color(rgba(if active { 0xffffff54 } else { 0xffffff25 }))
             .bg(rgba(if active { 0xffffff15 } else { 0x00000014 }))
-            .p(px(4.));
+            .p(GROUP_EDGE - px(1.));
         let first = space.threads[items[0]].entity_id();
         let header = div()
             .id(("group", first))
@@ -312,7 +348,8 @@ impl Shell {
             .items_center()
             .gap(px(8.))
             .px(px(7.))
-            .h(px(26.))
+            .h(GROUP_HEADER)
+            .flex_shrink_0()
             .text_size(px(12.))
             .text_color(rgba(0xffffffde))
             .cursor_pointer()
@@ -373,7 +410,8 @@ impl Shell {
             .id(("thread", id))
             .debug_selector(move || format!("thread-{i}"))
             .group("thread-row")
-            .h(px(if branch.is_some() { 49. } else { 35. }))
+            .w_full()
+            .h(space.thread_height(i, cx))
             .flex_shrink_0()
             .px(px(9.))
             .flex()

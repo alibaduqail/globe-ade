@@ -1,9 +1,11 @@
-use super::{Page, Shell, startup::Threads};
+use super::{Page, Shell, startup::Threads, thread_groups::Row};
 use crate::{
     chat::{Changed, Chat},
     history::Record,
 };
 use gpui::{prelude::*, *};
+
+const ROW_GAP: Pixels = px(3.);
 
 impl Shell {
     pub(super) fn chat(
@@ -43,6 +45,17 @@ impl Shell {
             }
             shell.watch_selected(cx);
             cx.notify();
+        })
+        .detach();
+        // A streaming reply notifies the chat all the time. The sidebar only
+        // draws again for what it shows.
+        let mut shown = None;
+        cx.observe(&chat, move |_, chat, cx| {
+            let summary = Some(chat.read(cx).summary());
+            if shown != summary {
+                shown = summary;
+                cx.notify();
+            }
         })
         .detach();
         chat
@@ -201,7 +214,7 @@ impl Shell {
 
     pub(super) fn thread_list(&self, index: usize, cx: &mut Context<Self>) -> Div {
         let space = &self.spaces[index];
-        let mut list = div().flex().flex_col().gap(px(3.)).pb(px(10.));
+        let mut list = div().flex().flex_col().gap(ROW_GAP).pb(px(10.));
         let archived = space
             .threads
             .iter()
@@ -259,24 +272,72 @@ impl Shell {
                     break;
                 }
             }
-            for (i, thread) in space.threads.iter().enumerate() {
-                let chat = thread.read(cx);
-                if chat.archived() != hidden {
-                    continue;
-                }
-                if let Some(group) = space.project.groups.members(chat.id()) {
-                    if group.first().is_none_or(|first| first != chat.id()) {
-                        continue;
+            let rows: Vec<_> = space
+                .threads
+                .iter()
+                .enumerate()
+                .filter_map(|(i, thread)| {
+                    let chat = thread.read(cx);
+                    if chat.archived() != hidden {
+                        return None;
                     }
-                    let indices = space.indices(group, cx);
-                    if indices.iter().any(|j| space.threads[*j].read(cx).pinned()) == pinned {
-                        list = list.child(self.group_row(index, &indices, cx));
+                    if let Some(group) = space.project.groups.members(chat.id()) {
+                        if group.first().is_none_or(|first| first != chat.id()) {
+                            return None;
+                        }
+                        let items = space.indices(group, cx);
+                        let pin = items.iter().any(|j| space.threads[*j].read(cx).pinned());
+                        (pin == pinned).then_some(Row::Group(items))
+                    } else {
+                        (hidden || chat.pinned() == pinned).then_some(Row::Thread(i))
                     }
-                } else if hidden || chat.pinned() == pinned {
-                    list = list.child(self.thread_row(index, i, false, cx));
-                }
+                })
+                .map(|row| (space.row_height(&row, cx), row))
+                .collect();
+            if !rows.is_empty() {
+                list = list.child(self.thread_rows(index, rows, cx));
             }
         }
         list
+    }
+
+    /// Leaves room for every row, and builds the ones in view.
+    fn thread_rows(
+        &self,
+        index: usize,
+        rows: Vec<(Pixels, Row)>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let shell = cx.entity();
+        let total = rows.iter().fold(-ROW_GAP, |sum, row| sum + row.0 + ROW_GAP);
+        canvas(
+            move |bounds, window, cx| {
+                let view = window.content_mask().bounds;
+                let mut top = bounds.top();
+                let mut drawn = Vec::new();
+                for (height, row) in rows {
+                    let origin = point(bounds.left(), top);
+                    top += height + ROW_GAP;
+                    if origin.y + height <= view.top() || origin.y >= view.bottom() {
+                        continue;
+                    }
+                    let mut row = shell.update(cx, |shell, cx| match row {
+                        Row::Thread(i) => shell.thread_row(index, i, false, cx).into_any_element(),
+                        Row::Group(items) => shell.group_row(index, &items, cx).into_any_element(),
+                    });
+                    let room = size(bounds.size.width, height).map(AvailableSpace::Definite);
+                    row.prepaint_as_root(origin, room, window, cx);
+                    drawn.push(row);
+                }
+                drawn
+            },
+            |_, drawn, window, cx| {
+                for mut row in drawn {
+                    row.paint(window, cx);
+                }
+            },
+        )
+        .w_full()
+        .h(total)
     }
 }

@@ -5,6 +5,15 @@ use globe_core::session::{
 };
 use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
 
+impl Live {
+    /// The Markdown the last row has parsed, if that row is in view.
+    pub(crate) fn drawn_tail(&self, cx: &gpui::App) -> Option<String> {
+        let tail = self.tail.as_ref()?.upgrade()?;
+        assert!(!tail.read(cx).is_parsing());
+        Some(tail.read(cx).rendered_text().as_str().to_owned())
+    }
+}
+
 fn open(cx: &mut TestAppContext) -> (Entity<Live>, &mut VisualTestContext) {
     cx.update(crate::initialize);
     let (live, cx) = cx.add_window_view(|_, cx| Live::new(cx));

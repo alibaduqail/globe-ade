@@ -6,7 +6,7 @@ use globe_core::session::{
     BlockId, BlockState, Item, ItemContent, Outcome, Session, ToolInput, TurnState,
 };
 use gpui::{prelude::*, *};
-use gpui_component::text::TextView;
+use gpui_component::text::{TextView, TextViewState};
 use std::{collections::BTreeMap, sync::Arc};
 
 pub(crate) struct Live {
@@ -14,6 +14,8 @@ pub(crate) struct Live {
     sections: Vec<Section>,
     finished_turns: usize,
     finished_sections: usize,
+    /// The text of the last row, when the last frame showed one.
+    tail: Option<WeakEntity<TextViewState>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -152,6 +154,7 @@ impl Live {
             sections: Vec::new(),
             finished_turns: 0,
             finished_sections: 0,
+            tail: None,
         }
     }
 
@@ -238,6 +241,50 @@ impl Live {
         cx.notify();
     }
 
+    /// Adds streamed text to the reply at the end without drawing a frame. Its
+    /// text view asks for one when it has parsed the text, so an earlier frame
+    /// would show nothing new. Returns false when this needs a full [`Self::sync`].
+    pub(crate) fn stream(
+        &mut self,
+        session: &Session,
+        block: BlockId,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((text, section)) = session
+            .turns()
+            .last()
+            .and_then(|turn| turn.items.last())
+            .filter(|item| item.block == block && item.state == BlockState::Streaming)
+            .and_then(|item| match &item.content {
+                ItemContent::Text(text) => Some(text),
+                _ => None,
+            })
+            .zip(self.sections.last_mut().filter(|section| {
+                section.key == Key::Item(block)
+                    && section.version == Some((BlockState::Streaming, false))
+            }))
+        else {
+            return false;
+        };
+        let Some(row) = section
+            .end()
+            .checked_sub(1)
+            .filter(|&row| row >= section.start)
+        else {
+            return false;
+        };
+        section.body.extend(text, true);
+        self.list.remeasure_items(row..row + 1);
+        if section.end() != row + 1 {
+            return false;
+        }
+        if let Some(tail) = self.tail.as_ref().and_then(WeakEntity::upgrade) {
+            let text = section.body.part(section.body.len() - 1);
+            tail.update(cx, |tail, cx| tail.set_text(&text, cx));
+        }
+        true
+    }
+
     fn toggle(&mut self, index: usize, cx: &mut Context<Self>) {
         let section = &mut self.sections[index];
         let start = section.start + 1;
@@ -260,7 +307,7 @@ impl Live {
         cx.notify();
     }
 
-    fn row(&self, index: usize, view: Entity<Self>) -> AnyElement {
+    fn row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let section_ix = self.sections.partition_point(|s| s.start <= index) - 1;
         let section = &self.sections[section_ix];
         let part = index - section.start;
@@ -320,9 +367,9 @@ impl Live {
                 .text_color(rgb(0xffbf9f))
                 .child(section.body.part(part)),
             Key::Item(_) => match &section.details {
-                Some(details) if part == 0 => {
-                    row.pt(px(9.)).child(details.header(section_ix, view))
-                }
+                Some(details) if part == 0 => row
+                    .pt(px(9.))
+                    .child(details.header(section_ix, cx.entity())),
                 Some(details) => {
                     let offset = part - 1;
                     let inputs = section.body.len();
@@ -359,15 +406,24 @@ impl Live {
                             ),
                     )
                 }
-                None => row
-                    .debug_selector(|| "live-answer".into())
-                    .pt(px(8.))
-                    .child(
-                        TextView::markdown(("live-body", index), section.body.part(part))
-                            .link(|_, _| None)
-                            .image_source(|_| ImageSource::from("disabled-image"))
-                            .w_full(),
-                    ),
+                None => {
+                    let text = section.body.part(part);
+                    let state = window.use_keyed_state(("live-body", index), cx, |_, cx| {
+                        TextViewState::markdown(&text, cx)
+                    });
+                    state.update(cx, |state, cx| state.set_text(&text, cx));
+                    if section_ix + 1 == self.sections.len() && index + 1 == section.end() {
+                        self.tail = Some(state.downgrade());
+                    }
+                    row.debug_selector(|| "live-answer".into())
+                        .pt(px(8.))
+                        .child(
+                            TextView::new(&state)
+                                .link(|_, _| None)
+                                .image_source(|_| ImageSource::from("disabled-image"))
+                                .w_full(),
+                        )
+                }
             },
         };
         div()
@@ -424,6 +480,7 @@ impl Details {
 impl Render for Live {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
+        self.tail = None;
         div()
             .debug_selector(|| "live-transcript".into())
             .relative()
@@ -431,8 +488,8 @@ impl Render for Live {
             .min_h_0()
             .overflow_hidden()
             .child(
-                list(self.list.clone(), move |ix, _, cx| {
-                    view.read(cx).row(ix, view.clone())
+                list(self.list.clone(), move |ix, window, cx| {
+                    view.update(cx, |live, cx| live.row(ix, window, cx))
                 })
                 .size_full()
                 .pb(px(20.)),

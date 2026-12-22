@@ -176,6 +176,33 @@ impl Chat {
         self.save(cx);
     }
 
+    /// Fails in the way an unusable model does when the user sends a prompt.
+    pub(crate) fn fail_validation(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let mut model = self.model().clone();
+        model.id = Some("-invalid".into());
+        assert!(model.validate().is_err());
+        self.record.model = Some(model);
+        self.draft(window, cx)
+            .update(cx, |draft, cx| draft.set_value("Go", window, cx));
+        self.submit(window, cx);
+    }
+
+    /// The whole reply at the end, and the part of it the last row shows.
+    /// White space is collapsed, because Markdown drops some of it.
+    pub(crate) fn reply_and_drawn_tail(&self, cx: &gpui::App) -> (String, Option<String>) {
+        let item = self.turns().last().unwrap().items.last().unwrap();
+        let ItemContent::Text(reply) = &item.content else {
+            panic!("not a reply");
+        };
+        let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let drawn = self.live.read(cx).drawn_tail(cx);
+        (words(reply), drawn.as_deref().map(words))
+    }
+
     /// Blocks until the archive has finished every job queued before this one.
     pub(crate) fn drain(&self) {
         let archive = self.archive.as_ref().unwrap();

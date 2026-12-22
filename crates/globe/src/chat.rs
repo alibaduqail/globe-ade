@@ -45,6 +45,17 @@ impl Submission {
     }
 }
 
+#[derive(PartialEq)]
+pub(crate) struct Summary {
+    title: String,
+    branch: Option<String>,
+    badge: (&'static str, u32),
+    pinned: bool,
+    archived: bool,
+    needs_attention: bool,
+    busy: bool,
+}
+
 struct Agent {
     effort: Option<String>,
     model: Model,
@@ -206,6 +217,19 @@ impl Chat {
                 self.record.session.status(),
                 Status::Working | Status::WaitingOnUser | Status::Interrupting
             )
+    }
+
+    /// Everything the sidebar shows of this chat.
+    pub fn summary(&self) -> Summary {
+        Summary {
+            title: self.title().to_owned(),
+            branch: self.branch_name().map(str::to_owned),
+            badge: self.badge(),
+            pinned: self.pinned(),
+            archived: self.archived(),
+            needs_attention: self.needs_attention(),
+            busy: self.busy(),
+        }
     }
 
     pub fn badge(&self) -> (&'static str, u32) {
@@ -519,14 +543,25 @@ impl Chat {
         let old_request = self.request_id();
         let mut checkpoint = false;
         let mut completed = false;
+        let mut other = false;
+        let mut streamed = None;
+        // A frame is on its way already, or this chat isn't on screen.
+        let waiting = self.needs_sync && !self.record.session.turns().is_empty();
         for update in updates {
             let event = match update {
                 Update::Error(error) => {
                     self.error = Some(error);
+                    other = true;
                     continue;
                 }
                 Update::Event(event) => event,
             };
+            match &event {
+                Event::BlockDelta { block, .. } if streamed.is_none_or(|b| b == *block) => {
+                    streamed = Some(*block)
+                }
+                _ => other = true,
+            }
             match &event {
                 Event::Sent(Command::Prompt(text)) => {
                     if !self.acknowledge_queued(text)
@@ -571,7 +606,6 @@ impl Chat {
         if old_request != self.request_id() {
             self.choices.clear();
         }
-        self.needs_sync = true;
         if self.dirty && (checkpoint || self.last_save.elapsed() >= Duration::from_secs(2)) {
             self.save(cx)
         }
@@ -580,7 +614,19 @@ impl Chat {
         }
         if before != self.badge() || checkpoint {
             cx.emit(Changed);
+            other = true;
         }
+        // Streamed text changes one row, and that row draws itself.
+        if !other
+            && let Some(block) = streamed
+            && (waiting
+                || self
+                    .live
+                    .update(cx, |live, cx| live.stream(&self.record.session, block, cx)))
+        {
+            return;
+        }
+        self.needs_sync = true;
         cx.notify();
     }
 

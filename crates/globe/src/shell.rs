@@ -14,6 +14,7 @@ use crate::{
     transcript::{PromptChanged, Transcript, reduce_motion},
 };
 use gpui::{prelude::*, *};
+use pane::{Pane, reusable};
 use settings::Panel;
 pub(crate) use startup::Startup;
 use std::{path::PathBuf, sync::Arc, time::Instant};
@@ -101,12 +102,17 @@ struct Space {
     previous: Page,
     threads: Vec<Entity<Chat>>,
     pane_scroll: ScrollHandle,
+    column: Entity<Pane>,
     selected: usize,
     restore_latest: bool,
     show_archived: bool,
 }
 
 impl Space {
+    fn shows_prompts(&self, height: Pixels) -> bool {
+        self.page == Page::Example && height > px(680.)
+    }
+
     fn shutdown(&self, cx: &mut App) {
         for thread in &self.threads {
             thread.update(cx, |chat, _| chat.shutdown());
@@ -138,6 +144,7 @@ pub struct Shell {
     spaces: Vec<Space>,
     active: usize,
     switcher_start: usize,
+    switcher: Entity<Pane>,
     icon: Icon,
     sidebar_width: Pixels,
     sidebar_collapsed: bool,
@@ -188,6 +195,7 @@ impl Shell {
             spaces: Vec::new(),
             active: settings.active,
             switcher_start: 0,
+            switcher: Self::pane(Self::switcher, cx),
             icon: settings.icon,
             sidebar_width: settings.sidebar_width,
             sidebar_collapsed: settings.sidebar_collapsed,
@@ -217,6 +225,8 @@ impl Shell {
         for (index, reply) in threads {
             this.receive_threads(index, reply, window, cx);
         }
+        // Opening a folder below saves the spaces, which clears the message.
+        let load_error = this.error;
         cx.on_release(Self::shutdown).detach();
         cx.on_app_quit(|this, cx| {
             this.shutdown(cx);
@@ -234,7 +244,16 @@ impl Shell {
             this.activate(window, cx);
             this.open_folders(paths, window, cx);
         }
+        this.error = this.error.or(load_error);
         this
+    }
+
+    fn pane(
+        draw: fn(&mut Self, EntityId, &mut Window, &mut Context<Self>) -> AnyElement,
+        cx: &mut Context<Self>,
+    ) -> Entity<Pane> {
+        let shell = cx.entity();
+        cx.new(|cx| Pane::new(&shell, draw, cx))
     }
 
     fn shutdown(&mut self, cx: &mut App) {
@@ -276,6 +295,7 @@ impl Shell {
             previous: Page::Chat,
             threads: vec![chat],
             pane_scroll: ScrollHandle::new(),
+            column: Self::pane(Self::space_column, cx),
             selected: 0,
             restore_latest: true,
             show_archived: false,
@@ -561,7 +581,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn content(&self, index: usize, cx: &mut Context<Self>) -> Div {
+    fn content(&self, index: usize, window: &Window, cx: &mut Context<Self>) -> Div {
         let space = &self.spaces[index];
         let card = div()
             .debug_selector(|| "card".into())
@@ -573,7 +593,7 @@ impl Shell {
             .shadow_lg()
             .overflow_hidden();
         if space.page == Page::Chat {
-            return card.child(self.thread_content(index, cx));
+            return card.child(self.thread_content(index, window, cx));
         }
         let previous = space.previous;
         let current = space.example.read(cx).current;
@@ -700,11 +720,23 @@ impl Shell {
         .child(space.example.clone())
     }
 
+    /// The size of the open sidebar, also while the user drags its edge.
+    fn sidebar_size(&self, window: &Window) -> Size<Pixels> {
+        let viewport = window.viewport_size();
+        let requested = self
+            .sidebar_drag_offset
+            .map_or(self.sidebar_width, |offset| {
+                window.mouse_position().x - offset
+            });
+        size(fit_sidebar(requested, viewport.width), viewport.height)
+    }
+
     fn space_sidebar(
         &self,
         index: usize,
         x: f32,
         sidebar: Size<Pixels>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         div()
@@ -714,7 +746,7 @@ impl Shell {
             .left(px(x))
             .size_full()
             .overflow_hidden()
-            .child(self.sidebar(index, sidebar, cx))
+            .child(self.sidebar(index, sidebar, window, cx))
     }
 
     fn slide_frame(&mut self, width: Pixels, window: &mut Window, cx: &App) -> SlideFrame {
@@ -744,6 +776,7 @@ impl Shell {
         &mut self,
         sidebar: Size<Pixels>,
         frame: &SlideFrame,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let panels = div()
@@ -752,9 +785,9 @@ impl Shell {
             .min_h_0()
             .overflow_hidden()
             .when_some(frame.other, |s, (index, x)| {
-                s.child(self.space_sidebar(index, x, sidebar, cx))
+                s.child(self.space_sidebar(index, x, sidebar, window, cx))
             })
-            .child(self.space_sidebar(self.active, frame.active_x, sidebar, cx));
+            .child(self.space_sidebar(self.active, frame.active_x, sidebar, window, cx));
         div()
             .h_full()
             .w(sidebar.width)
@@ -763,19 +796,19 @@ impl Shell {
             .flex_col()
             .pb(px(10.))
             .child(panels)
-            .child(self.switcher(sidebar.width, cx))
+            .child(
+                div()
+                    .h(px(42.))
+                    .flex_shrink_0()
+                    .child(reusable(&self.switcher, window)),
+            )
     }
 }
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport = window.viewport_size();
-        let requested = self
-            .sidebar_drag_offset
-            .map_or(self.sidebar_width, |offset| {
-                window.mouse_position().x - offset
-            });
-        let width = fit_sidebar(requested, viewport.width);
+        let width = self.sidebar_size(window).width;
         let collapsed = self.sidebar_collapsed && self.panel.is_none();
         let mut root = div()
             .on_mouse_down(MouseButton::Left, move |event, window, _| {
@@ -941,7 +974,7 @@ impl Render for Shell {
                     .size_full()
                     .flex()
                     .when(!collapsed, |s| {
-                        s.child(self.sidebar_rail(size(width, viewport.height), &frame, cx))
+                        s.child(self.sidebar_rail(size(width, viewport.height), &frame, window, cx))
                     })
                     .child(
                         div()
@@ -952,7 +985,7 @@ impl Render for Shell {
                             .py(CARD_INSET)
                             .pr(CARD_INSET)
                             .when(collapsed, |s| s.pl(CARD_INSET).pt(SIDEBAR_TOP))
-                            .child(self.content(self.active, cx)),
+                            .child(self.content(self.active, window, cx)),
                     ),
             )
             .child(self.title_bar(width, frame.palette.ink, cx))
@@ -966,6 +999,7 @@ impl Render for Shell {
 mod commands;
 mod dial;
 mod imports;
+mod pane;
 mod profile;
 mod settings;
 mod sidebar;

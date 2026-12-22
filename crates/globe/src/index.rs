@@ -375,7 +375,7 @@ static RUST_USE_PART: LazyLock<Regex> =
 
 /// What is written in a file about other files, before it is known which of them exist.
 enum Source {
-    Rust(BTreeSet<RustReference>),
+    Rust(RustSource),
     Python(Vec<PythonImport>),
     /// Paths in any other language.
     Paths(Vec<String>),
@@ -387,18 +387,72 @@ enum Source {
     },
 }
 
-/// `scope` holds the inline modules around the reference, from the outside in.
+struct RustSource {
+    names: Names,
+    references: BTreeSet<RustReference>,
+}
+
+/// `scope` is the innermost inline module around the reference.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum RustReference {
     File(String),
-    Child {
-        scope: Vec<String>,
-        name: String,
-    },
-    Path {
-        scope: Vec<String>,
-        names: Vec<String>,
-    },
+    Child { scope: NameId, name: String },
+    Path { scope: NameId, names: NameId },
+}
+
+type NameId = usize;
+
+/// The names of modules and paths in a file, as a tree. Each entry holds its parent and one name.
+///
+/// Paths share their prefixes, so the tree never outgrows the file, however deep the file nests.
+struct Names(Vec<(NameId, String)>);
+
+impl Names {
+    /// The empty path.
+    const ROOT: NameId = 0;
+
+    fn path(&self, mut id: NameId) -> Vec<&str> {
+        let mut path = Vec::new();
+        while id != Self::ROOT {
+            let (parent, name) = &self.0[id];
+            path.push(name.as_str());
+            id = *parent;
+        }
+        path.reverse();
+        path
+    }
+}
+
+/// How deep names can nest. Real code stays far below it, and it bounds the work a file can cause.
+const MAX_NESTING: usize = 256;
+
+struct NameTree<'t> {
+    names: Names,
+    depths: Vec<usize>,
+    ids: HashMap<(NameId, &'t str), NameId>,
+}
+
+impl<'t> NameTree<'t> {
+    fn new() -> Self {
+        Self {
+            names: Names(vec![(Names::ROOT, String::new())]),
+            depths: vec![0],
+            ids: HashMap::new(),
+        }
+    }
+
+    /// The path `parent` with `name` after it. A path at the depth limit stays as it is.
+    fn child(&mut self, parent: NameId, name: &'t str) -> NameId {
+        let depth = self.depths[parent] + 1;
+        if depth > MAX_NESTING {
+            return parent;
+        }
+        *self.ids.entry((parent, name)).or_insert_with(|| {
+            self.names.0.push((parent, name.to_owned()));
+            self.depths.push(depth);
+            self.depths.len() - 1
+        })
+    }
 }
 
 struct PythonImport {
@@ -498,17 +552,17 @@ fn python_imports(text: &str) -> Vec<PythonImport> {
     imports
 }
 
-fn rust_references(text: &str) -> BTreeSet<RustReference> {
-    let owned = |names: &[&str]| names.iter().map(|&name| name.to_owned()).collect();
+fn rust_references(text: &str) -> RustSource {
+    let mut tree = NameTree::new();
     let mut references = BTreeSet::new();
-    let mut scope: Vec<&str> = Vec::new();
-    // How many inline modules surround each brace that is still open.
+    let mut scope = Names::ROOT;
+    // The module around each brace that is still open.
     let mut outer = Vec::new();
     for token in RUST_TOKEN.find_iter(text) {
         let token = token.as_str();
         match token {
-            "{" => outer.push(scope.len()),
-            "}" => scope.truncate(outer.pop().unwrap_or(scope.len())),
+            "{" => outer.push(scope),
+            "}" => scope = outer.pop().unwrap_or(scope),
             _ => {}
         }
         if token.starts_with(['/', '"', '\'', '{', '}'])
@@ -525,25 +579,27 @@ fn rust_references(text: &str) -> BTreeSet<RustReference> {
             references.insert(RustReference::File(file.to_owned()));
         } else if let Some(child) = part("child") {
             references.insert(RustReference::Child {
-                scope: owned(&scope),
+                scope,
                 name: child.to_owned(),
             });
         } else if let Some(inline) = part("inline") {
-            outer.push(scope.len());
-            scope.push(inline);
-        } else if let Some(tree) = part("tree") {
-            references.extend(use_paths(tree).iter().map(|path| RustReference::Path {
-                scope: owned(&scope),
-                names: owned(path),
-            }));
+            outer.push(scope);
+            scope = tree.child(scope, inline);
+        } else if let Some(paths) = part("tree") {
+            for names in use_paths(&mut tree, paths) {
+                references.insert(RustReference::Path { scope, names });
+            }
         } else if let Some(path) = part("path") {
-            references.insert(RustReference::Path {
-                scope: owned(&scope),
-                names: path.split("::").map(str::to_owned).collect(),
-            });
+            let names = path
+                .split("::")
+                .fold(Names::ROOT, |names, name| tree.child(names, name));
+            references.insert(RustReference::Path { scope, names });
         }
     }
-    references
+    RustSource {
+        names: tree.names,
+        references,
+    }
 }
 
 fn links(files: &[PathBuf], sources: &Sources) -> Vec<(usize, usize)> {
@@ -729,7 +785,7 @@ impl Project<'_> {
         imports.iter().filter_map(target).collect()
     }
 
-    fn rust_targets(&self, file: usize, references: &BTreeSet<RustReference>) -> Vec<usize> {
+    fn rust_targets(&self, file: usize, source: &RustSource) -> Vec<usize> {
         let path = &self.files[file];
         let folder = folder_of(path);
         let is_crate_root = self.is_crate_root(file);
@@ -748,27 +804,27 @@ impl Project<'_> {
                     .or_else(|| self.find(folder, &["/lib.rs", "/main.rs"]))
             })
         };
-        let module = |inline: &[String]| {
+        let module = |scope: NameId| {
             let mut module = own.clone();
-            module.extend(inline);
+            module.extend(source.names.path(scope));
             module
         };
         let target = |reference: &RustReference| match reference {
             RustReference::File(path) => self.find(&follow(folder, path)?, &[""]),
             RustReference::Child { scope, name } => {
-                self.find(&module(scope).join(name), Language::Rust.suffixes())
+                self.find(&module(*scope).join(name), Language::Rust.suffixes())
             }
             RustReference::Path { scope, names } => {
                 let scope = RustScope {
                     file,
                     own: &own,
-                    module: module(scope),
+                    module: module(*scope),
                     crate_root,
                 };
-                self.rust_file(scope, names)
+                self.rust_file(scope, &source.names.path(*names))
             }
         };
-        references.iter().filter_map(target).collect()
+        source.references.iter().filter_map(target).collect()
     }
 
     /// Whether Cargo compiles `file` as a crate of its own, so its modules are its siblings.
@@ -786,12 +842,12 @@ impl Project<'_> {
     }
 
     /// Finds the file that holds the innermost module on a Rust path.
-    fn rust_file(&self, scope: RustScope, path: &[String]) -> Option<usize> {
+    fn rust_file(&self, scope: RustScope, path: &[&str]) -> Option<usize> {
         let suffixes = Language::Rust.suffixes();
         let mut module = scope.module;
         let mut names = path;
         while let [name, rest @ ..] = names {
-            match name.as_str() {
+            match *name {
                 "crate" => module = folder_of(&self.files[scope.crate_root?]).to_path_buf(),
                 "super" => _ = module.pop(),
                 "self" => {}
@@ -811,7 +867,7 @@ impl Project<'_> {
         if is_bare {
             let (name, rest) = names.split_first()?;
             if self.find(&module.join(name), suffixes).is_none() {
-                let library = *self.crates.get(name)?;
+                let library = *self.crates.get(*name)?;
                 module = folder_of(&self.files[library]).to_path_buf();
                 file = Some(library);
                 names = rest;
@@ -839,23 +895,23 @@ struct RustScope<'a> {
 }
 
 /// Flattens `a::{b, c::{self, D}}` into `a::b`, `a::c::self` and `a::c::D`.
-fn use_paths(tree: &str) -> Vec<Vec<&str>> {
+fn use_paths<'t>(names: &mut NameTree<'t>, tree: &'t str) -> Vec<NameId> {
     let mut paths = Vec::new();
-    let mut path = Vec::new();
+    let mut path = Names::ROOT;
     let mut prefixes = Vec::new();
     // Set while `path` ends in a name that is not a prefix of something already flattened.
     let mut is_leaf = false;
     for part in RUST_USE_PART.find_iter(tree) {
         match part.as_str() {
             "{" => {
-                prefixes.push(path.len());
+                prefixes.push(path);
                 is_leaf = false;
             }
             end @ ("," | "}") => {
                 if is_leaf {
-                    paths.push(path.clone());
+                    paths.push(path);
                 }
-                path.truncate(prefixes.last().copied().unwrap_or(0));
+                path = prefixes.last().copied().unwrap_or(Names::ROOT);
                 if end == "}" {
                     prefixes.pop();
                 }
@@ -864,7 +920,7 @@ fn use_paths(tree: &str) -> Vec<Vec<&str>> {
             "*" => is_leaf = true,
             name if name.starts_with('/') || name.contains(char::is_whitespace) => {}
             name => {
-                path.push(name);
+                path = names.child(path, name);
                 is_leaf = true;
             }
         }
@@ -929,6 +985,19 @@ mod tests {
     impl Drop for Project {
         fn drop(&mut self) {
             _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn deeply_nested_code_stays_within_the_size_of_its_file() {
+        // Each reference used to keep its own copy of every module around it.
+        let modules = format!("{}{}", "mod a{b::c;".repeat(9000), "b::d;".repeat(5000));
+        let braces = format!("use {}x{};", "a::{b,".repeat(9000), "}".repeat(9000));
+        for text in [modules, braces] {
+            let source = super::rust_references(&text);
+            assert!(source.names.0.len() <= text.len() / 2);
+            let deepest = (0..source.names.0.len()).map(|id| source.names.path(id).len());
+            assert_eq!(deepest.max(), Some(super::MAX_NESTING));
         }
     }
 

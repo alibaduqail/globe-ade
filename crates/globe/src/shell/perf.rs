@@ -306,7 +306,7 @@ fn open(shell: &Entity<Shell>, cx: &mut VisualTestContext, record: Record) -> En
     cx.update(|window, cx| {
         shell.update(cx, |s, cx| {
             let model = s.spaces[0].project.profile.model.clone();
-            let chat = s.chat(record, &model, window, cx);
+            let chat = s.chat(record, &model, cx);
             s.spaces[0].threads.insert(0, chat.clone());
             s.spaces[0].selected = 0;
             s.show(Page::Chat, window, cx);

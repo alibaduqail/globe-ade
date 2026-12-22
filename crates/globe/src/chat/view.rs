@@ -157,7 +157,8 @@ impl Chat {
             )
     }
 
-    fn composer(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let draft = self.draft(window, cx);
         let busy = self.busy();
         let (state, color) = self.badge();
         let action = if busy {
@@ -184,7 +185,7 @@ impl Chat {
             .py(px(12.))
             .gap(px(9.))
             .child(
-                Textarea::new(&self.draft)
+                Textarea::new(&draft)
                     .appearance(false)
                     .bordered(false)
                     .aria_label("Message agent")
@@ -214,6 +215,7 @@ impl Chat {
 
 impl Render for Chat {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.draft(window, cx);
         match &self.checkout.page {
             Page::Review(view) => return div().size_full().child(view.clone()),
             Page::Setup(form) => return self.setup_view(form, cx),

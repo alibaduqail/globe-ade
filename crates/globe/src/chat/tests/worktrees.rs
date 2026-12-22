@@ -127,7 +127,10 @@ fn separate_prompts_use_separate_checkouts_and_resume_in_place(cx: &mut TestAppC
     wait(&chat, w, |c| !c.busy());
     chat.read_with(w, |chat, cx| {
         assert!(chat.error.is_some());
-        assert_eq!(chat.draft.read(cx).value(), "must not reach project");
+        assert_eq!(
+            chat.draft.as_ref().unwrap().read(cx).value(),
+            "must not reach project"
+        );
         assert_eq!(chat.turns().len(), 2);
     });
     assert_eq!(
@@ -176,7 +179,10 @@ fn setup_selects_a_base_and_review_round_trips_to_the_draft(cx: &mut TestAppCont
     assert!(w.debug_bounds("git-empty").is_some());
     click(w, "git-back");
     chat.read_with(w, |chat, cx| {
-        assert_eq!(chat.draft.read(cx).value(), "unfinished draft")
+        assert_eq!(
+            chat.draft.as_ref().unwrap().read(cx).value(),
+            "unfinished draft"
+        )
     });
     assert!(w.debug_bounds("send").is_some());
     assert_eq!(git(&root, &["branch", "--show-current"]), "main");
@@ -206,7 +212,10 @@ fn invalid_branch_keeps_setup_open_and_the_original_draft_intact(cx: &mut TestAp
     );
     click(w, "git-cancel-setup");
     chat.read_with(w, |chat, cx| {
-        assert_eq!(chat.draft.read(cx).value(), "keep this draft");
+        assert_eq!(
+            chat.draft.as_ref().unwrap().read(cx).value(),
+            "keep this draft"
+        );
         assert_eq!(chat.working_directory(), root);
     });
 }
@@ -233,7 +242,7 @@ fn cancelling_a_queued_prompt_keeps_the_checkout_and_never_starts_the_agent(
     chat.read_with(w, |chat, cx| {
         assert!(chat.agent.is_none());
         assert!(chat.branch_name().is_some());
-        assert_eq!(chat.draft.read(cx).value(), "do not send");
+        assert_eq!(chat.draft.as_ref().unwrap().read(cx).value(), "do not send");
         assert_eq!(
             fs::read_to_string(chat.working_directory().join("module")).unwrap(),
             "base"
@@ -314,7 +323,10 @@ echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t",
     click(w, "model-custom-codex");
     assert!(w.debug_bounds("handoff").is_some());
     chat.read_with(w, |chat, cx| {
-        assert_eq!(chat.draft.read(cx).value(), "use this draft")
+        assert_eq!(
+            chat.draft.as_ref().unwrap().read(cx).value(),
+            "use this draft"
+        )
     });
     click(w, "send");
     wait(&chat, w, |chat| !chat.busy() && chat.agent.is_none());
@@ -345,7 +357,7 @@ echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t",
     use_model(w, "model-claude");
     click(w, "handoff");
     chat.read_with(w, |chat, cx| {
-        let draft = chat.draft.read(cx).value();
+        let draft = chat.draft.as_ref().unwrap().read(cx).value();
         assert!(draft.contains("Codex reply"));
         assert!(draft.ends_with("next request"));
         assert_eq!(chat.turns().len(), 3);
@@ -435,7 +447,7 @@ fn imported_chat_resumes_in_a_verified_worktree_or_offers_an_editable_handoff(
     click(w, "handoff");
     other.read_with(w, |chat, cx| {
         assert!(chat.record.resume(chat.model()).is_none());
-        let draft = chat.draft.read(cx).value();
+        let draft = chat.draft.as_ref().unwrap().read(cx).value();
         assert!(draft.contains("Previous question") && draft.contains("Previous answer"));
         assert!(!chat.busy());
     });

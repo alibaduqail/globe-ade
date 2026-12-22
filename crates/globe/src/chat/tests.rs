@@ -18,8 +18,8 @@ fn open<'a>(
 ) -> (Entity<Chat>, &'a mut VisualTestContext) {
     let archive = worker.archive.clone();
     let (root, cx) = cx.add_window_view(move |w, cx| {
-        let chat = cx.new(|cx| Chat::new(record, Some(archive), w, cx));
-        chat.read(cx).draft_focus(cx).focus(w, cx);
+        let chat = cx.new(|cx| Chat::new(record, Some(archive), cx));
+        chat.update(cx, |chat, cx| chat.draft_focus(w, cx).focus(w, cx));
         Root::new(chat, w, cx)
     });
     let chat = root.read_with(cx, |r, _| r.view().clone().downcast::<Chat>().unwrap());
@@ -132,7 +132,7 @@ fn failed_launch_keeps_multiline_draft_and_allows_retry(cx: &mut TestAppContext)
     click(cx, "send");
     wait(&chat, cx, |chat| chat.agent.is_none());
     chat.read_with(cx, |chat, cx| {
-        assert_eq!(chat.draft.read(cx).value(), "one\ntwo");
+        assert_eq!(chat.draft.as_ref().unwrap().read(cx).value(), "one\ntwo");
         assert!(chat.error.is_some());
         assert!(chat.record.session.turns().is_empty());
     });
@@ -339,3 +339,29 @@ fn release_over_replacement(
 }
 
 mod worktrees;
+
+#[gpui::test]
+fn a_chat_builds_its_draft_when_it_is_first_shown(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    let project = tempfile::tempdir().unwrap();
+    let chat = cx.new(|cx| Chat::new(Record::new(project.path().into()), None, cx));
+    chat.read_with(cx, |chat, cx| {
+        assert!(chat.draft.is_none());
+        assert!(chat.blank(cx));
+        assert!(!chat.checkout.repository);
+    });
+    // The checkout is looked up on show, so it isn't stale by then.
+    fs::create_dir(project.path().join(".git")).unwrap();
+    let shown = chat.clone();
+    let (_, cx) = cx.add_window_view(move |w, cx| Root::new(shown, w, cx));
+    cx.run_until_parked();
+    assert!(chat.read_with(cx, |chat, _| chat.checkout.repository));
+    let draft = chat.read_with(cx, |chat, _| chat.draft.clone().unwrap());
+    cx.update(|w, cx| chat.update(cx, |chat, cx| chat.draft_focus(w, cx).focus(w, cx)));
+    cx.simulate_input("unsent words");
+    chat.read_with(cx, |chat, cx| {
+        assert_eq!(chat.draft.as_ref(), Some(&draft));
+        assert_eq!(draft.read(cx).value(), "unsent words");
+        assert!(!chat.blank(cx));
+    });
+}

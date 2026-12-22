@@ -57,10 +57,9 @@ impl Shell {
             && space.page == Page::Chat
             && !space.threads[space.selected].read(cx).archived()
         {
-            space.threads[space.selected]
-                .read(cx)
-                .draft_focus(cx)
-                .focus(window, cx);
+            space.threads[space.selected].update(cx, |chat, cx| {
+                chat.draft_focus(window, cx).focus(window, cx);
+            });
         } else if self.panel.is_none() && space.page == Page::Example {
             cx.focus_view(&space.example, window);
         } else {

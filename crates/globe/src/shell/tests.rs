@@ -756,6 +756,7 @@ fn show_imports(shell: &Entity<Shell>, cx: &mut VisualTestContext, roots: &[Path
         }));
         s.show_projects(
             Discovery {
+                other_folders: vec![],
                 projects,
                 errors: vec![],
             },
@@ -884,6 +885,7 @@ fn welcome_import_restores_a_chat_and_drops_the_placeholder(cx: &mut TestAppCont
     shell.update(cx, |s, cx| {
         s.show_projects(
             Discovery {
+                other_folders: vec![],
                 projects: vec![Candidate {
                     root: project.clone(),
                     sources: vec!["Claude Code"],
@@ -1046,4 +1048,56 @@ fn a_click_cannot_select_a_different_project_after_refresh(cx: &mut TestAppConte
     assert!(selected(cx).is_empty());
     click(cx, "import-row-0");
     assert_eq!(selected(cx), [PathBuf::from("/new")]);
+}
+
+#[gpui::test]
+fn import_projects_keeps_other_folders_out_of_every_bulk_selection(cx: &mut TestAppContext) {
+    use crate::discovery::{Candidate, Discovery};
+    let (shell, cx) = setup(cx);
+    cx.simulate_resize(size(px(720.), px(500.)));
+    cx.run_until_parked();
+    click(cx, "settings");
+    click(cx, "import-projects");
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().canonicalize().unwrap();
+    let candidate = |name: &str| {
+        let root = root.join(name);
+        std::fs::create_dir(&root).unwrap();
+        Candidate {
+            root,
+            sources: vec!["T3 Code", "Claude Code", "Codex"],
+        }
+    };
+    let data = Discovery {
+        projects: vec![candidate("project")],
+        other_folders: vec![candidate("scratch"), candidate("one-off")],
+        errors: vec![],
+    };
+    let file = root.join("spaces.json");
+    shell.update(cx, |s, cx| {
+        s.preferences = Some(file.clone());
+        s.show_projects(data, cx);
+    });
+    cx.run_until_parked();
+    let selected =
+        |cx: &VisualTestContext| shell.read_with(cx, |s, _| s.picker.as_ref().unwrap().selected());
+    for filter in ["import-t3", "import-claude", "import-codex", "import-all"] {
+        click(cx, filter);
+        click(cx, "import-toggle-all");
+        assert_eq!(selected(cx), [root.join("project")]);
+        click(cx, "import-toggle-all");
+        assert!(selected(cx).is_empty());
+    }
+    click(cx, "import-toggle-all");
+    assert!(cx.debug_bounds("import-other").unwrap().right() <= px(712.));
+    click(cx, "import-other");
+    assert!(cx.debug_bounds("import-toggle-all").is_none());
+    click(cx, "import-row-0");
+    click(cx, "import-all");
+    click(cx, "import-selected");
+    cx.run_until_parked();
+    let saved = super::Settings::load(&file).unwrap();
+    assert_eq!(saved.projects.len(), 3);
+    assert_eq!(saved.projects[1].root, root.join("project"));
+    assert_eq!(saved.projects[2].root, root.join("scratch"));
 }

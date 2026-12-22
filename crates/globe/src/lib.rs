@@ -21,15 +21,16 @@ mod theme;
 mod transcript;
 
 use gpui::{prelude::*, *};
-use shell::Shell;
+use shell::{Shell, Startup};
 
 fn initialize(cx: &mut App) {
     gpui_component::init(cx);
     gpui_component::Theme::change(gpui_component::ThemeMode::Dark, None, cx);
 }
 
+#[cfg(test)]
 fn root(window: &mut Window, cx: &mut Context<gpui_component::Root>) -> gpui_component::Root {
-    let shell = cx.new(|cx| Shell::new(window, cx));
+    let shell = cx.new(|cx| Shell::open(None, window, cx));
     gpui_component::Root::new(shell, window, cx)
 }
 
@@ -52,6 +53,7 @@ fn report_launch(started: std::time::Instant, window: &Window) {
 /// Starts the app and blocks until it quits.
 pub fn run() {
     let started = std::time::Instant::now();
+    let startup = Startup::begin(spaces::Settings::path());
     gpui_platform::application().run(move |cx: &mut App| {
         initialize(cx);
         shell::register_menu(cx);
@@ -71,7 +73,8 @@ pub fn run() {
             },
             move |window, cx| {
                 report_launch(started, window);
-                cx.new(|cx| root(window, cx))
+                let shell = cx.new(|cx| Shell::new(startup, window, cx));
+                cx.new(|cx| gpui_component::Root::new(shell, window, cx))
             },
         )
         .detach_and_log_err(cx);

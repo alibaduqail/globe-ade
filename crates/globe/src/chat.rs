@@ -50,40 +50,23 @@ pub(crate) struct Chat {
     choices: Vec<Vec<String>>,
     live: Entity<Live>,
     needs_sync: bool,
-    draft: Entity<TextareaState>,
+    /// Built when the chat is first shown. Most saved threads never are.
+    draft: Option<Entity<TextareaState>>,
     rename: Option<Entity<InputState>>,
 }
 
 impl Chat {
     #[cfg(test)]
-    pub fn new(
-        record: Record,
-        archive: Option<Archive>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        Self::with_default(record, archive, Model::default(), window, cx)
+    pub fn new(record: Record, archive: Option<Archive>, cx: &mut Context<Self>) -> Self {
+        Self::with_default(record, archive, Model::default(), cx)
     }
 
     pub fn with_default(
         record: Record,
         archive: Option<Archive>,
         default_model: Model,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let draft = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(2, 5)
-                .submit_on_enter(true)
-                .placeholder("Ask the agent to work on this project…")
-        });
-        cx.subscribe_in(&draft, window, |this, _, event: &InputEvent, window, cx| {
-            if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
-                this.submit(window, cx);
-            }
-        })
-        .detach();
         Self {
             checkout: Checkout::new(&record),
             record,
@@ -101,9 +84,30 @@ impl Chat {
             choices: Vec::new(),
             live: cx.new(Live::new),
             needs_sync: true,
-            draft,
+            draft: None,
             rename: None,
         }
+    }
+
+    fn draft(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<TextareaState> {
+        if let Some(draft) = &self.draft {
+            return draft.clone();
+        }
+        let draft = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 5)
+                .submit_on_enter(true)
+                .placeholder("Ask the agent to work on this project…")
+        });
+        cx.subscribe_in(&draft, window, |this, _, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+                this.submit(window, cx);
+            }
+        })
+        .detach();
+        self.draft = Some(draft.clone());
+        self.checkout.find_repository(&self.record);
+        draft
     }
 
     pub fn id(&self) -> &str {
@@ -138,7 +142,10 @@ impl Chat {
             && self.record.session.turns().is_empty()
             && self.rename.is_none()
             && self.record.title == "New thread"
-            && self.draft.read(cx).value().is_empty()
+            && self
+                .draft
+                .as_ref()
+                .is_none_or(|draft| draft.read(cx).value().is_empty())
             && !self.busy()
             && !self.archived()
     }
@@ -183,7 +190,7 @@ impl Chat {
         }
     }
 
-    pub fn draft_focus(&self, cx: &App) -> FocusHandle {
+    pub fn draft_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) -> FocusHandle {
         if let Some(picker) = &self.picker {
             picker.read(cx).focus_handle(cx)
         } else if let Page::Loading(focus) = &self.checkout.page {
@@ -195,13 +202,13 @@ impl Chat {
         } else if let Some(name) = &self.rename {
             name.focus_handle(cx)
         } else {
-            self.draft.focus_handle(cx)
+            self.draft(window, cx).focus_handle(cx)
         }
     }
 
-    fn focus(&self, window: &mut Window, cx: &mut App) {
+    fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.archived() || self.rename.is_some() {
-            self.draft_focus(cx).focus(window, cx);
+            self.draft_focus(window, cx).focus(window, cx);
         }
     }
 
@@ -244,7 +251,7 @@ impl Chat {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.draft.read(cx).value();
+        let text = self.draft(window, cx).read(cx).value();
         if self.archived()
             || self.busy()
             || self.picker.is_some()
@@ -435,9 +442,10 @@ impl Chat {
             };
             match &event {
                 Event::Sent(Command::Prompt(text)) => {
-                    if self.draft.read(cx).value().as_ref() == text {
-                        self.draft
-                            .update(cx, |draft, cx| draft.set_value("", window, cx));
+                    if let Some(draft) = &self.draft
+                        && draft.read(cx).value().as_ref() == text
+                    {
+                        draft.update(cx, |draft, cx| draft.set_value("", window, cx));
                     }
                     self.pending = None;
                     checkpoint = true;

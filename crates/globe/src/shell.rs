@@ -15,6 +15,7 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 use settings::Panel;
+pub(crate) use startup::Startup;
 use std::{path::PathBuf, sync::Arc, time::Instant};
 use subscriptions::Subscriptions;
 
@@ -152,36 +153,25 @@ pub struct Shell {
 }
 
 impl Shell {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let test = cx.background_executor().is_test();
-        Self::open(if test { None } else { Settings::path() }, window, cx)
+    #[cfg(test)]
+    pub fn open(preferences: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new(Startup::begin(preferences), window, cx)
     }
 
-    fn open(preferences: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(startup: Startup, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let test = cx.background_executor().is_test();
-        let first_run = preferences.as_ref().is_some_and(|path| !path.exists());
-        let mut settings = preferences
-            .as_deref()
-            .and_then(|path| Settings::load(path).ok())
-            .unwrap_or_default();
+        let Startup {
+            preferences,
+            first_run,
+            settings,
+            worker,
+            threads,
+        } = startup;
         if !test {
-            settings.icon.apply();
-        }
-        if settings.projects.is_empty() {
-            let root = std::env::current_dir()
-                .ok()
-                .filter(|p| p.parent().is_some() && Some(p) != dirs::home_dir().as_ref())
-                .or_else(|| {
-                    let scratch = preferences.as_ref()?.parent()?.join("Workspace");
-                    std::fs::create_dir_all(&scratch).ok()?;
-                    Some(scratch)
-                })
-                .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
-            settings.projects.push(Project {
-                root: root.canonicalize().unwrap_or(root),
-                theme: Theme::for_space(0),
-                profile: Default::default(),
-                last_thread: None,
+            // Decoding the artwork for the Dock takes longer than building the
+            // shell. The second callback runs once the first frame is on screen.
+            cx.on_next_frame(window, |_, window, cx| {
+                cx.on_next_frame(window, |this, _, _| this.icon.apply());
             });
         }
         let mut this = Self {
@@ -192,10 +182,7 @@ impl Shell {
             sidebar_width: settings.sidebar_width,
             sidebar_collapsed: settings.sidebar_collapsed,
             sidebar_drag_offset: None,
-            worker: preferences
-                .as_ref()
-                .and_then(|p| p.parent())
-                .map(|root| Worker::start(root.to_owned())),
+            worker,
             preferences,
             watcher: None,
             grain: theme::dither(),
@@ -214,7 +201,10 @@ impl Shell {
             error: None,
         };
         for project in settings.projects {
-            this.insert(project, window, cx);
+            this.insert(project, cx);
+        }
+        for (index, reply) in threads {
+            this.receive_threads(index, reply, window, cx);
         }
         cx.on_release(Self::shutdown).detach();
         cx.on_app_quit(|this, cx| {
@@ -245,14 +235,13 @@ impl Shell {
         }
     }
 
-    fn insert(&mut self, project: Project, window: &mut Window, cx: &mut Context<Self>) {
+    fn insert(&mut self, project: Project, cx: &mut Context<Self>) {
         let example = cx.new(|cx| Transcript::new(example::conversation(), cx));
         cx.subscribe(&example, |_, _, _: &PromptChanged, cx| cx.notify())
             .detach();
         let chat = self.chat(
             Record::new(project.root.clone()),
             &project.profile.model,
-            window,
             cx,
         );
         let graph = cx.new(|_| Graph::new(project.theme));
@@ -267,7 +256,6 @@ impl Shell {
             restore_latest: true,
             show_archived: false,
         });
-        self.load_threads(self.spaces.len() - 1, window, cx);
     }
 
     fn set_default(&mut self, model: Model, cx: &mut Context<Self>) {
@@ -386,9 +374,9 @@ impl Shell {
                         theme: Theme::for_space(i),
                         last_thread: None,
                     },
-                    window,
                     cx,
                 );
+                self.load_threads(i, window, cx);
                 i
             };
         }
@@ -915,6 +903,7 @@ mod imports;
 mod profile;
 mod settings;
 mod sidebar;
+mod startup;
 mod subscriptions;
 mod threads;
 mod welcome;

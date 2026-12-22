@@ -1,4 +1,4 @@
-use super::{Page, Shell};
+use super::{Page, Shell, startup::Threads};
 use crate::{
     chat::{Changed, Chat},
     history::Record,
@@ -10,11 +10,10 @@ impl Shell {
         &self,
         record: Record,
         default: &crate::models::Model,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<Chat> {
         let archive = self.worker.as_ref().map(|w| w.archive.clone());
-        let chat = cx.new(|cx| Chat::with_default(record, archive, default.clone(), window, cx));
+        let chat = cx.new(|cx| Chat::with_default(record, archive, default.clone(), cx));
         cx.subscribe(&chat, |shell, _, _: &Changed, cx| {
             shell.watch_selected(cx);
             cx.notify();
@@ -25,68 +24,109 @@ impl Shell {
 
     pub(super) fn load_threads(&self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(worker) = &self.worker else { return };
-        let space = &self.spaces[index];
-        let graph = space.graph.downgrade();
-        let reply = worker.archive.load(space.project.root.clone());
+        let reply = worker.archive.load(self.spaces[index].project.root.clone());
+        self.await_threads(index, reply, window, cx);
+    }
+
+    /// Lists threads that have already been read at once, so that the first
+    /// frame shows them.
+    pub(super) fn receive_threads(
+        &mut self,
+        index: usize,
+        reply: Threads,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match reply.try_recv() {
+            Ok(result) => self.list_threads(index, result, window, cx),
+            Err(_) => self.await_threads(index, reply, window, cx),
+        }
+    }
+
+    fn await_threads(
+        &self,
+        index: usize,
+        reply: Threads,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let graph = self.spaces[index].graph.downgrade();
         cx.spawn_in(window, async move |this, cx| {
-            let result = reply.recv().await;
+            let result = reply
+                .recv()
+                .await
+                .unwrap_or_else(|_| Err("Thread loading stopped.".into()));
             let _ = cx.update(|window, cx| {
                 this.update(cx, |shell, cx| {
-                    let Some(i) = shell
+                    if let Some(i) = shell
                         .spaces
                         .iter()
                         .position(|space| space.graph.downgrade() == graph)
-                    else {
-                        return;
-                    };
-                    let Ok(Ok(records)) = result else {
-                        shell.error = Some("Couldn’t load threads");
-                        cx.notify();
-                        return;
-                    };
-                    let records: Vec<_> = records
-                        .into_iter()
-                        .filter(|record| {
-                            !shell.spaces[i]
-                                .threads
-                                .iter()
-                                .any(|chat| chat.read(cx).id() == record.id)
-                        })
-                        .collect();
-                    if records.is_empty() {
-                        return;
-                    }
-                    let last = shell.spaces[i].project.last_thread.as_deref();
-                    let newest = records
-                        .iter()
-                        .position(|r| !r.archived && Some(r.id.as_str()) == last)
-                        .or_else(|| records.iter().position(|r| !r.archived));
-                    let default = &shell.spaces[i].project.profile.model;
-                    let chats = records
-                        .into_iter()
-                        .map(|record| shell.chat(record, default, window, cx))
-                        .collect::<Vec<_>>();
-                    let space = &mut shell.spaces[i];
-                    if let Some(newest) = newest
-                        && space.restore_latest
-                        && space.threads.len() == 1
-                        && space.threads[0].read(cx).blank(cx)
                     {
-                        space.threads = chats;
-                        space.selected = newest;
-                        let active_chat = i == shell.active && space.page == Page::Chat;
-                        shell.watch_selected(cx);
-                        if active_chat {
-                            shell.focus_page(window, cx);
-                        }
-                    } else {
-                        space.threads.extend(chats);
+                        shell.list_threads(i, result, window, cx);
                     }
-                    cx.notify();
                 })
             });
         })
         .detach();
+    }
+
+    fn list_threads(
+        &mut self,
+        i: usize,
+        result: Result<Vec<Record>, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(records) = result else {
+            self.error = Some("Couldn’t load threads");
+            cx.notify();
+            return;
+        };
+        let records: Vec<_> = records
+            .into_iter()
+            .filter(|record| {
+                !self.spaces[i]
+                    .threads
+                    .iter()
+                    .any(|chat| chat.read(cx).id() == record.id)
+            })
+            .collect();
+        if records.is_empty() {
+            return;
+        }
+        let last = self.spaces[i].project.last_thread.as_deref();
+        let newest = records
+            .iter()
+            .position(|r| !r.archived && Some(r.id.as_str()) == last)
+            .or_else(|| records.iter().position(|r| !r.archived));
+        let default = &self.spaces[i].project.profile.model;
+        let chats = records
+            .into_iter()
+            .map(|record| self.chat(record, default, cx))
+            .collect::<Vec<_>>();
+        // The switcher shows running agents in every space, but a thread read
+        // from disk has none. The rest of a space only shows while it is visible.
+        let visible = i == self.active || self.slide.as_ref().is_some_and(|slide| slide.from == i);
+        let space = &mut self.spaces[i];
+        if let Some(newest) = newest
+            && space.restore_latest
+            && space.threads.len() == 1
+            && space.threads[0].read(cx).blank(cx)
+        {
+            space.threads = chats;
+            space.selected = newest;
+            let active_chat = i == self.active && space.page == Page::Chat;
+            self.watch_selected(cx);
+            if active_chat {
+                self.focus_page(window, cx);
+            }
+        } else {
+            space.threads.extend(chats);
+        }
+        if visible {
+            cx.notify();
+        }
     }
 
     fn select_thread(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
@@ -111,7 +151,6 @@ impl Shell {
         let chat = self.chat(
             Record::new(space.project.root.clone()),
             &space.project.profile.model,
-            window,
             cx,
         );
         let id = chat.entity_id();

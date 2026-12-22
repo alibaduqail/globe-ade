@@ -42,13 +42,16 @@ fn initials(name: &str) -> String {
 }
 
 impl Project {
-    pub(super) fn emblem(&self, edge: f32) -> Div {
-        let symbol = if self.profile.symbol.is_empty() {
+    pub(super) fn symbol(&self) -> String {
+        if self.profile.symbol.is_empty() {
             initials(&self.name())
         } else {
             self.profile.symbol.clone()
-        };
-        emblem(self.theme, symbol, edge)
+        }
+    }
+
+    pub(super) fn emblem(&self, edge: f32) -> Div {
+        emblem(self.theme, self.symbol(), edge)
     }
 }
 

@@ -222,3 +222,31 @@ fn push_only_the_thread_branch_and_reject_non_fast_forward_updates() {
         "first"
     );
 }
+
+#[test]
+fn background_work_from_a_commit_hook_outlives_the_commit() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        thread::sleep,
+        time::{Duration, Instant},
+    };
+    let (dir, target) = fixture();
+    let hooks = dir.path().join("hooks");
+    let done = dir.path().join("done");
+    fs::create_dir(&hooks).expect("hooks folder");
+    let hook = hooks.join("post-commit");
+    let script = format!("#!/bin/sh\n(sleep 0.3; touch '{}') &\n", done.display());
+    fs::write(&hook, script).expect("hook");
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).expect("executable");
+    let hooks = hooks.to_str().expect("path");
+    git(&target.root, &["config", "core.hooksPath", hooks]);
+    fs::write(target.root.join("shared"), "changed\n").expect("edit");
+    stage(&target, &file(Area::Working, 'M', "shared")).expect("stage");
+    commit(&target, "Run the hook").expect("commit");
+    assert!(!done.exists());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !done.exists() && Instant::now() < deadline {
+        sleep(Duration::from_millis(20));
+    }
+    assert!(done.exists());
+}

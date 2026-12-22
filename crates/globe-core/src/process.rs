@@ -47,11 +47,21 @@ impl Limit {
     }
 }
 
+/// Processes that outlive a command which exited by itself. A command that
+/// fails here, times out or is cancelled always loses its whole group.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Leftovers {
+    Stop,
+    /// Git hooks and credential helpers can start work meant to continue.
+    Keep,
+}
+
 /// Capture the streams configured with Stdio::piped(). Run off the UI thread.
 pub fn capture(
     command: &mut Command,
     timeout: Duration,
     limit: Limit,
+    leftovers: Leftovers,
     cancelled: impl Fn() -> bool,
 ) -> io::Result<Output> {
     if cancelled() {
@@ -87,7 +97,11 @@ pub fn capture(
             }
         }
     })();
-    let status = stop_group(&mut child);
+    let status = if result.is_ok() && leftovers == Leftovers::Keep {
+        child.wait()
+    } else {
+        stop_group(&mut child)
+    };
     result?;
     Ok(Output {
         status: status?,

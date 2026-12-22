@@ -2,7 +2,7 @@
 //!
 //! Their output can hold an email address or part of a key. None of it leaves this file.
 
-use globe_core::process::{Limit, capture};
+use globe_core::process::{Leftovers, Limit, capture};
 use serde::{Deserialize, Serialize};
 use std::{
     path::PathBuf,
@@ -119,9 +119,13 @@ pub(crate) fn command(program: PathBuf) -> Command {
 ///
 /// Returns `None` if it did not start, was cancelled, or ran out of time.
 fn run(command: &mut Command, timeout: Duration, cancelled: &AtomicBool) -> Option<String> {
-    let output = capture(command, timeout, Limit::Prefix(OUTPUT_LIMIT), || {
-        cancelled.load(Ordering::Relaxed)
-    })
+    let output = capture(
+        command,
+        timeout,
+        Limit::Prefix(OUTPUT_LIMIT),
+        Leftovers::Stop,
+        || cancelled.load(Ordering::Relaxed),
+    )
     .ok()?;
     let bytes = if output.stdout.is_empty() {
         output.stderr

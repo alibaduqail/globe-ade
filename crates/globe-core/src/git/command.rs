@@ -1,4 +1,4 @@
-use crate::process::{Limit, capture};
+use crate::process::{Leftovers, Limit, capture};
 use std::{
     ffi::OsStr,
     path::Path,
@@ -45,8 +45,14 @@ pub(super) fn bounded(cmd: &mut Command, name: &str, timeout: Duration) -> Resul
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    capture(cmd, timeout, Limit::Complete(LIMIT), || false)
-        .map_err(|e| format!("{name} failed. {e}"))
+    capture(
+        cmd,
+        timeout,
+        Limit::Complete(LIMIT),
+        Leftovers::Keep,
+        || false,
+    )
+    .map_err(|e| format!("{name} failed. {e}"))
 }
 
 pub(super) fn error(output: &Output) -> String {

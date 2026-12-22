@@ -1,5 +1,8 @@
 use super::{Shell, settings::button};
-use crate::{discovery::Discovery, migration};
+use crate::{
+    discovery::{Candidate, Discovery},
+    migration,
+};
 use gpui::{prelude::*, *};
 use std::{
     collections::BTreeSet,
@@ -8,27 +11,36 @@ use std::{
 };
 
 const FILTERS: [(&str, &str); 4] = [
-    ("import-all", "All"),
+    ("import-all", "Projects"),
     ("import-t3", "T3 Code"),
     ("import-claude", "Claude Code"),
     ("import-codex", "Codex"),
 ];
 
+const OTHER_FOLDERS: usize = FILTERS.len();
+
 pub(super) struct Picker {
-    data: Discovery,
+    folders: Vec<Candidate>,
+    project_count: usize,
+    errors: Vec<&'static str>,
     existing: Vec<PathBuf>,
     include_existing: bool,
     options: migration::Options,
     editing: bool,
-    indices_by_filter: [Vec<usize>; FILTERS.len()],
+    indices_by_filter: [Vec<usize>; FILTERS.len() + 1],
     filter: usize,
     selected: BTreeSet<usize>,
 }
 
 impl Picker {
     pub(super) fn new(data: Discovery, existing: Vec<PathBuf>) -> Self {
+        let project_count = data.projects.len();
+        let mut folders = data.projects;
+        folders.extend(data.other_folders);
         let mut picker = Self {
-            data,
+            folders,
+            project_count,
+            errors: data.errors,
             existing,
             include_existing: false,
             options: Default::default(),
@@ -42,20 +54,26 @@ impl Picker {
     }
 
     fn reindex(&mut self) {
-        self.indices_by_filter = FILTERS.map(|(_, source)| {
-            self.data
-                .projects
-                .iter()
-                .enumerate()
-                .filter_map(|(i, p)| {
-                    ((self.include_existing || !self.existing.contains(&p.root))
-                        && (source == "All" || p.sources.contains(&source)))
-                    .then_some(i)
-                })
-                .collect()
-        });
-        self.selected
-            .retain(|i| self.indices_by_filter[0].contains(i));
+        self.indices_by_filter = Default::default();
+        for (i, folder) in self.folders.iter().enumerate() {
+            if !self.include_existing && self.existing.contains(&folder.root) {
+                self.selected.remove(&i);
+                continue;
+            }
+            if i >= self.project_count {
+                self.indices_by_filter[OTHER_FOLDERS].push(i);
+                continue;
+            }
+            self.indices_by_filter[0].push(i);
+            for (filter, (_, source)) in FILTERS.iter().enumerate().skip(1) {
+                if folder.sources.contains(source) {
+                    self.indices_by_filter[filter].push(i);
+                }
+            }
+        }
+        if self.filter == OTHER_FOLDERS && self.indices_by_filter[OTHER_FOLDERS].is_empty() {
+            self.filter = 0;
+        }
     }
 
     fn choices(&self, cx: &mut Context<Shell>) -> Stateful<Div> {
@@ -127,13 +145,13 @@ impl Picker {
     pub(super) fn selected(&self) -> Vec<PathBuf> {
         self.selected
             .iter()
-            .map(|&i| self.data.projects[i].root.clone())
+            .map(|&i| self.folders[i].root.clone())
             .collect()
     }
 
     fn row(&self, row: usize, shell: Entity<Shell>) -> Stateful<Div> {
         let index = self.indices_by_filter[self.filter][row];
-        let project = &self.data.projects[index];
+        let project = &self.folders[index];
         let checked = self.selected.contains(&index);
         let root: Arc<Path> = project.root.as_path().into();
         let path = root.to_string_lossy().replace(['\n', '\r'], " ");
@@ -216,8 +234,7 @@ impl Picker {
                 shell.update(cx, |this, cx| {
                     if let Some(picker) = &mut this.picker
                         && picker
-                            .data
-                            .projects
+                            .folders
                             .get(index)
                             .is_some_and(|p| p.root == root.as_ref())
                     {
@@ -248,19 +265,28 @@ impl Picker {
                 .child(self.choices(cx))
                 .child(div().text_size(px(12.)).text_color(rgb(0xb5b4bf)).child("Existing chats and space profiles are preserved. Credentials and permissions stay with each app."));
         }
-        let filters = FILTERS.into_iter().enumerate().map(|(i, (id, label))| {
-            button(id, label)
-                .debug_selector(move || id.into())
-                .role(Role::Button)
-                .aria_selected(i == self.filter)
-                .when(i == self.filter, |s| s.bg(rgb(0x443c5d)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(picker) = &mut this.picker {
-                        picker.filter = i;
-                        cx.notify();
-                    }
-                }))
-        });
+        let reviewing = self.filter == OTHER_FOLDERS;
+        let other = (!self.indices_by_filter[OTHER_FOLDERS].is_empty())
+            .then_some(("import-other", "Other folders"));
+        let filters = FILTERS
+            .into_iter()
+            .chain(other)
+            .enumerate()
+            .map(|(i, (id, label))| {
+                button(id, label)
+                    .px(px(7.))
+                    .text_size(px(12.))
+                    .debug_selector(move || id.into())
+                    .role(Role::Button)
+                    .aria_selected(i == self.filter)
+                    .when(i == self.filter, |s| s.bg(rgb(0x443c5d)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(picker) = &mut this.picker {
+                            picker.filter = i;
+                            cx.notify();
+                        }
+                    }))
+            });
         let visible = &self.indices_by_filter[self.filter];
         let count = visible.len();
         let all_selected = visible.iter().all(|i| self.selected.contains(i));
@@ -273,7 +299,9 @@ impl Picker {
             .debug_selector(|| "import-toggle-all".into())
             .role(Role::Button)
             .on_click(cx.listener(move |this, _, _, cx| {
-                if let Some(picker) = &mut this.picker {
+                if let Some(picker) = &mut this.picker
+                    && picker.filter != OTHER_FOLDERS
+                {
                     let visible = &picker.indices_by_filter[picker.filter];
                     if all_selected {
                         for i in visible {
@@ -302,7 +330,9 @@ impl Picker {
                 .text_color(rgb(0xb5b4bf))
                 .text_center()
                 .px(px(14.))
-                .child(if !self.include_existing && !self.existing.is_empty() {
+                .child(if other.is_some() {
+                    "No projects to show. Check Other folders for scratch workspaces and unrecognized projects."
+                } else if !self.include_existing && !self.existing.is_empty() {
                     "No new folders. Include existing spaces in Options to import their chats."
                 } else {
                     "No project folders found."
@@ -358,7 +388,9 @@ impl Picker {
                             .text_size(px(13.))
                             .line_height(px(18.))
                             .text_color(rgb(0xb5b4bf))
-                            .child(if self.options.history {
+                            .child(if reviewing {
+                                "These may be one-off chats. Choose folders individually."
+                            } else if self.options.history {
                                 "Import selected folders with their local chats."
                             } else {
                                 "Import folders without chat history."
@@ -366,7 +398,7 @@ impl Picker {
                     )
                     .child(settings),
             )
-            .when(!self.data.errors.is_empty(), |s| {
+            .when(!self.errors.is_empty(), |s| {
                 s.child(
                     div()
                         .debug_selector(|| "import-errors".into())
@@ -374,11 +406,11 @@ impl Picker {
                         .text_color(rgb(0xffbba3))
                         .child(format!(
                             "Couldn’t read projects from {}.",
-                            self.data.errors.join(", ")
+                            self.errors.join(", ")
                         )),
                 )
             })
-            .child(div().flex().gap(px(5.)).children(filters))
+            .child(div().flex().gap(px(4.)).children(filters))
             .child(list)
             .child(
                 div()
@@ -392,7 +424,7 @@ impl Picker {
                             .flex()
                             .items_center()
                             .gap(px(10.))
-                            .when(count > 0, |s| s.child(toggle_all))
+                            .when(count > 0 && !reviewing, |s| s.child(toggle_all))
                             .child(format!("{count} shown")),
                     )
                     .child(action),

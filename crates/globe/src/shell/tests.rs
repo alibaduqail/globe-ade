@@ -260,6 +260,96 @@ fn add_project(cx: &mut VisualTestContext) {
 }
 
 #[gpui::test]
+fn space_buttons_stay_put_while_the_sidebar_slides(cx: &mut TestAppContext) {
+    let (shell, cx) = setup(cx);
+    add_project(cx);
+    let buttons = |cx: &mut VisualTestContext| {
+        ["prev-space", "space-0", "space-1", "next-space"].map(|id| cx.debug_bounds(id).unwrap())
+    };
+    let initial = buttons(cx);
+    swipe(cx, 52., 0., TouchPhase::Started);
+    assert_eq!(shell.read_with(cx, |s, _| s.active), 1);
+    assert_ne!(cx.debug_bounds("sidebar").unwrap().left(), px(0.));
+    assert_eq!(buttons(cx), initial);
+    swipe(cx, 50., 0., TouchPhase::Moved);
+    assert_eq!(shell.read_with(cx, |s, _| s.active), 0);
+    cx.executor().advance_clock(Duration::from_millis(80));
+    cx.update(|w, cx| w.simulate_next_frame(cx));
+    cx.run_until_parked();
+    assert_ne!(cx.debug_bounds("sidebar").unwrap().left(), px(0.));
+    assert_eq!(buttons(cx), initial);
+    finish_slide(cx);
+    assert_eq!(cx.debug_bounds("sidebar").unwrap().left(), px(0.));
+    assert_eq!(buttons(cx), initial);
+}
+
+#[gpui::test]
+fn the_window_gradient_follows_the_swipe_and_returns_or_commits(cx: &mut TestAppContext) {
+    cx.update(super::register_menu);
+    let (_, cx) = setup(cx);
+    let gradient = |cx: &mut VisualTestContext| {
+        cx.update(|w, _| {
+            w.painted_quads()
+                .into_iter()
+                .find(|q| {
+                    q.bounds.size == w.viewport_size().scale(w.scale_factor())
+                        && q.background.as_solid().is_none()
+                })
+                .unwrap()
+                .background
+        })
+    };
+    let first = gradient(cx);
+    add_project(cx);
+    let second = gradient(cx);
+    assert_ne!(first, second);
+    swipe(cx, 66., 0., TouchPhase::Started);
+    let preview = gradient(cx);
+    assert_ne!(preview, first);
+    assert_ne!(preview, second);
+    swipe(cx, 0., 0., TouchPhase::Ended);
+    finish_slide(cx);
+    assert_eq!(gradient(cx), second);
+
+    swipe(cx, 66., 0., TouchPhase::Started);
+    swipe(cx, 32., 0., TouchPhase::Moved);
+    assert_eq!(gradient(cx), preview);
+    finish_slide(cx);
+    assert_eq!(gradient(cx), first);
+
+    click(cx, "toggle-sidebar");
+    cx.simulate_keystrokes("ctrl-tab");
+    assert_eq!(gradient(cx), first);
+    finish_slide(cx);
+    assert_eq!(gradient(cx), second);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    cx.simulate_keystrokes("ctrl-tab");
+    assert_eq!(gradient(cx), first);
+}
+
+#[gpui::test]
+fn overflowing_switcher_only_scrolls_to_reveal_a_hidden_space(cx: &mut TestAppContext) {
+    let (shell, cx) = setup(cx);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    drag_sidebar(cx, 220.);
+    let folders = (0..5)
+        .map(|_| tempfile::tempdir().unwrap())
+        .collect::<Vec<_>>();
+    let paths = folders.iter().map(|dir| dir.path().to_owned()).collect();
+    cx.update(|w, cx| shell.update(cx, |s, cx| s.open_folders(paths, w, cx)));
+    cx.run_until_parked();
+    let first = cx.debug_bounds("space-2").unwrap();
+    click(cx, "space-2");
+    assert_eq!(cx.debug_bounds("space-2"), Some(first));
+    assert!(cx.debug_bounds("space-5").is_some());
+    click(cx, "prev-space");
+    assert_eq!(cx.debug_bounds("space-1"), Some(first));
+    assert!(cx.debug_bounds("space-5").is_none());
+    click(cx, "next-space");
+    assert_eq!(cx.debug_bounds("space-1"), Some(first));
+}
+
+#[gpui::test]
 fn swiping_changes_space_but_vertical_flow_keeps_its_place(cx: &mut TestAppContext) {
     let (shell, cx) = setup(cx);
     cx.simulate_resize(size(px(1320.), px(840.)));

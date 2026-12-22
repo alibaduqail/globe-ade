@@ -1,7 +1,7 @@
 //! A two-color gradient and a reusable, ordered dither tile. The grain is
 //! fixed to the window rather than regenerated while the transcript scrolls.
 use gpui::{prelude::*, *};
-use image::{Frame, Rgba, RgbaImage};
+use image::{Frame, RgbaImage};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -133,15 +133,52 @@ impl Theme {
         }
     }
 
+    pub fn palette(self) -> Palette {
+        let (top, warm) = self.top.colors();
+        let (bottom, cool) = self.bottom.colors();
+        Palette {
+            top: rgb(top),
+            bottom: rgb(bottom),
+            ink: rgb(warm)
+                .blend(rgb(cool).opacity(0.2))
+                .blend(rgba(0xffffff40)),
+            grain: self.grain.layers(),
+        }
+    }
+
     pub fn backdrop(self, tile: &Arc<RenderImage>, sidebar_width: Option<Pixels>) -> Div {
-        let color = |h: Hue| Hsla::from(rgb(h.colors().0)).opacity(0.81);
+        self.palette().backdrop(tile, sidebar_width)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Palette {
+    top: Rgba,
+    bottom: Rgba,
+    pub ink: Rgba,
+    grain: [(f32, f32); 2],
+}
+
+impl Palette {
+    pub fn blend(mut self, other: Self, fraction: f32) -> Self {
+        let t = fraction.clamp(0., 1.);
+        self.top = self.top.blend(other.top.opacity(t));
+        self.bottom = self.bottom.blend(other.bottom.opacity(t));
+        self.ink = self.ink.blend(other.ink.opacity(t));
+        for ((_, opacity), (_, target)) in self.grain.iter_mut().zip(other.grain) {
+            *opacity = *opacity * (1. - t) + target * t;
+        }
+        self
+    }
+
+    pub fn backdrop(self, tile: &Arc<RenderImage>, sidebar_width: Option<Pixels>) -> Div {
         div()
             .absolute()
             .size_full()
             .bg(linear_gradient(
                 163.,
-                linear_color_stop(color(self.top), 0.),
-                linear_color_stop(color(self.bottom), 1.),
+                linear_color_stop(self.top.opacity(0.81), 0.),
+                linear_color_stop(self.bottom.opacity(0.81), 1.),
             ))
             .child(div().size_full().bg(linear_gradient(
                 198.,
@@ -150,7 +187,6 @@ impl Theme {
             )))
             .children(
                 self.grain
-                    .layers()
                     .into_iter()
                     .filter(|(_, opacity)| *opacity > 0.)
                     .map(|(pitch, opacity)| {
@@ -205,7 +241,7 @@ pub fn dither() -> Arc<RenderImage> {
         let noise = (state >> 27) as i32 - 16;
         let value = 4 * BAYER[y as usize % 4][x as usize % 4] - 30 + noise;
         let shade = if value > 0 { 255 } else { 0 };
-        Rgba([shade, shade, shade, value.unsigned_abs() as u8])
+        image::Rgba([shade, shade, shade, value.unsigned_abs() as u8])
     });
     Arc::new(RenderImage::new([Frame::new(pixels)]))
 }
@@ -213,6 +249,30 @@ pub fn dither() -> Arc<RenderImage> {
 #[cfg(test)]
 mod tests {
     use super::{Grain, Theme, dither};
+
+    #[test]
+    fn both_gradient_stops_title_ink_and_grain_blend_together() {
+        let a = Theme::for_space(0).palette();
+        let b = Theme {
+            grain: Grain::new(100),
+            ..Theme::for_space(1)
+        }
+        .palette();
+        assert_eq!(a.blend(b, 0.), a);
+        assert_eq!(a.blend(b, 1.), b);
+        let mid = a.blend(b, 0.5);
+        for (start, middle, end) in [
+            (a.top, mid.top, b.top),
+            (a.bottom, mid.bottom, b.bottom),
+            (a.ink, mid.ink, b.ink),
+        ] {
+            assert_eq!(middle.r, (start.r + end.r) / 2.);
+            assert_eq!(middle.g, (start.g + end.g) / 2.);
+            assert_eq!(middle.b, (start.b + end.b) / 2.);
+            assert_eq!(middle.a, 1.);
+        }
+        assert_eq!(mid.grain, [(1., 0.325), (2., 0.5)]);
+    }
 
     #[test]
     fn the_dial_stays_between_0_and_100() {

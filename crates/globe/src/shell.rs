@@ -470,6 +470,13 @@ impl Shell {
         if self.spaces.len() < 2 && space.page != Page::Graph {
             return;
         }
+        if space.page == Page::Chat
+            && space.panes(cx).len() > 1
+            && space.pane_scroll.max_offset().x > px(0.)
+            && space.pane_scroll.bounds().contains(&e.position)
+        {
+            return;
+        }
         let now = cx.background_executor().now();
         let over_globe = space.page == Page::Graph && space.graph.read(cx).contains(e.position);
         match self.swipe.feed(e, now, over_globe) {

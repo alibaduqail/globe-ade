@@ -180,9 +180,9 @@ impl Shell {
             space.selected = next;
             space.project.last_thread = Some(space.threads[next].read(cx).id().to_owned());
             space.reveal_selected(cx);
-            if index == self.active && space.page == Page::Chat {
-                self.focus_page(window, cx);
-            }
+        }
+        if index == self.active && space.page == Page::Chat {
+            self.focus_page(window, cx);
         }
         self.save();
     }

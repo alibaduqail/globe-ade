@@ -124,7 +124,9 @@ impl Shell {
         let Some(commands) = self.commands.take() else {
             return;
         };
-        if let Some(focus) = commands.previous {
+        // Loading saved threads can replace the chat that had focus.
+        let present = self.spaces[self.active].threads.contains(&commands.chat);
+        if let Some(focus) = commands.previous.filter(|_| present) {
             focus.focus(w, cx);
         } else {
             self.focus_page(w, cx);

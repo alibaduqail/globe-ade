@@ -120,9 +120,23 @@ struct Slide {
     offset: f32,
 }
 
+impl Slide {
+    fn offset_at(&self, now: Instant) -> Option<f32> {
+        let progress = now.saturating_duration_since(self.start).as_secs_f32() / 0.24;
+        (progress < 1.).then(|| self.offset * (1. - progress).powi(3))
+    }
+}
+
+struct SlideFrame {
+    active_x: f32,
+    other: Option<(usize, f32)>,
+    palette: theme::Palette,
+}
+
 pub struct Shell {
     spaces: Vec<Space>,
     active: usize,
+    switcher_start: usize,
     icon: Icon,
     sidebar_width: Pixels,
     sidebar_collapsed: bool,
@@ -180,6 +194,7 @@ impl Shell {
         let mut this = Self {
             spaces: Vec::new(),
             active: settings.active,
+            switcher_start: 0,
             icon: settings.icon,
             sidebar_width: settings.sidebar_width,
             sidebar_collapsed: settings.sidebar_collapsed,
@@ -328,10 +343,7 @@ impl Shell {
     }
 
     fn can_slide(&self, cx: &App) -> bool {
-        !self.sidebar_collapsed
-            && self.panel.is_none()
-            && self.sidebar_drag_offset.is_none()
-            && !reduce_motion(cx)
+        self.panel.is_none() && self.sidebar_drag_offset.is_none() && !reduce_motion(cx)
     }
 
     fn switch(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -506,7 +518,7 @@ impl Shell {
                     .slide
                     .as_ref()
                     .filter(|s| s.direction == -(direction as f32))
-                    .map(|s| s.offset)
+                    .and_then(|s| s.offset_at(now))
                     .unwrap_or(0.);
                 if let Some(index) = self
                     .active
@@ -709,47 +721,56 @@ impl Shell {
             .left(px(x))
             .size_full()
             .overflow_hidden()
-            .when(index != self.active, |panel| {
-                panel.child(self.spaces[index].project.theme.backdrop(&self.grain, None))
-            })
             .child(self.sidebar(index, sidebar, cx))
+    }
+
+    fn slide_frame(&mut self, width: Pixels, window: &mut Window, cx: &App) -> SlideFrame {
+        let palette = self.spaces[self.active].project.theme.palette();
+        if let Some(slide) = &self.slide
+            && !reduce_motion(cx)
+            && let Some(x) = slide.offset_at(cx.background_executor().now())
+        {
+            let width = f32::from(width);
+            let other = self.spaces[slide.from].project.theme.palette();
+            window.request_animation_frame();
+            return SlideFrame {
+                active_x: x,
+                other: Some((slide.from, x - slide.direction * width)),
+                palette: palette.blend(other, x.abs() / width),
+            };
+        }
+        self.slide = None;
+        SlideFrame {
+            active_x: 0.,
+            other: None,
+            palette,
+        }
     }
 
     fn sidebar_rail(
         &mut self,
         sidebar: Size<Pixels>,
-        window: &mut Window,
+        frame: &SlideFrame,
         cx: &mut Context<Self>,
     ) -> Div {
-        let width = sidebar.width;
-        let mut rail = div()
+        let panels = div()
             .relative()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .when_some(frame.other, |s, (index, x)| {
+                s.child(self.space_sidebar(index, x, sidebar, cx))
+            })
+            .child(self.space_sidebar(self.active, frame.active_x, sidebar, cx));
+        div()
             .h_full()
-            .w(width)
+            .w(sidebar.width)
             .flex_shrink_0()
-            .overflow_hidden();
-        let mut x = 0.;
-        if let Some(slide) = &self.slide {
-            let progress = cx
-                .background_executor()
-                .now()
-                .saturating_duration_since(slide.start)
-                .as_secs_f32()
-                / 0.24;
-            if progress < 1. && !reduce_motion(cx) {
-                x = slide.offset * (1. - progress).powi(3);
-                rail = rail.child(self.space_sidebar(
-                    slide.from,
-                    x - slide.direction * f32::from(width),
-                    sidebar,
-                    cx,
-                ));
-                window.request_animation_frame();
-            } else {
-                self.slide = None;
-            }
-        }
-        rail.child(self.space_sidebar(self.active, x, sidebar, cx))
+            .flex()
+            .flex_col()
+            .pb(px(10.))
+            .child(panels)
+            .child(self.switcher(sidebar.width, cx))
     }
 }
 
@@ -832,6 +853,7 @@ impl Render for Shell {
             this.open_settings(w, cx)
         }));
         if let Some(panel) = self.panel {
+            let ink = self.spaces[self.active].project.theme.palette().ink;
             return root
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                     if event.keystroke.key == "escape" {
@@ -844,7 +866,7 @@ impl Render for Shell {
                     }
                 }))
                 .child(self.settings_view(panel, viewport, width, cx))
-                .child(self.title_bar(width, cx))
+                .child(self.title_bar(width, ink, cx))
                 .child(self.sidebar_handle(width, cx));
         }
         root = root.capture_action(cx.listener(|this, _: &OpenCommands, w, cx| {
@@ -918,37 +940,33 @@ impl Render for Shell {
             .size_full(),
         );
         let left = if collapsed { CARD_INSET } else { width };
-        root.child(
-            self.spaces[self.active]
-                .project
-                .theme
-                .backdrop(&self.grain, Some(left)),
-        )
-        .child(
-            div()
-                .relative()
-                .size_full()
-                .flex()
-                .when(!collapsed, |s| {
-                    s.child(self.sidebar_rail(size(width, viewport.height), window, cx))
-                })
-                .child(
-                    div()
-                        .id(("space-content", self.active))
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .py(CARD_INSET)
-                        .pr(CARD_INSET)
-                        .when(collapsed, |s| s.pl(CARD_INSET).pt(SIDEBAR_TOP))
-                        .child(self.content(self.active, cx)),
-                ),
-        )
-        .child(self.title_bar(width, cx))
-        .when(!collapsed && self.slide.is_none(), |s| {
-            s.child(self.sidebar_handle(width, cx))
-        })
-        .children(self.command_overlay(cx))
+        let frame = self.slide_frame(width, window, cx);
+        root.child(frame.palette.backdrop(&self.grain, Some(left)))
+            .child(
+                div()
+                    .relative()
+                    .size_full()
+                    .flex()
+                    .when(!collapsed, |s| {
+                        s.child(self.sidebar_rail(size(width, viewport.height), &frame, cx))
+                    })
+                    .child(
+                        div()
+                            .id(("space-content", self.active))
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .py(CARD_INSET)
+                            .pr(CARD_INSET)
+                            .when(collapsed, |s| s.pl(CARD_INSET).pt(SIDEBAR_TOP))
+                            .child(self.content(self.active, cx)),
+                    ),
+            )
+            .child(self.title_bar(width, frame.palette.ink, cx))
+            .when(!collapsed && self.slide.is_none(), |s| {
+                s.child(self.sidebar_handle(width, cx))
+            })
+            .children(self.command_overlay(cx))
     }
 }
 

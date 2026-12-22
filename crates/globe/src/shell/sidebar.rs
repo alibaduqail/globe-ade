@@ -7,11 +7,7 @@ const PRIMARY_KEY: &str = "Ctrl+";
 const PRIMARY_KEY: &str = "⌘";
 
 impl Shell {
-    pub(super) fn title_bar(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
-        let theme = self.spaces[self.active].project.theme;
-        let ink = rgb(theme.top.colors().1)
-            .blend(rgb(theme.bottom.colors().1).opacity(0.2))
-            .blend(rgba(0xffffff40));
+    pub(super) fn title_bar(&self, width: Pixels, ink: Rgba, cx: &mut Context<Self>) -> Div {
         let brand = div()
             .debug_selector(|| "globe-brand".into())
             .flex()
@@ -195,11 +191,13 @@ impl Shell {
             )
     }
 
-    fn switcher(&self, index: usize, width: Pixels, cx: &mut Context<Self>) -> Div {
+    pub(super) fn switcher(&mut self, width: Pixels, cx: &mut Context<Self>) -> Div {
+        let index = self.active;
         let capacity = (f32::from(width - px(28.) - px(48.)) / 34.) as usize;
-        let start = index
-            .saturating_sub(capacity / 2)
-            .min(self.spaces.len().saturating_sub(capacity));
+        self.switcher_start = self.switcher_start.clamp(
+            (index + 1).saturating_sub(capacity),
+            index.min(self.spaces.len().saturating_sub(capacity)),
+        );
         let arrow = |id: &'static str, label, glyph: &'static str, target: Option<usize>| {
             div()
                 .id(id)
@@ -223,10 +221,11 @@ impl Shell {
             .spaces
             .iter()
             .enumerate()
-            .skip(start)
+            .skip(self.switcher_start)
             .take(capacity)
             .map(|(i, space)| {
                 let selected = index == i;
+                let symbol = space.project.symbol();
                 let mut tip = space.project.name();
                 let mut status = None;
                 for chat in &space.threads {
@@ -263,19 +262,18 @@ impl Shell {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(11.))
+                    .rounded(px(9.))
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgba(0xffffff24)))
-                    .child(
-                        div()
-                            .size(px(30.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(10.))
-                            .when(selected, |s| s.border_2().border_color(white()))
-                            .child(space.project.emblem(if selected { 22. } else { 20. })),
-                    )
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(if symbol.chars().count() == 1 {
+                        17.
+                    } else {
+                        13.
+                    }))
+                    .text_color(rgba(0xffffffc9))
+                    .when(selected, |s| s.bg(rgba(0xffffff26)).text_color(white()))
+                    .hover(|s| s.bg(rgba(0xffffff32)).text_color(white()))
+                    .child(symbol)
                     .when_some(status, |s, (_, color)| {
                         s.child(
                             div()
@@ -300,6 +298,7 @@ impl Shell {
             });
         div()
             .h(px(42.))
+            .px(px(14.))
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -339,7 +338,6 @@ impl Shell {
             .flex_col()
             .px(px(14.))
             .pt(super::SIDEBAR_TOP)
-            .pb(px(10.))
             .text_size(px(14.))
             .child(
                 div()
@@ -603,7 +601,6 @@ impl Shell {
                         )
                     }),
             )
-            .child(self.switcher(index, size.width, cx))
     }
 }
 fn label(name: &'static str) -> Div {

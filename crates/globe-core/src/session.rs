@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::Arc;
 
 /// The number globe gives an event when it applies it. Strictly increasing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -43,7 +44,7 @@ string_id! {
 
 /// Names one block of a reply. Opaque: the decoder assigns it, unique within
 /// one process.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct BlockId(u64);
 
 impl BlockId {
@@ -225,7 +226,9 @@ pub struct Turn {
     /// What the user sent. `None` for a turn the agent started unprompted.
     pub prompt: Option<String>,
     pub state: TurnState,
-    pub items: Vec<Item>,
+    /// Shared, so a delta that follows a snapshot copies only the block it extends.
+    #[serde(with = "shared")]
+    pub items: Vec<Arc<Item>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -314,12 +317,122 @@ pub struct Diagnostics {
     pub unmatched: u64,
 }
 
+/// Reads and writes a shared list as a plain one.
+mod shared {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::sync::Arc;
+
+    pub fn serialize<T: Serialize, S: Serializer>(
+        list: &[Arc<T>],
+        out: S,
+    ) -> Result<S::Ok, S::Error> {
+        out.collect_seq(list.iter().map(|value| &**value))
+    }
+
+    pub fn deserialize<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+        data: D,
+    ) -> Result<Vec<Arc<T>>, D::Error> {
+        let list = Vec::<T>::deserialize(data)?;
+        Ok(list.into_iter().map(Arc::new).collect())
+    }
+}
+
+/// The turns, shared with every snapshot of the session. A change copies a
+/// turn or block only while a snapshot still holds it.
+#[derive(Debug, Clone, Default)]
+struct Turns {
+    list: Vec<Arc<Turn>>,
+    /// Every turn before this index has finished, and a finished turn stays so.
+    first_open: usize,
+    /// The largest block id in any turn. The decoders hand ids out in rising
+    /// order, so this tells a new block without a search.
+    last_block: Option<BlockId>,
+}
+
+impl Serialize for Turns {
+    fn serialize<S: serde::Serializer>(&self, out: S) -> Result<S::Ok, S::Error> {
+        shared::serialize(&self.list, out)
+    }
+}
+
+impl<'de> Deserialize<'de> for Turns {
+    fn deserialize<D: serde::Deserializer<'de>>(data: D) -> Result<Self, D::Error> {
+        let list: Vec<Arc<Turn>> = shared::deserialize(data)?;
+        let blocks = list.iter().flat_map(|turn| &turn.items);
+        let last_block = blocks.map(|item| item.block).max();
+        let mut turns = Self {
+            list,
+            first_open: 0,
+            last_block,
+        };
+        turns.skip_finished();
+        Ok(turns)
+    }
+}
+
+impl Turns {
+    fn turn_mut(&mut self, index: usize) -> &mut Turn {
+        Arc::make_mut(&mut self.list[index])
+    }
+
+    fn push(&mut self, prompt: Option<String>) {
+        self.list.push(Arc::new(Turn {
+            prompt,
+            state: TurnState::Queued,
+            items: Vec::new(),
+        }));
+    }
+
+    /// The first turn in this state. Not for finished turns.
+    fn open_position(&self, wanted: impl Fn(&TurnState) -> bool) -> Option<usize> {
+        let mut open = self.list[self.first_open..].iter();
+        Some(self.first_open + open.position(|t| wanted(&t.state))?)
+    }
+
+    fn skip_finished(&mut self) {
+        let open = self.list[self.first_open..]
+            .iter()
+            .position(|t| !matches!(t.state, TurnState::Finished(_)));
+        self.first_open = open.map_or(self.list.len(), |i| self.first_open + i);
+    }
+
+    fn finish(&mut self, index: usize, outcome: Outcome) {
+        let turn = self.turn_mut(index);
+        turn.state = TurnState::Finished(outcome);
+        for item in &mut turn.items {
+            if item.state == BlockState::Streaming {
+                Arc::make_mut(item).state = BlockState::Aborted;
+            }
+        }
+        self.skip_finished();
+    }
+
+    fn position(&self, block: BlockId) -> Option<(usize, usize)> {
+        if self.last_block.is_none_or(|last| block > last) {
+            return None;
+        }
+        self.find(|item| item.block == block)
+    }
+
+    /// The newest item that matches.
+    fn find(&self, wanted: impl Fn(&Item) -> bool) -> Option<(usize, usize)> {
+        self.list.iter().enumerate().rev().find_map(|(t, turn)| {
+            let item = turn.items.iter().rposition(|item| wanted(item))?;
+            Some((t, item))
+        })
+    }
+
+    fn item_mut(&mut self, (turn, item): (usize, usize)) -> &mut Item {
+        Arc::make_mut(&mut self.turn_mut(turn).items[item])
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Session {
     next_seq: u64,
     info: Option<SessionInfo>,
     process: Process,
-    turns: Vec<Turn>,
+    turns: Turns,
     // Requests can only be answered during the turn that opened them.
     #[serde(skip)]
     requests: Vec<Request>,
@@ -340,16 +453,14 @@ impl Session {
             RequestExpiry::None => {}
         }
         match event {
-            Event::Sent(Command::Prompt(text)) => self.turns.push(Turn {
-                prompt: Some(text),
-                state: TurnState::Queued,
-                items: Vec::new(),
-            }),
+            Event::Sent(Command::Prompt(text)) => self.turns.push(Some(text)),
             Event::Sent(Command::Answer { .. }) | Event::RequestWithdrawn { .. } => {}
             Event::Sent(Command::Interrupt) => {
                 if let Some(TurnState::Running {
                     interrupt_requested,
-                }) = self.running_index().map(|i| &mut self.turns[i].state)
+                }) = self
+                    .running_index()
+                    .map(|i| &mut self.turns.turn_mut(i).state)
                 {
                     *interrupt_requested = true;
                 }
@@ -386,17 +497,15 @@ impl Session {
             Event::TurnFinished { outcome } => {
                 let index = self.running_index().or_else(|| self.oldest_queued());
                 match index {
-                    Some(i) => finish(&mut self.turns[i], outcome),
+                    Some(i) => self.turns.finish(i, outcome),
                     None => self.diagnostics.unmatched += 1,
                 }
             }
             Event::ProcessStarted => self.process = Process::Running,
             Event::ProcessExited { code } => {
                 self.process = Process::Exited { code };
-                for turn in &mut self.turns {
-                    if !matches!(turn.state, TurnState::Finished(_)) {
-                        finish(turn, Outcome::Abandoned);
-                    }
+                while self.turns.first_open < self.turns.list.len() {
+                    self.turns.finish(self.turns.first_open, Outcome::Abandoned);
                 }
             }
             Event::Unrecognized { .. } => self.diagnostics.unrecognized += 1,
@@ -430,16 +539,11 @@ impl Session {
     }
 
     pub(crate) fn next_block_number(&self) -> u64 {
-        self.turns
-            .iter()
-            .flat_map(|turn| &turn.items)
-            .map(|item| item.block.next_number())
-            .max()
-            .unwrap_or(0)
+        self.turns.last_block.map_or(0, BlockId::next_number)
     }
 
-    pub fn turns(&self) -> &[Turn] {
-        &self.turns
+    pub fn turns(&self) -> &[Arc<Turn>] {
+        &self.turns.list
     }
 
     /// Open requests, oldest first.
@@ -461,11 +565,11 @@ impl Session {
         if matches!(self.process, Process::Exited { .. }) {
             return Status::Exited;
         }
-        let running = self.turns.iter().find_map(|t| match t.state {
-            TurnState::Running {
-                interrupt_requested,
-            } => Some(interrupt_requested),
-            _ => None,
+        let running = self.running_index().map(|i| {
+            self.turns.list[i].state
+                == TurnState::Running {
+                    interrupt_requested: true,
+                }
         });
         match running {
             // Once the user has interrupted, nothing is waiting on them.
@@ -479,12 +583,12 @@ impl Session {
 
     fn running_index(&self) -> Option<usize> {
         self.turns
-            .iter()
-            .position(|t| matches!(t.state, TurnState::Running { .. }))
+            .open_position(|state| matches!(state, TurnState::Running { .. }))
     }
 
     fn oldest_queued(&self) -> Option<usize> {
-        self.turns.iter().position(|t| t.state == TurnState::Queued)
+        self.turns
+            .open_position(|state| *state == TurnState::Queued)
     }
 
     /// The running turn. With none running, starts the oldest queued turn, or
@@ -493,21 +597,22 @@ impl Session {
         let index = match self.running_index().or_else(|| self.oldest_queued()) {
             Some(i) => i,
             None => {
-                self.turns.push(Turn {
-                    prompt: None,
-                    state: TurnState::Queued,
-                    items: Vec::new(),
-                });
-                self.turns.len() - 1
+                self.turns.push(None);
+                self.turns.list.len() - 1
             }
         };
-        let turn = &mut self.turns[index];
+        let turn = self.turns.turn_mut(index);
         if turn.state == TurnState::Queued {
             turn.state = TurnState::Running {
                 interrupt_requested: false,
             };
         }
         turn
+    }
+
+    fn push_item(&mut self, item: Item) {
+        self.turns.last_block = self.turns.last_block.max(Some(item.block));
+        self.current_turn().items.push(Arc::new(item));
     }
 
     fn close_request(&mut self, id: &RequestId) {
@@ -520,7 +625,7 @@ impl Session {
     }
 
     fn block_started(&mut self, block: BlockId, kind: BlockKind) {
-        if find_item(&mut self.turns, block).is_some() {
+        if self.turns.position(block).is_some() {
             self.diagnostics.discrepancies += 1;
             return;
         }
@@ -534,7 +639,7 @@ impl Session {
                 result: None,
             }),
         };
-        self.current_turn().items.push(Item {
+        self.push_item(Item {
             block,
             state: BlockState::Streaming,
             content,
@@ -542,10 +647,11 @@ impl Session {
     }
 
     fn block_delta(&mut self, block: BlockId, text: &str) {
-        let Some(item) = find_item(&mut self.turns, block) else {
+        let Some(at) = self.turns.position(block) else {
             self.diagnostics.unmatched += 1;
             return;
         };
+        let item = self.turns.item_mut(at);
         match (item.state, &mut item.content) {
             (
                 BlockState::Streaming,
@@ -566,15 +672,16 @@ impl Session {
         } else {
             BlockState::Completed
         };
-        let Some(item) = find_item(&mut self.turns, block) else {
+        let Some(at) = self.turns.position(block) else {
             let content = settle(content, None);
-            self.current_turn().items.push(Item {
+            self.push_item(Item {
                 block,
                 state,
                 content,
             });
             return;
         };
+        let item = self.turns.item_mut(at);
         if item.state != BlockState::Streaming || !streamed_matches(&item.content, &content) {
             self.diagnostics.discrepancies += 1;
         }
@@ -589,33 +696,10 @@ impl Session {
     fn tool_finished(&mut self, call: &ToolCallId, result: ToolResult) {
         let found = self
             .turns
-            .iter_mut()
-            .rev()
-            .flat_map(|t| t.items.iter_mut().rev())
-            .find_map(|item| match &mut item.content {
-                ItemContent::ToolCall(c) if c.call == *call => Some(c),
-                _ => None,
-            });
-        match found {
-            Some(c) => c.result = Some(result),
-            None => self.diagnostics.unmatched += 1,
-        }
-    }
-}
-
-fn find_item(turns: &mut [Turn], block: BlockId) -> Option<&mut Item> {
-    turns
-        .iter_mut()
-        .rev()
-        .flat_map(|t| t.items.iter_mut().rev())
-        .find(|item| item.block == block)
-}
-
-fn finish(turn: &mut Turn, outcome: Outcome) {
-    turn.state = TurnState::Finished(outcome);
-    for item in &mut turn.items {
-        if item.state == BlockState::Streaming {
-            item.state = BlockState::Aborted;
+            .find(|item| matches!(&item.content, ItemContent::ToolCall(c) if c.call == *call));
+        match found.map(|at| &mut self.turns.item_mut(at).content) {
+            Some(ItemContent::ToolCall(c)) => c.result = Some(result),
+            _ => self.diagnostics.unmatched += 1,
         }
     }
 }

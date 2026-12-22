@@ -172,7 +172,8 @@ fn snapshot(directory: &Path, record: &Record) -> io::Result<NamedTempFile> {
     // Only replace the previous snapshot once the new one is fully written.
     let mut temp = NamedTempFile::new_in(directory)?;
     {
-        let mut writer = BufWriter::new(&mut temp);
+        // With the default 8 KiB, most of a large save goes to write calls.
+        let mut writer = BufWriter::with_capacity(256 << 10, &mut temp);
         serde_json::to_writer(&mut writer, record)?;
         writer.flush()?;
     }

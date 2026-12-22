@@ -785,6 +785,7 @@ impl Render for Graph {
 
 /// Measures the scan and the layout on a private copy of `root`'s listed files.
 #[cfg(test)]
+#[allow(clippy::type_complexity)]
 pub(crate) fn perf(root: &Path, sample: &mut dyn FnMut(&str, usize, &mut dyn FnMut())) {
     use std::fs;
     let copy = tempfile::tempdir().unwrap();

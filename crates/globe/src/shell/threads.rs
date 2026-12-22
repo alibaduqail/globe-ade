@@ -5,6 +5,8 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 
+const ROW_GAP: Pixels = px(3.);
+
 impl Shell {
     pub(super) fn chat(
         &self,
@@ -18,6 +20,17 @@ impl Shell {
         cx.subscribe(&chat, |shell, _, _: &Changed, cx| {
             shell.watch_selected(cx);
             cx.notify();
+        })
+        .detach();
+        // A streaming reply notifies the chat all the time. The sidebar only
+        // draws again for what it shows.
+        let mut shown = None;
+        cx.observe(&chat, move |_, chat, cx| {
+            let summary = Some(chat.read(cx).summary());
+            if shown != summary {
+                shown = summary;
+                cx.notify();
+            }
         })
         .detach();
         chat
@@ -89,7 +102,12 @@ impl Shell {
         .detach();
     }
 
-    fn select_thread(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn select_thread(
+        &mut self,
+        id: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let space = &mut self.spaces[self.active];
         let Some(index) = space.threads.iter().position(|t| t.entity_id() == id) else {
             return;
@@ -121,7 +139,7 @@ impl Shell {
 
     pub(super) fn thread_list(&self, index: usize, cx: &mut Context<Self>) -> Div {
         let space = &self.spaces[index];
-        let mut list = div().flex().flex_col().gap(px(3.)).pb(px(10.));
+        let mut list = div().flex().flex_col().gap(ROW_GAP).pb(px(10.));
         let archived = space
             .threads
             .iter()
@@ -179,56 +197,119 @@ impl Shell {
                     break;
                 }
             }
-            for (i, thread) in space.threads.iter().enumerate() {
-                let id = thread.entity_id();
-                let chat = thread.read(cx);
-                if chat.archived() != hidden || (!hidden && chat.pinned() != pinned) {
-                    continue;
-                }
-                let (label, color) = chat.badge();
-                let branch = chat.branch_name().map(str::to_owned);
-                list = list.child(
-                    div()
-                        .id(("thread", id))
-                        .debug_selector(move || format!("thread-{i}"))
-                        .h(px(if branch.is_some() { 49. } else { 35. }))
-                        .px(px(10.))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .rounded(px(9.))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgba(0xffffff19)))
-                        .when(space.page == Page::Chat && space.selected == i, |s| {
-                            s.bg(rgba(0xffffff26))
-                        })
-                        .child(div().size(px(7.)).rounded_full().bg(rgb(color)))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .child(div().truncate().child(chat.title().to_owned()))
-                                .when_some(branch, |s, branch| {
-                                    s.child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(11.))
-                                            .text_color(rgba(0xffffffaa))
-                                            .child(branch),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(rgba(0xffffffcb))
-                                .child(label),
-                        )
-                        .on_click(cx.listener(move |this, _, w, cx| this.select_thread(id, w, cx))),
-                );
+            let rows: Vec<_> = space
+                .threads
+                .iter()
+                .enumerate()
+                .filter_map(|(i, thread)| {
+                    let chat = thread.read(cx);
+                    let listed = chat.archived() == hidden && (hidden || chat.pinned() == pinned);
+                    let height = px(if chat.branch_name().is_some() {
+                        49.
+                    } else {
+                        35.
+                    });
+                    listed.then(|| (i, thread.clone(), height))
+                })
+                .collect();
+            if !rows.is_empty() {
+                list = list.child(self.thread_rows(index, rows, cx));
             }
         }
         list
+    }
+
+    /// Leaves room for every row, and builds the ones in view.
+    fn thread_rows(
+        &self,
+        index: usize,
+        rows: Vec<(usize, Entity<Chat>, Pixels)>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let shell = cx.entity();
+        let total = rows.iter().fold(-ROW_GAP, |sum, row| sum + row.2 + ROW_GAP);
+        canvas(
+            move |bounds, window, cx| {
+                let view = window.content_mask().bounds;
+                let mut top = bounds.top();
+                let mut drawn = Vec::new();
+                for (i, thread, height) in rows {
+                    let origin = point(bounds.left(), top);
+                    top += height + ROW_GAP;
+                    if origin.y + height <= view.top() || origin.y >= view.bottom() {
+                        continue;
+                    }
+                    let mut row = shell
+                        .update(cx, |shell, cx| {
+                            shell.thread_row(index, i, &thread, height, cx)
+                        })
+                        .into_any_element();
+                    let room = size(bounds.size.width, height).map(AvailableSpace::Definite);
+                    row.prepaint_as_root(origin, room, window, cx);
+                    drawn.push(row);
+                }
+                drawn
+            },
+            |_, drawn, window, cx| {
+                for mut row in drawn {
+                    row.paint(window, cx);
+                }
+            },
+        )
+        .w_full()
+        .h(total)
+    }
+
+    fn thread_row(
+        &self,
+        index: usize,
+        i: usize,
+        thread: &Entity<Chat>,
+        height: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let space = &self.spaces[index];
+        let id = thread.entity_id();
+        let chat = thread.read(cx);
+        let (label, color) = chat.badge();
+        div()
+            .id(("thread", id))
+            .debug_selector(move || format!("thread-{i}"))
+            .w_full()
+            .h(height)
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .rounded(px(9.))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgba(0xffffff19)))
+            .when(space.page == Page::Chat && space.selected == i, |s| {
+                s.bg(rgba(0xffffff26))
+            })
+            .child(div().size(px(7.)).rounded_full().bg(rgb(color)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(div().truncate().child(chat.title().to_owned()))
+                    .when_some(chat.branch_name().map(str::to_owned), |s, branch| {
+                        s.child(
+                            div()
+                                .truncate()
+                                .text_size(px(11.))
+                                .text_color(rgba(0xffffffaa))
+                                .child(branch),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgba(0xffffffcb))
+                    .child(label),
+            )
+            .on_click(cx.listener(move |this, _, w, cx| this.select_thread(id, w, cx)))
     }
 }

@@ -6,11 +6,15 @@
 use ignore::WalkBuilder;
 use regex::{Captures, Regex};
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs::{self, File},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    ffi::OsStr,
+    fs::{self, File, Metadata},
     io::{self, Read as _},
+    mem,
+    os::unix::fs::MetadataExt as _,
     path::{Component, Path, PathBuf},
     sync::LazyLock,
+    time::{Duration, SystemTime},
 };
 
 /// The most files a snapshot lists.
@@ -30,18 +34,114 @@ pub(crate) struct Snapshot {
     pub limited: bool,
 }
 
-/// Lists the files under `root` and links the ones that reference each other.
+/// What each file references, and the state of the file it was read from.
+type Sources = HashMap<PathBuf, (Option<Stamp>, Source)>;
+
+/// A project folder, and what earlier scans found written in its files.
 ///
-/// Files that cannot be read are listed without links. Only an unreadable `root` is an error.
+/// Only the text of a file is remembered. Every scan lists the folder and resolves the references
+/// again, because both depend on more than the files that changed.
+pub(crate) struct Index {
+    root: PathBuf,
+    sources: Sources,
+}
+
+impl Index {
+    pub(crate) fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            sources: HashMap::new(),
+        }
+    }
+
+    /// Lists the files under the folder and links the ones that reference each other.
+    ///
+    /// Files that cannot be read are listed without links. Only an unreadable folder is an error.
+    pub(crate) fn scan(&mut self) -> io::Result<Snapshot> {
+        fs::read_dir(&self.root)?;
+        let (files, limited) = list(&self.root);
+        let mut known = mem::take(&mut self.sources);
+        for path in &files {
+            if let Some(language) = Language::of(path)
+                && let Some(source) = read(&self.root.join(path), language, known.remove(path))
+            {
+                self.sources.insert(path.clone(), source);
+            }
+        }
+        let links = links(&files, &self.sources);
+        Ok(Snapshot {
+            files,
+            links,
+            limited,
+        })
+    }
+}
+
+/// Scans `root` with nothing remembered.
+#[cfg(test)]
 pub(crate) fn scan(root: &Path) -> io::Result<Snapshot> {
-    fs::read_dir(root)?;
-    let (files, limited) = list(root);
-    let links = links(root, &files);
-    Ok(Snapshot {
-        files,
-        links,
-        limited,
-    })
+    Index::new(root.to_owned()).scan()
+}
+
+/// Identifies one state of a file's contents.
+///
+/// The change time is here because a tool can set the modification time back, but not this one.
+#[derive(PartialEq, Eq)]
+struct Stamp {
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl Stamp {
+    /// Returns nothing if a write after `now` could leave the file with the same stamp.
+    fn settled(file: &Metadata, now: SystemTime) -> Option<Self> {
+        let stamp = Self::of(file);
+        let (seconds, nanos) = stamp.modified.max(stamp.changed);
+        // Some file systems only store whole seconds. The others follow the kernel's clock tick.
+        let tick = if stamp.modified.1 == 0 || stamp.changed.1 == 0 {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_millis(20)
+        };
+        let written = Duration::new(seconds.try_into().ok()?, nanos.try_into().ok()?);
+        let now = now.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+        (written + tick < now).then_some(stamp)
+    }
+
+    fn of(file: &Metadata) -> Self {
+        Self {
+            device: file.dev(),
+            inode: file.ino(),
+            size: file.size(),
+            modified: (file.mtime(), file.mtime_nsec()),
+            changed: (file.ctime(), file.ctime_nsec()),
+        }
+    }
+}
+
+/// Reads the references in a file, unless `known` still describes it.
+fn read(
+    path: &Path,
+    language: Language,
+    known: Option<(Option<Stamp>, Source)>,
+) -> Option<(Option<Stamp>, Source)> {
+    if let Some((Some(stamp), _)) = &known
+        && *stamp == Stamp::of(&fs::metadata(path).ok()?)
+    {
+        return known;
+    }
+    // Take the time and the stamp before the text. A write that lands in between then leaves a
+    // stamp that no longer matches, so the next scan reads the file again.
+    let now = SystemTime::now();
+    let file = File::open(path).ok()?;
+    let stamp = Stamp::settled(&file.metadata().ok()?, now);
+    let mut bytes = Vec::new();
+    file.take(MAX_SOURCE_BYTES).read_to_end(&mut bytes).ok()?;
+    let source = Source::parse(language, &String::from_utf8_lossy(&bytes));
+    Some((stamp, source))
 }
 
 /// Folders that hold dependencies or build output even when no ignore file names them.
@@ -86,15 +186,34 @@ const SECRET_STEMS: &[&str] = &[
     "service-account",
 ];
 
+fn is_skipped(name: &OsStr) -> bool {
+    let name = name.to_string_lossy();
+    name.starts_with('.') || NOISY_FOLDERS.contains(&&*name)
+}
+
+/// Whether a change to `path`, relative to the project folder, can change what a scan returns.
+///
+/// It says yes when it is not sure, such as for a path that an ignore file covers.
+pub(crate) fn affects_scan(path: &Path) -> bool {
+    // Ignore files are hidden, but they decide what the folder around them lists.
+    let place = if path.ends_with(".git/info/exclude") {
+        path.ancestors().nth(3).unwrap_or(path)
+    } else if path.ends_with(".gitignore") || path.ends_with(".ignore") {
+        folder_of(path)
+    } else {
+        path
+    };
+    !place.iter().any(is_skipped)
+}
+
 /// Returns the sorted files to show, and whether any were left out.
 fn list(root: &Path) -> (Vec<PathBuf>, bool) {
     let walk = WalkBuilder::new(root)
         .require_git(false)
         .sort_by_file_name(|a, b| a.cmp(b))
         .filter_entry(|entry| {
-            let name = entry.file_name().to_string_lossy();
             // An ignore file can re-include a hidden file, such as with `!.env`.
-            entry.depth() == 0 || !(name.starts_with('.') || NOISY_FOLDERS.contains(&&*name))
+            entry.depth() == 0 || !is_skipped(entry.file_name())
         })
         .build();
     let mut files = Vec::new();
@@ -254,42 +373,210 @@ static RUST_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
 static RUST_USE_PART: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"//[^\n]*|/\*[\s\S]*?\*/|\bas\s+\w+|\w+|[{},*]"));
 
-fn links(root: &Path, files: &[PathBuf]) -> Vec<(usize, usize)> {
+/// What is written in a file about other files, before it is known which of them exist.
+enum Source {
+    Rust(BTreeSet<RustReference>),
+    Python(Vec<PythonImport>),
+    /// Paths in any other language.
+    Paths(Vec<String>),
+    Manifest {
+        paths: Vec<String>,
+        /// The name the package's library is imported under, and where its root file is.
+        library: Option<(String, String)>,
+        members: Option<Members>,
+    },
+}
+
+/// `scope` holds the inline modules around the reference, from the outside in.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum RustReference {
+    File(String),
+    Child {
+        scope: Vec<String>,
+        name: String,
+    },
+    Path {
+        scope: Vec<String>,
+        names: Vec<String>,
+    },
+}
+
+struct PythonImport {
+    dots: usize,
+    module: String,
+    /// The name in `from module import name`.
+    name: Option<String>,
+}
+
+/// The manifests that a workspace includes, matched relative to its own folder.
+struct Members {
+    included: Regex,
+    excluded: Option<Regex>,
+}
+
+impl Source {
+    fn parse(language: Language, text: &str) -> Self {
+        // Every script pattern that starts with one of these is a comment or a string.
+        let script_noise = ['/', '`', '"', '\''];
+        match language {
+            Language::Rust => Self::Rust(rust_references(text)),
+            Language::Python => Self::Python(python_imports(text)),
+            Language::Script => Self::Paths(paths(&SCRIPT_REFERENCE, &script_noise, text)),
+            Language::Style => Self::Paths(paths(&STYLE_REFERENCE, &[], text)),
+            Language::Html => Self::Paths(paths(&HTML_REFERENCE, &[], text)),
+            Language::Markdown => Self::Paths(paths(&MARKDOWN_REFERENCE, &[], text)),
+            Language::Manifest => Self::Manifest {
+                paths: paths(&MANIFEST_REFERENCE, &[], text),
+                library: library(text),
+                members: workspace_members(text),
+            },
+        }
+    }
+}
+
+/// Finds the tokens that do not start with one of `noise`, with their captures.
+///
+/// Captures cost several times more than finding a token, and most tokens are noise. A token cut
+/// out of the text matches the same way, because no pattern looks past the end of its match.
+fn tokens<'t>(
+    pattern: &'static Regex,
+    noise: &[char],
+    text: &'t str,
+) -> impl Iterator<Item = Captures<'t>> {
+    pattern
+        .find_iter(text)
+        .filter(move |token| !token.as_str().starts_with(noise))
+        .filter_map(|token| pattern.captures(token.as_str()))
+}
+
+/// Collects every path that `references` captures in `text`.
+fn paths(references: &'static Regex, noise: &[char], text: &str) -> Vec<String> {
+    tokens(references, noise, text)
+        .filter_map(|captures| captures.iter().skip(1).flatten().next())
+        .map(|reference| reference.as_str().to_owned())
+        .collect()
+}
+
+fn workspace_members(text: &str) -> Option<Members> {
+    let text = MANIFEST_COMMENT.replace_all(text, "");
+    let matcher = |key: &str| {
+        let list = MANIFEST_WORKSPACE
+            .captures_iter(&text)
+            .find(|list| &list[1] == key)?;
+        let globs: Vec<_> = list[2]
+            .split(',')
+            .map(|glob| glob.trim().trim_matches(['"', '\'', '/']))
+            .filter(|glob| !glob.is_empty())
+            .map(|glob| regex::escape(glob).replace(r"\*", "[^/]*"))
+            .collect();
+        Regex::new(&format!("^(?:{})/Cargo.toml$", globs.join("|"))).ok()
+    };
+    Some(Members {
+        included: matcher("members")?,
+        excluded: matcher("exclude"),
+    })
+}
+
+fn python_imports(text: &str) -> Vec<PythonImport> {
+    let mut imports = Vec::new();
+    let text = PYTHON_NOISE.replace_all(text, "");
+    for import in PYTHON_IMPORT.captures_iter(&text) {
+        if let Some(modules) = import.name("modules") {
+            imports.extend(imported_names(modules.as_str()).map(|module| PythonImport {
+                dots: 0,
+                module: module.to_owned(),
+                name: None,
+            }));
+            continue;
+        }
+        imports.extend(imported_names(&import["names"]).map(|name| PythonImport {
+            dots: import["dots"].len(),
+            module: import["module"].to_owned(),
+            name: Some(name.to_owned()),
+        }));
+    }
+    imports
+}
+
+fn rust_references(text: &str) -> BTreeSet<RustReference> {
+    let owned = |names: &[&str]| names.iter().map(|&name| name.to_owned()).collect();
+    let mut references = BTreeSet::new();
+    let mut scope: Vec<&str> = Vec::new();
+    // How many inline modules surround each brace that is still open.
+    let mut outer = Vec::new();
+    for token in RUST_TOKEN.find_iter(text) {
+        let token = token.as_str();
+        match token {
+            "{" => outer.push(scope.len()),
+            "}" => scope.truncate(outer.pop().unwrap_or(scope.len())),
+            _ => {}
+        }
+        if token.starts_with(['/', '"', '\'', '{', '}'])
+            || token.starts_with("r#")
+            || token.starts_with("r\"")
+        {
+            continue;
+        }
+        let Some(token) = RUST_TOKEN.captures(token) else {
+            continue;
+        };
+        let part = |name| token.name(name).map(|part| part.as_str());
+        if let Some(file) = part("file") {
+            references.insert(RustReference::File(file.to_owned()));
+        } else if let Some(child) = part("child") {
+            references.insert(RustReference::Child {
+                scope: owned(&scope),
+                name: child.to_owned(),
+            });
+        } else if let Some(inline) = part("inline") {
+            outer.push(scope.len());
+            scope.push(inline);
+        } else if let Some(tree) = part("tree") {
+            references.extend(use_paths(tree).iter().map(|path| RustReference::Path {
+                scope: owned(&scope),
+                names: owned(path),
+            }));
+        } else if let Some(path) = part("path") {
+            references.insert(RustReference::Path {
+                scope: owned(&scope),
+                names: path.split("::").map(str::to_owned).collect(),
+            });
+        }
+    }
+    references
+}
+
+fn links(files: &[PathBuf], sources: &Sources) -> Vec<(usize, usize)> {
     let mut project = Project {
         files,
+        places: (files.iter().map(PathBuf::as_path)).zip(0..).collect(),
         crates: BTreeMap::new(),
     };
-    for path in files.iter().filter(|path| path.ends_with("Cargo.toml")) {
-        if let Some(text) = read_source(&root.join(path))
-            && let Some((name, library)) = library(&text)
-            && let Some(library) = project.find(&folder_of(path).join(library), &[""])
+    let sources: Vec<_> = files
+        .iter()
+        .enumerate()
+        .filter_map(|(file, path)| Some((file, &sources.get(path)?.1)))
+        .collect();
+    for &(file, source) in &sources {
+        if let Source::Manifest { library, .. } = source
+            && let Some((name, library)) = library
+            && let Some(library) = project.find(&folder_of(&files[file]).join(library), &[""])
         {
-            project.crates.insert(name, library);
+            project.crates.insert(name.clone(), library);
         }
     }
 
     let mut links = BTreeSet::new();
-    for (file, path) in files.iter().enumerate() {
-        if let Some(language) = Language::of(path)
-            && let Some(text) = read_source(&root.join(path))
-        {
-            let targets = project.targets(file, language, &text);
-            links.extend(targets.into_iter().map(|target| (file, target)));
-        }
+    for (file, source) in sources {
+        let targets = project.targets(file, source);
+        links.extend(targets.into_iter().map(|target| (file, target)));
     }
     links.retain(|(from, to)| from != to);
     links.into_iter().collect()
 }
 
-fn read_source(path: &Path) -> Option<String> {
-    let mut bytes = Vec::new();
-    let file = File::open(path).ok()?;
-    file.take(MAX_SOURCE_BYTES).read_to_end(&mut bytes).ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
-}
-
 /// Reads the name a package's library is imported under, and where its root file is.
-fn library(manifest: &str) -> Option<(String, &str)> {
+fn library(manifest: &str) -> Option<(String, String)> {
     let mut section = "";
     let mut name = None;
     let mut path = "src/lib.rs";
@@ -307,7 +594,7 @@ fn library(manifest: &str) -> Option<(String, &str)> {
             }
         }
     }
-    Some((name?.replace('-', "_"), path))
+    Some((name?.replace('-', "_"), path.to_owned()))
 }
 
 fn folder_of(path: &Path) -> &Path {
@@ -329,23 +616,22 @@ fn follow(folder: &Path, reference: &str) -> Option<PathBuf> {
 
 struct Project<'a> {
     files: &'a [PathBuf],
+    /// Where each path is in `files`.
+    places: HashMap<&'a Path, usize>,
     /// The root file of each local Rust library, by the name code imports it under.
     crates: BTreeMap<String, usize>,
 }
 
 impl Project<'_> {
     /// Returns the files that `file` references. It may repeat files and include `file` itself.
-    fn targets(&self, file: usize, language: Language, text: &str) -> Vec<usize> {
-        match language {
-            Language::Rust => self.rust_targets(file, text),
-            Language::Python => self.python_targets(file, text),
-            Language::Script => self.path_targets(file, language, &SCRIPT_REFERENCE, text),
-            Language::Style => self.path_targets(file, language, &STYLE_REFERENCE, text),
-            Language::Html => self.path_targets(file, language, &HTML_REFERENCE, text),
-            Language::Markdown => self.path_targets(file, language, &MARKDOWN_REFERENCE, text),
-            Language::Manifest => {
-                let mut targets = self.path_targets(file, language, &MANIFEST_REFERENCE, text);
-                targets.extend(self.workspace_members(file, text));
+    fn targets(&self, file: usize, source: &Source) -> Vec<usize> {
+        match source {
+            Source::Rust(references) => self.rust_targets(file, references),
+            Source::Python(imports) => self.python_targets(file, imports),
+            Source::Paths(paths) => self.path_targets(file, paths),
+            Source::Manifest { paths, members, .. } => {
+                let mut targets = self.path_targets(file, paths);
+                targets.extend(members.iter().flat_map(|list| self.members(file, list)));
                 targets
             }
         }
@@ -362,20 +648,17 @@ impl Project<'_> {
                     name.into()
                 }
             };
-            self.files.binary_search(&candidate).ok()
+            self.places.get(candidate.as_path()).copied()
         })
     }
 
-    /// Resolves every path that `references` captures in `text`.
-    fn path_targets(
-        &self,
-        file: usize,
-        language: Language,
-        references: &Regex,
-        text: &str,
-    ) -> Vec<usize> {
+    /// Resolves the paths written in `file`.
+    fn path_targets(&self, file: usize, paths: &[String]) -> Vec<usize> {
+        let Some(language) = Language::of(&self.files[file]) else {
+            return Vec::new();
+        };
         let folder = folder_of(&self.files[file]);
-        let resolve = |reference: &str| {
+        let resolve = |reference: &String| {
             let reference = reference.split(['?', '#']).next()?;
             let path = follow(folder, reference)?;
             let found = self.find(&path, language.suffixes());
@@ -390,37 +673,19 @@ impl Project<'_> {
                 _ => found,
             }
         };
-        let capture = |captures: Captures| {
-            let reference = captures.iter().skip(1).flatten().next()?;
-            resolve(reference.as_str())
-        };
-        references.captures_iter(text).filter_map(capture).collect()
+        paths.iter().filter_map(resolve).collect()
     }
 
-    fn workspace_members(&self, file: usize, text: &str) -> Vec<usize> {
-        let text = MANIFEST_COMMENT.replace_all(text, "");
-        let matcher = |key: &str| {
-            let list = MANIFEST_WORKSPACE
-                .captures_iter(&text)
-                .find(|list| &list[1] == key)?;
-            let globs: Vec<_> = list[2]
-                .split(',')
-                .map(|glob| glob.trim().trim_matches(['"', '\'', '/']))
-                .filter(|glob| !glob.is_empty())
-                .map(|glob| regex::escape(glob).replace(r"\*", "[^/]*"))
-                .collect();
-            Regex::new(&format!("^(?:{})/Cargo.toml$", globs.join("|"))).ok()
-        };
-        let Some(members) = matcher("members") else {
-            return Vec::new();
-        };
-        let excluded = matcher("exclude");
+    fn members(&self, file: usize, list: &Members) -> Vec<usize> {
         let folder = folder_of(&self.files[file]);
         let is_member = |path: &PathBuf| {
             path.strip_prefix(folder).is_ok_and(|path| {
                 let path = path.to_string_lossy();
-                members.is_match(&path)
-                    && !excluded.as_ref().is_some_and(|list| list.is_match(&path))
+                list.included.is_match(&path)
+                    && !list
+                        .excluded
+                        .as_ref()
+                        .is_some_and(|list| list.is_match(&path))
             })
         };
         (0..self.files.len())
@@ -428,7 +693,7 @@ impl Project<'_> {
             .collect()
     }
 
-    fn python_targets(&self, file: usize, text: &str) -> Vec<usize> {
+    fn python_targets(&self, file: usize, imports: &[PythonImport]) -> Vec<usize> {
         let folder = folder_of(&self.files[file]);
         // Absolute imports start where Python would: a folder that is not itself a package.
         let mut roots: Vec<_> = folder
@@ -447,32 +712,24 @@ impl Project<'_> {
             let module = package.join(module.replace('.', "/"));
             self.find(&module, Language::Python.suffixes())
         };
-
-        let mut targets = Vec::new();
-        let text = PYTHON_NOISE.replace_all(text, "");
-        for import in PYTHON_IMPORT.captures_iter(&text) {
-            if let Some(modules) = import.name("modules") {
-                targets.extend(imported_names(modules.as_str()).filter_map(absolute));
-                continue;
-            }
-            let (dots, module) = (import["dots"].len(), &import["module"]);
-            let resolve = |module: &str| match dots {
+        let target = |import: &PythonImport| {
+            let resolve = |module: &str| match import.dots {
                 0 => absolute(module),
-                _ => relative(dots, module),
+                dots => relative(dots, module),
             };
+            let module = import.module.as_str();
             // An imported name is either a module of its own or something the named module defines.
-            targets.extend(imported_names(&import["names"]).filter_map(|name| {
-                let submodule = match module {
-                    "" => name.to_owned(),
-                    _ => format!("{module}.{name}"),
-                };
-                resolve(&submodule).or_else(|| resolve(module))
-            }));
-        }
-        targets
+            let submodule = match (module, &import.name) {
+                (_, None) => return resolve(module),
+                ("", Some(name)) => name.clone(),
+                (_, Some(name)) => format!("{module}.{name}"),
+            };
+            resolve(&submodule).or_else(|| resolve(module))
+        };
+        imports.iter().filter_map(target).collect()
     }
 
-    fn rust_targets(&self, file: usize, text: &str) -> Vec<usize> {
+    fn rust_targets(&self, file: usize, references: &BTreeSet<RustReference>) -> Vec<usize> {
         let path = &self.files[file];
         let folder = folder_of(path);
         let is_crate_root = self.is_crate_root(file);
@@ -491,41 +748,27 @@ impl Project<'_> {
                     .or_else(|| self.find(folder, &["/lib.rs", "/main.rs"]))
             })
         };
-        let mut scope = RustScope {
-            file,
-            module: own.clone(),
-            own,
-            crate_root,
+        let module = |inline: &[String]| {
+            let mut module = own.clone();
+            module.extend(inline);
+            module
         };
-
-        let mut targets = Vec::new();
-        // The module around each brace that is still open.
-        let mut outer = Vec::new();
-        for token in RUST_TOKEN.captures_iter(text) {
-            if let Some(reference) = token.name("file") {
-                let path = follow(folder, reference.as_str());
-                targets.extend(path.and_then(|path| self.find(&path, &[""])));
-            } else if let Some(child) = token.name("child") {
-                let module = scope.module.join(child.as_str());
-                targets.extend(self.find(&module, Language::Rust.suffixes()));
-            } else if let Some(inline) = token.name("inline") {
-                outer.push(scope.module.clone());
-                scope.module.push(inline.as_str());
-            } else if let Some(tree) = token.name("tree") {
-                let paths = use_paths(tree.as_str());
-                targets.extend(paths.iter().filter_map(|path| self.rust_file(&scope, path)));
-            } else if let Some(path) = token.name("path") {
-                let path: Vec<_> = path.as_str().split("::").collect();
-                targets.extend(self.rust_file(&scope, &path));
-            } else if &token[0] == "{" {
-                outer.push(scope.module.clone());
-            } else if &token[0] == "}"
-                && let Some(module) = outer.pop()
-            {
-                scope.module = module;
+        let target = |reference: &RustReference| match reference {
+            RustReference::File(path) => self.find(&follow(folder, path)?, &[""]),
+            RustReference::Child { scope, name } => {
+                self.find(&module(scope).join(name), Language::Rust.suffixes())
             }
-        }
-        targets
+            RustReference::Path { scope, names } => {
+                let scope = RustScope {
+                    file,
+                    own: &own,
+                    module: module(scope),
+                    crate_root,
+                };
+                self.rust_file(scope, names)
+            }
+        };
+        references.iter().filter_map(target).collect()
     }
 
     /// Whether Cargo compiles `file` as a crate of its own, so its modules are its siblings.
@@ -543,15 +786,16 @@ impl Project<'_> {
     }
 
     /// Finds the file that holds the innermost module on a Rust path.
-    fn rust_file(&self, scope: &RustScope, path: &[&str]) -> Option<usize> {
+    fn rust_file(&self, scope: RustScope, path: &[String]) -> Option<usize> {
         let suffixes = Language::Rust.suffixes();
-        let mut module = scope.module.clone();
+        let mut module = scope.module;
         let mut names = path;
-        while let [name @ ("crate" | "self" | "super"), rest @ ..] = names {
-            match *name {
+        while let [name, rest @ ..] = names {
+            match name.as_str() {
                 "crate" => module = folder_of(&self.files[scope.crate_root?]).to_path_buf(),
                 "super" => _ = module.pop(),
-                _ => {}
+                "self" => {}
+                _ => break,
             }
             names = rest;
         }
@@ -567,7 +811,7 @@ impl Project<'_> {
         if is_bare {
             let (name, rest) = names.split_first()?;
             if self.find(&module.join(name), suffixes).is_none() {
-                let library = *self.crates.get(*name)?;
+                let library = *self.crates.get(name)?;
                 module = folder_of(&self.files[library]).to_path_buf();
                 file = Some(library);
                 names = rest;
@@ -585,10 +829,10 @@ impl Project<'_> {
 }
 
 /// Where a Rust path is written. A module is named by the folder that holds its child modules.
-struct RustScope {
+struct RustScope<'a> {
     file: usize,
     /// The module that `file` defines.
-    own: PathBuf,
+    own: &'a Path,
     /// `own`, or an inline module inside it.
     module: PathBuf,
     crate_root: Option<usize>,
@@ -640,13 +884,15 @@ fn imported_names(list: &str) -> impl Iterator<Item = &str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_FILES, Snapshot, scan};
+    use super::{Index, MAX_FILES, Snapshot, Source, affects_scan, scan};
     use std::{
-        env, fs,
+        env,
+        fs::{self, File, FileTimes, Permissions},
         io::ErrorKind,
-        os::unix::fs::symlink,
+        os::unix::fs::{PermissionsExt as _, symlink},
         path::{Path, PathBuf},
-        process,
+        process, thread,
+        time::Duration,
     };
 
     /// A project folder that is deleted when the test ends.
@@ -945,5 +1191,211 @@ mod tests {
                 "web/index.html -> web/style.css",
             ]
         );
+    }
+
+    /// Runs every step on one index and checks each result against a scan that remembers nothing.
+    fn rescan_matches_a_fresh_scan(name: &str, pause: Duration) {
+        let project = Project::new(
+            name,
+            &[
+                ("Cargo.toml", "[package]\nname = \"app\"\n"),
+                ("src/lib.rs", "mod a; mod b;"),
+                ("src/a.rs", "use crate::b::B;"),
+                ("src/b.rs", ""),
+                ("tests/flow.rs", "use app::a::A;"),
+                ("web/main.ts", "import './one'"),
+                ("web/one.ts", ""),
+                ("web/two.ts", ""),
+                ("pkg/__init__.py", ""),
+                ("pkg/x.py", "from . import y"),
+                ("pkg/y.py", ""),
+                ("README.md", "[a](src/a.rs)"),
+            ],
+        );
+        let root = &project.0;
+        let write = |path: &str, text: &str| {
+            fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            fs::write(root.join(path), text).unwrap();
+        };
+        let remove = |path: &str| fs::remove_file(root.join(path)).unwrap();
+        let rename = |from: &str, to: &str| fs::rename(root.join(from), root.join(to)).unwrap();
+        let mode = |path: &str, mode: u32| {
+            fs::set_permissions(root.join(path), Permissions::from_mode(mode)).unwrap();
+        };
+        let steps: &[(&str, &dyn Fn())] = &[
+            ("no change", &|| {}),
+            ("edit", &|| write("src/b.rs", "use crate::a::A;")),
+            ("edit of the same size", &|| {
+                write("web/main.ts", "import './two'");
+            }),
+            ("edit that restores the size and time", &|| {
+                let path = root.join("web/main.ts");
+                let time = fs::metadata(&path).unwrap().modified().unwrap();
+                fs::write(&path, "import './one'").unwrap();
+                let times = FileTimes::new().set_modified(time);
+                File::options()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_times(times)
+                    .unwrap();
+            }),
+            ("replacement by a renamed file", &|| {
+                write("web/main.ts.tmp", "import './two'");
+                rename("web/main.ts.tmp", "web/main.ts");
+            }),
+            ("add a file that an old one names", &|| {
+                write("src/c.rs", "use crate::a::A;");
+                write("src/lib.rs", "mod a; mod b; mod c; mod d;");
+            }),
+            ("add only the target", &|| write("src/d.rs", "")),
+            ("delete a target", &|| remove("src/a.rs")),
+            ("put it back as a folder module", &|| {
+                write("src/a/mod.rs", "use super::b::B;");
+            }),
+            ("rename a file", &|| rename("web/two.ts", "web/three.ts")),
+            ("rename a folder", &|| rename("web", "site")),
+            ("swap two files", &|| {
+                rename("pkg/x.py", "pkg/z.py");
+                rename("pkg/y.py", "pkg/x.py");
+                rename("pkg/z.py", "pkg/y.py");
+            }),
+            ("a folder stops being a package", &|| {
+                remove("pkg/__init__.py");
+                write("pkg/x.py", "import y");
+            }),
+            ("rename the crate", &|| {
+                write("Cargo.toml", "[package]\nname = \"tool\"\n");
+            }),
+            ("follow the new name", &|| {
+                write("tests/flow.rs", "use tool::a::A;");
+            }),
+            ("move the library", &|| {
+                write(
+                    "Cargo.toml",
+                    "[package]\nname = \"tool\"\n[lib]\npath = \"src/b.rs\"\n",
+                );
+            }),
+            ("become a workspace", &|| {
+                write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
+            }),
+            ("add a member", &|| {
+                write("crates/one/Cargo.toml", "[package]\nname = \"one\"\n");
+                write("crates/one/src/lib.rs", "");
+            }),
+            ("delete the manifest", &|| remove("Cargo.toml")),
+            ("ignore a folder", &|| write(".gitignore", "src/a/\n")),
+            ("ignore something else", &|| write(".gitignore", "*.py\n")),
+            ("bring one back", &|| write("pkg/.ignore", "!x.py\n")),
+            ("exclude a file", &|| {
+                write(".git/info/exclude", "README.md\n");
+            }),
+            ("ignore nothing", &|| {
+                remove(".gitignore");
+                remove("pkg/.ignore");
+                remove(".git/info/exclude");
+            }),
+            ("lose access", &|| mode("src/lib.rs", 0o000)),
+            ("get access back", &|| mode("src/lib.rs", 0o644)),
+            ("a file becomes a folder", &|| {
+                remove("src/d.rs");
+                write("src/d.rs/inner.rs", "");
+            }),
+            ("a link takes a file's place", &|| {
+                remove("src/c.rs");
+                symlink(root.join("src/b.rs"), root.join("src/c.rs")).unwrap();
+            }),
+            ("more files than are listed", &|| {
+                for n in 0..MAX_FILES {
+                    write(&format!("a{n}.rs"), "");
+                }
+            }),
+            ("back under the limit", &|| {
+                for n in 0..MAX_FILES {
+                    remove(&format!("a{n}.rs"));
+                }
+            }),
+        ];
+
+        let mut index = Index::new(root.clone());
+        index.scan().unwrap();
+        let mut results = Vec::new();
+        for (step, change) in steps {
+            thread::sleep(pause);
+            change();
+            let snapshot = index.scan().unwrap();
+            assert_eq!(snapshot, project.scan(), "{step}");
+            results.push(snapshot);
+        }
+        // Most steps must change the result, or they would prove nothing.
+        results.dedup();
+        assert!(results.len() > 20, "{}", results.len());
+    }
+
+    #[test]
+    fn a_rescan_matches_a_fresh_scan_after_every_change() {
+        rescan_matches_a_fresh_scan("settled", Duration::from_millis(30));
+    }
+
+    #[test]
+    fn a_rescan_matches_a_fresh_scan_during_quick_changes() {
+        rescan_matches_a_fresh_scan("quick", Duration::ZERO);
+    }
+
+    #[test]
+    fn a_rescan_reads_only_settled_files_that_changed() {
+        let project = Project::new(
+            "reuse",
+            &[
+                ("a.js", "import './b.js'"),
+                ("b.js", "import './a.js'"),
+                ("c.js", ""),
+            ],
+        );
+        thread::sleep(Duration::from_millis(30));
+        let mut index = Index::new(project.0.clone());
+        index.scan().unwrap();
+        // Forget what the files say without telling the index that they changed.
+        for (_, source) in index.sources.values_mut() {
+            *source = Source::Paths(Vec::new());
+        }
+        assert_eq!(index.scan().unwrap().links, []);
+        fs::write(project.0.join("b.js"), "import './c.js'").unwrap();
+        assert_eq!(index.scan().unwrap().links, [(1, 2)]);
+        // The clock may not have ticked since that write, so nothing is assumed about it yet.
+        assert!(index.sources[Path::new("b.js")].0.is_none());
+        fs::remove_file(project.0.join("c.js")).unwrap();
+        index.scan().unwrap();
+        assert_eq!(index.sources.len(), 2);
+    }
+
+    #[test]
+    fn only_paths_a_scan_never_lists_are_skipped() {
+        for path in [
+            "",
+            "src",
+            "src/lib.rs",
+            "debug.log",
+            ".gitignore",
+            "src/.gitignore",
+            "src/.ignore",
+            ".git/info/exclude",
+            "nested/.git/info/exclude",
+        ] {
+            assert!(affects_scan(Path::new(path)), "{path}");
+        }
+        for path in [
+            ".git/index",
+            ".git/refs/heads/main",
+            "target/debug/app",
+            "web/node_modules/x/index.js",
+            "node_modules/x/.gitignore",
+            ".venv/lib/.gitignore",
+            "target/x/.git/info/exclude",
+            ".env",
+            ".next/server.js",
+        ] {
+            assert!(!affects_scan(Path::new(path)), "{path}");
+        }
     }
 }

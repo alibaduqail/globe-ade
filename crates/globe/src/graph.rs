@@ -2,7 +2,7 @@
 //! separate kinds of edges. Only the active space needs a filesystem watcher.
 mod orbit;
 use crate::{
-    index::{self, Snapshot},
+    index::{self, Index, Snapshot},
     theme::Theme,
     transcript::reduce_motion,
 };
@@ -47,6 +47,9 @@ fn direction(path: &Path) -> Position {
 }
 
 impl Atlas {
+    fn status(&self) -> Option<&'static str> {
+        self.data.files.is_empty().then_some("No files yet")
+    }
     fn simplify(data: &mut Snapshot) {
         // The drawing is undirected. Reciprocal imports share a single arc.
         for (a, b) in &mut data.links {
@@ -155,19 +158,18 @@ fn watch_folder(
     let mut watcher =
         notify::recommended_watcher(move |result: notify::Result<notify::Event>| match result {
             Ok(event) if !event.kind.is_access() => {
+                let rescan = event.need_rescan();
                 for path in event.paths {
-                    let Ok(rel) = path.strip_prefix(&base) else {
-                        continue;
+                    // A full channel still holds a path, and any path leads to a whole scan.
+                    let changed = match path.strip_prefix(&base) {
+                        Ok(rel) => rel,
+                        // Events were lost somewhere below a folder that holds this one.
+                        Err(_) if rescan && base.starts_with(&path) => Path::new(""),
+                        Err(_) => continue,
                     };
-                    if rel.components().any(|s| {
-                        matches!(
-                            s.as_os_str().to_str(),
-                            Some(".git" | "target" | ".verify" | "node_modules" | "dist")
-                        )
-                    }) {
-                        continue;
+                    if index::affects_scan(changed) {
+                        let _ = tx.try_send(changed.to_owned());
                     }
-                    let _ = tx.try_send(rel.to_owned());
                 }
             }
             Err(_) => {
@@ -203,19 +205,21 @@ impl Graph {
                 .background_spawn(async move { watch_folder(&path, tx) })
                 .await;
             let mut changed = Vec::new();
+            let mut index = Index::new(root);
             loop {
-                let path = root.clone();
                 let old = previous.clone();
-                let result = cx
+                let result;
+                (index, result) = cx
                     .background_spawn(async move {
-                        index::scan(&path).map(|mut data| {
+                        let result = index.scan().map(|mut data| {
                             Atlas::simplify(&mut data);
                             if data == old.data {
                                 old
                             } else {
                                 Arc::new(Atlas::build(data))
                             }
-                        })
+                        });
+                        (index, result)
                     })
                     .await;
                 if let Ok(atlas) = &result {
@@ -224,6 +228,7 @@ impl Graph {
                 if this
                     .update(cx, |graph, cx| {
                         match result {
+                            Ok(atlas) if graph.shows(&atlas, &changed) => return,
                             Ok(atlas) => {
                                 graph.install(atlas, &changed, cx.background_executor().now())
                             }
@@ -252,6 +257,14 @@ impl Graph {
         })
     }
 
+    /// Whether installing `atlas` would show nothing new. An ignored file that keeps changing, such
+    /// as a log, should not redraw the window.
+    fn shows(&self, atlas: &Arc<Atlas>, changes: &[PathBuf]) -> bool {
+        Arc::ptr_eq(&self.atlas, atlas)
+            && self.status == atlas.status()
+            && !changes.iter().any(|path| atlas.paths.contains(path))
+    }
+
     fn install(&mut self, atlas: Arc<Atlas>, changes: &[PathBuf], now: Instant) {
         // Start facing a hub. Preserve the camera as the project grows.
         if self.atlas.paths.is_empty()
@@ -265,7 +278,7 @@ impl Graph {
             self.orbit = Orbit::facing((-x).atan2(z) + 0.14, y.atan2(x.hypot(z)) + 0.12);
         }
         let initial = self.atlas.paths.is_empty() && changes.is_empty();
-        self.status = atlas.data.files.is_empty().then_some("No files yet");
+        self.status = atlas.status();
         let elapsed = self.animation_time(now);
         let old: HashMap<_, _> = self
             .atlas
@@ -403,15 +416,24 @@ impl Graph {
     }
 }
 
-fn dot(window: &mut Window, center: Point<Pixels>, radius: f32, color: Hsla) {
+fn dot(center: Point<Pixels>, radius: f32, color: Hsla) -> PaintQuad {
     let r = px(radius);
-    window.paint_quad(
-        fill(
-            Bounds::new(center - point(r, r), size(r * 2., r * 2.)),
-            color,
-        )
-        .corner_radii(r),
-    );
+    fill(
+        Bounds::new(center - point(r, r), size(r * 2., r * 2.)),
+        color,
+    )
+    .corner_radii(r)
+}
+
+// Placing each dot among everything painted before it costs more than drawing
+// it. A layer is placed once and still draws its dots in the order given. It
+// must hold nothing but dots, because a layer draws all of its shadows first.
+fn paint_dots(window: &mut Window, dots: &mut Vec<PaintQuad>) {
+    window.paint_layer(|window| {
+        for dot in dots.drain(..) {
+            window.paint_quad(dot);
+        }
+    });
 }
 
 // These hairlines move on every frame. Trace their two sides directly to
@@ -567,6 +589,7 @@ impl Graph {
             );
         }
         paint_lines(window, emphasis, white.opacity(0.92));
+        let mut dots = Vec::new();
         let mut labels = Vec::new();
         let crowded = world.data.links.len() > PREVIEW_LINKS;
         for (i, &(p, z)) in coords.iter().enumerate() {
@@ -602,9 +625,10 @@ impl Graph {
                 + if bright { 2. } else { 0. })
                 * scale;
             if fresh {
-                dot(window, p, r * (2. + 5. * t), warm.opacity(0.29 * pulse));
+                dots.push(dot(p, r * (2. + 5. * t), warm.opacity(0.29 * pulse)));
             }
             if selected || fresh || (!crowded && (hub || bright)) {
+                paint_dots(window, &mut dots);
                 let radius = px(r * 1.5);
                 window.paint_drop_shadows(
                     Bounds::new(p - point(radius, radius), size(radius * 2., radius * 2.)),
@@ -616,14 +640,14 @@ impl Graph {
                 );
             }
             if hub || bright || fresh {
-                dot(window, p, r * 1.9, tint.opacity(0.13 * strength));
+                dots.push(dot(p, r * 1.9, tint.opacity(0.13 * strength)));
             }
-            dot(window, p, r, tint.opacity(strength));
+            dots.push(dot(p, r, tint.opacity(strength)));
             if hub {
-                dot(window, p, r * 0.36, white.opacity(strength * 0.85));
+                dots.push(dot(p, r * 0.36, white.opacity(strength * 0.85)));
             }
             if folder {
-                dot(window, p, r * 0.55, Hsla::from(rgb(0x262231)));
+                dots.push(dot(p, r * 0.55, Hsla::from(rgb(0x262231))));
             }
             if big
                 && label_opacity > 0.
@@ -632,6 +656,7 @@ impl Graph {
                 labels.push((i, p));
             }
         }
+        paint_dots(window, &mut dots);
         // Reserve room for the hovered file before placing other labels.
         labels.sort_by_key(|(i, _)| (self.hover != Some(*i), std::cmp::Reverse(world.degree[*i])));
         let mut occupied = Vec::new();
@@ -783,9 +808,15 @@ impl Render for Graph {
     }
 }
 
-/// Measures the scan and the layout on a private copy of `root`'s listed files.
+/// Takes a name, a number of samples, and what one sample runs.
 #[cfg(test)]
-pub(crate) fn perf(root: &Path, sample: &mut dyn FnMut(&str, usize, &mut dyn FnMut())) {
+type Sampler<'a> = &'a mut dyn FnMut(&str, usize, &mut dyn FnMut());
+
+/// Measures the scan, the layout and a frame of each globe on a private copy
+/// of `root`'s listed files.
+#[cfg(test)]
+pub(crate) fn perf(root: &Path, sample: Sampler) {
+    use gpui::{TestAppContext, TestDispatcher, VisualTestContext};
     use std::fs;
     let copy = tempfile::tempdir().unwrap();
     let copy = copy.path().canonicalize().unwrap();
@@ -799,16 +830,54 @@ pub(crate) fn perf(root: &Path, sample: &mut dyn FnMut(&str, usize, &mut dyn FnM
     let edited = copy.join("crates/globe/src/lib.rs");
     let text = fs::read_to_string(&edited).unwrap();
     let mut edits = 0;
+    // `Graph::watch` keeps one index for as long as it runs.
+    let mut index = Index::new(copy.clone());
+    index.scan().unwrap();
     sample("graph_rescan_one_edit", 15, &mut || {
         edits += 1;
         fs::write(&edited, format!("{text}// edit {edits}\n")).unwrap();
-        index::scan(&copy).unwrap();
+        index.scan().unwrap();
     });
     let mut data = index::scan(&copy).unwrap();
     Atlas::simplify(&mut data);
     sample("graph_layout", 9, &mut || {
         Atlas::build(data.clone());
     });
+
+    // The same text system as the app, because the expanded globe shapes labels.
+    let dispatcher = TestDispatcher::new(0);
+    #[cfg(target_os = "macos")]
+    let mut cx = {
+        let text = Arc::new(gpui_platform_apple::AppleTextSystem::new());
+        TestAppContext::build_with_text_system(dispatcher, None, text)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let mut cx = TestAppContext::build(dispatcher, None);
+    let atlas = Arc::new(Atlas::build(data));
+    let (graph, view) = cx.add_window_view(|_, _| Graph::new(Theme::for_space(0)));
+    graph.update(view, |graph, cx| {
+        graph.install(atlas.clone(), &[], cx.background_executor().now());
+    });
+    let turn = |view: &mut VisualTestContext| {
+        view.update(|window, cx| {
+            graph.update(cx, |graph, _| graph.orbit.rotate(Vector2D::new(0.02, 0.01)));
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+    };
+    view.simulate_resize(size(px(1000.), px(800.)));
+    graph.update(view, |graph, cx| graph.toggle(true, cx));
+    sample("graph_frame_expanded", 60, &mut || turn(view));
+    // Every edit to a listed file animates the small globe in the sidebar.
+    view.simulate_resize(size(px(240.), px(240.)));
+    graph.update(view, |graph, cx| {
+        graph.toggle(false, cx);
+        let now = cx.background_executor().now();
+        graph.install(atlas, &["crates/globe/src/lib.rs".into()], now);
+    });
+    view.executor().advance_clock(Duration::from_millis(300));
+    sample("graph_frame_preview", 60, &mut || turn(view));
+    cx.quit();
 }
 
 #[cfg(test)]
@@ -881,6 +950,26 @@ mod tests {
         assert_eq!(between, graph.position(0, 0.));
         graph.install(base, &[], now + Duration::from_secs(2));
         assert_eq!(graph.atlas.data.files.len(), 2);
+    }
+
+    #[test]
+    fn only_visible_changes_are_installed() {
+        let mut graph = Graph::new(Theme::for_space(0));
+        let now = Instant::now();
+        let empty = graph.atlas.clone();
+        // The first scan of an empty folder still replaces "Reading files…".
+        assert!(!graph.shows(&empty, &[]));
+        graph.install(empty.clone(), &[], now);
+        assert!(graph.shows(&empty, &[]));
+
+        let base = project(&["a.rs", "b.rs"]);
+        assert!(!graph.shows(&base, &["a.rs".into()]));
+        graph.install(base.clone(), &["a.rs".into()], now);
+        assert!(graph.shows(&base, &["debug.log".into()]));
+        assert!(!graph.shows(&base, &["debug.log".into(), "b.rs".into()]));
+        assert!(!graph.shows(&project(&["a.rs", "b.rs"]), &[]));
+        graph.status = Some("Folder unavailable");
+        assert!(!graph.shows(&base, &[]));
     }
 
     #[gpui::test]

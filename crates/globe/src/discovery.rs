@@ -1,6 +1,6 @@
 use serde::{Deserialize, de::IgnoredAny};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -8,6 +8,7 @@ use std::{
 
 pub(crate) struct Discovery {
     pub projects: Vec<Candidate>,
+    pub other_folders: Vec<Candidate>,
     pub errors: Vec<&'static str>,
 }
 
@@ -21,20 +22,27 @@ pub(crate) fn discover() -> Discovery {
         Some(home) => discover_in(&home),
         None => Discovery {
             projects: Vec::new(),
+            other_folders: Vec::new(),
             errors: vec!["T3 Code", "Claude Code", "Codex"],
         },
     }
 }
 
 fn discover_in(home: &Path) -> Discovery {
+    #[derive(Default)]
+    struct Registration {
+        sources: Vec<&'static str>,
+        explicit: bool,
+    }
+
     let home = home.canonicalize().unwrap_or_else(|_| home.to_owned());
-    let mut roots = BTreeMap::<PathBuf, Vec<&'static str>>::new();
+    let mut roots = BTreeMap::<PathBuf, Registration>::new();
     let mut errors = Vec::new();
-    for (name, file, read) in [
-        ("T3 Code", ".t3/userdata/statev2.sqlite", t3 as Reader),
-        ("Claude Code", ".claude.json", claude),
-        ("Codex", ".codex", codex),
-        ("Codex", ".codex/config.toml", codex_config),
+    for (name, file, read, explicit) in [
+        ("T3 Code", ".t3/userdata/statev2.sqlite", t3 as Reader, true),
+        ("Claude Code", ".claude.json", claude, false),
+        ("Codex", ".codex", codex, true),
+        ("Codex", ".codex/config.toml", codex_config, false),
     ] {
         let file = home.join(file);
         let paths = match file.try_exists() {
@@ -58,25 +66,146 @@ fn discover_in(home: &Path) -> Discovery {
             if root == home || root.parent().is_none() || !root.is_dir() {
                 continue;
             }
-            let sources = roots.entry(root).or_default();
-            if !sources.contains(&name) {
-                sources.push(name);
+            let registration = roots.entry(root).or_default();
+            registration.explicit |= explicit;
+            if !registration.sources.contains(&name) {
+                registration.sources.push(name);
             }
         }
     }
-    let mut projects: Vec<_> = roots
-        .into_iter()
-        .map(|(root, sources)| Candidate { root, sources })
-        .collect();
-    projects.sort_by_cached_key(|project| {
-        project
-            .root
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_lowercase()
-    });
-    Discovery { projects, errors }
+    let mut by_name = BTreeMap::new();
+    let mut other_folders = Vec::new();
+    let mut roots = roots.into_iter().peekable();
+    while let Some((root, registration)) = roots.next() {
+        // Path ordering puts any descendants immediately after their parent.
+        let has_descendants = roots
+            .peek()
+            .is_some_and(|(next, _)| next.starts_with(&root));
+        let project = !generated_folder(&home, &root)
+            && (registration.explicit || has_project_markers(&root, has_descendants));
+        let candidate = Candidate {
+            root,
+            sources: registration.sources,
+        };
+        if project {
+            let name = candidate.root.file_name().unwrap_or_default().to_owned();
+            by_name
+                .entry(name)
+                .or_insert_with(Vec::new)
+                .push((registration.explicit, candidate));
+        } else {
+            other_folders.push(candidate);
+        }
+    }
+    let mut projects = Vec::new();
+    for mut group in by_name.into_values() {
+        let compare = group.len() > 1;
+        group.sort_by_key(|(explicit, c)| (!*explicit, c.root.components().count()));
+        let mut seen = HashSet::new();
+        for (explicit, candidate) in group {
+            if compare
+                && let Some(origin) = globe_core::git::local_origin(&candidate.root)
+                && !seen.insert(origin)
+                && !explicit
+            {
+                other_folders.push(candidate);
+            } else {
+                projects.push(candidate);
+            }
+        }
+    }
+    for folders in [&mut projects, &mut other_folders] {
+        folders.sort_by_cached_key(|project| {
+            project
+                .root
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_lowercase()
+        });
+    }
+    Discovery {
+        projects,
+        other_folders,
+        errors,
+    }
+}
+
+fn generated_folder(home: &Path, root: &Path) -> bool {
+    if root.ancestors().any(|path| {
+        path.ends_with(".claude/worktrees")
+            || path.ends_with(".t3/worktrees")
+            || path.ends_with(".codex/worktrees")
+    }) {
+        return true;
+    }
+    let Ok(relative) = root.strip_prefix(home) else {
+        return false;
+    };
+    if relative.starts_with(".t3/scratch")
+        || relative.starts_with("Library/Application Support/Claude/scratch-workspaces")
+        || relative.starts_with(".config/Claude/scratch-workspaces")
+        || relative.starts_with(".config/claude/scratch-workspaces")
+    {
+        return true;
+    }
+    let Ok(codex) = relative.strip_prefix("Documents/Codex") else {
+        return false;
+    };
+    let mut parts = codex.iter();
+    parts
+        .next()
+        .and_then(|date| date.to_str())
+        .is_some_and(|date| date.len() == 10 && date.parse::<jiff::civil::Date>().is_ok())
+        && parts.next().is_some()
+}
+
+fn has_project_markers(root: &Path, has_descendants: bool) -> bool {
+    let git = root.join(".git");
+    if git.is_file()
+        || (git.is_dir()
+            && (!has_descendants
+                || git.join("logs/HEAD").is_file()
+                || git.join("packed-refs").is_file()
+                || fs::read_dir(git.join("refs/heads"))
+                    .is_ok_and(|mut refs| refs.next().is_some())))
+    {
+        return true;
+    }
+    let Ok(entries) = fs::read_dir(root) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        if name == "src" || name.ends_with(".xcodeproj") || name.ends_with(".xcworkspace") {
+            return entry.path().is_dir();
+        }
+        let manifest = matches!(
+            name,
+            "Cargo.toml"
+                | "package.json"
+                | "pyproject.toml"
+                | "requirements.txt"
+                | "go.mod"
+                | "pom.xml"
+                | "build.gradle"
+                | "build.gradle.kts"
+                | "settings.gradle"
+                | "settings.gradle.kts"
+                | "Package.swift"
+                | "Makefile"
+                | "CMakeLists.txt"
+                | "Gemfile"
+                | "composer.json"
+                | "wally.toml"
+        ) || name.ends_with(".project.json")
+            || name.ends_with(".csproj")
+            || name.ends_with(".sln");
+        manifest && entry.path().is_file()
+    })
 }
 
 type Reader = fn(&Path) -> Result<Vec<PathBuf>, ()>;
@@ -179,6 +308,16 @@ mod tests {
     use std::{fs, os::unix::fs::symlink, path::Path, process::Command};
     use tempfile::tempdir;
 
+    fn visits(home: &Path, folders: &[&str]) {
+        let mut registry = json!({"projects": {}});
+        for folder in folders {
+            let root = home.join(folder);
+            fs::create_dir_all(&root).expect("visited folder");
+            registry["projects"][root.to_str().expect("path")] = json!({});
+        }
+        fs::write(home.join(".claude.json"), registry.to_string()).expect("Claude");
+    }
+
     fn database(path: &Path, sql: &str) {
         fs::create_dir_all(path.parent().expect("parent")).expect("registry folder");
         assert!(
@@ -202,6 +341,7 @@ mod tests {
         for path in [&alpha, &beta, &home.join("archived"), &home.join("deleted")] {
             fs::create_dir(path).expect("folder");
         }
+        fs::create_dir(beta.join(".git")).expect("repository");
         symlink(&alpha, &alias).expect("alias");
         let dir = home.display();
         database(
@@ -237,6 +377,7 @@ mod tests {
 
         let result = discover_in(&home);
         assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert!(result.other_folders.is_empty());
         assert_eq!(result.projects.len(), 2);
         assert_eq!(result.projects[0].root, alpha);
         assert_eq!(
@@ -245,6 +386,195 @@ mod tests {
         );
         assert_eq!(result.projects[1].root, beta);
         assert_eq!(result.projects[1].sources, ["Codex"]);
+    }
+
+    #[test]
+    fn distinguishes_explicit_projects_from_visits_even_with_the_same_source_label() {
+        let temp = tempdir().expect("home");
+        let home = temp.path().canonicalize().expect("home");
+        visits(&home, &["notes", "Alpha", "desktop", "t3"]);
+        fs::write(home.join("Alpha/homework.py"), "print(42)").expect("loose script");
+        fs::write(home.join("notes/README.md"), "one-off").expect("notes");
+        symlink(home.join("notes"), home.join("alias")).expect("alias");
+        let dir = home.display();
+        database(
+            &home.join(".t3/userdata/statev2.sqlite"),
+            &format!(
+                "CREATE TABLE projection_projects(workspace_root, deleted_at, archived_at);
+                 INSERT INTO projection_projects VALUES ('{dir}/t3', NULL, NULL);"
+            ),
+        );
+        database(
+            &home.join(".codex/state_5.sqlite"),
+            &format!(
+                "CREATE TABLE project_roots(path); INSERT INTO project_roots VALUES ('{dir}/desktop');"
+            ),
+        );
+        fs::write(
+            home.join(".codex/config.toml"),
+            format!("[projects.'{dir}/alias']\n[projects.'{dir}/desktop']"),
+        )
+        .expect("Codex config");
+        let result = discover_in(&home);
+        assert!(result.errors.is_empty());
+        assert_eq!(result.projects.len(), 2);
+        assert_eq!(result.projects[0].root, home.join("desktop"));
+        assert_eq!(result.projects[0].sources, ["Claude Code", "Codex"]);
+        assert_eq!(result.projects[1].root, home.join("t3"));
+        assert_eq!(result.other_folders.len(), 2);
+        assert_eq!(result.other_folders[0].root, home.join("Alpha"));
+        assert_eq!(result.other_folders[1].root, home.join("notes"));
+        assert_eq!(result.other_folders[1].sources, ["Claude Code", "Codex"]);
+    }
+
+    #[test]
+    fn generated_folders_stay_optional_even_when_registered_as_repositories() {
+        let temp = tempdir().expect("home");
+        let home = temp.path().canonicalize().expect("home");
+        let generated = [
+            ".t3/scratch/a",
+            "Library/Application Support/Claude/scratch-workspaces/b",
+            ".config/Claude/scratch-workspaces/c",
+            "repo/.claude/worktrees/d",
+            ".t3/worktrees/e",
+            ".codex/worktrees/branch/f",
+            "Documents/Codex/2026-12-21/g",
+        ]
+        .map(|path| home.join(path));
+        let project = home.join("Documents/Codex/my-project/h");
+        for root in generated.iter().chain([&project]) {
+            fs::create_dir_all(root.join(".git")).expect("repository");
+        }
+        let state = json!({
+            "electron-saved-workspace-roots": generated,
+            "local-projects": {"app": {"rootPaths": [project]}}
+        });
+        fs::write(
+            home.join(".codex/.codex-global-state.json"),
+            state.to_string(),
+        )
+        .expect("state");
+        let result = discover_in(&home);
+        assert!(result.errors.is_empty());
+        assert_eq!(result.projects.len(), 1);
+        assert_eq!(result.projects[0].root, project);
+        assert_eq!(
+            result
+                .other_folders
+                .into_iter()
+                .map(|p| p.root)
+                .collect::<Vec<_>>(),
+            generated
+        );
+    }
+
+    #[test]
+    fn a_single_visit_with_project_markers_is_enough() {
+        let temp = tempdir().expect("home");
+        let home = temp.path().canonicalize().expect("home");
+        let folders = [
+            "android", "apple", "game", "linked", "repo", "rust", "source",
+        ];
+        visits(&home, &folders);
+        for dir in ["apple/App.xcodeproj", "repo/.git", "source/src"] {
+            fs::create_dir(home.join(dir)).expect("marker");
+        }
+        for file in [
+            "android/build.gradle.kts",
+            "game/default.project.json",
+            "linked/.git",
+            "rust/Cargo.toml",
+        ] {
+            fs::write(home.join(file), "").expect("marker");
+        }
+        let result = discover_in(&home);
+        assert!(result.errors.is_empty());
+        assert!(result.other_folders.is_empty());
+        assert_eq!(
+            result
+                .projects
+                .into_iter()
+                .map(|p| p.root)
+                .collect::<Vec<_>>(),
+            folders.map(|path| home.join(path))
+        );
+    }
+
+    #[test]
+    fn same_name_requires_a_matching_origin_before_an_extra_clone_is_set_aside() {
+        let temp = tempdir().expect("home");
+        let home = temp.path().canonicalize().expect("home");
+        let folders = ["one/app", "two/deeper/app", "three/app", "four/app"];
+        visits(&home, &folders);
+        for (path, url) in folders.iter().zip([
+            "https://example.org/app",
+            "https://example.org/app",
+            "https://example.org/other",
+            "",
+        ]) {
+            let root = home.join(path);
+            let git = |args: &[&str]| {
+                assert!(
+                    Command::new("/usr/bin/git")
+                        .current_dir(&root)
+                        .args(args)
+                        .status()
+                        .expect("git")
+                        .success()
+                )
+            };
+            git(&["init", "-q"]);
+            if !url.is_empty() {
+                git(&["config", "--local", "remote.origin.url", url]);
+            }
+        }
+        let result = discover_in(&home);
+        assert_eq!(result.projects.len(), 3);
+        assert_eq!(result.other_folders.len(), 1);
+        assert_eq!(result.other_folders[0].root, home.join("two/deeper/app"));
+        fs::create_dir(home.join(".codex")).expect("codex");
+        fs::write(
+            home.join(".codex/.codex-global-state.json"),
+            json!({"electron-saved-workspace-roots": [home.join("two/deeper/app")]}).to_string(),
+        )
+        .expect("desktop");
+        let result = discover_in(&home);
+        assert_eq!(result.other_folders[0].root, home.join("one/app"));
+    }
+
+    #[test]
+    fn empty_git_parent_is_optional_but_nested_projects_keep_their_own_markers() {
+        let temp = tempdir().expect("home");
+        let home = temp.path().canonicalize().expect("home");
+        visits(
+            &home,
+            &[
+                "collection",
+                "collection/sub/app",
+                "collection/sub/app/module",
+            ],
+        );
+        for folder in ["collection", "collection/sub/app"] {
+            let git = home.join(folder).join(".git");
+            fs::create_dir_all(git.join("refs/heads")).expect("repository");
+            fs::write(git.join("HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+        }
+        fs::write(
+            home.join("collection/sub/app/.git/refs/heads/main"),
+            "a".repeat(40),
+        )
+        .expect("commit");
+        fs::write(home.join("collection/sub/app/module/package.json"), "{}").expect("manifest");
+        let result = discover_in(&home);
+        assert!(result.errors.is_empty());
+        assert_eq!(result.other_folders.len(), 1);
+        assert_eq!(result.other_folders[0].root, home.join("collection"));
+        assert_eq!(result.projects.len(), 2);
+        assert_eq!(result.projects[0].root, home.join("collection/sub/app"));
+        assert_eq!(
+            result.projects[1].root,
+            home.join("collection/sub/app/module")
+        );
     }
 
     #[test]
@@ -303,6 +633,7 @@ mod tests {
         fs::write(home.join(".claude.json"), "{").expect("bad JSON");
         let project = home.join("app");
         fs::create_dir(&project).expect("project");
+        fs::write(project.join("Cargo.toml"), "").expect("manifest");
         fs::write(
             home.join(".codex/config.toml"),
             format!("[projects.'{}']", project.display()),

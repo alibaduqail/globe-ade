@@ -162,6 +162,26 @@ impl Chat {
         self.record.session.turns()
     }
 
+    pub(crate) fn feed(
+        &mut self,
+        events: Vec<globe_core::session::Event>,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let updates = events.into_iter().map(globe_core::runtime::Update::Event);
+        self.receive(updates, window, cx);
+    }
+
+    pub(crate) fn checkpoint(&mut self, cx: &mut gpui::Context<Self>) {
+        self.save(cx);
+    }
+
+    /// Blocks until the archive has finished every job queued before this one.
+    pub(crate) fn drain(&self) {
+        let archive = self.archive.as_ref().unwrap();
+        let _ = archive.load("/nowhere".into()).recv_blocking();
+    }
+
     pub(crate) fn receive_partial_reply(
         &mut self,
         window: &mut gpui::Window,

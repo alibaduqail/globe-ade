@@ -1973,6 +1973,7 @@ dependencies = [
  "gpui",
  "gpui-component",
  "gpui_platform",
+ "gpui_platform_apple",
  "ignore",
  "image",
  "jiff 0.2.46",

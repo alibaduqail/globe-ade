@@ -33,9 +33,26 @@ fn root(window: &mut Window, cx: &mut Context<gpui_component::Root>) -> gpui_com
     gpui_component::Root::new(shell, window, cx)
 }
 
+/// With `GLOBE_PERF_LAUNCH` set, prints the time to the first frame, then quits.
+fn report_launch(started: std::time::Instant, window: &Window) {
+    if std::env::var_os("GLOBE_PERF_LAUNCH").is_none() {
+        return;
+    }
+    println!("PERF launch_window_ms={}", started.elapsed().as_millis());
+    // The second callback runs once the first frame has been presented.
+    window.on_next_frame(move |window, _| {
+        window.on_next_frame(move |_, cx| {
+            println!("PERF launch_frame_ms={}", started.elapsed().as_millis());
+            cx.quit();
+        });
+        window.refresh();
+    });
+}
+
 /// Starts the app and blocks until it quits.
 pub fn run() {
-    gpui_platform::application().run(|cx: &mut App| {
+    let started = std::time::Instant::now();
+    gpui_platform::application().run(move |cx: &mut App| {
         initialize(cx);
         shell::register_menu(cx);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
@@ -52,7 +69,10 @@ pub fn run() {
                 window_background: WindowBackgroundAppearance::Blurred,
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| root(window, cx)),
+            move |window, cx| {
+                report_launch(started, window);
+                cx.new(|cx| root(window, cx))
+            },
         )
         .detach_and_log_err(cx);
         cx.activate(true);

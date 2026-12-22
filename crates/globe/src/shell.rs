@@ -154,7 +154,11 @@ pub struct Shell {
 impl Shell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let test = cx.background_executor().is_test();
-        let preferences = if test { None } else { Settings::path() };
+        Self::open(if test { None } else { Settings::path() }, window, cx)
+    }
+
+    fn open(preferences: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let test = cx.background_executor().is_test();
         let first_run = preferences.as_ref().is_some_and(|path| !path.exists());
         let mut settings = preferences
             .as_deref()
@@ -915,5 +919,7 @@ mod subscriptions;
 mod threads;
 mod welcome;
 
+#[cfg(test)]
+mod perf;
 #[cfg(test)]
 mod tests;

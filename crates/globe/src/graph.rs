@@ -783,6 +783,34 @@ impl Render for Graph {
     }
 }
 
+/// Measures the scan and the layout on a private copy of `root`'s listed files.
+#[cfg(test)]
+pub(crate) fn perf(root: &Path, sample: &mut dyn FnMut(&str, usize, &mut dyn FnMut())) {
+    use std::fs;
+    let copy = tempfile::tempdir().unwrap();
+    let copy = copy.path().canonicalize().unwrap();
+    for file in index::scan(root).unwrap().files {
+        fs::create_dir_all(copy.join(&file).parent().unwrap()).unwrap();
+        fs::copy(root.join(&file), copy.join(&file)).unwrap();
+    }
+    sample("graph_scan_cold", 9, &mut || {
+        index::scan(&copy).unwrap();
+    });
+    let edited = copy.join("crates/globe/src/lib.rs");
+    let text = fs::read_to_string(&edited).unwrap();
+    let mut edits = 0;
+    sample("graph_rescan_one_edit", 15, &mut || {
+        edits += 1;
+        fs::write(&edited, format!("{text}// edit {edits}\n")).unwrap();
+        index::scan(&copy).unwrap();
+    });
+    let mut data = index::scan(&copy).unwrap();
+    Atlas::simplify(&mut data);
+    sample("graph_layout", 9, &mut || {
+        Atlas::build(data.clone());
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Atlas, Graph, Snapshot, Theme, visible_edges};

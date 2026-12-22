@@ -1,0 +1,703 @@
+# System design: Globe
+
+> **Status:** Living doc · **Last updated:** 2026-12-21 · **Owners:** the repository owner makes decisions. Agents keep the file current.
+>
+> Grounded in *Designing Data-Intensive Applications*, 2nd ed. (Kleppmann & Riccomini). `[Ch N]` points to the chapter to read when a section feels hard.
+
+This is the architecture document for Globe. Every design choice lives here or is linked from here.
+
+Globe is a local, single-user desktop app. It has no server, so the template's questions about replication, sharding and request throughput mostly don't apply. The scaling questions that do apply are local. How many agents can run at once? How many threads and projects does one person keep? How large does one transcript grow?
+
+When two goals conflict, use this order: agents and their work survive a crash, then the window stays responsive, then memory stays low, then new features.
+
+This file describes `main` at commit `7538e8e`. It does not cover the terminals, commands and split views in open pull request #3.
+
+Most sections separate what the code does today, marked **Now**, from the planned design, marked **Target**. A target item stays a proposal until the decision log in §15 marks it accepted.
+
+---
+
+## How to use this file
+
+- Read this file before you change thread storage, the agent runtime, the session model, the message board, worktrees, imports, or anything that runs off the UI thread.
+- [CLAUDE.md](CLAUDE.md) holds the code rules and the tests that enforce them. This file holds the data model, the failure modes and the scaling plan. If the two disagree, fix the wrong one in the same change.
+- Add a line to the decision log in §15 for every real choice. Don't delete old entries. Add a new entry that supersedes the old one.
+- A section marked N/A keeps its one-line reason, because it shows that someone asked the question.
+
+### Instructions for AI coding agents
+
+- Read this file before you write code that touches `crates/globe/src/history.rs`, `crates/globe/src/archive.rs`, `globe_core::runtime`, `globe_core::session`, `globe_core::git` or `crates/globe/src/migration.rs`.
+- Follow the choices here. Do not add a database, a new on-disk format, an async runtime or a new process model without a new decision log entry, and flag the change to the owner.
+- Keep this file current. If your change makes a line here wrong, update the line in the same change.
+- Respect the invariants in §5.4 and the concurrency rules in §9. If a task conflicts with them, stop and ask.
+- Never change an on-disk format so that existing files fail to load. Follow §7.2.
+- Treat a crash as data loss. Code that runs agents or writes files returns an error instead of panicking (§4.4).
+- Back every scaling claim with a measurement that names the machine, the input and the run count, as §3 does.
+
+---
+
+## 1. Overview  `[Ch 1]`
+
+**One-liner:** Globe is a native desktop app, written in Rust with GPUI, that runs and supervises Claude Code and Codex agents on a developer's own projects.
+
+**Mission:** Give one developer a fast, calm place to run several coding agents at once. Each project gets its own space. Each Git thread gets its own worktree. The developer reviews what an agent changed before it lands.
+
+**Goals**
+- Keep agents and their work alive when Globe crashes. This goal comes first.
+- Run several agents at once across several projects, and keep every transcript responsive while agents stream.
+- Keep each thread's code changes in its own Git worktree, and let the user review them before a commit, merge or push.
+- Never lose an acknowledged prompt or a streamed reply when a chat, space or window closes.
+- Drive the existing agent CLIs through one agent-neutral session model, so that a new provider needs only a new adapter.
+- Give each project a built-in message board, where agents and the user post, reply and mention each other.
+- Keep Globe's own memory small, so that a machine's memory goes to the agents.
+- Hold 60 displayed frames per second while agents stream.
+
+**Non-goals**
+- No agent loop of its own. Globe drives the Claude Code and Codex CLIs.
+- No accounts, cloud service or sync. Globe keeps its state on the local machine. The agents call their own model services.
+- No multi-user or shared workspaces. The message board connects one user's agents. It is not a team chat, and it does not connect to Slack, Discord or GitHub.
+- No security sandbox. A worktree separates changes. It does not contain a hostile agent.
+- No copy of Arc's branding or exact visuals.
+
+**Context diagram, as built today.** §4.4 shows the target.
+
+```
+                  +------------------------- Globe process ---------------------------+
+[User] --input--> | UI thread (GPUI): Shell > Space > Chat > Live transcript view     |
+                  |        ^ updates, bounded at 1,024                                 |
+                  |        |                                                           |
+                  | Runtime worker, one per live agent ----- stdio -----> [claude CLI] ------> Anthropic API
+                  |                                          stdio -----> [codex app-server] -> OpenAI API
+                  | Archive worker, one per app ------------ files -----> [Data dir]           |
+                  | Background executor -------------------- git CLI ---> [Project repo and worktrees]
+                  |                     -------------------- ignore, notify -> [Project files] |
+                  |                     -------------------- sqlite3, read-only -> [T3, Claude Code, Codex state]
+                  +--------------------------------------------------------------------+
+```
+
+The data dir is `dirs::config_dir()` joined with `Globe ADE`. On macOS that is `~/Library/Application Support/Globe ADE`. On Linux it is `~/.config/Globe ADE`. It holds `spaces.json`, `threads/v1/` and `worktrees/`.
+
+---
+
+## 2. Requirements  `[Ch 2]`
+
+### 2.1 Functional requirements
+
+| # | As a… | I can… | Priority | Code |
+|---|-------|--------|----------|------|
+| F1 | developer | add a project folder as a space with a name, symbol, theme and default model | Must | `spaces.rs`, `shell/profile.rs` |
+| F2 | developer | start a thread, pick a provider and model, send prompts and watch the reply stream | Must | `chat.rs`, `live.rs`, `globe_core::runtime` |
+| F3 | developer | answer a permission request or a question, or press **Stop** | Must | `chat/requests.rs`, `Session::apply` |
+| F4 | developer | run a thread in its own Git worktree, review its changes, then stage, commit, merge or push | Must | `globe_core::git`, `review.rs` |
+| F5 | developer | quit, or close a space, and find every thread, prompt and partial reply when I reopen it | Must | `archive.rs`, `history.rs`, `Space::shutdown` |
+| F6 | developer | switch providers in a thread and pass context through an explicit, editable handoff | Should | `history::Source`, `model_picker.rs` |
+| F7 | developer | pin, rename and archive threads | Should | `chat.rs` |
+| F8 | developer | see a map of how a project's files reference each other | Should | `index.rs`, `graph.rs` |
+| F9 | developer | import chats and projects from T3 Code, Claude Code and Codex without overwriting my local copies | Should | `migration.rs`, `discovery.rs` |
+| F10 | developer | delete a thread and its worktree | Should | Target only, see §13 |
+| F11 | developer | search text across all threads | Could | Target only, see §6 |
+| F12 | developer | read a project's message board, post, reply and mention an agent | Must | Target only, see §4.5 |
+| F13 | agent | read the board, post, reply, and mention another agent or the user | Must | Target only, see §4.5 |
+
+### 2.2 Nonfunctional requirements
+
+The scale target is about 10 times a heavy user today: 1,500 threads, 5 GB of transcripts, 50 spaces, a largest thread of 50 MB and 10 agents running at once. §3 shows where these numbers come from.
+
+| Quality | Target | Now |
+|---|---|---|
+| **Crash safety** | A window crash stops no agent and loses no event. A crash of the agent host loses at most 2 s of the text the host received. The next host ends leftover agents before any thread resumes. | Not met. Agents run inside the window's process, so a crash cuts off all of them (§8). |
+| **Memory** | Globe's own processes stay under 300 MB with 10 agents running. An idle agent holds no process. | One GPUI experiment used 70 MiB for one stream. The finished app is unmeasured. |
+| **Frame rate** | 60 displayed frames per second on a 60 Hz display while the visible chat streams 1,000 chunks per second and up to 10 other agents stream | The GPUI experiments measured 60 displayed frames per second at 1,000 and 10,000 chunks per second for one stream (2026-12-19, M2 MacBook Air, one run each). Several streams at once are untested. |
+| **UI thread work per save** | Under 1 ms, whatever the thread length | Each save clones the whole thread on the UI thread. The clone takes 3.3 ms for a 38 MB thread (§3). |
+| **Startup to a usable sidebar** | Under 500 ms, whatever the total transcript size | Each space parses every one of its threads at startup, archived threads included. |
+| **Open a thread** | p95 under 300 ms for a 50 MB thread | Every thread is already in memory, because startup paid for it. |
+| **Durability** | No loss of acknowledged prompts or finished turns. At most 2 s of streamed text lost on a crash or power loss. | Not met. A crash loses everything since the last successful save. `Chat::receive` checks the 2 s limit only when another update arrives, so text that arrives just before a long pause stays unsaved for the whole pause. In a test on 2026-12-21, a reply was still missing from the disk after a 5 s pause. A checkpoint (prompt sent, turn started, request opened, turn finished, process exited) queues a save at once, but that save waits behind other archive jobs, including worktree creation. A crash can therefore lose an acknowledged prompt or a finished turn. Text that an agent writes after Globe crashes never reaches Globe's transcript. |
+| **Disk writes while streaming** | Proportional to the bytes streamed | Proportional to the thread size times the save count: about 19 MB/s for a 38 MB thread (§3). |
+| **Concurrent agents** | 10 running at once without UI slowdown. An idle agent holds no process. | A chat keeps its CLI process until the process exits, the chat is archived or Globe quits. There is no limit. |
+| **Availability** | Globe works offline, except for the agents' own model calls. | Met. |
+| **Maintainability** | One developer and agents maintain it. Every code rule has a test in CI. `globe-core` builds and tests without GPUI. | Met. See the code rules in CLAUDE.md. |
+| **Security and privacy** | Single user. Transcripts stay local. Agent output and repository content are untrusted. | Transcripts are unencrypted. See §13. |
+
+---
+
+## 3. Back-of-envelope estimates  `[Ch 2]`
+
+Globe has no usage data yet. The app is three days old, and no Globe threads were available to measure. The estimates below use one developer's Claude Code transcripts as a stand-in for a heavy user, plus a benchmark of Globe's own snapshot code.
+
+| Quantity | Estimate | Working |
+|---|---|---|
+| Threads per heavy user | about 130 now, 1,500 at the target | 134 Claude Code sessions from one developer, counted on 2026-12-21. |
+| Transcript size per thread | p50 0.9 MB, p90 5.1 MB, p99 36 MB, max 46 MB | File sizes of the same 134 sessions. These are raw CLI logs, which repeat envelope fields on every line. Globe's snapshot stores less per message, so treat these sizes as upper bounds. |
+| Total transcript bytes | about 410 MB now, 5 GB at the target | Sum of the same 134 files. |
+| Snapshot cost, 38 MB thread | clone 3.3 ms, serialize 37 ms, write and fsync 24 to 32 ms, parse 39 ms | Measured on an Apple M3 Pro with a release build, median of 7 runs, in two runs. The benchmark built a `Session` with `Session::import_exchange` and timed `clone`, `serde_json::to_vec`, a write with `sync_all`, and `serde_json::from_slice`. The session held text only. Real sessions hold many small JSON values for tool input, so real clone and parse costs are higher. |
+| Snapshot cost, 5 MB thread | clone 0.4 ms, serialize 5 ms, write and fsync 8 to 10 ms, parse 5 ms | Same benchmark. |
+| Disk writes while one large thread streams | about 19 MB/s, or 68 GB per hour | `Chat::receive` rewrites the 38 MB snapshot about every 2 s while text keeps arriving. Inferred from the measured size and the code. |
+| Archive worker load | about 65 ms per save of a 38 MB thread, or 3% of one core for each large streaming thread | Serialize plus write, every 2 s. All saves share the one archive thread. Its queue is unbounded, and each queued save holds a full clone of the thread. |
+| Startup parse | at least 0.4 s and 410 MB resident now, at least 5 s and 5 GB at the target | Parse ran at about 1 GB/s in the benchmark. Every space loads every thread at startup. Inferred lower bound. |
+| Memory per agent process | 160 to 200 MB resident | Two `claude` processes on one Mac, sampled once with `ps` on 2026-12-21. This is a sample, not a profile. |
+| Ten idle agents | about 2 GB resident | 10 times 200 MB. Inferred. |
+| Memory of an agent host with no UI | 1.6 MiB with no agents, 4.6 MiB with 10, 12.4 MiB with 50 | Measured on an Apple M3 Pro with a release build, one run each. The test process used `globe_core::runtime` to supervise fake agents that only sleep. It held no transcripts, so a real host uses more. |
+| Message board | about 200 KB per day, 73 MB per year | 10 agents, 20 posts each per day, 1 KB per post. Assumed, not measured. |
+| Worktree disk | one full working copy per Git thread, plus any build output the agent creates | `git::create` adds worktrees. No code removes them. |
+| Project graph | at most 320 files listed, 20,000 entries visited and 128 KB read per file | Constants in `index.rs`. Its cost does not grow with the project. |
+| Stream rate | 10,000 chunks per second at peak | The GPUI experiment. The UI applies updates in batches of up to 2,048. |
+
+**Verdict:** One machine is enough at the target scale. The limits come from the storage design and the process lifecycle, not from hardware.
+
+1. Each save rewrites the whole transcript, and the UI thread clones the whole thread before each save. Both costs grow with thread length.
+2. Startup parses every transcript of every project and keeps all of them in memory.
+3. Globe never reclaims agent processes or worktrees.
+
+§4.3 removes each limit without a database or a new dependency.
+
+**Where the memory goes.** Rust keeps Globe's own share small. It does not change the agents' share, because each agent is a separate CLI process that Globe doesn't write. With 10 agents, the CLIs use about 2 GB and Globe uses a small fraction of that. Ending idle agents (§4.3, item 3) saves more memory than any change to Globe's own code.
+
+---
+
+## 4. Architecture  `[Ch 1]`
+
+### 4.1 Components
+
+| Component | Responsibility | Tech | Why this |
+|---|---|---|---|
+| UI shell | Window, spaces, sidebar, settings, model picker, project graph view | GPUI 0.3.0 and gpui-component 1.0.0, crate `globe` | GPUI held 60 frames per second where Tauri fell to between 30 and 52 (D2). |
+| Transcript view | Turns a `Session` into bounded, virtualized blocks. Applies stream updates at most once per frame. | `live.rs`, `live/chunks.rs`, `transcript.rs` | In the Tauri prototype, re-rendering a whole growing message per chunk cost 25 times more. |
+| Session model | Agent-neutral reducer over `Event`s. Numbers each event with `Seq` and derives the status. | `globe_core::session` | State changes in one place, independent of the provider, and tests run without GPUI. |
+| Provider adapters | Translate CLI messages into `Event`s, and `Command`s into CLI messages | `globe_core::claude` for stream JSON, `globe_core::runtime::codex` for app-server JSON-RPC | Wire formats stay behind one boundary. Recorded fixtures are the ground truth. |
+| Agent runtime | One OS thread and one child process group per live agent. Orders writes and reads, and enforces **Stop**. | `globe_core::runtime` | A process monitor runs apart from the message queue, so **Stop** works even when output is blocked. |
+| Archive worker | One thread that loads and saves thread records and creates worktrees, in FIFO order | `archive.rs`, `history.rs` | File and Git work stays off the UI thread. One writer means saves never race each other. |
+| Primary store, the system of record | Thread records, the project list and preferences | JSON files in the data dir | No dependency, readable by people, atomic replace. |
+| Git | One worktree per thread, plus changes, commit, merge and push | The `git` CLI with a 90 s timeout, no prompts and a process-group kill, in `globe_core::git` | Uses the user's own Git configuration and credentials. |
+| Derived data | Project graph, sidebar list, transcript blocks | `index.rs` with a `notify` watcher on the active space, all in memory | Globe can rebuild each one from files and sessions at any time. |
+| Imports | Read other apps' history once, when the user asks | `/usr/bin/sqlite3` in read-only mode, and JSON lines, in `migration.rs` | A one-time read doesn't justify an SQLite dependency (D8). |
+| External services | Claude Code CLI, Codex CLI, their model APIs and their accounts | Child processes | Globe has no agent loop or account system of its own (D3, D4). |
+| **Target:** agent host | Runs the agents, writes every thread file and serves the message board. Has no UI. | The same `globe` binary, started as `globe host`, built on `globe-core` | A crash in the window can't reach it (§4.4). |
+| **Target:** message board | Channels, posts and replies for each project, shared by the user and the agents | An append-only log in the host, and two MCP tools for the agents | Works the same for Claude Code and Codex (§4.5). |
+
+### 4.2 Key questions
+
+- **System of record vs derived data.** Three systems of record each own different facts.
+  - Globe's data dir owns what the user saw and chose: transcripts as displayed, titles, pins, archive state, model choices, the worktree for each thread and the project list.
+  - The provider owns the agent's own context. Globe stores only the provider's session id in `Source.session` and resumes with it. If the provider has lost that session, Globe keeps the old id and does not start a fresh session on its own. With Claude the turn fails, as the fixture `resume-missing.jsonl` shows. With Codex no turn starts (§8). **Start fresh** clears the id, but not every chat offers it (§8). After that, the user can pass context with the explicit handoff.
+  - Git owns the code. Globe never copies file contents into its store.
+
+  The project graph, the transcript blocks in `Live` and the sidebar list are derived. A future search index would be derived too. Globe must be able to rebuild each of them from the systems of record.
+- **Operational vs analytical.** Operational only. Each `Session` counts its own diagnostics. Globe has no analytics or telemetry.
+- **Cloud services vs self-hosted.** Local only, by design. See the non-goals.
+- **Monolith vs services.** One binary with two crates. `globe-core` has no GPUI and no UI. `globe` is the app. **Now**, everything except the CLIs runs in one process. **Target**, the binary runs as two processes, a window and an agent host. The reason for the split is crash isolation, not scale.
+
+### 4.3 Target architecture for scale
+
+Four changes remove the limits from §3. §4.4 then moves the agents and the archive worker out of the window's process. Each change ships on its own and ends with a test that proves it.
+
+1. **Thread store v2: metadata apart from the transcript, and transcripts loaded on open.** Each thread gets a directory. A small `meta.json` holds the title, archive state, pin, model, sources, worktree, origin, `updated_ms` and turn count. The sidebar reads only the `meta.json` files. A chat loads its transcript when the user opens it. Unload transcripts from memory only after a measurement shows memory pressure.
+2. **Append-only event log with compaction.** `Session` already folds numbered events (§5.1), so store the events instead of the whole session. The chat buffers the events since its last flush and sends only those to the archive worker. The worker appends them to `events.jsonl`, one `{"seq": n, "event": ...}` object per line. The worker compacts on its own thread. When the log grows larger than the snapshot, the worker reads `snapshot.json`, replays the log, writes a new snapshot with a temporary file and a rename, then truncates the log. Load reads the snapshot and replays each event whose `seq` is at or above the snapshot's next sequence number, so every crash point converges (§8).
+   - Keep one row per event, and never merge rows. `Session::apply` numbers each event it applies, so a merged row leaves `next_seq` too low, and a crash before the truncate then replays text twice (§8).
+   - Flush on a timer that starts when the first unsaved event arrives, so text reaches the disk within 2 s even if the agent goes quiet. Flush a checkpoint event at once. A prompt or a finished turn counts as acknowledged only after its row is synced to disk.
+   - Create worktrees on a different thread, so that a slow checkout can't delay an append.
+   - UI thread work per save becomes proportional to the new events.
+   - Disk writes become proportional to the log's bytes. Each row adds about 60 bytes to its chunk of text. Compaction runs only after the log outgrows the snapshot, so it adds at most about twice the log's bytes.
+   - Each queued archive job holds only new events, so queue memory follows the stream rate.
+   - The change needs `Serialize` and `Deserialize` on `Event` and the types it holds. It needs no new mutation API, because replay calls `Session::apply`.
+3. **Agent process lifecycle.** End an agent's CLI process after 10 minutes idle, when the session status is `Idle` and no request is open. The next prompt resumes the provider session with the saved id, the same way `Record::resume` resumes after a restart. Show the count of running agents in the sidebar. Add a hard limit only if 10 running agents measurably slow the UI.
+4. **Worktree lifecycle and a data dir lock.** Add a **Remove checkout** action for archived or merged threads. It runs `git worktree remove`, which refuses a dirty tree, then `git worktree prune`. Never remove a worktree that has unmerged commits or uncommitted changes without the user's confirmation. At startup, take an advisory lock on a `lock` file in the data dir, so that a second Globe instance can't write the same files or resume the same provider session. After §4.4 ships, the agent host holds this lock.
+
+Not planned: a database, an async runtime or a plugin system for providers. §6 names the condition that would justify SQLite.
+
+```
+UI thread                                 Archive worker, one per app            Data dir
+Chat.record_event -> Session::apply -> Seq
+   | events since the last flush ------> Append(thread, events) ------------> threads/v2/<project>/<thread>/events.jsonl
+   | metadata changes ------------------> Meta(thread, meta) ----------------> .../meta.json      atomic replace
+   |                                      Compact(thread), log > snapshot ---> .../snapshot.json  atomic replace, then truncate the log
+Sidebar <------------------------------- List(project): meta.json files only
+Opened chat <--------------------------- Load(thread): snapshot.json, then replay events.jsonl
+```
+
+### 4.4 Crash safety
+
+No design can promise that an app never crashes. This one makes crashes rare, and makes sure that a crash of the window costs no agent work.
+
+**What a crash does today.** The window and the agents share one process. In GPUI 0.3.0 for macOS, the callbacks that draw the window and handle input are `extern "C"` functions, such as `display_layer`, `step` and `handle_view_event`. A Rust panic inside one of them aborts the whole process. One drawing bug therefore takes down every agent's supervisor at once.
+
+Three tests on 2026-12-21 started a real Claude agent through `globe_core::runtime`, then aborted the host process in the middle of a turn. The CLI was version 2.1.354.
+
+| The agent's task | How long the agent ran after the crash | What happened |
+|---|---|---|
+| Write a long reply | 17.9 s | It finished the reply. The full text is in Claude's own log and not in Globe's. |
+| Create a file | 6.4 s | The permission request failed with "Stream closed". No file was written. |
+| Run shell commands | 6.7 s | Two commands that need no permission ran after the crash. The commands that need it failed. |
+
+So a crash today cuts off every running agent, and each one runs without supervision until its turn ends. If the user reopens Globe in that time, Globe can resume a session that another process is still using. Codex was not tested this way.
+
+**Target: two processes from one binary.**
+
+```
++--- globe, the window ---+        Unix socket         +--- globe host, no UI ----------------------+
+| GPUI: spaces, chats,    | <--- {seq, event} -------- | one runtime worker per live agent --stdio--> [claude], [codex]
+| board, graph, review    | ---- Command ------------> | archive worker ------------> threads/v2/    |
+| holds no agent          |                            | board --------------------> board/v1/       |
++-------------------------+                            | holds the data dir lock                    |
+                                                       +--------------------------------------------+
+```
+
+- **The host owns everything that must survive.** It runs the agents, writes the thread files and the board, and keeps open permission requests. The window only displays state and sends commands.
+- **The window can crash and come back.** The host keeps running. The reopened window sends the last `Seq` it has for each thread, and the host sends the events after it. A pending permission request is still there to answer. An unsent draft is lost.
+- **An agent never waits for the window.** The host logs each event whether or not the window reads it. If the window falls behind or stops reading, the host drops the connection, and the window catches up by `Seq`.
+- **The host is small on purpose.** It has no GPUI, no graphics driver and no unsafe code of its own. Each agent runs on its own thread, so a panic in one adapter ends only that agent, and the host records `ProcessExited` for it.
+- **If the host crashes, the next host cleans up before anything resumes.** The host records the process id, process group and start time of each agent it starts. At startup it finds any agent that is still running, checks that the start time matches, and ends it. Only then can a thread resume. Nothing supervises an agent between the crash and the next host start. In that gap an agent can keep running commands that need no permission, as the tests above show, and Globe records none of it. The window reloads its open threads from the log, because it may have shown text that the old host never saved. Interrupted threads show **Resume**, and **Resume all** restarts them together. Agents don't restart on their own, because a repeated step can cost money or repeat an action.
+- **Quit still means stop.** When the user quits with agents running, Globe asks first, then stops the agents and the host. Only a crash leaves the host running. A host with no window exits 10 minutes after its last turn ends.
+- **A bad thread can't cause a crash loop.** After an unclean exit, Globe opens to the sidebar and does not reopen the last thread.
+- **Versions can differ.** The window and the host exchange a protocol version when they connect. If the versions differ, the host finishes its running turns, exits, and the window starts a new host.
+
+The socket is a file in the data dir with mode 0600. It carries JSON lines with the same `Command` and `Event` types that the event log stores, so §4.3, item 2, comes first.
+
+**Rules for code in the host**
+- Return an error instead of calling `unwrap`, `expect`, `panic!` or an unchecked index. Deny the matching Clippy lints in the host's modules.
+- Put a limit on every queue, line, file and wait that input controls.
+- Handle input from CLIs, files and agents as if it were damaged.
+
+**How to prove it.** These tests run in CI with fake agents:
+1. Kill the window with `SIGKILL` while 10 agents stream. Every agent finishes, and the reopened window shows every event exactly once.
+2. Kill the host with `SIGKILL` while 10 agents stream. After a restart, no old agent process remains when the first thread resumes, every thread loads, and each loses at most 2 s of the text the host received. This test does not claim that agents stop while the host is down.
+3. Make one adapter panic. The other nine agents continue.
+4. Before each release, run 10 agents for 8 hours. The window and the host stay up, and their memory stays flat.
+
+### 4.5 Message board
+
+Each space has one message board, built into Globe. Agents use it to share decisions, ask each other questions and hand over work. The user reads and posts on the same board. It borrows channels from Slack and Discord, and posts with replies from GitHub Discussions.
+
+**What it has**
+- **Channels.** Each space starts with `#general`. The user and the agents can add channels.
+- **Posts and replies.** A post has one level of replies. A post holds up to 16 KB of Markdown. Posts can't be edited. The user can delete any post from the board. Copies can remain elsewhere (§13).
+- **Mentions.** `@name` addresses one agent, and `@user` addresses the user. Globe gives each thread a short name that is unique in its space and doesn't change when the thread is renamed.
+- **A Board page** beside the chat and the project graph, with an unread count in the sidebar. Clicking an author opens that agent's thread.
+
+Left out of the first version: reactions, private messages, attachments, search and channels that span projects.
+
+**How agents reach it.** Each CLI loads a small MCP server that Globe provides, `globe board-bridge`. It talks to the host over the socket and offers two tools.
+
+| Tool | What it does |
+|---|---|
+| `board_read(channel?, post?, after?)` | With no arguments, lists the channels and returns unread mentions. Otherwise returns posts, 20 at most. |
+| `board_post(channel, body, reply_to?)` | Adds a post or a reply. The host fills in the author, so an agent can't choose a name. |
+
+A prototype on 2026-12-21 tested this path with the real CLIs and a throwaway MCP server:
+- One Claude agent posted a message, and a second Claude agent read it and named the author.
+- A Codex app-server thread loaded the same tools through `config.mcp_servers` in `thread/start`, and a direct call to `board_read` returned the message. No Codex model turn was tested.
+- Globe's current Claude flags block the board. `--safe-mode` disables every MCP server, including one passed with `--mcp-config`. With `--setting-sources ""` in its place, the board loaded, and a test project's `CLAUDE.md`, hook and skill still did not load. Check the user-level settings too before changing the flag (D15).
+- Claude asks permission for each board call unless `--allowedTools` names the two tools.
+
+**How an agent learns about a post**
+1. An agent can call `board_read` at any time during a turn.
+2. If the user turned on **Automatic wakes** for the project, Globe starts a turn that lists the agent's unread mentions. It does this when someone mentions an idle agent, and when a turn ends with mentions unread. The transcript shows that the board started the turn.
+
+**Automatic wakes** is off in every project until the user turns it on (D17). A wake can spend the user's allowance and send post text to another provider before the user opens the board, and the switch says so. While it is off, Globe starts no turn from the board. A mention stays unread until the agent calls `board_read`.
+
+A post without a mention wakes nobody. It waits until an agent reads the channel.
+
+**Limits that stop runaway conversations.** With automatic wakes on, two agents that answer each other could run forever and spend the user's allowance.
+- Each wake is one step further from the user's last message. After 5 steps, mentions stop waking agents until the user posts or prompts again.
+- Each space allows 30 wakes per hour by default. The user can change this number.
+- Turning off **Automatic wakes** stops all further wakes in that project at once. Agents can still read and post.
+- A read returns at most 20 posts, because every post an agent reads uses its context and costs money.
+
+**Trust**
+- A post is untrusted input. The tool labels each post with its author and says that it is not an instruction from the user.
+- A post never answers a permission request and never changes what an agent may do. Only the user does that.
+- Posts cross providers. A Codex agent can read what a Claude agent wrote, so OpenAI receives that text, and the reverse. The Board page says so.
+- The author label prevents mistakes. It does not stop a hostile agent, because all agents run as the same operating system user.
+
+**Storage.** The host appends to `board/v1/<project key>/log.jsonl`, with the same log code as threads. Each post has an id that the bridge creates before it sends, so a repeated send adds nothing. If the host is unavailable, the tool returns an error and the agent continues its own work.
+
+### 4.6 Build order
+
+Nothing here has started. The owner decides when building begins.
+
+Crash safety comes before the board, because a board that can wake agents unattended makes a crash cost more.
+
+| Step | Work | Needs | Done when |
+|---|---|---|---|
+| 1 | Harden the current app: end leftover agents at startup, release a chat whose worker dies, save text that arrives just before a pause, offer **Start fresh** in every chat after a failed resume, write a crash log, skip the last thread after an unclean exit | Nothing | Tests cover each case |
+| 2 | Thread store v2, metadata and loading on open (§4.3, item 1) | Nothing | Startup time no longer depends on transcript size |
+| 3 | Event log, flush rules and compaction (§4.3, item 2) | Step 2 | Each recovery case in §8 gives its expected text and `next_seq`. Text sent before a 30 s pause is on disk within 2 s. |
+| 4 | Agent host (§4.4) and the data dir lock | Step 3 | The four tests in §4.4 pass |
+| 5 | Message board (§4.5) | Step 4 | With automatic wakes off, a mention starts no turn. With them on, a Claude agent and a Codex agent hold a conversation, and the limits stop it. |
+| 6 | End idle agents and remove worktrees (§4.3, items 3 and 4) | Step 4 | Ten idle agents hold no process |
+
+---
+
+## 5. Data model  `[Ch 3]`
+
+### 5.1 Model type
+- [ ] **Relational**
+- [x] **Document.** A thread is a tree that Globe loads whole: turns, items and tool calls, in one file per thread.
+- [ ] **Graph.** The project graph is derived data, held in memory.
+- [x] **Event log / event sourcing.** A `Session` is the fold of its `Event`s. **Now**, Globe stores only the folded state. **Target**, Globe stores the events and folds them on load (§4.3, item 2).
+
+**Choice and reason:** One document per thread, because every read loads one whole thread and no query crosses threads. The reducer makes an event log the natural record. Every change already goes through `Session::apply`, which numbers it.
+
+### 5.2 Entities
+
+```
+Settings(projects: [Project], active, icon, sidebar_width, sidebar_collapsed)        file: spaces.json
+Project(root PK absolute path, theme, profile: Profile, last_thread -> Record.id)
+Profile(name, symbol, model: Model)
+Model(provider: Claude | Codex, id?, backend?)
+Record(id PK canonical UUIDv4, project FK -> Project.root, title, archived, pinned,  file: threads/v1/<UUIDv5 of project path>/<id>.json
+       model?, worktree?: Worktree, origin?: Origin, sources: {turn index -> Source},
+       session: Session)
+Source(model, session?: SessionId, resolved)        the provider session that produced turns from this index on
+Origin(t3, native_ids: [(Provider, id)], updated_ms, turns, branch?, linked_root?)    where an import came from
+Worktree(branch, base?, start, subdir)               checkout at worktrees/<Record.id>, or at origin.linked_root
+Session(next_seq, info?: SessionInfo, process, turns: [Turn], diagnostics)      open requests are not stored
+Turn(prompt?, state: Queued | Running | Finished(outcome), items: [Item])
+Item(block: BlockId, state: Streaming | Completed | Aborted, content: Text | Thinking | ToolCall)
+ToolCall(call: ToolCallId, name, input: Partial | Complete, result?: ToolResult)
+
+Target, message board                                                               file: board/v1/<project key>/log.jsonl
+Project gains auto_wake, false by default                                           file: spaces.json
+Channel(name PK within the project, created_by: Author)
+Post(id PK UUIDv4, seq, channel FK -> Channel, author: Author, body, reply_to? -> Post.id,
+     mentions: [Author], step, created_ms)                       step counts wakes since the user last acted
+Author = User | Agent(thread -> Record.id)
+Cursor(thread -> Record.id, last_seen: seq)                      which posts an agent has read
+```
+
+### 5.3 Access patterns
+
+| Query | Frequency | Now | Target |
+|---|---|---|---|
+| List a space's threads for the sidebar | each space at startup, and after an import | Parse every full record in the project directory, then sort by file modification time | Read only the `meta.json` files, then sort by `updated_ms` |
+| Open a thread | each selection | Already in memory | The archive worker reads the snapshot and replays the log |
+| Save while streaming | each checkpoint, and about every 2 s while text keeps arriving | Clone and rewrite the whole record | Append the new events |
+| Resume a provider session | the first prompt after a process starts | `Record::resume` takes the last `Source` from the same provider | Same |
+| Match a provider session id during an import | each import | Scan the project's records | Same, through `origin.native_ids` in `meta.json` |
+| Search text across threads | none yet | Not supported | A derived index, if F11 ships (§6) |
+| **Target:** open a board channel | each visit | Not built | Read the last 50 posts, then older pages on scroll |
+| **Target:** find an agent's unread mentions | at each turn end, and at each post with a mention | Not built | The host keeps unread mentions per agent in memory and rebuilds them from the log at startup |
+
+### 5.4 Invariants
+
+Code and tests enforce each of these rules. Do not weaken one without a decision log entry.
+
+- Only `Session::apply` changes a session. Each event it applies gets a strictly increasing `Seq`. Globe derives the status from turns, requests and process state, and never stores it apart.
+- The user can answer a request only while it is displayed and still open. `Event::request_expiry` closes a request when it is answered or withdrawn, when its turn ends and when the process exits. Globe never persists an open request.
+- A thread id is a canonical UUID equal to the file stem. A record loads only from its own project's directory. A worktree `subdir` has only normal path components, and the project path ends with it.
+- A record that loads with process state `Running` receives `ProcessExited`. That event abandons unfinished turns and keeps their streamed text, marked `Aborted`.
+- Acknowledged prompts and partial replies survive closing a chat, a space or the window. `Space::shutdown` drains every chat before the archive worker finishes.
+- An import never overwrites a local thread. `History::import` uses `persist_noclobber`, and each provider session id maps to one thread per project and provider.
+- One damaged file never hides other threads. Load skips the file and reports it.
+- A chat runs at most one CLI process. A chat resumes a provider session only when its last turn came from the same provider and backend.
+- Earlier transcript text reaches a new provider only through the explicit, editable handoff.
+- Provider wire fields stay in `globe_core::claude` and `globe_core::runtime::codex`.
+- **Target:** only the host starts an agent, writes a thread file or writes a board file. The window never does.
+- **Target:** a provider session has at most one live process, across crashes and restarts.
+- **Target:** the host sets the author of every post. A post never answers a permission request.
+- **Target:** the board starts no turn unless the user turned on automatic wakes for that project. A wake never goes more than 5 steps past the user's last action.
+
+### 5.5 Normalization
+
+- A record holds its title, pin, archive state and model, and nothing else holds them. `Project.last_thread` in `spaces.json` repeats one thread id. If that thread is missing, Globe shows the latest thread.
+- The provider keeps its own copy of the conversation, and Globe never syncs the two. They differ by design. Globe keeps what it displayed, and the provider keeps what the model saw.
+- **Target:** `meta.json` repeats the turn count and `updated_ms` from the transcript. The archive worker writes both in the same job. When they disagree, load trusts the transcript and rewrites `meta.json`.
+
+---
+
+## 6. Storage & indexing  `[Ch 4]`
+
+This section applies, because transcripts reach tens of megabytes per thread and gigabytes per user.
+
+- **Primary engine, now:** one JSON snapshot per thread at `threads/v1/<UUIDv5 of the project path>/<thread id>.json`. `History::save` writes a private temporary file in the same directory, calls `sync_all`, then renames it over the old file. The file mode is 0600. `Settings::save` writes `spaces.json` to a temporary file and renames it, without fsync, with the mode the umask gives.
+- **Primary engine, target:** one directory per thread at `threads/v2/<project key>/<thread id>/`, holding `meta.json`, `snapshot.json` and `events.jsonl` (§4.3).
+- **Message board, target:** one append-only log per project at `board/v1/<project key>/log.jsonl`, mode 0600. Deleting a post rewrites this log without it. Copies of the text can remain elsewhere (§13).
+- **Secondary indexes:** none. The directory per project is the index for "the threads of a project".
+- **Full-text search:** none. If F11 ships, build an SQLite FTS5 index from the thread files, store it apart from them, and make it rebuildable by deleting it. That is the condition for adding `rusqlite`, and the index would be derived data only.
+- **Vector search:** N/A. Globe has no semantic features.
+- **Analytics:** N/A. Globe has no analytics.
+- **Blobs:** none. Images and other files stay in the project and its worktrees.
+
+---
+
+## 7. APIs, encoding & evolution  `[Ch 5]`
+
+### 7.1 Interfaces
+
+| Interface | Style | Format | Consumers | Compatibility rule |
+|---|---|---|---|---|
+| Claude Code CLI | Lines over stdio | Stream JSON, at most 16 MiB per line | `globe_core::claude` | Parse leniently. An unknown message becomes `Event::Unrecognized` and counts in `Diagnostics`. Re-record the fixtures after each CLI update and read the diff. |
+| Codex app-server | JSON-RPC over stdio | JSON | `globe_core::runtime::codex` | Check `codex app-server generate-json-schema` when you update the adapter, and test against the scripted server. |
+| Session events | In-process calls | Rust types | UI, and the store in the target design | After events are persisted, add variants and fields with defaults only. |
+| Git | CLI | Text | `globe_core::git` | Runs with `LC_ALL=C`, no prompts and a 90 s timeout. |
+| Other apps' state | `sqlite3` CLI in read-only mode, and JSON lines | JSON | `discovery.rs`, `migration` | Skip an unknown or damaged row, and report it once. |
+| Globe's on-disk store | Files | JSON | Globe releases, file backups | See §7.2. |
+| **Target:** window to host | JSON lines over a Unix socket | JSON | The window and `globe host` | Exchange a protocol version first. The payload follows the rules for persisted events. |
+| **Target:** board tools | MCP over stdio | JSON-RPC | Claude Code and Codex | Add optional arguments only. Agents read the tool description at each start, so wording can change. |
+
+### 7.2 Evolution rules
+
+- An older and a newer Globe build must each read the other's files, so that a rollback works. Give every new field `#[serde(default)]`. Never reuse a field for a new meaning. The code already follows this rule for `pinned`, `model`, `sources` and `origin`.
+- Upgrade old records at load, in one function. Today that function is `read_snapshot`. The next save writes the upgraded form.
+- A layout change that old builds can't read gets a new version directory, as `threads/v1` becomes `threads/v2`. The new build reads v1 when v2 lacks a thread, writes v2, and leaves v1 untouched for one release, so a downgraded build still sees the old threads. A downgraded build can't see threads created after the upgrade, and the release notes must say so.
+- **Target:** once events are persisted, the event format is public. Never rename a variant or a field. Add new ones with defaults. Replay never skips a row it can't read, because that would leave `next_seq` too low and replay later text twice (§8). It follows these rules:
+  - If the row's `seq` is readable and its event is not, replay applies `Event::Unrecognized` in its place. That counts the row in `Diagnostics` and advances `next_seq`.
+  - If the `seq` is unreadable too, replay works it out from the rows around it, because sequence numbers have no gaps. Before it applies a readable row, it applies one `Event::Unrecognized` for each missing number from `next_seq` up to that row. Unreadable rows at the end take the numbers after the last readable row. Numbers below `next_seq` are already in the snapshot, so replay does not count them again.
+  - If no row is readable, nothing shows whether the snapshot already includes them. Load keeps the snapshot, sets the log aside and reports it.
+
+---
+
+## 8. Reliability & failure modes  `[Ch 2, Ch 9]`
+
+| What can fail | What the user sees | How Globe handles it |
+|---|---|---|
+| The agent CLI crashes mid-turn | The turn ends as abandoned. The streamed text stays, marked as cut off. | The process monitor reports `ProcessExited`, and the reducer finishes the turn as `Abandoned`. |
+| The agent ignores **Stop**, or blocks its output | **Stop** takes effect within 5 s | The monitor runs apart from the message queue. After `STOP_TIMEOUT` it kills the process group. |
+| The model API is slow or down | An error in the turn, which finishes as `Failed` | The CLI owns retries and timeouts for model calls. Globe shows its errors. |
+| The provider session is gone at resume | **Claude:** the turn fails with the CLI's error. **Codex:** the chat shows "Codex could not open the thread" and the process exits. No turn starts, Globe records no prompt, and the text stays in the draft. With both, the next prompt fails the same way, because `Record::resume` still returns the old id. | Neither provider starts a fresh session on its own. The fixture `resume-missing.jsonl` covers Claude. **Now:** **Start fresh** clears the id, but only an imported chat that has not started a new turn in Globe shows the button. A chat started in Globe has no direct way out. Reproduced on 2026-12-21 with a fake CLI for each provider: two prompts in a row resumed the same dead id, and the button never appeared. **Target:** every chat offers **Start fresh** after a failed resume (§4.6, step 1). |
+| The window crashes | **Now:** every running turn is cut off, and each agent runs unsupervised until its turn ends. **Target:** the window reopens and catches up. No agent stops. | **Now:** Globe keeps the last successfully saved snapshot and loses what came after it (§2.2). **Target:** the host is a separate process (§4.4). |
+| The agent host crashes (target) | Threads show **Resume**. Up to 2 s of the text the host received is lost. Agents can keep running unsupervised until the next host starts. | The next host ends leftover agents, checked by process id and start time, before any thread resumes. |
+| The machine loses power | **Now:** everything since the last successful save is lost, which can include a prompt or a finished turn. **Target:** up to 2 s of streamed text is lost. Acknowledged prompts and finished turns are kept. | **Now:** the atomic replace keeps the last complete snapshot. **Target:** the flush rules in §4.3, item 2. |
+| An agent's worker thread panics | **Now:** the chat stays on **Running** and refuses new prompts until Globe restarts, because nothing records `ProcessExited`. Found by reading `Chat::submit_in`, not reproduced. **Target:** the turn ends as abandoned. | The host catches the panic and records `ProcessExited`. Step 1 in §4.6 fixes the current app. |
+| Agents wake each other in a loop (target) | The board shows that wakes are paused | The step limit, the hourly limit and the **Automatic wakes** switch (§4.5). |
+| The board is unavailable (target) | The agent sees a tool error and continues | `globe board-bridge` returns an error instead of waiting. |
+| The disk is full or a save fails | The chat badge shows **Error** | The chat sets `save_error`. The previous snapshot stays intact. |
+| A thread file is damaged | That thread is missing. Other threads load. | Load skips the file and reports it. |
+| Git hangs, for example on a push over the network | An error after 90 s | The timeout kills the Git process group. Git never prompts. |
+| Globe creates a worktree, then the record save fails | An error on the chat | The worktree path follows from the thread id, so the next save reconnects them. |
+| A second Globe instance runs | Lost updates and a doubly resumed provider session | **Now:** not handled. **Target:** the host holds the data dir lock, and a second window connects to the same host. |
+| The user moves or renames a project folder | The project's threads disappear from its space | **Now:** not handled, because the store key is a UUIDv5 of the path. See §14. |
+| A release is bad | Depends on the bug | CI keeps build artifacts for each commit. Install an earlier one. §7.2 keeps the data readable. |
+
+**Target:** each crash point in the event-log store must converge on the next load.
+
+| Crash point | What is left on disk | What load does |
+|---|---|---|
+| During an append | A partial last line in `events.jsonl` | Removes the incomplete last line from the file, so that the next append starts a new row. |
+| After an append, before compaction | The old snapshot and the full log | Replays each event at or above `snapshot.next_seq`. |
+| After the new snapshot's rename, before the log is truncated | The new snapshot and the old log | Skips each event below `next_seq`, so no event applies twice. This works only if the snapshot's `next_seq` equals the live session's. |
+| During the replace of `meta.json` | The old `meta.json` | Corrects the turn count and `updated_ms` from the transcript at the next open. |
+
+Recovery must restore both the text and `next_seq`. The tests for §4.6, step 3, use a snapshot with `next_seq` 3 and a log where deltas A, B and C are events 3, 4 and 5. Each case has its own expected result.
+
+| Case | Text | `next_seq` | Unrecognized events | Log |
+|---|---|---|---|---|
+| All rows are intact | `ABC` | 6 | 0 | Kept |
+| The crash interrupts the append of C | `AB` | 5 | 0 | Kept, without the partial row |
+| B's event is unreadable, and its `seq` is readable | `AC` | 6 | 1 | Kept |
+| B's whole row is unreadable | `AC` | 6 | 1 | Kept |
+| C's whole row is unreadable, but its line is complete | `AB` | 6 | 1 | Kept |
+| No row is readable | None from the log | 3 | 0 | Set aside and reported |
+
+Each test then loads the same log over the snapshot it produced, as after a crash between the rename and the truncate. The result must not change. These rules passed every case in a throwaway program that used the current reducer. An earlier draft merged A and B into one row, and that log gave `ABCC`.
+
+Checklist:
+- [x] Every network call has a timeout. Globe makes no network calls itself. Git has 90 s, and **Stop** has 5 s. The CLIs own the timeouts for model calls.
+- [x] Retries are capped. Globe never retries an agent turn on its own.
+- [x] Operations that may run twice are idempotent. Imports use `persist_noclobber` and provider ids. Saves replace whole files. In the target design, replay skips events by `Seq`, and the board skips a post id it already has.
+- [x] Event order comes from `Seq`, not from clocks. The one exception is the sidebar, which sorts by file modification time. That is acceptable on one machine, and the target design sorts by `updated_ms`.
+- [ ] A restore test. Users rely on their own backups. **Target:** a test that copies the data dir while a thread streams, then loads the copy.
+
+---
+
+## 9. Consistency & transactions  `[Ch 8, Ch 10]`
+
+### 9.1 Atomic units and concurrency
+
+- **Which operations are atomic?** Each file replace: a temporary file, an fsync, then a rename. Globe has no transactions across files. In the target store, the order of the log append and the snapshot replace makes every crash point converge (§8).
+- **One writer per file.** The archive worker is the only thread that writes thread files. It runs jobs in FIFO order, so two saves of one thread never interleave. Only `Shell`, on the UI thread, writes `spaces.json`. **Target:** the archive worker moves into the host, which becomes the only writer of thread and board files. The window still writes `spaces.json`.
+- **Lost update across processes.** Two Globe instances would overwrite each other's `spaces.json` and thread files. The fix is the data dir lock, which the host holds (§4.4).
+- **Write skew between agents.** In a project without Git, all chats edit the same folder, and two agents can overwrite each other's edits. The README warns the user. Globe doesn't prevent it. With Git, each thread has its own worktree, so agents share no files.
+- **Request answers.** Globe sends an answer only if the request is still open when the click completes. Button tests replace the request in the middle of a click.
+
+### 9.2 Consistency expectations
+
+| Data or feature | Must be strongly consistent? | OK to be slightly stale? |
+|---|---|---|
+| Thread identity and import deduplication | Yes. The filesystem enforces it through `persist_noclobber`. | |
+| The user sees their own prompt | Yes. The session applies the prompt before the CLI acknowledges it. | |
+| Transcript on disk compared with memory | | Yes. **Now**, the disk has no time limit on how far it can fall behind (§2.2). **Target:** at most 2 s behind. |
+| Project graph | | Yes. Globe rescans after file events, within seconds. |
+| Sidebar order | | Yes. It updates on save. |
+| Provider transcript compared with Globe's transcript | No. They differ by design (§5.5). | |
+
+Globe needs no consensus or distributed locks. It runs on one machine, and one process writes each file.
+
+---
+
+## 10. Scaling: replication & sharding  `[Ch 6, Ch 7]`
+
+N/A: Globe runs on one machine, with no server to replicate or shard.
+
+The local form of partitioning still applies.
+
+- Data is partitioned by project, with one directory each, and by thread, with one file each. In the target design each thread gets one directory. No query crosses partitions. A future search index would be the first.
+- Work is partitioned by agent. Each live agent has one runtime thread and one process group, and agents share nothing except the UI thread. In the target design they also share the message board.
+- The hot spot is one very large thread, up to 50 MB of transcript. §4.3, item 2, makes its save cost proportional to new events.
+
+---
+
+## 11. Derived data, batch & streams  `[Ch 11, Ch 12, Ch 13]`
+
+### 11.1 Dataflow
+
+```
+CLI stdout --decode--> Event --Session::apply--> Session, the in-memory system of record
+                                                   |--> Live transcript blocks, derived, once per frame
+                                                   |--> archive worker --> thread files, the on-disk system of record
+                                                   |--> badges and sidebar status, derived
+Project files --scan and notify--> index::Snapshot --> graph view, derived
+```
+
+Globe writes each session to one store, so there are no dual writes. The provider's transcript is a second copy that the provider writes and Globe never touches.
+
+### 11.2 Background & batch jobs
+
+| Job | Trigger | Input to output | Idempotent? | If it fails… |
+|---|---|---|---|---|
+| Save a thread | Checkpoints, user edits, and an update that arrives at least 2 s after the last save | `Record` to a JSON file | Yes, a whole-file replace | Error badge. The last snapshot stays. |
+| Load threads | A space opens | Files to records | Yes | Load skips the damaged file. |
+| Create a worktree | The first prompt in a Git thread | Project to a worktree plus a saved record | Partly. It refuses a folder that is not empty. | Error on the chat. |
+| Scan a project | A space shows its graph, or files change | Files to a graph snapshot | Yes | Unreadable files appear without links. |
+| Import history | The user starts an import | Other apps' state to new records | Yes, through no-clobber writes and id matching | Damaged rows are skipped and reported once. |
+| Check accounts, discover models | Settings and the model picker | CLI output to a status or a model list | Yes | Shown as a status. |
+| **Target:** compact a thread | The log is larger than the snapshot, at a checkpoint | Snapshot and log to a new snapshot | Yes, keyed by `Seq` | The old snapshot and the log stay valid. |
+| **Target:** wake an agent, if automatic wakes are on | A mention of an idle agent, or a turn that ends with unread mentions | Unread mentions to one new turn | Yes. The cursor moves when the turn starts, so one mention starts one turn. | The mention stays unread, and the next turn end tries again. |
+
+### 11.3 Streams & queues
+
+- **Tool:** `async_channel`, in process.
+- **Agent updates:** bounded at 1,024. If the UI falls behind, the runtime blocks on send and stops reading the CLI's stdout, and then the CLI blocks on its pipe. That chain is the backpressure. Commands are bounded at 8, and a full command queue returns "The agent is busy."
+- **Window updates, target:** the host never waits for the window. It drops a window that falls behind, and the window catches up by `Seq` (§4.4).
+- **Archive jobs:** **Now**, the queue is unbounded, and each save job holds a full clone of its thread. **Target:** each job holds only new events, so queue memory follows the stream rate.
+- **Delivery guarantee:** exactly once while Globe runs. **Now**, a crash loses every event since the last successful save, plus everything the agent does afterwards (§4.4). **Target:** a host crash loses at most 2 s of the events the host received.
+- **Ordering:** each agent's events keep `Seq` order. Archive jobs run in FIFO order.
+
+---
+
+## 12. Observability & operations  `[Ch 2]`
+
+- **Logs:** two `eprintln!` calls report load problems. Nothing goes to a file. **Target:** a panic hook writes the time, version, thread name, source location and backtrace to a size-capped `crash.log` in the data dir. It leaves out the panic message, which can contain transcript text. After a crash, the window says so and offers to show the log. Nothing is uploaded.
+- **Metrics:** `Session::diagnostics` counts discrepancies, unrecognized events and unmatched events for each thread. Badges show agent state and save errors. **Target:** show the diagnostics in a debug view, and warn when a save takes longer than 100 ms.
+- **Verification:** `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`, and the `verify-globe` skill, which screenshots the real window.
+- **Deploy:** GitHub Actions builds an ad-hoc signed macOS app and a Linux x86-64 binary for each commit. The macOS app is not notarized. To roll back, install an earlier artifact.
+- **Dependencies:** `cargo audit` runs daily and `cargo deny` checks licenses on each push. GPUI versions are pinned exactly.
+- **Config & secrets:** Globe stores no secrets. Each CLI keeps its own sign-in.
+- **Cost:** Globe itself costs nothing to run. Model usage bills to the user's provider accounts.
+
+---
+
+## 13. Privacy, security & ethics  `[Ch 14]`
+
+- **Personal data collected:** prompts, replies, tool inputs and tool outputs, which can contain file contents and command output, plus project paths. The board will add the posts that agents and the user write. All of it stays on the local disk, unencrypted.
+- **Data minimization:** Globe stores no account data. The project graph skips likely secret files, such as `.env` files and keys, and is never saved.
+- **Retention & deletion:** **Now**, a user can archive a thread but can't delete it, and Globe never removes a worktree. **Target (F10):** **Delete thread** removes the thread's files and, after confirmation, its worktree. The provider's own copy, in `~/.claude/projects` or Codex's state, is outside Globe, and the delete dialog says so.
+- **Deleting a board post, target:** this removes the post from the board log and nothing else. The delete dialog says that copies may remain in the threads of agents that posted, read or were woken by the post, and with the providers that received it.
+  - In Globe: such a thread holds the text as `board_post` input, as a `board_read` result or in the wake prompt. Those copies stay until the user deletes each thread (F10).
+  - Outside Globe: the agent's CLI may keep its own transcript of that thread, and its model provider received the text. Globe can't delete either.
+  - If the user wrote the post and deletes it before any agent reads it or is woken by it, no thread and no provider has a copy.
+- **Access control:** thread files have mode 0600. `spaces.json` gets its mode from the umask. **Target:** write `spaces.json` the same way as thread files.
+- **Sharing between providers:** today, text moves from one provider to another only through the explicit handoff. The board adds a second path that needs no approval for each post. Update the README's promise about earlier messages when the board ships.
+- **Agent trust:** agent output and repository content are untrusted. Posts on the message board are untrusted too (§4.5). A worktree is not a sandbox. Agents can act without asking, within their own permission settings. Globe shows each permission request and offers **Stop**. Child processes don't inherit a parent CLI's identity or messaging channel.
+- **Human override:** **Stop**, **Deny**, and review before a commit, merge or push. A push first checks that the head the user reviewed is still the head.
+
+---
+
+## 14. Risks & open questions
+
+| Risk or question | Impact | Mitigation or next step | Owner |
+|---|---|---|---|
+| A crash cuts off every running agent | Lost work across all projects at once | §4.4 and §4.6, steps 1 to 4 | Owner to accept D13 |
+| An agent runs unsupervised between a host crash and the next host start (target) | It can run commands that nobody sees | Accept the gap, or add a watcher process that ends agents when the host dies | Owner, with D13 |
+| Agents that wake each other spend the user's allowance | Unexpected cost | Automatic wakes stay off until the user turns them on for a project (D17). The limits in §4.5 apply after that. | Owner to accept D17 and the limits in D14 |
+| A post carries a hidden instruction from one agent to another | A misled agent spreads bad instructions | Label posts as untrusted, and keep permission with the user. Labels lower the risk and don't remove it. | Open |
+| Codex behavior after a crash, and Codex board posts in a real turn, are untested | The design may need a Codex-specific step | Test both before §4.6, steps 1 and 5 | Open |
+| Pull request #3 starts terminals and commands from the window's process | A window crash would still cut them off after the agents move to the host | Decide whether the host owns them before §4.6, step 4 | Open |
+| Linux desktops may end the host together with the window | The crash guarantee could fail on some desktops | Run the first test in §4.4 on GNOME and KDE | Open |
+| Each save rewrites the whole transcript | Disk wear and battery drain on long runs. Dropped frames at 120 Hz on very long threads. | §4.3, item 2 | Owner to accept D10 |
+| Startup parses every transcript | Slow launch and high memory at the target scale | §4.3, item 1 | Owner to accept D10 |
+| Agent processes are never reclaimed | About 200 MB per idle agent | §4.3, item 3 | Owner to accept D11 |
+| Worktrees are never removed | The disk fills, faster when agents create build output | §4.3, item 4 | Owner to accept D12 |
+| Two Globe instances | Lost updates and a doubly resumed provider session | The host holds the data dir lock (§4.4) | Owner to accept D13 |
+| Moving a project folder orphans its threads | Threads vanish from the space | Key the store by a stable project id kept in `spaces.json`. Decide before the v2 layout ships, because v2 fixes the key. | Owner |
+| Several streams at once were never measured | The frame-rate target with 10 agents is unproven | Benchmark with the scripted Codex server or replayed Claude fixtures before relying on it | Open |
+| GPUI is pre-1.0 | API churn at each upgrade | Exact version pins. Tauri stays the fallback (D2). | Owner |
+| VoiceOver and physical input-method typing are untested | Accessibility gap | Listed as untested in CLAUDE.md | Open |
+| CLAUDE.md still says the first version is macOS only, but Linux builds have shipped since 2026-12-21 | Agents read a stale assumption | Update the working assumptions in CLAUDE.md | Owner |
+
+---
+
+## 15. Decision log
+
+Newest entries first. **Requested** marks a product direction that a contributor asked for in the pull request that added this file. Merging that pull request accepts it. **Proposed** marks a design that stays open until the owner marks it accepted.
+
+| # | Date | Decision | Alternatives considered | Why | Trade-off we accept |
+|---|---|---|---|---|---|
+| D17 | 2026-12-21 | **Proposed:** a mention wakes an idle agent only in a project where the user turned on automatic wakes | Wakes on by default, as an earlier draft had it. Ask the user before each wake. | A wake can spend the user's allowance and send post text to another provider before the user opens the board | Mentions wait for an agent to read them during a turn unless the user enables automatic wakes for that project. |
+| D16 | 2026-12-21 | **Requested:** `SYSTEM_DESIGN.md` is Globe's architecture document | Notes spread over CLAUDE.md and the README | Contributors and agents need one place to look | Every design change must update this file |
+| D15 | 2026-12-21 | **Proposed:** start Claude with `--setting-sources ""` in place of `--safe-mode` | Reach the board through shell commands | `--safe-mode` disables the board's MCP server. Both kept a test project's `CLAUDE.md`, hook and skill out. | Globe must check that the new flag keeps blocking other customizations after each CLI update |
+| D14 | 2026-12-21 | **Requested:** a built-in message board that agents use to talk to each other. **Proposed:** the design in §4.5. | Connect to Slack, Discord or GitHub. Use Claude's own agent messaging. | Agents need a way to talk that Globe controls and the user can see. MCP works with both providers. | Agent text crosses providers. Wakes cost usage. |
+| D13 | 2026-12-21 | **Requested:** surviving a crash is the first goal. **Proposed:** a separate agent host process. This moves the lock in D12 into the host. | Harden the single process only. One host process per agent. | A single process loses every agent to one drawing bug. One host per agent would need another process to own the board and the files. | A local protocol to version and test, and a second process. Agents run unsupervised between a host crash and the next host start. |
+| D12 | 2026-12-21 | **Proposed:** a **Remove checkout** action for worktrees, and an advisory lock on the data dir | Delete worktrees automatically on archive | Worktree disk grows without limit. A second instance can overwrite files. | Removing a checkout is a manual step |
+| D11 | 2026-12-21 | **Proposed:** end an idle agent's process after 10 minutes, and resume on the next prompt | Keep every process. A hard limit on running agents. | About 200 MB per process. The resume path already exists and has tests. | The first prompt after an idle period waits for the CLI to start |
+| D10 | 2026-12-21 | **Proposed:** thread store v2, with metadata apart from the transcript, an append-only event log and compaction | Keep snapshots and save less often. SQLite. | Removes the costs that grow with thread length, adds no dependency, and matches the reducer | A second on-disk format to migrate and test |
+| D9 | 2026-12-21 | Ship a Linux build for Wayland and X11, in commit `5598724` | Not recorded | Not recorded | CI and verification cover two platforms |
+| D8 | 2026-12-21 | Import from T3 Code, Claude Code and Codex through the read-only `sqlite3` CLI | Link `rusqlite` | Imports are one-time reads, and the CLI adds no C dependency | Requires `/usr/bin/sqlite3` |
+| D7 | 2026-12-20 | Drive Codex through app-server over stdio | Not recorded | Structured messages, with a JSON schema the CLI generates | Tied to the app-server protocol |
+| D6 | 2026-12-20 | One Git worktree per thread, stored in the data dir | Not recorded | Agents don't collide, and newer edits stay in the user's original folder (README) | Disk use per thread. Not a sandbox. |
+| D5 | 2026-12-20 | One JSON snapshot per thread, written by one archive worker | Not recorded | Not recorded. The code shows atomic replace and no dependency. | Save cost grows with thread length, which D10 addresses |
+| D4 | 2026-12-19 | Local only, with no accounts, cloud or sync | A hosted backend | Single user, and the agents bring their own accounts | No access from a second device |
+| D3 | 2026-12-19 | Drive existing agent CLIs, with no agent loop in Globe | Not recorded | Not recorded | Bound to CLI protocols. Recorded fixtures guard them. |
+| D2 | 2026-12-19 | Draw the UI with GPUI instead of Tauri | Tauri | 60 frames per second under load against 30 to 52, about 15% of a core against 59%, and 70 MiB against 209 MiB | Pre-1.0 API, and hand-built text components |
+| D1 | 2026-12-18 | A native desktop app in Rust, built from scratch | Not recorded | Not recorded | A smaller UI library ecosystem |
+
+---
+
+## Appendix A: Boring defaults for Globe
+
+Start here unless a section above gives a reason not to.
+
+| Need | Default | Move off it when… |
+|---|---|---|
+| Thread storage | JSON files per thread, written by the one archive worker | A query must cross threads. Add SQLite as a derived index first, not as the store. |
+| Concurrency | OS threads, `async_channel` and GPUI's executors, in two processes once §4.4 ships | Never add an async runtime such as tokio without a measured need. |
+| New provider | One module that turns the CLI's messages into `session::Event`, plus a variant in `Provider` | The enum stops fitting, and a design note says why. |
+| Communication between agents | The message board, with mentions | Never pass text between agents out of the user's sight. |
+| Search | None | F11 ships. |
+| Cache | None. The in-memory `Session` is the working copy. | A measurement shows a slow read. |
+| Long lists | Virtualized, with measured row heights | Never. |
+| Stream updates | Applied at most once per frame, in bounded blocks | Never. |
+| Invariants | In the reducer and in filesystem operations, such as no-clobber writes and atomic renames, each with a test | Never move one into UI code alone. |
+| Files that change the user's project | Git worktrees | Never write to the user's original checkout for a Git thread. |
+
+## Appendix B: Red-flag checklist
+
+Status on 2026-12-21. A checked box means the red flag is present.
+
+- [ ] Writing to two datastores from app code with no outbox or CDC. Globe writes each session to one store. A worktree and its record reconnect through the thread id.
+- [ ] Uniqueness rules enforced only in application code. Thread ids come from UUIDs and file names, and imports use `persist_noclobber`.
+- [x] Read-modify-write on shared data with no lock. Two Globe instances can overwrite each other's files. The fix is D13.
+- [ ] Network calls with no timeout, or retries of operations that aren't idempotent.
+- [ ] Timestamps from different machines deciding which came first. Globe runs on one machine.
+- [ ] A cache with no invalidation plan. The project graph rescans on file events.
+- [ ] A schema change that old rows can't handle. Fields default, and load upgrades old records.
+- [x] Averages instead of percentiles for latency. The experiments report frame rates from single runs. Report p95 for open and save times once Globe measures them.
+- [x] Personal data with no deletion path. Threads can only be archived. The fix is F10.
+- [x] Nobody has tried restoring a backup. The target restore test is in §8.
+
+## Appendix C: Chapter map (DDIA 2nd ed.)
+
+| Ch | Title | Use it for |
+|---|---|---|
+| 1 | Trade-Offs in Data Systems Architecture | §4: OLTP vs analytics, system of record vs derived data, cloud vs self-hosted |
+| 2 | Defining Nonfunctional Requirements | §2, §3, §8, §12: latency percentiles, reliability, scalability, maintainability |
+| 3 | Data Models and Query Languages | §5: relational vs document vs graph, normalization, event sourcing |
+| 4 | Storage and Retrieval | §6: B-trees vs LSM-trees, indexes, column stores, vector and full-text search |
+| 5 | Encoding and Evolution | §7: schemas, compatibility, rolling upgrades, dataflow through APIs, databases and messages |
+| 6 | Replication | §10: leaders and followers, replication lag, failover |
+| 7 | Sharding | §10: shard keys, hot spots, rebalancing, secondary indexes |
+| 8 | Transactions | §9.1: ACID, isolation levels, lost updates, write skew |
+| 9 | The Trouble with Distributed Systems | §8: unreliable networks and clocks, partial failure |
+| 10 | Consistency and Consensus | §9.2: linearizability, ordering, consensus, coordination services |
+| 11 | Batch Processing | §11.2: batch jobs, rebuilding derived data |
+| 12 | Stream Processing | §11.3: event logs, CDC, delivery guarantees |
+| 13 | A Philosophy of Streaming Systems | §11.1: designing around dataflow and derived data |
+| 14 | Doing the Right Thing | §13: privacy, ethics, responsibility |

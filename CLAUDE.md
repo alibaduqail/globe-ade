@@ -2,6 +2,8 @@
 
 An agentic development environment: an app for running and supervising coding agents, in the vein of [T3 Code](https://t3.codes), with the visual language of the Arc browser.
 
+[SYSTEM_DESIGN.md](SYSTEM_DESIGN.md) is the architecture document. Read it before you change storage, the agent runtime, the message board or how processes are split.
+
 ## Working assumptions
 
 These are assumptions the owner can overturn, not settled decisions. Build on them, and settle a doubt by prototype instead of by asking.

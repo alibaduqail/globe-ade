@@ -172,6 +172,8 @@ export function NewThreadScreen({
                   key={level}
                   accessibilityRole="radio"
                   accessibilityState={{ checked: on }}
+                  // Without this VoiceOver reads the drawn circle aloud.
+                  accessibilityLabel={`${warn ? 'Warning. ' : ''}${PERMISSIONS[level].label}. ${PERMISSIONS[level].meaning}`}
                   onPress={() => setPermissions(level)}
                   style={[styles.level, on && (warn ? styles.onWarning : styles.on)]}
                 >

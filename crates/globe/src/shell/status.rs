@@ -1,7 +1,7 @@
 //! The marks that say what a thread or a space is doing.
 use super::{Shell, Space};
 use crate::{
-    chat::{Chat, State},
+    chat::{State, Summary},
     motion::reduce_motion,
 };
 use gpui::{prelude::*, *};
@@ -20,12 +20,12 @@ pub(super) enum Mark {
 
 impl Mark {
     /// A thread whose last reply the user has seen has nothing to report.
-    pub fn of(chat: &Chat) -> Option<Self> {
-        Some(match chat.state() {
+    pub fn of(chat: &Summary) -> Option<Self> {
+        Some(match chat.state {
             State::Waiting => Self::Waiting,
             State::Preparing(_) | State::Running | State::Stopping => Self::Running,
             State::Error | State::Failed => Self::Failed,
-            State::Done if chat.unread() => Self::Done,
+            State::Done if chat.unread => Self::Done,
             State::Done => return None,
             State::Stopped => Self::Stopped,
             State::Draft => Self::Draft,
@@ -101,9 +101,9 @@ impl Space {
     pub(super) fn mark(&self, cx: &App) -> Option<Mark> {
         self.threads
             .iter()
-            .map(|thread| thread.read(cx))
-            .filter(|chat| !chat.archived() && (chat.busy() || chat.unread()))
-            .filter_map(Mark::of)
+            .map(|thread| thread.read(cx).summary())
+            .filter(|chat| !chat.archived && (chat.busy || chat.unread))
+            .filter_map(|chat| Mark::of(&chat))
             .min()
     }
 }

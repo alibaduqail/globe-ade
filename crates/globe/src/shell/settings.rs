@@ -57,7 +57,7 @@ impl Shell {
         let space = &self.spaces[self.active];
         if self.panel.is_none()
             && space.page == Page::Chat
-            && !space.threads[space.selected].read(cx).archived()
+            && !space.threads[space.selected].read(cx).summary().archived
         {
             space.threads[space.selected].update(cx, |chat, cx| {
                 chat.draft_focus(window, cx).focus(window, cx);

@@ -94,11 +94,8 @@ impl Space {
     }
 
     fn thread_height(&self, i: usize, cx: &App) -> Pixels {
-        px(if self.threads[i].read(cx).branch_name().is_some() {
-            49.
-        } else {
-            35.
-        })
+        let branch = self.threads[i].read(cx).summary().branch;
+        px(if branch.is_some() { 49. } else { 35. })
     }
 
     /// The list places rows without laying out the ones out of view, so this
@@ -125,7 +122,7 @@ impl Space {
             .threads
             .iter()
             .map(|thread| thread.read(cx))
-            .filter(|chat| chat.open())
+            .filter(|chat| chat.summary().open())
             .map(Chat::id)
             .collect();
         self.project.groups.retain(|id| live.contains(id));
@@ -184,7 +181,7 @@ impl Shell {
             space
                 .threads
                 .iter()
-                .find(|t| t.entity_id() == id && t.read(cx).open())
+                .find(|t| t.entity_id() == id && t.read(cx).summary().open())
                 .cloned()
         };
         let (Some(from), Some(to)) = (live(source.thread), live(target)) else {
@@ -477,11 +474,11 @@ impl Shell {
         let space = &self.spaces[index];
         let thread = &space.threads[i];
         let id = thread.entity_id();
-        let chat = thread.read(cx);
-        let mark = Mark::of(chat);
-        let state = chat.state().label();
-        let title = chat.heading();
-        let branch = chat.branch_name().map(str::to_owned);
+        let chat = thread.read(cx).summary();
+        let mark = Mark::of(&chat);
+        let state = chat.state.label();
+        let title = chat.title.to_string();
+        let branch = chat.branch.as_ref().map(|branch| branch.to_string());
         let lifted = self.lifted == Some(id) && cx.has_active_drag();
         let menu_for = thread.clone();
         let row = div()
@@ -499,7 +496,7 @@ impl Shell {
             .rounded(px(8.))
             .cursor_pointer()
             .hover(|s| s.bg(rgba(0xffffff19)))
-            .when(chat.drafted(), |s| {
+            .when(chat.drafted, |s| {
                 let ink = rgb(State::Draft.color());
                 s.relative().bg(ink.opacity(0.16)).child(
                     div()

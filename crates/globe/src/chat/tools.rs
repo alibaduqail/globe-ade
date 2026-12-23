@@ -80,8 +80,9 @@ impl Chat {
                 if let Some(view) = &self.tools.github {
                     view.update(cx, |view, cx| view.refresh(cx));
                 } else {
-                    let view =
-                        cx.new(|cx| crate::github::GitHub::new(target, self.title(), window, cx));
+                    let view = cx.new(|cx| {
+                        crate::github::GitHub::new(target, &self.record.title, window, cx)
+                    });
                     cx.subscribe_in(
                         &view,
                         window,

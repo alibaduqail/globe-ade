@@ -124,7 +124,7 @@ fn the_sidebar_redraws_when_a_thread_changes_but_not_for_streamed_text(cx: &mut 
     });
     cx.run_until_parked();
     assert_eq!(
-        chats[0].read_with(cx, |chat, _| chat.state().label()),
+        chats[0].read_with(cx, |chat, _| chat.summary().state.label()),
         "Error"
     );
     assert!(column.get() > before, "Done became Error");
@@ -277,4 +277,21 @@ fn rows_below_a_thread_group_start_where_it_ends(cx: &mut TestAppContext) {
     assert_eq!(below.top(), group.bottom() + px(3.));
     assert_eq!(below.left(), group.left());
     assert_eq!(below.right(), group.right());
+}
+
+#[gpui::test]
+fn a_named_draft_shows_in_the_sidebar_after_an_error(cx: &mut TestAppContext) {
+    let (shell, cx) = setup(cx);
+    let chat = add_threads(&shell, cx, ["Plan"].map(String::from).into_iter()).remove(0);
+    let row = cx.debug_bounds("thread-0").unwrap().center();
+    cx.simulate_click(row, Modifiers::default());
+    cx.update(|window, cx| chat.update(cx, |chat, cx| chat.fail_validation(window, cx)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("draft-line-0").is_none());
+    cx.simulate_input(" again");
+    assert_eq!(
+        chat.read_with(cx, |chat, _| chat.summary().state.label()),
+        "Error"
+    );
+    assert!(cx.debug_bounds("draft-line-0").is_some());
 }

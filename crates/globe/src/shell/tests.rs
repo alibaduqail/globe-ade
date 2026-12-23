@@ -439,7 +439,7 @@ fn command_comma_and_escape_restore_the_active_page(cx: &mut TestAppContext) {
     cx.run_until_parked();
     shell.read_with(cx, |shell, cx| {
         assert_eq!(
-            shell.spaces[0].threads[0].read(cx).heading(),
+            shell.spaces[0].threads[0].read(cx).summary().title,
             "before and after"
         );
     });
@@ -611,8 +611,8 @@ fn drafts_rename_and_archive_follow_the_selected_thread(cx: &mut TestAppContext)
             let chat = space.threads[space.selected].read(cx);
             (
                 space.threads.len(),
-                chat.title().to_owned(),
-                chat.archived(),
+                chat.summary().title.into_owned(),
+                chat.summary().archived,
             )
         })
     };
@@ -709,7 +709,7 @@ fn removing_a_space_saves_the_sent_prompt_before_the_next_ui_batch(cx: &mut Test
         let chat = space.threads[space.selected].read(cx);
         assert_eq!(chat.turns().len(), 1);
         assert_eq!(chat.turns()[0].prompt.as_deref(), Some("test prompt"));
-        assert_eq!(chat.title(), "test prompt");
+        assert_eq!(chat.summary().title, "test prompt");
     });
 }
 
@@ -778,13 +778,16 @@ fn loading_history_respects_a_new_thread_selection(cx: &mut TestAppContext) {
     shell.read_with(view, |s, cx| {
         let restored = &s.spaces[1];
         assert_eq!(
-            restored.threads[restored.selected].read(cx).title(),
+            restored.threads[restored.selected].read(cx).summary().title,
             "Previous conversation"
         );
         let space = &s.spaces[s.active];
         assert_eq!(space.threads.len(), 2);
         assert!(space.threads[space.selected].read(cx).untouched());
-        assert_eq!(space.threads[1].read(cx).title(), "Previous conversation");
+        assert_eq!(
+            space.threads[1].read(cx).summary().title,
+            "Previous conversation"
+        );
     });
 }
 
@@ -915,7 +918,10 @@ fn command_bar_finds_named_threads_across_spaces(cx: &mut TestAppContext) {
     shell.read_with(w, |s, cx| {
         assert_eq!(s.active, 0);
         assert_eq!(
-            s.spaces[0].threads[s.spaces[0].selected].read(cx).title(),
+            s.spaces[0].threads[s.spaces[0].selected]
+                .read(cx)
+                .summary()
+                .title,
             "Compare compiler output"
         );
     });

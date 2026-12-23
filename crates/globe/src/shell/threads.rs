@@ -1,6 +1,6 @@
 use super::{Page, Shell, Space, startup::Threads, thread_groups::Row};
 use crate::{
-    chat::{Changed, Chat, Settled},
+    chat::{Changed, Chat, Settled, Summary},
     history::{Record, millis},
     press::Press,
 };
@@ -33,18 +33,18 @@ impl Section {
         Self::Archived,
     ];
 
-    fn of(chat: &Chat) -> Self {
-        if chat.archived() {
+    fn of(chat: &Summary) -> Self {
+        if chat.archived {
             Self::Archived
-        } else if chat.needs_attention() {
+        } else if chat.needs_attention {
             Self::Waiting
-        } else if chat.busy() {
+        } else if chat.busy {
             Self::Running
-        } else if chat.settled() {
+        } else if chat.settled {
             Self::Settled
-        } else if chat.pinned() {
+        } else if chat.pinned {
             Self::Pinned
-        } else if chat.drafted() {
+        } else if chat.drafted {
             Self::Drafts
         } else {
             Self::Threads
@@ -125,12 +125,17 @@ impl Space {
                     let items = self.indices(group, cx);
                     let place = items
                         .iter()
-                        .map(|&i| Section::of(self.threads[i].read(cx)))
+                        .map(|&i| Section::of(&self.threads[i].read(cx).summary()))
                         .min();
                     (place.unwrap_or(Section::Threads), Row::Group(items))
                 }
-                None if chat.vacant() => continue,
-                None => (Section::of(chat), Row::Thread(i)),
+                None => {
+                    let chat = chat.summary();
+                    if chat.vacant {
+                        continue;
+                    }
+                    (Section::of(&chat), Row::Thread(i))
+                }
             };
             sections[place as usize].1.push(row);
         }
@@ -156,7 +161,7 @@ impl Space {
 
     /// Unfolds the section that holds a thread.
     pub(super) fn uncover(&mut self, thread: &Entity<Chat>, cx: &App) {
-        self.unfold(Section::of(thread.read(cx)), true);
+        self.unfold(Section::of(&thread.read(cx).summary()), true);
     }
 
     fn grouped(&self, chat: &Chat) -> bool {
@@ -170,7 +175,7 @@ impl Space {
             .into_iter()
             .partition::<Vec<_>, _>(|thread| {
                 let chat = thread.read(cx);
-                *thread == selected || !chat.vacant() || self.grouped(chat)
+                *thread == selected || !chat.summary().vacant || self.grouped(chat)
             });
         for thread in dropped {
             // The file can still hold a draft that was cleared a moment ago.
@@ -228,7 +233,7 @@ impl Shell {
         })
         .detach();
         cx.subscribe_in(&chat, window, |shell, chat, _: &Changed, window, cx| {
-            if !chat.read(cx).open() {
+            if !chat.read(cx).summary().open() {
                 shell.remove_closed_member(chat, window, cx);
             }
             shell.mark_read(cx);
@@ -242,11 +247,11 @@ impl Shell {
         .detach();
         // A streaming reply notifies the chat all the time. The sidebar only
         // draws again for what it shows.
-        let mut shown = None;
+        let mut shown: Option<Summary> = None;
         cx.observe(&chat, move |_, chat, cx| {
-            let summary = Some(chat.read(cx).summary());
-            if shown != summary {
-                shown = summary;
+            let summary = chat.read(cx).summary();
+            if shown.as_ref() != Some(&summary) {
+                shown = Some(summary.into_owned());
                 cx.notify();
             }
         })
@@ -477,7 +482,7 @@ impl Shell {
     pub(super) fn on_new_thread(&self, index: usize, cx: &App) -> bool {
         let space = &self.spaces[index];
         let chat = space.threads[space.selected].read(cx);
-        space.page == Page::Chat && chat.vacant() && !space.grouped(chat)
+        space.page == Page::Chat && chat.summary().vacant && !space.grouped(chat)
     }
 
     /// Marks the replies on screen as seen.
@@ -545,6 +550,10 @@ impl Shell {
                         Row::Group(items) => shell.group_row(index, &items, cx).into_any_element(),
                     });
                     let room = size(bounds.size.width, height).map(AvailableSpace::Definite);
+                    if cfg!(test) {
+                        let drawn = row.layout_as_root(room, window, cx).height;
+                        assert_eq!(drawn, height, "`Space::row_height` must match the row");
+                    }
                     row.prepaint_as_root(origin, room, window, cx);
                     drawn.push(row);
                 }

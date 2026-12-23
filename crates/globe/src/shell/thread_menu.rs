@@ -1,6 +1,6 @@
 //! The menu a right click opens on a thread in the sidebar.
 use super::Shell;
-use crate::chat::Chat;
+use crate::chat::{Chat, Summary};
 use gpui::{prelude::*, *};
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 
@@ -25,11 +25,17 @@ impl Shell {
             return;
         }
         let chat = thread.read(cx);
-        let (archived, pinned, busy) = (chat.archived(), chat.pinned(), chat.busy());
-        let (settled, can_settle) = (chat.settled(), chat.can_settle());
+        let Summary {
+            archived,
+            pinned,
+            busy,
+            settled,
+            can_settle,
+            ..
+        } = chat.summary();
         let grouped = space.project.groups.members(chat.id()).is_some();
         let current = &space.threads[space.selected];
-        let can_split = current != thread && current.read(cx).open();
+        let can_split = current != thread && current.read(cx).summary().open();
         let shell = cx.entity().downgrade();
         let thread = thread.clone();
         let item = move |title: &'static str, act: Act| {

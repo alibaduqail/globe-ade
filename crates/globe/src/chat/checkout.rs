@@ -95,7 +95,7 @@ impl Chat {
         )
     }
 
-    pub fn branch_name(&self) -> Option<&str> {
+    pub(super) fn branch_name(&self) -> Option<&str> {
         self.record
             .worktree
             .as_ref()

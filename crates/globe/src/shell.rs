@@ -211,7 +211,7 @@ impl Shell {
             worker,
             preferences,
             watcher: None,
-            grain: cx.global::<Accent>().tile.clone(),
+            grain: theme::dither(),
             welcome: None,
             placeholder: first_run,
             importing: None,
@@ -732,9 +732,9 @@ impl Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Every way to change the space or its theme ends in a render, so the colour follows here.
-        let palette = self.spaces[self.active].project.theme.palette();
-        if cx.global::<Accent>().palette != palette {
-            cx.global_mut::<Accent>().palette = palette;
+        let ink = self.spaces[self.active].project.theme.palette().ink;
+        if cx.global::<Accent>().0 != ink {
+            cx.set_global(Accent(ink));
         }
         let viewport = window.viewport_size();
         let width = self.sidebar_size(window).width;

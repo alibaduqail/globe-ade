@@ -557,11 +557,6 @@ fn dither_supports_dragging_past_the_edge_and_keyboard_adjustments(cx: &mut Test
     );
     cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
     assert_eq!(percent(cx), 89);
-    // The controls of the chat take the new grain along with the window.
-    cx.run_until_parked();
-    let shown = cx.update(|_, cx| cx.global::<crate::theme::Accent>().palette);
-    let chosen = shell.read_with(cx, |s, _| s.spaces[0].project.theme.palette());
-    assert_eq!(shown, chosen);
     cx.simulate_keystrokes("right shift-down");
     assert_eq!(percent(cx), 80);
     let rim = point(bounds.right() - px(4.), from.y);

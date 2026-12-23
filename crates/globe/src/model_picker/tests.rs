@@ -434,15 +434,15 @@ fn the_slider_is_empty_until_a_level_is_known(cx: &mut TestAppContext) {
     cx.update(crate::initialize);
     let (picker, cx) = show(cx, Model::default(), Some(None));
     let mut events = cx.events(&picker);
-    assert!(cx.debug_bounds("effort-handle").is_some());
+    assert!(cx.debug_bounds("effort-fill").is_some());
     // Claude has not reported what this one runs at, though it has as many levels.
     click(cx, "model-haiku");
     cx.run_until_parked();
-    assert!(cx.debug_bounds("effort-handle").is_none());
+    assert!(cx.debug_bounds("effort-fill").is_none());
     assert_eq!(events.try_recv().unwrap(), claude("haiku"));
     click(cx, "effort-low");
     assert_eq!(events.try_recv().unwrap(), level("low"));
-    assert!(cx.debug_bounds("effort-handle").is_some());
+    assert!(cx.debug_bounds("effort-fill").is_some());
 }
 
 #[gpui::test]

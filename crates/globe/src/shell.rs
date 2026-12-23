@@ -285,14 +285,15 @@ impl Shell {
             }
         })
         .detach();
+        let graph = cx.new(|_| Graph::new(project.theme));
         let chat = self.chat(
             Record::new(project.root.clone()),
             &project.profile.model,
             environment.clone(),
+            graph.clone(),
             window,
             cx,
         );
-        let graph = cx.new(|_| Graph::new(project.theme));
         self.spaces.push(Space {
             project,
             environment,

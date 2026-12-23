@@ -78,6 +78,12 @@ impl Drift {
         }
     }
 
+    /// The height of these rows, with the space above each.
+    pub fn span(&self, rows: Range<usize>) -> f32 {
+        let rows = self.bands.get(rows).unwrap_or_default();
+        rows.iter().map(|band| band.gap + band.height).sum()
+    }
+
     pub fn replace(&mut self, rows: Range<usize>, bands: impl IntoIterator<Item = Band>) {
         let (start, at_end, old) = (rows.start, rows.end == self.bands.len(), self.bands.len());
         self.bands.splice(rows, bands);

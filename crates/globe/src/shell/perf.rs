@@ -313,7 +313,8 @@ fn open(shell: &Entity<Shell>, cx: &mut VisualTestContext, record: Record) -> En
             let model = s.spaces[0].project.profile.model.clone();
             let chat = {
                 let environment = s.spaces[0].environment.clone();
-                s.chat(record, &model, environment, window, cx)
+                let graph = s.spaces[0].graph.clone();
+                s.chat(record, &model, environment, graph, window, cx)
             };
             s.spaces[0].threads.insert(0, chat.clone());
             s.spaces[0].selected = 0;
@@ -337,6 +338,77 @@ fn stream_new_thread() {
 #[ignore = "measurement"]
 fn stream_long_thread() {
     stream("stream_frame_5mb", 5 << 20);
+}
+
+/// A thread that has just been sent a prompt, with the graph of this repository.
+fn waiting<'a>(cx: &'a mut TestAppContext) -> (Entity<Chat>, &'a mut VisualTestContext) {
+    let store = Store::new(1, 7, 1);
+    let (shell, view) = launch(&store, cx);
+    view.simulate_resize(size(px(1320.), px(840.)));
+    wait(view, |cx| listed(&shell, cx, 0) == 7);
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let theme = Theme::for_space(0);
+    let scanned = graph::Graph::scanned(&root.canonicalize().unwrap(), theme);
+    let graph = view.update(|_, cx| cx.new(|_| scanned));
+    shell.update(view, |shell, _| shell.spaces[0].graph = graph);
+    let mut record = Record::new(store.projects[0].clone());
+    record.title = "Waiting".into();
+    let chat = open(&shell, view, record);
+    let prompt = globe_core::session::Command::Prompt("Go".into());
+    feed(
+        &chat,
+        view,
+        vec![Event::ProcessStarted, Event::Sent(prompt)],
+    );
+    (chat, view)
+}
+
+/// Draws the next frame of the display, `ms` after the last.
+fn tick(cx: &mut VisualTestContext, ms: u64) {
+    cx.executor().advance_clock(Duration::from_millis(ms));
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    cx.run_until_parked();
+}
+
+/// One frame of the globe that spins while the agent works, and of what follows it: files that
+/// fly to the text, and words that sharpen.
+#[test]
+#[ignore = "measurement"]
+fn globe_wait() {
+    let mut cx = context();
+    let (chat, view) = waiting(&mut cx);
+    (0..60).for_each(|_| tick(view, 16));
+    let spin: Vec<_> = (0..120).map(|_| cost(|| tick(view, 30)).0).collect();
+    report("globe_wait", &spin);
+    let id = block(9_000_000);
+    let begin = Event::BlockStarted {
+        block: id,
+        kind: BlockKind::Text,
+    };
+    feed(&chat, view, vec![begin]);
+    let text = REPLY.repeat(6);
+    let mut samples = Vec::new();
+    // A chunk of about four words every 48 ms, faster than the recorded replies.
+    let words: Vec<_> = text.split_inclusive(' ').collect();
+    for (i, chunk) in words
+        .chunks(4)
+        .flat_map(|chunk| [chunk, &[], &[]])
+        .enumerate()
+    {
+        let frame = cost(|| {
+            if i % 3 == 0 {
+                let delta = Event::BlockDelta {
+                    block: id,
+                    text: chunk.concat(),
+                };
+                feed(&chat, view, vec![delta]);
+            }
+            tick(view, 16);
+        });
+        samples.push(frame.0);
+    }
+    report("reveal", &samples);
+    quit(cx);
 }
 
 /// One frame of a flick through a thread.

@@ -2,7 +2,6 @@ use super::{History, Record, Worker, click, open, wait};
 use gpui::{TestAppContext, px, size};
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -58,8 +57,7 @@ fn agent(temp: &Path) -> PathBuf {
             script.push_str(&format!("printf '%s\\n' '{msg}'\n"));
         }
     }
-    fs::write(&program, script).expect("fixture");
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).expect("executable");
+    globe_testing::script(&program, &script);
     program
 }
 
@@ -273,8 +271,7 @@ echo '{"method":"item/started","params":{"threadId":"thread","turnId":"t","item"
 echo '{"method":"item/completed","params":{"threadId":"thread","turnId":"t","item":{"type":"agentMessage","id":"a","text":"Codex reply"}}}'
 echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t","status":"completed"}}}'
 "#;
-    fs::write(&program, script.replace("CONFIG", &result.to_string())).unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    globe_testing::script(&program, &script.replace("CONFIG", &result.to_string()));
     program
 }
 
@@ -298,11 +295,10 @@ fn provider_change_keeps_the_worktree_but_separates_histories(cx: &mut TestAppCo
     let mut worker = Worker::start(storage.clone());
     let claude = agent(temp.path());
     let replay = fs::read_to_string(&claude).unwrap();
-    fs::write(
+    globe_testing::script(
         &claude,
-        replay.replace("set -eu", "set -eu\nprintf '%s\\n' \"$@\" > args"),
-    )
-    .unwrap();
+        &replay.replace("set -eu", "set -eu\nprintf '%s\\n' \"$@\" > args"),
+    );
     let (chat, w) = open(cx, Record::new(root.clone()), &worker);
     chat.update(w, |chat, _| chat.executable = Some(claude.clone()));
     w.simulate_input("first provider private context");
@@ -538,11 +534,10 @@ fn imported_chat_resumes_in_a_verified_worktree_or_offers_an_editable_handoff(
     );
     let claude = agent(temp.path());
     let replay = fs::read_to_string(&claude).unwrap();
-    fs::write(
+    globe_testing::script(
         &claude,
-        replay.replace("set -eu", "set -eu\nprintf '%s\\n' \"$@\" > args"),
-    )
-    .unwrap();
+        &replay.replace("set -eu", "set -eu\nprintf '%s\\n' \"$@\" > args"),
+    );
     let (chat, w) = open(cx, record.clone(), &worker);
     chat.update(w, |chat, _| chat.executable = Some(claude));
     assert!(w.debug_bounds("fresh-session").is_some());

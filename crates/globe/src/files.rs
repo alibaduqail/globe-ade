@@ -144,9 +144,10 @@ mod tests {
         fs::write(tmp.path().join("main.rs"), "").unwrap();
         let locked = tmp.path().join("database");
         fs::create_dir(&locked).unwrap();
+        let unlocked = fs::metadata(&locked).unwrap().permissions();
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
         let files = scan(tmp.path());
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&locked, unlocked).unwrap();
         assert_eq!(files.unwrap(), [PathBuf::from("main.rs")]);
     }
     #[test]

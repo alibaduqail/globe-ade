@@ -2,7 +2,6 @@
 //! without signing in, contacting a provider or running any tool.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 
@@ -93,8 +92,7 @@ recv
 echo '{"id":2,"result":{"turn":{"id":"t","status":"inProgress"}}}'
 echo '{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"t","status":"inProgress"}}}'
 "#.replace("CONFIG",&config.to_string());
-    fs::write(&program, script + body).expect("write mock");
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).expect("chmod");
+    globe_testing::script(&program, &(script + body));
     let (runtime, updates) = start_codex_with_effort(
         program,
         dir.to_owned(),

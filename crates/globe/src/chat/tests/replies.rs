@@ -9,7 +9,6 @@ use gpui::{Entity, TestAppContext, VisualTestContext};
 use serde_json::Value;
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
 
@@ -27,8 +26,7 @@ gate() { while ! test -f "$1"; do sleep 0.02; done; }
 
 fn write_agent(dir: &Path, script: &str) -> PathBuf {
     let path = dir.join("replay");
-    fs::write(&path, format!("{SHELL}{script}while recv; do :; done\n")).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    globe_testing::script(&path, &format!("{SHELL}{script}while recv; do :; done\n"));
     path
 }
 

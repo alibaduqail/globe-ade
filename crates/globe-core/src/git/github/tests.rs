@@ -1,7 +1,7 @@
 use super::{Gh, repository};
 use crate::git::{Target, command::text, create};
 use serde_json::{Value, json};
-use std::{ffi::OsStr, fs, os::unix::fs::PermissionsExt, path::Path};
+use std::{ffi::OsStr, fs, path::Path};
 use tempfile::{TempDir, tempdir};
 
 fn git(root: &Path, args: &[&str]) {
@@ -30,7 +30,7 @@ fn fixture() -> (TempDir, Target, Gh) {
     );
     let tree = create(&project, &root, "globe/task", None).expect("linked worktree");
     let program = dir.path().join("gh");
-    fs::write(
+    globe_testing::script(
         &program,
         r#"#!/bin/sh
 set -eu
@@ -53,9 +53,7 @@ case "$2" in
     ;;
 esac
 "#,
-    )
-    .expect("fake gh");
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).expect("executable");
+    );
     (
         dir,
         Target {

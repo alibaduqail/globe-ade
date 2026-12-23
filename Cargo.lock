@@ -1988,6 +1988,7 @@ dependencies = [
  "dirs",
  "euclid",
  "globe-core",
+ "globe-testing",
  "gpui",
  "gpui-base",
  "gpui-component",
@@ -2018,9 +2019,17 @@ dependencies = [
  "async-channel",
  "async-io",
  "futures-lite",
+ "globe-testing",
  "rustix",
  "serde",
  "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "globe-testing"
+version = "0.1.0"
+dependencies = [
  "tempfile",
 ]
 

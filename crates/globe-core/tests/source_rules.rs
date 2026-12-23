@@ -20,6 +20,11 @@ const RULES: &[Rule] = &[
         owners: &["globe/src/shell/shortcuts.rs", "globe/src/shell/profile.rs"],
         instead: "Use `shortcuts::label`, which reads the keys from the binding.",
     },
+    Rule {
+        text: "from_mode(0o7",
+        owners: &[],
+        instead: "Use `globe_testing::script`. Linux can refuse to run a script that a test wrote itself.",
+    },
 ];
 
 fn visit(folder: &Path, check: &mut impl FnMut(&Path, &str)) {

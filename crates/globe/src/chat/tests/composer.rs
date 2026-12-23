@@ -2,7 +2,7 @@ use super::{Chat, Record, Worker, click, open, wait};
 use crate::{chat::Changed, history::History};
 use globe_core::{runtime::Update, session::Event};
 use gpui::{Entity, TestAppContext, VisualTestContext, px, size};
-use std::{cell::Cell, fs, os::unix::fs::PermissionsExt, path::Path};
+use std::{cell::Cell, fs, path::Path};
 
 #[gpui::test]
 fn a_mention_and_the_panel_leave_the_draft_alone(cx: &mut TestAppContext) {
@@ -111,8 +111,7 @@ fn program(dir: &Path) -> std::path::PathBuf {
         }
     }
     script.push_str("done\n");
-    fs::write(&path, script).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    globe_testing::script(&path, &script);
     path
 }
 
@@ -183,7 +182,7 @@ fn failed_turn_leaves_followup_for_review(cx: &mut TestAppContext) {
     let source = fs::read_to_string(&script)
         .unwrap()
         .replace("sleep 0.02; done", "sleep 0.02; done\nexit 5");
-    fs::write(&script, source).unwrap();
+    globe_testing::script(&script, &source);
     chat.update(w, |c, _| c.executable = Some(script));
     w.simulate_input("first");
     click(w, "send");
@@ -443,7 +442,7 @@ fn claude_runs_the_model_and_effort_named_on_the_button(cx: &mut TestAppContext)
         let source = fs::read_to_string(&script)
             .unwrap()
             .replace("set -eu", "set -eu\nprintf '%s\\n' \"$@\" > args");
-        fs::write(&script, source).unwrap();
+        globe_testing::script(&script, &source);
         fs::write(tmp.path().join("release"), "").unwrap();
         chat.update(w, |c, _| c.executable = Some(script));
         chat.read_with(w, |c, cx| {

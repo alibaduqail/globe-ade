@@ -667,18 +667,16 @@ fn drafts_rename_and_archive_follow_the_selected_thread(cx: &mut TestAppContext)
 
 #[gpui::test]
 fn removing_a_space_saves_the_sent_prompt_before_the_next_ui_batch(cx: &mut TestAppContext) {
-    use std::{fs, os::unix::fs::PermissionsExt, time::Instant};
+    use std::time::Instant;
     cx.executor().allow_parking();
     let storage = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
     let path = project.path().canonicalize().unwrap();
     let program = project.path().join("replay");
-    fs::write(
+    globe_testing::script(
         &program,
         "#!/bin/sh\nset -e\nread -r line\n: > received\nread -r line\n",
-    )
-    .unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    );
 
     let (shell, view) = setup(cx);
     view.update(|w, cx| {

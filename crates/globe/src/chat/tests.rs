@@ -243,7 +243,6 @@ fn request_buttons_send_the_displayed_decision(cx: &mut TestAppContext) {
         claude,
         session::{Command, Decision},
     };
-    use std::os::unix::fs::PermissionsExt;
     cx.update(crate::initialize);
     cx.executor().allow_parking();
     for (fixture, button) in [
@@ -283,8 +282,7 @@ fn request_buttons_send_the_displayed_decision(cx: &mut TestAppContext) {
                 _ => {}
             }
         }
-        fs::write(&program, script).unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        globe_testing::script(&program, &script);
         let worker = Worker::start(project.path().into());
         let (chat, view) = open(cx, Record::new(project.path().into()), &worker);
         chat.update(view, |chat, _| chat.executable = Some(program));

@@ -196,6 +196,8 @@ pub struct Thread {
     last_save: Instant,
     executable: Option<PathBuf>,
     effects: Vec<Effect>,
+    /// The provider refused to resume the session in the last source.
+    lost: bool,
 }
 
 // An owner on any OS thread can hold one.
@@ -226,6 +228,7 @@ impl Thread {
             last_save: Instant::now(),
             executable: None,
             effects: Vec::new(),
+            lost: false,
         }
     }
 
@@ -247,6 +250,19 @@ impl Thread {
 
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
+    }
+
+    /// The provider can no longer resume this thread's session, so only a
+    /// fresh start gets a reply.
+    pub fn session_lost(&self) -> bool {
+        self.lost
+    }
+
+    fn lost_message(&self, model: &Model) -> String {
+        format!(
+            "{} can't resume this session. Start fresh to go on.",
+            model.provider.name()
+        )
     }
 
     /// Shows a failure of something done for this thread, such as reading its files.
@@ -585,7 +601,11 @@ impl Thread {
         for update in updates {
             let event = match update {
                 Update::Error(error) => {
-                    self.error = Some(error);
+                    // The process ending must not hide why nothing will work.
+                    self.error = Some(match self.lost {
+                        true => format!("{} {error}", self.lost_message(&model)),
+                        false => error,
+                    });
                     other = true;
                     continue;
                 }
@@ -609,7 +629,15 @@ impl Thread {
                     decision: Decision::Deny { message },
                     ..
                 }) => self.effects.push(Effect::Declined(message.clone())),
-                Event::TurnStarted { .. } | Event::RequestOpened { .. } => checkpoint = true,
+                Event::ResumeFailed => {
+                    self.lost = true;
+                    self.error = Some(self.lost_message(&model));
+                }
+                Event::TurnStarted { .. } => {
+                    self.lost = false;
+                    checkpoint = true;
+                }
+                Event::RequestOpened { .. } => checkpoint = true,
                 Event::TurnFinished { outcome } => {
                     completed = *outcome == Outcome::Completed && !self.stopping;
                     if !completed {

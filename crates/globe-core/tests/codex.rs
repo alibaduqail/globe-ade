@@ -431,3 +431,32 @@ fn a_prompt_runs_only_under_the_permissions_chosen_for_it() {
         }
     }
 }
+
+#[test]
+fn a_thread_codex_will_not_resume_is_reported_as_lost() {
+    let dir = tempdir().expect("worktree");
+    let program = dir.path().join("mock codex");
+    globe_testing::script(
+        &program,
+        r#"#!/bin/sh
+read -r line
+echo '{"id":0,"result":{"userAgent":"codex"}}'
+read -r line
+read -r line
+echo '{"id":1,"error":{"code":-32600,"message":"no rollout found"}}'
+"#,
+    );
+    let (_runtime, updates) = start_codex(
+        program,
+        checked(dir.path()),
+        &Session::new(),
+        Some(globe_core::session::SessionId::new("gone")),
+        None,
+        Settings::default(),
+    );
+    let mut lost = false;
+    while let Ok(update) = block_on(updates.recv()) {
+        lost |= matches!(update, Update::Event(Event::ResumeFailed));
+    }
+    assert!(lost);
+}

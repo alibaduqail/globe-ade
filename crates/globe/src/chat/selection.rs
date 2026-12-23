@@ -187,10 +187,21 @@ impl Chat {
         }
         let choice = self.thread.choice();
         if last.session.is_some() && last.model.same_provider(choice) {
-            let origin = record.origin.as_ref()?;
-            if index >= origin.turns {
+            let lost = self.thread.session_lost();
+            let imported = record
+                .origin
+                .as_ref()
+                .is_some_and(|origin| index < origin.turns);
+            if !lost && !imported {
                 return None;
             }
+            let says = match lost {
+                true => "Go on without the old session".into(),
+                false => format!(
+                    "Send to resume the original {} chat",
+                    last.model.provider.name()
+                ),
+            };
             return Some(
                 div()
                     .flex()
@@ -199,10 +210,7 @@ impl Chat {
                     .text_size(px(12.))
                     .text_color(rgb(0xc6badf))
                     .flex_shrink_0()
-                    .child(div().min_w_0().flex_1().child(format!(
-                        "Send to resume the original {} chat",
-                        last.model.provider.name()
-                    )))
+                    .child(div().min_w_0().flex_1().child(says))
                     .child(
                         button("fresh-session", "Start fresh")
                             .acts_on(Serial(index))

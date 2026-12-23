@@ -87,6 +87,7 @@ impl Thread {
         }
         self.agent = None;
         self.error = None;
+        self.lost = false;
         self.save();
         Ok(())
     }

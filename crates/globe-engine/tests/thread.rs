@@ -259,3 +259,22 @@ fn shutdown_during_a_reply_keeps_what_the_agent_said() {
         TurnState::Finished(Outcome::Completed)
     ));
 }
+
+#[test]
+fn a_session_that_cannot_be_resumed_asks_for_a_fresh_start() {
+    let mut owner = Owner::new(&replay(TEXT, false));
+    owner.submit("first");
+    owner.run_until(|thread| !thread.busy() && thread.agent().is_none());
+    let gone = include_str!("../../../fixtures/claude-code/resume-missing.jsonl");
+    let program = owner.dir.path().join("gone");
+    globe_testing::script(&program, &(replay(gone, false) + "exit 1\n"));
+    owner.thread.use_program(program);
+    owner.submit("again");
+    owner.run_until(|thread| !thread.busy() && thread.agent().is_none());
+    assert!(owner.thread.session_lost());
+    assert!(owner.thread.error().unwrap().contains("can't resume"));
+    let index = *owner.thread.record().sources.last_key_value().unwrap().0;
+    owner.thread.start_fresh(index).unwrap();
+    assert!(!owner.thread.session_lost() && owner.thread.error().is_none());
+    assert_eq!(owner.thread.record().resume(&Model::default()), None);
+}

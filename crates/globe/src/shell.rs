@@ -7,14 +7,15 @@ use crate::{
     graph::Graph,
     history::Record,
     icon::Icon,
-    models::Model,
+    models::{Catalog, Model},
     motion::reduce_motion,
     spaces::{Intent, Project, Settings, Swipe},
-    theme::{self, Theme},
+    theme::{self, Accent, Theme},
 };
 use gpui::{prelude::*, *};
 use pane::{Pane, reusable};
 use settings::Panel;
+pub(crate) use sidebar::SpaceTip;
 pub(crate) use startup::Startup;
 use std::{path::PathBuf, sync::Arc, time::Instant};
 use subscriptions::Subscriptions;
@@ -235,6 +236,7 @@ impl Shell {
         // Opening a folder below saves the spaces, which clears the message.
         let load_error = this.error;
         Self::settle_idle_threads(cx);
+        cx.observe_global::<Catalog>(|_, cx| cx.notify()).detach();
         cx.on_release(Self::shutdown).detach();
         cx.on_app_quit(|this, cx| {
             this.shutdown(cx);
@@ -729,6 +731,11 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Every way to change the space or its theme ends in a render, so the colour follows here.
+        let ink = self.spaces[self.active].project.theme.palette().ink;
+        if cx.global::<Accent>().0 != ink {
+            cx.set_global(Accent(ink));
+        }
         let viewport = window.viewport_size();
         let width = self.sidebar_size(window).width;
         let collapsed = self.sidebar_collapsed && self.panel.is_none();

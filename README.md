@@ -54,11 +54,11 @@ To change project colors, open **Settings** and choose **Appearance**. On macOS,
 
 ## Make a space your own
 
-Click the project name to see every space. Type to find one, or choose **Edit this space…** to set its name, symbol and default model. Reorder spaces in **Settings → Spaces**.
+Click the project name to see every space. Type to find one, or choose **Edit this space…** to set its name, symbol and the model for new threads. Reorder spaces in **Settings → Spaces**.
 
 The row at the bottom of the sidebar holds the spaces you used last, and any space where an agent is working or needs you. Swipe or press **Control+Tab** to move through that row, or press **Command+1** through **Command+9** on macOS (Ctrl+1 through Ctrl+9 on Linux) to jump directly. **Pin** keeps a chat at the top of its space.
 
-Every composer has its own model picker. Search for a model or enter an exact model ID and choose its provider. You can return to **Use space default**. Changing models during a reply affects the next prompt.
+The button under each draft names the model and effort the next prompt will use. Click it to change them. Each model family that Claude Code and Codex offer your account has one row, with its versions beside it. You can also search, or type an exact model ID and choose its provider. The globe beside the list sets how hard the model works: click a band, or drag up and down. Changing either during a reply affects the next prompt.
 
 Switching providers keeps the transcript and working folder but starts a fresh provider session. To give the new agent context, click **Insert last exchange**. Review or edit the text before sending. Globe never transfers earlier messages automatically.
 
@@ -80,11 +80,11 @@ Press **⌘K** to find a space, thread, file or action. The command bar looks fo
 
 - **Terminal** opens a shell in the thread’s working folder. Return to chat or switch spaces to leave it running. **End** closes it. You can also toggle Terminal with Control and backtick.
 - **Run** saves setup, build and launch commands for the space. Each thread runs its own copy when you click **Run**. Environment overrides apply to those commands and are stored locally in plain text. Keep credentials out of these fields.
-- **Files** previews text and adds an editable path to your draft. You can also type **@** and part of a filename. **Attach text** copies the contents of selected UTF-8 files into the draft, up to 64 KiB per selection. Check the text before sending.
+- **Files** previews text and adds an editable path to your draft. You can also type **@** and part of a filename.
 
 Click **Split** inside a tool to keep the conversation beside it. Narrow windows can scroll sideways across panes.
 
-**Effort** sets a reasoning preference for the next prompt. Inherit leaves the setting to the provider, which can retain an earlier choice in a resumed session. During a reply, press Enter to queue another message. The queue advances on success and pauses on Stop, failure or a model mismatch. When an agent asks for permission or asks a question, type what to do instead and press Enter to decline with that text. Codex can’t take a reason with a decline, so Globe queues the text as a follow-up. Queued messages, and unsent text in a thread that already has messages, are held in memory.
+The round button sends a prompt. During a reply it stops the agent, or queues what you have typed. The queue advances on success and pauses on Stop, failure or a change of model or effort. When an agent asks for permission or asks a question, type what to do instead and press Enter to decline with that text. Codex can’t take a reason with a decline, so Globe queues the text as a follow-up. Queued messages, and unsent text in a thread that already has messages, are held in memory.
 
 ## Review on GitHub
 

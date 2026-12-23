@@ -151,6 +151,21 @@ impl Theme {
     }
 }
 
+/// The active space's bright colour, for the controls of the chat it shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Accent(pub Rgba);
+
+/// Text and icons drawn on [`Accent`].
+pub(crate) const ON_ACCENT: u32 = 0x17171c;
+
+impl Global for Accent {}
+
+impl Default for Accent {
+    fn default() -> Self {
+        Self(Theme::for_space(0).palette().ink)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Palette {
     top: Rgba,
@@ -248,7 +263,35 @@ pub fn dither() -> Arc<RenderImage> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Grain, Theme, dither};
+    use super::{Grain, HUES, ON_ACCENT, Theme, dither};
+    use gpui::{Rgba, rgb};
+
+    #[test]
+    fn dark_text_is_readable_on_every_space_colour() {
+        let light = |color: Rgba| {
+            let part = |c: f32| {
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * part(color.r) + 0.7152 * part(color.g) + 0.0722 * part(color.b)
+        };
+        for top in HUES {
+            for bottom in HUES {
+                let theme = Theme {
+                    top,
+                    bottom,
+                    grain: Grain::default(),
+                };
+                let ink = theme.palette().ink;
+                assert_eq!(ink.a, 1.);
+                let contrast = (light(ink) + 0.05) / (light(rgb(ON_ACCENT)) + 0.05);
+                assert!(contrast >= 4.5, "{top:?} {bottom:?}: {contrast}");
+            }
+        }
+    }
 
     #[test]
     fn both_gradient_stops_title_ink_and_grain_blend_together() {

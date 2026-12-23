@@ -152,7 +152,7 @@ impl Chat {
                     .text_color(rgb(0xb6abdf))
                     .text_size(px(13.))
                     .font_weight(FontWeight::MEDIUM)
-                    .child(self.model().provider.name()),
+                    .child(self.choice().provider.name()),
             )
             .child(
                 div()
@@ -180,20 +180,6 @@ impl Chat {
 
     fn composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let draft = self.draft(window, cx);
-        let busy = self.busy();
-        let state = self.state();
-        let (state, color) = (state.label(), state.color());
-        let action = if busy {
-            button("stop", if self.stopping { "Stopping…" } else { "Stop" })
-                .bg(rgb(0x6e3e46))
-                .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
-        } else {
-            button("send", "Send  ↑")
-                .bg(rgb(0xd5cafc))
-                .text_color(rgb(0x231b34))
-                .font_weight(FontWeight::SEMIBOLD)
-                .on_click(cx.listener(|this, _, w, cx| this.submit(w, cx)))
-        };
         let root = div()
             .debug_selector(|| "composer".into())
             .flex()
@@ -206,8 +192,7 @@ impl Chat {
             .px(px(14.))
             .py(px(12.))
             .gap(px(9.))
-            .children(self.queue_bar(cx))
-            .children(self.effort_bar(cx));
+            .children(self.queue_bar(cx));
         self.with_mentions(root, cx)
             .child(
                 Textarea::new(&draft)
@@ -217,63 +202,7 @@ impl Chat {
                     .w_full()
                     .text_size(px(15.)),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .text_size(px(12.))
-                    .child(self.selector(cx))
-                    .child(self.effort_button(cx))
-                    .child(
-                        button("attach", "Attach text")
-                            .px(px(7.))
-                            .text_size(px(12.))
-                            .on_click(cx.listener(|this, _, w, cx| this.attach_text(w, cx))),
-                    )
-                    .when(busy, |s| {
-                        s.child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(rgb(color))
-                                .child(state),
-                        )
-                    })
-                    .when(
-                        self.can_queue()
-                            && self.replying_to(cx).is_none()
-                            && !draft.read(cx).value().trim().is_empty(),
-                        |s| {
-                            s.child(
-                                button("queue", "Queue")
-                                    .px(px(7.))
-                                    .on_click(cx.listener(|this, _, w, cx| this.enqueue(w, cx))),
-                            )
-                        },
-                    )
-                    .child(
-                        container_query(move |size, _, _| {
-                            let hint = if busy || size.width < px(48.) {
-                                ""
-                            } else if size.width < px(222.) {
-                                "@ files"
-                            } else {
-                                "@ files · Shift + Enter for a new line"
-                            };
-                            div()
-                                .w_full()
-                                .text_right()
-                                .text_size(px(12.))
-                                .text_color(rgb(0xaaa7b7))
-                                .child(hint)
-                        })
-                        .flex_1()
-                        .w(px(0.))
-                        .h(px(18.)),
-                    )
-                    .child(action),
-            )
+            .child(self.composer_row(cx))
     }
 }
 
@@ -424,8 +353,5 @@ impl Chat {
                     })
                     .child(body),
             )
-            .when_some(self.picker.as_ref(), |root, picker| {
-                root.child(self.model_overlay(picker, cx))
-            })
     }
 }

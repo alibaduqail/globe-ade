@@ -78,6 +78,9 @@ pub(crate) struct Record {
     pub session: Session,
     #[serde(default)]
     pub model: Option<Model>,
+    /// The effort level chosen for this thread. Without one, the model's own level applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     #[serde(default)]
     pub sources: BTreeMap<usize, Source>,
     /// When the file this came from was last written.
@@ -100,6 +103,7 @@ impl Record {
             draft: String::new(),
             session: Session::new(),
             model: None,
+            effort: None,
             sources: BTreeMap::new(),
             saved: None,
         }

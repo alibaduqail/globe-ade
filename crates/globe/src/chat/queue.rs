@@ -47,7 +47,7 @@ impl Chat {
         if self.queue.messages.is_empty() {
             self.queue.paused = false;
         }
-        self.queue.messages.push_back(self.submission(text));
+        self.queue.messages.push_back(self.submission(text, cx));
         draft.update(cx, |input, cx| input.set_value("", window, cx));
         self.track_reply(cx);
         self.mentions = Default::default();
@@ -65,7 +65,7 @@ impl Chat {
             || self.picker.is_some()
             || self.error.is_some()
             || self.save_error
-            || !next.matches(self)
+            || !next.matches(self, cx)
         {
             self.queue.paused = true;
             return;
@@ -121,7 +121,7 @@ impl Chat {
                 ),
             );
         if !self.queue.sending {
-            if !self.busy() && next.matches(self) {
+            if !self.busy() && next.matches(self, cx) {
                 row = row.child(button("queue-resume", "Resume").on_click(cx.listener(
                     |this, _, w, cx| {
                         this.queue.paused = false;

@@ -37,7 +37,7 @@ impl Chat {
 
     /// Codex's decline has no field for a reason.
     fn decline_carries_reply(&self) -> bool {
-        match self.active_model().provider {
+        match self.active_provider() {
             Provider::Claude => true,
             Provider::Codex => false,
         }
@@ -126,7 +126,7 @@ impl Chat {
                 content = content
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(format!(
                         "Allow {} to use {tool}?",
-                        self.active_model().provider.name()
+                        self.active_provider().name()
                     )))
                     .when_some(description.clone(), |s, d| s.child(d))
                     .child(

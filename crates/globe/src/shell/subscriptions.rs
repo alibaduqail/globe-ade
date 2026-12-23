@@ -1,6 +1,9 @@
 //! Provider sign-ins belong to the computer, not to a project or its settings file.
 use super::settings::button;
-use crate::accounts::{Provider, Status};
+use crate::{
+    accounts::{Provider, Status},
+    logo,
+};
 use gpui::{prelude::*, *};
 use std::sync::{
     Arc,
@@ -157,7 +160,7 @@ impl Subscriptions {
             .py(px(20.))
             .border_b_1()
             .border_color(rgba(0xffffff16))
-            .child(provider_mark(provider));
+            .child(logo::tile(provider));
         let detail = match state {
             State::Idle | State::Checking => "Checking sign-in…".to_owned(),
             State::Ready(Status::SignedIn(plan)) => provider.account(*plan),
@@ -281,29 +284,6 @@ impl Render for Subscriptions {
                     .text_color(rgb(0xaaa9b7))
                     .child(note),
             )
-    }
-}
-
-fn provider_mark(provider: Provider) -> Div {
-    let tile = div()
-        .size(px(40.))
-        .flex_shrink_0()
-        .rounded(px(12.))
-        .flex()
-        .items_center()
-        .justify_center();
-    match provider {
-        Provider::Claude => tile
-            .bg(rgb(0x46312c))
-            .text_color(rgb(0xffab82))
-            .text_size(px(28.))
-            .child("✳"),
-        Provider::Codex => tile
-            .bg(rgb(0x293951))
-            .text_color(rgb(0x9fcbff))
-            .font_family("Menlo")
-            .text_size(px(17.))
-            .child(">_"),
     }
 }
 

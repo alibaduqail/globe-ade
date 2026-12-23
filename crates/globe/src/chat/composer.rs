@@ -1,191 +1,126 @@
-use super::{Chat, Provider, view::button};
-use crate::models;
+//! The row under the draft: the model and effort on the left, and one round button on the right.
+use super::Chat;
+use crate::{
+    motion::reduce_motion,
+    shell::SpaceTip,
+    theme::{Accent, ON_ACCENT},
+};
+use globe_core::session::Status;
 use gpui::{prelude::*, *};
-use std::{fs::OpenOptions, io::Read, os::unix::fs::OpenOptionsExt, path::PathBuf};
+use std::time::Duration;
 
-const MAX_ATTACHMENT: usize = 64 * 1024;
+const ARROW: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M8 13V3M3.8 7.2L8 3l4.2 4.2" fill="none" stroke="black" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+/// A dot on the edge of an otherwise empty square, so that turning the square moves it in a circle.
+const MOON: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="46" height="46" viewBox="0 0 46 46"><circle cx="36.8" cy="9.2" r="3" fill="black"/></svg>"##;
+const ORBIT: Duration = Duration::from_millis(2600);
 
-fn attachments(paths: Vec<PathBuf>) -> Result<String, String> {
-    let mut result = String::new();
-    for path in paths {
-        let name = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .replace(char::is_control, " ");
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(
-                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
-            )
-            .open(&path)
-            .map_err(|e| format!("Cannot attach {name}. {e}"))?;
-        if !file.metadata().is_ok_and(|meta| meta.is_file()) {
-            return Err("Choose regular text files.".into());
-        }
-        let mut bytes = Vec::new();
-        file.take((MAX_ATTACHMENT + 1) as u64)
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("Cannot read {name}. {e}"))?;
-        let text = std::str::from_utf8(&bytes)
-            .ok()
-            .filter(|s| !s.contains('\0'))
-            .ok_or_else(|| format!("{name} is not a UTF-8 text file."))?;
-        let fence =
-            "`".repeat(3.max(text.split(|ch| ch != '`').map(str::len).max().unwrap_or(0) + 1));
-        result.push_str(&format!(
-            "\n\nAttached file · {name}\n{fence}\n{text}\n{fence}\n"
-        ));
-        if result.len() > MAX_ATTACHMENT {
-            return Err("Select up to 64 KiB of text per attachment batch.".into());
-        }
-    }
-    Ok(result)
+/// `name` is what the button does, for its tooltip and for screen readers.
+fn round(id: &'static str, name: &'static str, size: Pixels) -> Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .role(Role::Button)
+        .aria_label(name)
+        .tooltip(move |_, cx| cx.new(|_| SpaceTip(name.into())).into())
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .size(size)
+        .flex_shrink_0()
+        .relative()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
 }
 
 impl Chat {
-    pub(super) fn attach_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let choice = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some("Insert text in draft".into()),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let result = match choice.await {
-                Ok(Ok(Some(paths))) => cx.background_spawn(async move { attachments(paths) }).await,
-                Ok(Ok(None)) => return,
-                _ => Err("Couldn’t select attachments.".into()),
-            };
-            let _ = cx.update(|window, cx| {
-                this.update(cx, |chat, cx| {
-                    if chat.archived() {
-                        return;
-                    }
-                    match result {
-                        Ok(text) => {
-                            chat.draft(window, cx)
-                                .update(cx, |input, cx| input.insert(text, window, cx));
-                            chat.mentions = Default::default();
-                            chat.error = None;
-                        }
-                        Err(error) => chat.error = Some(error),
-                    }
-                    cx.notify();
-                })
-            });
-        })
-        .detach();
-    }
-
-    fn toggle_effort(&mut self, cx: &mut Context<Self>) {
-        if self.checkout.preparing.is_some() {
-            return;
-        }
-        if self.effort_choices.take().is_some() {
-            cx.notify();
-            return;
-        }
-        let model = self.model().clone();
-        self.effort_choices = Some(Vec::new());
-        if model.provider == Provider::Claude {
-            self.effort_choices = Some(
-                globe_core::runtime::CLAUDE_EFFORTS
-                    .iter()
-                    .map(|v| v.to_string())
-                    .collect(),
-            );
-        } else {
-            cx.spawn(async move |this, cx| {
-                let requested = model.clone();
-                let options = cx
-                    .background_spawn(async move {
-                        models::catalog().and_then(|rows| {
-                            rows.into_iter()
-                                .find(|row| {
-                                    row.model.backend == model.backend
-                                        && if model.id.is_none() {
-                                            row.is_default
-                                        } else {
-                                            row.model == model
-                                        }
-                                })
-                                .map(|row| row.efforts)
-                                .filter(|v| !v.is_empty())
-                                .ok_or_else(|| {
-                                    "Choose a Codex model that advertises reasoning effort."
-                                        .to_string()
-                                })
-                        })
-                    })
-                    .await;
-                let _ = this.update(cx, |this, cx| {
-                    if this.model() != &requested || this.effort_choices.is_none() {
-                        return;
-                    }
-                    match options {
-                        Ok(values) => this.effort_choices = Some(values),
-                        Err(error) => {
-                            this.effort_choices = None;
-                            this.error = Some(error);
-                        }
-                    }
-                    cx.notify();
-                });
+    pub(super) fn composer_row(&self, cx: &mut Context<Self>) -> Div {
+        let busy = self.busy();
+        let typed = !self.draft_value(cx).trim().is_empty();
+        // A reply to an open request leaves through that request's own button.
+        let queue = typed && self.can_queue() && self.replying_to(cx).is_none();
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(self.selector(cx).flex_1().w(px(0.)).h(px(30.)).ml(px(-5.)))
+            .when(busy, |row| row.child(self.stop_button(queue, cx)))
+            .when(!busy || queue, |row| {
+                row.child(self.send_button(queue, typed, cx))
             })
-            .detach();
-        }
-        cx.notify();
     }
 
-    pub(super) fn effort_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        button("effort", "Effort")
-            .px(px(7.))
-            .gap(px(4.))
-            .text_size(px(12.))
+    fn send_button(&self, queue: bool, typed: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let accent = cx.global::<Accent>().0;
+        let (id, name) = if queue {
+            ("queue", "Queue")
+        } else {
+            ("send", "Send")
+        };
+        round(id, name, px(32.))
+            .bg(accent)
+            .when(!typed, |button| button.opacity(0.35))
+            .when(typed, |button| {
+                button.cursor_pointer().hover(|button| button.opacity(0.85))
+            })
+            .child(svg().data(ARROW).size(px(15.)).text_color(rgb(ON_ACCENT)))
+            .on_click(cx.listener(move |this, _, w, cx| {
+                if queue {
+                    this.enqueue(w, cx)
+                } else {
+                    this.submit(w, cx)
+                }
+            }))
+    }
+
+    /// `small` leaves room for the button that queues a draft.
+    fn stop_button(&self, small: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let accent = cx.global::<Accent>().0;
+        let waiting = self.record.session.status() == Status::WaitingOnUser;
+        let moving = !self.stopping && !waiting && !reduce_motion(cx);
+        let square = if small { px(8.) } else { px(10.) };
+        let name = if self.stopping { "Stopping" } else { "Stop" };
+        round("stop", name, if small { px(26.) } else { px(32.) })
+            .bg(rgba(0xffffff14))
+            .when(!small && !self.stopping, |button| {
+                let moon = svg().data(MOON).absolute().size(px(46.)).text_color(accent);
+                button.child(
+                    div()
+                        .absolute()
+                        .left(px(-4.))
+                        .top(px(-4.))
+                        .size(px(40.))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(accent.opacity(0.27))
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(-4.))
+                                .top(px(-4.))
+                                .size(px(46.))
+                                .child(if moving {
+                                    moon.with_timed_transformation(
+                                        TimedTransformation::rotation(ORBIT, Default::default())
+                                            .with_max_fps(30.),
+                                    )
+                                } else {
+                                    moon
+                                }),
+                        ),
+                )
+            })
             .child(
                 div()
-                    .max_w(px(58.))
-                    .truncate()
-                    .text_color(rgb(0xd5cafc))
-                    .child(self.effort.clone().unwrap_or_else(|| "⌄".into())),
+                    .size(square)
+                    .rounded(px(2.5))
+                    .bg(rgb(0xf0edf7))
+                    .when(self.stopping, |square| square.opacity(0.4)),
             )
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_effort(cx)))
-    }
-
-    pub(super) fn effort_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let choices = self.effort_choices.as_ref()?;
-        let mut options = div().flex().items_center().flex_wrap().gap(px(4.));
-        if choices.is_empty() {
-            return Some(
-                options
-                    .text_size(px(12.))
-                    .child("Reading model capabilities…"),
-            );
-        }
-        for value in std::iter::once(None).chain(choices.iter().cloned().map(Some)) {
-            let label = value.clone().unwrap_or_else(|| "Inherit".into());
-            options = options.child(
-                div()
-                    .id(format!("effort-{label}"))
-                    .debug_selector(|| format!("effort-{label}"))
-                    .rounded(px(6.))
-                    .px(px(8.))
-                    .py(px(5.))
-                    .text_size(px(12.))
+            .when(!self.stopping, |button| {
+                button
                     .cursor_pointer()
-                    .when(value == self.effort, |row| row.bg(rgb(0x51476f)))
-                    .hover(|row| row.bg(rgb(0x443e56)))
-                    .child(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.checkout.preparing.is_none() {
-                            this.effort_choices = None;
-                            this.effort = value.clone();
-                            cx.notify();
-                        }
-                    })),
-            );
-        }
-        Some(options)
+                    .hover(|button| button.bg(rgba(0xffffff26)))
+                    .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
+            })
     }
 }

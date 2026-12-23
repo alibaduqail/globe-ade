@@ -180,7 +180,7 @@ impl Chat {
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
-        let mut model = self.model().clone();
+        let mut model = self.model(cx);
         model.id = Some("-invalid".into());
         assert!(model.validate().is_err());
         self.record.model = Some(model);

@@ -302,7 +302,7 @@ fn codex_declines_and_takes_the_text_as_the_next_prompt(cx: &mut TestAppContext)
     };
     let (run, chat, w) = Run::start(cx, model, |dir| {
         let thread = serde_json::json!({"id": 1, "result": {
-            "model": "local-model", "modelProvider": "openai", "thread": {"id": "thread"}, "cwd": dir,
+            "model": "gpt-6.2-sol", "modelProvider": "openai", "thread": {"id": "thread"}, "cwd": dir,
             "sandbox": {"type": "workspaceWrite"}, "approvalPolicy": "on-request", "approvalsReviewer": "user",
         }});
         let script = r#"recv

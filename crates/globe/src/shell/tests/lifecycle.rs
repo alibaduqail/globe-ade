@@ -173,7 +173,8 @@ fn choosing_a_model_does_not_leave_an_empty_thread_behind(cx: &mut TestAppContex
     for _ in 0..3 {
         click(w, "new-thread");
         click(w, "choose-model");
-        click(w, "model-codex");
+        click(w, "model-opus");
+        w.simulate_keystrokes("escape");
         assert!(w.debug_bounds("thread-0").is_none());
         // Pressing it again keeps the model that was just chosen.
         let chosen = selected(&shell, w);

@@ -5,6 +5,8 @@ use crate::{
     accounts::Provider,
     flow::{Band, MAP_INSET},
     history::Source,
+    logo,
+    models::Catalog,
     motion::reduce_motion,
 };
 use chunks::{Body, Rows};
@@ -65,7 +67,7 @@ struct Section {
     start: usize,
     body: Body,
     details: Option<Details>,
-    author: Option<(Provider, SharedString)>,
+    author: Option<Source>,
     // Completing the block and receiving its tool result are separate events.
     version: Option<(BlockState, bool)>,
 }
@@ -303,16 +305,8 @@ impl Live {
             }
             if !turn.items.is_empty() {
                 let author = self.section(&mut next, Key::Author(i));
-                if author.author.is_none()
-                    && let Some(source) = sources.get(&i)
-                {
-                    let provider = source.model.provider;
-                    let label = if source.resolved.is_empty() {
-                        source.model.label()
-                    } else {
-                        format!("{} · {}", provider.name(), source.resolved)
-                    };
-                    author.author = Some((provider, label.into()));
+                if author.author.is_none() {
+                    author.author = sources.get(&i).cloned();
                 }
             }
             for item in &turn.items {
@@ -457,29 +451,20 @@ impl Live {
                     .child(section.body.part(part)),
             ),
             Key::Author(_) => {
-                let (provider, label) = section
-                    .author
-                    .clone()
-                    .unwrap_or((Provider::Claude, "Claude Code".into()));
+                let (provider, label) = match &section.author {
+                    Some(source) => (
+                        source.model.provider,
+                        cx.global::<Catalog>()
+                            .author(&source.model, &source.resolved),
+                    ),
+                    None => (Provider::Claude, Provider::Claude.name().into()),
+                };
                 row.flex_row()
                     .items_center()
                     .gap(px(8.))
                     .text_size(px(14.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(
-                        div()
-                            .text_size(px(20.))
-                            .text_color(rgb(if provider == Provider::Claude {
-                                0xffa678
-                            } else {
-                                0x83d3be
-                            }))
-                            .child(if provider == Provider::Claude {
-                                "✳"
-                            } else {
-                                "◇"
-                            }),
-                    )
+                    .child(logo::mark(provider, px(17.)))
                     .child(div().min_w_0().truncate().child(label))
             }
             Key::Notice(_) => row

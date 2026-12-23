@@ -39,8 +39,8 @@ fn a_space_profile_is_one_edit_and_keeps_the_folder(cx: &mut TestAppContext) {
     cx.simulate_input("  Side project  ");
     click(cx, "profile-symbol-9");
     click(cx, "profile-model");
-    assert!(cx.debug_bounds("model-inherit").is_none());
-    click(cx, "model-codex");
+    click(cx, "model-gpt-6.3-astra");
+    assert!(cx.debug_bounds("model-picker").is_none());
     assert!(!file.exists());
     click(cx, "profile-save");
     assert!(cx.debug_bounds("composer").is_some());
@@ -52,8 +52,8 @@ fn a_space_profile_is_one_edit_and_keeps_the_folder(cx: &mut TestAppContext) {
     assert_eq!(saved.profile.model.provider, Provider::Codex);
     shell.read_with(cx, |s, cx| {
         assert_eq!(
-            s.spaces[0].threads[0].read(cx).model(),
-            &saved.profile.model
+            s.spaces[0].threads[0].read(cx).model(cx),
+            saved.profile.model
         );
     });
 
@@ -165,7 +165,7 @@ fn overrides_stay_with_their_thread_and_pins_stay_with_their_space(cx: &mut Test
             let chat = space.threads[space.selected].read(cx);
             (
                 s.active,
-                chat.model().provider,
+                chat.model(cx).provider,
                 chat.pinned(),
                 chat.id().to_owned(),
             )
@@ -174,11 +174,12 @@ fn overrides_stay_with_their_thread_and_pins_stay_with_their_space(cx: &mut Test
     click(w, "space-menu");
     click(w, "profile");
     click(w, "profile-model");
-    click(w, "model-codex");
+    click(w, "model-gpt-6.2-sol");
     click(w, "profile-save");
     assert_eq!(selected(w).1, Provider::Codex);
     click(w, "choose-model");
-    click(w, "model-claude");
+    click(w, "model-opus");
+    w.simulate_keystrokes("escape");
     click(w, "pin");
     assert!(w.debug_bounds("pinned-threads").is_some());
     let first = selected(w);
@@ -205,8 +206,11 @@ fn overrides_stay_with_their_thread_and_pins_stay_with_their_space(cx: &mut Test
     w.simulate_keystrokes("cmd-1");
     assert_eq!(selected(w), first);
     click(w, "choose-model");
-    click(w, "model-inherit");
-    assert_eq!(selected(w).1, Provider::Codex);
+    click(w, "model-gpt-6.2-sol");
+    // The panel stays open after a choice, so that the effort can be set as well.
+    assert!(w.debug_bounds("model-picker").is_some());
+    w.simulate_keystrokes("escape");
+    assert_eq!((selected(w).0, selected(w).1), (0, Provider::Codex));
     w.simulate_keystrokes("ctrl-tab");
     assert_eq!(selected(w).0, 1);
     w.simulate_keystrokes("ctrl-shift-tab");

@@ -4,7 +4,7 @@ use crate::{
     history::{Record, Source},
     live::Live,
     model_picker::ModelPicker,
-    models::Model,
+    models::{Catalog, Model},
 };
 use globe_core::{
     runtime::{self, Runtime, Update},
@@ -29,7 +29,7 @@ mod view;
 pub(crate) use tools::Tool;
 use tools::{Intent, Tools};
 
-const PLACEHOLDER: &str = "Ask the agent to work on this project…";
+const PLACEHOLDER: &str = "Ask the agent, or type @ to add a file";
 
 pub(crate) struct Changed;
 impl EventEmitter<Changed> for Chat {}
@@ -40,14 +40,18 @@ impl EventEmitter<Settled> for Chat {}
 
 #[derive(Clone)]
 struct Submission {
+    /// The level the user picked, if any. `effort` is the one that runs.
+    chosen: Option<String>,
     text: String,
     model: Model,
     effort: Option<String>,
 }
 
 impl Submission {
-    fn matches(&self, chat: &Chat) -> bool {
-        &self.model == chat.model() && self.effort == chat.effort
+    // The choice alone can match, so a prompt sent before the model lists loaded still goes out.
+    fn matches(&self, chat: &Chat, cx: &App) -> bool {
+        (self.model == *chat.choice() || self.model == chat.model(cx))
+            && (self.chosen == chat.record.effort || self.effort == chat.level(cx))
     }
 }
 
@@ -124,8 +128,6 @@ pub(crate) struct Chat {
     pub(crate) pane_focus: FocusHandle,
     mentions: mentions::Mentions,
     queue: queue::Queue,
-    effort: Option<String>,
-    effort_choices: Option<Vec<String>>,
     record: Record,
     default_model: Model,
     picker: Option<Entity<ModelPicker>>,
@@ -172,8 +174,6 @@ impl Chat {
             pane_focus: cx.focus_handle(),
             mentions: Default::default(),
             queue: Default::default(),
-            effort: None,
-            effort_choices: None,
             checkout: Checkout::new(&record),
             tools: Tools::default(),
             environment,
@@ -219,6 +219,11 @@ impl Chat {
             } else if matches!(event, InputEvent::Change) {
                 this.draft_changed(cx);
             }
+        })
+        .detach();
+        cx.observe_global::<Catalog>(|chat, cx| {
+            chat.live.update(cx, |_, cx| cx.notify());
+            cx.notify();
         })
         .detach();
         self.draft = Some(draft.clone());
@@ -307,7 +312,7 @@ impl Chat {
 
     /// The user has not chosen anything here yet.
     pub fn untouched(&self) -> bool {
-        self.can_reuse() && self.record.model.is_none() && self.effort.is_none()
+        self.can_reuse() && self.record.model.is_none() && self.record.effort.is_none()
     }
 
     pub fn needs_attention(&self) -> bool {
@@ -462,11 +467,12 @@ impl Chat {
         .detach();
     }
 
-    fn submission(&self, text: String) -> Submission {
+    fn submission(&self, text: String, cx: &App) -> Submission {
         Submission {
             text,
-            model: self.model().clone(),
-            effort: self.effort.clone(),
+            model: self.model(cx),
+            chosen: self.record.effort.clone(),
+            effort: self.level(cx),
         }
     }
 
@@ -491,24 +497,23 @@ impl Chat {
             return;
         }
         self.error = None;
-        if let Err(error) = self.model().validate() {
+        let model = self.model(cx);
+        if let Err(error) = model.validate() {
             self.error = Some(error);
             cx.notify();
             return;
         }
-        if self.executable.is_none() && self.model().provider.program().is_none() {
+        if self.executable.is_none() && model.provider.program().is_none() {
             self.missing_provider(cx);
             return;
         }
-        if self.record.session.turns().is_empty() {
-            self.record
-                .model
-                .get_or_insert_with(|| self.default_model.clone());
+        // The model on the button must not move under a prompt that is already on its way.
+        if self.record.session.turns().is_empty() || self.choice().id.is_none() {
+            self.record.model = Some(model);
         }
-        self.effort_choices = None;
         self.mentions = Default::default();
         self.in_workspace(
-            Intent::Prompt(self.submission(text.to_string())),
+            Intent::Prompt(self.submission(text.to_string(), cx)),
             window,
             cx,
         );
@@ -521,7 +526,7 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !submission.matches(self) {
+        if !submission.matches(self, cx) {
             self.pause_queue();
             self.error = Some(
                 "Model or effort changed during checkout. Review the message before sending."
@@ -534,6 +539,7 @@ impl Chat {
             text,
             model,
             effort,
+            chosen: _,
         } = submission;
         if self
             .agent
@@ -680,7 +686,7 @@ impl Chat {
     ) {
         let before = self.state();
         let active = self.agent_active();
-        let model = self.active_model().clone();
+        let model = self.active_choice().clone();
         let old_request = self.request_id();
         let mut checkpoint = false;
         let mut completed = false;

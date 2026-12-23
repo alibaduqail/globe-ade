@@ -347,7 +347,7 @@ Profile(name, symbol, model: Model)
 Model(provider: Claude | Codex, id?, backend?)
 Record(id PK canonical UUIDv4, project FK -> Project.root, title, archived, pinned,  file: threads/v1/<UUIDv5 of project path>/<id>.json
        settled, updated_ms, draft?,
-       model?, worktree?: Worktree, origin?: Origin, sources: {turn index -> Source},
+       model?, effort?, worktree?: Worktree, origin?: Origin, sources: {turn index -> Source},
        session: Session)
 Source(model, session?: SessionId, resolved)        the provider session that produced turns from this index on
 Origin(t3, native_ids: [(Provider, id)], updated_ms, turns, branch?, linked_root?)    where an import came from

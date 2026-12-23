@@ -74,7 +74,7 @@ impl Chat {
                     .sources
                     .last_key_value()
                     .is_some_and(|(i, _)| *i < origin.turns)
-                    && self.record.resume(self.model()).is_none()
+                    && self.record.resume(self.choice()).is_none()
             }))
             && self.record.worktree.is_none()
             && (self.checkout.repository || git::checkout_root(&self.record.project).is_some())

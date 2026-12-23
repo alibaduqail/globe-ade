@@ -6,13 +6,13 @@
 
 This is the architecture document for Globe. Every design choice lives here or is linked from here.
 
-Globe is a local, single-user desktop app. It has no server, so the template's questions about replication, sharding and request throughput mostly don't apply. The scaling questions that do apply are local. How many agents can run at once? How many threads and projects does one person keep? How large does one transcript grow?
+Globe is a local, single-user desktop app. It has no server beyond a listener for the user's own phone (§13), so the template's questions about replication, sharding and request throughput mostly don't apply. The scaling questions that do apply are local. How many agents can run at once? How many threads and projects does one person keep? How large does one transcript grow?
 
 When two goals conflict, use this order: agents and their work survive a crash, then the window stays responsive, then memory stays low, then new features.
 
 This file does not cover terminals, Run commands or split views.
 
-[Remote access and mobile clients](docs/remote-mobile-design.md) is a proposal for extending this design to iOS and Android. Its choices remain open until recorded here.
+[Remote access and mobile clients](docs/remote-mobile-design.md) is a proposal for extending this design to iOS and Android. Its choices remain open until recorded here. The host side of phone access is built in `crates/globe-remote` (§4.1, §13, D24), and the app does not start it yet.
 
 Most sections separate what the code does today, marked **Now**, from the planned design, marked **Target**. A target item stays a proposal until the decision log in §15 marks it accepted.
 
@@ -172,7 +172,8 @@ Globe has no usage data yet. When these numbers were taken, on 2026-12-21, there
 | Session model | Agent-neutral reducer over `Event`s. Numbers each event with `Seq` and derives the status. | `globe_core::session` | State changes in one place, independent of the provider, and tests run without GPUI. |
 | Provider adapters | Translate CLI messages into `Event`s, and `Command`s into CLI messages | `globe_core::claude` for stream JSON, `globe_core::runtime::codex` for app-server JSON-RPC | Wire formats stay behind one boundary. Recorded fixtures are the ground truth. |
 | Agent runtime | One OS thread and one child process group per live agent. Orders writes and reads, and enforces **Stop**. | `globe_core::runtime` | A process monitor runs apart from the message queue, so **Stop** works even when output is blocked. |
-| Engine | Owns every thread, the model lists and the list of spaces, and is the only one that asks for a thread to be saved. Applies agent output on its own threads. Serves the window and, through the same types, other clients: watches, and changes that carry an id. No network listener calls it yet. | crate `globe-engine`, `engine.rs` | A busy window holds up no agent, and two clients can't save over each other. |
+| Engine | Owns every thread, the model lists and the list of spaces, and is the only one that asks for a thread to be saved. Applies agent output on its own threads. Serves the window and, through the same types, other clients: watches, and changes that carry an id. | crate `globe-engine`, `engine.rs` | A busy window holds up no agent, and two clients can't save over each other. |
+| Phone listener | The network edge for a phone: a WebSocket server on 127.0.0.1, pairing and the list of paired phones. Speaks `globe-protocol` and decides nothing about threads. Nothing listens until it is started, and the app does not start it yet. | crate `globe-remote` | One thread accepts and each connection has its own, so a slow phone holds up only itself. `async-tungstenite` on `async-io` adds no async runtime. |
 | Archive worker | One thread that loads and saves thread records and creates worktrees, in FIFO order | `archive.rs`, `history.rs` | File and Git work stays off the UI thread. One writer means saves never race each other. |
 | Primary store, the system of record | Thread records, the project list and preferences | JSON files in the data dir | No dependency, readable by people, atomic replace. |
 | Git | One worktree per thread, plus changes, commit, merge and push | The `git` CLI with a 90 s timeout, no prompts and a process-group kill, in `globe_core::git` | Uses the user's own Git configuration and credentials. |
@@ -192,7 +193,7 @@ Globe has no usage data yet. When these numbers were taken, on 2026-12-21, there
   The project graph, the transcript blocks in `Live` and the sidebar list are derived. A future search index would be derived too. Globe must be able to rebuild each of them from the systems of record.
 - **Operational vs analytical.** Operational only. Each `Session` counts its own diagnostics. Globe has no analytics or telemetry.
 - **Cloud services vs self-hosted.** Local only, by design. See the non-goals.
-- **Monolith vs services.** One binary. `globe-core` and `globe-engine` have no GPUI and no UI. `globe-engine` holds every thread, its rules and the engine that owns them. `globe` is the app. **Now**, everything except the CLIs runs in one process. **Target**, the binary runs as two processes, a window and an agent host. The reason for the split is crash isolation, not scale.
+- **Monolith vs services.** One binary. `globe-core`, `globe-engine` and `globe-remote` have no GPUI and no UI. `globe-engine` holds every thread, its rules and the engine that owns them. `globe-remote` lets a phone reach the engine. `globe` is the app. **Now**, everything except the CLIs runs in one process. **Target**, the binary runs as two processes, a window and an agent host. The reason for the split is crash isolation, not scale.
 
 ### 4.3 Target architecture for scale
 
@@ -365,6 +366,10 @@ Turn(prompt?, state: Queued | Running | Finished(outcome), items: [Item])
 Item(block: BlockId, state: Streaming | Completed | Aborted, content: Text | Thinking | ToolCall)
 ToolCall(call: ToolCallId, name, input: Partial | Complete, result?: ToolResult)
 
+Phone(id PK UUIDv4, name, key_sha256, created_ms, last_used_ms)                    file: devices.json
+HostId(UUIDv4)                     made once, so a phone knows the computer again  file: host-id
+both files are in the folder the listener is given
+
 Target, message board                                                               file: board/v1/<project key>/log.jsonl
 Project gains auto_wake, false by default                                           file: spaces.json
 Channel(name PK within the project, created_by: Author)
@@ -400,6 +405,8 @@ Code and tests enforce each of these rules. Do not weaken one without a decision
 - One damaged file never hides other threads. Load skips the file and reports it.
 - Nothing waits for an agent, Git, the disk or a watcher while a thread is locked.
 - A change from another client runs once for each id. A prompt's id is on disk before the prompt goes to the agent. A prompt that the record can't show to have gone or not comes back as unknown, and is never sent again.
+- The listener binds 127.0.0.1 only. Before a phone has signed in, it carries out nothing but `pair` and `sign_in`.
+- A phone's key is never stored, only its SHA-256. Removing a phone returns only once that is on disk, and nothing it asked for starts after that.
 - A thread runs at most one CLI process. A thread resumes a provider session only when its last turn came from the same provider and backend.
 - Earlier transcript text reaches a new provider only through the explicit, editable handoff.
 - Provider wire fields stay in `globe_core::claude` and `globe_core::runtime::codex`.
@@ -423,6 +430,7 @@ This section applies, because transcripts reach tens of megabytes per thread and
 - **Primary engine, now:** one JSON snapshot per thread at `threads/v1/<UUIDv5 of the project path>/<thread id>.json`. `History::save` writes a private temporary file in the same directory, calls `sync_all`, then renames it over the old file. `Settings::save` writes `spaces.json` the same way, without fsync. Both use `saved_file::prepare`, so the file mode is 0600.
 - **Primary engine, target:** one directory per thread at `threads/v2/<project key>/<thread id>/`, holding `meta.json`, `snapshot.json` and `events.jsonl` (§4.3).
 - **Message board, target:** one append-only log per project at `board/v1/<project key>/log.jsonl`, mode 0600. Deleting a post rewrites this log without it. Copies of the text can remain elsewhere (§13).
+- **Paired phones:** `devices.json` and `host-id`, mode 0600, written with `saved_file::prepare` and an fsync of the file and its folder. A `devices.json` that can't be read is renamed to `devices.unreadable-<ms>.json`, and nobody gets in until they pair again. The time of last use is written at most once an hour.
 - **Secondary indexes:** none. The directory per project is the index for "the threads of a project".
 - **Full-text search:** none. If F11 ships, build an SQLite FTS5 index from the thread files, store it apart from them, and make it rebuildable by deleting it. That is the condition for adding `rusqlite`, and the index would be derived data only.
 - **Vector search:** N/A. Globe has no semantic features.
@@ -443,7 +451,8 @@ This section applies, because transcripts reach tens of megabytes per thread and
 | Git | CLI | Text | `globe_core::git` | Runs with `LC_ALL=C`, no prompts and a 90 s timeout. |
 | Other apps' state | `sqlite3` CLI in read-only mode, and JSON lines | JSON | `discovery.rs`, `migration` | Skip an unknown or damaged row, and report it once. |
 | Globe's on-disk store | Files | JSON | Globe releases, file backups | See §7.2. |
-| Engine to its clients | In-process calls | Rust types | The window, and the network listener for a phone, which is not built | `globe-protocol` types stay out of the engine, so either can change alone. |
+| Engine to its clients | In-process calls | Rust types | The window and the phone listener | `globe-protocol` types stay out of the engine, so either can change alone. |
+| Listener to the phone app | WebSocket at `/ws` on loopback | JSON from `globe-protocol`, at most 1 MiB from the phone | `globe_remote` and `mobile/` | Both sides state their protocol versions first. [docs/remote-protocol.md](docs/remote-protocol.md) is the contract, and its examples in `fixtures/remote-protocol/` are replayed against the listener. |
 | **Target:** window to host | JSON lines over a Unix socket | JSON | The window and `globe host` | Exchange a protocol version first. The payload follows the rules for persisted events. |
 | **Target:** board tools | MCP over stdio | JSON-RPC | Claude Code and Codex | Add optional arguments only. Agents read the tool description at each start, so wording can change. |
 
@@ -472,6 +481,9 @@ This section applies, because transcripts reach tens of megabytes per thread and
 | The machine loses power | **Now:** everything since the last successful save is lost, which can include a prompt or a finished turn. **Target:** up to 2 s of streamed text is lost. Acknowledged prompts and finished turns are kept. | **Now:** the atomic replace keeps the last complete snapshot. **Target:** the flush rules in §4.3, item 2. |
 | An agent's worker thread panics | **Now:** the chat stays on **Running** and refuses new prompts until Globe restarts, because nothing records `ProcessExited`. Found by reading `Thread::submit_in`, not reproduced. **Target:** the turn ends as abandoned. | The host catches the panic and records `ProcessExited`. Step 1 in §4.6 fixes the current app. |
 | A client watches and never reads | Nothing | Its queue holds 256 batches of a thread or 1,024 changes of the list. A full queue ends that watch, and the engine goes on. A client that comes back with its cursor gets what it missed, or else a full copy. |
+| A phone goes silent, or takes no data | Nothing | The listener drops it after 15 s of silence, or when one message takes over 10 s to write. Its turns go on. It reconnects with its cursor. |
+| The list of paired phones can't be read | The listener reports why | No phone gets in. The old file is kept, and phones pair again (§6). |
+| A panic while a phone is served | That phone reconnects | Each connection has its own thread, which leaves the list of connections however it ends. |
 | A client loses the reply to a change | It asks again with the same id | The engine returns the first result and does nothing more. |
 | Globe crashes while it sends another client's prompt | The outcome is unknown | The id was saved first, so the same id can't send it again. A prompt that only waited in the queue is lost, as the desktop's queue is, and has no outcome. |
 | Agents wake each other in a loop (target) | The board shows that wakes are paused | The step limit, the hourly limit and the **Automatic wakes** switch (§4.5). |
@@ -525,6 +537,7 @@ Checklist:
 - **Write skew between agents.** In a project without Git, all chats edit the same folder, and two agents can overwrite each other's edits. The README warns the user. Globe doesn't prevent it. With Git, each thread has its own worktree, so agents share no files.
 - **Request answers.** Globe sends an answer only if the request is still open when the click completes. Button tests replace the request in the middle of a click. The engine checks under the thread's lock, so of two clients that answer one request, the first wins and the other is told it is closed.
 - **Locks.** A thread's lock, or else the lock of the thread list, and then the lock of the remote results. No thread lock is taken under the list's. Short disk lookups still run under a thread's lock: whether the project is in Git, and where the CLI is installed.
+- **Phone list.** The listener holds it for reading while it carries out a message, so a removal waits for that message. Nothing waits for a phone under it.
 
 ### 9.2 Consistency expectations
 
@@ -595,7 +608,7 @@ Globe writes each session to one store, so there are no dual writes. The provide
 
 ## 12. Observability & operations  `[Ch 2]`
 
-- **Logs:** two `eprintln!` calls report load problems. Nothing goes to a file. **Target:** a panic hook writes the time, version, thread name, source location and backtrace to a size-capped `crash.log` in the data dir. It leaves out the panic message, which can contain transcript text. After a crash, the window says so and offers to show the log. Nothing is uploaded.
+- **Logs:** two `eprintln!` calls report load problems. Nothing goes to a file. Globe installs no logger. The WebSocket library logs whole messages at trace level, keys included, and [source rules](crates/globe-core/tests/source_rules.rs) reject installing one. **Target:** a panic hook writes the time, version, thread name, source location and backtrace to a size-capped `crash.log` in the data dir. It leaves out the panic message, which can contain transcript text. After a crash, the window says so and offers to show the log. Nothing is uploaded.
 - **Metrics:** `Session::diagnostics` counts discrepancies, unrecognized events and unmatched events for each thread. Badges show agent state and save errors. **Target:** show the diagnostics in a debug view, and warn when a save takes longer than 100 ms.
 - **Verification:** `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`, and the `verify-globe` skill, which screenshots the real window.
 - **Deploy:** GitHub Actions builds an ad-hoc signed macOS app and a Linux x86-64 binary for each commit. The macOS app is not notarized. To roll back, install an earlier artifact.
@@ -607,7 +620,7 @@ Globe writes each session to one store, so there are no dual writes. The provide
 
 ## 13. Privacy, security & ethics  `[Ch 14]`
 
-- **Personal data collected:** prompts, replies, tool inputs and tool outputs, which can contain file contents and command output, plus project paths. The board will add the posts that agents and the user write. All of it stays on the local disk, unencrypted.
+- **Personal data collected:** prompts, replies, tool inputs and tool outputs, which can contain file contents and command output, plus project paths. The board will add the posts that agents and the user write. It stays on the local disk, unencrypted. A paired phone gets copies of transcripts, with each tool input and output cut at 4 KiB.
 - **Data minimization:** Globe stores no account data. The project graph skips likely secret files, such as `.env` files and keys, and is never saved.
 - **Retention & deletion:** **Now**, a user can archive a thread but can't delete it, and Globe never removes a worktree. **Target (F10):** **Delete thread** removes the thread's files and, after confirmation, its worktree. The provider's own copy, in `~/.claude/projects` or Codex's state, is outside Globe, and the delete dialog says so.
 - **Deleting a board post, target:** this removes the post from the board log and nothing else. The delete dialog says that copies may remain in the threads of agents that posted, read or were woken by the post, and with the providers that received it.
@@ -619,6 +632,18 @@ Globe writes each session to one store, so there are no dual writes. The provide
 - **Agent trust:** agent output and repository content are untrusted. Posts on the message board are untrusted too (§4.5). A worktree is not a sandbox. The user picks what an agent may do without asking before the first prompt of a thread: Manual, Auto or Bypass. Globe passes that choice on every launch, so the CLI's own settings don't decide it. A new thread starts on Manual. On Bypass nothing is asked, and Codex runs without its sandbox. Globe shows each permission request and offers **Stop**. Child processes don't inherit a parent CLI's identity or messaging channel.
 - **Human override:** **Stop**, **Deny**, and review before a commit, merge or push. A push first checks that the head the user reviewed is still the head.
 
+### 13.1 Phone access
+
+A paired phone can send prompts and approve commands, so it can do what the user can do on this computer. Everything that reaches the listener is untrusted until the phone has paired or signed in. **Now**, `globe-remote` does this and the app does not start it.
+
+- **Reach:** the listener binds 127.0.0.1 only and speaks plain HTTP and WebSocket. Something in front of it, such as Tailscale, has to bring the phone there and encrypt the way. Every program on this computer can open the port too, and it needs a code or a key like any client.
+- **Web pages:** the `Host` of a request must be loopback or the one public name that was set, and an `Origin` must match it. So a web page can't reach the listener, also under a name of its own that points at 127.0.0.1.
+- **Pairing:** only the person at the computer can make a code. There is one at a time, for one phone, for 5 minutes, and 5 wrong tries end it. It is compared in constant time.
+- **Keys:** each phone gets 32 random bytes. Globe keeps only their SHA-256, which is enough because nobody can guess them. Access ends after 30 days without use, or at once when the phone is removed.
+- **Input:** only `ClientMessage::parse` reads what a phone sends. It bounds every size. A name is cut to one plain line.
+- **Limits:** 10 s to sign in, 8 connections, 15 s of silence and 10 s for each write. Connections that have not signed in count toward the 8.
+- **Disclosure:** the listener adds no folder path to what it sends, though tool text can contain paths. It logs no address, request or message. `/pair` answers with one fixed line.
+
 ---
 
 ## 14. Risks & open questions
@@ -629,6 +654,8 @@ Globe writes each session to one store, so there are no dual writes. The provide
 | An agent runs unsupervised between a host crash and the next host start (target) | It can run commands that nobody sees | Accept the gap, or add a watcher process that ends agents when the host dies | Owner, with D13 |
 | Agents that wake each other spend the user's allowance | Unexpected cost | Automatic wakes stay off until the user turns them on for a project (D17). The limits in §4.5 apply after that. | Owner to accept D17 and the limits in D14 |
 | A post carries a hidden instruction from one agent to another | A misled agent spreads bad instructions | Label posts as untrusted, and keep permission with the user. Labels lower the risk and don't remove it. | Open |
+| Connections that have not signed in count toward the listener's 8 | Another program, or another device on a shared tailnet, can keep a phone out by reconnecting | Each gets 10 s. Count signed-in phones apart if it happens. | Open |
+| A snapshot of very long turns on a slow link may take over 10 s to write | That phone reconnects and asks again, and never catches up | Not measured. Page by size as well as by turns if it happens. | Open |
 | Codex behavior after a crash, and Codex board posts in a real turn, are untested | The design may need a Codex-specific step | Test both before §4.6, steps 1 and 5 | Open |
 | Terminals and Run commands start from the window's process | A window crash would still cut them off after the agents move to the host | Decide whether the host owns them before §4.6, step 4 | Open |
 | Linux desktops may end the host together with the window | The crash guarantee could fail on some desktops | Run the first test in §4.4 on GNOME and KDE | Open |
@@ -650,6 +677,7 @@ Newest entries first. **Requested** marks a product direction that a contributor
 
 | # | Date | Decision | Alternatives considered | Why | Trade-off we accept |
 |---|---|---|---|---|---|
+| D24 | 2026-12-23 | **Requested:** a phone reaches Globe through a listener on loopback, pairs with a one-time code and keeps a random key | Listen on the local network with a certificate of Globe's own. A relay server. A server library on an async runtime. | Tailscale can carry and encrypt the way, so Globe manages no certificate and runs nothing on the internet. A code and a key still guard the port from other programs. This gives up D4's limit of one device, without an account. | The user needs something in front of the listener. A phone that approves a command acts with the user's rights. |
 | D23 | 2026-12-23 | **Requested:** an engine owns every thread and serves the desktop and other clients at once | Keep the threads in the window and forward a phone's messages to it. Wait for the two-process host (D13). | A phone can watch and drive agents while everything stays on the computer. The engine has no window in it, so it can move into the host later. | The window reads a thread through a lock, and hears what an agent said a moment after the engine applied it. Every change from another client is remembered by id for as long as Globe runs. |
 | D22 | 2026-12-22 | **Requested:** a small project globe waits for the reply, and its files fly to the words. Text is covered and uncovered by a layer over the transcript. | Hide words in the text view itself. Draw the text again as an image. | The text view gives the place of every word in the frame it was drawn in, so nothing had to be patched, and selection, copying and scrolling are untouched. | GPUI does not give out the pixels of its letters, so the blocks only approximate their shapes. After a wait, text is held back for up to 0.3 s so that the files can reach it. |
 | D21 | 2026-12-22 | **Requested:** Flow scrolling in real chats. Each paragraph, list or code block of a reply is a row of its own. The map guesses the height of a row until the row is first drawn. | Move the old rows of up to 64 lines. Measure every row when a thread opens. | A row taller than the window has no neighbour to move against, so the motion would not show. Measuring a long thread would delay opening it. | A long thread has many more rows, about 18 times as many in the benchmark. In a release build, a frame of a flick takes 1 ms of UI thread time instead of 0.5 ms, a streamed batch at 1,000 chunks per second takes 1.1 to 1.3 ms instead of 0.5 ms, and opening a 38 MB thread takes 50 ms instead of 6 ms. The map shifts slightly while its guesses are replaced. Selected rows are drawn even when they scroll out of view, because GPUI's text selection forgets a row that is not drawn. |

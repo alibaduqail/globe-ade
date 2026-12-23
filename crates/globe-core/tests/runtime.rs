@@ -1,7 +1,6 @@
 mod common;
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -17,9 +16,7 @@ use tempfile::tempdir;
 
 fn executable(folder: &Path, script: &str) -> PathBuf {
     let path = folder.join("test agent");
-    fs::write(&path, format!("#!/bin/sh\nset -eu\n{script}\n")).expect("write mock CLI");
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
-        .expect("make mock CLI executable");
+    globe_testing::script(&path, &format!("#!/bin/sh\nset -eu\n{script}\n"));
     path
 }
 

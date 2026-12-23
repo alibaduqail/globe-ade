@@ -1,4 +1,6 @@
-use super::{Page, Shell};
+use super::{
+    EditSpace, NewThread, OpenSettings, Page, SettleThread, Shell, ToggleSidebar, shortcuts,
+};
 use crate::{
     chat::{Chat, Tool},
     palette::{Entry, Palette, Pick},
@@ -38,6 +40,7 @@ impl Shell {
         let current = chat.read(cx);
         let mut items = vec![];
         let mut actions = vec![];
+        let keys = |action: &dyn Action| format!("Action · {}", shortcuts::label(action, cx));
         let mut add = |title: &str, detail: &str, action: Destination| {
             items.push(Entry {
                 title: title.into(),
@@ -45,12 +48,16 @@ impl Shell {
             });
             actions.push(action);
         };
-        add("New thread", "Action · ⌘N", Destination::New);
+        add("New thread", &keys(&NewThread), Destination::New);
         add("Add project", "Action", Destination::Add);
-        add("Space profile", "Action · ⇧⌘,", Destination::Profile);
-        add("Settings", "Action · ⌘,", Destination::Settings);
+        add("Space profile", &keys(&EditSpace), Destination::Profile);
+        add("Settings", &keys(&OpenSettings), Destination::Settings);
         add("Project graph", "Action", Destination::Graph);
-        add("Toggle sidebar", "Action · ⌘S", Destination::Sidebar);
+        add(
+            "Toggle sidebar",
+            &keys(&ToggleSidebar),
+            Destination::Sidebar,
+        );
         let cwd = current.can_open_tool().then(|| current.working_directory());
         if cwd.is_some() {
             add(
@@ -81,7 +88,7 @@ impl Shell {
             } else {
                 "Settle thread"
             };
-            add(title, "Action · ⇧⌘S", Destination::Settle);
+            add(title, &keys(&SettleThread), Destination::Settle);
         }
         for space in &self.spaces {
             let name = space.project.name();

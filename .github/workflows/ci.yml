@@ -17,9 +17,7 @@ jobs:
       # rust-toolchain.toml selects the compiler, rustfmt and clippy.
       - run: rustup show
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all --check
-      - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
+      - run: scripts/check.sh
 
   release:
     runs-on: macos-latest
@@ -40,9 +38,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y sqlite3 libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libfreetype-dev libxcb1-dev
+      - run: rustup show
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked
-      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: scripts/check.sh
       - run: cargo build --release --locked -p globe
       - run: tar -C target/release -czf target/globe-linux-x86_64.tar.gz globe
       - uses: actions/upload-artifact@v4

@@ -1,14 +1,16 @@
 use super::{History, Record, Worker, click, open, wait};
+use globe_core::process::{Leftovers, Limit, capture};
 use gpui::{TestAppContext, px, size};
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
+    time::Duration,
 };
 
 fn git(path: &Path, args: &[&str]) -> String {
-    let out = Command::new("/usr/bin/git")
+    let mut command = Command::new("/usr/bin/git");
+    command
         .current_dir(path)
         .args([
             "-c",
@@ -21,8 +23,12 @@ fn git(path: &Path, args: &[&str]) -> String {
             "user.email=test@example.invalid",
         ])
         .args(args)
-        .output()
-        .expect("run fixture Git");
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let timeout = Duration::from_secs(30);
+    let limit = Limit::Complete(1 << 20);
+    let out =
+        capture(&mut command, timeout, limit, Leftovers::Stop, || false).expect("run fixture Git");
     assert!(
         out.status.success(),
         "{args:?}: {}",
@@ -58,8 +64,7 @@ fn agent(temp: &Path) -> PathBuf {
             script.push_str(&format!("printf '%s\\n' '{msg}'\n"));
         }
     }
-    fs::write(&program, script).expect("fixture");
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).expect("executable");
+    globe_testing::script(&program, &script);
     program
 }
 
@@ -154,11 +159,7 @@ fn setup_selects_a_base_and_review_round_trips_to_the_draft(cx: &mut TestAppCont
     w.run_until_parked();
     click(w, "git-base-1");
     click(w, "git-branch-name");
-    w.simulate_keystrokes(if cfg!(target_os = "linux") {
-        "ctrl-a"
-    } else {
-        "cmd-a"
-    });
+    w.simulate_keystrokes("secondary-a");
     w.simulate_input("feature/small");
     click(w, "git-create");
     wait(&chat, w, |chat| !chat.busy());
@@ -277,8 +278,7 @@ echo '{"method":"item/started","params":{"threadId":"thread","turnId":"t","item"
 echo '{"method":"item/completed","params":{"threadId":"thread","turnId":"t","item":{"type":"agentMessage","id":"a","text":"Codex reply"}}}'
 echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t","status":"completed"}}}'
 "#;
-    fs::write(&program, script.replace("CONFIG", &result.to_string())).unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    globe_testing::script(&program, &script.replace("CONFIG", &result.to_string()));
     program
 }
 
@@ -302,11 +302,10 @@ fn provider_change_keeps_the_worktree_but_separates_histories(cx: &mut TestAppCo
     let mut worker = Worker::start(storage.clone());
     let claude = agent(temp.path());
     let replay = fs::read_to_string(&claude).unwrap();
-    fs::write(
+    globe_testing::script(
         &claude,
-        replay.replace("set -eu", "set -eu\nprintf '%s\\n' \"$@\" > args"),
-    )
-    .unwrap();
+        &replay.replace("set -eu", "set -eu\nprintf '%s\\n' \"$@\" > args"),
+    );
     let (chat, w) = open(cx, Record::new(root.clone()), &worker);
     chat.update(w, |chat, _| chat.executable = Some(claude.clone()));
     w.simulate_input("first provider private context");
@@ -542,11 +541,10 @@ fn imported_chat_resumes_in_a_verified_worktree_or_offers_an_editable_handoff(
     );
     let claude = agent(temp.path());
     let replay = fs::read_to_string(&claude).unwrap();
-    fs::write(
+    globe_testing::script(
         &claude,
-        replay.replace("set -eu", "set -eu\nprintf '%s\\n' \"$@\" > args"),
-    )
-    .unwrap();
+        &replay.replace("set -eu", "set -eu\nprintf '%s\\n' \"$@\" > args"),
+    );
     let (chat, w) = open(cx, record.clone(), &worker);
     chat.update(w, |chat, _| chat.executable = Some(claude));
     assert!(w.debug_bounds("fresh-session").is_some());

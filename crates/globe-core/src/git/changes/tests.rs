@@ -226,7 +226,6 @@ fn push_only_the_thread_branch_and_reject_non_fast_forward_updates() {
 #[test]
 fn background_work_from_a_commit_hook_outlives_the_commit() {
     use std::{
-        os::unix::fs::PermissionsExt,
         thread::sleep,
         time::{Duration, Instant},
     };
@@ -236,8 +235,7 @@ fn background_work_from_a_commit_hook_outlives_the_commit() {
     fs::create_dir(&hooks).expect("hooks folder");
     let hook = hooks.join("post-commit");
     let script = format!("#!/bin/sh\n(sleep 0.3; touch '{}') &\n", done.display());
-    fs::write(&hook, script).expect("hook");
-    fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).expect("executable");
+    globe_testing::script(&hook, &script);
     let hooks = hooks.to_str().expect("path");
     git(&target.root, &["config", "core.hooksPath", hooks]);
     fs::write(target.root.join("shared"), "changed\n").expect("edit");

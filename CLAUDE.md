@@ -91,6 +91,10 @@ The [CI workflow](.github/workflows/ci.yml) runs the tests below with `cargo tes
 |---|---|
 | Upgrade GPUI deliberately. Keep `runtime_shaders` for builds without full Xcode and `font-kit` for text. | [Workspace dependency pins and features](Cargo.toml), locked builds and [native window checks](.claude/skills/verify-globe/SKILL.md). Review the rendered text. |
 | Import GPUI test names individually. | The Rust test build catches the recursion error when a glob import shadows the test macro. |
+| Write a shortcut once, as `secondary-`, for Command on macOS and Control on Linux. | [shortcuts.rs](crates/globe/src/shell/shortcuts.rs) binds them and reads their labels back. [Source rules](crates/globe-core/tests/source_rules.rs) reject `cmd-` and `⌘` elsewhere. A [shell test](crates/globe/src/shell/tests.rs) runs the app as Linux on any system. |
+| Write a fake CLI or Git hook in a test with `globe_testing::script`. | Linux can refuse to run a script that a test wrote itself, and macOS never does. The [helper](crates/globe-testing/src/lib.rs) makes the script read-only, so editing it in place fails everywhere. [Source rules](crates/globe-core/tests/source_rules.rs) reject making one executable by hand. |
+| Name the real value in a label. Never write "Default" or "space default". | [Source rules](crates/globe-core/tests/source_rules.rs) reject both. `models::name` gives the name of a model. |
+| Run `scripts/check.sh` before work is called done, and merge only when CI's `linux` check is green. | CI runs the same script. Nothing stops a red merge until the owner protects `main` on GitHub. macOS jobs can be cancelled when GitHub has no runner, so `linux` is the check to wait for. |
 | Keep unsafe Rust out of the workspace. | The workspace lint forbids `unsafe_code`. |
 | Keep experiments out of the app and GPUI out of `globe-core`. | Review imports and check `cargo tree --locked -p globe-core`. |
 | Keep Claude Code wire fields in `globe_core::claude`. Use session types elsewhere. | Review the boundary. [Recording tests](crates/globe-core/tests/recordings.rs) check decoding and encoding against saved exchanges. |
@@ -106,7 +110,7 @@ The [CI workflow](.github/workflows/ci.yml) runs the tests below with `cargo tes
 | A damaged source record must leave unrelated chats available. | [T3 tests](crates/globe/src/migration/t3.rs) isolate project settings and malformed chat data. [Codex tests](crates/globe/src/migration/native/tests.rs) load a healthy chat beside a damaged one. |
 | Preserve acknowledged prompts and partial replies when a project or window closes. | `Space::shutdown` drains each chat before the archive worker finishes. [Shell tests](crates/globe/src/shell/tests.rs) reopen removed spaces and check window close and app quit. |
 | Detect CLI exit and honor Stop even when output is blocked or inherited. | The process monitor in [runtime.rs](crates/globe-core/src/runtime.rs) runs independently of the message queue. [Runtime tests](crates/globe-core/tests/runtime.rs) hold pipes open and pause the reader. [Run tests](crates/globe/src/runner.rs) close a command with blocked output. |
-| Preserve CLI results when a child holds stdout or stderr open. | [process::capture](crates/globe-core/src/process.rs) checks for exit before draining the final buffered bytes. [Account](crates/globe/src/accounts.rs) and [Git command](crates/globe-core/src/git/command.rs) tests leave inherited pipes open. |
+| Preserve CLI results when a child holds stdout or stderr open. | [process::capture](crates/globe-core/src/process.rs) checks for exit before draining the final buffered bytes. [Clippy](clippy.toml) rejects `Command::output`, and [source rules](crates/globe-core/tests/source_rules.rs) reject taking the pipe by hand. [Account](crates/globe/src/accounts.rs) and [Git command](crates/globe-core/src/git/command.rs) tests leave inherited pipes open. |
 
 ## Workflow
 

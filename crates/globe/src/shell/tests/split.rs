@@ -2,11 +2,7 @@ use super::{add_project, click, finish_slide, setup, swipe};
 use gpui::{Modifiers, TestAppContext, TouchPhase, VisualTestContext, point, px, size};
 
 fn assert_draft(cx: &mut VisualTestContext, expected: &str) {
-    cx.simulate_keystrokes(if cfg!(target_os = "linux") {
-        "ctrl-a ctrl-c"
-    } else {
-        "cmd-a cmd-c"
-    });
+    cx.simulate_keystrokes("secondary-a secondary-c");
     assert_eq!(
         cx.read_from_clipboard().unwrap().text().as_deref(),
         Some(expected)
@@ -305,11 +301,7 @@ fn archiving_the_other_pane_keeps_shortcuts_working(cx: &mut TestAppContext) {
     assert!(w.debug_bounds("palette").is_some());
 }
 
-const COMMANDS: &str = if cfg!(target_os = "linux") {
-    "ctrl-k"
-} else {
-    "cmd-k"
-};
+const COMMANDS: &str = "secondary-k";
 
 #[gpui::test]
 fn command_search_keeps_the_keyboard_while_saved_threads_load(cx: &mut TestAppContext) {

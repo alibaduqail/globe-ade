@@ -1,9 +1,11 @@
+use globe_core::process::{Leftovers, Limit, capture};
 use serde::{Deserialize, de::IgnoredAny};
 use std::{
     collections::{BTreeMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
+    time::Duration,
 };
 
 pub(crate) struct Discovery {
@@ -215,12 +217,19 @@ fn sqlite(file: &Path, query: &str) -> Result<Vec<u8>, ()> {
 }
 
 pub(crate) fn read_sqlite(file: &Path, query: &str, mode: &str) -> Result<Vec<u8>, ()> {
-    let result = Command::new("/usr/bin/sqlite3")
+    let mut command = Command::new("/usr/bin/sqlite3");
+    command
         .args(["-readonly", mode, "-init", "/dev/null"])
         .arg(file)
         .arg(query)
-        .output()
-        .map_err(|_| ())?;
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    // The history of every chat in a project can be large.
+    let limit = Limit::Complete(1 << 30);
+    let timeout = Duration::from_secs(120);
+    let result =
+        capture(&mut command, timeout, limit, Leftovers::Stop, || false).map_err(|_| ())?;
     result.status.success().then_some(result.stdout).ok_or(())
 }
 

@@ -16,21 +16,9 @@ use std::{
 };
 
 const DAY: u64 = 24 * 60 * 60 * 1000;
-const SETTLE: &str = if cfg!(target_os = "linux") {
-    "ctrl-shift-s"
-} else {
-    "cmd-shift-s"
-};
-const COMMANDS: &str = if cfg!(target_os = "linux") {
-    "ctrl-k"
-} else {
-    "cmd-k"
-};
-const CLEAR: &str = if cfg!(target_os = "linux") {
-    "ctrl-a backspace"
-} else {
-    "cmd-a backspace"
-};
+const SETTLE: &str = "secondary-shift-s";
+const COMMANDS: &str = "secondary-k";
+const CLEAR: &str = "secondary-a backspace";
 
 fn window(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
     let (shell, w) = setup(cx);

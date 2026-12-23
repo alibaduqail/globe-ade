@@ -28,11 +28,7 @@ impl Render for Host {
     }
 }
 
-const SELECT_ALL: &str = if cfg!(target_os = "linux") {
-    "ctrl-a"
-} else {
-    "cmd-a"
-};
+const SELECT_ALL: &str = "secondary-a";
 
 fn open(cx: &mut TestAppContext, current: Model) -> (Entity<ModelPicker>, &mut VisualTestContext) {
     show(cx, current, None)

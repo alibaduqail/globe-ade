@@ -717,6 +717,38 @@ impl Shell {
     }
 }
 
+fn window_button(
+    id: &'static str,
+    label: &'static str,
+    symbol: &'static str,
+    action: fn(&mut Window),
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .role(Role::Button)
+        .aria_label(label)
+        .w(px(40.))
+        .h_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(20.))
+        .text_color(rgb(0xe8e8ed))
+        .cursor_pointer()
+        .hover(|button| button.bg(rgba(0xffffff22)))
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            window.prevent_default();
+            cx.stop_propagation();
+        })
+        .acts_on(Fixed)
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            action(window);
+        })
+        .child(symbol)
+}
+
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         work::drew(Part::Window);
@@ -742,7 +774,40 @@ impl Render for Shell {
             .overflow_hidden()
             .font_family(".SystemUIFont")
             .text_color(rgb(0xf2f2f4))
-            .track_focus(&self.focus);
+            .track_focus(&self.focus)
+            .when(
+                cfg!(target_os = "linux")
+                    && matches!(window.window_decorations(), Decorations::Client { .. })
+                    && !window.is_fullscreen(),
+                |root| {
+                    root.child(
+                        deferred(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .right_0()
+                                .flex()
+                                .h(px(36.))
+                                .child(window_button(
+                                    "window-minimize",
+                                    "Minimize",
+                                    "−",
+                                    |window| window.minimize_window(),
+                                ))
+                                .child(window_button(
+                                    "window-maximize",
+                                    "Maximize or restore",
+                                    "□",
+                                    |window| window.zoom_window(),
+                                ))
+                                .child(window_button("window-close", "Close", "×", |window| {
+                                    window.remove_window()
+                                })),
+                        )
+                        .with_priority(2),
+                    )
+                },
+            );
         if let Some(stage) = self.importing {
             return root
                 .bg(rgb(0x1b1b1f))

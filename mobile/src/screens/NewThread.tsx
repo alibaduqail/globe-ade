@@ -188,10 +188,10 @@ export function NewThreadScreen({
             })}
           </>
         ) : (
-          <Notice text="No spaces yet. Add a project in Globe on your computer." />
+          <Notice text="No spaces yet. Add a project in Globe on your computer." inset />
         )}
 
-        {problem ? <Notice text={problem} tone="warning" /> : null}
+        {problem ? <Notice text={problem} tone="warning" inset /> : null}
         {rows.map((row) => (
           <PromptCard key={row.id} row={row} act={act} />
         ))}

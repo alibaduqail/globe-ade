@@ -97,9 +97,7 @@ export function RequestCard({
       >
         {request.kind === 'permission' ? (
           <>
-            {request.description ? (
-              <Text style={type.body}>{visible(request.description)}</Text>
-            ) : null}
+            {/* The input comes first: it is what gets allowed, and a short screen shows the top. */}
             <View style={styles.input}>
               {inputFields(request.input).map((field, i) => (
                 <View key={i}>
@@ -110,6 +108,9 @@ export function RequestCard({
                 </View>
               ))}
             </View>
+            {request.description ? (
+              <Text style={type.body}>{visible(request.description)}</Text>
+            ) : null}
           </>
         ) : (
           questions.map((question, i) => (

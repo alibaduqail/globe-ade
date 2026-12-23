@@ -230,7 +230,12 @@ const styles = StyleSheet.create({
     paddingLeft: 12,
   },
   codeBody: { paddingHorizontal: 12, paddingBottom: 12 },
-  table: { borderWidth: StyleSheet.hairlineWidth, borderColor: colors.line, borderRadius: 8 },
+  table: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+    borderRadius: 8,
+    overflow: 'hidden',
+  },
   tableRow: {
     flexDirection: 'row',
     borderTopWidth: StyleSheet.hairlineWidth,

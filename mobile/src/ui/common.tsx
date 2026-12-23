@@ -90,16 +90,25 @@ export function SpaceBadge({ space, size = 32 }: { space?: Space; size?: number 
 export function Notice({
   text,
   tone = 'plain',
+  inset = false,
   children,
 }: {
   text: string;
   tone?: 'plain' | 'warning';
+  /** Inside a padded page, not a strip across the screen. */
+  inset?: boolean;
   children?: ReactNode;
 }) {
   useEffect(() => AccessibilityInfo.announceForAccessibility(text), [text]);
   const warning = tone === 'warning';
   return (
-    <View style={[styles.notice, warning && { backgroundColor: colors.warningBack }]}>
+    <View
+      style={[
+        styles.notice,
+        inset && styles.inset,
+        warning && { backgroundColor: colors.warningBack },
+      ]}
+    >
       <Text style={[type.small, styles.noticeText, warning && { color: colors.warning }]}>
         {text}
       </Text>
@@ -166,4 +175,5 @@ export const styles = StyleSheet.create({
     backgroundColor: colors.raised,
   },
   noticeText: { flexGrow: 1, flexShrink: 1 },
+  inset: { borderRadius: 12 },
 });

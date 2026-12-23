@@ -66,7 +66,10 @@ test('a link shows its whole address, and only web and mail links open', () => {
 });
 
 test('entities read as the characters they name', () => {
-  assert.equal(decodeEntities('a &amp; &lt;b&gt; &#39;&#x1F30D;&#39; &nope; &'), "a & <b> '🌍' &nope; &");
+  assert.equal(
+    decodeEntities('a &amp; &lt;b&gt; &#39;&#x1F30D;&#39; &mdash; &hellip; &nope; &'),
+    "a & <b> '🌍' — … &nope; &",
+  );
 });
 
 const turn = (id: string, text: string, state: Turn['state'] = 'completed'): Turn =>

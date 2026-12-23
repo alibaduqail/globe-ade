@@ -134,7 +134,7 @@ export function PairScreen({ link, onLinkUsed }: { link: string | null; onLinkUs
                 <Text style={type.title}>{visible(step.host.name)}</Text>
                 <Text style={type.small}>{step.url.replace(/^wss?:\/\/|\/ws$/g, '')}</Text>
               </View>
-              <Notice text={WARNING} tone="warning" />
+              <Notice text={WARNING} tone="warning" inset />
               <Text style={type.small}>This phone’s name on the computer</Text>
               <TextInput
                 accessibilityLabel="This phone’s name on the computer"
@@ -151,7 +151,7 @@ export function PairScreen({ link, onLinkUsed }: { link: string | null; onLinkUs
 
           {step.name === 'form' ? (
             <>
-              {shown ? <Notice text={`${shown.message} ${nextStep(shown)}`} tone="warning" /> : null}
+              {shown ? <Notice text={`${shown.message} ${nextStep(shown)}`} tone="warning" inset /> : null}
               <Text style={type.body}>
                 On your computer, open Globe’s settings and turn on Phone access. Then scan the code
                 it shows.
@@ -186,7 +186,7 @@ export function PairScreen({ link, onLinkUsed }: { link: string | null; onLinkUs
                 onSubmitEditing={submitTyped}
                 style={[styles.input, styles.code]}
               />
-              {problem ? <Notice text={problem} tone="warning" /> : null}
+              {problem ? <Notice text={problem} tone="warning" inset /> : null}
               <Button label="Continue" onPress={submitTyped} disabled={!address.trim()} />
             </>
           ) : null}

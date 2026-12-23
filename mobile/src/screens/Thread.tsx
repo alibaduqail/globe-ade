@@ -248,7 +248,8 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
         />
       ) : null}
 
-      <View style={styles.list}>
+      {/* An open request and the keyboard leave no room worth keeping for the list. */}
+      <View style={[styles.list, keyboard && request && styles.squeezed]}>
         {rows.length ? (
           <FlashList
             ref={list}
@@ -261,6 +262,7 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
                 row={item}
                 open={opened.has(item.key)}
                 accent={accent}
+                waiting={item.type === 'end' && status?.state === 'waiting'}
                 toggle={toggle}
                 copy={copy}
               />
@@ -442,12 +444,15 @@ const RowView = memo(function RowView({
   row,
   open,
   accent,
+  waiting,
   toggle,
   copy,
 }: {
   row: Row;
   open: boolean;
   accent: string;
+  /** The running turn has stopped to ask. */
+  waiting: boolean;
   toggle: (key: string) => void;
   copy: (turn: string, what: 'prompt' | 'reply') => void;
 }) {
@@ -474,7 +479,10 @@ const RowView = memo(function RowView({
     case 'fold':
       return <Fold item={row.item} open={open} toggle={() => toggle(row.key)} />;
     case 'end': {
-      const [label, color] = ENDS[row.state];
+      const [label, color] =
+        waiting && row.state === 'running'
+          ? ['Waiting for you', STATE_COLORS.waiting]
+          : ENDS[row.state];
       const busy = row.state === 'running' || row.state === 'stopping';
       return (
         <View style={styles.row}>
@@ -590,6 +598,7 @@ const styles = StyleSheet.create({
   },
   bypass: { color: colors.warning, backgroundColor: colors.warningBack },
   list: { flex: 1, flexShrink: 1, minHeight: 60 },
+  squeezed: { minHeight: 0 },
   listContent: { paddingVertical: 8 },
   earlier: { minHeight: 44 },
   middle: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24 },

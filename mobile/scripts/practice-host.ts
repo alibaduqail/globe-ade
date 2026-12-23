@@ -155,6 +155,7 @@ const outcomes = new Map<string, object>();
 let paired = false;
 let version = { min: 1, max: 1 };
 let down = false;
+let lose = false;
 
 function add(id: string, spaceId: string, title: string, turns: Turn[], extra: Partial<Thread> = {}) {
   const state: State = {
@@ -427,6 +428,10 @@ function handle(socket: WebSocket, message: Message) {
   if (!state) return fail('not_found', 'That thread is gone.');
   switch (op) {
     case 'send_prompt': {
+      if (lose) {
+        lose = false;
+        return socket.terminate();
+      }
       if (JSON.stringify(message.seen) !== JSON.stringify(state.settings)) {
         return fail('settings_changed', 'The thread’s settings changed on your computer.');
       }
@@ -482,6 +487,8 @@ const commands: Record<string, () => void> = {
   /** And stays lost until `up`. */
   down: () => ((down = true), drop()),
   up: () => void (down = false),
+  /** The next prompt gets no answer, so the phone can't tell what happened. */
+  lose: () => void (lose = true),
   /** Globe restarts: queued prompts are forgotten and cursors are old. */
   restart: () => {
     run = `run-${randomUUID().slice(0, 4)}`;
@@ -534,6 +541,7 @@ const commands: Record<string, () => void> = {
   reset: () => {
     version = { min: 1, max: 1 };
     down = false;
+    lose = false;
     outcomes.clear();
     reset();
     drop();

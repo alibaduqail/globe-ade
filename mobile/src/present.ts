@@ -192,7 +192,8 @@ export function nextStep({ code, update }: Refusal): string {
     case 'wrong_host':
       return 'If you moved to another computer, unpair and pair again.';
     case 'device_removed':
-      return 'Turn on Phone access on your computer and pair this phone again.';
+      // The message before it already says to pair again.
+      return 'Show a new code on your computer.';
     case 'insecure':
       return 'Unpair, then pair with the link your computer shows.';
     case 'too_many_connections':

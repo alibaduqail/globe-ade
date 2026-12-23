@@ -257,19 +257,23 @@ impl Shell {
         cx.new(|cx| Pane::new(&shell, draw, cx))
     }
 
-    /// Passes on what the engine says about threads no chat listens to.
+    /// Passes on what the engine says about threads no chat listens to, and
+    /// about those another client started.
     fn follow_engine(&self, window: &mut Window, cx: &mut Context<Self>) {
         let feed = self.engine.feed();
         cx.spawn_in(window, async move |this, cx| {
-            while let Ok(Feed::Thread(id)) = feed.recv().await {
-                let told = this.update(cx, |shell, cx| {
-                    let chats = shell.spaces.iter().flat_map(|space| &space.threads);
-                    let chat = chats.into_iter().find(|chat| chat.read(cx).id() == id);
-                    if let Some(chat) = chat.cloned() {
-                        chat.update(cx, |_, cx| cx.notify());
+            while let Ok(told) = feed.recv().await {
+                let heard = this.update_in(cx, |shell, window, cx| match told {
+                    Feed::Thread(id) => {
+                        let chats = shell.spaces.iter().flat_map(|space| &space.threads);
+                        let chat = chats.into_iter().find(|chat| chat.read(cx).id() == id);
+                        if let Some(chat) = chat.cloned() {
+                            chat.update(cx, |_, cx| cx.notify());
+                        }
                     }
+                    Feed::Created(thread) => shell.show_created(&thread, window, cx),
                 });
-                if told.is_err() {
+                if heard.is_err() {
                     break;
                 }
             }

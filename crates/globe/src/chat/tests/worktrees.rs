@@ -240,7 +240,7 @@ fn cancelling_a_queued_prompt_keeps_the_checkout_and_never_starts_the_agent(
     let mut worker = Worker::start(storage.clone());
     let (chat, w) = open(cx, Record::new(root.clone()), &worker);
     w.simulate_input("do not send");
-    let steps = chat.read_with(w, |c, _| c.thread.engine().hold_worktree_steps());
+    let steps = chat.read_with(w, |c, _| c.thread.engine().hold_steps());
     w.update(|window, cx| {
         chat.update(cx, |chat, cx| {
             chat.submit_to(agent(temp.path()), window, cx);

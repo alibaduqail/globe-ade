@@ -251,7 +251,7 @@ fn check_submission(cx: &mut TestAppContext, queued: bool) {
     });
     w.simulate_input("private follow-up");
     // Change the profile just as validation starts, without racing the Git worker.
-    let steps = chat.read_with(w, |c, _| c.thread.engine().hold_worktree_steps());
+    let steps = chat.read_with(w, |c, _| c.thread.engine().hold_steps());
     let change = w.update(|_, cx| {
         cx.subscribe(&chat, move |chat, _: &Changed, cx| {
             chat.update(cx, |c, cx| {
@@ -316,7 +316,7 @@ fn a_cli_exit_during_the_worktree_check_sends_the_followup_once(cx: &mut TestApp
     let worker = Worker::start(tmp.path().join("support"));
     let (chat, w) = queue_behind_a_running_turn(cx, tmp.path(), &worker);
     let cwd = chat.read_with(w, |c, _| c.working_directory());
-    let steps = chat.read_with(w, |c, _| c.thread.engine().hold_worktree_steps());
+    let steps = chat.read_with(w, |c, _| c.thread.engine().hold_steps());
     let exited = Cell::new(false);
     let watch = w.update(|window, cx| {
         let window = window.window_handle();
@@ -358,7 +358,7 @@ fn stop_reaches_the_agent_while_a_tool_is_opening(cx: &mut TestAppContext) {
     let tmp = tempfile::tempdir().unwrap();
     let worker = Worker::start(tmp.path().join("support"));
     let (chat, w) = queue_behind_a_running_turn(cx, tmp.path(), &worker);
-    let steps = chat.read_with(w, |c, _| c.thread.engine().hold_worktree_steps());
+    let steps = chat.read_with(w, |c, _| c.thread.engine().hold_steps());
     let pressed = Cell::new(false);
     let watch = w.update(|_, cx| {
         let steps = steps.clone();
@@ -793,7 +793,7 @@ fn permissions_that_change_during_the_worktree_check_hold_the_prompt_back(cx: &m
     let (chat, w) = open(cx, Record::new(root), &worker);
     chat.update(w, |c, _| c.thread.use_program(program(tmp.path())));
     w.simulate_input("careful");
-    let steps = chat.read_with(w, |c, _| c.thread.engine().hold_worktree_steps());
+    let steps = chat.read_with(w, |c, _| c.thread.engine().hold_steps());
     let change = w.update(|_, cx| {
         cx.subscribe(&chat, move |chat, _: &Changed, cx| {
             chat.update(cx, |c, _| {

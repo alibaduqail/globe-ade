@@ -1,0 +1,448 @@
+//! What another client changes. Every change has an id of its own. The same id
+//! again gets the first result and does nothing, so a client can retry a change
+//! whose reply it lost. Prompts and new threads keep their id in the saved
+//! record, so a retry after a restart can't send twice either.
+
+use super::{Engine, Feed, Inner, ThreadHandle, lock};
+use crate::{
+    history::{Delivered, Delivery, Record},
+    models::{Catalog, Model},
+    thread::{Refusal, Reply, Thread, denial},
+};
+use async_channel::{Receiver, Sender};
+use globe_core::{
+    runtime::Permissions,
+    session::{Ask, Question, RequestId, TurnState},
+};
+use std::{collections::HashMap, path::Path};
+
+/// The result of one change, once it is known. The channel closes without one
+/// only if the engine goes away first.
+pub type Pending = Receiver<Verdict>;
+
+pub type Verdict = Result<Accepted, Rejection>;
+
+/// What a change did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Accepted {
+    Done,
+    /// The agent has the prompt.
+    Started,
+    /// The prompt waits for the running reply to end.
+    Queued,
+    /// The new thread is on record. Watch it to see its first prompt go.
+    ThreadStarted(String),
+}
+
+/// Why a change did nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Rejection {
+    NotFound,
+    Archived,
+    /// The model, effort or permissions are not what the client saw.
+    SettingsChanged,
+    /// The request was answered or withdrawn.
+    RequestClosed,
+    TurnEnded,
+    ProviderMissing,
+    CouldNotSave,
+    /// Not right now. Try again as a new change.
+    Busy,
+    /// Nobody can tell whether it happened.
+    OutcomeUnknown,
+    Invalid(&'static str),
+    Failed(String),
+}
+
+/// What a prompt runs with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Settings {
+    pub model: Model,
+    /// Without one, the model runs at its own level.
+    pub effort: Option<String>,
+    pub permissions: Permissions,
+}
+
+/// An answer to an open request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// Allows a tool, this once.
+    Allow,
+    /// Refuses, and may say what to do instead.
+    Deny { message: Option<String> },
+    /// The option labels chosen for each question, in the order asked.
+    Choices(Vec<Vec<String>>),
+}
+
+impl From<Refusal> for Rejection {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::Archived => Self::Archived,
+            Refusal::SettingsChanged => Self::SettingsChanged,
+            Refusal::NotOpen | Refusal::Answering => Self::RequestClosed,
+            Refusal::Unsaved => Self::CouldNotSave,
+            Refusal::Unknown => Self::OutcomeUnknown,
+            Refusal::Empty => Self::Invalid("Write a message first."),
+            Refusal::Failed(why) => Self::Failed(why),
+            _ => Self::Busy,
+        }
+    }
+}
+
+/// The result of a prompt that was recorded before it went.
+pub(super) fn verdict(thread: &str, result: Result<Delivered, Refusal>) -> Verdict {
+    Ok(match result? {
+        Delivered::Prompt => Accepted::Started,
+        Delivered::Queued => Accepted::Queued,
+        Delivered::Thread => Accepted::ThreadStarted(thread.into()),
+    })
+}
+
+struct Outcome {
+    verdict: Option<Verdict>,
+    waiting: Vec<Sender<Verdict>>,
+}
+
+/// The first result of every change since the engine started, and of every
+/// prompt on record.
+// ponytail: one small entry for each change of a run. Cap it if a run sees millions.
+#[derive(Default)]
+pub(super) struct Outcomes(HashMap<String, Outcome>);
+
+impl Outcomes {
+    pub(super) fn remember(&mut self, record: &Record) {
+        for Delivery { id, turn, asked } in &record.deliveries {
+            let result = match (turn, asked) {
+                // A new thread is there to see, whatever became of its prompt.
+                (None, Delivered::Prompt | Delivered::Queued) => Err(Refusal::Unknown),
+                _ => Ok(*asked),
+            };
+            self.0.entry(id.clone()).or_insert_with(|| Outcome {
+                verdict: Some(verdict(&record.id, result)),
+                waiting: Vec::new(),
+            });
+        }
+    }
+}
+
+fn answered(verdict: Verdict) -> Pending {
+    let (sender, pending) = async_channel::bounded(1);
+    let _ = sender.try_send(verdict);
+    pending
+}
+
+impl Engine {
+    /// Runs a change once. `run` returns nothing when the result comes later.
+    fn once(&self, change: &str, run: impl FnOnce() -> Option<Verdict>) -> Pending {
+        let (sender, pending) = async_channel::bounded(1);
+        {
+            let mut outcomes = lock(&self.0.outcomes);
+            if let Some(known) = outcomes.0.get_mut(change) {
+                match &known.verdict {
+                    Some(verdict) => drop(sender.try_send(verdict.clone())),
+                    None => known.waiting.push(sender),
+                }
+                return pending;
+            }
+            let waiting = vec![sender];
+            let new = Outcome {
+                verdict: None,
+                waiting,
+            };
+            outcomes.0.insert(change.into(), new);
+        }
+        if let Some(verdict) = run() {
+            self.resolve(change, verdict);
+        }
+        pending
+    }
+
+    /// Gives a change its result. The first one stays.
+    pub(super) fn resolve(&self, change: &str, verdict: Verdict) {
+        let mut outcomes = lock(&self.0.outcomes);
+        if let Some(known) = outcomes.0.get_mut(change)
+            && known.verdict.is_none()
+        {
+            for waiting in known.waiting.drain(..) {
+                let _ = waiting.try_send(verdict.clone());
+            }
+            known.verdict = Some(verdict);
+        }
+    }
+
+    /// Whether the desktop still reads saved threads of this project, or of any.
+    /// Until it has, an id on their record would go unnoticed.
+    fn loading(&self, project: Option<&Path>) -> bool {
+        let lists = lock(&self.0.lists);
+        let unread = |root: &Path| self.0.archive.is_some() && !lists.loaded.contains(root);
+        match project {
+            Some(root) => unread(root),
+            None => lists.spaces.iter().any(|space| unread(&space.root)),
+        }
+    }
+
+    /// What became of an earlier change, or nothing if there is no record of it.
+    pub fn outcome(&self, change: &str) -> Option<Pending> {
+        let known = lock(&self.0.outcomes).0.contains_key(change);
+        if known {
+            // A change that is here never runs again.
+            return Some(self.once(change, || None));
+        }
+        self.loading(None).then(|| answered(Err(Rejection::Busy)))
+    }
+
+    /// Whether these can start an agent with this text.
+    fn check(&self, text: &str, settings: &Settings) -> Result<(), Rejection> {
+        if text.trim().is_empty() {
+            return Err(Refusal::Empty.into());
+        }
+        if settings.model.validate().is_err() {
+            return Err(Rejection::Invalid("That model name isn't valid."));
+        }
+        let effort = settings.effort.as_deref();
+        if effort.is_some() && self.catalog().level(&settings.model, effort).as_deref() != effort {
+            return Err(Rejection::Invalid("That model has no such effort level."));
+        }
+        Ok(())
+    }
+
+    /// Starts a thread in a space with its first prompt. In a Git project it
+    /// gets its own worktree, as one started on the desktop does.
+    pub fn start_thread(
+        &self,
+        change: &str,
+        space: &str,
+        text: &str,
+        settings: Settings,
+    ) -> Pending {
+        let spaces = lock(&self.0.lists).spaces.clone();
+        let space = spaces.into_iter().find(|known| known.id() == space);
+        if let Some(space) = &space
+            && self.loading(Some(&space.root))
+        {
+            return answered(Err(Rejection::Busy));
+        }
+        self.once(change, || {
+            let Some(space) = space else {
+                return Some(Err(Rejection::NotFound));
+            };
+            if let Err(rejection) = self.check(text, &settings) {
+                return Some(Err(rejection));
+            }
+            let mut record = Record::new(space.root);
+            // The desktop shows it as unsent until the agent has it.
+            record.draft = text.to_owned();
+            record.model = Some(settings.model);
+            record.effort = settings.effort;
+            record.permissions = settings.permissions;
+            if !self.can_launch(&record) {
+                return Some(Err(Rejection::ProviderMissing));
+            }
+            let slot = {
+                let mut lists = lock(&self.0.lists);
+                if lists.closed {
+                    return Some(Err(Rejection::Busy));
+                }
+                self.insert(&mut lists, record, space.model)
+            };
+            let handle = self.handle(slot);
+            let sent = handle.client(|inner, catalog| {
+                let id = Some((change.to_owned(), Delivered::Thread));
+                inner.thread.submit_as(catalog, text, id)
+            });
+            self.tell_desk(Feed::Created(handle));
+            sent.err().map(|refusal| Err(refusal.into()))
+        })
+    }
+
+    fn can_launch(&self, record: &Record) -> bool {
+        let provider = record.model.clone().unwrap_or_default().provider;
+        #[cfg(feature = "test-support")]
+        if lock(&self.0.program).is_some() {
+            return true;
+        }
+        provider.program().is_some()
+    }
+
+    /// Runs a change on a thread that is here.
+    fn on_thread(
+        &self,
+        change: &str,
+        thread: &str,
+        run: impl FnOnce(ThreadHandle) -> Option<Verdict>,
+    ) -> Pending {
+        let handle = self.thread(thread);
+        if handle.is_none() && self.loading(None) {
+            return answered(Err(Rejection::Busy));
+        }
+        self.once(change, || match handle {
+            Some(handle) => run(handle),
+            None => Some(Err(Rejection::NotFound)),
+        })
+    }
+
+    /// Sends a prompt with `settings`, unless the thread no longer shows what
+    /// the client had `seen`. During a reply it joins the queue.
+    pub fn send_prompt(
+        &self,
+        change: &str,
+        thread: &str,
+        text: &str,
+        settings: Settings,
+        seen: &Settings,
+    ) -> Pending {
+        self.on_thread(change, thread, |handle| {
+            let checked = self.check(text, &settings);
+            handle
+                .client(|inner, catalog| {
+                    checked?;
+                    prompt(inner, catalog, change, text, &settings, seen)
+                })
+                .transpose()
+        })
+    }
+
+    /// Answers the request with this id. The first valid answer counts.
+    pub fn answer(
+        &self,
+        change: &str,
+        thread: &str,
+        request: &RequestId,
+        answer: Answer,
+    ) -> Pending {
+        self.on_thread(change, thread, |handle| {
+            Some(handle.client(|inner, catalog| reply(inner, catalog, request, &answer)))
+        })
+    }
+
+    /// Stops the turn at this position, if it still runs.
+    pub fn stop(&self, change: &str, thread: &str, turn: usize) -> Pending {
+        self.on_thread(change, thread, |handle| {
+            Some(handle.client(|inner, _| stop(&mut inner.thread, turn)))
+        })
+    }
+
+    /// Clears the unread mark, here and on the desktop.
+    pub fn mark_read(&self, change: &str, thread: &str) -> Pending {
+        self.on_thread(change, thread, |handle| {
+            handle.client(|inner, _| inner.thread.mark_read());
+            Some(Ok(Accepted::Done))
+        })
+    }
+}
+
+/// Returns nothing when the result comes once the agent has the prompt.
+fn prompt(
+    inner: &mut Inner,
+    catalog: &Catalog,
+    change: &str,
+    text: &str,
+    settings: &Settings,
+    seen: &Settings,
+) -> Result<Option<Accepted>, Rejection> {
+    let thread = &mut inner.thread;
+    if thread.archived() {
+        return Err(Rejection::Archived);
+    }
+    let queued = thread.can_queue();
+    // Refuse before the settings change for a prompt that would not go.
+    if inner.closed || thread.held() || (!queued && thread.busy()) {
+        return Err(Rejection::Busy);
+    }
+    let shown = Settings {
+        model: thread.model(catalog),
+        effort: thread.level(catalog),
+        permissions: thread.record().permissions,
+    };
+    if *seen != shown {
+        return Err(Rejection::SettingsChanged);
+    }
+    if !thread.can_launch(settings.model.provider) {
+        return Err(Rejection::ProviderMissing);
+    }
+    if settings.permissions != shown.permissions {
+        // Fixed by the first prompt.
+        let set = thread.set_permissions(settings.permissions);
+        set.map_err(|_| Rejection::SettingsChanged)?;
+    }
+    if settings.model != shown.model {
+        thread.set_model(catalog, settings.model.clone());
+    }
+    if thread.level(catalog) != catalog.level(&settings.model, settings.effort.as_deref()) {
+        match &settings.effort {
+            Some(level) => thread.set_effort(level.clone()),
+            None => thread.clear_effort(),
+        }
+    }
+    thread.submit_as(catalog, text, Some((change.into(), Delivered::Prompt)))?;
+    if queued {
+        return Ok(Some(Accepted::Queued));
+    }
+    inner.theirs = Some(text.into());
+    Ok(None)
+}
+
+/// Whether the chosen labels are ones these questions offer.
+fn fits(choices: &[Vec<String>], questions: &[Question]) -> bool {
+    choices.len() == questions.len()
+        && choices.iter().zip(questions).all(|(chosen, question)| {
+            !chosen.is_empty()
+                && (question.multi_select || chosen.len() == 1)
+                && chosen
+                    .iter()
+                    .all(|label| question.options.iter().any(|o| o.label == *label))
+        })
+}
+
+fn reply(inner: &mut Inner, catalog: &Catalog, request: &RequestId, answer: &Answer) -> Verdict {
+    let thread = &mut inner.thread;
+    if thread.archived() {
+        return Err(Rejection::Archived);
+    }
+    let open = (thread.request_id().as_ref() == Some(request) && thread.pending().is_none())
+        .then(|| thread.record().session.request(request))
+        .flatten()
+        .ok_or(Rejection::RequestClosed)?;
+    // A permission must never be allowed by something meant for a question.
+    let reply = match (answer, &open.ask) {
+        (Answer::Allow, Ask::Permission { .. }) => Reply::Allow { choices: &[] },
+        (Answer::Choices(choices), Ask::Question { questions, .. }) if fits(choices, questions) => {
+            Reply::Allow { choices }
+        }
+        (Answer::Deny { message }, _) => Reply::Deny {
+            reason: message.as_deref(),
+        },
+        _ => return Err(Rejection::Invalid("That answer doesn't fit the request.")),
+    };
+    let declined = match answer {
+        Answer::Deny { message } => {
+            let carried = message
+                .as_deref()
+                .filter(|_| thread.decline_carries_reply());
+            Some(denial(carried.unwrap_or_default()))
+        }
+        _ => None,
+    };
+    let sent = thread.answer(catalog, request, reply);
+    sent.map_err(|refusal| match refusal {
+        // A stopping turn takes no answer.
+        Refusal::Stopping => Rejection::RequestClosed,
+        refusal => refusal.into(),
+    })?;
+    inner.theirs = declined;
+    Ok(Accepted::Done)
+}
+
+fn stop(thread: &mut Thread, turn: usize) -> Verdict {
+    let turns = thread.record().session.turns();
+    let running = turns
+        .get(turn)
+        .is_some_and(|turn| !matches!(turn.state, TurnState::Finished(_)));
+    if !running || !thread.busy() {
+        return Err(Rejection::TurnEnded);
+    }
+    match thread.stop() {
+        Ok(()) | Err(Refusal::Stopping) => Ok(Accepted::Done),
+        Err(_) => Err(Rejection::TurnEnded),
+    }
+}

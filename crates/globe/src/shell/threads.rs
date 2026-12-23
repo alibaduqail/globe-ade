@@ -4,6 +4,7 @@ use crate::{
     history::{Record, millis},
     press::Press,
 };
+use globe_engine::engine::ThreadHandle;
 use gpui::{prelude::*, *};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -260,6 +261,41 @@ impl Shell {
         })
         .detach();
         chat
+    }
+
+    /// Lists a thread that another client started, above the others and
+    /// without leaving what is on screen.
+    pub(super) fn show_created(
+        &mut self,
+        thread: &ThreadHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let record = thread.record();
+        let project = &record.project;
+        let Some(i) = self.spaces.iter().position(|s| s.project.root == *project) else {
+            return;
+        };
+        let space = &self.spaces[i];
+        if space
+            .threads
+            .iter()
+            .any(|chat| chat.read(cx).id() == record.id)
+        {
+            return;
+        }
+        // The engine has it already, so the chat takes it from there.
+        let chat = self.chat(
+            record,
+            &space.project.profile.model,
+            space.environment.clone(),
+            space.graph.clone(),
+            window,
+            cx,
+        );
+        self.spaces[i].threads.insert(0, chat);
+        self.spaces[i].selected += 1;
+        cx.notify();
     }
 
     pub(super) fn load_threads(&self, index: usize, window: &mut Window, cx: &mut Context<Self>) {

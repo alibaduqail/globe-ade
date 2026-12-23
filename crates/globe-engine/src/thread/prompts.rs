@@ -44,7 +44,7 @@ impl Thread {
             self.error = Some(error.clone());
             return Err(Refusal::Failed(error));
         }
-        if self.executable.is_none() && model.provider.program().is_none() {
+        if !self.can_launch(model.provider) {
             return Err(self.missing_provider());
         }
         // The model on the button must not move under a prompt that is already on its way.
@@ -89,6 +89,10 @@ impl Thread {
                 "Model, effort or permissions changed during checkout. Review the message before sending."
                     .into(),
             );
+            if let Some(flight) = self.flight.take() {
+                self.forget(&flight);
+                self.delivered = Some((flight.id, Err(Refusal::SettingsChanged)));
+            }
             return Err(Refusal::SettingsChanged);
         };
         if self
@@ -137,6 +141,11 @@ impl Thread {
             flight.handed = true;
         }
         Ok(())
+    }
+
+    /// Whether there is a CLI to start for this provider.
+    pub(crate) fn can_launch(&self, provider: Provider) -> bool {
+        self.executable.is_some() || provider.program().is_some()
     }
 
     fn missing_provider(&mut self) -> Refusal {

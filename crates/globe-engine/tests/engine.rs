@@ -1,0 +1,555 @@
+//! The desktop and another client drive one engine at once, with fake CLIs.
+
+#![allow(clippy::disallowed_methods, clippy::unwrap_used)]
+
+mod common;
+
+use common::{RESULT, replay};
+use globe_core::{
+    runtime::{Permissions, Update},
+    session::{BlockState, Item, ItemContent, RequestId, TurnState},
+};
+use globe_engine::{
+    archive::Worker,
+    engine::{
+        Accepted, Answer, Cursor, Engine, Feed, ListChange, Pending, Rejection, Settings, Space,
+        Start, Status, ThreadHandle, ThreadWatch, Verdict,
+    },
+    history::{Delivered, Delivery, History, Record},
+    models::{Catalog, Model},
+    thread::{Change, Refusal, Reply, State},
+};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::Arc,
+};
+
+const TEXT: &str = include_str!("../../../fixtures/claude-code/text.jsonl");
+const ALLOW: &str = include_str!("../../../fixtures/claude-code/permission-allow.jsonl");
+const INTERRUPT: &str = include_str!("../../../fixtures/claude-code/permission-interrupt.jsonl");
+
+/// An engine over temporary folders, as the desktop sets one up.
+struct Host {
+    engine: Engine,
+    dir: tempfile::TempDir,
+}
+
+impl Host {
+    fn new(script: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("project")).unwrap();
+        globe_testing::script(&dir.path().join("replay"), script);
+        let engine = Self::engine(dir.path());
+        engine.loaded(&Self::project_of(dir.path()));
+        Self { engine, dir }
+    }
+
+    fn engine(dir: &Path) -> Engine {
+        let engine = Engine::new(Some(Worker::start(dir.join("support"))));
+        engine.use_program(dir.join("replay"));
+        engine.set_spaces(vec![Space {
+            root: Self::project_of(dir),
+            name: "project".into(),
+            symbol: "P".into(),
+            colors: (0, 0),
+            model: Model::default(),
+        }]);
+        engine
+    }
+
+    fn project_of(dir: &Path) -> PathBuf {
+        dir.join("project").canonicalize().unwrap()
+    }
+
+    fn project(&self) -> PathBuf {
+        Self::project_of(self.dir.path())
+    }
+
+    fn space(&self) -> String {
+        self.engine.watch_threads().spaces[0].id()
+    }
+
+    fn thread(&self) -> ThreadHandle {
+        let record = Record::new(self.project());
+        self.engine.adopt(record, Model::default())
+    }
+
+    fn saved(&self) -> Vec<Record> {
+        let history = History::new(self.dir.path().join("support"));
+        history.load(&self.project()).unwrap()
+    }
+
+    /// Quits and starts again, with what was saved.
+    fn restart(&mut self) {
+        self.engine.shutdown();
+        self.engine = Self::engine(self.dir.path());
+        for record in self.saved() {
+            self.engine.adopt(record, Model::default());
+        }
+        self.engine.loaded(&self.project());
+    }
+
+    /// The lines the CLI was sent.
+    fn received(&self) -> usize {
+        fs::read_to_string(self.project().join("received")).map_or(0, |lines| lines.lines().count())
+    }
+
+    fn release(&self, file: &str) {
+        fs::write(self.project().join(file), "").unwrap();
+    }
+}
+
+fn settings() -> Settings {
+    Settings {
+        model: Model::default(),
+        effort: None,
+        permissions: Permissions::Manual,
+    }
+}
+
+fn send(host: &Host, change: &str, thread: &ThreadHandle, text: &str) -> Pending {
+    let engine = &host.engine;
+    engine.send_prompt(change, thread.id(), text, settings(), &settings())
+}
+
+fn verdict(pending: Pending) -> Verdict {
+    pending.recv_blocking().unwrap()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Turn {
+    prompt_id: Option<String>,
+    prompt: Option<String>,
+    state: TurnState,
+    items: Vec<Item>,
+}
+
+/// What a client holds of one thread, built only from what its watch says.
+struct Client {
+    watch: ThreadWatch,
+    turns: Vec<Turn>,
+    status: Status,
+    cursor: Cursor,
+}
+
+impl Client {
+    fn new(thread: &ThreadHandle) -> Self {
+        let watch = thread.watch(None);
+        let turns = match &watch.start {
+            Start::Snapshot(turns) => turns
+                .iter()
+                .map(|(prompt_id, turn)| Turn {
+                    prompt_id: prompt_id.clone(),
+                    prompt: turn.prompt.clone(),
+                    state: turn.state.clone(),
+                    items: turn.items.iter().map(|item| Item::clone(item)).collect(),
+                })
+                .collect(),
+            Start::Changes(_) => panic!("nothing to resume from"),
+        };
+        Self {
+            turns,
+            status: watch.status.clone(),
+            cursor: watch.cursor.clone(),
+            watch,
+        }
+    }
+
+    fn apply(&mut self, changes: &[Change]) {
+        for change in changes {
+            match change {
+                Change::Turn { turn, header } => {
+                    if *turn == self.turns.len() {
+                        self.turns.push(Turn {
+                            prompt_id: None,
+                            prompt: None,
+                            state: TurnState::Queued,
+                            items: Vec::new(),
+                        });
+                    }
+                    let held = &mut self.turns[*turn];
+                    held.prompt_id = header.prompt_id.clone();
+                    held.prompt = header.prompt.clone();
+                    held.state = header.state.clone();
+                }
+                Change::Item { turn, item } => {
+                    let items = &mut self.turns[*turn].items;
+                    match items.iter_mut().find(|held| held.block == item.block) {
+                        Some(held) => *held = Item::clone(item),
+                        None => items.push(Item::clone(item)),
+                    }
+                }
+                Change::Append { turn, block, text } => {
+                    let items = &mut self.turns[*turn].items;
+                    let held = items.iter_mut().find(|held| held.block == *block);
+                    match &mut held.expect("an item to add to").content {
+                        ItemContent::Text(held) | ItemContent::Thinking(held) => {
+                            held.push_str(text);
+                        }
+                        ItemContent::ToolCall(_) => panic!("text added to a tool call"),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Follows the thread until `done`.
+    fn until(&mut self, done: impl Fn(&Self) -> bool) {
+        while !done(self) {
+            let push = self.watch.pushes.recv_blocking().expect("still watched");
+            self.apply(&push.changes);
+            self.cursor = push.cursor;
+            if let Some(status) = push.status {
+                self.status = status;
+            }
+        }
+    }
+
+    fn text(&self) -> String {
+        self.turns
+            .iter()
+            .flat_map(|turn| &turn.items)
+            .filter_map(|item| match &item.content {
+                ItemContent::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn finished(&self) -> bool {
+        !self.turns.is_empty()
+            && self
+                .turns
+                .iter()
+                .all(|turn| matches!(turn.state, TurnState::Finished(_)))
+    }
+}
+
+fn request(client: &mut Client) -> RequestId {
+    client.until(|c| c.status.request.is_some());
+    client.status.request.as_ref().unwrap().id.clone()
+}
+
+#[test]
+fn the_same_prompt_id_sends_once_even_after_a_restart() {
+    let mut host = Host::new(&replay(TEXT, &[RESULT]));
+    let thread = host.thread();
+    let mut client = Client::new(&thread);
+    let first = send(&host, "a", &thread, "What is a git worktree?");
+    let again = send(&host, "a", &thread, "What is a git worktree?");
+    assert_eq!(verdict(first), Ok(Accepted::Started));
+    assert_eq!(verdict(again), Ok(Accepted::Started));
+    client.until(|c| !c.text().is_empty());
+    // A prompt that waits in the queue has not gone anywhere yet.
+    let queued = send(&host, "q", &thread, "And a branch?");
+    assert_eq!(verdict(queued), Ok(Accepted::Queued));
+    assert_eq!(
+        verdict(send(&host, "q", &thread, "And a branch?")),
+        Ok(Accepted::Queued)
+    );
+    assert_eq!(thread.queue().len(), 1);
+    assert_eq!(client.turns[0].prompt_id.as_deref(), Some("a"));
+
+    // One that was written down, and then nobody knows.
+    let mut lost = Record::new(host.project());
+    lost.title = "Lost".into();
+    lost.deliveries.push(Delivery {
+        id: "u".into(),
+        turn: None,
+        asked: Delivered::Prompt,
+    });
+    History::new(host.dir.path().join("support"))
+        .save(&lost)
+        .unwrap();
+
+    let id = thread.id().to_owned();
+    host.restart();
+    let thread = host.engine.thread(&id).unwrap();
+    assert_eq!(
+        verdict(send(&host, "a", &thread, "What is a git worktree?")),
+        Ok(Accepted::Started)
+    );
+    let known = host.engine.outcome("a").map(verdict);
+    assert_eq!(known, Some(Ok(Accepted::Started)));
+    assert_eq!(host.engine.outcome("q").map(verdict), None);
+    let unknown = Some(Err(Rejection::OutcomeUnknown));
+    assert_eq!(host.engine.outcome("u").map(verdict), unknown);
+    assert_eq!(
+        verdict(send(&host, "u", &thread, "Again")),
+        Err(Rejection::OutcomeUnknown)
+    );
+    assert_eq!(host.received(), 1);
+}
+
+#[test]
+fn either_client_answers_a_request_and_only_the_first_counts() {
+    for desktop_first in [false, true] {
+        let host = Host::new(&replay(ALLOW, &[]));
+        let thread = host.thread();
+        let mut client = Client::new(&thread);
+        verdict(send(&host, "p", &thread, "Create hello.txt")).unwrap();
+        let id = request(&mut client);
+        let engine = &host.engine;
+        let answer = |change, answer| verdict(engine.answer(change, thread.id(), &id, answer));
+        // Words for a question must not allow a tool.
+        let choices = Answer::Choices(vec![vec!["Yes".into()]]);
+        assert!(matches!(answer("w", choices), Err(Rejection::Invalid(_))));
+        let desk = || {
+            let catalog = Catalog::loading();
+            thread.desk(|t| t.answer(&catalog, &id, Reply::Allow { choices: &[] }))
+        };
+        if desktop_first {
+            desk().unwrap();
+            assert_eq!(answer("r", Answer::Allow), Err(Rejection::RequestClosed));
+        } else {
+            assert_eq!(answer("r", Answer::Allow), Ok(Accepted::Done));
+            assert!(matches!(desk(), Err(Refusal::Answering | Refusal::NotOpen)));
+            assert_eq!(answer("r", Answer::Allow), Ok(Accepted::Done));
+            let late = answer("s", Answer::Deny { message: None });
+            assert_eq!(late, Err(Rejection::RequestClosed));
+        }
+        client.until(Client::finished);
+        assert_eq!(client.status.state, State::Done);
+        // The prompt and one answer.
+        assert_eq!(host.received(), 2);
+    }
+}
+
+#[test]
+fn a_client_that_lost_its_connection_gets_what_it_missed() {
+    let host = Host::new(&replay(TEXT, &[(r#""text":" second ("#, "more"), RESULT]));
+    let thread = host.thread();
+    let mut client = Client::new(&thread);
+    verdict(send(&host, "p", &thread, "What is a git worktree?")).unwrap();
+    client.until(|c| c.text().ends_with("check out a"));
+    let mut missed = Client {
+        watch: thread.watch(Some(&client.cursor)),
+        ..client
+    };
+    // A current cursor has missed nothing.
+    assert!(matches!(&missed.watch.start, Start::Changes(c) if c.is_empty()));
+    // The connection drops, and the reply goes on without it.
+    missed.watch = thread.watch(None);
+    let kept = (missed.turns.clone(), missed.cursor.clone());
+    let mut other = Client::new(&thread);
+    drop(missed);
+    host.release("more");
+    host.release("release");
+    other.until(Client::finished);
+    assert_eq!(other.status.state, State::Done);
+
+    let back = thread.watch(Some(&kept.1));
+    let Start::Changes(changes) = &back.start else {
+        panic!("the engine still had what was missed");
+    };
+    let mut client = Client::new(&thread);
+    let whole = std::mem::replace(&mut client.turns, kept.0);
+    client.apply(changes);
+    assert_eq!(client.turns, whole);
+    assert_eq!(other.turns, whole);
+    assert_eq!(back.cursor, client.cursor);
+
+    let stranger = Cursor {
+        run: "another run".into(),
+        ..kept.1
+    };
+    let fresh = thread.watch(Some(&stranger));
+    assert!(matches!(fresh.start, Start::Snapshot(turns) if turns.len() == 1));
+}
+
+#[test]
+fn a_watcher_that_never_reads_is_dropped_and_holds_nothing_up() {
+    let lines: Vec<serde_json::Value> = TEXT
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .filter(|step: &serde_json::Value| step["dir"] == "out")
+        .map(|step: serde_json::Value| step["msg"].clone())
+        .collect();
+    let event = |name: &str| {
+        let found = lines.iter().find(|m| m["event"]["type"] == name);
+        found.unwrap().to_string().replace('\'', "'\\''")
+    };
+    let kind = |name: &str| {
+        let found = lines.iter().find(|m| m["type"] == name);
+        found.unwrap().to_string().replace('\'', "'\\''")
+    };
+    let mut delta = lines
+        .iter()
+        .find(|m| m["event"]["type"] == "content_block_delta")
+        .unwrap()
+        .clone();
+    delta["event"]["delta"]["text"] = "x".into();
+    let script = format!(
+        "#!/bin/sh\nIFS= read -r line\nprintf '%s\\n' '{}' '{}' '{}'\nyes '{delta}' | head -n 50000\nprintf '%s\\n' '{}' '{}'\n",
+        kind("system"),
+        event("message_start"),
+        event("content_block_start"),
+        event("content_block_stop"),
+        kind("result"),
+    );
+    let host = Host::new(&script);
+    let thread = host.thread();
+    let idle = thread.watch(None);
+    let mut client = Client::new(&thread);
+    verdict(send(&host, "p", &thread, "Say x")).unwrap();
+    client.until(Client::finished);
+    assert_eq!(client.text().len(), 50_000);
+    assert!(idle.pushes.len() <= 256);
+
+    // Each of these is news, far more than one watcher may hold.
+    for i in 0..300 {
+        let error = format!("error {i}");
+        thread.feed([Update::Error(error.clone())]);
+        client.until(|c| c.status.error == Some(error.clone()));
+    }
+    while idle.pushes.try_recv().is_ok() {}
+    assert!(idle.pushes.is_closed());
+    assert!(!client.watch.pushes.is_closed());
+}
+
+#[test]
+fn quitting_during_a_reply_loses_nothing() {
+    let host = Host::new(&replay(TEXT, &[RESULT]));
+    let thread = host.thread();
+    let mut client = Client::new(&thread);
+    verdict(send(&host, "p", &thread, "What is a git worktree?")).unwrap();
+    client.until(|c| c.text().contains("worktree"));
+    host.engine.shutdown();
+    // The watch ends, after what was left.
+    while let Ok(push) = client.watch.pushes.recv_blocking() {
+        client.apply(&push.changes);
+    }
+    let saved = host.saved();
+    let turn = &saved[0].session.turns()[0];
+    assert_eq!(saved[0].prompt_id(0), Some("p"));
+    let items: Vec<_> = turn.items.iter().map(Arc::as_ref).cloned().collect();
+    assert_eq!(items, client.turns[0].items);
+    assert!(items.iter().all(|i| i.state != BlockState::Streaming));
+}
+
+#[test]
+fn a_desktop_change_holds_back_a_prompt_that_is_on_its_way() {
+    let host = Host::new(&replay(TEXT, &[]));
+    let thread = host.thread();
+    let steps = host.engine.hold_steps();
+    let pending = send(&host, "p", &thread, "What is a git worktree?");
+    // The desktop picks another model before the prompt leaves.
+    thread.desk(|t| {
+        let model = Model {
+            id: Some("haiku".into()),
+            ..Model::default()
+        };
+        t.set_model(&Catalog::loading(), model);
+    });
+    steps.close();
+    assert_eq!(verdict(pending), Err(Rejection::SettingsChanged));
+    assert_eq!(
+        verdict(send(&host, "p", &thread, "What is a git worktree?")),
+        Err(Rejection::SettingsChanged)
+    );
+    assert!(thread.record().session.turns().is_empty());
+    assert!(thread.record().deliveries.is_empty());
+    assert_eq!(host.received(), 0);
+    // And a client that has not seen the change is told before anything moves.
+    assert_eq!(
+        verdict(send(&host, "q", &thread, "Again")),
+        Err(Rejection::SettingsChanged)
+    );
+}
+
+#[test]
+fn stop_names_a_turn_and_a_held_thread_takes_no_prompt() {
+    let host = Host::new(&replay(INTERRUPT, &[]));
+    let thread = host.thread();
+    let mut client = Client::new(&thread);
+    thread.desk(|t| t.set_held(true));
+    assert_eq!(
+        verdict(send(&host, "held", &thread, "Create hello.txt")),
+        Err(Rejection::Busy)
+    );
+    thread.desk(|t| t.set_held(false));
+    verdict(send(&host, "p", &thread, "Create hello.txt")).unwrap();
+    request(&mut client);
+    let stop = |change, turn| verdict(host.engine.stop(change, thread.id(), turn));
+    assert_eq!(stop("later", 1), Err(Rejection::TurnEnded));
+    assert_eq!(stop("s", 0), Ok(Accepted::Done));
+    client.until(Client::finished);
+    assert_eq!(stop("late", 0), Err(Rejection::TurnEnded));
+    assert_eq!(client.status.state, State::Stopped);
+    assert!(client.status.unread);
+    let read = host.engine.mark_read("m", thread.id());
+    assert_eq!(verdict(read), Ok(Accepted::Done));
+    client.until(|c| !c.status.unread);
+}
+
+#[test]
+fn a_thread_one_client_starts_is_there_for_all() {
+    let mut host = Host::new(&replay(TEXT, &[]));
+    git(&host.project(), &["init", "-b", "main"]);
+    git(&host.project(), &["commit", "--allow-empty", "-m", "Base"]);
+    let list = host.engine.watch_threads();
+    assert!(list.threads.is_empty());
+    let feed = host.engine.feed();
+    let start = |host: &Host| {
+        let text = "What is a git worktree?";
+        let pending = host
+            .engine
+            .start_thread("n", &host.space(), text, settings());
+        match verdict(pending) {
+            Ok(Accepted::ThreadStarted(id)) => id,
+            other => panic!("{other:?}"),
+        }
+    };
+    let id = start(&host);
+    assert_eq!(start(&host), id);
+    let thread = host.engine.thread(&id).unwrap();
+    while let Ok(told) = feed.recv_blocking() {
+        if let Feed::Created(created) = told {
+            assert_eq!(created.id(), id);
+            break;
+        }
+    }
+    let mut client = Client::new(&thread);
+    client.until(Client::finished);
+    loop {
+        match list.changes.recv_blocking().unwrap() {
+            ListChange::Thread(listed) if listed.summary.state == State::Done => {
+                assert_eq!((listed.id, listed.space), (id.clone(), host.space()));
+                break;
+            }
+            _ => {}
+        }
+    }
+    // A Git project gives it a folder of its own, where the agent ran.
+    let tree = thread.record().worktree().cloned().expect("a worktree");
+    assert!(!host.project().join("received").exists());
+    assert_ne!(tree.branch, "main");
+
+    host.restart();
+    assert_eq!(start(&host), id);
+    assert_eq!(host.saved().len(), 1);
+}
+
+fn git(path: &Path, args: &[&str]) {
+    let status = Command::new("/usr/bin/git")
+        .current_dir(path)
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "commit.gpgSign=false",
+        ])
+        .args([
+            "-c",
+            "user.name=Globe",
+            "-c",
+            "user.email=test@example.invalid",
+        ])
+        .args(args)
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "{args:?}");
+}

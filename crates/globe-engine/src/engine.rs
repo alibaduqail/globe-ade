@@ -4,8 +4,15 @@
 //! agent, Git or the disk while it holds that lock: what the thread asks for is
 //! carried out on the engine's own OS threads.
 //!
-//! Locks are taken in one order: a thread, then the lists. The model catalog is
-//! read under a thread's lock and written under none.
+//! Locks are taken in one order: a thread, or else the lists, then the outcomes
+//! of remote changes. The model catalog is read under a thread's lock and written
+//! under none. A thread's lock is never taken under the lists.
+
+mod remote;
+mod watch;
+
+pub use remote::{Accepted, Answer, Pending, Rejection, Settings, Verdict};
+pub use watch::{Cursor, ListChange, ListWatch, Push, Start, Status, ThreadWatch};
 
 use crate::{
     archive::{Archive, Created, Worker},
@@ -70,6 +77,8 @@ pub struct Listed {
 pub enum Feed {
     /// What a list shows about this thread changed.
     Thread(String),
+    /// Another client started this thread.
+    Created(ThreadHandle),
 }
 
 /// What the desktop has to do on screen about its own thread.
@@ -127,6 +136,8 @@ impl News {
 enum By {
     Desk,
     Engine,
+    /// Another client.
+    Client,
 }
 
 enum Reply {
@@ -144,9 +155,25 @@ struct Lists {
     /// What every thread last showed in a list. An empty new one is absent.
     listed: HashMap<String, Listed>,
     desk: Option<Sender<Feed>>,
+    watchers: Vec<Sender<ListChange>>,
+    /// Shutting down: no client starts a thread now.
+    closed: bool,
+}
+
+impl Lists {
+    /// A watcher with no room left is dropped, which ends its watch.
+    fn push(&mut self, change: ListChange) {
+        self.watchers
+            .retain(|watcher| watcher.try_send(change.clone()).is_ok());
+    }
 }
 
 struct Shared {
+    /// New for each engine, so that an old cursor cannot name new events.
+    run: String,
+    outcomes: Mutex<remote::Outcomes>,
+    #[cfg(feature = "test-support")]
+    program: Mutex<Option<PathBuf>>,
     archive: Option<Archive>,
     worker: Mutex<Option<Worker>>,
     catalog: RwLock<Catalog>,
@@ -170,6 +197,10 @@ struct Inner {
     pump: Option<JoinHandle<()>>,
     /// Shut down: it takes nothing more.
     closed: bool,
+    /// What another client sent, until the agent has it. The desktop is not
+    /// told of it, so that its composer keeps the same words.
+    theirs: Option<String>,
+    watched: Option<watch::Watched>,
 }
 
 struct Slot {
@@ -213,6 +244,10 @@ impl Engine {
             }
         });
         Self(Arc::new(Shared {
+            run: Uuid::new_v4().to_string(),
+            outcomes: Mutex::default(),
+            #[cfg(feature = "test-support")]
+            program: Mutex::default(),
             archive,
             worker: Mutex::new(worker),
             catalog: RwLock::new(Catalog::loading()),
@@ -234,8 +269,23 @@ impl Engine {
 
     /// The model lists the desktop read.
     pub fn set_models(&self, catalog: Catalog) {
-        let held = self.0.catalog.write();
-        *held.unwrap_or_else(PoisonError::into_inner) = catalog;
+        {
+            let held = self.0.catalog.write();
+            *held.unwrap_or_else(PoisonError::into_inner) = catalog;
+        }
+        // The settings of a watched thread can read differently now.
+        for slot in self.slots() {
+            let handle = self.handle(slot);
+            handle.publish(&mut handle.lock());
+        }
+    }
+
+    pub fn models(&self) -> Catalog {
+        self.catalog().clone()
+    }
+
+    fn slots(&self) -> Vec<Arc<Slot>> {
+        lock(&self.0.lists).threads.values().cloned().collect()
     }
 
     /// The desktop's spaces, in its order.
@@ -245,7 +295,17 @@ impl Engine {
         lists
             .loaded
             .retain(|root| spaces.iter().any(|space| space.root == *root));
-        lists.spaces = spaces;
+        let old = std::mem::replace(&mut lists.spaces, spaces.clone());
+        for gone in &old {
+            if !spaces.iter().any(|space| space.root == gone.root) {
+                lists.push(ListChange::SpaceRemoved(gone.id()));
+            }
+        }
+        for space in spaces {
+            if !old.contains(&space) {
+                lists.push(ListChange::Space(space));
+            }
+        }
     }
 
     /// Every saved thread of this project has been adopted.
@@ -260,9 +320,20 @@ impl Engine {
         if let Some(slot) = lists.threads.get(&record.id) {
             return self.handle(slot.clone());
         }
+        let slot = self.insert(&mut lists, record, default_model);
+        drop(lists);
+        let handle = self.handle(slot);
+        handle.act(By::Desk, |_| ());
+        handle
+    }
+
+    fn insert(&self, lists: &mut Lists, record: Record, default_model: Model) -> Arc<Slot> {
+        lock(&self.0.outcomes).remember(&record);
         let id = record.id.clone();
         let (wake, woken) = async_channel::bounded(1);
         let thread = Thread::new(record, self.0.archive.clone(), default_model);
+        #[cfg(feature = "test-support")]
+        let thread = self.with_program(thread);
         let slot = Arc::new(Slot {
             id: id.clone(),
             inner: Mutex::new(Inner {
@@ -272,13 +343,12 @@ impl Engine {
                 woken,
                 pump: None,
                 closed: false,
+                theirs: None,
+                watched: None,
             }),
         });
         lists.threads.insert(id, slot.clone());
-        drop(lists);
-        let handle = self.handle(slot);
-        handle.act(By::Desk, |_| ());
-        handle
+        slot
     }
 
     fn handle(&self, slot: Arc<Slot>) -> ThreadHandle {
@@ -301,16 +371,24 @@ impl Engine {
         receiver
     }
 
+    fn tell_desk(&self, told: Feed) {
+        if let Some(desk) = &lock(&self.0.lists).desk {
+            let _ = desk.try_send(told);
+        }
+    }
+
     /// `tell` is false for what the desktop did itself and already knows.
     fn list(&self, id: &str, listed: Option<Listed>, tell: bool) {
         let mut lists = lock(&self.0.lists);
-        match listed {
+        let change = match listed {
             Some(listed) if lists.listed.get(id) != Some(&listed) => {
-                lists.listed.insert(id.into(), listed);
+                lists.listed.insert(id.into(), listed.clone());
+                ListChange::Thread(listed)
             }
-            None if lists.listed.remove(id).is_some() => {}
+            None if lists.listed.remove(id).is_some() => ListChange::ThreadRemoved(id.into()),
             _ => return,
-        }
+        };
+        lists.push(change);
         if let Some(desk) = &lists.desk
             && tell
         {
@@ -330,10 +408,11 @@ impl Engine {
 
     /// Stops every agent, keeps all they said and waits for the last save.
     pub fn shutdown(&self) {
-        let slots: Vec<_> = lock(&self.0.lists).threads.values().cloned().collect();
-        for slot in slots {
+        lock(&self.0.lists).closed = true;
+        for slot in self.slots() {
             self.handle(slot).shutdown();
         }
+        lock(&self.0.lists).watchers.clear();
         self.finish_saving();
     }
 
@@ -343,10 +422,25 @@ impl Engine {
         drop(worker);
     }
 
-    /// Holds every worktree step until the returned sender is closed or
-    /// dropped, so that a test can act while one is under way.
+    /// Runs this program in place of the installed CLI, in every thread taken
+    /// in from now on.
     #[cfg(feature = "test-support")]
-    pub fn hold_worktree_steps(&self) -> Sender<()> {
+    pub fn use_program(&self, program: PathBuf) {
+        *lock(&self.0.program) = Some(program);
+    }
+
+    #[cfg(feature = "test-support")]
+    fn with_program(&self, mut thread: Thread) -> Thread {
+        if let Some(program) = lock(&self.0.program).clone() {
+            thread.use_program(program);
+        }
+        thread
+    }
+
+    /// Holds every worktree step, and the save before a remote prompt, until the
+    /// returned sender is closed or dropped, so that a test can act meanwhile.
+    #[cfg(feature = "test-support")]
+    pub fn hold_steps(&self) -> Sender<()> {
         let (sender, receiver) = async_channel::bounded(1);
         *lock(&self.0.gate) = Some(receiver);
         sender
@@ -426,13 +520,24 @@ impl ThreadHandle {
     /// Does what the thread asks for, then tells whoever follows it. Nothing
     /// here waits.
     fn carry_out(&self, inner: &mut Inner, by: By) {
+        if let Some((change, result)) = inner.thread.settle_delivery() {
+            let verdict = remote::verdict(&self.slot.id, result);
+            self.engine.resolve(&change, verdict);
+        }
         for effect in inner.thread.take_effects() {
             let notice = match effect {
                 Effect::Changed => {
                     inner.news.changed = true;
                     continue;
                 }
+                // The desktop's composer had no part in another client's change.
+                Effect::Taken { .. } if by == By::Client => continue,
                 Effect::Taken { queued } => Notice::Taken { queued },
+                Effect::Sent(text) | Effect::Declined(text)
+                    if inner.theirs.take_if(|theirs| *theirs == text).is_some() =>
+                {
+                    continue;
+                }
                 Effect::Sent(text) => Notice::Sent(text),
                 Effect::Declined(message) => Notice::Declined(message),
                 Effect::Moved => Notice::Moved,
@@ -462,6 +567,12 @@ impl ThreadHandle {
             };
             inner.news.notices.push(notice);
         }
+        if !inner.thread.busy() {
+            inner.theirs = None;
+        }
+        // A queued prompt makes no other news.
+        inner.news.changed |= by == By::Client;
+        self.publish(inner);
         if !inner.news.is_empty() {
             let _ = inner.wake.try_send(());
         }
@@ -492,6 +603,7 @@ impl ThreadHandle {
                 self.act(By::Engine, |inner| inner.thread.saved(saved.is_ok()));
             }
             Reply::Record(reply) => {
+                self.engine.wait_while_held();
                 let saved = reply.recv_blocking().unwrap_or_else(stopped);
                 self.act(By::Engine, |inner| {
                     inner.thread.recorded(&self.engine.catalog(), saved)
@@ -548,6 +660,10 @@ impl ThreadHandle {
         });
     }
 
+    fn client<T>(&self, change: impl FnOnce(&mut Inner, &Catalog) -> T) -> T {
+        self.act(By::Client, |inner| change(inner, &self.engine.catalog()))
+    }
+
     pub fn take_news(&self) -> News {
         std::mem::take(&mut self.lock().news)
     }
@@ -578,7 +694,8 @@ impl ThreadHandle {
         if let Some(pump) = pump {
             let _ = pump.join();
         }
-        self.lock().thread.shutdown();
+        self.act(By::Engine, |inner| inner.thread.shutdown());
+        self.lock().watched = None;
     }
 
     /// Shuts the thread down and takes it off every list.

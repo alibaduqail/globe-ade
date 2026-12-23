@@ -3,7 +3,10 @@
 
 #![allow(clippy::disallowed_methods, clippy::unwrap_used)]
 
+mod common;
+
 use async_channel::Receiver;
+use common::{RESULT, replay};
 use globe_core::{
     claude,
     runtime::Update,
@@ -116,33 +119,9 @@ fn reply(record: &Record) -> String {
         .collect()
 }
 
-/// A CLI that says what the recorded one said, and waits where it waited.
-/// `held` keeps each `result` back until the file `release` is there.
-fn replay(fixture: &str, held: bool) -> String {
-    let mut script = String::from("#!/bin/sh\nset -eu\n");
-    for line in fixture.lines() {
-        let step: serde_json::Value = serde_json::from_str(line).unwrap();
-        let message = &step["msg"];
-        match step["dir"].as_str() {
-            Some("in") => {
-                script.push_str("IFS= read -r line\nprintf '%s\\n' \"$line\" >> received\n");
-            }
-            Some("out") => {
-                if held && message["type"] == "result" {
-                    script.push_str("while [ ! -f release ]; do sleep 0.01; done\n");
-                }
-                let message = message.to_string().replace('\'', "'\\''");
-                script.push_str(&format!("printf '%s\\n' '{message}'\n"));
-            }
-            _ => {}
-        }
-    }
-    script
-}
-
 #[test]
 fn a_prompt_gets_a_finished_reply_and_is_saved() {
-    let mut owner = Owner::new(&replay(TEXT, false));
+    let mut owner = Owner::new(&replay(TEXT, &[]));
     owner.submit("What is a git worktree?");
     assert!(owner.thread.busy());
     owner.run_until(|thread| !thread.busy());
@@ -161,7 +140,7 @@ fn a_prompt_gets_a_finished_reply_and_is_saved() {
 #[test]
 fn a_queued_prompt_goes_out_when_the_reply_ends() {
     let two = include_str!("../../../fixtures/claude-code/two-turns.jsonl");
-    let mut owner = Owner::new(&replay(two, true));
+    let mut owner = Owner::new(&replay(two, &[RESULT]));
     owner.submit("Reply with only the word: one.");
     owner.run_until(Thread::can_queue);
     owner.submit("Reply with only the word: two.");
@@ -187,7 +166,7 @@ fn a_request_is_allowed_or_denied() {
             false,
         ),
     ] {
-        let mut owner = Owner::new(&replay(fixture, false));
+        let mut owner = Owner::new(&replay(fixture, &[]));
         owner.submit("Create hello.txt");
         owner.run_until(|thread| thread.request_id().is_some());
         assert_eq!(owner.thread.state(), State::Waiting);
@@ -219,7 +198,7 @@ fn a_request_is_allowed_or_denied() {
 #[test]
 fn stop_interrupts_the_reply() {
     let interrupt = include_str!("../../../fixtures/claude-code/permission-interrupt.jsonl");
-    let mut owner = Owner::new(&replay(interrupt, false));
+    let mut owner = Owner::new(&replay(interrupt, &[]));
     assert_eq!(owner.thread.stop(), Err(Refusal::Idle));
     owner.submit("Create hello.txt");
     owner.run_until(|thread| thread.request_id().is_some());
@@ -238,7 +217,7 @@ fn shutdown_during_a_reply_keeps_what_the_agent_said() {
         .lines()
         .filter(|line| !line.contains(r#""type": "result""#))
         .collect();
-    let mut owner = Owner::new(&replay(&lines.join("\n"), false));
+    let mut owner = Owner::new(&replay(&lines.join("\n"), &[]));
     owner.submit("What is a git worktree?");
     owner.run_until(|thread| !thread.record().session.turns().is_empty());
     assert_eq!(owner.reply(), "");
@@ -263,12 +242,12 @@ fn shutdown_during_a_reply_keeps_what_the_agent_said() {
 
 #[test]
 fn a_session_that_cannot_be_resumed_asks_for_a_fresh_start() {
-    let mut owner = Owner::new(&replay(TEXT, false));
+    let mut owner = Owner::new(&replay(TEXT, &[]));
     owner.submit("first");
     owner.run_until(|thread| !thread.busy() && thread.agent().is_none());
     let gone = include_str!("../../../fixtures/claude-code/resume-missing.jsonl");
     let program = owner.dir.path().join("gone");
-    globe_testing::script(&program, &(replay(gone, false) + "exit 1\n"));
+    globe_testing::script(&program, &(replay(gone, &[]) + "exit 1\n"));
     owner.thread.use_program(program);
     owner.submit("again");
     owner.run_until(|thread| !thread.busy() && thread.agent().is_none());

@@ -143,6 +143,8 @@ pub enum Refusal {
     Failed(String),
     /// A remote client's prompt could not be written down, so it was not sent.
     Unsaved,
+    /// A remote client's prompt may or may not have reached the agent.
+    Unknown,
 }
 
 /// What the owner of a thread has to do after calling it, in this order.
@@ -326,6 +328,10 @@ impl Thread {
     /// something that could change where they go.
     pub fn set_held(&mut self, held: bool) {
         self.held = held;
+    }
+
+    pub(crate) fn held(&self) -> bool {
+        self.held
     }
 
     pub fn archived(&self) -> bool {
@@ -707,13 +713,23 @@ impl Thread {
             return None;
         }
         let flight = self.flight.take()?;
-        // It never reached an agent that could still run it, so it did not go.
+        // The writer had it and never said so. It stays on record, so that
+        // the same id can't send it a second time.
+        if flight.handed {
+            return Some((flight.id, Err(Refusal::Unknown)));
+        }
+        let why = self.error.clone().unwrap_or_else(|| "Not sent.".into());
+        self.forget(&flight);
+        Some((flight.id, Err(Refusal::Failed(why))))
+    }
+
+    /// Drops the record of a prompt that certainly did not go. A new thread
+    /// exists all the same, so its own stays.
+    fn forget(&mut self, flight: &Flight) {
         if flight.asked != Delivered::Thread {
             self.record.deliveries.retain(|d| d.id != flight.id);
             self.save();
         }
-        let why = self.error.clone().unwrap_or_else(|| "Not sent.".into());
-        Some((flight.id, Err(Refusal::Failed(why))))
     }
 
     /// Ends the agent's process. What it already said can still be received.

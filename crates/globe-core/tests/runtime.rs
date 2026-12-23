@@ -1,3 +1,6 @@
+// Fixtures write plain files. See `clippy.toml`.
+#![allow(clippy::disallowed_methods)]
+
 mod common;
 
 use std::fs;

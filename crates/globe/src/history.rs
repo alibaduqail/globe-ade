@@ -1,4 +1,4 @@
-use crate::{accounts::Provider, models::Model};
+use crate::{accounts::Provider, models::Model, saved_file};
 use globe_core::{
     git::Worktree,
     session::{Event, Process, Session, SessionId},
@@ -6,8 +6,7 @@ use globe_core::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs,
-    io::{self, BufWriter, Write},
+    fs, io,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -273,16 +272,7 @@ fn write_snapshot(directory: &Path, path: &Path, record: &Record) -> io::Result<
 }
 
 fn snapshot(directory: &Path, record: &Record) -> io::Result<NamedTempFile> {
-    fs::create_dir_all(directory)?;
-    // The private temporary file is on the same volume as the destination.
-    // Only replace the previous snapshot once the new one is fully written.
-    let mut temp = NamedTempFile::new_in(directory)?;
-    {
-        // With the default 8 KiB, most of a large save goes to write calls.
-        let mut writer = BufWriter::with_capacity(256 << 10, &mut temp);
-        serde_json::to_writer(&mut writer, record)?;
-        writer.flush()?;
-    }
+    let temp = saved_file::prepare(directory, |file| Ok(serde_json::to_writer(file, record)?))?;
     temp.as_file().sync_all()?;
     Ok(temp)
 }

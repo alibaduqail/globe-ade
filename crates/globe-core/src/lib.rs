@@ -4,6 +4,9 @@
 //! that knows them. [`session`] is the agent-neutral model the UI reads: a
 //! reducer over [`session::Event`]s.
 
+// Fixtures write plain files. See `clippy.toml`.
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 pub mod claude;
 pub mod git;
 pub mod process;

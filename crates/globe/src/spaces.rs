@@ -1,13 +1,11 @@
-use crate::{icon::Icon, models::Model, theme::Theme};
+use crate::{icon::Icon, models::Model, saved_file, theme::Theme};
 use gpui::{Pixels, ScrollEvent, TouchPhase, px};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs,
-    io::{self, Write},
+    fs, io,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
-use tempfile::NamedTempFile;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -96,11 +94,10 @@ impl Settings {
 
     pub fn save(&self, file: &Path) -> io::Result<()> {
         let directory = file.parent().unwrap_or(Path::new("."));
-        fs::create_dir_all(directory)?;
-        // Only the owner can read this file. It can hold tokens in environment variables.
-        let mut temp = NamedTempFile::new_in(directory)?;
-        temp.write_all(&serde_json::to_vec_pretty(self)?)?;
-        temp.persist(file)?;
+        saved_file::prepare(directory, |file| {
+            Ok(serde_json::to_writer_pretty(file, self)?)
+        })?
+        .persist(file)?;
         Ok(())
     }
 }

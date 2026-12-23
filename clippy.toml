@@ -1,1 +1,10 @@
 allow-unwrap-in-tests = true
+
+# Test builds are exempt, because fixtures write plain files.
+disallowed-methods = [
+    { path = "std::fs::write", reason = "everyone can read the file, and a crash leaves half of it. Use `saved_file::prepare`" },
+    { path = "std::fs::File::create", reason = "everyone can read the file, and a crash leaves half of it. Use `saved_file::prepare`" },
+    { path = "std::fs::File::create_new", reason = "everyone can read the file. Use `saved_file::prepare` and `persist_noclobber`" },
+    { path = "std::fs::File::options", reason = "everyone can read a file it creates. Use `saved_file::prepare`" },
+    { path = "std::fs::OpenOptions::new", reason = "everyone can read a file it creates. Use `saved_file::prepare`" },
+]

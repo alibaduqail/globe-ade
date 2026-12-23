@@ -410,7 +410,7 @@ Code and tests enforce each of these rules. Do not weaken one without a decision
 
 This section applies, because transcripts reach tens of megabytes per thread and gigabytes per user.
 
-- **Primary engine, now:** one JSON snapshot per thread at `threads/v1/<UUIDv5 of the project path>/<thread id>.json`. `History::save` writes a private temporary file in the same directory, calls `sync_all`, then renames it over the old file. The file mode is 0600. `Settings::save` writes `spaces.json` to a temporary file and renames it, without fsync, with the mode the umask gives.
+- **Primary engine, now:** one JSON snapshot per thread at `threads/v1/<UUIDv5 of the project path>/<thread id>.json`. `History::save` writes a private temporary file in the same directory, calls `sync_all`, then renames it over the old file. `Settings::save` writes `spaces.json` the same way, without fsync. Both use `saved_file::prepare`, so the file mode is 0600.
 - **Primary engine, target:** one directory per thread at `threads/v2/<project key>/<thread id>/`, holding `meta.json`, `snapshot.json` and `events.jsonl` (§4.3).
 - **Message board, target:** one append-only log per project at `board/v1/<project key>/log.jsonl`, mode 0600. Deleting a post rewrites this log without it. Copies of the text can remain elsewhere (§13).
 - **Secondary indexes:** none. The directory per project is the index for "the threads of a project".

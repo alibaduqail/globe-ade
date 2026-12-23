@@ -1,6 +1,9 @@
 //! Script a local app-server. Record the actual requests and replay v2 responses
 //! without signing in, contacting a provider or running any tool.
 
+// Fixtures write plain files. See `clippy.toml`.
+#![allow(clippy::disallowed_methods)]
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;

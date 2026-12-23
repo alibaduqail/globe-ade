@@ -1,7 +1,6 @@
 //! What puts a thread in the sidebar, and what takes it out again.
 use super::{click, drag, finish_slide, setup};
 use crate::{
-    archive::Worker,
     chat::{Chat, State, Summary},
     history::{History, Record, millis},
     shell::Shell,
@@ -107,8 +106,9 @@ impl Saved {
     fn open(&self, shell: &Entity<Shell>, w: &mut VisualTestContext) {
         w.update(|window, cx| {
             shell.update(cx, |s, cx| {
-                s.worker
-                    .get_or_insert_with(|| Worker::start(self.storage.path().into()));
+                if s.engine.archive().is_none() {
+                    s.use_storage(self.storage.path().into(), cx);
+                }
                 s.open_folders(vec![self.root()], window, cx);
             })
         });
@@ -118,9 +118,7 @@ impl Saved {
 
     /// Waits until the worker has done everything asked of it so far.
     fn sync(&self, shell: &Entity<Shell>, w: &mut VisualTestContext) {
-        let last = shell.read_with(w, |s, _| {
-            s.worker.as_ref().unwrap().archive.load("/none".into())
-        });
+        let last = shell.read_with(w, |s, _| s.engine.archive().unwrap().load("/none".into()));
         last.recv_blocking().unwrap().unwrap();
         w.run_until_parked();
     }

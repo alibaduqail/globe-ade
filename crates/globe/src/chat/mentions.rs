@@ -45,7 +45,7 @@ impl Chat {
                     match paths {
                         Ok(paths) => chat.mentions.paths = paths,
                         Err(error) => {
-                            chat.thread.report(error);
+                            chat.thread.desk(|thread| thread.report(error));
                             chat.mentions.visible = false;
                         }
                     }

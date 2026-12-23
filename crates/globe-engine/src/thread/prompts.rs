@@ -5,15 +5,26 @@ use super::{
     checkout::Purpose,
     submission::{Confirmed, Submission},
 };
-use crate::{accounts::Provider, models::Catalog};
+use crate::{accounts::Provider, history::Delivered, models::Catalog};
 use globe_core::{git::Checked, runtime, session::Command};
 
 impl Thread {
     /// What pressing Send means. During a reply the text joins the queue.
     /// Otherwise it goes to the model, effort and permissions selected now.
     pub fn submit(&mut self, catalog: &Catalog, text: &str) -> Result<(), Refusal> {
+        self.submit_as(catalog, text, None)
+    }
+
+    /// [`Thread::submit`] with the change id of the remote client that asked.
+    pub(crate) fn submit_as(
+        &mut self,
+        catalog: &Catalog,
+        text: &str,
+        id: Option<(String, Delivered)>,
+    ) -> Result<(), Refusal> {
         if self.can_queue() && !self.archived() && !self.held {
-            return self.enqueue(catalog, text);
+            let id = id.map(|(id, _)| (id, Delivered::Queued));
+            return self.enqueue_as(catalog, text, id);
         }
         if self.archived() {
             return Err(Refusal::Archived);
@@ -41,7 +52,8 @@ impl Thread {
             self.record.model = Some(model);
         }
         self.effects.push(Effect::Taken { queued: false });
-        let submission = Submission::new(self, catalog, text.to_owned());
+        let mut submission = Submission::new(self, catalog, text.to_owned());
+        submission.id = id;
         self.send_prompt(catalog, submission)
     }
 
@@ -49,8 +61,11 @@ impl Thread {
     pub(super) fn send_prompt(
         &mut self,
         catalog: &Catalog,
-        submission: Submission,
+        mut submission: Submission,
     ) -> Result<(), Refusal> {
+        if let Some((id, asked)) = submission.id.take() {
+            return self.record_delivery(id, asked, Purpose::Prompt(submission));
+        }
         match self.in_workspace(Purpose::Prompt(submission))? {
             Some((cwd, Purpose::Prompt(submission))) => self.submit_in(catalog, cwd, submission),
             _ => Ok(()),
@@ -113,11 +128,15 @@ impl Thread {
                 id: self.agents,
                 model,
                 settings,
-                runtime,
+                runtime: Some(runtime),
                 updates,
             });
         }
-        self.send(Command::Prompt(text))
+        self.send(Command::Prompt(text))?;
+        if let Some(flight) = &mut self.flight {
+            flight.handed = true;
+        }
+        Ok(())
     }
 
     fn missing_provider(&mut self) -> Refusal {
@@ -131,10 +150,10 @@ impl Thread {
     }
 
     pub(super) fn send(&mut self, command: Command) -> Result<(), Refusal> {
-        let Some(agent) = &self.agent else {
+        let Some(runtime) = self.agent.as_ref().and_then(|a| a.runtime.as_ref()) else {
             return Err(Refusal::Idle);
         };
-        let sent = match agent.runtime.send(command.clone()) {
+        let sent = match runtime.send(command.clone()) {
             Ok(()) => {
                 if command == Command::Interrupt {
                     self.stopping = true;

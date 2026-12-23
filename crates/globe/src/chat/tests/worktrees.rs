@@ -93,7 +93,7 @@ fn separate_prompts_use_separate_checkouts_and_resume_in_place(cx: &mut TestAppC
                 "{:?}",
                 chat.thread.error()
             );
-            assert!(chat.thread.branch_name().unwrap().starts_with("globe/"));
+            assert!(branch(chat).unwrap().starts_with("globe/"));
             chat.working_directory()
         });
         assert_ne!(path, root);
@@ -172,7 +172,7 @@ fn setup_selects_a_base_and_review_round_trips_to_the_draft(cx: &mut TestAppCont
     wait(&chat, w, |chat| !chat.thread.busy());
     chat.read_with(w, |chat, _| {
         assert_eq!(
-            chat.thread.branch_name(),
+            branch(chat).as_deref(),
             Some("feature/small"),
             "{:?}",
             chat.thread.error()
@@ -240,6 +240,7 @@ fn cancelling_a_queued_prompt_keeps_the_checkout_and_never_starts_the_agent(
     let mut worker = Worker::start(storage.clone());
     let (chat, w) = open(cx, Record::new(root.clone()), &worker);
     w.simulate_input("do not send");
+    let steps = chat.read_with(w, |c, _| c.thread.engine().hold_worktree_steps());
     w.update(|window, cx| {
         chat.update(cx, |chat, cx| {
             chat.submit_to(agent(temp.path()), window, cx);
@@ -247,11 +248,12 @@ fn cancelling_a_queued_prompt_keeps_the_checkout_and_never_starts_the_agent(
         });
     });
     assert!(w.debug_bounds("preparing").is_some());
+    steps.close();
     wait(&chat, w, |chat| !chat.thread.busy());
     assert!(w.debug_bounds("preparing").is_none());
     chat.read_with(w, |chat, cx| {
         assert!(chat.thread.agent().is_none());
-        assert!(chat.thread.branch_name().is_some());
+        assert!(branch(chat).is_some());
         assert_eq!(chat.draft_field().unwrap().read(cx).value(), "do not send");
         assert_eq!(
             fs::read_to_string(chat.working_directory().join("module")).unwrap(),
@@ -593,7 +595,7 @@ fn imported_chat_resumes_in_a_verified_worktree_or_offers_an_editable_handoff(
     click(w, "fresh-session");
     click(w, "handoff");
     other.read_with(w, |chat, cx| {
-        assert!(chat.thread.record().resume(chat.thread.choice()).is_none());
+        assert!(chat.thread.record().resume(&chat.thread.choice()).is_none());
         let draft = chat.draft_value(cx);
         assert!(draft.contains("Previous question") && draft.contains("Previous answer"));
         assert!(!chat.thread.busy());
@@ -684,4 +686,9 @@ fn terminal_is_a_login_shell_so_finder_launches_get_the_users_path(cx: &mut Test
     let kind = fs::read_to_string(file).unwrap();
     assert_eq!(kind.split_whitespace().last(), Some("on"));
     chat.update(w, |c, _| c.shutdown());
+}
+
+fn branch(chat: &crate::chat::Chat) -> Option<String> {
+    let read = |t: &globe_engine::thread::Thread| t.branch_name().map(str::to_owned);
+    chat.thread.read(read)
 }

@@ -1,13 +1,15 @@
 use crate::{
-    archive::Archive,
     graph::Graph,
     history::Record,
     live::Live,
     model_picker::ModelPicker,
     models::{Catalog, Model},
 };
-use globe_core::{runtime::Update, session::RequestId};
-use globe_engine::thread::{Effect, Refusal, Thread};
+use globe_core::session::RequestId;
+use globe_engine::{
+    engine::{Engine, Heard, Notice, ThreadHandle},
+    thread::{Refusal, Thread},
+};
 use gpui::{prelude::*, *};
 use gpui_component::{
     input::{InputEvent, InputState, TextareaState},
@@ -71,13 +73,13 @@ struct Shown {
     focus: FocusHandle,
 }
 
-/// A [`Thread`] on screen. Everything the shell can read about one is in
+/// A thread on screen. The engine owns it and runs its agent. Everything the shell can read about one is in
 /// [`Chat::summary`]. The shell redraws when that changes, so [`Chat`] keeps its
 /// own accessors private: a fact that isn't there would go stale in the sidebar.
 pub(crate) struct Chat {
-    thread: Thread,
-    /// Hands the thread what its agent says.
-    pump: Option<Task<()>>,
+    thread: ThreadHandle,
+    /// Hears from the engine once the chat is on screen.
+    listening: Option<Task<()>>,
     mentions: mentions::Mentions,
     picker: Option<Picker>,
     page: Page,
@@ -88,6 +90,8 @@ pub(crate) struct Chat {
     /// The graph of the space, which a waiting reply shows small.
     graph: Entity<Graph>,
     choices: Vec<Vec<String>>,
+    /// The request the choices belong to.
+    asked: Option<RequestId>,
     /// The request on screen when the draft was last blank.
     reply_to: Option<RequestId>,
     needs_sync: bool,
@@ -100,24 +104,26 @@ pub(crate) struct Chat {
 
 impl Chat {
     #[cfg(test)]
-    pub fn new(record: Record, archive: Option<Archive>, cx: &mut App) -> Self {
+    pub fn new(record: Record, archive: Option<crate::archive::Archive>, cx: &mut App) -> Self {
         let environment = cx.new(|_| Default::default());
         let graph = cx.new(|_| Graph::new(crate::theme::Theme::for_space(0)));
-        Self::with_default(record, archive, Model::default(), environment, graph)
+        let engine = Engine::with_archive(archive);
+        crate::models::share(&engine, cx);
+        Self::with_default(&engine, record, Model::default(), environment, graph)
     }
 
     /// Runs for every saved thread at launch. It takes no context, so that it
     /// can't create or observe anything. That belongs in [`Shown`].
     pub fn with_default(
+        engine: &Engine,
         record: Record,
-        archive: Option<Archive>,
         default_model: Model,
         environment: Entity<crate::environment::Environment>,
         graph: Entity<Graph>,
     ) -> Self {
         Self {
-            thread: Thread::new(record, archive, default_model),
-            pump: None,
+            thread: engine.adopt(record, default_model),
+            listening: None,
             mentions: Default::default(),
             picker: None,
             page: Page::Chat,
@@ -126,6 +132,7 @@ impl Chat {
             environment,
             graph,
             choices: Vec::new(),
+            asked: None,
             reply_to: None,
             needs_sync: true,
             unshown: None,
@@ -161,14 +168,15 @@ impl Chat {
     }
 
     fn build(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Shown {
+        let text = self.thread.read(|thread| thread.record().draft.clone());
+        let end = text.len();
         let draft = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 5)
                 .submit_on_enter(true)
                 .placeholder(self.placeholder())
-                .default_value(self.thread.record().draft.clone())
+                .default_value(text)
         });
-        let end = self.thread.record().draft.len();
         draft.update(cx, |draft, cx| draft.set_selected_range(end..end, cx));
         cx.subscribe_in(&draft, window, |this, _, event: &InputEvent, window, cx| {
             if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
@@ -179,6 +187,7 @@ impl Chat {
         })
         .detach();
         cx.observe_global::<Catalog>(|chat, cx| {
+            crate::models::share(chat.thread.engine(), cx);
             if let Some(shown) = &chat.shown {
                 shown.live.update(cx, |_, cx| cx.notify());
             }
@@ -188,7 +197,18 @@ impl Chat {
         let focus = cx.focus_handle();
         cx.on_focus_in(&focus, window, |_, _, cx| cx.emit(Focused))
             .detach();
-        self.thread.look_for_repository();
+        self.thread.desk(Thread::look_for_repository);
+        self.asked = self.thread.request_id();
+        let wake = self.thread.wake();
+        self.listening = Some(cx.spawn_in(window, async move |this, cx| {
+            while wake.recv().await.is_ok() {
+                let heard =
+                    cx.update(|window, cx| this.update(cx, |chat, cx| chat.hear(window, cx)));
+                if !matches!(heard, Ok(Ok(()))) {
+                    break;
+                }
+            }
+        }));
         Shown {
             draft,
             live: cx.new(|cx| Live::new(self.graph.clone(), cx)),
@@ -221,18 +241,18 @@ impl Chat {
     }
 
     pub fn toggle_pin(&mut self, cx: &mut Context<Self>) {
-        let _ = self.thread.toggle_pin();
+        let _ = self.thread.desk(Thread::toggle_pin);
         self.follow_quiet(cx);
     }
 
     pub fn mark_read(&mut self, cx: &mut Context<Self>) {
-        if self.thread.mark_read() {
+        if self.thread.desk(Thread::mark_read) {
             cx.notify();
         }
     }
 
     fn vacant(&self) -> bool {
-        self.thread.vacant() && !self.tools.in_use()
+        self.thread.read(Thread::vacant) && !self.tools.in_use()
     }
 
     /// An empty new thread that shows its composer, ready for a prompt.
@@ -245,15 +265,17 @@ impl Chat {
 
     /// The user has not chosen anything here yet.
     pub fn untouched(&self) -> bool {
-        let record = self.thread.record();
         self.can_reuse()
-            && record.model.is_none()
-            && record.effort.is_none()
-            && record.permissions == Default::default()
+            && self.thread.read(|thread| {
+                let record = thread.record();
+                record.model.is_none()
+                    && record.effort.is_none()
+                    && record.permissions == Default::default()
+            })
     }
 
-    pub fn summary(&self) -> Summary<'_> {
-        let mut summary = self.thread.summary();
+    pub fn summary(&self) -> Summary<'static> {
+        let mut summary = self.thread.read(|thread| thread.summary().into_owned());
         summary.vacant &= !self.tools.in_use();
         summary
     }
@@ -262,7 +284,7 @@ impl Chat {
     /// goes, so that none goes yet. Call it before an operation that can send.
     fn hold(&mut self) -> bool {
         let held = self.picker.is_some() || !matches!(self.page, Page::Chat);
-        self.thread.set_held(held);
+        self.thread.desk(|thread| thread.set_held(held));
         held
     }
 
@@ -296,57 +318,75 @@ impl Chat {
 
     pub fn shutdown(&mut self) {
         self.tools = Tools::default();
-        // It stops reading before the thread takes what is left.
-        self.pump = None;
-        self.thread.shutdown();
+        self.listening = None;
+        self.thread.close();
     }
 
     pub(crate) fn remember_group_member(&mut self, cx: &mut Context<Self>) {
-        self.thread.remember();
+        self.thread.desk(Thread::remember);
         self.follow_quiet(cx);
     }
 
     /// Copies the composer into the record until the first prompt is sent. The
     /// file follows once typing pauses, or when the chat shuts down.
     fn keep_draft(&mut self, cx: &mut Context<Self>) {
-        let unsent = self.thread.record().unsent();
+        let unsent = self.thread.read(|thread| thread.record().unsent());
         let Some(draft) = self.draft_field().filter(|_| unsent) else {
             return;
         };
         let value = draft.read(cx).value();
-        self.thread.keep_draft(&value);
+        self.thread.desk(|thread| thread.keep_draft(&value));
         self.draft_save = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(1)).await;
             let _ = this.update(cx, |chat, cx| {
-                chat.thread.save_if_dirty();
+                chat.thread.desk(Thread::save_if_dirty);
                 chat.follow_quiet(cx);
             });
         }));
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
-        self.thread.save();
+        self.thread.desk(Thread::save);
         self.follow_quiet(cx);
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.draft(window, cx).read(cx).value();
         if !self.hold()
             && !self.thread.archived()
             && let Some(request) = self.replying_to(cx)
         {
             return self.answer(&request, false, window, cx);
         }
-        let sent = self.thread.submit(cx.global::<Catalog>(), &text);
-        self.follow(window, cx);
+        let sent = self.send_draft(window, cx, Thread::submit);
         // Some refusals leave words for the user, which have to be drawn.
         if matches!(sent, Err(Refusal::Failed(_))) {
             cx.notify();
         }
     }
 
+    /// Hands the composer's text to the thread, once the screen knows which of
+    /// it the agent already has.
+    fn send_draft<T>(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        send: fn(&mut Thread, &crate::models::engine::Catalog, &str) -> T,
+    ) -> T {
+        loop {
+            let text = self.draft(window, cx).read(cx).value();
+            let catalog = cx.global::<Catalog>();
+            let sent = self
+                .thread
+                .desk_if_heard(|thread| send(thread, catalog, &text));
+            self.hear(window, cx);
+            if let Some(sent) = sent {
+                return sent;
+            }
+        }
+    }
+
     fn stop(&mut self, cx: &mut Context<Self>) {
-        let _ = self.thread.stop();
+        let _ = self.thread.desk(Thread::stop);
         self.follow_quiet(cx);
     }
 
@@ -356,44 +396,32 @@ impl Chat {
         }
     }
 
-    /// Carries out the effects that need no window, and returns the others.
-    fn note(&mut self, effect: Effect, cx: &mut Context<Self>) -> Option<Effect> {
-        match effect {
-            Effect::Changed => {
-                cx.emit(Changed);
-                cx.notify();
-            }
-            Effect::Save(reply) => cx
-                .spawn(async move |this, cx| {
-                    let saved = matches!(reply.recv().await, Ok(Ok(())));
-                    let _ = this.update(cx, |chat, cx| {
-                        chat.thread.saved(saved);
-                        chat.follow_quiet(cx);
-                    });
-                })
-                .detach(),
-            effect => return Some(effect),
-        }
-        None
-    }
-
     /// For operations that only change and save the thread.
     fn follow_quiet(&mut self, cx: &mut Context<Self>) {
-        for effect in self.thread.take_effects() {
-            let rest = self.note(effect, cx);
-            debug_assert!(rest.is_none(), "this effect needs a window");
+        if self.thread.take_changed() {
+            cx.emit(Changed);
+            cx.notify();
         }
     }
 
-    /// Carries out what the thread asks for. Call it after every operation that
-    /// can send, or move the thread to another folder.
-    fn follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for effect in self.thread.take_effects() {
-            let Some(effect) = self.note(effect, cx) else {
-                continue;
-            };
-            match effect {
-                Effect::Taken { queued } => {
+    /// Takes what happened to the thread since last time and does the screen's
+    /// part. Call it after every operation that can send, or move the thread to
+    /// another folder. The engine calls it for what the agent says.
+    fn hear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let news = self.thread.take_news();
+        if news.is_empty() {
+            return;
+        }
+        // A frame is on its way already, or this chat isn't on screen.
+        let waiting = self.needs_sync && !self.unsent();
+        self.hold();
+        if news.changed {
+            cx.emit(Changed);
+            cx.notify();
+        }
+        for notice in news.notices {
+            match notice {
+                Notice::Taken { queued } => {
                     self.mentions = Default::default();
                     if queued {
                         self.clear_draft(window, cx);
@@ -401,98 +429,27 @@ impl Chat {
                         cx.notify();
                     }
                 }
-                Effect::Sent(text) => {
+                Notice::Sent(text) => {
                     if self.draft_value(cx).as_ref() == text {
                         self.clear_draft(window, cx);
                     }
                 }
-                Effect::Declined(message) => {
+                Notice::Declined(message) => {
                     if message == globe_engine::thread::denial(&self.draft_value(cx)) {
                         self.clear_draft(window, cx);
                     }
                 }
-                Effect::Agent(id, updates) => self.pump(id, updates, window, cx),
-                Effect::Check(workspace) => cx
-                    .spawn_in(window, async move |this, cx| {
-                        let result = cx.background_spawn(async move { workspace.check() }).await;
-                        let _ = cx.update(|window, cx| {
-                            this.update(cx, |chat, cx| {
-                                chat.thread.checked(cx.global::<Catalog>(), result);
-                                chat.follow(window, cx);
-                            })
-                        });
-                    })
-                    .detach(),
-                Effect::Create(reply) => cx
-                    .spawn_in(window, async move |this, cx| {
-                        let result = reply
-                            .recv()
-                            .await
-                            .unwrap_or_else(|_| Err("Worktree setup stopped.".into()));
-                        let _ = cx.update(|window, cx| {
-                            this.update(cx, |chat, cx| {
-                                chat.thread.created(result);
-                                chat.follow(window, cx);
-                            })
-                        });
-                    })
-                    .detach(),
-                Effect::Moved => self.leave_folder(window, cx),
-                Effect::Ready(cwd) => {
+                Notice::Moved => self.leave_folder(window, cx),
+                Notice::Ready(cwd) => {
                     if let Some(opening) = self.opening.take() {
                         self.ready(cwd, opening, window, cx);
                     }
                 }
-                Effect::Changed | Effect::Save(_) => {}
             }
         }
-    }
-
-    /// Reads the agent a frame's worth at a time, while the thread still runs it.
-    fn pump(
-        &mut self,
-        id: u64,
-        updates: async_channel::Receiver<Update>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.pump = Some(cx.spawn_in(window, async move |this, cx| {
-            while let Ok(first) = updates.recv().await {
-                let batch = std::iter::once(first)
-                    .chain(std::iter::from_fn(|| updates.try_recv().ok()))
-                    .take(2048);
-                let current = cx.update(|window, cx| {
-                    this.update(cx, |chat, cx| {
-                        let current = chat.thread.agent() == Some(id);
-                        if current {
-                            chat.receive(batch, window, cx);
-                        }
-                        current
-                    })
-                });
-                if !matches!(current, Ok(Ok(true))) {
-                    break;
-                }
-                cx.background_executor()
-                    .timer(Duration::from_millis(12))
-                    .await;
-            }
-        }));
-    }
-
-    fn receive(
-        &mut self,
-        updates: impl Iterator<Item = Update>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        // A frame is on its way already, or this chat isn't on screen.
-        let waiting = self.needs_sync && !self.thread.record().session.turns().is_empty();
-        let old_request = self.thread.request_id();
-        self.hold();
-        let streamed = self.thread.receive(cx.global::<Catalog>(), updates);
-        self.follow(window, cx);
-        if old_request != self.thread.request_id() {
+        let request = self.thread.request_id();
+        if self.asked != request {
+            self.asked = request;
             self.choices.clear();
             let hint = self.placeholder();
             if let Some(draft) = self.draft_field() {
@@ -500,18 +457,23 @@ impl Chat {
             }
         }
         self.track_reply(cx);
-        let now = cx.background_executor().now();
         // Streamed text changes one row, and that row draws itself.
-        if let Some(block) = streamed {
+        let block = match news.heard {
+            Heard::Nothing => return,
+            Heard::Text(block) => Some(block),
+            Heard::More => None,
+        };
+        let now = cx.background_executor().now();
+        if let Some(block) = block {
             if waiting {
                 self.unshown.get_or_insert(now);
                 return;
             }
-            let session = &self.thread.record().session;
+            let session = self.thread.read(|thread| thread.record().session.clone());
             if self.shown.as_ref().is_some_and(|shown| {
                 shown
                     .live
-                    .update(cx, |live, cx| live.stream(session, block, cx))
+                    .update(cx, |live, cx| live.stream(&session, block, cx))
             }) {
                 return;
             }
@@ -521,8 +483,12 @@ impl Chat {
         cx.notify();
     }
 
+    fn unsent(&self) -> bool {
+        self.thread.read(|thread| thread.record().unsent())
+    }
+
     pub fn start_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let title = self.thread.record().title.clone();
+        let title = self.thread.read(|thread| thread.record().title.clone());
         let input = cx.new(|cx| InputState::new(window, cx).default_value(title));
         cx.subscribe_in(&input, window, |this, _, event: &InputEvent, w, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
@@ -541,7 +507,7 @@ impl Chat {
             && commit
         {
             let name = input.read(cx).value();
-            let _ = self.thread.rename(&name);
+            let _ = self.thread.desk(|thread| thread.rename(&name));
             self.follow_quiet(cx);
         }
         self.focus(window, cx);
@@ -549,7 +515,7 @@ impl Chat {
     }
 
     pub fn toggle_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.thread.toggle_archive().is_err() {
+        if self.thread.desk(Thread::toggle_archive).is_err() {
             return;
         }
         self.tools = Tools::default();
@@ -558,7 +524,7 @@ impl Chat {
     }
 
     pub fn toggle_settled(&mut self, cx: &mut Context<Self>) {
-        if self.thread.toggle_settled().is_err() {
+        if self.thread.desk(Thread::toggle_settled).is_err() {
             return;
         }
         self.follow_quiet(cx);
@@ -573,8 +539,9 @@ impl Chat {
         let composing = self
             .draft_field()
             .is_some_and(|draft| !draft.read(cx).value().trim().is_empty());
+        let in_use = composing || self.tools.in_use();
         self.thread
-            .settle_if_idle(now_ms, composing || self.tools.in_use())
+            .desk(|thread| thread.settle_if_idle(now_ms, in_use))
     }
 }
 

@@ -14,6 +14,8 @@ pub(super) enum Purpose {
 /// A step that takes time. It has no purpose once that was cancelled, or when
 /// the user only asked for a worktree.
 pub(super) enum Preparation {
+    /// Writing down a remote client's prompt before it goes anywhere.
+    Recording(Option<Purpose>),
     Creating(Option<Purpose>),
     Checking(Option<Purpose>),
 }
@@ -21,6 +23,7 @@ pub(super) enum Preparation {
 impl Preparation {
     pub fn label(&self) -> &'static str {
         match self {
+            Self::Recording(_) => "Sending…",
             Self::Creating(None) | Self::Checking(None) => "Finishing setup…",
             Self::Creating(_) => "Creating worktree…",
             Self::Checking(_) => "Checking worktree…",
@@ -29,7 +32,9 @@ impl Preparation {
 
     pub fn cancel_prompt(&mut self) {
         match self {
-            Self::Creating(purpose) | Self::Checking(purpose) => *purpose = None,
+            Self::Recording(purpose) | Self::Creating(purpose) | Self::Checking(purpose) => {
+                *purpose = None;
+            }
         }
     }
 }

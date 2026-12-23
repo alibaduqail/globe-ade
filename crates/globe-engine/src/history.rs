@@ -42,6 +42,27 @@ pub struct Source {
     pub resolved: String,
 }
 
+/// A change that a remote client asked for, kept so that asking again does not
+/// send it again. It is written before the prompt goes to the agent.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Delivery {
+    pub id: String,
+    /// The turn the prompt started. Without one, nobody knows whether it went.
+    #[serde(default)]
+    pub turn: Option<usize>,
+    pub asked: Delivered,
+}
+
+/// What the client was told it did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Delivered {
+    Prompt,
+    /// A prompt that waited in the queue first.
+    Queued,
+    /// A new thread with its first prompt.
+    Thread,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Origin {
     #[serde(default)]
@@ -87,6 +108,8 @@ pub struct Record {
     pub permissions: Permissions,
     #[serde(default)]
     pub sources: BTreeMap<usize, Source>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deliveries: Vec<Delivery>,
     /// When the file this came from was last written.
     #[serde(skip)]
     pub saved: Option<SystemTime>,
@@ -110,6 +133,7 @@ impl Record {
             effort: None,
             permissions: Permissions::default(),
             sources: BTreeMap::new(),
+            deliveries: Vec::new(),
             saved: None,
         }
     }
@@ -131,6 +155,12 @@ impl Record {
     pub fn in_worktree(mut self, tree: Worktree) -> Self {
         self.worktree = Some(tree);
         self
+    }
+
+    /// The change id of the remote message that started this turn.
+    pub fn prompt_id(&self, turn: usize) -> Option<&str> {
+        let found = self.deliveries.iter().find(|d| d.turn == Some(turn))?;
+        Some(&found.id)
     }
 
     pub fn unsent(&self) -> bool {

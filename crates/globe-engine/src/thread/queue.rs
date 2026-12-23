@@ -1,11 +1,11 @@
 //! Prompts written during a reply. They go out one at a time, while each reply ends well.
 
 use super::{Effect, Refusal, Thread, submission::Submission};
-use crate::models::Catalog;
+use crate::{history::Delivered, models::Catalog};
 use globe_core::session::{Command, Decision, Status};
 use std::collections::VecDeque;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Queue {
     messages: VecDeque<Submission>,
     /// How many messages have left the front, which tells the first ones apart.
@@ -39,6 +39,11 @@ impl Queue {
     /// The first line of the next prompt.
     pub fn preview(&self) -> Option<&str> {
         self.messages.front().map(Submission::preview)
+    }
+
+    /// Every waiting prompt, with the change id of a remote client's.
+    pub fn prompts(&self) -> impl Iterator<Item = (Option<&str>, &str)> {
+        self.messages.iter().map(Submission::entry)
     }
 
     fn pop(&mut self) -> Option<Submission> {
@@ -85,6 +90,15 @@ impl Thread {
 
     /// Adds a follow-up to the running reply.
     pub fn enqueue(&mut self, catalog: &Catalog, text: &str) -> Result<(), Refusal> {
+        self.enqueue_as(catalog, text, None)
+    }
+
+    pub(super) fn enqueue_as(
+        &mut self,
+        catalog: &Catalog,
+        text: &str,
+        id: Option<(String, Delivered)>,
+    ) -> Result<(), Refusal> {
         if let Some(refusal) = self.queue_refusal() {
             return Err(refusal);
         }
@@ -94,7 +108,8 @@ impl Thread {
         if self.queue.messages.is_empty() {
             self.queue.paused = false;
         }
-        let next = Submission::new(self, catalog, text.to_owned());
+        let mut next = Submission::new(self, catalog, text.to_owned());
+        next.id = id;
         self.queue.messages.push_back(next);
         self.effects.push(Effect::Taken { queued: true });
         Ok(())

@@ -6,6 +6,7 @@ use crate::{
     models::{self, Catalog},
     press::{Fixed, Press, Serial},
 };
+use globe_engine::thread::Thread;
 use gpui::{prelude::*, *};
 
 /// Space between the model and the permissions.
@@ -14,12 +15,14 @@ const GAP: Pixels = px(6.);
 impl Chat {
     /// The model the next prompt goes to, as shown beside Send.
     pub(crate) fn model(&self, cx: &App) -> Model {
-        self.thread.model(cx.global::<Catalog>())
+        let catalog = cx.global::<Catalog>();
+        self.thread.read(|thread| thread.model(catalog))
     }
 
     pub fn set_space_default(&mut self, default: Model, cx: &mut Context<Self>) {
-        if self.thread.set_default(default) {
+        if self.thread.desk(|thread| thread.set_default(default)) {
             self.picker = None;
+            self.hold();
             cx.notify();
         }
     }
@@ -32,7 +35,7 @@ impl Chat {
             return;
         }
         let model = self.model(cx);
-        let effort = self.thread.record().effort.clone();
+        let effort = self.thread.read(|thread| thread.record().effort.clone());
         let picker = cx.new(|cx| ModelPicker::new(model, window, cx).with_effort(effort));
         cx.subscribe_in(&picker, window, |this, source, pick: &Picked, w, cx| {
             if !matches!(&this.picker, Some(Picker::Model(open)) if open == source) {
@@ -40,11 +43,16 @@ impl Chat {
             }
             match pick {
                 Picked::Model(model) => {
-                    this.thread.set_model(cx.global::<Catalog>(), model.clone())
+                    let catalog = cx.global::<Catalog>();
+                    this.thread
+                        .desk(|thread| thread.set_model(catalog, model.clone()))
                 }
-                Picked::Effort(level) => this.thread.set_effort(level.clone()),
+                Picked::Effort(level) => {
+                    this.thread.desk(|thread| thread.set_effort(level.clone()))
+                }
                 Picked::Done => {
                     this.picker = None;
+                    this.hold();
                     this.focus(w, cx);
                     cx.notify();
                     return;
@@ -54,12 +62,14 @@ impl Chat {
         })
         .detach();
         self.picker = Some(Picker::Model(picker));
+        self.hold();
         self.focus(window, cx);
         cx.notify();
     }
 
     pub fn close_picker(&mut self, cx: &mut Context<Self>) {
         if self.picker.take().is_some() {
+            self.hold();
             cx.notify();
         }
     }
@@ -70,11 +80,14 @@ impl Chat {
         let model = self.model(cx);
         let mut title = models::name(&model, cx);
         let catalog = cx.global::<Catalog>();
-        if self.thread.busy() && self.thread.resolve(catalog, self.thread.active_choice()) != model
-        {
+        let other = |thread: &Thread| {
+            thread.busy() && thread.resolve(catalog, thread.active_choice()) != model
+        };
+        if self.thread.read(other) {
             title = format!("Next · {title}");
         }
-        let gauge = Gauge::read(&model, self.thread.record().effort.as_deref(), cx)
+        let effort = self.thread.read(|thread| thread.record().effort.clone());
+        let gauge = Gauge::read(&model, effort.as_deref(), cx)
             .ok()
             .filter(|gauge| gauge.level.is_some());
         let level = gauge.as_ref().and_then(|gauge| gauge.level.clone());
@@ -166,7 +179,7 @@ impl Chat {
     }
 
     fn handoff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(mut context) = self.thread.handoff() else {
+        let Some(mut context) = self.thread.read(Thread::handoff) else {
             return;
         };
         let field = self.draft(window, cx);
@@ -180,18 +193,15 @@ impl Chat {
     }
 
     pub(super) fn handoff_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let record = self.thread.record();
-        let (&index, last) = record.sources.last_key_value()?;
-        if self.thread.busy() {
-            return None;
-        }
+        let (index, last, lost, imported) = self.thread.read(|thread| {
+            let record = thread.record();
+            let (&index, last) = record.sources.last_key_value()?;
+            let origin = record.origin.as_ref();
+            let imported = origin.is_some_and(|origin| index < origin.turns);
+            (!thread.busy()).then(|| (index, last.clone(), thread.session_lost(), imported))
+        })?;
         let choice = self.thread.choice();
-        if last.session.is_some() && last.model.same_provider(choice) {
-            let lost = self.thread.session_lost();
-            let imported = record
-                .origin
-                .as_ref()
-                .is_some_and(|origin| index < origin.turns);
+        if last.session.is_some() && last.model.same_provider(&choice) {
             if !lost && !imported {
                 return None;
             }
@@ -215,7 +225,8 @@ impl Chat {
                         button("fresh-session", "Start fresh")
                             .acts_on(Serial(index))
                             .on_click(cx.listener(|this, &Serial(index), w, cx| {
-                                if this.thread.start_fresh(index).is_ok() {
+                                let fresh = this.thread.desk(|thread| thread.start_fresh(index));
+                                if fresh.is_ok() {
                                     this.follow_quiet(cx);
                                     this.focus(w, cx);
                                     cx.notify();

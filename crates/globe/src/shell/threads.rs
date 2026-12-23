@@ -213,11 +213,10 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<Chat> {
-        let archive = self.worker.as_ref().map(|w| w.archive.clone());
         // This runs for every saved thread. Listen here only to the chat itself.
         // What an open chat needs goes in `Shown`.
-        let chat =
-            cx.new(|_| Chat::with_default(record, archive, default.clone(), environment, graph));
+        let chat = cx
+            .new(|_| Chat::with_default(&self.engine, record, default.clone(), environment, graph));
         cx.subscribe(&chat, |shell, chat, _: &Focused, cx| {
             let space = &mut shell.spaces[shell.active];
             if space.page != Page::Chat || space.threads[space.selected] == chat {
@@ -264,8 +263,10 @@ impl Shell {
     }
 
     pub(super) fn load_threads(&self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(worker) = &self.worker else { return };
-        let reply = worker.archive.load(self.spaces[index].project.root.clone());
+        let Some(archive) = self.engine.archive() else {
+            return;
+        };
+        let reply = archive.load(self.spaces[index].project.root.clone());
         self.await_threads(index, reply, window, cx);
     }
 
@@ -335,6 +336,7 @@ impl Shell {
             })
             .collect();
         if records.is_empty() {
+            self.engine.loaded(&space.project.root);
             return;
         }
         // A space nobody has opened since this was recorded counts as used when
@@ -365,6 +367,7 @@ impl Shell {
                 self.chat(record, default, environment, graph, window, cx)
             })
             .collect::<Vec<_>>();
+        self.engine.loaded(&self.spaces[i].project.root);
         // The switcher shows what is going on in every space, but a thread read
         // from disk has no agent. The rest of a space only shows while it is
         // visible, unless its age brings it into the switcher.
@@ -377,7 +380,9 @@ impl Shell {
             && space.threads.len() == 1
             && space.threads[0].read(cx).untouched()
         {
-            space.threads = chats;
+            for placeholder in std::mem::replace(&mut space.threads, chats) {
+                placeholder.update(cx, |chat, _| chat.shutdown());
+            }
             space.selected = newest;
             space.restore_groups(cx);
             let active_chat = i == self.active && space.page == Page::Chat;

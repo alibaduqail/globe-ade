@@ -3,13 +3,12 @@ use crate::{
     models::Catalog,
     press::{Press, Serial},
 };
+use globe_engine::thread::Thread;
 use gpui::{prelude::*, *};
 
 impl Chat {
     pub(super) fn enqueue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.draft(window, cx).read(cx).value();
-        let _ = self.thread.enqueue(cx.global::<Catalog>(), &text);
-        self.follow(window, cx);
+        let _ = self.send_draft(window, cx, Thread::enqueue);
     }
 
     pub(super) fn queue_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
@@ -35,12 +34,18 @@ impl Chat {
             .child(format!("{label} · {count}"))
             .child(div().min_w_0().flex_1().truncate().child(preview));
         if !sending {
-            if !self.thread.busy() && self.thread.next_matches(cx.global::<Catalog>()) {
+            let catalog = cx.global::<Catalog>();
+            let resumable = |thread: &Thread| !thread.busy() && thread.next_matches(catalog);
+            if self.thread.read(resumable) {
                 row = row.child(button("queue-resume", "Resume").acts_on(first).on_click(
-                    cx.listener(|this, _, w, cx| {
+                    cx.listener(|this, &Serial(first), w, cx| {
                         this.hold();
-                        let _ = this.thread.resume_queue(cx.global::<Catalog>());
-                        this.follow(w, cx);
+                        let catalog = cx.global::<Catalog>();
+                        // The buttons act on the prompt they were drawn beside.
+                        let _ = this.thread.desk(|thread| {
+                            (thread.queue().taken() == first).then(|| thread.resume_queue(catalog))
+                        });
+                        this.hear(w, cx);
                         cx.notify();
                     }),
                 ));
@@ -49,8 +54,11 @@ impl Chat {
                 .child(
                     button("queue-edit", "Edit")
                         .acts_on(first)
-                        .on_click(cx.listener(|this, _, w, cx| {
-                            if let Ok(text) = this.thread.take_queued() {
+                        .on_click(cx.listener(|this, &Serial(first), w, cx| {
+                            let taken = this.thread.desk(|thread| {
+                                (thread.queue().taken() == first).then(|| thread.take_queued())
+                            });
+                            if let Some(Ok(text)) = taken {
                                 this.append_draft(&text, w, cx);
                                 // Written as a follow-up, so it must not answer an open request.
                                 this.reply_to = None;
@@ -62,8 +70,11 @@ impl Chat {
                 .child(
                     button("queue-remove", "Remove")
                         .acts_on(first)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if this.thread.remove_queued().is_ok() {
+                        .on_click(cx.listener(|this, &Serial(first), _, cx| {
+                            let removed = this.thread.desk(|thread| {
+                                (thread.queue().taken() == first).then(|| thread.remove_queued())
+                            });
+                            if removed == Some(Ok(())) {
                                 cx.notify();
                             }
                         })),

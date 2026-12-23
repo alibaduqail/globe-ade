@@ -4,6 +4,7 @@ use crate::{
     terminal::{TerminalAction, TerminalPane},
 };
 use globe_core::git::Checked;
+use globe_engine::thread::Thread;
 use gpui::{prelude::*, *};
 use std::path::PathBuf;
 
@@ -42,8 +43,8 @@ impl Chat {
     /// Opens once the thread's folder is ready, which may take a worktree step.
     fn open(&mut self, opening: Opening, window: &mut Window, cx: &mut Context<Self>) {
         self.opening = Some(opening);
-        let _ = self.thread.open_folder();
-        self.follow(window, cx);
+        let _ = self.thread.desk(Thread::open_folder);
+        self.hear(window, cx);
     }
 
     pub(super) fn ready(
@@ -63,18 +64,17 @@ impl Chat {
                 }
             }
             Opening::Tool(Tool::GitHub) => {
-                let Some(target) = self.thread.target() else {
-                    self.thread
-                        .report("Open GitHub from a thread with its own Git worktree.".into());
+                let Some(target) = self.thread.read(Thread::target) else {
+                    let why = "Open GitHub from a thread with its own Git worktree.";
+                    self.thread.desk(|thread| thread.report(why.into()));
                     cx.notify();
                     return;
                 };
                 if let Some(view) = &self.tools.github {
                     view.update(cx, |view, cx| view.refresh(cx));
                 } else {
-                    let view = cx.new(|cx| {
-                        crate::github::GitHub::new(target, &self.thread.record().title, window, cx)
-                    });
+                    let title = self.thread.read(|thread| thread.record().title.clone());
+                    let view = cx.new(|cx| crate::github::GitHub::new(target, &title, window, cx));
                     cx.subscribe_in(
                         &view,
                         window,
@@ -114,7 +114,7 @@ impl Chat {
                 self.tools.active = Some(Tool::Files);
             }
             Opening::Tool(Tool::Run) => {
-                let Some(workspace) = self.thread.workspace() else {
+                let Some(workspace) = self.thread.read(Thread::workspace) else {
                     return;
                 };
                 self.tools.run.get_or_insert_with(|| {
@@ -187,8 +187,9 @@ impl Chat {
     }
 
     pub(crate) fn supports_github(&self) -> bool {
-        self.thread.record().worktree().is_some()
-            || self.thread.repository() && self.thread.can_branch()
+        self.thread.read(|thread| {
+            thread.record().worktree().is_some() || thread.repository() && thread.can_branch()
+        })
     }
 
     pub(crate) fn can_open_tool(&self) -> bool {
@@ -203,6 +204,7 @@ impl Chat {
             return;
         }
         self.picker = None;
+        self.hold();
         self.tools.active = None;
         self.focus(window, cx);
         self.open(Opening::File(path), window, cx);
@@ -216,6 +218,7 @@ impl Chat {
             return self.hide_tool(window, cx);
         }
         self.picker = None;
+        self.hold();
         self.tools.active = None;
         self.focus(window, cx);
         self.open(Opening::Tool(tool), window, cx);

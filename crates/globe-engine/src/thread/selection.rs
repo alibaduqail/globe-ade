@@ -68,6 +68,12 @@ impl Thread {
         self.selected();
     }
 
+    /// Goes back to the model's own level.
+    pub(crate) fn clear_effort(&mut self) {
+        self.record.effort = None;
+        self.selected();
+    }
+
     fn selected(&mut self) {
         self.error = None;
         self.save();

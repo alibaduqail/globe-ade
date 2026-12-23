@@ -7,6 +7,7 @@ use crate::{
     theme::Accent,
 };
 use globe_core::runtime::Permissions;
+use globe_engine::thread::Thread;
 use gpui::{prelude::*, *};
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 
@@ -56,10 +57,10 @@ fn mark(permissions: Permissions) -> Svg {
 
 impl Chat {
     fn open_permissions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.thread.can_set_permissions() {
+        if !self.thread.read(Thread::can_set_permissions) {
             return;
         }
-        let current = self.thread.record().permissions;
+        let current = self.thread.read(|thread| thread.record().permissions);
         let provider = self.thread.choice().provider;
         let chat = cx.entity().downgrade();
         let draft = self.draft(window, cx).focus_handle(cx);
@@ -96,7 +97,9 @@ impl Chat {
     }
 
     fn set_permissions(&mut self, permissions: Permissions, cx: &mut Context<Self>) {
-        let _ = self.thread.set_permissions(permissions);
+        let _ = self
+            .thread
+            .desk(|thread| thread.set_permissions(permissions));
         self.follow_quiet(cx);
     }
 
@@ -105,10 +108,10 @@ impl Chat {
         &self,
         cx: &mut Context<Self>,
     ) -> Option<impl Fn(bool, &mut Window) -> Stateful<Div> + use<>> {
-        if !self.thread.record().unsent() {
+        if !self.thread.read(|thread| thread.record().unsent()) {
             return None;
         }
-        let permissions = self.thread.record().permissions;
+        let permissions = self.thread.read(|thread| thread.record().permissions);
         let name = name(permissions);
         let tip = SharedString::from(format!(
             "{name}: {}",
@@ -118,7 +121,7 @@ impl Chat {
             Some(Picker::Permissions(menu)) => Some(menu.clone()),
             _ => None,
         };
-        let enabled = self.thread.can_set_permissions();
+        let enabled = self.thread.read(Thread::can_set_permissions);
         let chat = cx.entity();
         Some(move |labelled: bool, window: &mut Window| {
             let (tip, chat) = (tip.clone(), chat.clone());

@@ -7,6 +7,7 @@ use crate::{
     theme::{Accent, ON_ACCENT},
 };
 use globe_core::session::{Status, Turn, TurnState};
+use globe_engine::thread::Thread;
 use gpui::{prelude::*, *};
 use std::{sync::Arc, time::Duration};
 
@@ -86,15 +87,15 @@ impl Chat {
     /// Stop acts on one reply. This count stays the same from the moment its
     /// prompt is sent until it ends, and the next reply has another.
     fn finished_turns(&self) -> Serial {
-        let turns = self.thread.record().session.turns();
-        let finished = |turn: &&Arc<Turn>| matches!(turn.state, TurnState::Finished(_));
-        Serial(turns.iter().filter(finished).count())
+        Serial(self.thread.read(finished))
     }
 
     /// `small` leaves room for the button that queues a draft or sends a reply.
     fn stop_button(&self, small: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let accent = cx.global::<Accent>().0;
-        let waiting = self.thread.record().session.status() == Status::WaitingOnUser;
+        let waiting = self
+            .thread
+            .read(|thread| thread.record().session.status() == Status::WaitingOnUser);
         let stopping = self.thread.stopping();
         let moving = !stopping && !waiting && !reduce_motion(cx);
         let square = if small { px(8.) } else { px(10.) };
@@ -141,7 +142,18 @@ impl Chat {
                     .cursor_pointer()
                     .hover(|button| button.bg(rgba(0xffffff26)))
                     .acts_on(self.finished_turns())
-                    .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
+                    .on_click(cx.listener(|this, &Serial(turn), _, cx| {
+                        // The engine may have gone on to the next reply by now.
+                        if this.finished_turns().0 == turn {
+                            this.stop(cx);
+                        }
+                    }))
             })
     }
+}
+
+fn finished(thread: &Thread) -> usize {
+    let turns = thread.record().session.turns().iter();
+    let ended = |turn: &&Arc<Turn>| matches!(turn.state, TurnState::Finished(_));
+    turns.filter(ended).count()
 }

@@ -113,6 +113,7 @@ impl Group {
     }
 }
 
+#[derive(Clone)]
 pub struct Catalog {
     groups: Vec<Group>,
 }

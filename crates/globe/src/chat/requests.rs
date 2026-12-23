@@ -3,7 +3,7 @@
 use super::{Chat, view::button};
 use crate::{models::Catalog, press::Press};
 use globe_core::session::{Ask, RequestId};
-use globe_engine::thread::Reply;
+use globe_engine::thread::{Reply, Thread};
 use gpui::{prelude::*, *};
 
 impl Chat {
@@ -11,15 +11,17 @@ impl Chat {
     /// clears the draft with it must also call this.
     pub(super) fn track_reply(&mut self, cx: &App) {
         if self.draft_value(cx).trim().is_empty() {
-            self.reply_to = self.thread.request_id();
+            self.reply_to = self.asked.clone();
         }
     }
 
-    /// The displayed request, if the draft was written in answer to it.
+    /// The request the screen last heard of, if the draft was written in answer
+    /// to it. The agent may have withdrawn it since, and then answering it does
+    /// nothing, so the draft survives.
     pub(super) fn replying_to(&self, cx: &App) -> Option<RequestId> {
-        self.thread.request_id().filter(|id| {
+        self.asked.clone().filter(|id| {
             self.reply_to.as_ref() == Some(id)
-                && self.thread.pending().is_none()
+                && self.thread.read(|thread| thread.pending().is_none())
                 && self.thread.can_queue()
                 && !self.draft_value(cx).trim().is_empty()
         })
@@ -27,7 +29,7 @@ impl Chat {
 
     /// What sending a reply to the open request does.
     pub(super) fn decline_name(&self) -> &'static str {
-        if self.thread.decline_carries_reply() {
+        if self.thread.read(Thread::decline_carries_reply) {
             "Deny and send"
         } else {
             "Deny and queue"
@@ -41,7 +43,8 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let reason = (!allow && self.replying_to(cx).is_some()).then(|| self.draft_value(cx));
+        let replying = self.replying_to(cx).as_ref() == Some(id);
+        let reason = (!allow && replying).then(|| self.draft_value(cx));
         let reply = if allow {
             Reply::Allow {
                 choices: &self.choices,
@@ -51,8 +54,9 @@ impl Chat {
                 reason: reason.as_deref(),
             }
         };
-        let _ = self.thread.answer(cx.global::<Catalog>(), id, reply);
-        self.follow(window, cx);
+        let catalog = cx.global::<Catalog>();
+        let _ = self.thread.desk(|thread| thread.answer(catalog, id, reply));
+        self.hear(window, cx);
     }
 
     pub(super) fn request_panel(
@@ -60,11 +64,11 @@ impl Chat {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
-        let thread = &self.thread;
-        if !thread.busy() || thread.stopping() || thread.pending().is_some() {
-            return None;
-        }
-        let request = thread.record().session.requests().first()?;
+        let request = self.thread.read(|thread| {
+            let open = thread.busy() && !thread.stopping() && thread.pending().is_none();
+            let first = thread.record().session.requests().first();
+            first.filter(|_| open).cloned()
+        })?;
         let mut content = div()
             .id("content")
             .min_h_0()
@@ -72,6 +76,7 @@ impl Chat {
             .flex()
             .flex_col()
             .gap(px(6.));
+        let provider = self.thread.read(Thread::active_provider).name();
         let (label, ready) = match &request.ask {
             Ask::Permission {
                 tool,
@@ -79,10 +84,11 @@ impl Chat {
                 description,
             } => {
                 content = content
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(format!(
-                        "Allow {} to use {tool}?",
-                        self.thread.active_provider().name()
-                    )))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("Allow {provider} to use {tool}?",)),
+                    )
                     .when_some(description.clone(), |s, d| s.child(d))
                     .child(
                         div()

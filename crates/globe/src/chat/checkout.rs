@@ -2,6 +2,7 @@
 use super::Chat;
 use crate::review::{Closed, Review};
 use globe_core::git::{self, Repository};
+use globe_engine::thread::Thread;
 use gpui::{prelude::*, *};
 use gpui_component::input::InputState;
 use std::path::PathBuf;
@@ -24,13 +25,13 @@ pub(super) struct Setup {
 impl Chat {
     /// Looks again when the user comes back, for a repository created meanwhile.
     pub(crate) fn look_for_repository(&mut self, cx: &mut Context<Self>) {
-        if self.thread.look_for_repository() {
+        if self.thread.desk(Thread::look_for_repository) {
             cx.notify();
         }
     }
 
     pub fn working_directory(&self) -> PathBuf {
-        self.thread.working_directory()
+        self.thread.read(Thread::working_directory)
     }
 
     /// Closes what belongs to the folder the thread has left.
@@ -39,6 +40,7 @@ impl Chat {
         if let Page::Setup(form) = &self.page {
             let focused = form.name.focus_handle(cx).is_focused(window);
             self.page = Page::Chat;
+            self.hold();
             if focused {
                 self.focus(window, cx);
             }
@@ -46,15 +48,16 @@ impl Chat {
     }
 
     fn open_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.thread.needs_worktree() || self.thread.busy() {
+        if self.thread.read(|t| !t.needs_worktree() || t.busy()) {
             return;
         }
-        self.thread.clear_error();
+        self.thread.desk(Thread::clear_error);
         let loading = cx.focus_handle();
         loading.focus(window, cx);
         self.page = Page::Loading(loading.clone());
+        self.hold();
         cx.notify();
-        let project = self.thread.record().project.clone();
+        let project = self.thread.read(|thread| thread.record().project.clone());
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_spawn(async move { git::discover(&project) })
@@ -68,19 +71,20 @@ impl Chat {
                         Ok(Some(repo)) => repo,
                         result => {
                             chat.page = Page::Chat;
+                            chat.hold();
                             if loading.is_focused(window) {
                                 chat.focus(window, cx);
                             }
-                            chat.thread.fail_folder(
-                                result
-                                    .err()
-                                    .unwrap_or_else(|| "No Git repository found.".into()),
-                            );
+                            let why = result
+                                .err()
+                                .unwrap_or_else(|| "No Git repository found.".into());
+                            chat.thread.desk(|thread| thread.fail_folder(why));
                             return chat.follow_quiet(cx);
                         }
                     };
                     let name = cx.new(|cx| {
-                        InputState::new(window, cx).default_value(chat.thread.default_branch())
+                        let branch = chat.thread.read(Thread::default_branch);
+                        InputState::new(window, cx).default_value(branch)
                     });
                     if loading.is_focused(window) {
                         name.update(cx, |input, cx| input.select_all(window, cx));
@@ -88,17 +92,17 @@ impl Chat {
                     }
                     let base = chat
                         .thread
-                        .record()
-                        .origin
-                        .as_ref()
-                        .and_then(|o| o.branch.as_ref())
+                        .read(|thread| {
+                            let origin = thread.record().origin.as_ref();
+                            origin.and_then(|origin| origin.branch.clone())
+                        })
                         .filter(|branch| repo.branches.contains(branch))
-                        .cloned()
                         .or_else(|| repo.branch.clone());
                     if let Some(current) = &repo.branch {
                         repo.branches.retain(|branch| branch != current);
                     }
                     chat.page = Page::Setup(Box::new(Setup { repo, base, name }));
+                    chat.hold();
                     cx.notify();
                 })
             });
@@ -109,8 +113,11 @@ impl Chat {
     fn confirm_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Page::Setup(setup) = &self.page {
             let name = setup.name.read(cx).value().trim().to_owned();
-            let _ = self.thread.create_worktree(name, setup.base.clone());
-            self.follow(window, cx);
+            let base = setup.base.clone();
+            let _ = self
+                .thread
+                .desk(|thread| thread.create_worktree(name, base));
+            self.hear(window, cx);
         }
     }
 
@@ -118,7 +125,7 @@ impl Chat {
         if self.thread.busy() || self.thread.archived() {
             return;
         }
-        let Some(target) = self.thread.target() else {
+        let Some(target) = self.thread.read(Thread::target) else {
             return;
         };
         self.picker = None;
@@ -128,6 +135,7 @@ impl Chat {
         })
         .detach();
         self.page = Page::Review(review);
+        self.hold();
         self.focus(window, cx);
         cx.notify();
     }
@@ -142,6 +150,7 @@ impl Chat {
             return;
         }
         self.page = Page::Chat;
+        self.hold();
         self.focus(window, cx);
         cx.notify();
     }

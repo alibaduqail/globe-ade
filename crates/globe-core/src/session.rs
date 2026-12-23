@@ -545,6 +545,11 @@ impl Session {
         });
     }
 
+    /// How many events this session has taken in. It only grows.
+    pub fn event_count(&self) -> u64 {
+        self.next_seq
+    }
+
     /// `None` until the first turn starts.
     pub fn info(&self) -> Option<&SessionInfo> {
         self.info.as_ref()

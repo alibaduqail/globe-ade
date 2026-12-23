@@ -36,7 +36,9 @@ fn a_mention_and_the_panel_leave_the_draft_alone(cx: &mut TestAppContext) {
     chat.read_with(w, |c, cx| {
         assert_eq!(c.draft_value(cx), format!("{draft}now"));
         assert_eq!(
-            c.thread.level(cx.global::<Catalog>()).as_deref(),
+            c.thread
+                .read(|t| t.level(cx.global::<Catalog>()))
+                .as_deref(),
             Some("max")
         );
         assert!(c.thread.record().session.turns().is_empty());
@@ -49,7 +51,9 @@ fn a_mention_and_the_panel_leave_the_draft_alone(cx: &mut TestAppContext) {
     chat.read_with(w, |c, cx| {
         assert_eq!(c.model(cx).id.as_deref(), Some("sonnet"));
         assert_eq!(
-            c.thread.level(cx.global::<Catalog>()).as_deref(),
+            c.thread
+                .read(|t| t.level(cx.global::<Catalog>()))
+                .as_deref(),
             Some("max")
         );
     });
@@ -241,17 +245,19 @@ fn check_submission(cx: &mut TestAppContext, queued: bool) {
         ..Default::default()
     };
     chat.update(w, |c, cx| {
-        c.thread.record_mut().model = None;
-        c.thread.set_default(named("sonnet"));
+        c.thread.desk(|t| t.record_mut().model = None);
+        c.thread.desk(|t| t.set_default(named("sonnet")));
         cx.notify();
     });
     w.simulate_input("private follow-up");
     // Change the profile just as validation starts, without racing the Git worker.
+    let steps = chat.read_with(w, |c, _| c.thread.engine().hold_worktree_steps());
     let change = w.update(|_, cx| {
         cx.subscribe(&chat, move |chat, _: &Changed, cx| {
             chat.update(cx, |c, cx| {
                 if c.thread.preparing().is_some() {
                     c.set_space_default(named("opus"), cx);
+                    steps.close();
                 }
             });
         })
@@ -310,13 +316,16 @@ fn a_cli_exit_during_the_worktree_check_sends_the_followup_once(cx: &mut TestApp
     let worker = Worker::start(tmp.path().join("support"));
     let (chat, w) = queue_behind_a_running_turn(cx, tmp.path(), &worker);
     let cwd = chat.read_with(w, |c, _| c.working_directory());
+    let steps = chat.read_with(w, |c, _| c.thread.engine().hold_worktree_steps());
     let exited = Cell::new(false);
     let watch = w.update(|window, cx| {
         let window = window.window_handle();
+        let steps = steps.clone();
         cx.subscribe(&chat, move |chat, _: &Changed, cx| {
             let c = chat.read(cx);
             if c.thread.queue().sending() && c.thread.preparing().is_some() && !exited.replace(true)
             {
+                let steps = steps.clone();
                 cx.defer(move |cx| {
                     window
                         .update(cx, |_, w, cx| {
@@ -324,6 +333,7 @@ fn a_cli_exit_during_the_worktree_check_sends_the_followup_once(cx: &mut TestApp
                                 assert!(c.thread.preparing().is_some());
                                 let exit = Event::ProcessExited { code: Some(0) };
                                 c.receive(std::iter::once(Update::Event(exit)), w, cx);
+                                steps.close();
                             })
                         })
                         .unwrap();
@@ -334,6 +344,7 @@ fn a_cli_exit_during_the_worktree_check_sends_the_followup_once(cx: &mut TestApp
     fs::write(cwd.join("release"), "").unwrap();
     wait(&chat, w, |c| c.turns().len() == 2 && !c.thread.busy());
     drop(watch);
+    assert!(steps.is_closed(), "the agent never exited during the check");
     assert!(w.debug_bounds("queue-bar").is_none());
     let prompts = fs::read_to_string(cwd.join("prompts")).unwrap();
     assert_eq!(prompts.matches("deploy once").count(), 1);
@@ -347,12 +358,15 @@ fn stop_reaches_the_agent_while_a_tool_is_opening(cx: &mut TestAppContext) {
     let tmp = tempfile::tempdir().unwrap();
     let worker = Worker::start(tmp.path().join("support"));
     let (chat, w) = queue_behind_a_running_turn(cx, tmp.path(), &worker);
+    let steps = chat.read_with(w, |c, _| c.thread.engine().hold_worktree_steps());
     let pressed = Cell::new(false);
     let watch = w.update(|_, cx| {
+        let steps = steps.clone();
         cx.subscribe(&chat, move |chat, _: &Changed, cx| {
             chat.update(cx, |c, cx| {
                 if c.thread.preparing().is_some() && !pressed.replace(true) {
                     c.stop(cx);
+                    steps.close();
                 }
             });
         })
@@ -450,7 +464,12 @@ fn claude_runs_the_model_and_effort_named_on_the_button(cx: &mut TestAppContext)
         chat.update(w, |c, _| c.thread.use_program(script));
         chat.read_with(w, |c, cx| {
             assert_eq!(models::name(&c.model(cx), cx), name);
-            assert_eq!(c.thread.level(cx.global::<Catalog>()).as_deref(), effort);
+            assert_eq!(
+                c.thread
+                    .read(|t| t.level(cx.global::<Catalog>()))
+                    .as_deref(),
+                effort
+            );
         });
         assert_eq!(w.debug_bounds("effort-level").is_some(), effort.is_some());
         w.simulate_input("go");
@@ -496,7 +515,9 @@ fn codex_runs_the_effort_named_on_the_button(cx: &mut TestAppContext) {
         }
         chat.read_with(w, |c, cx| {
             assert_eq!(
-                c.thread.level(cx.global::<Catalog>()).as_deref(),
+                c.thread
+                    .read(|t| t.level(cx.global::<Catalog>()))
+                    .as_deref(),
                 Some(effort)
             )
         });
@@ -772,11 +793,14 @@ fn permissions_that_change_during_the_worktree_check_hold_the_prompt_back(cx: &m
     let (chat, w) = open(cx, Record::new(root), &worker);
     chat.update(w, |c, _| c.thread.use_program(program(tmp.path())));
     w.simulate_input("careful");
+    let steps = chat.read_with(w, |c, _| c.thread.engine().hold_worktree_steps());
     let change = w.update(|_, cx| {
-        cx.subscribe(&chat, |chat, _: &Changed, cx| {
+        cx.subscribe(&chat, move |chat, _: &Changed, cx| {
             chat.update(cx, |c, _| {
                 if c.thread.preparing().is_some() {
-                    c.thread.record_mut().permissions = Permissions::Bypass;
+                    c.thread
+                        .desk(|t| t.record_mut().permissions = Permissions::Bypass);
+                    steps.close();
                 }
             });
         })

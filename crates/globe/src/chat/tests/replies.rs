@@ -188,7 +188,7 @@ fn typing_over_a_request_declines_it_with_that_text(cx: &mut TestAppContext) {
             click(w, button);
             // Enter would send the same answer, so check the click first.
             assert!(
-                chat.read_with(w, |c, _| c.thread.pending().is_some()
+                chat.read_with(w, |c, _| c.thread.read(|t| t.pending().is_some())
                     || c.thread.request_id().is_none()),
                 "{button} did nothing"
             );

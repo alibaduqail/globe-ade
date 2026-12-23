@@ -4,6 +4,7 @@ use crate::{
     live::Update,
     press::{Fixed, Press},
 };
+use globe_engine::thread::Thread;
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, Textarea};
 
@@ -64,14 +65,12 @@ impl Chat {
                         .on_click(cx.listener(|this, _, w, cx| this.finish_rename(true, w, cx))),
                 );
         }
-        let record = self.thread.record();
-        let project = record
-            .project
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        let title = record.title.clone();
+        let (project, title, pinned) = self.thread.read(|thread| {
+            let record = thread.record();
+            let folder = record.project.file_name().unwrap_or_default();
+            let project = folder.to_string_lossy().to_string();
+            (project, record.title.clone(), record.pinned)
+        });
         bar.on_mouse_down(MouseButton::Left, |e, w, _| {
             if e.click_count == 2 {
                 w.zoom_window()
@@ -110,12 +109,12 @@ impl Chat {
             .h_full(),
         )
         .when(
-            self.thread.open() && self.thread.preparing().is_none(),
+            self.thread.read(Thread::open) && self.thread.preparing().is_none(),
             |bar| {
-                let title = if record.pinned { "Unpin" } else { "Pin" };
+                let title = if pinned { "Unpin" } else { "Pin" };
                 bar.child(
                     button("pin", title)
-                        .when(record.pinned, |b| b.text_color(rgb(0xd5c0ff)))
+                        .when(pinned, |b| b.text_color(rgb(0xd5c0ff)))
                         .acts_on(title)
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_pin(cx))),
                 )
@@ -130,7 +129,7 @@ impl Chat {
                     }
                 })),
         )
-        .when(self.thread.can_settle(), |s| {
+        .when(self.thread.read(Thread::can_settle), |s| {
             let title = if self.thread.settled() {
                 "Reopen"
             } else {
@@ -179,7 +178,7 @@ impl Chat {
                     .child("What are we working on?"),
             )
             .child(div().text_size(px(13.)).text_color(rgb(0xaaa7b7)).child(
-                if self.thread.record().worktree().is_some() {
+                if self.thread.read(|thread| thread.record().worktree().is_some()) {
                     "The agent will work on this thread’s branch in its own folder."
                 } else if self.thread.repository() {
                     "Sending or opening a tool creates an isolated branch from HEAD. Uncommitted edits stay here."
@@ -272,19 +271,23 @@ impl Chat {
         cx: &mut Context<Self>,
         show_tools: bool,
     ) -> Div {
-        let empty = self.thread.record().session.turns().is_empty();
+        let empty = self.unsent();
         if self.needs_sync && !empty {
             let live = self.live(window, cx);
+            let (model, session, sources) = self.thread.read(|thread| {
+                let record = thread.record();
+                let model = thread.active_choice().clone();
+                (model, record.session.clone(), record.sources.clone())
+            });
             let next = Source {
-                model: self.thread.active_choice().clone(),
+                model,
                 session: None,
                 resolved: String::new(),
             };
             let folder = self.working_directory();
-            let record = self.thread.record();
             let update = Update {
-                session: &record.session,
-                sources: &record.sources,
+                session: &session,
+                sources: &sources,
                 next: Some(&next),
                 folder: &folder,
                 arrived: self.unshown.take(),
@@ -319,10 +322,10 @@ impl Chat {
                     .overflow_y_scroll()
                     .text_size(px(13.))
                     .text_color(rgb(0xffafa8))
-                    .child(error.to_owned()),
+                    .child(error),
             );
         }
-        if self.thread.save_error() {
+        if self.thread.read(Thread::save_error) {
             body = body.child(
                 div()
                     .flex()

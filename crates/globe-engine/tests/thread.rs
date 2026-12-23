@@ -64,6 +64,7 @@ impl Owner {
                         self.thread.saved(saved);
                     }
                     Effect::Sent(text) => self.sent.push(text),
+                    Effect::Record(_) => panic!("no remote client asked"),
                     Effect::Changed | Effect::Taken { .. } | Effect::Declined(_) => {}
                     Effect::Check(_) | Effect::Create(_) | Effect::Moved | Effect::Ready(_) => {
                         panic!("a folder outside Git needs no step")

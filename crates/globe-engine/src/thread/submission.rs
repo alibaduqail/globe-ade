@@ -1,13 +1,18 @@
 //! A prompt on its way to the agent. The worktree check runs in between, and the
 //! user can pick another model while it does.
 use super::Thread;
-use crate::models::{Catalog, Model};
+use crate::{
+    history::Delivered,
+    models::{Catalog, Model},
+};
 use globe_core::runtime::{Permissions, Settings};
 
 /// The fields stay private to this file: [`Submission::confirm`] is the only way
 /// to get the prompt out for sending.
 #[derive(Clone)]
 pub(super) struct Submission {
+    /// The change id of a remote client's prompt, until it is on record.
+    pub id: Option<(String, Delivered)>,
     /// The level the user picked, if any. `effort` is the one that runs.
     chosen: Option<String>,
     text: String,
@@ -26,12 +31,17 @@ pub(super) struct Confirmed {
 impl Submission {
     pub fn new(thread: &Thread, catalog: &Catalog, text: String) -> Self {
         Self {
+            id: None,
             text,
             model: thread.model(catalog),
             chosen: thread.record.effort.clone(),
             effort: thread.level(catalog),
             permissions: thread.record.permissions,
         }
+    }
+
+    pub fn entry(&self) -> (Option<&str>, &str) {
+        (self.id.as_ref().map(|(id, _)| id.as_str()), &self.text)
     }
 
     /// The first line, for the queue.

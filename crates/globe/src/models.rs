@@ -1,8 +1,9 @@
 //! The model lists the window holds, and their refresh. `globe_engine::models` reads them.
 
 use crate::accounts::Provider;
-use globe_engine::models::{self as engine, load};
+pub(crate) use globe_engine::models as engine;
 pub(crate) use globe_engine::models::{Entry, Group, Model, State};
+use globe_engine::{engine::Engine, models::load};
 use gpui::{App, AppContext, BorrowAppContext, Global};
 use std::{
     collections::HashSet,
@@ -15,6 +16,11 @@ pub(crate) struct Catalog {
 }
 
 impl Global for Catalog {}
+
+/// Hands the engine a copy, which it reads on its own threads.
+pub fn share(engine: &Engine, cx: &App) {
+    engine.set_models((**cx.global::<Catalog>()).clone());
+}
 
 impl Deref for Catalog {
     type Target = engine::Catalog;

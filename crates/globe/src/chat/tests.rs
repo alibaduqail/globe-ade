@@ -4,6 +4,7 @@ use crate::{
     history::{History, Record},
 };
 use globe_core::session::{Ask, ItemContent};
+use globe_engine::thread::Thread;
 use gpui::{AppContext, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
 use gpui_component::Root;
 use std::{
@@ -42,15 +43,14 @@ fn wait(chat: &Entity<Chat>, cx: &mut VisualTestContext, condition: impl Fn(&Cha
         assert!(
             Instant::now() < deadline,
             "timed out, last state {:?}",
-            chat.read_with(cx, |chat, _| (
-                chat.thread.state(),
-                chat.thread.error().map(str::to_owned)
-            ))
+            chat.read_with(cx, |chat, _| (chat.thread.state(), chat.thread.error()))
         );
         std::thread::sleep(Duration::from_millis(20));
         cx.executor().advance_clock(Duration::from_millis(20));
         cx.run_until_parked();
     }
+    // The engine is ahead of the window until the window has heard.
+    cx.run_until_parked();
 }
 
 #[gpui::test]
@@ -71,19 +71,14 @@ fn real_claude_approval_and_resume(cx: &mut TestAppContext) {
         !chat.thread.busy() || chat.thread.request_id().is_some()
     });
     chat.read_with(view, |chat, _| {
-        let request = chat
-            .thread
-            .record()
-            .session
-            .requests()
-            .first()
-            .unwrap_or_else(|| {
-                panic!(
-                    "no permission request: {:?} {:?}",
-                    chat.thread.error(),
-                    chat.thread.record().session.turns()
-                )
-            });
+        let record = chat.thread.record();
+        let request = record.session.requests().first().unwrap_or_else(|| {
+            panic!(
+                "no permission request: {:?} {:?}",
+                chat.thread.error(),
+                chat.thread.record().session.turns()
+            )
+        });
         let Ask::Permission { tool, input, .. } = &request.ask else {
             panic!("expected permission")
         };
@@ -168,8 +163,19 @@ impl Chat {
         self.submit(window, cx);
     }
 
-    pub(crate) fn turns(&self) -> &[std::sync::Arc<globe_core::session::Turn>] {
-        self.thread.record().session.turns()
+    pub(crate) fn turns(&self) -> Vec<std::sync::Arc<globe_core::session::Turn>> {
+        self.thread.record().session.turns().to_vec()
+    }
+
+    /// Takes updates as if the running agent had said them.
+    pub(crate) fn receive(
+        &mut self,
+        updates: impl Iterator<Item = globe_core::runtime::Update>,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.thread.feed(updates);
+        self.hear(window, cx);
     }
 
     pub(crate) fn feed(
@@ -195,7 +201,8 @@ impl Chat {
         let mut model = self.model(cx);
         model.id = Some("-invalid".into());
         assert!(model.validate().is_err());
-        self.thread.record_mut().model = Some(model);
+        self.thread
+            .desk(|thread| thread.record_mut().model = Some(model));
         self.draft(window, cx)
             .update(cx, |draft, cx| draft.set_value("Go", window, cx));
         self.submit(window, cx);
@@ -204,7 +211,8 @@ impl Chat {
     /// The whole reply at the end, and the part of it the last row shows.
     /// White space is collapsed, because Markdown drops some of it.
     pub(crate) fn reply_and_drawn_tail(&self, cx: &gpui::App) -> (String, Option<String>) {
-        let item = self.turns().last().unwrap().items.last().unwrap();
+        let turns = self.turns();
+        let item = turns.last().unwrap().items.last().unwrap();
         let ItemContent::Text(reply) = &item.content else {
             panic!("not a reply");
         };
@@ -220,7 +228,7 @@ impl Chat {
 
     /// Blocks until the archive has finished every job queued before this one.
     pub(crate) fn drain(&self) {
-        self.thread.drain_saves();
+        self.thread.read(Thread::drain_saves);
     }
 
     pub(crate) fn receive_partial_reply(
@@ -357,13 +365,15 @@ fn release_over_replacement(
 
     let replace = |view: &mut VisualTestContext, request| {
         chat.update(view, |chat, cx| {
-            let session = &mut chat.thread.record_mut().session;
-            let old = session.requests()[0].clone();
-            session.apply(Event::RequestWithdrawn { request: old.id });
-            session.apply(Event::RequestOpened {
-                request,
-                call: old.call,
-                ask: old.ask,
+            chat.thread.desk(|thread| {
+                let session = &mut thread.record_mut().session;
+                let old = session.requests()[0].clone();
+                session.apply(Event::RequestWithdrawn { request: old.id });
+                session.apply(Event::RequestOpened {
+                    request,
+                    call: old.call,
+                    ask: old.ask,
+                });
             });
             cx.notify();
         });

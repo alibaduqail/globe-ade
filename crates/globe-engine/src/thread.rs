@@ -5,11 +5,13 @@
 //! owner calls its operations, then carries out what [`Thread::take_effects`]
 //! returns and feeds the results back.
 
+use crate::history::Delivery;
 use crate::{
     archive::{Archive, Created},
-    history::{Record, Source},
+    history::{Delivered, Record, Source},
     models::{Catalog, Model},
 };
+use checkout::Purpose;
 use globe_core::{
     git::{Checked, Workspace},
     runtime::{Permissions, Runtime, Settings, Update},
@@ -22,6 +24,7 @@ use std::{
 };
 
 mod checkout;
+mod log;
 mod prompts;
 mod queue;
 mod requests;
@@ -31,6 +34,7 @@ mod submission;
 use checkout::Preparation;
 #[cfg(feature = "test-support")]
 pub use checkout::disk_lookups;
+pub use log::{Change, TurnHeader};
 pub use queue::Queue;
 pub use requests::{Reply, denial};
 
@@ -68,7 +72,7 @@ impl State {
 }
 
 /// What a list of threads shows about one of them.
-#[derive(PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Summary<'a> {
     pub title: Cow<'a, str>,
     pub branch: Option<Cow<'a, str>>,
@@ -137,6 +141,8 @@ pub enum Refusal {
     NoWorktree,
     /// Something went wrong. [`Thread::error`] shows the same words.
     Failed(String),
+    /// A remote client's prompt could not be written down, so it was not sent.
+    Unsaved,
 }
 
 /// What the owner of a thread has to do after calling it, in this order.
@@ -160,6 +166,8 @@ pub enum Effect {
     Create(async_channel::Receiver<Result<Created, String>>),
     /// Wait for the save, then call [`Thread::saved`].
     Save(async_channel::Receiver<Result<(), String>>),
+    /// Wait for the save, then call [`Thread::recorded`].
+    Record(async_channel::Receiver<Result<(), String>>),
     /// The thread changed folder. Close whatever still runs in the old one.
     Moved,
     /// The folder is checked, as [`Thread::open_folder`] asked.
@@ -170,12 +178,26 @@ struct Agent {
     id: u64,
     model: Model,
     settings: Settings,
-    runtime: Runtime,
+    /// Gone once [`Thread::halt`] ended the process.
+    runtime: Option<Runtime>,
     updates: async_channel::Receiver<Update>,
+}
+
+/// A remote client's prompt that has not started its turn yet.
+struct Flight {
+    id: String,
+    asked: Delivered,
+    /// The agent's writer has it.
+    handed: bool,
 }
 
 pub struct Thread {
     record: Record,
+    flight: Option<Flight>,
+    /// What became of a remote client's prompt, until its owner takes it.
+    delivered: Option<(String, Result<Delivered, Refusal>)>,
+    /// Kept once a client has watched this thread.
+    log: Option<log::Log>,
     default_model: Model,
     archive: Option<Archive>,
     queue: Queue,
@@ -229,6 +251,9 @@ impl Thread {
             executable: None,
             effects: Vec::new(),
             lost: false,
+            flight: None,
+            delivered: None,
+            log: None,
         }
     }
 
@@ -579,9 +604,139 @@ impl Thread {
         ) {
             self.record.touch();
         }
+        if matches!(event, Event::Sent(Command::Prompt(_))) {
+            self.record_turn();
+        }
+        let before = self
+            .log
+            .as_ref()
+            .map(|_| log::Before::new(&event, &self.record.session));
         self.record.session.apply(event);
+        if let (Some(log), Some(before)) = (&mut self.log, before) {
+            log.push(before, &self.record.session);
+        }
         // An unsent draft may still be waiting for its save.
         self.dirty |= !self.record.unsent();
+    }
+
+    /// Notes which turn a remote client's prompt started.
+    fn record_turn(&mut self) {
+        let Some(flight) = self.flight.take() else {
+            return;
+        };
+        let turn = self.record.session.turns().len();
+        let found = self
+            .record
+            .deliveries
+            .iter_mut()
+            .find(|d| d.id == flight.id);
+        if let Some(delivery) = found {
+            delivery.turn = Some(turn);
+        }
+        self.delivered = Some((flight.id, Ok(flight.asked)));
+    }
+
+    /// The first half of a remote client's prompt: nothing goes out until its
+    /// change id is on disk, so that the same id never sends twice.
+    fn record_delivery(
+        &mut self,
+        id: String,
+        asked: Delivered,
+        purpose: Purpose,
+    ) -> Result<(), Refusal> {
+        let Some(archive) = &self.archive else {
+            self.delivered = Some((id, Err(Refusal::Unsaved)));
+            return Err(self.fail_folder("Globe storage is unavailable. Nothing was sent.".into()));
+        };
+        self.record.deliveries.push(Delivery {
+            id: id.clone(),
+            turn: None,
+            asked,
+        });
+        let reply = archive.save(&self.record);
+        self.last_save = Instant::now();
+        self.dirty = false;
+        self.flight = Some(Flight {
+            id,
+            asked,
+            handed: false,
+        });
+        self.preparing = Some(Preparation::Recording(Some(purpose)));
+        self.effects.push(Effect::Record(reply));
+        self.changed();
+        Ok(())
+    }
+
+    /// The result of an [`Effect::Record`].
+    pub fn recorded(&mut self, catalog: &Catalog, result: Result<(), String>) {
+        let Some(Preparation::Recording(purpose)) = self.preparing.take() else {
+            return;
+        };
+        self.saved(result.is_ok());
+        if let Err(error) = result {
+            if let Some(flight) = self.flight.take() {
+                self.record.deliveries.retain(|d| d.id != flight.id);
+                self.delivered = Some((flight.id, Err(Refusal::Unsaved)));
+            }
+            self.fail_folder(format!("Nothing was sent. {error}"));
+            return;
+        }
+        // A new thread now exists for good, whatever becomes of its prompt.
+        if let Some(flight) = &self.flight
+            && flight.asked == Delivered::Thread
+        {
+            self.delivered = Some((flight.id.clone(), Ok(Delivered::Thread)));
+        }
+        if let Some(purpose) = purpose
+            && let Ok(Some((cwd, Purpose::Prompt(submission)))) = self.in_workspace(purpose)
+        {
+            // A failure shows in `error`.
+            let _ = self.submit_in(catalog, cwd, submission);
+        }
+        self.changed();
+    }
+
+    /// What became of a remote client's prompt, once that is known. Its owner
+    /// asks after every operation.
+    pub(crate) fn settle_delivery(&mut self) -> Option<(String, Result<Delivered, Refusal>)> {
+        if let Some(done) = self.delivered.take() {
+            return Some(done);
+        }
+        let flight = self.flight.as_ref()?;
+        if self.preparing.is_some() || (flight.handed && self.agent.is_some()) {
+            return None;
+        }
+        let flight = self.flight.take()?;
+        // It never reached an agent that could still run it, so it did not go.
+        if flight.asked != Delivered::Thread {
+            self.record.deliveries.retain(|d| d.id != flight.id);
+            self.save();
+        }
+        let why = self.error.clone().unwrap_or_else(|| "Not sent.".into());
+        Some((flight.id, Err(Refusal::Failed(why))))
+    }
+
+    /// Ends the agent's process. What it already said can still be received.
+    pub(crate) fn halt(&mut self) -> Option<Runtime> {
+        self.agent.as_mut()?.runtime.take()
+    }
+
+    /// Starts keeping recent events. Without a watcher nothing is kept.
+    pub(crate) fn start_log(&mut self) {
+        if self.log.is_none() {
+            self.log = Some(log::Log::new(&self.record.session));
+        }
+    }
+
+    /// See [`log::Log::since`].
+    pub(crate) fn changes_since(&self, seq: u64) -> Option<Vec<Change>> {
+        self.log.as_ref()?.since(seq, &self.record)
+    }
+
+    pub(crate) fn trim_log(&mut self) {
+        if let Some(log) = &mut self.log {
+            log.trim();
+        }
     }
 
     /// Takes what the agent said. Returns the block when all that happened is

@@ -12,6 +12,8 @@ When two goals conflict, use this order: agents and their work survive a crash, 
 
 This file does not cover terminals, Run commands or split views.
 
+[Remote access and mobile clients](docs/remote-mobile-design.md) is a proposal for extending this design to iOS and Android. Its choices remain open until recorded here.
+
 Most sections separate what the code does today, marked **Now**, from the planned design, marked **Target**. A target item stays a proposal until the decision log in §15 marks it accepted.
 
 ---

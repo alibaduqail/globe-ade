@@ -180,7 +180,7 @@ export function nextStep({ code, update }: Refusal): string {
     case 'version_mismatch':
       return update === 'app'
         ? 'Install the newer Globe app, then open it again.'
-        : 'Update Globe on your computer, then try again.';
+        : 'Then try again here.';
     case 'bad_code':
       return 'Show a new code on your computer and use that one.';
     case 'too_many_attempts':

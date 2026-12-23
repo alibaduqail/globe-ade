@@ -400,6 +400,8 @@ impl Shell {
     pub(super) fn new_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let space = &self.spaces[self.active];
         let current = &space.threads[space.selected];
+        // A shortcut can arrive while the panel is open. The model just picked in it stays.
+        current.update(cx, |chat, cx| chat.close_picker(cx));
         let chat = current.read(cx);
         if chat.can_reuse() && !space.grouped(chat) {
             self.select_thread(current.entity_id(), window, cx);

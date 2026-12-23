@@ -43,6 +43,15 @@ impl Chat {
         }
     }
 
+    /// What sending a reply to the open request does.
+    pub(super) fn decline_name(&self) -> &'static str {
+        if self.decline_carries_reply() {
+            "Deny and send"
+        } else {
+            "Deny and queue"
+        }
+    }
+
     pub(super) fn answer(
         &mut self,
         id: &RequestId,
@@ -204,9 +213,8 @@ impl Chat {
             }
         };
         let deny = match self.replying_to(cx) {
-            Some(_) if self.decline_carries_reply() => "Deny and send  ↵",
-            Some(_) => "Deny and queue  ↵",
-            None => "Deny",
+            Some(_) => format!("{}  ↵", self.decline_name()),
+            None => "Deny".into(),
         };
         let yes = request.id.clone();
         let no = yes.clone();

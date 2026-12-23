@@ -2,7 +2,7 @@ use super::{Chat, Page};
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, Textarea};
 
-pub(super) fn button(name: &'static str, title: &'static str) -> Stateful<Div> {
+pub(super) fn button(name: &'static str, title: impl Into<SharedString>) -> Stateful<Div> {
     div()
         .id(name)
         .debug_selector(move || name.into())
@@ -19,7 +19,7 @@ pub(super) fn button(name: &'static str, title: &'static str) -> Stateful<Div> {
         .text_color(rgb(0xdddce5))
         .bg(rgba(0xffffff0c))
         .hover(|s| s.opacity(0.8))
-        .child(title)
+        .child(title.into())
 }
 
 impl Chat {

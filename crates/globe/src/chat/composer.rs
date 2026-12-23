@@ -36,26 +36,34 @@ impl Chat {
     pub(super) fn composer_row(&self, cx: &mut Context<Self>) -> Div {
         let busy = self.busy();
         let typed = !self.draft_value(cx).trim().is_empty();
-        // A reply to an open request leaves through that request's own button.
-        let queue = typed && self.can_queue() && self.replying_to(cx).is_none();
+        // The ids differ so that GPUI drops a press whose button changed before the release.
+        let (id, name) = if self.replying_to(cx).is_some() {
+            ("reply", self.decline_name())
+        } else if typed && self.can_queue() {
+            ("queue", "Queue")
+        } else {
+            ("send", "Send")
+        };
+        let beside = id != "send";
         div()
             .flex()
             .items_center()
             .gap(px(10.))
             .child(self.selector(cx).flex_1().w(px(0.)).h(px(30.)).ml(px(-5.)))
-            .when(busy, |row| row.child(self.stop_button(queue, cx)))
-            .when(!busy || queue, |row| {
-                row.child(self.send_button(queue, typed, cx))
+            .when(busy, |row| row.child(self.stop_button(beside, cx)))
+            .when(!busy || beside, |row| {
+                row.child(self.send_button(id, name, typed, cx))
             })
     }
 
-    fn send_button(&self, queue: bool, typed: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn send_button(
+        &self,
+        id: &'static str,
+        name: &'static str,
+        typed: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let accent = cx.global::<Accent>().0;
-        let (id, name) = if queue {
-            ("queue", "Queue")
-        } else {
-            ("send", "Send")
-        };
         round(id, name, px(32.))
             .bg(accent)
             .when(!typed, |button| button.opacity(0.35))
@@ -63,16 +71,18 @@ impl Chat {
                 button.cursor_pointer().hover(|button| button.opacity(0.85))
             })
             .child(svg().data(ARROW).size(px(15.)).text_color(rgb(ON_ACCENT)))
-            .on_click(cx.listener(move |this, _, w, cx| {
-                if queue {
-                    this.enqueue(w, cx)
-                } else {
-                    this.submit(w, cx)
+            .on_click(cx.listener(move |this, _, w, cx| match id {
+                "reply" => {
+                    if let Some(request) = this.replying_to(cx) {
+                        this.answer(&request, false, w, cx)
+                    }
                 }
+                "queue" => this.enqueue(w, cx),
+                _ => this.submit(w, cx),
             }))
     }
 
-    /// `small` leaves room for the button that queues a draft.
+    /// `small` leaves room for the button that queues a draft or sends a reply.
     fn stop_button(&self, small: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let accent = cx.global::<Accent>().0;
         let waiting = self.record.session.status() == Status::WaitingOnUser;

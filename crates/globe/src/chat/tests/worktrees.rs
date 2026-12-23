@@ -238,7 +238,9 @@ fn cancelling_a_queued_prompt_keeps_the_checkout_and_never_starts_the_agent(
             chat.stop(cx);
         });
     });
+    assert!(w.debug_bounds("preparing").is_some());
     wait(&chat, w, |chat| !chat.busy());
+    assert!(w.debug_bounds("preparing").is_none());
     chat.read_with(w, |chat, cx| {
         assert!(chat.agent.is_none());
         assert!(chat.branch_name().is_some());

@@ -84,7 +84,7 @@ Press **⌘K** to find a space, thread, file or action. The command bar looks fo
 
 Click **Split** inside a tool to keep the conversation beside it. Narrow windows can scroll sideways across panes.
 
-The round button sends a prompt. During a reply it stops the agent, or queues what you have typed. The queue advances on success and pauses on Stop, failure or a change of model or effort. When an agent asks for permission or asks a question, type what to do instead and press Enter to decline with that text. Codex can’t take a reason with a decline, so Globe queues the text as a follow-up. Queued messages, and unsent text in a thread that already has messages, are held in memory.
+The round button sends a prompt. During a reply it stops the agent, or queues what you have typed. The queue advances on success and pauses on Stop, failure or a change of model or effort. When an agent asks for permission or asks a question, type what to do instead, then press Enter or the round button to decline with that text. Codex can’t take a reason with a decline, so Globe queues the text as a follow-up. Queued messages, and unsent text in a thread that already has messages, are held in memory.
 
 ## Review on GitHub
 

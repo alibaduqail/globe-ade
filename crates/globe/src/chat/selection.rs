@@ -106,6 +106,12 @@ impl Chat {
         cx.notify();
     }
 
+    pub fn close_picker(&mut self, cx: &mut Context<Self>) {
+        if self.picker.take().is_some() {
+            cx.notify();
+        }
+    }
+
     /// Names the model and effort the next prompt goes to, and opens the panel that sets them.
     pub(super) fn selector(&self, cx: &mut Context<Self>) -> ContainerQuery {
         let model = self.model(cx);

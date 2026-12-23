@@ -165,10 +165,12 @@ fn placeholder(chat: &Entity<Chat>, w: &mut VisualTestContext) -> String {
 #[gpui::test]
 fn typing_over_a_request_declines_it_with_that_text(cx: &mut TestAppContext) {
     for (fixture, button) in [
-        (PERMISSION, false),
-        (PERMISSION, true),
-        (QUESTION, false),
-        (QUESTION, true),
+        (PERMISSION, None),
+        (PERMISSION, Some("deny")),
+        (PERMISSION, Some("reply")),
+        (QUESTION, None),
+        (QUESTION, Some("deny")),
+        (QUESTION, Some("reply")),
     ] {
         let (run, chat, w) = Run::start(cx, Model::default(), |dir| {
             claude_agent(dir, fixture, false)
@@ -182,9 +184,9 @@ fn typing_over_a_request_declines_it_with_that_text(cx: &mut TestAppContext) {
         w.simulate_keystrokes("shift-enter");
         w.simulate_input("instead");
         assert!(w.debug_bounds("deny").unwrap().size.width > label);
-        assert!(w.debug_bounds("queue").is_none());
-        if button {
-            click(w, "deny");
+        assert!(w.debug_bounds("queue").is_none() && w.debug_bounds("stop").is_some());
+        if let Some(button) = button {
+            click(w, button);
             w.simulate_keystrokes("enter");
         } else {
             w.simulate_keystrokes("enter enter");

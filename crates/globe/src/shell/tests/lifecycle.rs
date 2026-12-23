@@ -173,8 +173,12 @@ fn choosing_a_model_does_not_leave_an_empty_thread_behind(cx: &mut TestAppContex
     for _ in 0..3 {
         click(w, "new-thread");
         click(w, "choose-model");
+        // The panel is still open when the next line presses New thread's shortcut.
         click(w, "model-opus");
-        w.simulate_keystrokes("escape");
+        let picked = selected(&shell, w);
+        w.dispatch_action(crate::shell::NewThread);
+        assert_eq!(selected(&shell, w), picked);
+        assert!(w.debug_bounds("model-picker").is_none());
         assert!(w.debug_bounds("thread-0").is_none());
         // Pressing it again keeps the model that was just chosen.
         let chosen = selected(&shell, w);

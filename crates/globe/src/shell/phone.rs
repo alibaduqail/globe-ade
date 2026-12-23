@@ -373,6 +373,9 @@ impl PhoneAccess {
         if self.switched {
             let _ = store.write();
         }
+        if store.ports().is_empty() {
+            return;
+        }
         // While Globe is closed, any program may take its port, and a handler
         // left behind would show that program to the Tailscale network.
         let program = self.program.clone();

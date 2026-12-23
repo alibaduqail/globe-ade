@@ -6,7 +6,15 @@ import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { FlashList, type FlashListRef } from '@shopify/flash-list';
 import * as Clipboard from 'expo-clipboard';
 import * as Haptics from 'expo-haptics';
-import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   AccessibilityInfo,
   ActivityIndicator,
@@ -84,7 +92,8 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
   // ----- the list -----
 
   const [build] = useState(createRows);
-  const rows = build(turns);
+  // Typing redraws this screen. The list is rebuilt only when the turns change.
+  const rows = useMemo(() => build(turns), [build, turns]);
   const list = useRef<FlashListRef<Row>>(null);
   const [atEnd, setAtEnd] = useState(false);
   const [opened, setOpened] = useState<ReadonlySet<string>>(new Set());

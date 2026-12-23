@@ -148,7 +148,11 @@ impl Log {
             )),
             Part::Ends => {
                 for (turn, t) in turns.iter().enumerate().skip(before.open) {
-                    let cut = |item: &&Arc<Item>| item.state == BlockState::Aborted;
+                    // A call with no result will never get one now.
+                    let cut = |item: &&Arc<Item>| {
+                        item.state == BlockState::Aborted
+                            || matches!(&item.content, ItemContent::ToolCall(c) if c.result.is_none())
+                    };
                     keys.extend(t.items.iter().filter(cut).map(|i| Key::Item(turn, i.block)));
                 }
             }

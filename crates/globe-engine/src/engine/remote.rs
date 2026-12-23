@@ -181,6 +181,11 @@ impl Engine {
         }
     }
 
+    /// Whether some saved threads are not read yet, so an unknown id may be one.
+    pub fn loading_threads(&self) -> bool {
+        self.loading(None)
+    }
+
     /// What became of an earlier change, or nothing if there is no record of it.
     pub fn outcome(&self, change: &str) -> Option<Pending> {
         let known = lock(&self.0.outcomes).0.contains_key(change);

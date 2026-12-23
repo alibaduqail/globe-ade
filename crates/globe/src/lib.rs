@@ -7,6 +7,7 @@ mod discovery;
 mod environment;
 mod explorer;
 mod files;
+mod flow;
 mod github;
 mod graph;
 mod groups;

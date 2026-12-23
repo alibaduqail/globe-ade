@@ -6,6 +6,7 @@ One file per thing a user can see or do. Add a file when a feature lands, and ke
 |---|---|
 | Window frame | [window-frame.md](window-frame.md) |
 | Agent threads | [threads.md](threads.md) |
+| Scrolling and the conversation map | [scrolling.md](scrolling.md) |
 | Space profiles and model selection | [profiles.md](profiles.md) |
 | Git worktrees and change review | [git.md](git.md) |
 | Project spaces and graph | [spaces.md](spaces.md) |

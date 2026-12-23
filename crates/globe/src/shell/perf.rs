@@ -12,7 +12,10 @@ use crate::{
     theme::Theme,
 };
 use globe_core::session::{BlockId, BlockKind, Event, Session};
-use gpui::{AppContext, Entity, TestAppContext, TestDispatcher, VisualTestContext, px, size};
+use gpui::{
+    AppContext, Entity, ScrollDelta, ScrollEvent, TestAppContext, TestDispatcher,
+    VisualTestContext, point, px, size,
+};
 use rustix::time::{ClockId, clock_gettime};
 use std::{
     fs,
@@ -334,6 +337,50 @@ fn stream_new_thread() {
 #[ignore = "measurement"]
 fn stream_long_thread() {
     stream("stream_frame_5mb", 5 << 20);
+}
+
+/// One frame of a flick through a thread.
+fn flick(name: &str, bytes: usize) {
+    let store = Store::new(1, 7, 1);
+    let mut cx = context();
+    let (shell, view) = launch(&store, &mut cx);
+    view.simulate_resize(size(px(1320.), px(840.)));
+    wait(view, |cx| listed(&shell, cx, 0) == 7);
+    let mut record = Record::new(store.projects[0].clone());
+    record.title = "Long".into();
+    record.session = conversation(bytes);
+    open(&shell, view, record);
+    view.run_until_parked();
+    let mut samples = Vec::new();
+    for i in 0..240 {
+        view.executor().advance_clock(Duration::from_millis(16));
+        let y = if i % 120 < 60 { 55. } else { -55. };
+        samples.push(
+            cost(|| {
+                view.simulate_event(ScrollEvent {
+                    position: point(px(790.), px(400.)),
+                    delta: ScrollDelta::Pixels(point(px(0.), px(y))),
+                    ..Default::default()
+                });
+                view.run_until_parked();
+            })
+            .0,
+        );
+    }
+    report(name, &samples);
+    quit(cx);
+}
+
+#[test]
+#[ignore = "measurement"]
+fn flick_thread() {
+    flick("flick_frame_24kb", 24 << 10);
+}
+
+#[test]
+#[ignore = "measurement"]
+fn flick_long_thread() {
+    flick("flick_frame_5mb", 5 << 20);
 }
 
 #[test]

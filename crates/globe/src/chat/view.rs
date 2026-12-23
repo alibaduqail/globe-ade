@@ -334,21 +334,19 @@ impl Chat {
         } else {
             px(30.)
         };
+        // The transcript runs to the edge of the pane, where its map is.
         let mut body = div()
             .flex()
             .flex_col()
-            .flex_1()
-            .min_h_0()
+            .when(empty, |body| body.flex_1().min_h_0())
             .w_full()
             .max_w(px(900.))
             .px(inset)
             .pb(inset)
             .gap(px(10.));
-        body = if empty {
-            body.child(self.welcome())
-        } else {
-            body.child(div().flex_1().min_h_0().child(self.live.clone()))
-        };
+        if empty {
+            body = body.child(self.welcome());
+        }
         if let Some(error) = &self.error {
             body = body.child(
                 div()
@@ -416,8 +414,12 @@ impl Chat {
                     .flex()
                     .flex_col()
                     .items_center()
+                    .gap(px(10.))
                     .flex_1()
                     .min_h_0()
+                    .when(!empty, |el| {
+                        el.child(div().w_full().flex_1().min_h_0().child(self.live.clone()))
+                    })
                     .child(body),
             )
             .when_some(self.picker.as_ref(), |root, picker| {

@@ -1,6 +1,6 @@
 use globe_core::session::{Item, ItemContent};
 use gpui::SharedString;
-use std::{cell::OnceCell, sync::Arc};
+use std::sync::Arc;
 
 const BYTES: usize = 3072;
 const LINES: usize = 64;
@@ -24,17 +24,34 @@ impl Body {
         Self::Copied(Chunks::plain(text))
     }
 
-    pub fn len(&self) -> usize {
+    fn rows(&self) -> &[Row] {
         match self {
-            Self::Copied(chunks) => chunks.parts.len(),
-            Self::Shared(rows) => rows.ends.len(),
+            Self::Copied(chunks) => &chunks.rows,
+            Self::Shared(rows) => &rows.rows,
         }
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows().len()
+    }
+
+    pub fn row(&self, index: usize) -> Row {
+        self.rows()[index]
+    }
+
+    /// The bytes of text in a row, without the fence that [`Self::part`] repeats.
+    pub fn bytes(&self, index: usize) -> usize {
+        let rows = self.rows();
+        (rows[index].end - start(rows, index)) as usize
     }
 
     pub fn part(&self, index: usize) -> SharedString {
         match self {
             Self::Copied(chunks) => chunks.parts[index].clone(),
-            Self::Shared(rows) => rows.part(index),
+            Self::Shared(rows) => {
+                let start = start(&rows.rows, index) as usize;
+                rows.rows[index].text(reply(&rows.item), start)
+            }
         }
     }
 
@@ -45,49 +62,53 @@ impl Body {
     }
 }
 
-/// The same rows as [`Chunks`] makes, kept as offsets. A row is copied when it is drawn.
+fn start(rows: &[Row], index: usize) -> u32 {
+    index.checked_sub(1).map_or(0, |i| rows[i].end)
+}
+
+/// Where one row ends and how it looks. A Markdown row holds one block, such as
+/// a paragraph, a list or a code panel, so that blocks can move apart.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Row {
+    end: u32,
+    /// Where the code fence that this row continues was opened.
+    fence: Option<u32>,
+    pub lines: u8,
+    pub code: bool,
+    /// Space above the row.
+    pub gap: u8,
+}
+
+impl Row {
+    fn text(&self, source: &str, start: usize) -> SharedString {
+        let piece = &source[start..self.end as usize];
+        match self.fence {
+            Some(open) => {
+                let open = source[open as usize..].lines().next().unwrap_or_default();
+                format!("{}\n{piece}", open.trim()).into()
+            }
+            None => piece.to_owned().into(),
+        }
+    }
+}
+
+/// The rows of a settled reply. A row's text is copied when it is drawn.
 pub(super) struct Rows {
     item: Arc<Item>,
-    ends: Vec<usize>,
-    /// The code fence each row starts in. Found when the first row is drawn.
-    fences: OnceCell<Vec<Option<SharedString>>>,
+    rows: Vec<Row>,
 }
 
 impl Rows {
     pub fn new(item: Arc<Item>) -> Self {
-        let mut rest = reply(&item);
-        let mut ends = Vec::with_capacity(rest.len() / BYTES + 1);
-        let mut end = 0;
-        while !rest.is_empty() {
-            let n = boundary(rest);
-            end += n;
-            ends.push(end);
-            rest = &rest[n..];
+        let text = reply(&item);
+        let mut rows = Vec::with_capacity(text.len() / 256 + 1);
+        let mut cut = Cut::default();
+        while cut.at < text.len() {
+            let (row, next) = cut.row(text, true);
+            rows.push(row);
+            cut = next;
         }
-        Self {
-            item,
-            ends,
-            fences: OnceCell::new(),
-        }
-    }
-
-    fn piece(&self, index: usize) -> &str {
-        let start = index.checked_sub(1).map_or(0, |i| self.ends[i]);
-        &reply(&self.item)[start..self.ends[index]]
-    }
-
-    fn part(&self, index: usize) -> SharedString {
-        let fences = self.fences.get_or_init(|| {
-            let mut fence = None;
-            (0..self.ends.len())
-                .map(|i| {
-                    let open = fence.clone();
-                    track_fence(&mut fence, self.piece(i));
-                    open
-                })
-                .collect()
-        });
-        fenced(&fences[index], self.piece(index))
+        Self { item, rows }
     }
 }
 
@@ -101,8 +122,9 @@ fn reply(item: &Item) -> &str {
 #[derive(Default)]
 pub(super) struct Chunks {
     pub parts: Vec<SharedString>,
-    tail_start: usize,
-    fence: Option<SharedString>,
+    rows: Vec<Row>,
+    /// Where the last row starts. It is cut again when the text grows.
+    tail: Cut,
 }
 
 impl Chunks {
@@ -114,84 +136,293 @@ impl Chunks {
 
     pub fn extend(&mut self, source: &str, markdown: bool) {
         self.parts.pop();
-        let mut rest = &source[self.tail_start..];
-        while !rest.is_empty() {
-            let n = boundary(rest);
-            let piece = &rest[..n];
-            self.parts.push(fenced(&self.fence, piece));
-            if n == rest.len() {
+        self.rows.pop();
+        while self.tail.at < source.len() {
+            let (row, next) = self.tail.row(source, markdown);
+            self.parts.push(row.text(source, self.tail.at));
+            self.rows.push(row);
+            if next.at == source.len() {
                 break;
             }
-            if markdown {
-                track_fence(&mut self.fence, piece);
-            }
-            self.tail_start += n;
-            rest = &rest[n..];
+            self.tail = next;
         }
     }
 }
 
-fn fenced(fence: &Option<SharedString>, piece: &str) -> SharedString {
-    match fence {
-        Some(open) => format!("{open}\n{piece}").into(),
-        None => piece.to_owned().into(),
+/// Everything about the text before a row that decides how the row starts.
+#[derive(Clone, Copy)]
+struct Cut {
+    at: usize,
+    fence: Option<u32>,
+    gap: u8,
+}
+
+/// Space above a row that does not start a new block.
+const JOINED: u8 = 8;
+
+impl Default for Cut {
+    fn default() -> Self {
+        Self {
+            at: 0,
+            fence: None,
+            gap: JOINED,
+        }
     }
 }
 
-// Continue a large Markdown fence in the next independently parsed
-// fragment. A shorter run inside the fence does not close it.
-fn track_fence(fence: &mut Option<SharedString>, piece: &str) {
-    for line in piece.lines() {
-        let line = line.trim();
-        if !line.starts_with("~~~") && !line.starts_with("```") {
-            continue;
-        }
-        if let Some(open) = fence {
-            let marker = open.as_bytes()[0];
-            let len = open.bytes().take_while(|c| *c == marker).count();
-            if line.len() >= len && line.bytes().all(|c| c == marker) {
-                *fence = None;
-            }
+impl Cut {
+    /// Takes the next row off `source`. Text added later never moves the end of
+    /// a row that another row already follows.
+    fn row(self, source: &str, markdown: bool) -> (Row, Cut) {
+        let (next, lines) = if markdown {
+            self.markdown(source)
         } else {
-            *fence = Some(line.to_owned().into());
+            let (n, lines) = boundary(&source[self.at..]);
+            (
+                Cut {
+                    at: self.at + n,
+                    ..self
+                },
+                lines,
+            )
+        };
+        let row = Row {
+            end: next.at as u32,
+            fence: self.fence,
+            lines: lines as u8,
+            code: self.fence.is_some() || opens_fence(&source.as_bytes()[self.at..]),
+            gap: self.gap,
+        };
+        (row, next)
+    }
+
+    fn markdown(self, source: &str) -> (Cut, usize) {
+        let limit = self.at + source[self.at..].floor_char_boundary(BYTES);
+        let bytes = source.as_bytes();
+        let Self {
+            mut at, mut fence, ..
+        } = self;
+        let mut lines = 0;
+        // The last line that was not blank, and whether a list is still open.
+        let (mut last, mut list, mut after_blank) = (Line::Blank, false, false);
+        while at < limit {
+            let newline = memchr::memchr(b'\n', &bytes[at..limit]);
+            let end = newline.map_or(limit, |i| at + i + 1);
+            let line = &bytes[at..end];
+            if let Some(open) = fence {
+                if closes_fence(&bytes[open as usize..], line) {
+                    fence = None;
+                    last = Line::Text;
+                }
+                after_blank = false;
+            } else {
+                let kind = Line::of(line, newline.is_none() && end == bytes.len());
+                if after_blank && kind.starts_block(last, list) {
+                    let gap = kind.gap(line);
+                    return (Cut { at, fence, gap }, lines);
+                }
+                if opens_fence(line) {
+                    fence = Some(at as u32);
+                }
+                match kind {
+                    Line::Item => list = true,
+                    Line::Text | Line::Heading if after_blank => list = false,
+                    _ => {}
+                }
+                after_blank = kind == Line::Blank;
+                if !after_blank {
+                    last = kind;
+                }
+            }
+            if newline.is_none() {
+                break;
+            }
+            lines += 1;
+            at = end;
+            if lines == LINES {
+                return (
+                    Cut {
+                        at,
+                        fence,
+                        gap: JOINED,
+                    },
+                    lines,
+                );
+            }
+        }
+        if limit == source.len() {
+            return (
+                Cut {
+                    at: limit,
+                    fence,
+                    gap: JOINED,
+                },
+                lines + 1,
+            );
+        }
+        // Too much text for one row. End it between two lines and find out
+        // which fence is open there.
+        let (n, lines) = boundary(&source[self.at..]);
+        let (mut at, mut fence) = (self.at, self.fence);
+        for line in source[at..at + n].split_inclusive('\n') {
+            match fence {
+                Some(open) if closes_fence(&bytes[open as usize..], line.as_bytes()) => {
+                    fence = None;
+                }
+                None if opens_fence(line.as_bytes()) => fence = Some(at as u32),
+                _ => {}
+            }
+            at += line.len();
+        }
+        (
+            Cut {
+                at,
+                fence,
+                gap: JOINED,
+            },
+            lines,
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Line {
+    Blank,
+    Text,
+    Heading,
+    Rule,
+    Item,
+    /// Belongs to the list or the code above it.
+    Indented,
+    /// More text could still make this line a list item, a heading or a rule.
+    Undecided,
+}
+
+impl Line {
+    fn of(line: &[u8], unfinished: bool) -> Self {
+        let Some(&first) = line.first() else {
+            return Self::Blank;
+        };
+        if !first.is_ascii_whitespace()
+            && !first.is_ascii_digit()
+            && !matches!(first, b'-' | b'*' | b'+' | b'_' | b'#')
+        {
+            return Self::Text;
+        }
+        let line = line.trim_ascii_end();
+        if line.is_empty() {
+            return Self::Blank;
+        }
+        if first.is_ascii_whitespace() {
+            return Self::Indented;
+        }
+        let marks = |b: &u8| b.is_ascii_digit() || b"-*+_#.) \t".contains(b);
+        if unfinished && line.iter().all(marks) {
+            return Self::Undecided;
+        }
+        let ends = |n: usize| line.get(n).is_none_or(|b| b.is_ascii_whitespace());
+        let count = line.iter().filter(|b| **b == first).count();
+        let same = line.iter().all(|b| *b == first || b.is_ascii_whitespace());
+        match first {
+            b'-' | b'*' | b'_' if same && count >= 3 => Self::Rule,
+            b'-' | b'*' | b'+' if ends(1) => Self::Item,
+            b'#' if heading_level(line) <= 6 && ends(heading_level(line)) => Self::Heading,
+            b'0'..=b'9' => {
+                let digits = line.iter().take_while(|b| b.is_ascii_digit()).count();
+                let marker = matches!(line.get(digits), Some(b'.' | b')'));
+                if digits <= 9 && marker && ends(digits + 1) {
+                    Self::Item
+                } else {
+                    Self::Text
+                }
+            }
+            _ => Self::Text,
+        }
+    }
+
+    /// Whether this line, after a blank one, can go to a new row. A heading and
+    /// a rule stay with what follows them, and a list stays whole.
+    fn starts_block(self, last: Self, list: bool) -> bool {
+        let block = match self {
+            Self::Text | Self::Heading => true,
+            Self::Item => !list,
+            _ => false,
+        };
+        block && !matches!(last, Self::Blank | Self::Heading | Self::Rule)
+    }
+
+    /// The space that the Markdown view leaves between two blocks it draws together.
+    fn gap(self, line: &[u8]) -> u8 {
+        match (self, heading_level(line)) {
+            (Self::Heading, 1) => 30,
+            (Self::Heading, 2) => 32,
+            (Self::Heading, 3) => 24,
+            (Self::Heading, 4) => 21,
+            (Self::Heading, 5) => 20,
+            (Self::Heading, _) => 18,
+            _ => 12,
         }
     }
 }
 
-fn boundary(text: &str) -> usize {
+fn heading_level(line: &[u8]) -> usize {
+    line.iter().take_while(|b| **b == b'#').count()
+}
+
+fn opens_fence(line: &[u8]) -> bool {
+    let line = line.trim_ascii_start();
+    line.starts_with(b"```") || line.starts_with(b"~~~")
+}
+
+/// Whether `line` ends the code block that `open` starts with. A shorter run of
+/// marks inside the block does not.
+fn closes_fence(open: &[u8], line: &[u8]) -> bool {
+    let line = line.trim_ascii();
+    let open = open.trim_ascii_start();
+    let Some(mark) = open.first().filter(|mark| line.first() == Some(*mark)) else {
+        return false;
+    };
+    let len = open.iter().take_while(|b| *b == mark).count();
+    line.len() >= len && line.iter().all(|b| b == mark)
+}
+
+/// Where to end a row that is not cut between blocks, and its number of lines.
+fn boundary(text: &str) -> (usize, usize) {
     let prefix = &text[..text.floor_char_boundary(BYTES)];
-    if let Some(n) = lines_end(prefix.as_bytes()) {
-        return n;
+    let mut lines = 0;
+    for newline in memchr::memchr_iter(b'\n', prefix.as_bytes()) {
+        lines += 1;
+        if lines == LINES {
+            return (newline + 1, LINES);
+        }
     }
     if prefix.len() == text.len() {
-        return prefix.len();
+        return (prefix.len(), lines + 1);
     }
-    prefix
+    let end = prefix
         .rfind("\n\n")
         .map(|i| i + 2)
         .or_else(|| prefix.rfind('\n').map(|i| i + 1))
-        .unwrap_or(prefix.len())
-}
-
-/// Where the last line that fits in a row ends, if the text has that many.
-/// Counts a block at a time, because opening a thread scans all of it.
-fn lines_end(text: &[u8]) -> Option<usize> {
-    let mut left = LINES;
-    for (i, block) in text.chunks(64).enumerate() {
-        let found: u8 = block.iter().map(|b| u8::from(*b == b'\n')).sum();
-        if usize::from(found) >= left {
-            let mut newlines = (0..block.len()).filter(|n| block[*n] == b'\n');
-            return newlines.nth(left - 1).map(|n| i * 64 + n + 1);
-        }
-        left -= usize::from(found);
-    }
-    None
+        .unwrap_or(prefix.len());
+    (end, lines.max(1))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{BYTES, Body, Chunks, Rows};
     use std::sync::Arc;
+
+    fn settled(text: &str) -> Body {
+        let item = serde_json::json!({
+            "block": 1, "state": "Completed", "content": { "Text": text }
+        });
+        Body::Shared(Rows::new(Arc::new(serde_json::from_value(item).unwrap())))
+    }
+
+    fn rows(text: &str) -> Vec<String> {
+        let body = settled(text);
+        (0..body.len()).map(|i| body.part(i).to_string()).collect()
+    }
 
     #[test]
     fn long_utf8_output_is_lossless_and_only_the_last_part_is_rebuilt() {
@@ -223,6 +454,66 @@ mod tests {
     }
 
     #[test]
+    fn each_block_gets_a_row() {
+        let cases: &[(&str, &[&str])] = &[
+            (
+                "One.\nStill one.\n\nTwo.\n",
+                &["One.\nStill one.\n\n", "Two.\n"],
+            ),
+            // A list keeps its loose items and their paragraphs.
+            (
+                "Intro\n\n- a\n\n  more\n\n- b\n\nAfter",
+                &["Intro\n\n", "- a\n\n  more\n\n- b\n\n", "After"],
+            ),
+            ("1. a\n\n2. b\n\nEnd", &["1. a\n\n2. b\n\n", "End"]),
+            // A heading or a rule stays with what follows it.
+            (
+                "Text\n\n## Title\n\nBody\n\nMore",
+                &["Text\n\n", "## Title\n\nBody\n\n", "More"],
+            ),
+            ("A\n\n---\n\nB\n\nC", &["A\n\n---\n\nB\n\n", "C"]),
+            // Blank lines do not end code, fenced or indented.
+            (
+                "See:\n\n```rust\na\n\nb\n```\n\nDone",
+                &["See:\n\n", "```rust\na\n\nb\n```\n\n", "Done"],
+            ),
+            ("See:\n\n    a\n\n    b", &["See:\n\n    a\n\n    b"]),
+            (
+                "- x\n\n  ```sh\n  y\n\n  z\n  ```",
+                &["- x\n\n  ```sh\n  y\n\n  z\n  ```"],
+            ),
+            (
+                "**Bold** a\n\n*b* c\n\n2026 was",
+                &["**Bold** a\n\n", "*b* c\n\n", "2026 was"],
+            ),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(&rows(text), expected, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_growing_reply_never_moves_rows_that_are_done() {
+        let code = "fn run() {}\n\n".repeat(80);
+        let text = format!(
+            "Intro 🍊\n\n- a\n\n- b\n\n1. c\n\n10 things\n\n---\n\n# Title\n\n***\n\n\
+             **bold**\n\n```rust\n{code}```\n\n~~~\nx\n~~~\n{}\n\n#hash\n\n- end",
+            "word ".repeat(1500)
+        );
+        let mut chunks = Chunks::default();
+        let mut done: Vec<gpui::SharedString> = Vec::new();
+        for (end, _) in text.char_indices().skip(1) {
+            chunks.extend(&text[..end], true);
+            let finished = &chunks.parts[..chunks.parts.len() - 1];
+            assert!(finished.len() >= done.len(), "a row came back at {end}");
+            assert_eq!(done, finished[..done.len()], "at {end}");
+            done = finished.to_vec();
+        }
+        chunks.extend(&text, true);
+        assert_eq!(chunks.parts, rows(&text));
+    }
+
+    #[test]
     fn settled_rows_match_the_copied_ones() {
         let code = "fn run() {}\n".repeat(200);
         let texts = [
@@ -240,13 +531,10 @@ mod tests {
         for text in texts {
             let mut chunks = Chunks::default();
             chunks.extend(&text, true);
-            let item = serde_json::json!({
-                "block": 1, "state": "Completed", "content": { "Text": text }
-            });
-            let item = Arc::new(serde_json::from_value(item).unwrap());
-            let body = Body::Shared(Rows::new(item));
-            let rows: Vec<_> = (0..body.len()).map(|i| body.part(i)).collect();
-            assert_eq!(rows, chunks.parts, "{:.40}", text);
+            let body = settled(&text);
+            assert_eq!(rows(&text), chunks.parts, "{:.40}", text);
+            let shapes = |body: &Body| (0..body.len()).map(|i| body.row(i)).collect::<Vec<_>>();
+            assert_eq!(shapes(&body), shapes(&Body::Copied(chunks)), "{:.40}", text);
         }
     }
 }

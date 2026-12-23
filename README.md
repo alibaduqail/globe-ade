@@ -46,7 +46,9 @@ Use the account for the agent you want to run.
 2. Click the project name at the top of the sidebar, then **Add project…**, and choose your project folder.
 3. Click **New thread**, choose a model beside **Send**, and ask, "What does this project do, and which file should I read first?"
 
-Click the graph button at the top of the sidebar to open the map. Rotate the globe and hover over a file to see its connections.
+The strip at the right edge of a chat is a map of the conversation. Point at it to see which prompt a part belongs to, click to jump there, or drag to skim.
+
+Click the graph button at the top of the sidebar to open the map of your project. Rotate the globe and hover over a file to see its connections.
 
 To change project colors, open **Settings** and choose **Appearance**. On macOS, you can also change Globe's Dock icon there.
 

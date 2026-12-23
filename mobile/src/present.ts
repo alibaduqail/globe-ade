@@ -174,32 +174,30 @@ export function replyNotice(reply: Reply, what: 'answer' | 'stop'): string | nul
   return `${lead} ${reply.error.message}`;
 }
 
-/** What the user can do about a refusal. */
+/**
+ * What the user can do about a refusal, after its own message has been read.
+ * It never says again what the message says, and is empty if that was enough.
+ */
 export function nextStep({ code, update }: Refusal): string {
   switch (code) {
     case 'version_mismatch':
-      return update === 'app'
-        ? 'Install the newer Globe app, then open it again.'
-        : 'Then try again here.';
+      return update === 'app' ? 'Then open it again.' : 'Then try again here.';
     case 'bad_code':
-      return 'Show a new code on your computer and use that one.';
+    case 'pair_lost':
+      return 'Then scan it, or type it here.';
     case 'too_many_attempts':
-      return 'Wait a few minutes, then show a new code on your computer.';
+    case 'too_many_connections':
+      return '';
     case 'unreachable':
       return 'Check that Tailscale is on for this phone and that Globe is open on your computer.';
-    case 'pair_lost':
-      return 'Show a new code on your computer and scan it.';
     case 'wrong_host':
-      return 'If you moved to another computer, unpair and pair again.';
+      return 'If you moved to another computer, unpair in Settings first.';
     case 'device_removed':
-      // The message before it already says to pair again.
       return 'Show a new code on your computer.';
     case 'insecure':
       return 'Unpair, then pair with the link your computer shows.';
-    case 'too_many_connections':
-      return 'Close Globe on another phone, then try again.';
     case 'could_not_save':
-      return 'Free some space on this phone, then pair again.';
+      return 'Free some space on this phone first.';
     default:
       return 'Try again. If it keeps happening, restart Globe on your computer.';
   }

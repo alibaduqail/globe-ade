@@ -32,7 +32,7 @@ export function SettingsScreen() {
               if (confirmed) return;
               Alert.alert(
                 'Unpaired on this phone only',
-                `${name} couldn’t be reached and may still list this phone. Remove it in Globe’s settings on your computer.`,
+                `${name} didn’t confirm it and may still list this phone. Remove it in Globe’s settings on your computer.`,
               );
             }),
         },
@@ -55,7 +55,7 @@ export function SettingsScreen() {
         >
           {status}
         </Text>
-        {connection.phase === 'refused' ? (
+        {connection.phase === 'refused' && nextStep(connection.refusal) ? (
           <Text style={type.small}>{nextStep(connection.refusal)}</Text>
         ) : null}
         {connection.phase !== 'connected' && lastContact ? (

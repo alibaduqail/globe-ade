@@ -58,7 +58,9 @@ export function ThreadsScreen({ navigation }: NativeStackScreenProps<Routes, 'Th
         <Text accessibilityRole="header" style={[type.title, styles.center]}>
           {refusal.message}
         </Text>
-        <Text style={[type.body, styles.center]}>{nextStep(refusal)}</Text>
+        {nextStep(refusal) ? (
+          <Text style={[type.body, styles.center]}>{nextStep(refusal)}</Text>
+        ) : null}
         <Button label="Try again" tone="primary" onPress={client.retry} />
         <Button label="Settings" onPress={() => navigation.navigate('Settings')} />
       </View>

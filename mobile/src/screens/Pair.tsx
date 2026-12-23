@@ -151,7 +151,9 @@ export function PairScreen({ link, onLinkUsed }: { link: string | null; onLinkUs
 
           {step.name === 'form' ? (
             <>
-              {shown ? <Notice text={`${shown.message} ${nextStep(shown)}`} tone="warning" inset /> : null}
+              {shown ? (
+                <Notice text={`${shown.message} ${nextStep(shown)}`.trim()} tone="warning" inset />
+              ) : null}
               <Text style={type.body}>
                 On your computer, open Globe’s settings and turn on Phone access. Then scan the code
                 it shows.

@@ -12,6 +12,7 @@ import {
   inputFields,
   modelName,
   newThreadRows,
+  nextStep,
   otherQueued,
   promptRows,
   replyNotice,
@@ -231,4 +232,29 @@ test('space colors are checked before they style anything', () => {
   });
   assert.equal(spaceColors(['url(x)', '']).top, '#ffaf8c');
   assert.equal(spaceColors(undefined).bottom, '#bba6ff');
+});
+
+test('the next step never says again what the refusal says', () => {
+  // What the computer and the app say, with their codes.
+  const refusals = [
+    ['bad_code', 'That pairing code didn\'t work. Show a new code on your computer.'],
+    ['too_many_attempts', 'Too many tries. Wait, then show a new code.'],
+    ['too_many_connections', 'Too many devices are connected. Close one and try again.'],
+    ['device_removed', 'This phone is no longer paired. Pair it again.'],
+    ['version_mismatch', 'Update Globe on your computer.', 'computer'],
+    ['version_mismatch', 'Update the Globe app on your phone.', 'app'],
+    ['pair_lost', 'The connection was lost while pairing. Show a new code on your computer.'],
+    ['wrong_host', 'A different computer answered at this address. Pair again.'],
+    ['could_not_save', 'The phone couldn\'t save its key. Show a new code and pair again.'],
+    ['unreachable', 'Couldn\'t reach your computer.'],
+  ] as const;
+  const words = (text: string) => text.toLowerCase().match(/[a-z']+/g) ?? [];
+  for (const [code, message, update] of refusals) {
+    const said = words(message).join(' ');
+    const next = words(nextStep({ code, message, ...(update ? { update } : {}) }));
+    for (let i = 0; i + 3 <= next.length; i++) {
+      const phrase = next.slice(i, i + 3).join(' ');
+      assert.ok(!said.includes(phrase), `${code} repeats "${phrase}"`);
+    }
+  }
 });

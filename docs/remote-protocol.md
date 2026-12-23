@@ -142,7 +142,7 @@ A closed connection ends all its watches. A disconnect never stops a turn.
 
 ### load_earlier
 
-`before` is the oldest turn you hold. The reply has up to 20 turns before it. Put them in front. `earlier` says whether there are more.
+`before` is the oldest turn you hold. The reply has the [page](#pages) of turns before it. Put them in front. `earlier` says whether there are more.
 
 ```json
 {"id":"00000000-0000-4000-8000-000000000014","op":"load_earlier","thread":"thread-1","before":"2"}
@@ -312,9 +312,15 @@ The states use the same words as the computer:
 
 A thread watch pushes three things:
 
-- `snapshot` has the latest 20 turns. It replaces everything you hold for the thread, including older turns you loaded.
+- `snapshot` has the latest [page](#pages) of turns, and `earlier` says whether there are more. It replaces everything you hold for the thread, including older turns you loaded.
 - `changes` has small changes to apply in order. One message can cover many events.
 - `status` has everything else. Each one replaces the last.
+
+### Pages
+
+A page ends at 20 turns or at 512 KiB of turns, whichever comes first. It always has at least the newest turn, so one large turn can make it larger. `earlier` is true when older turns were left out.
+
+The host gives each message 10 seconds to go out, and one more second for each 32 KiB of it.
 
 ### Turns
 

@@ -12,7 +12,10 @@ use globe_engine::{
     thread::{self, Change},
 };
 use globe_protocol as protocol;
-use protocol::{Body, ErrorCode, Response, limits::TOOL_TEXT_BYTES};
+use protocol::{
+    Body, ErrorCode, Response,
+    limits::{SNAPSHOT_BYTES, TOOL_TEXT_BYTES},
+};
 use std::{collections::HashSet, fmt::Write};
 
 /// An id or a word the protocol accepts, or nothing.
@@ -242,6 +245,26 @@ pub(crate) fn turn(
         header: header(position, turn.prompt.as_deref(), prompt_id, &turn.state)?,
         items: turn.items.iter().filter_map(|i| item(i, over)).collect(),
     })
+}
+
+/// The turns of one page, oldest first, from turns given newest first. It ends
+/// at `most` turns or at [`SNAPSHOT_BYTES`], but always has the newest one.
+pub(crate) fn page(
+    newest_first: impl Iterator<Item = protocol::Turn>,
+    most: usize,
+) -> Vec<protocol::Turn> {
+    let mut bytes = 0;
+    let mut page: Vec<protocol::Turn> = newest_first
+        .take(most)
+        .enumerate()
+        .take_while(|(number, turn)| {
+            bytes += serde_json::to_vec(turn).map_or(0, |json| json.len());
+            *number == 0 || bytes <= SNAPSHOT_BYTES
+        })
+        .map(|(_, turn)| turn)
+        .collect();
+    page.reverse();
+    page
 }
 
 pub(crate) fn changes(changes: &[Change]) -> Vec<protocol::Change> {

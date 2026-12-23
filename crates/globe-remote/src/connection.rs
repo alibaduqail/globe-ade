@@ -20,7 +20,10 @@ use globe_core::session::RequestId;
 use globe_engine::engine::{self, ListChange, Push, Start, Verdict};
 use globe_protocol::{
     self as protocol, Body, ClientMessage, ErrorCode, HostMessage, MessageId, Op, Response,
-    limits::{CLIENT_MESSAGE_BYTES, PENDING_CHANGES, SILENCE_LIMIT, WATCHES, WRITE_LIMIT},
+    limits::{
+        CLIENT_MESSAGE_BYTES, PENDING_CHANGES, SILENCE_LIMIT, WATCHES, WRITE_BYTES_PER_SECOND,
+        WRITE_LIMIT,
+    },
 };
 use std::{
     convert::Infallible,
@@ -32,6 +35,13 @@ use std::{
 
 /// How long a closing connection may take to hand over its last words.
 const LINGER: Duration = Duration::from_secs(1);
+
+/// How long a message of this many bytes may take to go out. A large one gets
+/// the time that a slow link needs for it.
+fn write_limit(bytes: usize) -> Duration {
+    let sending = bytes as u64 * 1000 / WRITE_BYTES_PER_SECOND as u64;
+    WRITE_LIMIT + Duration::from_millis(sending)
+}
 
 /// Why a connection ends.
 enum Close {
@@ -273,7 +283,7 @@ impl Connection<'_> {
     async fn send(&mut self, message: &HostMessage) -> Result<(), Close> {
         let text = serde_json::to_string(message).map_err(|_| Close::Now)?;
         let clock = &self.shared.clock;
-        let deadline = clock.now() + WRITE_LIMIT;
+        let deadline = clock.now() + write_limit(text.len());
         let Self { socket, ended, .. } = self;
         async {
             socket
@@ -581,17 +591,16 @@ impl Connection<'_> {
         };
         let start = match watch.start {
             Start::Snapshot(turns) => {
-                let from = turns.len().saturating_sub(self.shared.page());
-                let latest = turns.iter().enumerate().skip(from);
+                let newest_first = turns.iter().enumerate().rev();
+                let newest_first = newest_first.filter_map(|(position, (prompt_id, turn))| {
+                    convert::turn(position, prompt_id.as_deref(), turn)
+                });
+                let page = convert::page(newest_first, self.shared.page());
                 HostMessage::Snapshot {
                     watch: id.clone(),
                     cursor,
-                    turns: latest
-                        .filter_map(|(position, (prompt_id, turn))| {
-                            convert::turn(position, prompt_id.as_deref(), turn)
-                        })
-                        .collect(),
-                    earlier: from > 0,
+                    earlier: page.len() < turns.len(),
+                    turns: page,
                 }
             }
             Start::Changes(changes) => HostMessage::Changes {
@@ -634,21 +643,20 @@ impl Connection<'_> {
                     let prompt_id = record.prompt_id(from + i).map(str::to_owned);
                     (prompt_id, turn.clone())
                 });
-                Some((from, with_ids.collect::<Vec<_>>()))
+                Some((before, from, with_ids.collect::<Vec<_>>()))
             })
         });
-        let Some((from, turns)) = found else {
+        let Some((before, from, turns)) = found else {
             return refusal(id, ErrorCode::NotFound);
         };
-        let turns = turns
-            .iter()
-            .enumerate()
-            .filter_map(|(i, (prompt_id, turn))| {
-                convert::turn(from + i, prompt_id.as_deref(), turn)
-            });
+        let newest_first = turns.iter().enumerate().rev();
+        let newest_first = newest_first.filter_map(|(i, (prompt_id, turn))| {
+            convert::turn(from + i, prompt_id.as_deref(), turn)
+        });
+        let turns = convert::page(newest_first, page);
         let result = Response::EarlierTurns {
-            turns: turns.collect(),
-            earlier: from > 0,
+            earlier: turns.len() < before,
+            turns,
         };
         vec![HostMessage::reply(id, result)]
     }
@@ -676,4 +684,16 @@ fn cursor(cursor: engine::Cursor) -> Result<protocol::Cursor, Close> {
         run: cursor.run.try_into().map_err(|_| Close::Now)?,
         seq: cursor.seq,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_large_message_gets_the_time_a_slow_link_needs() {
+        assert_eq!(write_limit(0), Duration::from_secs(10));
+        assert_eq!(write_limit(512 * 1024), Duration::from_secs(26));
+        assert_eq!(write_limit(8 << 20), Duration::from_secs(266));
+    }
 }

@@ -330,10 +330,15 @@ fn a_phone_that_stops_reading_holds_nothing_up_and_is_dropped() {
     other.result("send_prompt", prompt(thread.id(), "Say a lot"));
     // The agent finishes, though one phone reads nothing.
     finish(&thread);
-    computer.listener().advance(Duration::from_secs(11));
-    ended.recv_blocking().unwrap();
     other.result("ping", Value::Null);
-    assert_eq!(computer.listener().connections(), 1);
+    // Longer than the largest message may take, which ends both: one is still
+    // being written to, and the other has been silent.
+    computer
+        .listener()
+        .advance(Duration::from_secs(10 + 21 * 1024 / 32));
+    ended.recv_blocking().unwrap();
+    ended.recv_blocking().unwrap();
+    assert_eq!(computer.listener().connections(), 0);
 }
 
 #[test]
@@ -385,11 +390,6 @@ fn a_long_thread_comes_in_pages() {
     let thread = computer.engine.adopt(record, Default::default());
     let (mut phone, _) = computer.pair();
     let watched = phone.watch_thread(thread.id(), None);
-    let ids = |turns: &[Value]| {
-        let first = turns[0]["id"].as_str().unwrap().to_owned();
-        let last = turns[turns.len() - 1]["id"].as_str().unwrap().to_owned();
-        (first, last)
-    };
     assert_eq!(ids(&watched.turns), ("26".into(), "45".into()));
     assert!(watched.earlier);
     let mut earlier = |before: &str| {
@@ -412,6 +412,38 @@ fn a_long_thread_comes_in_pages() {
     assert_eq!(phone.refused("load_earlier", fields), "not_found");
     let fields = json!({"thread": "no-such-thread"});
     assert_eq!(phone.refused("watch_thread", fields), "not_found");
+}
+
+#[test]
+fn a_page_ends_at_its_size_but_always_has_a_turn() {
+    let computer = Computer::new(&replay(TEXT, &[]));
+    let mut record = Record::new(computer.project());
+    // Two of the small ones fit in a page of 512 KiB. The last is over it alone.
+    for (i, kib) in [200, 200, 200, 200, 600].into_iter().enumerate() {
+        let question = format!("Question {}", i + 1);
+        record
+            .session
+            .import_exchange(question, "x".repeat(kib * 1024));
+    }
+    let thread = computer.engine.adopt(record, Default::default());
+    let (mut phone, _) = computer.pair();
+    let watched = phone.watch_thread(thread.id(), None);
+    assert_eq!(ids(&watched.turns), ("5".into(), "5".into()));
+    assert!(watched.earlier);
+    let mut earlier = |before: &str| {
+        let fields = json!({"thread": thread.id(), "before": before});
+        let page = phone.result("load_earlier", fields);
+        let turns = page["turns"].as_array().unwrap();
+        (ids(turns), page["earlier"] == true)
+    };
+    assert_eq!(earlier("5"), (("3".into(), "4".into()), true));
+    assert_eq!(earlier("3"), (("1".into(), "2".into()), false));
+}
+
+/// The first and last turn of a page.
+fn ids(turns: &[Value]) -> (String, String) {
+    let id = |turn: &Value| turn["id"].as_str().unwrap().to_owned();
+    (id(&turns[0]), id(&turns[turns.len() - 1]))
 }
 
 /// A fake `codex app-server` that asks a question and for a permission, takes

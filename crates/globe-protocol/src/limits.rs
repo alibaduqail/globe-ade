@@ -28,6 +28,9 @@ pub const MAX_SEQ: u64 = (1 << 53) - 1;
 pub const TOOL_TEXT_BYTES: usize = 4 * 1024;
 /// Binds the host: the turns in a snapshot, and in one `load_earlier`.
 pub const SNAPSHOT_TURNS: usize = 20;
+/// Binds the host: a snapshot or a `load_earlier` also ends once its turns reach
+/// this much JSON. It always has at least the newest turn, however large.
+pub const SNAPSHOT_BYTES: usize = 512 * 1024;
 
 /// Binds the host: the wrong tries, over all connections, that end a code.
 pub const PAIRING_ATTEMPTS: u32 = 5;
@@ -39,8 +42,12 @@ pub const WATCHES: usize = 16;
 pub const PENDING_CHANGES: usize = 32;
 /// Binds the host: how long a connection has to finish the handshake and sign in.
 pub const SIGN_IN_LIMIT: Duration = Duration::from_secs(10);
-/// Binds the host: how long it may take to hand one message to a connection.
+/// Binds the host: how long it may take to hand one message to a connection,
+/// before the message's size is counted.
 pub const WRITE_LIMIT: Duration = Duration::from_secs(10);
+/// Binds the host: the slowest link it waits for. A message gets `WRITE_LIMIT`
+/// and the time it takes at this rate.
+pub const WRITE_BYTES_PER_SECOND: usize = 32 * 1024;
 
 /// Binds the client, which sends `ping` this often.
 pub const PING_INTERVAL: Duration = Duration::from_secs(5);

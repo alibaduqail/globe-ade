@@ -27,7 +27,7 @@ Most sections separate what the code does today, marked **Now**, from the planne
 
 ### Instructions for AI coding agents
 
-- Read this file before you write code that touches `crates/globe/src/history.rs`, `crates/globe/src/archive.rs`, `globe_core::runtime`, `globe_core::session`, `globe_core::git` or `crates/globe/src/migration.rs`.
+- Read this file before you write code that touches `crates/globe-engine`, `globe_core::runtime`, `globe_core::session`, `globe_core::git` or `crates/globe/src/migration.rs`.
 - Follow the choices here. Do not add a database, a new on-disk format, an async runtime or a new process model without a new decision log entry, and flag the change to the owner.
 - Keep this file current. If your change makes a line here wrong, update the line in the same change.
 - Respect the invariants in §5.4 and the concurrency rules in §9. If a task conflicts with them, stop and ask.
@@ -87,12 +87,12 @@ The data dir is `dirs::config_dir()` joined with `Globe ADE`. On macOS that is `
 | # | As a… | I can… | Priority | Code |
 |---|-------|--------|----------|------|
 | F1 | developer | add a project folder as a space with a name, symbol, theme and default model | Must | `spaces.rs`, `shell/profile.rs` |
-| F2 | developer | start a thread, pick a provider and model, send prompts and watch the reply stream | Must | `chat.rs`, `live.rs`, `globe_core::runtime` |
-| F3 | developer | answer a permission request or a question, or press **Stop** | Must | `chat/requests.rs`, `Session::apply` |
+| F2 | developer | start a thread, pick a provider and model, send prompts and watch the reply stream | Must | `chat.rs`, `thread.rs`, `live.rs`, `globe_core::runtime` |
+| F3 | developer | answer a permission request or a question, or press **Stop** | Must | `chat/requests.rs`, `thread/requests.rs`, `Session::apply` |
 | F4 | developer | run a thread in its own Git worktree, review its changes, then stage, commit, merge or push | Must | `globe_core::git`, `review.rs` |
 | F5 | developer | quit, or close a space, and find every thread, prompt and partial reply when I reopen it | Must | `archive.rs`, `history.rs`, `Space::shutdown` |
 | F6 | developer | switch providers in a thread and pass context through an explicit, editable handoff | Should | `history::Source`, `model_picker.rs` |
-| F7 | developer | pin, rename, settle and archive threads, and find unsent new threads at the top of the sidebar | Should | `chat.rs`, `shell/threads.rs` |
+| F7 | developer | pin, rename, settle and archive threads, and find unsent new threads at the top of the sidebar | Should | `chat.rs`, `thread.rs`, `shell/threads.rs` |
 | F8 | developer | see a map of how a project's files reference each other | Should | `index.rs`, `graph.rs` |
 | F9 | developer | import chats and projects from T3 Code, Claude Code and Codex without overwriting my local copies | Should | `migration.rs`, `discovery.rs` |
 | F10 | developer | delete a thread and its worktree | Should | Target only, see §13 |
@@ -112,7 +112,7 @@ The scale target is about 10 times a heavy user today: 1,500 threads, 5 GB of tr
 | **UI thread work per save** | Under 1 ms, whatever the thread length | A save shares the turns with the archive worker instead of copying them. It takes 0.02 ms of UI thread time for a 38 MB thread (§3). |
 | **Startup to a usable sidebar** | Under 500 ms, whatever the total transcript size | Each space parses every one of its threads at startup, archived threads included. The space on screen loads first, so with 1,500 generated threads (about 140 MB) its sidebar is ready after 31 ms of the headless benchmark. Starting the window adds a few hundred ms (§3). |
 | **Open a thread** | p95 under 300 ms for a 50 MB thread | Every thread is already in memory, because startup paid for it. |
-| **Durability** | No loss of acknowledged prompts or finished turns. At most 2 s of streamed text lost on a crash or power loss. | Not met. A crash loses everything since the last successful save. `Chat::receive` checks the 2 s limit only when another update arrives, so text that arrives just before a long pause stays unsaved for the whole pause. In a test on 2026-12-21, a reply was still missing from the disk after a 5 s pause. A checkpoint (prompt sent, turn started, request opened, turn finished, process exited) queues a save at once, but that save waits behind other archive jobs, including worktree creation. A crash can therefore lose an acknowledged prompt or a finished turn. Text that an agent writes after Globe crashes never reaches Globe's transcript. |
+| **Durability** | No loss of acknowledged prompts or finished turns. At most 2 s of streamed text lost on a crash or power loss. | Not met. A crash loses everything since the last successful save. `Thread::receive` checks the 2 s limit only when another update arrives, so text that arrives just before a long pause stays unsaved for the whole pause. In a test on 2026-12-21, a reply was still missing from the disk after a 5 s pause. A checkpoint (prompt sent, turn started, request opened, turn finished, process exited) queues a save at once, but that save waits behind other archive jobs, including worktree creation. A crash can therefore lose an acknowledged prompt or a finished turn. Text that an agent writes after Globe crashes never reaches Globe's transcript. |
 | **Disk writes while streaming** | Proportional to the bytes streamed | Proportional to the thread size times the save count: about 19 MB/s for a 38 MB thread (§3). |
 | **Concurrent agents** | 10 running at once without UI slowdown. An idle agent holds no process. | A chat keeps its CLI process until the process exits, the chat is settled or archived, or Globe quits. There is no limit. |
 | **Availability** | Globe works offline, except for the agents' own model calls. | Met. |
@@ -132,8 +132,8 @@ Globe has no usage data yet. When these numbers were taken, on 2026-12-21, there
 | Total transcript bytes | about 410 MB now, 5 GB at the target | Sum of the same 134 files. |
 | Snapshot cost, 38 MB thread | serialize 37 ms, write and fsync 24 to 32 ms, parse 39 ms | Measured on an Apple M3 Pro with a release build, median of 7 runs, in two runs. The benchmark built a `Session` with `Session::import_exchange` and timed `serde_json::to_vec`, a write with `sync_all`, and `serde_json::from_slice`. The session held text only. Real sessions hold many small JSON values for tool input, so real parse costs are higher. |
 | Snapshot cost, 5 MB thread | serialize 5 ms, write and fsync 8 to 10 ms, parse 5 ms | Same benchmark. |
-| UI thread work per save, 38 MB thread | 0.02 ms, down from 3.6 ms when each save cloned the text | Thread CPU time of `Chat::save` on an Apple M2 with a release build, median of 5 saves, middle of 3 runs, on 2026-12-22. The thread had 600 turns of text. |
-| Disk writes while one large thread streams | about 19 MB/s, or 68 GB per hour | `Chat::receive` rewrites the 38 MB snapshot about every 2 s while text keeps arriving. Inferred from the measured size and the code. |
+| UI thread work per save, 38 MB thread | 0.02 ms, down from 3.6 ms when each save cloned the text | Thread CPU time of `Thread::save` on an Apple M2 with a release build, median of 5 saves, middle of 3 runs, on 2026-12-22. The thread had 600 turns of text. |
+| Disk writes while one large thread streams | about 19 MB/s, or 68 GB per hour | `Thread::receive` rewrites the 38 MB snapshot about every 2 s while text keeps arriving. Inferred from the measured size and the code. |
 | Archive worker load | about 65 ms per save of a 38 MB thread, or 3% of one core for each large streaming thread | Serialize plus write, every 2 s. All saves share the one archive thread. Its queue is unbounded. Queued saves share every turn and block that has not changed since. |
 | Startup parse | at least 0.4 s and 410 MB resident now, at least 5 s and 5 GB at the target | Parse ran at about 1 GB/s in the benchmark. Every space loads every thread at startup. Inferred lower bound. |
 | Memory per agent process | 160 to 200 MB resident | Two `claude` processes on one Mac, sampled once with `ps` on 2026-12-21. This is a sample, not a profile. |
@@ -188,7 +188,7 @@ Globe has no usage data yet. When these numbers were taken, on 2026-12-21, there
   The project graph, the transcript blocks in `Live` and the sidebar list are derived. A future search index would be derived too. Globe must be able to rebuild each of them from the systems of record.
 - **Operational vs analytical.** Operational only. Each `Session` counts its own diagnostics. Globe has no analytics or telemetry.
 - **Cloud services vs self-hosted.** Local only, by design. See the non-goals.
-- **Monolith vs services.** One binary with two crates. `globe-core` has no GPUI and no UI. `globe` is the app. **Now**, everything except the CLIs runs in one process. **Target**, the binary runs as two processes, a window and an agent host. The reason for the split is crash isolation, not scale.
+- **Monolith vs services.** One binary. `globe-core` and `globe-engine` have no GPUI and no UI. `globe-engine` holds each thread and its rules. `globe` is the app. **Now**, everything except the CLIs runs in one process. **Target**, the binary runs as two processes, a window and an agent host. The reason for the split is crash isolation, not scale.
 
 ### 4.3 Target architecture for scale
 
@@ -462,7 +462,7 @@ This section applies, because transcripts reach tens of megabytes per thread and
 | The window crashes | **Now:** every running turn is cut off, and each agent runs unsupervised until its turn ends. **Target:** the window reopens and catches up. No agent stops. | **Now:** Globe keeps the last successfully saved snapshot and loses what came after it (§2.2). **Target:** the host is a separate process (§4.4). |
 | The agent host crashes (target) | Threads show **Resume**. Up to 2 s of the text the host received is lost. Agents can keep running unsupervised until the next host starts. | The next host ends leftover agents, checked by process id and start time, before any thread resumes. |
 | The machine loses power | **Now:** everything since the last successful save is lost, which can include a prompt or a finished turn. **Target:** up to 2 s of streamed text is lost. Acknowledged prompts and finished turns are kept. | **Now:** the atomic replace keeps the last complete snapshot. **Target:** the flush rules in §4.3, item 2. |
-| An agent's worker thread panics | **Now:** the chat stays on **Running** and refuses new prompts until Globe restarts, because nothing records `ProcessExited`. Found by reading `Chat::submit_in`, not reproduced. **Target:** the turn ends as abandoned. | The host catches the panic and records `ProcessExited`. Step 1 in §4.6 fixes the current app. |
+| An agent's worker thread panics | **Now:** the chat stays on **Running** and refuses new prompts until Globe restarts, because nothing records `ProcessExited`. Found by reading `Thread::submit_in`, not reproduced. **Target:** the turn ends as abandoned. | The host catches the panic and records `ProcessExited`. Step 1 in §4.6 fixes the current app. |
 | Agents wake each other in a loop (target) | The board shows that wakes are paused | The step limit, the hourly limit and the **Automatic wakes** switch (§4.5). |
 | The board is unavailable (target) | The agent sees a tool error and continues | `globe board-bridge` returns an error instead of waiting. |
 | The disk is full or a save fails | The chat badge shows **Error** | The chat sets `save_error`. The previous snapshot stays intact. |

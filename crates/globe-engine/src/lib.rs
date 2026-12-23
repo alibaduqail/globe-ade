@@ -9,3 +9,4 @@ pub mod archive;
 pub mod history;
 pub mod models;
 pub mod saved_file;
+pub mod thread;

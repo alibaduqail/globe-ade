@@ -42,7 +42,10 @@ fn wait(chat: &Entity<Chat>, cx: &mut VisualTestContext, condition: impl Fn(&Cha
         assert!(
             Instant::now() < deadline,
             "timed out, last state {:?}",
-            chat.read_with(cx, |chat, _| (chat.state(), chat.error.clone()))
+            chat.read_with(cx, |chat, _| (
+                chat.thread.state(),
+                chat.thread.error().map(str::to_owned)
+            ))
         );
         std::thread::sleep(Duration::from_millis(20));
         cx.executor().advance_clock(Duration::from_millis(20));
@@ -65,16 +68,22 @@ fn real_claude_approval_and_resume(cx: &mut TestAppContext) {
     view.simulate_keystrokes("enter");
     assert!(view.debug_bounds("stop").is_some());
     wait(&chat, view, |chat| {
-        !chat.busy() || chat.request_id().is_some()
+        !chat.thread.busy() || chat.thread.request_id().is_some()
     });
     chat.read_with(view, |chat, _| {
-        let request = chat.record.session.requests().first().unwrap_or_else(|| {
-            panic!(
-                "no permission request: {:?} {:?}",
-                chat.error,
-                chat.record.session.turns()
-            )
-        });
+        let request = chat
+            .thread
+            .record()
+            .session
+            .requests()
+            .first()
+            .unwrap_or_else(|| {
+                panic!(
+                    "no permission request: {:?} {:?}",
+                    chat.thread.error(),
+                    chat.thread.record().session.turns()
+                )
+            });
         let Ask::Permission { tool, input, .. } = &request.ask else {
             panic!("expected permission")
         };
@@ -84,9 +93,12 @@ fn real_claude_approval_and_resume(cx: &mut TestAppContext) {
     });
     assert!(!path.exists());
     click(view, "allow");
-    wait(&chat, view, |chat| !chat.busy());
+    wait(&chat, view, |chat| !chat.thread.busy());
     assert_eq!(fs::read_to_string(&path).unwrap().trim(), "OK");
-    assert_eq!(chat.read_with(view, |chat, _| chat.state().label()), "Done");
+    assert_eq!(
+        chat.read_with(view, |chat, _| chat.thread.state().label()),
+        "Done"
+    );
     chat.update(view, |chat, _| chat.shutdown());
     worker.finish();
     let saved = History::new(storage.path().to_owned())
@@ -101,9 +113,9 @@ fn real_claude_approval_and_resume(cx: &mut TestAppContext) {
         "Which phrase did I ask you to remember? Reply only with the phrase. No tools.",
     );
     click(view, "send");
-    wait(&chat, view, |chat| !chat.busy());
+    wait(&chat, view, |chat| !chat.thread.busy());
     chat.read_with(view, |chat, _| {
-        let session = &chat.record.session;
+        let session = &chat.thread.record().session;
         assert_eq!(session.info().unwrap().id, id);
         assert_eq!(session.turns().len(), 2);
         assert_eq!(session.turns()[0], initial);
@@ -124,17 +136,17 @@ fn failed_launch_keeps_multiline_draft_and_allows_retry(cx: &mut TestAppContext)
     let mut worker = Worker::start(dir.path().into());
     let (chat, cx) = open(cx, Record::new(dir.path().to_owned()), &worker);
     chat.update(cx, |chat, _| {
-        chat.executable = Some(dir.path().join("missing"))
+        chat.thread.use_program(dir.path().join("missing"))
     });
     cx.simulate_input("one");
     cx.simulate_keystrokes("shift-enter");
     cx.simulate_input("two");
     click(cx, "send");
-    wait(&chat, cx, |chat| chat.agent.is_none());
+    wait(&chat, cx, |chat| chat.thread.agent().is_none());
     chat.read_with(cx, |chat, cx| {
         assert_eq!(chat.draft_field().unwrap().read(cx).value(), "one\ntwo");
-        assert!(chat.error.is_some());
-        assert!(chat.record.session.turns().is_empty());
+        assert!(chat.thread.error().is_some());
+        assert!(chat.thread.record().session.turns().is_empty());
     });
     assert!(cx.debug_bounds("send").is_some());
     chat.update(cx, |chat, _| chat.shutdown());
@@ -152,12 +164,12 @@ impl Chat {
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) {
-        self.executable = Some(executable);
+        self.thread.use_program(executable);
         self.submit(window, cx);
     }
 
     pub(crate) fn turns(&self) -> &[std::sync::Arc<globe_core::session::Turn>] {
-        self.record.session.turns()
+        self.thread.record().session.turns()
     }
 
     pub(crate) fn feed(
@@ -183,7 +195,7 @@ impl Chat {
         let mut model = self.model(cx);
         model.id = Some("-invalid".into());
         assert!(model.validate().is_err());
-        self.record.model = Some(model);
+        self.thread.record_mut().model = Some(model);
         self.draft(window, cx)
             .update(cx, |draft, cx| draft.set_value("Go", window, cx));
         self.submit(window, cx);
@@ -208,8 +220,7 @@ impl Chat {
 
     /// Blocks until the archive has finished every job queued before this one.
     pub(crate) fn drain(&self) {
-        let archive = self.archive.as_ref().unwrap();
-        let _ = archive.load("/nowhere".into()).recv_blocking();
+        self.thread.drain_saves();
     }
 
     pub(crate) fn receive_partial_reply(
@@ -286,15 +297,15 @@ fn request_buttons_send_the_displayed_decision(cx: &mut TestAppContext) {
         globe_testing::script(&program, &script);
         let worker = Worker::start(project.path().into());
         let (chat, view) = open(cx, Record::new(project.path().into()), &worker);
-        chat.update(view, |chat, _| chat.executable = Some(program));
+        chat.update(view, |chat, _| chat.thread.use_program(program));
         view.simulate_resize(size(px(448.), px(484.)));
         view.simulate_input("test prompt");
         view.simulate_keystrokes("enter");
         wait(&chat, view, |chat| {
-            chat.request_id().is_some() || !chat.busy()
+            chat.thread.request_id().is_some() || !chat.thread.busy()
         });
         assert_eq!(
-            chat.read_with(view, |chat, _| chat.state().label()),
+            chat.read_with(view, |chat, _| chat.thread.state().label()),
             "Waiting"
         );
         let panel = view.debug_bounds("request").unwrap();
@@ -311,7 +322,7 @@ fn request_buttons_send_the_displayed_decision(cx: &mut TestAppContext) {
         } else {
             click(view, button)
         }
-        wait(&chat, view, |chat| chat.agent.is_none());
+        wait(&chat, view, |chat| chat.thread.agent().is_none());
         let sent = fs::read_to_string(project.path().join("received")).unwrap();
         let actual = claude::parse_host_line(&sent).unwrap().command;
         if button == "deny" {
@@ -328,7 +339,7 @@ fn request_buttons_send_the_displayed_decision(cx: &mut TestAppContext) {
         assert!(view.debug_bounds("request").is_none());
         assert!(view.debug_bounds("send").is_some());
         assert_eq!(
-            chat.read_with(view, |chat, _| chat.state().label()),
+            chat.read_with(view, |chat, _| chat.thread.state().label()),
             if button == "stop" { "Stopped" } else { "Done" }
         );
     }
@@ -346,7 +357,7 @@ fn release_over_replacement(
 
     let replace = |view: &mut VisualTestContext, request| {
         chat.update(view, |chat, cx| {
-            let session = &mut chat.record.session;
+            let session = &mut chat.thread.record_mut().session;
             let old = session.requests()[0].clone();
             session.apply(Event::RequestWithdrawn { request: old.id });
             session.apply(Event::RequestOpened {
@@ -359,7 +370,7 @@ fn release_over_replacement(
         view.run_until_parked();
     };
 
-    let recorded = chat.read_with(view, |chat, _| chat.request_id().unwrap());
+    let recorded = chat.read_with(view, |chat, _| chat.thread.request_id().unwrap());
     replace(view, RequestId::new("earlier"));
     let pressed = view.debug_bounds(button).unwrap().center();
     view.simulate_mouse_down(pressed, MouseButton::Left, Modifiers::default());
@@ -396,14 +407,14 @@ fn a_chat_builds_its_draft_when_it_is_first_shown(cx: &mut TestAppContext) {
     chat.read_with(cx, |chat, _| {
         assert!(chat.shown.is_none());
         assert!(chat.untouched());
-        assert!(!chat.checkout.repository);
+        assert!(!chat.thread.repository());
     });
     // The checkout is looked up on show, so it isn't stale by then.
     fs::create_dir(project.path().join(".git")).unwrap();
     let shown = chat.clone();
     let (_, cx) = cx.add_window_view(move |w, cx| Root::new(shown, w, cx));
     cx.run_until_parked();
-    assert!(chat.read_with(cx, |chat, _| chat.checkout.repository));
+    assert!(chat.read_with(cx, |chat, _| chat.thread.repository()));
     let draft = chat.read_with(cx, |chat, _| chat.draft_field().cloned().unwrap());
     cx.update(|w, cx| chat.update(cx, |chat, cx| chat.draft_focus(w, cx).focus(w, cx)));
     cx.simulate_input("unsent words");

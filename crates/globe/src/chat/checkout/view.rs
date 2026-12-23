@@ -38,7 +38,7 @@ fn branch_icon() -> impl IntoElement {
 
 impl Chat {
     pub(in crate::chat) fn checkout_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
-        if !self.checkout.repository {
+        if !self.thread.repository() {
             return None;
         }
         let bar = div()
@@ -59,8 +59,8 @@ impl Chat {
             .truncate()
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(0xe0daee));
-        let can_edit = !self.busy() && !self.archived() && self.rename.is_none();
-        let bar = if let Some(tree) = self.record.worktree() {
+        let can_edit = !self.thread.busy() && !self.thread.archived() && self.rename.is_none();
+        let bar = if let Some(tree) = self.thread.record().worktree() {
             let path = self.working_directory();
             bar.child(title.child(tree.branch.clone()))
                 .child(
@@ -84,9 +84,9 @@ impl Chat {
                             .on_click(cx.listener(|this, _, w, cx| this.open_review(w, cx))),
                     )
                 })
-        } else if self.can_branch() {
+        } else if self.thread.can_branch() {
             bar.child("New worktree")
-                .child(title.child(self.default_branch()))
+                .child(title.child(self.thread.default_branch()))
                 .when(can_edit, |bar| {
                     bar.child(
                         button("git-setup", "Set up…")
@@ -96,7 +96,8 @@ impl Chat {
                 })
         } else {
             let branch = self
-                .record
+                .thread
+                .record()
                 .origin
                 .as_ref()
                 .and_then(|o| o.branch.as_deref());
@@ -106,18 +107,18 @@ impl Chat {
                     |name| format!("Imported from {name}"),
                 ))
         };
-        let step = self.checkout.preparing.as_ref().map(|step| step.label());
+        let step = self.thread.preparing();
         Some(bar.when_some(step, |bar, step| {
             bar.child(div().debug_selector(|| "preparing".into()).child(step))
         }))
     }
 
     pub(in crate::chat) fn setup_view(&self, form: &Setup, cx: &mut Context<Self>) -> Div {
-        let creating = self.checkout.preparing.is_some();
+        let creating = self.thread.preparing().is_some();
         let repo = &form.repo;
         let chat = cx.entity();
         let branches = uniform_list("git-bases", repo.branches.len() + 1, move |range, _, cx| {
-            let Page::Setup(form) = &chat.read(cx).checkout.page else {
+            let Page::Setup(form) = &chat.read(cx).page else {
                 return Vec::new();
             };
             range.map(|i| form.branch_row(i, chat.clone())).collect()
@@ -182,7 +183,7 @@ impl Chat {
                     .text_size(px(13.))
                     .child(note),
             )
-            .when_some(self.error.clone(), |s, err| {
+            .when_some(self.thread.error().map(str::to_owned), |s, err| {
                 s.child(
                     div()
                         .id("setup-error")
@@ -205,7 +206,7 @@ impl Chat {
                             button("git-cancel-setup", "Cancel")
                                 .acts_on(Fixed)
                                 .on_click(cx.listener(|this, _, w, cx| {
-                                    this.error = None;
+                                    this.thread.clear_error();
                                     this.back_to_chat(w, cx)
                                 })),
                         )
@@ -238,7 +239,7 @@ impl Chat {
             .on_key_down(cx.listener(
                 |this, e: &KeyDownEvent, w, cx| match e.keystroke.key.as_str() {
                     "escape" => {
-                        this.error = None;
+                        this.thread.clear_error();
                         this.back_to_chat(w, cx);
                     }
                     "enter" => this.confirm_setup(w, cx),
@@ -289,8 +290,8 @@ impl Setup {
             .acts_on(base)
             .on_click(move |base, _, cx| {
                 chat.update(cx, |this, cx| {
-                    if this.checkout.preparing.is_none()
-                        && let Page::Setup(form) = &mut this.checkout.page
+                    if this.thread.preparing().is_none()
+                        && let Page::Setup(form) = &mut this.page
                     {
                         form.base = base.clone();
                         cx.notify();

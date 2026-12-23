@@ -1,4 +1,4 @@
-use super::{Changed, Chat, Model, ModelPicker, Page, Picker, Provider, permissions, view::button};
+use super::{Chat, Model, ModelPicker, Page, Picker, permissions, view::button};
 use crate::{
     effort::{self, Gauge},
     logo,
@@ -6,78 +6,33 @@ use crate::{
     models::{self, Catalog},
     press::{Fixed, Press, Serial},
 };
-use globe_core::session::ItemContent;
 use gpui::{prelude::*, *};
 
 /// Space between the model and the permissions.
 const GAP: Pixels = px(6.);
 
 impl Chat {
-    /// The saved choice, which may leave the model to the provider. See [`Self::model`].
-    pub(super) fn choice(&self) -> &Model {
-        self.record.model.as_ref().unwrap_or(&self.default_model)
-    }
-
     /// The model the next prompt goes to, as shown beside Send.
     pub(crate) fn model(&self, cx: &App) -> Model {
-        self.resolve(self.choice(), cx)
-    }
-
-    /// A thread that never named a model stays on the one that answered last.
-    fn resolve(&self, choice: &Model, cx: &App) -> Model {
-        let catalog = cx.global::<Catalog>();
-        if choice.id.is_none()
-            && let Some(last) = self.record.sources.values().next_back()
-            && last.model.same_provider(choice)
-            && let Some(model) = catalog.running(choice, &last.resolved)
-        {
-            return model;
-        }
-        catalog.settle(choice)
-    }
-
-    /// The effort the next prompt runs at, as shown beside its model.
-    pub(super) fn level(&self, cx: &App) -> Option<String> {
-        cx.global::<Catalog>()
-            .level(&self.model(cx), self.record.effort.as_deref())
-    }
-
-    pub(super) fn active_choice(&self) -> &Model {
-        self.agent
-            .as_ref()
-            .map_or_else(|| self.choice(), |a| &a.model)
-    }
-
-    pub(super) fn active_provider(&self) -> Provider {
-        self.active_choice().provider
+        self.thread.model(cx.global::<Catalog>())
     }
 
     pub fn set_space_default(&mut self, default: Model, cx: &mut Context<Self>) {
-        if self.default_model != default {
-            self.default_model = default;
+        if self.thread.set_default(default) {
             self.picker = None;
             cx.notify();
         }
     }
 
-    pub(super) fn missing_provider(&mut self, cx: &mut Context<Self>) {
-        self.error = Some(format!(
-            "{} is missing. Open Settings → AI subscriptions to install it.",
-            self.choice().provider.name()
-        ));
-        cx.emit(Changed);
-        cx.notify();
-    }
-
     fn open_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.archived()
-            || self.checkout.preparing.is_some()
-            || !matches!(self.checkout.page, Page::Chat)
+        if self.thread.archived()
+            || self.thread.preparing().is_some()
+            || !matches!(self.page, Page::Chat)
         {
             return;
         }
         let model = self.model(cx);
-        let effort = self.record.effort.clone();
+        let effort = self.thread.record().effort.clone();
         let picker = cx.new(|cx| ModelPicker::new(model, window, cx).with_effort(effort));
         cx.subscribe_in(&picker, window, |this, source, pick: &Picked, w, cx| {
             if !matches!(&this.picker, Some(Picker::Model(open)) if open == source) {
@@ -85,13 +40,9 @@ impl Chat {
             }
             match pick {
                 Picked::Model(model) => {
-                    let old = this.model(cx);
-                    this.record.model = Some(model.clone());
-                    if *model != old {
-                        this.queue.paused = true;
-                    }
+                    this.thread.set_model(cx.global::<Catalog>(), model.clone())
                 }
-                Picked::Effort(level) => this.record.effort = Some(level.clone()),
+                Picked::Effort(level) => this.thread.set_effort(level.clone()),
                 Picked::Done => {
                     this.picker = None;
                     this.focus(w, cx);
@@ -99,10 +50,7 @@ impl Chat {
                     return;
                 }
             }
-            this.error = None;
-            this.save(cx);
-            cx.emit(Changed);
-            cx.notify();
+            this.follow_quiet(cx);
         })
         .detach();
         self.picker = Some(Picker::Model(picker));
@@ -121,10 +69,12 @@ impl Chat {
     pub(super) fn selector(&self, cx: &mut Context<Self>) -> ContainerQuery {
         let model = self.model(cx);
         let mut title = models::name(&model, cx);
-        if self.busy() && self.resolve(self.active_choice(), cx) != model {
+        let catalog = cx.global::<Catalog>();
+        if self.thread.busy() && self.thread.resolve(catalog, self.thread.active_choice()) != model
+        {
             title = format!("Next · {title}");
         }
-        let gauge = Gauge::read(&model, self.record.effort.as_deref(), cx)
+        let gauge = Gauge::read(&model, self.thread.record().effort.as_deref(), cx)
             .ok()
             .filter(|gauge| gauge.level.is_some());
         let level = gauge.as_ref().and_then(|gauge| gauge.level.clone());
@@ -133,7 +83,7 @@ impl Chat {
             _ => None,
         };
         let permissions = self.permissions_button(cx);
-        let enabled = self.checkout.preparing.is_none();
+        let enabled = self.thread.preparing().is_none();
         let chat = cx.entity();
         container_query(move |room, window, cx| {
             let label = match &level {
@@ -216,32 +166,9 @@ impl Chat {
     }
 
     fn handoff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((&index, source)) = self.record.sources.last_key_value() else {
+        let Some(mut context) = self.thread.handoff() else {
             return;
         };
-        if self.busy() || (source.session.is_some() && source.model.same_provider(self.choice())) {
-            return;
-        }
-        let Some(last) = self.record.session.turns().get(index) else {
-            return;
-        };
-        let mut context = String::from("Context from the previous conversation:\n");
-        if let Some(prompt) = &last.prompt {
-            context.push_str("Request: ");
-            context.push_str(prompt);
-            context.push('\n');
-        }
-        for item in &last.items {
-            if let ItemContent::Text(reply) = &item.content {
-                context.push_str(reply);
-                context.push('\n');
-            }
-        }
-        if context.len() > 8192 {
-            context.truncate(context.floor_char_boundary(8192));
-            context.push_str("… [truncated]\n");
-        }
-        context.push('\n');
         let field = self.draft(window, cx);
         let draft = field.read(cx).value();
         if !draft.starts_with(&context) {
@@ -253,12 +180,14 @@ impl Chat {
     }
 
     pub(super) fn handoff_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let (&index, last) = self.record.sources.last_key_value()?;
-        if self.busy() {
+        let record = self.thread.record();
+        let (&index, last) = record.sources.last_key_value()?;
+        if self.thread.busy() {
             return None;
         }
-        if last.session.is_some() && last.model.same_provider(self.choice()) {
-            let origin = self.record.origin.as_ref()?;
+        let choice = self.thread.choice();
+        if last.session.is_some() && last.model.same_provider(choice) {
+            let origin = record.origin.as_ref()?;
             if index >= origin.turns {
                 return None;
             }
@@ -278,20 +207,11 @@ impl Chat {
                         button("fresh-session", "Start fresh")
                             .acts_on(Serial(index))
                             .on_click(cx.listener(|this, &Serial(index), w, cx| {
-                                if this.busy()
-                                    || this.record.sources.last_key_value().map(|(i, _)| *i)
-                                        != Some(index)
-                                {
-                                    return;
+                                if this.thread.start_fresh(index).is_ok() {
+                                    this.follow_quiet(cx);
+                                    this.focus(w, cx);
+                                    cx.notify();
                                 }
-                                if let Some(source) = this.record.sources.get_mut(&index) {
-                                    source.session = None;
-                                }
-                                this.agent = None;
-                                this.error = None;
-                                this.save(cx);
-                                this.focus(w, cx);
-                                cx.notify();
                             })),
                     ),
             );
@@ -309,7 +229,7 @@ impl Chat {
                     div()
                         .min_w_0()
                         .flex_1()
-                        .child(format!("Fresh {} session", self.choice().provider.name())),
+                        .child(format!("Fresh {} session", choice.provider.name())),
                 )
                 .child(
                     button("handoff", "Insert last exchange")

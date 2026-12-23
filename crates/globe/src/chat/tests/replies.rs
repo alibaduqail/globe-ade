@@ -88,10 +88,10 @@ impl Run {
         let mut record = Record::new(dir.path().into());
         record.model = Some(model);
         let (chat, w) = open(cx, record, &worker);
-        chat.update(w, |c, _| c.executable = Some(agent(dir.path())));
+        chat.update(w, |c, _| c.thread.use_program(agent(dir.path())));
         w.simulate_input("first");
         click(w, "send");
-        wait(&chat, w, |c| c.can_queue() || !c.busy());
+        wait(&chat, w, |c| c.thread.can_queue() || !c.thread.busy());
         let run = Self {
             dir,
             _worker: worker,
@@ -105,7 +105,9 @@ impl Run {
 
     fn ask(&self, chat: &Entity<Chat>, w: &mut VisualTestContext) {
         self.pass("ask");
-        wait(chat, w, |c| c.request_id().is_some() || !c.busy());
+        wait(chat, w, |c| {
+            c.thread.request_id().is_some() || !c.thread.busy()
+        });
         assert!(w.debug_bounds("request").is_some());
     }
 
@@ -175,7 +177,7 @@ fn typing_over_a_request_declines_it_with_that_text(cx: &mut TestAppContext) {
         let idle = placeholder(&chat, w);
         run.ask(&chat, w);
         assert_ne!(placeholder(&chat, w), idle);
-        let request = chat.read_with(w, |c, _| c.request_id().unwrap());
+        let request = chat.read_with(w, |c, _| c.thread.request_id().unwrap());
         let label = w.debug_bounds("deny").unwrap().size.width;
         w.simulate_input("Use hello.md");
         w.simulate_keystrokes("shift-enter");
@@ -186,7 +188,8 @@ fn typing_over_a_request_declines_it_with_that_text(cx: &mut TestAppContext) {
             click(w, button);
             // Enter would send the same answer, so check the click first.
             assert!(
-                chat.read_with(w, |c, _| c.pending.is_some() || c.request_id().is_none()),
+                chat.read_with(w, |c, _| c.thread.pending().is_some()
+                    || c.thread.request_id().is_none()),
                 "{button} did nothing"
             );
             w.simulate_keystrokes("enter");
@@ -194,12 +197,12 @@ fn typing_over_a_request_declines_it_with_that_text(cx: &mut TestAppContext) {
             w.simulate_keystrokes("enter enter");
         }
         assert!(w.debug_bounds("queue-bar").is_none());
-        wait(&chat, w, |c| c.request_id().is_none());
+        wait(&chat, w, |c| c.thread.request_id().is_none());
         assert_eq!(draft(&chat, w), "");
         assert_eq!(placeholder(&chat, w), idle);
         w.simulate_keystrokes("enter");
         run.pass("finish");
-        wait(&chat, w, |c| !c.busy());
+        wait(&chat, w, |c| !c.thread.busy());
         assert_eq!(run.lines().len(), 2);
         assert_eq!(run.denial(1), (request, format!("{REPLY}\ninstead")));
         assert!(w.debug_bounds("queue-bar").is_none());
@@ -224,12 +227,15 @@ fn a_followup_begun_elsewhere_never_answers_the_request(cx: &mut TestAppContext)
     click(w, "queue");
     assert!(w.debug_bounds("queue-bar").is_some());
     assert_eq!(draft(&chat, w), "");
-    assert_eq!(chat.read_with(w, |c, _| c.state().label()), "Waiting");
+    assert_eq!(
+        chat.read_with(w, |c, _| c.thread.state().label()),
+        "Waiting"
+    );
     assert_eq!(run.lines().len(), 1);
     w.simulate_input("Use hello.md");
     w.simulate_keystrokes("enter");
     run.pass("finish");
-    wait(&chat, w, |c| !c.busy() || run.lines().len() == 3);
+    wait(&chat, w, |c| !c.thread.busy() || run.lines().len() == 3);
     assert_eq!(run.denial(1).1, REPLY);
     assert_eq!(run.prompt(2), "Then run the tests");
     chat.update(w, |c, _| c.shutdown());
@@ -246,7 +252,7 @@ fn erasing_a_followup_makes_the_next_text_a_reply(cx: &mut TestAppContext) {
     w.simulate_input("Use hello.md");
     w.simulate_keystrokes("enter");
     run.pass("finish");
-    wait(&chat, w, |c| !c.busy());
+    wait(&chat, w, |c| !c.thread.busy());
     assert_eq!(run.lines().len(), 2);
     assert_eq!(run.denial(1).1, REPLY);
     chat.update(w, |c, _| c.shutdown());
@@ -261,7 +267,7 @@ fn deny_leaves_an_unrelated_draft_alone(cx: &mut TestAppContext) {
     run.ask(&chat, w);
     click(w, "deny");
     run.pass("finish");
-    wait(&chat, w, |c| !c.busy());
+    wait(&chat, w, |c| !c.thread.busy());
     assert_eq!(run.lines().len(), 2);
     assert_eq!(run.denial(1).1, PLAIN);
     assert_eq!(draft(&chat, w), "Then run the tests");
@@ -274,7 +280,7 @@ fn a_reply_to_a_withdrawn_request_survives_without_answering_the_next(cx: &mut T
         claude_agent(dir, PERMISSION, true)
     });
     run.ask(&chat, w);
-    let first = chat.read_with(w, |c, _| c.request_id().unwrap());
+    let first = chat.read_with(w, |c, _| c.thread.request_id().unwrap());
     w.simulate_input("Use hello.md");
     // The first request is gone, but the window has not heard yet.
     run.pass("withdraw");
@@ -283,16 +289,19 @@ fn a_reply_to_a_withdrawn_request_survives_without_answering_the_next(cx: &mut T
     }
     w.simulate_keystrokes("enter");
     wait(&chat, w, |c| {
-        c.state().label() == "Waiting" && c.request_id().as_ref() != Some(&first)
+        c.thread.state().label() == "Waiting" && c.thread.request_id().as_ref() != Some(&first)
     });
     assert_eq!(run.lines().len(), 1);
     assert_eq!(draft(&chat, w), "Use hello.md");
     w.simulate_keystrokes("enter");
-    assert_eq!(chat.read_with(w, |c, _| c.state().label()), "Waiting");
+    assert_eq!(
+        chat.read_with(w, |c, _| c.thread.state().label()),
+        "Waiting"
+    );
     assert!(w.debug_bounds("queue-bar").is_some());
     click(w, "deny");
     run.pass("finish");
-    wait(&chat, w, |c| !c.busy() || run.lines().len() == 3);
+    wait(&chat, w, |c| !c.thread.busy() || run.lines().len() == 3);
     assert_eq!(run.denial(1), (RequestId::new("replacement"), PLAIN.into()));
     assert_eq!(run.prompt(2), "Use hello.md");
     chat.update(w, |c, _| c.shutdown());
@@ -333,9 +342,9 @@ echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"u",
     w.simulate_keystrokes("enter enter");
     assert_eq!(draft(&chat, w), "");
     assert!(w.debug_bounds("queue-bar").is_some());
-    wait(&chat, w, |c| c.request_id().is_none());
+    wait(&chat, w, |c| c.thread.request_id().is_none());
     run.pass("finish");
-    wait(&chat, w, |c| !c.busy());
+    wait(&chat, w, |c| !c.thread.busy());
     let sent: Vec<Value> = run
         .lines()
         .iter()

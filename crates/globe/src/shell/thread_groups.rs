@@ -1,7 +1,7 @@
 //! A group stores IDs in pane order. Sidebar rows and panes share the same chat entities.
 use super::{Page, Shell, Space, pane::reusable, sidebar::SpaceTip, status::Mark};
 use crate::{
-    chat::{Chat, State},
+    chat::{self, Chat, State},
     press::Press,
     work::{self, Part},
 };
@@ -500,7 +500,7 @@ impl Shell {
             .cursor_pointer()
             .hover(|s| s.bg(rgba(0xffffff19)))
             .when(chat.drafted, |s| {
-                let ink = rgb(State::Draft.color());
+                let ink = rgb(chat::color(State::Draft));
                 s.relative().bg(ink.opacity(0.16)).child(
                     div()
                         .debug_selector(move || format!("draft-line-{i}"))

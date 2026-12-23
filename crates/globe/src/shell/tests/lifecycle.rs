@@ -227,7 +227,7 @@ fn a_draft_leads_the_list_with_a_highlight_until_it_is_cleared(cx: &mut TestAppC
     let row = w.debug_bounds("thread-0").unwrap();
     let line = w.debug_bounds("draft-line-0").unwrap();
     assert_eq!(line.bottom(), row.bottom());
-    let orange = rgb(State::Draft.color());
+    let orange = rgb(crate::chat::color(State::Draft));
     let painted = w.update(|window, _| {
         let line = line.scale(window.scale_factor());
         window

@@ -1,0 +1,120 @@
+//! Which model and effort the next prompt goes to.
+use super::{Refusal, Thread};
+use crate::{
+    accounts::Provider,
+    models::{Catalog, Model},
+};
+use globe_core::session::ItemContent;
+
+impl Thread {
+    /// The saved choice, which may leave the model to the provider. See [`Self::model`].
+    pub fn choice(&self) -> &Model {
+        self.record.model.as_ref().unwrap_or(&self.default_model)
+    }
+
+    /// The model the next prompt goes to.
+    pub fn model(&self, catalog: &Catalog) -> Model {
+        self.resolve(catalog, self.choice())
+    }
+
+    /// A thread that never named a model stays on the one that answered last.
+    pub fn resolve(&self, catalog: &Catalog, choice: &Model) -> Model {
+        if choice.id.is_none()
+            && let Some(last) = self.record.sources.values().next_back()
+            && last.model.same_provider(choice)
+            && let Some(model) = catalog.running(choice, &last.resolved)
+        {
+            return model;
+        }
+        catalog.settle(choice)
+    }
+
+    /// The effort the next prompt runs at.
+    pub fn level(&self, catalog: &Catalog) -> Option<String> {
+        catalog.level(&self.model(catalog), self.record.effort.as_deref())
+    }
+
+    /// The model of the running agent, or else the one chosen.
+    pub fn active_choice(&self) -> &Model {
+        self.agent
+            .as_ref()
+            .map_or_else(|| self.choice(), |a| &a.model)
+    }
+
+    pub fn active_provider(&self) -> Provider {
+        self.active_choice().provider
+    }
+
+    /// The space's default model. Returns whether it is a new one.
+    pub fn set_default(&mut self, default: Model) -> bool {
+        let new = self.default_model != default;
+        if new {
+            self.default_model = default;
+        }
+        new
+    }
+
+    pub fn set_model(&mut self, catalog: &Catalog, model: Model) {
+        let old = self.model(catalog);
+        self.record.model = Some(model.clone());
+        if model != old {
+            self.queue.paused = true;
+        }
+        self.selected();
+    }
+
+    pub fn set_effort(&mut self, level: String) {
+        self.record.effort = Some(level);
+        self.selected();
+    }
+
+    fn selected(&mut self) {
+        self.error = None;
+        self.save();
+        self.changed();
+    }
+
+    /// Forgets the provider session of the turn at `index`, if it is still the last one.
+    pub fn start_fresh(&mut self, index: usize) -> Result<(), Refusal> {
+        if self.busy() {
+            return Err(Refusal::Busy);
+        }
+        if self.record.sources.last_key_value().map(|(i, _)| *i) != Some(index) {
+            return Err(Refusal::Outdated);
+        }
+        if let Some(source) = self.record.sources.get_mut(&index) {
+            source.session = None;
+        }
+        self.agent = None;
+        self.error = None;
+        self.save();
+        Ok(())
+    }
+
+    /// The last exchange, as text for a session that will not have heard it.
+    pub fn handoff(&self) -> Option<String> {
+        let (&index, source) = self.record.sources.last_key_value()?;
+        if self.busy() || (source.session.is_some() && source.model.same_provider(self.choice())) {
+            return None;
+        }
+        let last = self.record.session.turns().get(index)?;
+        let mut context = String::from("Context from the previous conversation:\n");
+        if let Some(prompt) = &last.prompt {
+            context.push_str("Request: ");
+            context.push_str(prompt);
+            context.push('\n');
+        }
+        for item in &last.items {
+            if let ItemContent::Text(reply) = &item.content {
+                context.push_str(reply);
+                context.push('\n');
+            }
+        }
+        if context.len() > 8192 {
+            context.truncate(context.floor_char_boundary(8192));
+            context.push_str("… [truncated]\n");
+        }
+        context.push('\n');
+        Some(context)
+    }
+}

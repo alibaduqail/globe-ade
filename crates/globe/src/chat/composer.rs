@@ -35,11 +35,11 @@ fn round(id: &'static str, name: &'static str, size: Pixels) -> Stateful<Div> {
 
 impl Chat {
     pub(super) fn composer_row(&self, cx: &mut Context<Self>) -> Div {
-        let busy = self.busy();
+        let busy = self.thread.busy();
         let typed = !self.draft_value(cx).trim().is_empty();
         let (id, name) = if self.replying_to(cx).is_some() {
             ("reply", self.decline_name())
-        } else if typed && self.can_queue() {
+        } else if typed && self.thread.can_queue() {
             ("queue", "Queue")
         } else {
             ("send", "Send")
@@ -86,7 +86,7 @@ impl Chat {
     /// Stop acts on one reply. This count stays the same from the moment its
     /// prompt is sent until it ends, and the next reply has another.
     fn finished_turns(&self) -> Serial {
-        let turns = self.record.session.turns();
+        let turns = self.thread.record().session.turns();
         let finished = |turn: &&Arc<Turn>| matches!(turn.state, TurnState::Finished(_));
         Serial(turns.iter().filter(finished).count())
     }
@@ -94,13 +94,14 @@ impl Chat {
     /// `small` leaves room for the button that queues a draft or sends a reply.
     fn stop_button(&self, small: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let accent = cx.global::<Accent>().0;
-        let waiting = self.record.session.status() == Status::WaitingOnUser;
-        let moving = !self.stopping && !waiting && !reduce_motion(cx);
+        let waiting = self.thread.record().session.status() == Status::WaitingOnUser;
+        let stopping = self.thread.stopping();
+        let moving = !stopping && !waiting && !reduce_motion(cx);
         let square = if small { px(8.) } else { px(10.) };
-        let name = if self.stopping { "Stopping" } else { "Stop" };
+        let name = if stopping { "Stopping" } else { "Stop" };
         round("stop", name, if small { px(26.) } else { px(32.) })
             .bg(rgba(0xffffff14))
-            .when(!small && !self.stopping, |button| {
+            .when(!small && !stopping, |button| {
                 let moon = svg().data(MOON).absolute().size(px(46.)).text_color(accent);
                 button.child(
                     div()
@@ -133,9 +134,9 @@ impl Chat {
                     .size(square)
                     .rounded(px(2.5))
                     .bg(rgb(0xf0edf7))
-                    .when(self.stopping, |square| square.opacity(0.4)),
+                    .when(stopping, |square| square.opacity(0.4)),
             )
-            .when(!self.stopping, |button| {
+            .when(!stopping, |button| {
                 button
                     .cursor_pointer()
                     .hover(|button| button.bg(rgba(0xffffff26)))

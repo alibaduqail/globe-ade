@@ -13,5 +13,5 @@ disallowed-methods = [
     { path = "gpui::StatefulInteractiveElement::on_click", reason = "a click could land on whatever replaced the pressed item. Import `crate::press::Press` and call `.acts_on(…)` before `.on_click(…)`" },
     { path = "gpui_component::button::Button::on_click", reason = "a click could land on whatever replaced the pressed item. Use `button` from `crate::press`, and name what the click acts on" },
     # globe-core cannot see itself under this name.
-    { path = "globe_core::git::checkout_root", allow-invalid = true, reason = "it reads the disk for every parent folder, which stalls the window. Read `Checkout::repository`, or call it in `cx.background_spawn`" },
+    { path = "globe_core::git::checkout_root", allow-invalid = true, reason = "it reads the disk for every parent folder, which stalls the window. Read `Thread::repository`, or call it in `cx.background_spawn`" },
 ]

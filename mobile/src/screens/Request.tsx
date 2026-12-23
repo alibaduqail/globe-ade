@@ -105,7 +105,7 @@ export function RequestCard({
         </View>
         {request.kind === 'permission' ? (
           <>
-            {/* The input comes first: it is what gets allowed, and a short screen shows the top. */}
+            {/* The input before its description: the input is what gets allowed. */}
             <View style={styles.input}>
               {fields.map((field, i) => (
                 <View key={i}>

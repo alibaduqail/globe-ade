@@ -8,6 +8,7 @@ use crate::{
     logo,
     models::Catalog,
     motion::reduce_motion,
+    work::{self, Part},
 };
 use chunks::{Body, Rows};
 use drift::{Drift, Drifting, Frame, OVERSCAN, Page};
@@ -426,6 +427,7 @@ impl Live {
     }
 
     fn row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        work::drew(Part::MessageRow);
         let section_ix = self.sections.partition_point(|s| s.start <= index) - 1;
         let section = &self.sections[section_ix];
         let part = index - section.start;

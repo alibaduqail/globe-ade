@@ -173,15 +173,18 @@ impl Space {
         self.threads = kept;
     }
 
-    /// Settles the threads nobody uses. The one on screen and the ones the user
-    /// grouped stay where they are.
-    fn settle_idle(&self, cx: &mut App) {
+    /// Settles the threads nobody uses, and returns whether any row moved. The
+    /// one on screen and the ones the user grouped stay where they are.
+    #[must_use = "redraw if the space is on screen"]
+    fn settle_idle(&self, cx: &mut App) -> bool {
         let now = millis(SystemTime::now());
+        let mut moved = false;
         for (i, thread) in self.threads.iter().enumerate() {
             if i != self.selected && !self.grouped(thread.read(cx)) {
-                thread.update(cx, |chat, cx| chat.settle_if_idle(now, cx));
+                moved |= thread.update(cx, |chat, cx| chat.settle_if_idle(now, cx));
             }
         }
+        moved
     }
 }
 
@@ -229,9 +232,9 @@ impl Shell {
         .detach();
         // A streaming reply notifies the chat all the time. The sidebar only
         // draws again for what it shows.
-        let mut shown = None;
+        let mut shown = chat.read(cx).summary();
         cx.observe(&chat, move |_, chat, cx| {
-            let summary = Some(chat.read(cx).summary());
+            let summary = chat.read(cx).summary();
             if shown != summary {
                 shown = summary;
                 cx.notify();
@@ -366,7 +369,7 @@ impl Shell {
             space.threads.extend(chats);
             space.restore_groups(cx);
         }
-        self.spaces[i].settle_idle(cx);
+        let _ = self.spaces[i].settle_idle(cx);
         if redraw {
             cx.notify();
         }
@@ -385,7 +388,8 @@ impl Shell {
         space.restore_latest = false;
         space.selected = index;
         space.drop_vacant(cx);
-        space.settle_idle(cx);
+        // `show` redraws below.
+        let _ = space.settle_idle(cx);
         space.reveal_selected(cx);
         let id = space.threads[space.selected].read(cx).id().to_owned();
         space.project.last_thread = Some(id);
@@ -448,8 +452,10 @@ impl Shell {
             loop {
                 cx.background_executor().timer(IDLE_CHECK).await;
                 let settled = this.update(cx, |shell, cx| {
-                    for space in &shell.spaces {
-                        space.settle_idle(cx);
+                    for (i, space) in shell.spaces.iter().enumerate() {
+                        if space.settle_idle(cx) && i == shell.active {
+                            cx.notify();
+                        }
                     }
                 });
                 if settled.is_err() {

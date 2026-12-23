@@ -29,6 +29,7 @@ mod spaces;
 mod split;
 mod terminal;
 mod theme;
+mod work;
 
 use gpui::{prelude::*, *};
 use shell::{Shell, Startup};

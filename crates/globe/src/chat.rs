@@ -907,22 +907,23 @@ impl Chat {
 
     /// Settles a chat that nobody has used for a week, or a new one that has
     /// a worktree and no text. This skips the save, because the next launch
-    /// reaches the same answer.
-    pub fn settle_if_idle(&mut self, now_ms: u64, cx: &mut Context<Self>) {
+    /// reaches the same answer. Returns whether it did, because only the shell
+    /// knows if the thread's row is on screen.
+    pub fn settle_if_idle(&mut self, now_ms: u64, cx: &App) -> bool {
         let composing = self
             .draft_field()
             .is_some_and(|draft| !draft.read(cx).value().trim().is_empty());
-        if self.open()
+        let idle = self.open()
             && (self.record.bare() || self.record.idle(now_ms))
             && !self.busy()
             && !self.unread
             && !composing
             && self.queue.is_empty()
-            && !self.tools.in_use()
-        {
+            && !self.tools.in_use();
+        if idle {
             self.settle();
-            cx.notify();
         }
+        idle
     }
 
     fn settle(&mut self) {

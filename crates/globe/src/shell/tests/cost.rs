@@ -1,8 +1,15 @@
 //! What a change may cost. These tests count work instead of timing it, so a
 //! busy machine can't fail them and a slow change can't pass them.
-use super::{click, setup};
-use crate::{history::Record, live::Live, shell::Shell};
-use gpui::{Entity, TestAppContext, VisualTestContext, px, size};
+use super::{add_project, click, finish_slide, setup};
+use crate::{
+    history::Record,
+    live::Live,
+    models::Catalog,
+    shell::Shell,
+    work::{Part, count},
+};
+use globe_core::session::{BlockId, BlockKind, Command, Event};
+use gpui::{BorrowAppContext, Entity, TestAppContext, VisualTestContext, px, size};
 use gpui_component::input::TextareaState;
 use std::{cell::Cell, rc::Rc};
 
@@ -43,6 +50,11 @@ fn list(shell: &Entity<Shell>, cx: &mut VisualTestContext, records: Vec<Record>)
     cx.run_until_parked();
 }
 
+fn redraw(cx: &mut VisualTestContext) {
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+}
+
 #[gpui::test]
 fn a_saved_thread_builds_no_views_until_it_is_opened(cx: &mut TestAppContext) {
     let (shell, cx) = open(cx);
@@ -66,4 +78,90 @@ fn a_saved_thread_builds_no_views_until_it_is_opened(cx: &mut TestAppContext) {
     click(cx, "settled");
     click(cx, "thread-1");
     assert_eq!(built.each_ref().map(|n| n.get()), [2, 2]);
+}
+
+#[gpui::test]
+fn threads_that_load_off_screen_draw_nothing(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx);
+    add_project(cx);
+    finish_slide(cx);
+    let saved = records(&shell, cx, 20, 1);
+    assert_eq!(count(Part::Window, || list(&shell, cx, saved)), 0);
+    // They are old enough to settle while they load, which moves their rows.
+    let settled = shell.read_with(cx, |s, cx| {
+        let threads = s.spaces[0].threads.iter();
+        threads.filter(|t| t.read(cx).settled()).count()
+    });
+    assert_eq!(settled, 19);
+}
+
+#[gpui::test]
+fn a_new_model_list_redraws_only_where_models_are_named(cx: &mut TestAppContext) {
+    let (_, cx) = open(cx);
+    let publish = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| cx.update_global(|_: &mut Catalog, _| ()));
+        cx.run_until_parked();
+    };
+    assert_eq!(count(Part::Sidebar, || publish(cx)), 0);
+    click(cx, "settings");
+    assert!(count(Part::Window, || publish(cx)) > 0);
+}
+
+#[gpui::test]
+fn a_streamed_reply_leaves_the_sidebar_alone(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx);
+    let chat = shell.read_with(cx, |s, _| s.spaces[0].threads[0].clone());
+    let feed = |cx: &mut VisualTestContext, events: Vec<Event>| {
+        cx.update(|window, cx| chat.update(cx, |chat, cx| chat.feed(events, window, cx)));
+        cx.run_until_parked();
+    };
+    let block: BlockId = serde_json::from_str("1").unwrap();
+    let words = || Event::BlockDelta {
+        block,
+        text: "more words ".into(),
+    };
+    let kind = BlockKind::Text;
+    let start = Event::BlockStarted { block, kind };
+    feed(
+        cx,
+        vec![Event::Sent(Command::Prompt("Go".into())), start, words()],
+    );
+    let mut windows = 0;
+    let sidebar = count(Part::Sidebar, || {
+        windows = count(Part::Window, || {
+            (0..10).for_each(|_| feed(cx, vec![words()]))
+        });
+    });
+    assert!(windows > 0, "the reply grew on screen");
+    assert_eq!(sidebar, 0);
+}
+
+#[gpui::test]
+fn lists_build_the_rows_in_view_however_long_they_are(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx);
+    let saved = records(&shell, cx, 60, 40);
+    // All of them settle but the one on screen. The folded section holds the rest.
+    list(&shell, cx, saved);
+    click(cx, "settled");
+    redraw(cx);
+    let threads = count(Part::ThreadRow, || redraw(cx));
+    let messages = count(Part::MessageRow, || redraw(cx));
+    assert!((5..60).contains(&threads), "{threads} thread rows");
+    assert!((5..60).contains(&messages), "{messages} message rows");
+
+    let more = records(&shell, cx, 600, 1);
+    list(&shell, cx, more);
+    let mut long = records(&shell, cx, 1, 2_000);
+    long[0].updated_ms = u64::MAX;
+    list(&shell, cx, long);
+    let reopened = count(Part::MessageRow, || click(cx, "thread-660"));
+    let turns = shell.read_with(cx, |s, cx| {
+        let space = &s.spaces[0];
+        space.threads[space.selected].read(cx).turns().len()
+    });
+    assert_eq!(turns, 2_000);
+    assert!(reopened < 60, "{reopened} rows to open a long thread");
+    // The list may start and end inside a row, so one more can be in view.
+    assert!(count(Part::ThreadRow, || redraw(cx)) <= threads + 1);
+    assert!(count(Part::MessageRow, || redraw(cx)) <= messages + 1);
 }

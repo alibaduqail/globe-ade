@@ -1,6 +1,9 @@
 //! A group stores IDs in pane order. Sidebar rows and panes share the same chat entities.
 use super::{Page, Shell, Space, pane::reusable, sidebar::SpaceTip, status::Mark};
-use crate::chat::{Chat, State};
+use crate::{
+    chat::{Chat, State},
+    work::{self, Part},
+};
 use gpui::{prelude::*, *};
 use std::collections::HashSet;
 
@@ -468,6 +471,7 @@ impl Shell {
         grouped: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        work::drew(Part::ThreadRow);
         let space = &self.spaces[index];
         let thread = &space.threads[i];
         let id = thread.entity_id();

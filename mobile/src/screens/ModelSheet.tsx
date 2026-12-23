@@ -70,6 +70,8 @@ export function ModelSheet({
                     key={`${model.model.backend}/${model.model.id}`}
                     accessibilityRole="radio"
                     accessibilityState={{ checked: on }}
+                    // Without this VoiceOver reads the drawn check mark aloud.
+                    accessibilityLabel={visible(model.older ? `${model.name}, Older` : model.name)}
                     onPress={() => change(withModel(groups, settings, model.model))}
                     style={[styles.model, on && styles.on]}
                   >

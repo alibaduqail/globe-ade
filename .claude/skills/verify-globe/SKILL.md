@@ -5,7 +5,7 @@ description: Drive the globe desktop app (a native macOS GPUI app) to prove a ch
 
 # Verify globe
 
-globe is a native macOS app drawn with GPUI. It has no browser, no dev server and no debug port. There are two ways to drive it. Use both for anything visible.
+globe is a native macOS app drawn with GPUI. It has no browser, no dev server and no debug port. There are three ways to drive it. Use the first and one of the others for anything visible.
 
 ## Launch
 
@@ -40,7 +40,15 @@ cargo test
 - Selectors in use are listed in `features/`.
 - In a test module, import names one by one. `use super::*` or `use gpui::*` pulls in `gpui::test` and the build fails with "recursion limit reached while expanding `#[test]`".
 
-### 2. The real window
+### 2. Pictures drawn off screen
+
+```sh
+scripts/film.sh .verify/globe/film 200,1200,2900,3400
+```
+
+This plays a scripted turn through a real chat view with the real fonts and renderer, and saves a picture for each time in milliseconds. No window opens. It draws one scene, which `crates/globe/src/live/film.rs` describes. `FILM_GRAIN`, `FILM_THEME`, `FILM_WIDTH`, `FILM_HEIGHT` and `FILM_STILL=true` change it, and `FILM_TEXT` takes the reply from a Markdown file. macOS only.
+
+### 3. The real window
 
 ```sh
 scripts/screenshot.sh "$PWD/.verify/globe/<name>.png"
@@ -56,6 +64,7 @@ This builds the app, starts it, saves a picture of its window and quits the copy
 
 - Save screenshots under `.verify/globe/`. That folder is ignored by git and survives cleanup.
 - A passing headless test proves layout and state. It does not prove what was drawn. The headless text system once drew no glyphs at all while every test passed.
+- A picture from `scripts/film.sh` proves what the chat view draws. It does not prove that the app shows it, or how the motion feels.
 - A screenshot proves what was drawn at one moment. It does not prove behavior.
 - For frame-rate claims, check that the window was visible and focused for the whole run. A covered window stops drawing and the numbers mean nothing.
 
@@ -66,4 +75,5 @@ This builds the app, starts it, saves a picture of its window and quits the copy
 ## Helpers
 
 - `scripts/screenshot.sh <out.png>` is described above.
+- `scripts/film.sh <out-dir> [ms,ms,…]` is described above.
 - `scripts/window-id.swift <pid>` prints the id of that process's window, waiting up to ten seconds. The screenshot script calls it.

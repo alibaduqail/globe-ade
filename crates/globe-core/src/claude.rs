@@ -255,6 +255,12 @@ impl Decoder {
     }
 }
 
+/// The files that a call's input names.
+pub(crate) fn files(input: &Value) -> impl Iterator<Item = &str> {
+    let names = ["file_path", "notebook_path"].into_iter();
+    names.filter_map(|name| input[name].as_str())
+}
+
 const INTERRUPTION_NOTES: [&str; 2] = [
     "[Request interrupted by user]",
     "[Request interrupted by user for tool use]",

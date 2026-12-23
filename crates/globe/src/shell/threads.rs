@@ -191,12 +191,13 @@ impl Shell {
         record: Record,
         default: &crate::models::Model,
         environment: Entity<crate::environment::Environment>,
+        graph: Entity<crate::graph::Graph>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<Chat> {
         let archive = self.worker.as_ref().map(|w| w.archive.clone());
-        let chat =
-            cx.new(|cx| Chat::with_default(record, archive, default.clone(), environment, cx));
+        let chat = cx
+            .new(|cx| Chat::with_default(record, archive, default.clone(), environment, graph, cx));
         let id = chat.entity_id();
         let focus = chat.read(cx).pane_focus.clone();
         cx.on_focus_in(&focus, window, move |shell, _, cx| {
@@ -342,7 +343,8 @@ impl Shell {
             .into_iter()
             .map(|record| {
                 let environment = self.spaces[i].environment.clone();
-                self.chat(record, default, environment, window, cx)
+                let graph = self.spaces[i].graph.clone();
+                self.chat(record, default, environment, graph, window, cx)
             })
             .collect::<Vec<_>>();
         // The switcher shows what is going on in every space, but a thread read
@@ -411,6 +413,7 @@ impl Shell {
             Record::new(space.project.root.clone()),
             &space.project.profile.model,
             space.environment.clone(),
+            space.graph.clone(),
             window,
             cx,
         );

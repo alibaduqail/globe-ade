@@ -26,7 +26,7 @@ use rustix::process::{
 use crate::claude::{self, Decoder};
 use crate::session::{Command, Event, RequestExpiry, Session, SessionId};
 
-mod codex;
+pub(crate) mod codex;
 
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const LINE_LIMIT: u64 = 16 * 1024 * 1024;

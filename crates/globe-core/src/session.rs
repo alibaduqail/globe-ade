@@ -3,6 +3,7 @@
 //! [`Session::apply`] is the only way state changes, and it numbers every
 //! event. Everything else is a read.
 
+use crate::{claude, runtime::codex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
@@ -268,6 +269,17 @@ pub struct ToolCall {
     pub name: String,
     pub input: ToolInput,
     pub result: Option<ToolResult>,
+}
+
+impl ToolCall {
+    /// The files the call names, as the agent wrote them. None until its input is complete.
+    pub fn files(&self) -> Vec<&str> {
+        let ToolInput::Complete(input) = &self.input else {
+            return Vec::new();
+        };
+        let files = claude::files(input);
+        files.chain(codex::items::files(input)).collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

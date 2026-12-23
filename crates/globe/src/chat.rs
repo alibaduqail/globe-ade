@@ -1,6 +1,7 @@
 use crate::{
     accounts::Provider,
     archive::Archive,
+    graph::Graph,
     history::{Record, Source},
     live::Live,
     model_picker::ModelPicker,
@@ -150,6 +151,8 @@ pub(crate) struct Chat {
     reply_to: Option<RequestId>,
     live: Entity<Live>,
     needs_sync: bool,
+    /// When the oldest event came that the transcript has not shown.
+    unshown: Option<Instant>,
     /// Built when the chat is first shown. Most saved threads never are.
     draft: Option<Entity<TextareaState>>,
     draft_save: Option<Task<()>>,
@@ -160,7 +163,8 @@ impl Chat {
     #[cfg(test)]
     pub fn new(record: Record, archive: Option<Archive>, cx: &mut Context<Self>) -> Self {
         let environment = cx.new(|_| Default::default());
-        Self::with_default(record, archive, Model::default(), environment, cx)
+        let graph = cx.new(|_| Graph::new(crate::theme::Theme::for_space(0)));
+        Self::with_default(record, archive, Model::default(), environment, graph, cx)
     }
 
     pub fn with_default(
@@ -168,6 +172,7 @@ impl Chat {
         archive: Option<Archive>,
         default_model: Model,
         environment: Entity<crate::environment::Environment>,
+        graph: Entity<Graph>,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
@@ -192,8 +197,9 @@ impl Chat {
             error: None,
             choices: Vec::new(),
             reply_to: None,
-            live: cx.new(Live::new),
+            live: cx.new(|cx| Live::new(graph, cx)),
             needs_sync: true,
+            unshown: None,
             draft: None,
             draft_save: None,
             rename: None,
@@ -779,17 +785,23 @@ impl Chat {
             cx.emit(Changed);
             other = true;
         }
+        let now = cx.background_executor().now();
         // Streamed text changes one row, and that row draws itself.
-        if !other
-            && let Some(block) = streamed
-            && (waiting
-                || self
-                    .live
-                    .update(cx, |live, cx| live.stream(&self.record.session, block, cx)))
-        {
-            return;
+        if !other && let Some(block) = streamed {
+            if waiting {
+                self.unshown.get_or_insert(now);
+                return;
+            }
+            let session = &self.record.session;
+            if self
+                .live
+                .update(cx, |live, cx| live.stream(session, block, cx))
+            {
+                return;
+            }
         }
         self.needs_sync = true;
+        self.unshown.get_or_insert(now);
         cx.notify();
     }
 

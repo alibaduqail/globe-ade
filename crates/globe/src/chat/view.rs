@@ -1,4 +1,5 @@
 use super::{Chat, Page};
+use crate::{history::Source, live::Update};
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, Textarea};
 
@@ -255,9 +256,20 @@ impl Chat {
     ) -> Div {
         let empty = self.record.session.turns().is_empty();
         if self.needs_sync && !empty {
-            self.live.update(cx, |live, cx| {
-                live.sync(&self.record.session, &self.record.sources, cx)
-            });
+            let next = Source {
+                model: self.active_choice().clone(),
+                session: None,
+                resolved: String::new(),
+            };
+            let folder = self.working_directory();
+            let update = Update {
+                session: &self.record.session,
+                sources: &self.record.sources,
+                next: Some(&next),
+                folder: &folder,
+                arrived: self.unshown.take(),
+            };
+            self.live.update(cx, |live, cx| live.sync(update, cx));
             self.needs_sync = false;
         }
         let inset = if window.viewport_size().width < px(900.) {

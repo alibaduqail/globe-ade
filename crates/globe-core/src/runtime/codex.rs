@@ -1,7 +1,7 @@
 //! Codex app-server v2 over stdio. Wire fields follow the schemas generated
 //! by `codex app-server generate-json-schema` with codex-cli 0.179.0.
 
-mod items;
+pub(crate) mod items;
 mod requests;
 
 use std::cell::Cell;

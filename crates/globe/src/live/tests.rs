@@ -436,7 +436,11 @@ fn selectable<'a>(
 
 fn copy(cx: &mut VisualTestContext) -> String {
     cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
-    cx.simulate_keystrokes("cmd-c");
+    cx.simulate_keystrokes(if cfg!(target_os = "linux") {
+        "ctrl-c"
+    } else {
+        "cmd-c"
+    });
     let copied = cx.read_from_clipboard().and_then(|item| item.text());
     copied.unwrap_or_default()
 }

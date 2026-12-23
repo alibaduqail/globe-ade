@@ -28,6 +28,12 @@ impl Render for Host {
     }
 }
 
+const SELECT_ALL: &str = if cfg!(target_os = "linux") {
+    "ctrl-a"
+} else {
+    "cmd-a"
+};
+
 fn open(cx: &mut TestAppContext, current: Model) -> (Entity<ModelPicker>, &mut VisualTestContext) {
     show(cx, current, None)
 }
@@ -194,7 +200,7 @@ fn searching_filters_families_and_versions_together(cx: &mut TestAppContext) {
     ] {
         assert!(cx.debug_bounds(hidden).is_none(), "{hidden}");
     }
-    cx.simulate_keystrokes("cmd-a");
+    cx.simulate_keystrokes(SELECT_ALL);
     cx.simulate_input("opus 5");
     assert!(cx.debug_bounds("model-claude-opus-5-5").is_some());
     assert!(cx.debug_bounds("model-claude-opus-4-8").is_none());
@@ -203,12 +209,13 @@ fn searching_filters_families_and_versions_together(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("left right enter");
     assert_eq!(events.try_recv().unwrap(), claude("opus"));
     assert_eq!(events.try_recv().unwrap(), Picked::Done);
-    cx.simulate_keystrokes("cmd-a");
+    cx.simulate_keystrokes(SELECT_ALL);
     cx.simulate_input("codex sol");
     cx.simulate_keystrokes("enter");
     assert_eq!(events.try_recv().unwrap(), codex("gpt-6.2-sol"));
     assert_eq!(events.try_recv().unwrap(), Picked::Done);
-    cx.simulate_keystrokes("cmd-a backspace");
+    cx.simulate_keystrokes(SELECT_ALL);
+    cx.simulate_keystrokes("backspace");
     let current = cx.debug_bounds("model-current").unwrap();
     assert!(
         cx.debug_bounds("model-gpt-6.2-sol")
@@ -232,13 +239,13 @@ fn an_unlisted_id_needs_an_explicit_provider(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("model-note").is_some());
 
     // Part of a listed id can still be an id of its own, after the real matches.
-    cx.simulate_keystrokes("cmd-a");
+    cx.simulate_keystrokes(SELECT_ALL);
     cx.simulate_input("gpt-6");
     let typed = cx.debug_bounds("model-typed-claude").unwrap();
     assert!(cx.debug_bounds("model-gpt-6.2-sol").unwrap().bottom() <= typed.top());
     cx.simulate_keystrokes("enter");
     assert_eq!(events.try_recv().unwrap(), codex("gpt-6.3-astra"));
-    cx.simulate_keystrokes("cmd-a");
+    cx.simulate_keystrokes(SELECT_ALL);
     cx.simulate_input("gpt-6.2-sol");
     assert!(cx.debug_bounds("model-typed-claude").is_none());
 }

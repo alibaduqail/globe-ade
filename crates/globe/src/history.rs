@@ -9,10 +9,30 @@ use std::{
     fs,
     io::{self, BufWriter, Write},
     path::{Path, PathBuf},
-    time::SystemTime,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tempfile::NamedTempFile;
 use uuid::Uuid;
+
+const UNTITLED: &str = "New thread";
+const SETTLE_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+pub(crate) fn millis(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .map_or(0, |age| age.as_millis() as u64)
+}
+
+/// Names a thread after the first words of its prompt.
+fn summary(prompt: &str) -> String {
+    prompt
+        .split_whitespace()
+        .take(12)
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(64)
+        .collect()
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Source {
@@ -45,11 +65,24 @@ pub(crate) struct Record {
     pub archived: bool,
     #[serde(default)]
     pub pinned: bool,
+    /// Done for now. The next prompt reopens the thread.
+    #[serde(default)]
+    pub settled: bool,
+    /// When the thread last sent a prompt, finished a turn or was reopened.
+    /// Zero means unknown, and loading replaces it with the file's time.
+    #[serde(default)]
+    pub updated_ms: u64,
+    /// The unsent text of a thread that has no turns yet.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub draft: String,
     pub session: Session,
     #[serde(default)]
     pub model: Option<Model>,
     #[serde(default)]
     pub sources: BTreeMap<usize, Source>,
+    /// When the file this came from was last written.
+    #[serde(skip)]
+    pub saved: Option<SystemTime>,
 }
 
 impl Record {
@@ -59,12 +92,16 @@ impl Record {
             id: Uuid::new_v4().to_string(),
             project,
             worktree: None,
-            title: "New thread".into(),
+            title: UNTITLED.into(),
             archived: false,
             pinned: false,
+            settled: false,
+            updated_ms: 0,
+            draft: String::new(),
             session: Session::new(),
             model: None,
             sources: BTreeMap::new(),
+            saved: None,
         }
     }
 
@@ -74,6 +111,61 @@ impl Record {
             .next_back()
             .filter(|source| source.model.same_provider(model))
             .and_then(|source| source.session.clone())
+    }
+
+    pub fn unsent(&self) -> bool {
+        self.session.turns().is_empty()
+    }
+
+    pub fn untitled(&self) -> bool {
+        self.title == UNTITLED
+    }
+
+    pub fn drafted(&self) -> bool {
+        self.unsent() && !self.draft.trim().is_empty()
+    }
+
+    /// A new thread the user has not written in, named or pinned. Choosing a
+    /// model does not count.
+    pub fn bare(&self) -> bool {
+        self.unsent()
+            && !self.drafted()
+            && self.untitled()
+            && self.origin.is_none()
+            && !self.pinned
+            && !self.archived
+    }
+
+    /// A bare thread that also has no folder of its own, so nothing is lost
+    /// with it.
+    pub fn vacant(&self) -> bool {
+        self.bare() && self.worktree.is_none()
+    }
+
+    /// The title. A draft without one goes by its first words.
+    pub fn heading(&self) -> String {
+        if self.untitled() && self.drafted() {
+            summary(&self.draft)
+        } else {
+            self.title.clone()
+        }
+    }
+
+    pub fn name_after(&mut self, prompt: &str) {
+        self.title = summary(prompt);
+    }
+
+    /// Records activity, which also reopens a settled thread.
+    pub fn touch(&mut self) {
+        self.settled = false;
+        self.updated_ms = millis(SystemTime::now());
+    }
+
+    pub fn idle(&self, now_ms: u64) -> bool {
+        !self.unsent()
+            && !self.pinned
+            && !self.archived
+            && u128::from(now_ms.saturating_sub(self.updated_ms)) >= SETTLE_AFTER.as_millis()
     }
 
     fn valid_id(&self) -> bool {
@@ -118,8 +210,7 @@ impl History {
         }
         let temp = snapshot(&directory, record)?;
         if updated_ms > 0
-            && let Some(time) = SystemTime::UNIX_EPOCH
-                .checked_add(std::time::Duration::from_millis(updated_ms as u64))
+            && let Some(time) = UNIX_EPOCH.checked_add(Duration::from_millis(updated_ms as u64))
         {
             temp.as_file().set_modified(time)?;
         }
@@ -172,7 +263,8 @@ fn snapshot(directory: &Path, record: &Record) -> io::Result<NamedTempFile> {
     // Only replace the previous snapshot once the new one is fully written.
     let mut temp = NamedTempFile::new_in(directory)?;
     {
-        let mut writer = BufWriter::new(&mut temp);
+        // With the default 8 KiB, most of a large save goes to write calls.
+        let mut writer = BufWriter::with_capacity(256 << 10, &mut temp);
         serde_json::to_writer(&mut writer, record)?;
         writer.flush()?;
     }
@@ -216,7 +308,12 @@ fn read_snapshot(path: &Path, project: &Path) -> io::Result<(SystemTime, Record)
     if record.session.process() == Process::Running {
         record.session.apply(Event::ProcessExited { code: None });
     }
-    Ok((metadata.modified()?, record))
+    let saved = metadata.modified()?;
+    record.saved = Some(saved);
+    if record.updated_ms == 0 {
+        record.updated_ms = millis(saved);
+    }
+    Ok((saved, record))
 }
 
 #[cfg(test)]
@@ -227,7 +324,11 @@ mod tests {
         session::{BlockState, Command, Event, Outcome, Process, Session, Status, TurnState},
     };
     use serde_json::Value;
-    use std::{fs, path::Path, time::SystemTime};
+    use std::{
+        fs,
+        path::Path,
+        time::{Duration, SystemTime},
+    };
 
     #[test]
     fn threads_are_isolated_by_project_and_sorted_by_last_save() {
@@ -264,6 +365,34 @@ mod tests {
         assert!(records[0].archived);
         assert_eq!(records[1].id, second.id);
         assert_eq!(reopened.load(other).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn snapshots_without_an_activity_time_take_it_from_the_file() {
+        let root = tempfile::tempdir().unwrap();
+        let history = History::new(root.path().to_owned());
+        let record = Record::new("/a".into());
+        let mut data = serde_json::to_value(&record).unwrap();
+        for field in ["settled", "updated_ms"] {
+            assert!(data.as_object_mut().unwrap().remove(field).is_some());
+        }
+        let directory = history.directory(&record.project);
+        let path = directory.join(format!("{}.json", record.id));
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+        let written = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let file = fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(written).unwrap();
+
+        let load = || history.load(&record.project).unwrap().remove(0);
+        let mut restored = load();
+        assert_eq!(restored.updated_ms, 1_700_000_000_000);
+        assert!(!restored.settled);
+        // Saving again changes the file's time but not the activity.
+        restored.settled = true;
+        history.save(&restored).unwrap();
+        assert_eq!(load().updated_ms, 1_700_000_000_000);
+        assert!(load().settled);
     }
 
     #[test]

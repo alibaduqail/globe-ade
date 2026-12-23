@@ -20,7 +20,7 @@ fn mentions_text_attachments_and_effort_stay_in_the_draft(cx: &mut TestAppContex
     w.simulate_keystrokes("enter");
     chat.read_with(w, |c, cx| {
         assert_eq!(
-            c.draft.read(cx).value().as_ref(),
+            c.draft.as_ref().unwrap().read(cx).value().as_ref(),
             r#"Check @"notes here.md" "#
         )
     });
@@ -33,7 +33,14 @@ fn mentions_text_attachments_and_effort_stay_in_the_draft(cx: &mut TestAppContex
     click(w, "effort");
     click(w, "effort-high");
     chat.read_with(w, |c, cx| {
-        assert!(c.draft.read(cx).value().contains("remember this"));
+        assert!(
+            c.draft
+                .as_ref()
+                .unwrap()
+                .read(cx)
+                .value()
+                .contains("remember this")
+        );
         assert_eq!(c.effort.as_deref(), Some("high"));
         assert!(c.record.session.turns().is_empty());
     });
@@ -87,13 +94,23 @@ fn queued_turns_wait_for_success_and_keep_the_new_draft(cx: &mut TestAppContext)
         wait(&chat, w, |c| !c.busy());
         let lines = fs::read_to_string(tmp.path().join("prompts")).unwrap();
         chat.read_with(w, |c, cx| {
-            assert_eq!(c.draft.read(cx).value().as_ref(), "unsent")
+            assert_eq!(
+                c.draft.as_ref().unwrap().read(cx).value().as_ref(),
+                "unsent"
+            )
         });
         if pause {
             assert_eq!(lines.lines().count(), 1);
             click(w, "queue-edit");
             chat.read_with(w, |c, cx| {
-                assert!(c.draft.read(cx).value().contains("second"))
+                assert!(
+                    c.draft
+                        .as_ref()
+                        .unwrap()
+                        .read(cx)
+                        .value()
+                        .contains("second")
+                )
             });
         } else {
             assert_eq!(lines.lines().count(), 3);
@@ -200,7 +217,10 @@ fn check_submission(cx: &mut TestAppContext, queued: bool) {
     }
     chat.read_with(w, |c, cx| {
         assert_eq!(c.model().id.as_deref(), Some("opus"));
-        assert_eq!(c.draft.read(cx).value().trim(), "private follow-up");
+        assert_eq!(
+            c.draft.as_ref().unwrap().read(cx).value().trim(),
+            "private follow-up"
+        );
     });
     click(w, "send");
     wait(&chat, w, |c| !c.busy());

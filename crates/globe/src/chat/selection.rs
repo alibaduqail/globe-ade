@@ -193,11 +193,11 @@ impl Chat {
             context.push_str("… [truncated]\n");
         }
         context.push('\n');
-        let draft = self.draft.read(cx).value();
+        let field = self.draft(window, cx);
+        let draft = field.read(cx).value();
         if !draft.starts_with(&context) {
             context.push_str(&draft);
-            self.draft
-                .update(cx, |field, cx| field.set_value(context, window, cx));
+            field.update(cx, |field, cx| field.set_value(context, window, cx));
         }
         self.focus(window, cx);
         cx.notify();

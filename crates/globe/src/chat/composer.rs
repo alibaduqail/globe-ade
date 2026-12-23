@@ -64,7 +64,7 @@ impl Chat {
                     }
                     match result {
                         Ok(text) => {
-                            chat.draft
+                            chat.draft(window, cx)
                                 .update(cx, |input, cx| input.insert(text, window, cx));
                             chat.mentions = Default::default();
                             chat.error = None;

@@ -1,19 +1,55 @@
 mod chunks;
+mod drift;
 
-use crate::{accounts::Provider, history::Source};
-use chunks::Chunks;
+use crate::{
+    accounts::Provider,
+    flow::{Band, MAP_INSET},
+    history::Source,
+    motion::reduce_motion,
+};
+use chunks::{Body, Rows};
+use drift::{Drift, Drifting, Frame, OVERSCAN, Page};
 use globe_core::session::{
     BlockId, BlockState, Item, ItemContent, Outcome, Session, ToolInput, TurnState,
 };
 use gpui::{prelude::*, *};
-use gpui_component::text::TextView;
-use std::collections::BTreeMap;
+use gpui_base::TextSelection;
+use gpui_component::text::{TextView, TextViewState};
+use std::{cell::RefCell, collections::BTreeMap, ops::Range, rc::Rc, sync::Arc};
+
+/// The widest column of text.
+const COLUMN: f32 = 740.;
+/// The least room beside the text. The map takes it up on the right.
+const GUTTER: f32 = 54.;
+/// The part of the gutter that reacts to the mouse.
+const MAP_WIDTH: f32 = 42.;
 
 pub(crate) struct Live {
     list: ListState,
+    drift: Rc<RefCell<Drift>>,
+    /// While the map is dragged, how far below the top of the viewport it was grabbed.
+    scrub: Option<f32>,
+    selection: Option<Selection>,
     sections: Vec<Section>,
     finished_turns: usize,
     finished_sections: usize,
+    /// The text of the last row, when the last frame showed one.
+    tail: Option<WeakEntity<TextViewState>>,
+}
+
+/// The rows that the mouse has passed while selecting text.
+#[derive(Clone, Copy)]
+struct Selection {
+    first: usize,
+    last: usize,
+    dragging: bool,
+}
+
+impl Selection {
+    fn reach(&mut self, row: usize) {
+        self.first = self.first.min(row);
+        self.last = self.last.max(row);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -27,7 +63,7 @@ enum Key {
 struct Section {
     key: Key,
     start: usize,
-    body: Chunks,
+    body: Body,
     details: Option<Details>,
     author: Option<(Provider, SharedString)>,
     // Completing the block and receiving its tool result are separate events.
@@ -37,7 +73,10 @@ struct Section {
 struct Details {
     title: SharedString,
     expanded: bool,
-    output: Option<Chunks>,
+    /// The settled block, until someone expands it and its rows are needed.
+    unopened: Option<Arc<Item>>,
+    output: Option<Body>,
+    finished: bool,
     error: bool,
 }
 
@@ -46,7 +85,7 @@ impl Section {
         Self {
             key,
             start: 0,
-            body: Chunks::default(),
+            body: Body::default(),
             details: None,
             author: None,
             version: None,
@@ -58,64 +97,139 @@ impl Section {
             if !d.expanded {
                 return 1;
             }
-            return 1 + self.body.parts.len() + d.output.as_ref().map_or(0, |o| o.parts.len());
+            return 1 + self.body.len() + d.output.as_ref().map_or(0, Body::len);
         }
         if matches!(self.key, Key::Author(_)) {
             return 1;
         }
-        self.body.parts.len()
+        self.body.len()
     }
 
     fn end(&self) -> usize {
         self.start + self.len()
     }
 
-    fn update_item(&mut self, item: &Item) -> Option<usize> {
-        let has_result = matches!(&item.content, ItemContent::ToolCall(t) if t.result.is_some());
-        let version = (item.state, has_result);
-        if item.state != BlockState::Streaming && self.version == Some(version) {
+    /// Space above a row of this section.
+    fn gap(&self, part: usize) -> f32 {
+        match self.key {
+            Key::Prompt(_) if part == 0 => 26.,
+            Key::Prompt(_) => 2.,
+            Key::Author(_) => 20.,
+            Key::Notice(_) => 12.,
+            Key::Item(_) if self.details.is_none() => self.body.row(part).gap.into(),
+            Key::Item(_) if part == 0 => 9.,
+            Key::Item(_) => 0.,
+        }
+    }
+
+    /// The row's band in the map, with a guess at its height in a column of `width`.
+    fn band(&self, part: usize, width: f32) -> Band {
+        let text = |body: &Body, part: usize, line: f32| {
+            let wrapped = body.bytes(part) as f32 * 7.2 / width;
+            wrapped.ceil().max(body.row(part).lines.into()) * line
+        };
+        let weight = |body: &Body, part: usize| (body.bytes(part) as f32 / 180.).min(0.9);
+        let (height, color, density) = match (&self.key, &self.details) {
+            (Key::Prompt(_), _) => (text(&self.body, part, 24.) + 24., 0xcbabff, 1.),
+            (Key::Author(_), _) => (24., 0xffab80, 0.3),
+            (Key::Notice(_), _) => (text(&self.body, part, 24.), 0xffbf9f, 0.6),
+            (Key::Item(_), Some(details)) if part == 0 => {
+                let color = if details.error { 0xffafbc } else { 0x87dcbd };
+                (35., color, 0.45)
+            }
+            (Key::Item(_), Some(details)) => {
+                let (body, part) = match (part - 1).checked_sub(self.body.len()) {
+                    Some(part) => (details.output.as_ref().expect("output row"), part),
+                    None => (&self.body, part - 1),
+                };
+                (text(body, part, 20.) + 12., 0x9aaeff, weight(body, part))
+            }
+            (Key::Item(_), None) => {
+                let color = if self.body.row(part).code {
+                    0x9aaeff
+                } else {
+                    0xe4cee1
+                };
+                let height = text(&self.body, part, 24.);
+                (height, color, weight(&self.body, part))
+            }
+        };
+        Band {
+            top: 0.,
+            height,
+            gap: self.gap(part),
+            color,
+            density,
+        }
+    }
+
+    fn update_item(&mut self, item: &Arc<Item>) -> Option<usize> {
+        let result = match &item.content {
+            ItemContent::ToolCall(tool) => tool.result.as_ref(),
+            _ => None,
+        };
+        let version = (item.state, result.is_some());
+        let settled = item.state != BlockState::Streaming;
+        if settled && self.version == Some(version) {
             return None;
         }
         let first_changed_row = if self.version == Some(version) {
             self.start + self.len().saturating_sub(1)
         } else {
             // The final block can correct any part of the streamed version.
-            self.body = Chunks::default();
+            self.body = Body::default();
             self.start
         };
         self.version = Some(version);
-        let expanded = self.details.as_ref().is_some_and(|d| d.expanded);
-        self.details = match &item.content {
+        let title = match &item.content {
             ItemContent::Text(text) => {
-                self.body.extend(text, true);
-                None
+                if settled {
+                    self.body = Body::Shared(Rows::new(item.clone()));
+                } else {
+                    self.body.extend(text, true);
+                }
+                self.details = None;
+                return Some(first_changed_row);
             }
-            ItemContent::Thinking(text) => {
-                self.body.extend(text, false);
-                Some(Details {
-                    title: "Thinking".into(),
-                    expanded,
-                    output: None,
-                    error: false,
-                })
-            }
+            ItemContent::Thinking(_) => "Thinking".into(),
+            ItemContent::ToolCall(tool) => tool.name.clone().into(),
+        };
+        let expanded = self.details.as_ref().is_some_and(|d| d.expanded);
+        // Keep settled blocks only. Holding a streaming one would make the
+        // session copy its text for the next delta.
+        let unopened = (settled && !expanded).then(|| item.clone());
+        let fill = unopened.is_none();
+        self.details = Some(Details {
+            title,
+            expanded,
+            unopened,
+            output: None,
+            finished: result.is_some(),
+            error: result.is_some_and(|r| r.is_error),
+        });
+        if fill {
+            self.fill_details(item);
+        }
+        Some(first_changed_row)
+    }
+
+    fn fill_details(&mut self, item: &Item) {
+        match &item.content {
+            ItemContent::Text(_) => {}
+            ItemContent::Thinking(text) => self.body.extend(text, false),
             ItemContent::ToolCall(tool) => {
                 match &tool.input {
                     ToolInput::Partial(text) => self.body.extend(text, false),
                     ToolInput::Complete(input) => {
                         self.body =
-                            Chunks::plain(&serde_json::to_string_pretty(input).unwrap_or_default());
+                            Body::plain(&serde_json::to_string_pretty(input).unwrap_or_default());
                     }
                 }
-                Some(Details {
-                    title: tool.name.clone().into(),
-                    expanded,
-                    output: tool.result.as_ref().map(|r| Chunks::plain(&r.output)),
-                    error: tool.result.as_ref().is_some_and(|r| r.is_error),
-                })
+                if let Some(details) = &mut self.details {
+                    details.output = tool.result.as_ref().map(|r| Body::plain(&r.output));
+                }
             }
-        };
-        Some(first_changed_row)
+        }
     }
 }
 
@@ -125,9 +239,13 @@ impl Live {
         list.set_follow_mode(FollowMode::Tail);
         Self {
             list,
+            drift: Rc::default(),
+            scrub: None,
+            selection: None,
             sections: Vec::new(),
             finished_turns: 0,
             finished_sections: 0,
+            tail: None,
         }
     }
 
@@ -142,6 +260,31 @@ impl Live {
         &mut self.sections[index]
     }
 
+    /// Puts the rows up to `end` in the map, in place of the `old` ones. The first frame maps every
+    /// row, because their heights depend on its width.
+    fn map_rows(&self, old: Range<usize>, end: usize) {
+        if self.drift.borrow().viewport().size.width > px(0.) {
+            let bands = self.bands(old.start..end);
+            self.drift.borrow_mut().replace(old, bands);
+        }
+    }
+
+    /// The bands of the given rows, at the width of the last frame.
+    fn bands(&self, rows: Range<usize>) -> Vec<Band> {
+        let width = f32::from(self.drift.borrow().viewport().size.width);
+        let width = (width - 2. * GUTTER).clamp(1., COLUMN);
+        let first = self.sections.partition_point(|s| s.end() <= rows.start);
+        let mut bands = Vec::with_capacity(rows.len());
+        for section in &self.sections[first..] {
+            let parts = rows.start.max(section.start)..rows.end.min(section.end());
+            if parts.start >= rows.end {
+                break;
+            }
+            bands.extend(parts.map(|row| section.band(row - section.start, width)));
+        }
+        bands
+    }
+
     pub(crate) fn sync(
         &mut self,
         session: &Session,
@@ -154,8 +297,8 @@ impl Live {
         for (i, turn) in session.turns().iter().enumerate().skip(self.finished_turns) {
             if let Some(prompt) = &turn.prompt {
                 let section = self.section(&mut next, Key::Prompt(i));
-                if section.body.parts.is_empty() {
-                    section.body = Chunks::plain(prompt);
+                if section.body.len() == 0 {
+                    section.body = Body::plain(prompt);
                 }
             }
             if !turn.items.is_empty() {
@@ -194,7 +337,7 @@ impl Live {
                     Outcome::Interrupted => Some("Stopped".to_owned()),
                 };
                 if let Some(text) = notice {
-                    self.section(&mut next, Key::Notice(i)).body = Chunks::plain(&text);
+                    self.section(&mut next, Key::Notice(i)).body = Body::plain(&text);
                 }
                 if i == self.finished_turns {
                     self.finished_turns += 1;
@@ -211,7 +354,57 @@ impl Live {
         if first_changed_row < common {
             self.list.remeasure_items(first_changed_row..common);
         }
+        self.map_rows(first_changed_row.min(common)..old, count);
         cx.notify();
+    }
+
+    /// Adds streamed text to the reply at the end without drawing a frame. Its
+    /// text view asks for one when it has parsed the text, so an earlier frame
+    /// would show nothing new. Returns false when this needs a full [`Self::sync`].
+    pub(crate) fn stream(
+        &mut self,
+        session: &Session,
+        block: BlockId,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((text, section)) = session
+            .turns()
+            .last()
+            .and_then(|turn| turn.items.last())
+            .filter(|item| item.block == block && item.state == BlockState::Streaming)
+            .and_then(|item| match &item.content {
+                ItemContent::Text(text) => Some(text),
+                _ => None,
+            })
+            .zip(self.sections.last_mut().filter(|section| {
+                section.key == Key::Item(block)
+                    && section.version == Some((BlockState::Streaming, false))
+            }))
+        else {
+            return false;
+        };
+        let Some(row) = section
+            .end()
+            .checked_sub(1)
+            .filter(|&row| row >= section.start)
+        else {
+            return false;
+        };
+        section.body.extend(text, true);
+        self.list.remeasure_items(row..row + 1);
+        let end = section.end();
+        if end > row + 1 {
+            // The next paragraph has started. Only this view shows it.
+            self.list.splice(row + 1..row + 1, end - row - 1);
+            self.map_rows(row..row + 1, end);
+            cx.notify();
+            return true;
+        }
+        if let Some(tail) = self.tail.as_ref().and_then(WeakEntity::upgrade) {
+            let text = section.body.part(section.body.len() - 1);
+            tail.update(cx, |tail, cx| tail.set_text(&text, cx));
+        }
+        true
     }
 
     fn toggle(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -222,6 +415,9 @@ impl Live {
             return;
         };
         details.expanded = !details.expanded;
+        if let Some(item) = details.unopened.take() {
+            section.fill_details(&item);
+        }
         let after = section.len() - 1;
         self.list.pause_following_tail();
         self.list.splice(start..start + before, after);
@@ -230,10 +426,12 @@ impl Live {
             section.start = offset;
             offset = section.end();
         }
+        self.map_rows(start..start + before, start + after);
+        self.selection = None;
         cx.notify();
     }
 
-    fn row(&self, index: usize, view: Entity<Self>) -> AnyElement {
+    fn row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let section_ix = self.sections.partition_point(|s| s.start <= index) - 1;
         let section = &self.sections[section_ix];
         let part = index - section.start;
@@ -241,32 +439,29 @@ impl Live {
             .flex()
             .flex_col()
             .w_full()
-            .max_w(px(740.))
+            .max_w(px(COLUMN))
+            .pt(px(section.gap(part)))
             .text_size(px(15.))
             .line_height(px(24.))
             .text_color(rgb(0xe8e6f0));
         let content = match section.key {
-            Key::Prompt(_) => row
-                .items_end()
-                .pt(px(if part == 0 { 26. } else { 2. }))
-                .child(
-                    div()
-                        .max_w(relative(0.9))
-                        .px(px(18.))
-                        .py(px(12.))
-                        .rounded(px(17.))
-                        .rounded_br(px(5.))
-                        .bg(rgb(0x393547))
-                        .text_color(rgb(0xf7f5fd))
-                        .child(section.body.parts[part].clone()),
-                ),
+            Key::Prompt(_) => row.items_end().child(
+                div()
+                    .max_w(relative(0.9))
+                    .px(px(18.))
+                    .py(px(12.))
+                    .rounded(px(17.))
+                    .rounded_br(px(5.))
+                    .bg(rgb(0x393547))
+                    .text_color(rgb(0xf7f5fd))
+                    .child(section.body.part(part)),
+            ),
             Key::Author(_) => {
                 let (provider, label) = section
                     .author
                     .clone()
                     .unwrap_or((Provider::Claude, "Claude Code".into()));
-                row.pt(px(20.))
-                    .flex_row()
+                row.flex_row()
                     .items_center()
                     .gap(px(8.))
                     .text_size(px(14.))
@@ -288,25 +483,19 @@ impl Live {
                     .child(div().min_w_0().truncate().child(label))
             }
             Key::Notice(_) => row
-                .pt(px(12.))
                 .text_size(px(13.))
                 .text_color(rgb(0xffbf9f))
-                .child(section.body.parts[part].clone()),
+                .child(section.body.part(part)),
             Key::Item(_) => match &section.details {
-                Some(details) if part == 0 => {
-                    row.pt(px(9.)).child(details.header(section_ix, view))
-                }
+                Some(details) if part == 0 => row.child(details.header(section_ix, cx.entity())),
                 Some(details) => {
                     let offset = part - 1;
-                    let (label, text, error) = if let Some(text) = section.body.parts.get(offset) {
-                        ("Input", text, false)
+                    let inputs = section.body.len();
+                    let (label, text, error) = if offset < inputs {
+                        ("Input", section.body.part(offset), false)
                     } else {
                         let output = details.output.as_ref().expect("output row");
-                        (
-                            "Output",
-                            &output.parts[offset - section.body.parts.len()],
-                            details.error,
-                        )
+                        ("Output", output.part(offset - inputs), details.error)
                     };
                     row.child(
                         div()
@@ -315,8 +504,7 @@ impl Live {
                             .px(px(14.))
                             .py(px(6.))
                             .when(
-                                details.output.is_some()
-                                    && (offset == 0 || offset == section.body.parts.len()),
+                                details.output.is_some() && (offset == 0 || offset == inputs),
                                 |el| {
                                     el.child(
                                         div()
@@ -332,28 +520,240 @@ impl Live {
                                     .text_size(px(13.))
                                     .line_height(px(20.))
                                     .when(error, |el| el.text_color(rgb(0xffafbc)))
-                                    .child(text.clone()),
+                                    .child(text),
                             ),
                     )
                 }
-                None => row
-                    .debug_selector(|| "live-answer".into())
-                    .pt(px(8.))
-                    .child(
-                        TextView::markdown(("live-body", index), section.body.parts[part].clone())
+                None => {
+                    let text = section.body.part(part);
+                    let state = window.use_keyed_state(("live-body", index), cx, |_, cx| {
+                        TextViewState::markdown(&text, cx)
+                    });
+                    state.update(cx, |state, cx| state.set_text(&text, cx));
+                    if section_ix + 1 == self.sections.len() && index + 1 == section.end() {
+                        self.tail = Some(state.downgrade());
+                    }
+                    row.debug_selector(|| "live-answer".into()).child(
+                        TextView::new(&state)
                             .link(|_, _| None)
                             .image_source(|_| ImageSource::from("disabled-image"))
                             .w_full(),
-                    ),
+                    )
+                }
             },
         };
+        // Line up with the composer, which has less room beside it in a small window.
+        let narrow = window.viewport_size().width < px(900.);
         div()
             .flex()
             .justify_center()
             .w_full()
-            .px(px(24.))
+            .when(index == 0, |row| row.pt(px(OVERSCAN)))
+            .pl(px(if narrow { 38. } else { GUTTER }))
+            .pr(px(GUTTER))
             .child(content)
             .into_any_element()
+    }
+
+    /// Prepares the motion for a frame, before the list lays its rows out.
+    fn begin(&mut self, bounds: Bounds<Pixels>, window: &Window, cx: &App) {
+        let mouse = window.mouse_position();
+        let height = f32::from(bounds.size.height);
+        let resized = self.drift.borrow().viewport().size.width != bounds.size.width;
+        let frame = Frame {
+            now: cx.background_executor().now(),
+            focus_y: match bounds.contains(&mouse) {
+                true => f32::from(mouse.y - bounds.top()),
+                false => height * 0.45,
+            },
+            following: self.list.is_following_tail(),
+            still: self.scrub.is_some() || resized || reduce_motion(cx),
+        };
+        self.drift.borrow_mut().begin(bounds, frame);
+        if resized {
+            let bands = self.bands(0..self.list.item_count());
+            self.drift.borrow_mut().replace_all(bands);
+        }
+    }
+
+    fn press(&mut self, event: &MouseDownEvent) {
+        let drift = self.drift.borrow();
+        let bounds = drift.viewport();
+        let extends = event.modifiers.shift;
+        if event.button != MouseButton::Left || drift.drawn().is_empty() {
+            return;
+        }
+        if !bounds.contains(&event.position) {
+            self.selection = self.selection.filter(|_| extends);
+        } else if event.position.x < bounds.right() - px(MAP_WIDTH) {
+            let row = drift.row_near(event.position.y);
+            let mut selection = self.selection.filter(|_| extends).unwrap_or(Selection {
+                first: row,
+                last: row,
+                dragging: true,
+            });
+            selection.dragging = true;
+            selection.reach(row);
+            self.selection = Some(selection);
+        }
+    }
+
+    fn release(&mut self, cx: &mut Context<Self>) {
+        if let Some(selection) = &mut self.selection {
+            selection.dragging = false;
+        }
+        if self.scrub.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// The selected rows that the list does not draw in this frame.
+    fn held(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<(usize, AnyElement)> {
+        let Some(selection) = &mut self.selection else {
+            return Vec::new();
+        };
+        let (drawn, count) = (self.drift.borrow().drawn(), self.drift.borrow().len());
+        if selection.dragging {
+            let mouse = window.mouse_position();
+            selection.reach(self.drift.borrow().row_near(mouse.y));
+        } else if !TextSelection::has_selection(window, cx) {
+            self.selection = None;
+            return Vec::new();
+        }
+        // A press between two rows can belong to either.
+        let first = selection.first.saturating_sub(1);
+        (first..count.min(selection.last + 2))
+            .filter(|row| !drawn.contains(row))
+            .map(|row| (row, self.row(row, window, cx)))
+            .collect()
+    }
+
+    /// The place in the conversation that the map shows at `mouse`.
+    fn map_position(&self, mouse: Point<Pixels>) -> f32 {
+        let drift = self.drift.borrow();
+        let bounds = drift.viewport();
+        let track = (f32::from(bounds.size.height) - 2. * MAP_INSET).max(1.);
+        (f32::from(mouse.y - bounds.top()) - MAP_INSET) / track * drift.total()
+    }
+
+    fn grab_map(&mut self, mouse: Point<Pixels>, cx: &mut Context<Self>) {
+        let distance = self.map_position(mouse) - self.drift.borrow().offset();
+        let height = f32::from(self.drift.borrow().viewport().size.height);
+        // Outside the part on screen, the click jumps there.
+        self.scrub = Some(if (0. ..=height).contains(&distance) {
+            distance
+        } else {
+            height / 2.
+        });
+        self.drag_map(mouse, cx);
+    }
+
+    fn drag_map(&mut self, mouse: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(grab) = self.scrub else { return };
+        let offset = self.map_position(mouse) - grab;
+        let drift = self.drift.borrow();
+        if offset >= drift.limit() {
+            self.list.set_follow_mode(FollowMode::Tail);
+        } else {
+            self.list.scroll_to(drift.list_offset(offset.max(0.)));
+        }
+        cx.notify();
+    }
+
+    /// The prompt whose turn the mouse points at in the map.
+    fn map_hint(&self, mouse: Point<Pixels>) -> Option<impl IntoElement + use<>> {
+        let drift = self.drift.borrow();
+        let bounds = drift.viewport();
+        let height = f32::from(bounds.size.height);
+        if drift.limit() == 0.
+            || height <= 2. * MAP_INSET
+            || !bounds.contains(&mouse)
+            || mouse.x < bounds.right() - px(MAP_WIDTH)
+        {
+            return None;
+        }
+        let row = drift.row_at(self.map_position(mouse));
+        let here = self.sections.partition_point(|s| s.start <= row);
+        let prompt = self.sections[..here]
+            .iter()
+            .rfind(|s| matches!(s.key, Key::Prompt(_)))?;
+        let title = prompt.body.part(0);
+        let title = title.lines().find(|line| !line.trim().is_empty())?.trim();
+        let y = f32::from(mouse.y - bounds.top()).clamp(MAP_INSET, height - MAP_INSET);
+        Some(
+            div()
+                .debug_selector(|| "map-hint".into())
+                .absolute()
+                .right(px(6.))
+                .top(px(y - 14.))
+                .h(px(28.))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .max_w(px(320.))
+                        .truncate()
+                        .rounded(px(8.))
+                        .px(px(10.))
+                        .py(px(5.))
+                        .bg(rgb(0x393547))
+                        .text_color(rgb(0xf7f5fd))
+                        .text_size(px(12.))
+                        .line_height(px(18.))
+                        .child(SharedString::from(title.to_owned())),
+                )
+                .child(div().h(px(2.)).w(px(31.)).bg(rgb(0xe5dcff))),
+        )
+    }
+
+    /// Draws the map, and starts each frame of motion because it comes before the list.
+    fn map(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let view = cx.entity();
+        let drift = self.drift.clone();
+        let drag = cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+            if event.dragging() {
+                this.drag_map(event.position, cx);
+            } else {
+                // The button can come up where this window does not hear of it.
+                this.release(cx);
+            }
+        });
+        let press = cx.listener(|this, event: &MouseDownEvent, _, _| this.press(event));
+        let release = cx.listener(|this, _: &MouseUpEvent, _, cx| this.release(cx));
+        canvas(
+            move |bounds, window, cx| view.update(cx, |live, cx| live.begin(bounds, window, cx)),
+            move |bounds, _, window, cx| {
+                let width = f32::from(bounds.size.width);
+                let gutter = ((width - COLUMN) / 2.).max(GUTTER);
+                let rail = Bounds::from_corners(
+                    point(bounds.right() - px(gutter), bounds.top()),
+                    bounds.bottom_right(),
+                );
+                let mouse = window.mouse_position();
+                let hovered = bounds.contains(&mouse)
+                    && mouse.x >= bounds.right() - px(MAP_WIDTH)
+                    && !reduce_motion(cx);
+                drift.borrow().paint(rail, hovered, window);
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        press(event, window, cx);
+                    }
+                });
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture {
+                        drag(event, window, cx);
+                    }
+                });
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                        release(event, window, cx);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_full()
     }
 }
 
@@ -387,7 +787,7 @@ impl Details {
                     .truncate()
                     .child(self.title.clone()),
             )
-            .when(self.output.is_some(), |el| {
+            .when(self.finished, |el| {
                 el.child(if self.error {
                     div().text_color(rgb(0xffafbc)).child("Failed")
                 } else {
@@ -399,42 +799,94 @@ impl Details {
 }
 
 impl Render for Live {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let view = cx.entity();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.tail = None;
+        let page = Page {
+            list: list(self.list.clone(), {
+                let (view, drift) = (cx.entity(), self.drift.clone());
+                move |index, window, cx| {
+                    let row = view.update(cx, |live, cx| live.row(index, window, cx));
+                    let drift = drift.clone();
+                    Drifting { index, row, drift }.into_any_element()
+                }
+            })
+            .size_full()
+            .pb(px(20. + OVERSCAN))
+            .into_any_element(),
+            held: self.selection.is_some().then(|| {
+                let view = cx.entity();
+                Box::new(move |window: &mut Window, cx: &mut App| {
+                    view.update(cx, |live, cx| live.held(window, cx))
+                }) as Box<_>
+            }),
+            drift: self.drift.clone(),
+        };
         div()
             .debug_selector(|| "live-transcript".into())
             .relative()
             .size_full()
             .min_h_0()
             .overflow_hidden()
+            .child(self.map(cx))
             .child(
-                list(self.list.clone(), move |ix, _, cx| {
-                    view.read(cx).row(ix, view.clone())
-                })
-                .size_full()
-                .pb(px(20.)),
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px(-OVERSCAN))
+                    .bottom(px(-OVERSCAN))
+                    .child(page),
             )
+            .children(self.map_hint(window.mouse_position()))
+            .when(self.drift.borrow().limit() > 0., |el| {
+                el.child(
+                    div()
+                        .id("map")
+                        .debug_selector(|| "map".into())
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .h_full()
+                        .w(px(MAP_WIDTH))
+                        .cursor(CursorStyle::ResizeUpDown)
+                        .on_mouse_move(cx.listener(|_, _, _, cx| cx.notify()))
+                        .on_hover(cx.listener(|_, _, _, cx| cx.notify()))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                                this.grab_map(event.position, cx);
+                                cx.stop_propagation();
+                            }),
+                        ),
+                )
+            })
             .when(!self.list.is_following_tail(), |el| {
                 el.child(
                     div()
-                        .id("latest")
-                        .debug_selector(|| "latest".into())
                         .absolute()
-                        .right(px(18.))
+                        .left_0()
+                        .right_0()
                         .bottom(px(8.))
-                        .rounded_full()
-                        .px(px(12.))
-                        .py(px(6.))
-                        .bg(rgb(0x393547))
-                        .hover(|s| s.bg(rgb(0x504961)))
-                        .text_color(rgb(0xf7f5fd))
-                        .text_size(px(12.))
-                        .cursor_pointer()
-                        .child("↓  Latest")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.list.set_follow_mode(FollowMode::Tail);
-                            cx.notify();
-                        })),
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .id("latest")
+                                .debug_selector(|| "latest".into())
+                                .rounded_full()
+                                .px(px(12.))
+                                .py(px(6.))
+                                .bg(rgb(0x393547))
+                                .hover(|s| s.bg(rgb(0x504961)))
+                                .text_color(rgb(0xf7f5fd))
+                                .text_size(px(12.))
+                                .cursor_pointer()
+                                .child("↓  Latest")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.list.set_follow_mode(FollowMode::Tail);
+                                    cx.notify();
+                                })),
+                        ),
                 )
             })
     }

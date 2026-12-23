@@ -28,8 +28,9 @@ pub(super) struct Tools {
 }
 
 impl Tools {
-    pub fn is_empty(&self) -> bool {
-        self.terminal.is_none() && self.run.is_none() && self.files.is_none()
+    /// Whether closing the tools could stop a process or lose an edit.
+    pub fn in_use(&self) -> bool {
+        self.terminal.is_some() || self.run.is_some()
     }
 }
 
@@ -57,7 +58,7 @@ impl Chat {
         cx: &mut Context<Self>,
     ) {
         let previous = window.focused(cx);
-        let foreground = previous.as_ref() == Some(&self.draft_focus(cx));
+        let foreground = previous.as_ref() == Some(&self.draft_focus(window, cx));
         match intent {
             Intent::Prompt(submission) => return self.submit_in(cwd, submission, window, cx),
             Intent::File(path) => {
@@ -84,7 +85,7 @@ impl Chat {
                         |chat, _, event: &crate::github::Address, w, cx| {
                             chat.append_draft(&event.0, w, cx);
                             if chat.tools.docked {
-                                chat.draft.focus_handle(cx).focus(w, cx);
+                                chat.draft(w, cx).focus_handle(cx).focus(w, cx);
                             } else {
                                 chat.hide_tool(w, cx);
                             }
@@ -104,7 +105,7 @@ impl Chat {
                         |chat, _, event: &crate::explorer::Attach, w, cx| {
                             chat.append_draft(&crate::files::mention(&event.0), w, cx);
                             if chat.tools.docked {
-                                chat.draft.focus_handle(cx).focus(w, cx);
+                                chat.draft(w, cx).focus_handle(cx).focus(w, cx);
                             } else {
                                 chat.hide_tool(w, cx);
                             }
@@ -162,7 +163,7 @@ impl Chat {
     }
 
     pub(super) fn append_draft(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.draft.update(cx, |draft, cx| {
+        self.draft(window, cx).update(cx, |draft, cx| {
             let value = draft.value();
             let before = value.get(..draft.cursor()).unwrap_or_default();
             let separator = if before.is_empty() || before.ends_with(char::is_whitespace) {
@@ -329,7 +330,7 @@ mod tests {
         w.simulate_input("please");
         chat.read_with(w, |chat, cx| {
             assert_eq!(
-                chat.draft.read(cx).value().as_ref(),
+                chat.draft.as_ref().unwrap().read(cx).value().as_ref(),
                 r#"Explain @"design spec.md" please"#
             );
             assert!(chat.tools.active.is_none());

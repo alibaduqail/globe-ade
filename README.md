@@ -12,7 +12,7 @@ Each project has its own space with pinned chats, a default model and a map of h
 
 ## Try Globe on your Mac
 
-Globe runs on Macs with Apple silicon. You can explore the file map and read the built-in example without signing in.
+Globe runs on Macs with Apple silicon. You can explore the file map without signing in.
 
 <details>
 <summary>Build and open Globe</summary>
@@ -25,7 +25,7 @@ cd globe-ade
 cargo run --locked
 ```
 
-The first build can take a few minutes. To open Globe from Finder later, run `scripts/bundle.sh` in the same folder. It creates `target/release/Globe ADE.app`.
+The first build can take five to ten minutes, because it optimizes the interface libraries. Later builds take seconds. To open Globe from Finder later, run `scripts/bundle.sh` in the same folder. It creates `target/release/Globe ADE.app`.
 
 </details>
 
@@ -43,16 +43,20 @@ Run these commands from the project directory. The first build can take several 
 Use the account for the agent you want to run.
 
 1. Install [Claude Code](https://code.claude.com/docs/en/quickstart) or [Codex](https://developers.openai.com/codex/cli/). In Globe, open **Settings**, then **AI subscriptions**, and sign in if needed.
-2. Click **+ Project** and choose your project folder.
+2. Click the project name at the top of the sidebar, then **Add project…**, and choose your project folder.
 3. Click **New thread**, choose a model beside **Send**, and ask, "What does this project do, and which file should I read first?"
 
-Click **Project graph** to open the map. Rotate the globe and hover over a file to see its connections.
+The strip at the right edge of a chat is a map of the conversation. Point at it to see which prompt a part belongs to, click to jump there, or drag to skim.
+
+Click the graph button at the top of the sidebar to open the map of your project. Rotate the globe and hover over a file to see its connections.
 
 To change project colors, open **Settings** and choose **Appearance**. On macOS, you can also change Globe's Dock icon there.
 
 ## Make a space your own
 
-Click the project name to set its name, symbol and default model. Reorder spaces in **Settings → Spaces**. Use **Control+Tab** to cycle through them or **Command+1** through **Command+9** on macOS (Ctrl+1 through Ctrl+9 on Linux) to jump directly. **Pin** keeps a chat at the top of its space.
+Click the project name to see every space. Type to find one, or choose **Edit this space…** to set its name, symbol and default model. Reorder spaces in **Settings → Spaces**.
+
+The row at the bottom of the sidebar holds the spaces you used last, and any space where an agent is working or needs you. Swipe or press **Control+Tab** to move through that row, or press **Command+1** through **Command+9** on macOS (Ctrl+1 through Ctrl+9 on Linux) to jump directly. **Pin** keeps a chat at the top of its space.
 
 Every composer has its own model picker. Search for a model or enter an exact model ID and choose its provider. You can return to **Use space default**. Changing models during a reply affects the next prompt.
 
@@ -60,9 +64,17 @@ Switching providers keeps the transcript and working folder but starts a fresh p
 
 ## Work inside a thread
 
+The sidebar lists your drafts first, then threads that need you, then the ones that are running. A green check marks a reply you haven't opened yet. Right-click a thread to pin, rename, settle, archive or split it.
+
+A new thread joins the sidebar once you type in it. Until you send it, it stays at the top with an orange line under it, and Globe saves the text. An empty new thread is gone when you open another one, even if you changed its model. If it already has its own worktree, it moves to **Settled** instead, so you can still reach the folder.
+
+**Settle** a thread when you are done with it for now, or press **⇧⌘S**. It moves to **Settled** at the bottom of the list, and Globe opens the next thread. You can still open, search and read it, and your next message reopens it. Globe settles a thread by itself after a week without a message or a reply. It leaves pinned threads, thread groups and threads with an open terminal or run panel alone.
+
+Press **⌘S** to hide the sidebar. Move the pointer to the left edge of the window to bring it back for a moment.
+
 Drag one sidebar thread onto another in the same space. Globe opens a **Thread group** with the thread you dropped on at the left and the one you dragged at the right. Drop more threads onto the group to add panes. Each chat keeps its own model, worktree and draft.
 
-Click a member to return to the group and focus that pane. Drag one member onto another to swap them. Use **×** to remove a member or **Ungroup** to separate all the chats. Both keep the chats open. Globe remembers group membership and order when you reopen the space. Unsent drafts still live only in memory.
+Click a member to return to the group and focus that pane. Drag one member onto another to swap them. Use **×** to remove a member or **Ungroup** to separate all the chats. Both keep the chats open. Globe remembers group membership and order when you reopen the space.
 
 Press **⌘K** to find a space, thread, file or action. The command bar looks for files in the focused thread.
 
@@ -72,7 +84,7 @@ Press **⌘K** to find a space, thread, file or action. The command bar looks fo
 
 Click **Split** inside a tool to keep the conversation beside it. Narrow windows can scroll sideways across panes.
 
-**Effort** sets a reasoning preference for the next prompt. Inherit leaves the setting to the provider, which can retain an earlier choice in a resumed session. During a reply, press Enter to queue another message. The queue advances on success and pauses on Stop, failure or a model mismatch. When an agent asks for permission or asks a question, type what to do instead and press Enter to decline with that text. Codex can’t take a reason with a decline, so Globe queues the text as a follow-up. Unsent drafts and queued messages are held in memory.
+**Effort** sets a reasoning preference for the next prompt. Inherit leaves the setting to the provider, which can retain an earlier choice in a resumed session. During a reply, press Enter to queue another message. The queue advances on success and pauses on Stop, failure or a model mismatch. When an agent asks for permission or asks a question, type what to do instead and press Enter to decline with that text. Codex can’t take a reason with a decline, so Globe queues the text as a follow-up. Queued messages, and unsent text in a thread that already has messages, are held in memory.
 
 ## Review on GitHub
 

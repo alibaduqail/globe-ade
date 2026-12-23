@@ -49,7 +49,8 @@ pub(super) fn button(id: impl Into<ElementId>, name: &'static str) -> Stateful<D
 
 impl Shell {
     pub(super) fn focus_page(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.profile.is_some() || self.commands.is_some() {
+        self.mark_read(cx);
+        if self.profile.is_some() || self.commands.is_some() || self.finder.is_some() {
             return;
         }
         let space = &self.spaces[self.active];
@@ -57,12 +58,9 @@ impl Shell {
             && space.page == Page::Chat
             && !space.threads[space.selected].read(cx).archived()
         {
-            space.threads[space.selected]
-                .read(cx)
-                .draft_focus(cx)
-                .focus(window, cx);
-        } else if self.panel.is_none() && space.page == Page::Example {
-            cx.focus_view(&space.example, window);
+            space.threads[space.selected].update(cx, |chat, cx| {
+                chat.draft_focus(window, cx).focus(window, cx);
+            });
         } else {
             window.focus(&self.focus, cx);
         }
@@ -72,6 +70,8 @@ impl Shell {
         if self.panel.is_none() {
             self.spaces[self.active].graph.update(cx, |g, _| g.stop());
             self.slide = None;
+            self.peek = None;
+            self.finder = None;
             self.swipe = Swipe::default();
             self.panel = Some(Panel::Appearance);
             self.focus_page(window, cx);

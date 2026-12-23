@@ -20,7 +20,7 @@ impl Chat {
     /// `InputState::set_value` emits no change event, so every caller that
     /// clears the draft with it must also call this.
     pub(super) fn track_reply(&mut self, cx: &App) {
-        if self.draft.read(cx).value().trim().is_empty() {
+        if self.draft_value(cx).trim().is_empty() {
             self.reply_to = self.request_id();
         }
     }
@@ -31,7 +31,7 @@ impl Chat {
             self.reply_to.as_ref() == Some(id)
                 && self.pending.is_none()
                 && self.can_queue()
-                && !self.draft.read(cx).value().trim().is_empty()
+                && !self.draft_value(cx).trim().is_empty()
         })
     }
 
@@ -60,7 +60,7 @@ impl Chat {
             let mut message = denial("");
             if self.replying_to(cx).is_some() {
                 if self.decline_carries_reply() {
-                    message = denial(&self.draft.read(cx).value());
+                    message = denial(&self.draft_value(cx));
                 } else {
                     self.enqueue(window, cx);
                 }

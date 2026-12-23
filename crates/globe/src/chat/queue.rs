@@ -10,6 +10,12 @@ pub(super) struct Queue {
     pub paused: bool,
 }
 
+impl Queue {
+    pub fn is_empty(&self) -> bool {
+        self.messages.is_empty()
+    }
+}
+
 impl Chat {
     pub(super) fn can_queue(&self) -> bool {
         self.checkout.preparing.is_none()
@@ -33,7 +39,8 @@ impl Chat {
         if !self.can_queue() {
             return;
         }
-        let text = self.draft.read(cx).value().to_string();
+        let draft = self.draft(window, cx);
+        let text = draft.read(cx).value().to_string();
         if text.trim().is_empty() {
             return;
         }
@@ -41,8 +48,7 @@ impl Chat {
             self.queue.paused = false;
         }
         self.queue.messages.push_back(self.submission(text));
-        self.draft
-            .update(cx, |input, cx| input.set_value("", window, cx));
+        draft.update(cx, |input, cx| input.set_value("", window, cx));
         self.track_reply(cx);
         self.mentions = Default::default();
         cx.notify();

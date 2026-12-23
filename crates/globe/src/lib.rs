@@ -5,7 +5,6 @@ mod archive;
 mod chat;
 mod discovery;
 mod environment;
-mod example;
 mod explorer;
 mod files;
 mod flow;
@@ -19,6 +18,7 @@ mod live;
 mod migration;
 mod model_picker;
 mod models;
+mod motion;
 mod palette;
 mod review;
 mod runner;
@@ -27,24 +27,46 @@ mod spaces;
 mod split;
 mod terminal;
 mod theme;
-mod transcript;
 
 use gpui::{prelude::*, *};
-use shell::Shell;
+use shell::{Shell, Startup};
 
 fn initialize(cx: &mut App) {
     gpui_component::init(cx);
     gpui_component::Theme::change(gpui_component::ThemeMode::Dark, None, cx);
+    // The library's black menus stand out against the rest of Globe.
+    gpui_component::Theme::update(cx, |theme| {
+        theme.colors.popover = rgb(0x18171d).into();
+    });
 }
 
+#[cfg(test)]
 fn root(window: &mut Window, cx: &mut Context<gpui_component::Root>) -> gpui_component::Root {
-    let shell = cx.new(|cx| Shell::new(window, cx));
+    let shell = cx.new(|cx| Shell::open(None, window, cx));
     gpui_component::Root::new(shell, window, cx)
+}
+
+/// With `GLOBE_PERF_LAUNCH` set, prints the time to the first frame, then quits.
+fn report_launch(started: std::time::Instant, window: &Window) {
+    if std::env::var_os("GLOBE_PERF_LAUNCH").is_none() {
+        return;
+    }
+    println!("PERF launch_window_ms={}", started.elapsed().as_millis());
+    // The second callback runs once the first frame has been presented.
+    window.on_next_frame(move |window, _| {
+        window.on_next_frame(move |_, cx| {
+            println!("PERF launch_frame_ms={}", started.elapsed().as_millis());
+            cx.quit();
+        });
+        window.refresh();
+    });
 }
 
 /// Starts the app and blocks until it quits.
 pub fn run() {
-    gpui_platform::application().run(|cx: &mut App| {
+    let started = std::time::Instant::now();
+    let startup = Startup::begin(spaces::Settings::path());
+    gpui_platform::application().run(move |cx: &mut App| {
         initialize(cx);
         shell::register_menu(cx);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
@@ -61,7 +83,11 @@ pub fn run() {
                 window_background: WindowBackgroundAppearance::Blurred,
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| root(window, cx)),
+            move |window, cx| {
+                report_launch(started, window);
+                let shell = cx.new(|cx| Shell::new(startup, window, cx));
+                cx.new(|cx| gpui_component::Root::new(shell, window, cx))
+            },
         )
         .detach_and_log_err(cx);
         cx.activate(true);

@@ -2,9 +2,9 @@
 //! separate kinds of edges. Only the active space needs a filesystem watcher.
 mod orbit;
 use crate::{
-    index::{self, Snapshot},
+    index::{self, Index, Snapshot},
+    motion::reduce_motion,
     theme::Theme,
-    transcript::reduce_motion,
 };
 use euclid::default::{Vector2D, Vector3D};
 use gpui::{prelude::*, *};
@@ -47,6 +47,9 @@ fn direction(path: &Path) -> Position {
 }
 
 impl Atlas {
+    fn status(&self) -> Option<&'static str> {
+        self.data.files.is_empty().then_some("No files yet")
+    }
     fn simplify(data: &mut Snapshot) {
         // The drawing is undirected. Reciprocal imports share a single arc.
         for (a, b) in &mut data.links {
@@ -138,7 +141,6 @@ struct Arrival {
 pub struct Graph {
     atlas: Arc<Atlas>,
     arrival: Arrival,
-    pub expanded: bool,
     pub theme: Theme,
     orbit: Orbit,
     drag: Option<Point<Pixels>>,
@@ -155,19 +157,18 @@ fn watch_folder(
     let mut watcher =
         notify::recommended_watcher(move |result: notify::Result<notify::Event>| match result {
             Ok(event) if !event.kind.is_access() => {
+                let rescan = event.need_rescan();
                 for path in event.paths {
-                    let Ok(rel) = path.strip_prefix(&base) else {
-                        continue;
+                    // A full channel still holds a path, and any path leads to a whole scan.
+                    let changed = match path.strip_prefix(&base) {
+                        Ok(rel) => rel,
+                        // Events were lost somewhere below a folder that holds this one.
+                        Err(_) if rescan && base.starts_with(&path) => Path::new(""),
+                        Err(_) => continue,
                     };
-                    if rel.components().any(|s| {
-                        matches!(
-                            s.as_os_str().to_str(),
-                            Some(".git" | "target" | ".verify" | "node_modules" | "dist")
-                        )
-                    }) {
-                        continue;
+                    if index::affects_scan(changed) {
+                        let _ = tx.try_send(changed.to_owned());
                     }
-                    let _ = tx.try_send(rel.to_owned());
                 }
             }
             Err(_) => {
@@ -184,7 +185,6 @@ impl Graph {
         Self {
             atlas: Arc::default(),
             arrival: Arrival::default(),
-            expanded: false,
             theme,
             orbit: Orbit::facing(0.24, -0.18),
             drag: None,
@@ -203,19 +203,21 @@ impl Graph {
                 .background_spawn(async move { watch_folder(&path, tx) })
                 .await;
             let mut changed = Vec::new();
+            let mut index = Index::new(root);
             loop {
-                let path = root.clone();
                 let old = previous.clone();
-                let result = cx
+                let result;
+                (index, result) = cx
                     .background_spawn(async move {
-                        index::scan(&path).map(|mut data| {
+                        let result = index.scan().map(|mut data| {
                             Atlas::simplify(&mut data);
                             if data == old.data {
                                 old
                             } else {
                                 Arc::new(Atlas::build(data))
                             }
-                        })
+                        });
+                        (index, result)
                     })
                     .await;
                 if let Ok(atlas) = &result {
@@ -224,6 +226,7 @@ impl Graph {
                 if this
                     .update(cx, |graph, cx| {
                         match result {
+                            Ok(atlas) if graph.shows(&atlas, &changed) => return,
                             Ok(atlas) => {
                                 graph.install(atlas, &changed, cx.background_executor().now())
                             }
@@ -252,6 +255,14 @@ impl Graph {
         })
     }
 
+    /// Whether installing `atlas` would show nothing new. An ignored file that keeps changing, such
+    /// as a log, should not redraw the window.
+    fn shows(&self, atlas: &Arc<Atlas>, changes: &[PathBuf]) -> bool {
+        Arc::ptr_eq(&self.atlas, atlas)
+            && self.status == atlas.status()
+            && !changes.iter().any(|path| atlas.paths.contains(path))
+    }
+
     fn install(&mut self, atlas: Arc<Atlas>, changes: &[PathBuf], now: Instant) {
         // Start facing a hub. Preserve the camera as the project grows.
         if self.atlas.paths.is_empty()
@@ -265,7 +276,7 @@ impl Graph {
             self.orbit = Orbit::facing((-x).atan2(z) + 0.14, y.atan2(x.hypot(z)) + 0.12);
         }
         let initial = self.atlas.paths.is_empty() && changes.is_empty();
-        self.status = atlas.data.files.is_empty().then_some("No files yet");
+        self.status = atlas.status();
         let elapsed = self.animation_time(now);
         let old: HashMap<_, _> = self
             .atlas
@@ -320,7 +331,7 @@ impl Graph {
     }
 
     pub fn contains(&self, point: Point<Pixels>) -> bool {
-        self.expanded && self.bounds.contains(&point)
+        self.bounds.contains(&point)
     }
 
     pub fn stop(&mut self) {
@@ -334,9 +345,6 @@ impl Graph {
     }
 
     pub fn scroll(&mut self, e: &ScrollEvent, now: Instant, cx: &mut Context<Self>) {
-        if !self.expanded {
-            return;
-        }
         self.drag = None;
         self.hover = None;
         let delta = self.rotation_delta(e.delta.pixel_delta(px(22.)));
@@ -350,7 +358,7 @@ impl Graph {
     fn radius(&self) -> f32 {
         let w = f32::from(self.bounds.size.width);
         let h = f32::from(self.bounds.size.height);
-        (w.min(h) * if self.expanded { 0.415 } else { 0.46 }).max(1.)
+        (w.min(h) * 0.415).max(1.)
     }
 
     fn screen(&self, p: Position) -> (Point<Pixels>, f32) {
@@ -363,8 +371,7 @@ impl Graph {
     }
 
     fn pointer(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.expanded
-            && ev.dragging()
+        if ev.dragging()
             && let Some(from) = self.drag
         {
             let delta = ev.position - from;
@@ -386,7 +393,7 @@ impl Graph {
             .filter_map(|(i, &p)| {
                 let d = ev.position - self.screen(p).0;
                 let dist = f32::from(d.x).hypot(f32::from(d.y));
-                (dist < if self.expanded { 14. } else { 8. }).then_some((i, dist))
+                (dist < 14.).then_some((i, dist))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(i, _)| i);
@@ -395,23 +402,26 @@ impl Graph {
             cx.notify();
         }
     }
-
-    pub fn toggle(&mut self, expanded: bool, cx: &mut Context<Self>) {
-        self.expanded = expanded;
-        self.stop();
-        cx.notify();
-    }
 }
 
-fn dot(window: &mut Window, center: Point<Pixels>, radius: f32, color: Hsla) {
+fn dot(center: Point<Pixels>, radius: f32, color: Hsla) -> PaintQuad {
     let r = px(radius);
-    window.paint_quad(
-        fill(
-            Bounds::new(center - point(r, r), size(r * 2., r * 2.)),
-            color,
-        )
-        .corner_radii(r),
-    );
+    fill(
+        Bounds::new(center - point(r, r), size(r * 2., r * 2.)),
+        color,
+    )
+    .corner_radii(r)
+}
+
+// Placing each dot among everything painted before it costs more than drawing
+// it. A layer is placed once and still draws its dots in the order given. It
+// must hold nothing but dots, because a layer draws all of its shadows first.
+fn paint_dots(window: &mut Window, dots: &mut Vec<PaintQuad>) {
+    window.paint_layer(|window| {
+        for dot in dots.drain(..) {
+            window.paint_quad(dot);
+        }
+    });
 }
 
 // These hairlines move on every frame. Trace their two sides directly to
@@ -443,8 +453,9 @@ fn paint_lines(window: &mut Window, path: PathBuilder, color: Hsla) {
     }
 }
 
-const PREVIEW_LINKS: usize = 120;
-const EXPANDED_LINKS: usize = 288;
+/// Above this many links, hubs lose their glow.
+const CROWDED_LINKS: usize = 120;
+const DRAWN_LINKS: usize = 288;
 
 fn visible_edges(
     edges: &[(usize, usize)],
@@ -472,16 +483,13 @@ impl Graph {
         let warm = Hsla::from(rgb(self.theme.top.colors().1));
         let cool = Hsla::from(rgb(self.theme.bottom.colors().1));
         let white = gpui::white();
-        let big = self.expanded;
         let rim = px(self.radius() * 0.95);
         let sphere = Bounds::new(center - point(rim, rim), size(rim * 2., rim * 2.));
-        if big {
-            window.paint_drop_shadows(
-                sphere,
-                Corners::all(rim),
-                &[BoxShadow::new(px(0.), px(0.), cool.opacity(0.13)).blur_radius(rim * 0.18)],
-            );
-        }
+        window.paint_drop_shadows(
+            sphere,
+            Corners::all(rim),
+            &[BoxShadow::new(px(0.), px(0.), cool.opacity(0.13)).blur_radius(rim * 0.18)],
+        );
         window.paint_quad(
             fill(
                 sphere,
@@ -521,19 +529,15 @@ impl Graph {
         for i in 0..7 {
             circle(0., Some(i as f32 * std::f32::consts::PI / 7.));
         }
-        paint_lines(window, grid, white.opacity(if big { 0.115 } else { 0.17 }));
+        paint_lines(window, grid, white.opacity(0.115));
         let coords = (0..world.points.len())
             .map(|i| self.screen(self.position(i, t)))
             .collect::<Vec<_>>();
         let mut active = vec![false; coords.len()];
         let mut emphasis = PathBuilder::fill();
         for (edges, files, budget) in [
-            (&world.folders, false, if big { 1500 } else { 500 }),
-            (
-                &world.data.links,
-                true,
-                if big { EXPANDED_LINKS } else { PREVIEW_LINKS },
-            ),
+            (&world.folders, false, 1500),
+            (&world.data.links, true, DRAWN_LINKS),
         ] {
             let mut lines = PathBuilder::fill();
             for (i, j, highlighted) in visible_edges(edges, budget, self.hover) {
@@ -541,7 +545,7 @@ impl Graph {
                 let (path, width) = if highlighted {
                     active[i] = true;
                     active[j] = true;
-                    (&mut emphasis, if big { 1.5 } else { 1. })
+                    (&mut emphasis, 1.5)
                 } else {
                     (&mut lines, if files { 1.15 } else { 0.7 })
                 };
@@ -567,8 +571,9 @@ impl Graph {
             );
         }
         paint_lines(window, emphasis, white.opacity(0.92));
+        let mut dots = Vec::new();
         let mut labels = Vec::new();
-        let crowded = world.data.links.len() > PREVIEW_LINKS;
+        let crowded = world.data.links.len() > CROWDED_LINKS;
         for (i, &(p, z)) in coords.iter().enumerate() {
             let front = (1. + z) / 2.;
             let folder = i >= world.data.files.len();
@@ -595,16 +600,15 @@ impl Graph {
             } else {
                 white
             };
-            let scale = if big { 1. } else { 0.68 };
-            let r = (2.
+            let r = 2.
                 + front * 1.9
                 + (world.degree[i] as f32).sqrt() * 1.4
-                + if bright { 2. } else { 0. })
-                * scale;
+                + if bright { 2. } else { 0. };
             if fresh {
-                dot(window, p, r * (2. + 5. * t), warm.opacity(0.29 * pulse));
+                dots.push(dot(p, r * (2. + 5. * t), warm.opacity(0.29 * pulse)));
             }
             if selected || fresh || (!crowded && (hub || bright)) {
+                paint_dots(window, &mut dots);
                 let radius = px(r * 1.5);
                 window.paint_drop_shadows(
                     Bounds::new(p - point(radius, radius), size(radius * 2., radius * 2.)),
@@ -616,22 +620,22 @@ impl Graph {
                 );
             }
             if hub || bright || fresh {
-                dot(window, p, r * 1.9, tint.opacity(0.13 * strength));
+                dots.push(dot(p, r * 1.9, tint.opacity(0.13 * strength)));
             }
-            dot(window, p, r, tint.opacity(strength));
+            dots.push(dot(p, r, tint.opacity(strength)));
             if hub {
-                dot(window, p, r * 0.36, white.opacity(strength * 0.85));
+                dots.push(dot(p, r * 0.36, white.opacity(strength * 0.85)));
             }
             if folder {
-                dot(window, p, r * 0.55, Hsla::from(rgb(0x262231)));
+                dots.push(dot(p, r * 0.55, Hsla::from(rgb(0x262231))));
             }
-            if big
-                && label_opacity > 0.
+            if label_opacity > 0.
                 && (bright || (self.hover.is_none() && !folder && (hub || world.paths.len() < 14)))
             {
                 labels.push((i, p));
             }
         }
+        paint_dots(window, &mut dots);
         // Reserve room for the hovered file before placing other labels.
         labels.sort_by_key(|(i, _)| (self.hover != Some(*i), std::cmp::Reverse(world.degree[*i])));
         let mut occupied = Vec::new();
@@ -687,7 +691,7 @@ impl Render for Graph {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = cx.background_executor().now();
         let reduced = reduce_motion(cx);
-        if reduced || !self.expanded {
+        if reduced {
             self.orbit.stop();
         }
         let t = if reduced {
@@ -727,7 +731,6 @@ impl Render for Graph {
                 }
             )
         };
-        let big = self.expanded;
         div()
             .id("graph")
             .debug_selector(|| "graph".into())
@@ -744,21 +747,19 @@ impl Render for Graph {
                 }
             }))
             .on_mouse_move(cx.listener(Self::pointer))
-            .when(big, |s| {
-                s.cursor(CursorStyle::OpenHand)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                            this.stop();
-                            this.drag = Some(event.position);
-                            cx.notify();
-                        }),
-                    )
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, _| this.drag = None),
-                    )
-            })
+            .cursor(CursorStyle::OpenHand)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    this.stop();
+                    this.drag = Some(event.position);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.drag = None),
+            )
             .child(
                 canvas(
                     cx.processor(|this, bounds: Bounds<Pixels>, _, _| this.bounds = bounds),
@@ -773,7 +774,7 @@ impl Render for Graph {
             .child(
                 div()
                     .flex_shrink_0()
-                    .text_size(px(if big { 13. } else { 11.5 }))
+                    .text_size(px(13.))
                     .line_height(px(20.))
                     .text_color(rgba(0xffffffc0))
                     .max_w(relative(0.94))
@@ -781,6 +782,68 @@ impl Render for Graph {
                     .child(detail),
             )
     }
+}
+
+/// Takes a name, a number of samples, and what one sample runs.
+#[cfg(test)]
+type Sampler<'a> = &'a mut dyn FnMut(&str, usize, &mut dyn FnMut());
+
+/// Measures the scan, the layout and a frame of each globe on a private copy
+/// of `root`'s listed files.
+#[cfg(test)]
+pub(crate) fn perf(root: &Path, sample: Sampler) {
+    use gpui::{TestAppContext, TestDispatcher, VisualTestContext};
+    use std::fs;
+    let copy = tempfile::tempdir().unwrap();
+    let copy = copy.path().canonicalize().unwrap();
+    for file in index::scan(root).unwrap().files {
+        fs::create_dir_all(copy.join(&file).parent().unwrap()).unwrap();
+        fs::copy(root.join(&file), copy.join(&file)).unwrap();
+    }
+    sample("graph_scan_cold", 9, &mut || {
+        index::scan(&copy).unwrap();
+    });
+    let edited = copy.join("crates/globe/src/lib.rs");
+    let text = fs::read_to_string(&edited).unwrap();
+    let mut edits = 0;
+    // `Graph::watch` keeps one index for as long as it runs.
+    let mut index = Index::new(copy.clone());
+    index.scan().unwrap();
+    sample("graph_rescan_one_edit", 15, &mut || {
+        edits += 1;
+        fs::write(&edited, format!("{text}// edit {edits}\n")).unwrap();
+        index.scan().unwrap();
+    });
+    let mut data = index::scan(&copy).unwrap();
+    Atlas::simplify(&mut data);
+    sample("graph_layout", 9, &mut || {
+        Atlas::build(data.clone());
+    });
+
+    // The same text system as the app, because the globe shapes labels.
+    let dispatcher = TestDispatcher::new(0);
+    #[cfg(target_os = "macos")]
+    let mut cx = {
+        let text = Arc::new(gpui_platform_apple::AppleTextSystem::new());
+        TestAppContext::build_with_text_system(dispatcher, None, text)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let mut cx = TestAppContext::build(dispatcher, None);
+    let atlas = Arc::new(Atlas::build(data));
+    let (graph, view) = cx.add_window_view(|_, _| Graph::new(Theme::for_space(0)));
+    graph.update(view, |graph, cx| {
+        graph.install(atlas, &[], cx.background_executor().now());
+    });
+    let turn = |view: &mut VisualTestContext| {
+        view.update(|window, cx| {
+            graph.update(cx, |graph, _| graph.orbit.rotate(Vector2D::new(0.02, 0.01)));
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+    };
+    view.simulate_resize(size(px(1000.), px(800.)));
+    sample("graph_frame", 60, &mut || turn(view));
+    cx.quit();
 }
 
 #[cfg(test)]
@@ -855,11 +918,30 @@ mod tests {
         assert_eq!(graph.atlas.data.files.len(), 2);
     }
 
+    #[test]
+    fn only_visible_changes_are_installed() {
+        let mut graph = Graph::new(Theme::for_space(0));
+        let now = Instant::now();
+        let empty = graph.atlas.clone();
+        // The first scan of an empty folder still replaces "Reading files…".
+        assert!(!graph.shows(&empty, &[]));
+        graph.install(empty.clone(), &[], now);
+        assert!(graph.shows(&empty, &[]));
+
+        let base = project(&["a.rs", "b.rs"]);
+        assert!(!graph.shows(&base, &["a.rs".into()]));
+        graph.install(base.clone(), &["a.rs".into()], now);
+        assert!(graph.shows(&base, &["debug.log".into()]));
+        assert!(!graph.shows(&base, &["debug.log".into(), "b.rs".into()]));
+        assert!(!graph.shows(&project(&["a.rs", "b.rs"]), &[]));
+        graph.status = Some("Folder unavailable");
+        assert!(!graph.shows(&base, &[]));
+    }
+
     #[gpui::test]
     fn files_respond_to_hover_and_the_globe_rotates(cx: &mut TestAppContext) {
         let (graph, cx) = cx.add_window_view(|_, cx| {
             let mut graph = Graph::new(Theme::for_space(0));
-            graph.expanded = true;
             graph.install(
                 project(&["a.rs", "b.rs", "c.rs"]),
                 &[],

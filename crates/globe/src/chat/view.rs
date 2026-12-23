@@ -64,37 +64,51 @@ impl Chat {
             .unwrap_or_default()
             .to_string_lossy()
             .to_string();
+        let title = self.record.title.clone();
         bar.on_mouse_down(MouseButton::Left, |e, w, _| {
             if e.click_count == 2 {
                 w.zoom_window()
             }
         })
         .child(
-            div()
-                .truncate()
-                .max_w(relative(0.23))
-                .text_color(rgb(0xaaa7b7))
-                .child(project),
+            container_query(move |size, _, _| {
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    // A narrow split pane has no room for both names.
+                    .when(size.width >= px(240.), |s| {
+                        s.child(
+                            div()
+                                .truncate()
+                                .max_w(relative(0.4))
+                                .text_color(rgb(0xaaa7b7))
+                                .child(project.clone()),
+                        )
+                        .child(div().text_color(rgb(0x888593)).child("/"))
+                    })
+                    .child(
+                        div()
+                            .debug_selector(|| "thread-title".into())
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title.clone()),
+                    )
+            })
+            .flex_1()
+            .w(px(0.))
+            .h_full(),
         )
-        .child(div().text_color(rgb(0x888593)).child("/"))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(self.record.title.clone()),
-        )
-        .when(
-            !self.archived() && self.checkout.preparing.is_none(),
-            |bar| {
-                bar.child(
-                    button("pin", if self.pinned() { "Unpin" } else { "Pin" })
-                        .when(self.pinned(), |b| b.text_color(rgb(0xd5c0ff)))
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_pin(cx))),
-                )
-            },
-        )
+        .when(self.open() && self.checkout.preparing.is_none(), |bar| {
+            bar.child(
+                button("pin", if self.pinned() { "Unpin" } else { "Pin" })
+                    .when(self.pinned(), |b| b.text_color(rgb(0xd5c0ff)))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_pin(cx))),
+            )
+        })
         .child(
             button("rename", "Rename").on_click(cx.listener(|this, _, w, cx| {
                 if this.checkout.preparing.is_none() {
@@ -102,6 +116,13 @@ impl Chat {
                 }
             })),
         )
+        .when(self.can_settle(), |s| {
+            let title = if self.settled() { "Reopen" } else { "Settle" };
+            s.child(
+                button("settle", title)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_settled(cx))),
+            )
+        })
         .when(!self.busy(), |s| {
             s.child(
                 button(
@@ -157,9 +178,11 @@ impl Chat {
             )
     }
 
-    fn composer(&self, cx: &mut Context<Self>) -> Div {
+    fn composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let draft = self.draft(window, cx);
         let busy = self.busy();
-        let (state, color) = self.badge();
+        let state = self.state();
+        let (state, color) = (state.label(), state.color());
         let action = if busy {
             button("stop", if self.stopping { "Stopping…" } else { "Stop" })
                 .bg(rgb(0x6e3e46))
@@ -187,7 +210,7 @@ impl Chat {
             .children(self.effort_bar(cx));
         self.with_mentions(root, cx)
             .child(
-                Textarea::new(&self.draft)
+                Textarea::new(&draft)
                     .appearance(false)
                     .bordered(false)
                     .aria_label("Message agent")
@@ -220,7 +243,7 @@ impl Chat {
                     .when(
                         self.can_queue()
                             && self.replying_to(cx).is_none()
-                            && !self.draft.read(cx).value().trim().is_empty(),
+                            && !draft.read(cx).value().trim().is_empty(),
                         |s| {
                             s.child(
                                 button("queue", "Queue")
@@ -256,6 +279,7 @@ impl Chat {
 
 impl Render for Chat {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.draft(window, cx);
         match &self.checkout.page {
             Page::Review(view) => return div().size_full().child(view.clone()),
             Page::Setup(form) => return self.setup_view(form, cx),
@@ -312,21 +336,19 @@ impl Chat {
         } else {
             px(30.)
         };
+        // The transcript runs to the edge of the pane, where its map is.
         let mut body = div()
             .flex()
             .flex_col()
-            .flex_1()
-            .min_h_0()
+            .when(empty, |body| body.flex_1().min_h_0())
             .w_full()
             .max_w(px(900.))
             .px(inset)
             .pb(inset)
             .gap(px(10.));
-        body = if empty {
-            body.child(self.welcome())
-        } else {
-            body.child(div().flex_1().min_h_0().child(self.live.clone()))
-        };
+        if empty {
+            body = body.child(self.welcome());
+        }
         if let Some(error) = &self.error {
             body = body.child(
                 div()
@@ -365,7 +387,19 @@ impl Chat {
             if let Some(request) = self.request_panel(window, cx) {
                 body = body.child(request);
             }
-            body = body.children(self.handoff_bar(cx)).child(self.composer(cx));
+            if self.settled() && !self.busy() {
+                body = body.child(
+                    div()
+                        .debug_selector(|| "settled-note".into())
+                        .text_center()
+                        .text_color(rgb(0xbab6ca))
+                        .text_size(px(13.))
+                        .child("Settled · Your next message reopens this thread."),
+                );
+            }
+            body = body
+                .children(self.handoff_bar(cx))
+                .child(self.composer(window, cx));
         }
         div()
             .size_full()
@@ -382,8 +416,12 @@ impl Chat {
                     .flex()
                     .flex_col()
                     .items_center()
+                    .gap(px(10.))
                     .flex_1()
                     .min_h_0()
+                    .when(!empty, |el| {
+                        el.child(div().w_full().flex_1().min_h_0().child(self.live.clone()))
+                    })
                     .child(body),
             )
             .when_some(self.picker.as_ref(), |root, picker| {

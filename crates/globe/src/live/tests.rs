@@ -1,7 +1,22 @@
 use super::{Key, Live};
 use globe_core::claude::{self, Decoder};
-use globe_core::session::{BlockContent, BlockId, BlockKind, Command, Event, Outcome, Session};
-use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
+use globe_core::session::{
+    BlockContent, BlockId, BlockKind, Command, Event, Outcome, Session, ToolCallId,
+};
+use gpui::{
+    AppContext, Entity, Modifiers, MouseButton, Pixels, Point, ScrollDelta, ScrollEvent,
+    TestAppContext, VisualTestContext, point, px, size,
+};
+use std::time::Duration;
+
+impl Live {
+    /// The Markdown the last row has parsed, if that row is in view.
+    pub(crate) fn drawn_tail(&self, cx: &gpui::App) -> Option<String> {
+        let tail = self.tail.as_ref()?.upgrade()?;
+        assert!(!tail.read(cx).is_parsing());
+        Some(tail.read(cx).rendered_text().as_str().to_owned())
+    }
+}
 
 fn open(cx: &mut TestAppContext) -> (Entity<Live>, &mut VisualTestContext) {
     cx.update(crate::initialize);
@@ -46,7 +61,7 @@ fn recorded_tools_expand_and_collapse_independently(cx: &mut TestAppContext) {
         assert_eq!(live.finished_turns, 1);
         let tool = live.sections[2].details.as_ref().unwrap();
         assert!(tool.expanded);
-        assert!(!tool.output.as_ref().unwrap().parts.is_empty());
+        assert!(tool.output.as_ref().unwrap().len() > 0);
         assert!(!live.sections[3].details.as_ref().unwrap().expanded);
     });
     let first = cx.debug_bounds("live-disclosure-2").unwrap().center();
@@ -96,9 +111,405 @@ fn scrolling_up_pauses_follow_and_the_final_block_replaces_the_stream(cx: &mut T
     });
     sync(&view, &session, cx);
     view.read_with(cx, |live, _| {
-        assert_eq!(live.sections[2].body.parts[0].as_str(), "Corrected");
+        assert_eq!(live.sections[2].body.part(0).as_str(), "Corrected");
         assert!(matches!(live.sections[3].key, Key::Notice(0)));
-        assert_eq!(live.sections[3].body.parts[0].as_str(), "Stopped");
+        assert_eq!(live.sections[3].body.part(0).as_str(), "Stopped");
         assert_eq!(live.list.item_count(), 4);
     });
+}
+
+#[gpui::test]
+fn a_collapsed_tool_shows_the_result_that_arrived_after_its_input(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let mut session = Session::new();
+    let block: BlockId = serde_json::from_str("5").unwrap();
+    let call = ToolCallId::new("call");
+    let tool = |live: &Live| {
+        let section = &live.sections[2];
+        let details = section.details.as_ref().unwrap();
+        let output = details.output.as_ref().map(|o| o.part(0).to_string());
+        (details.finished, section.body.len(), output)
+    };
+    session.apply(Event::Sent(Command::Prompt("Look".into())));
+    session.apply(Event::BlockCompleted {
+        block,
+        content: BlockContent::ToolCall {
+            call: call.clone(),
+            name: "Bash".into(),
+            input: serde_json::json!({ "command": "ls" }),
+        },
+        aborted: false,
+    });
+    sync(&view, &session, cx);
+    view.read_with(cx, |live, _| assert_eq!(tool(live), (false, 0, None)));
+
+    session.apply(Event::ToolFinished {
+        call,
+        output: "src".into(),
+        is_error: false,
+    });
+    sync(&view, &session, cx);
+    // The header shows the result, but nobody needs its rows yet.
+    view.read_with(cx, |live, _| {
+        assert_eq!(tool(live), (true, 0, None));
+        assert_eq!(live.list.item_count(), 3);
+    });
+    view.update(cx, |live, cx| live.toggle(2, cx));
+    view.read_with(cx, |live, _| {
+        assert_eq!(tool(live), (true, 1, Some("src".to_owned())));
+        assert_eq!(live.list.item_count(), 5);
+    });
+}
+
+#[gpui::test]
+fn the_transcript_never_holds_a_block_that_still_streams(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let mut session = Session::new();
+    let block: BlockId = serde_json::from_str("5").unwrap();
+    let holders = |session: &Session| std::sync::Arc::strong_count(&session.turns()[0].items[0]);
+    session.apply(Event::Sent(Command::Prompt("Help".into())));
+    session.apply(Event::BlockStarted {
+        block,
+        kind: BlockKind::Text,
+    });
+    session.apply(Event::BlockDelta {
+        block,
+        text: "So far".into(),
+    });
+    sync(&view, &session, cx);
+    // A second holder would make the next delta copy the whole reply.
+    assert_eq!(holders(&session), 1);
+    session.apply(Event::TurnFinished {
+        outcome: Outcome::Interrupted,
+    });
+    sync(&view, &session, cx);
+    assert_eq!(holders(&session), 2);
+    view.read_with(cx, |live, _| {
+        assert_eq!(live.sections[2].body.part(0).as_str(), "So far");
+    });
+}
+
+const REPLY: &str = "The importer walks **each folder** once.\n\n- It keeps the *local* copy.\n- It \
+skips `target/`.\n\n```rust\nfn scan(root: &Path) {\n    list(root);\n}\n```\n\nThat leaves one \
+question about the order of the results.\n\n";
+
+/// A conversation much longer than the window, scrolled to its end. A tool call ends each turn.
+fn long(cx: &mut TestAppContext) -> (Entity<Live>, Session, &mut VisualTestContext) {
+    let (view, cx) = open(cx);
+    let mut session = Session::new();
+    for i in 0..12 {
+        session.apply(Event::Sent(Command::Prompt(format!(
+            "Question {i}\nand more"
+        ))));
+        let mut complete = |id: usize, content| {
+            session.apply(Event::BlockCompleted {
+                block: serde_json::from_value((i * 10 + id).into()).unwrap(),
+                content,
+                aborted: false,
+            });
+        };
+        complete(1, BlockContent::Text(REPLY.repeat(3)));
+        let call = BlockContent::ToolCall {
+            call: ToolCallId::new(format!("call{i}")),
+            name: "Bash".into(),
+            input: serde_json::json!({ "command": "ls" }),
+        };
+        complete(2, call);
+        session.apply(Event::TurnFinished {
+            outcome: Outcome::Completed,
+        });
+    }
+    sync(&view, &session, cx);
+    (view, session, cx)
+}
+
+/// Scrolls by `y` where a positive number shows earlier rows, then draws the next frame.
+fn scroll(cx: &mut VisualTestContext, y: f32) {
+    cx.executor().advance_clock(Duration::from_millis(16));
+    if y != 0. {
+        cx.simulate_event(ScrollEvent {
+            position: point(px(300.), px(280.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(y))),
+            ..Default::default()
+        });
+    }
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    cx.run_until_parked();
+}
+
+fn shifts(view: &Entity<Live>, cx: &VisualTestContext) -> Vec<(usize, f32)> {
+    view.read_with(cx, |live, _| live.drift.borrow().shifts())
+}
+
+fn drifts(view: &Entity<Live>, cx: &VisualTestContext) -> bool {
+    shifts(view, cx).iter().any(|(_, shift)| *shift != 0.)
+}
+
+/// The tool headers on screen, by section, with how far each is drawn from its place in the list.
+fn headers(view: &Entity<Live>, cx: &mut VisualTestContext) -> Vec<(usize, Point<Pixels>, f32)> {
+    let places: Vec<_> = view.read_with(cx, |live, _| {
+        let tools = live.sections.iter().enumerate();
+        tools
+            .filter(|(_, section)| section.details.is_some())
+            .filter_map(|(i, s)| Some((i, live.list.bounds_for_item(s.start)?.top(), s.gap(0))))
+            .collect()
+    });
+    let mut found = Vec::new();
+    for (i, top, gap) in places {
+        let selector: &'static str = format!("live-disclosure-{i}").leak();
+        if let Some(bounds) = cx.debug_bounds(selector)
+            && (0. ..600.).contains(&f32::from(bounds.top()))
+        {
+            found.push((i, bounds.center(), f32::from(bounds.top() - top) - gap));
+        }
+    }
+    found
+}
+
+#[gpui::test]
+fn scrolling_makes_rows_trail_and_then_settle_in_place(cx: &mut TestAppContext) {
+    let (view, _, cx) = long(cx);
+    assert!(!drifts(&view, cx));
+    let mut furthest = 0_f32;
+    for _ in 0..30 {
+        scroll(cx, 50.);
+        let shifts = shifts(&view, cx);
+        for (i, _, drawn) in headers(&view, cx) {
+            let row = view.read_with(cx, |live, _| live.sections[i].start);
+            let (_, shift) = shifts.iter().find(|(index, _)| *index == row).unwrap();
+            // The row is drawn, and can be clicked, where the motion has it.
+            assert!((drawn - shift).abs() < 0.6, "{drawn} is not {shift}");
+        }
+        for (_, shift) in shifts {
+            assert!(shift <= 0., "a row ran ahead by {shift}");
+            furthest = furthest.min(shift);
+        }
+    }
+    assert!(furthest < -25., "the rows only trailed by {furthest}");
+    let frames = (0..90)
+        .take_while(|_| {
+            scroll(cx, 0.);
+            drifts(&view, cx)
+        })
+        .count();
+    assert!((3..60).contains(&frames), "settled after {frames} frames");
+    assert!(
+        headers(&view, cx)
+            .iter()
+            .all(|(_, _, drawn)| drawn.abs() < 0.6)
+    );
+}
+
+#[gpui::test]
+fn a_reply_that_streams_does_not_sway(cx: &mut TestAppContext) {
+    let (view, mut session, cx) = long(cx);
+    let block: BlockId = serde_json::from_str("900").unwrap();
+    session.apply(Event::Sent(Command::Prompt("More".into())));
+    session.apply(Event::BlockStarted {
+        block,
+        kind: BlockKind::Text,
+    });
+    let mut stream = |view: &Entity<Live>, cx: &mut VisualTestContext| {
+        session.apply(Event::BlockDelta {
+            block,
+            text: "Another paragraph that moves the page.\n\n".into(),
+        });
+        sync(view, &session, cx);
+        scroll(cx, 0.);
+    };
+    for _ in 0..20 {
+        stream(&view, cx);
+        assert!(!drifts(&view, cx));
+    }
+    // Reading further up, new text arrives out of sight and moves nothing.
+    for _ in 0..12 {
+        scroll(cx, 60.);
+    }
+    for _ in 0..90 {
+        scroll(cx, 0.);
+    }
+    let top = view.read_with(cx, |live, _| live.list.logical_scroll_top());
+    for _ in 0..10 {
+        stream(&view, cx);
+        assert!(!drifts(&view, cx));
+    }
+    let now = view.read_with(cx, |live, _| live.list.logical_scroll_top());
+    assert_eq!(top, now);
+}
+
+#[gpui::test]
+fn reduce_motion_keeps_rows_in_place(cx: &mut TestAppContext) {
+    let (view, _, cx) = long(cx);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    let top = view.read_with(cx, |live, _| live.list.logical_scroll_top().item_ix);
+    for _ in 0..10 {
+        scroll(cx, 80.);
+        assert!(!drifts(&view, cx));
+    }
+    let now = view.read_with(cx, |live, _| live.list.logical_scroll_top().item_ix);
+    assert!(now < top);
+}
+
+#[gpui::test]
+fn a_moving_row_opens_where_it_is_drawn(cx: &mut TestAppContext) {
+    let (view, _, cx) = long(cx);
+    let moving = (0..40).find_map(|_| {
+        scroll(cx, 50.);
+        let mut headers = headers(&view, cx).into_iter();
+        headers.find(|(_, at, drawn)| *drawn < -20. && at.y > px(80.) && at.y < px(560.))
+    });
+    let (section, at, _) = moving.expect("a tool moved past");
+    cx.simulate_click(at, Modifiers::default());
+    view.read_with(cx, |live, _| {
+        assert!(live.sections[section].details.as_ref().unwrap().expanded);
+    });
+}
+
+#[gpui::test]
+fn the_map_shows_prompts_and_scrolls(cx: &mut TestAppContext) {
+    let (view, _, cx) = long(cx);
+    let map = cx.debug_bounds("map").unwrap();
+    let list = view.read_with(cx, |live, _| live.list.clone());
+    assert!(list.is_following_tail());
+    let at = |y: f32| point(map.right() - px(12.), map.top() + px(y));
+
+    assert!(cx.debug_bounds("map-hint").is_none());
+    cx.simulate_mouse_move(at(20.), None, Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("map-hint").is_some());
+
+    // A click outside the part on screen goes there, and the drag carries on from it.
+    cx.simulate_mouse_down(at(18.), MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    assert!(!list.is_following_tail());
+    assert_eq!(list.logical_scroll_top().item_ix, 0);
+    let prompt = view.read_with(cx, |live, _| live.drift.borrow().offset());
+    assert!(prompt.abs() < 1., "the first prompt is {prompt} away");
+    cx.simulate_mouse_move(at(330.), MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    let middle = view.read_with(cx, |live, _| {
+        let drift = live.drift.borrow();
+        drift.offset() / drift.limit()
+    });
+    assert!((0.25..0.75).contains(&middle), "dragged to {middle}");
+    assert!(!drifts(&view, cx));
+
+    // The end of the map is the end of the conversation, which follows new text again.
+    cx.simulate_mouse_move(at(900.), MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_mouse_up(at(900.), MouseButton::Left, Modifiers::default());
+    assert!(list.is_following_tail());
+    cx.simulate_mouse_move(at(100.), None, Modifiers::default());
+    cx.run_until_parked();
+    assert!(list.is_following_tail());
+}
+
+#[gpui::test]
+fn a_short_conversation_has_no_map(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let mut session = Session::new();
+    session.import_exchange("Hello".into(), "Hi".into());
+    sync(&view, &session, cx);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("map").is_none());
+}
+
+/// A thread in a real window root, which owns the text selection.
+fn selectable<'a>(
+    reply: &str,
+    cx: &'a mut TestAppContext,
+) -> (Entity<Live>, &'a mut VisualTestContext) {
+    cx.update(crate::initialize);
+    let mut live = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(Live::new);
+        live = Some(view.clone());
+        gpui_component::Root::new(view, window, cx)
+    });
+    let view = live.unwrap();
+    cx.simulate_resize(size(px(820.), px(620.)));
+    let mut session = Session::new();
+    session.import_exchange("Go".into(), reply.into());
+    sync(&view, &session, cx);
+    (view, cx)
+}
+
+fn copy(cx: &mut VisualTestContext) -> String {
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
+    cx.simulate_keystrokes("cmd-c");
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    copied.unwrap_or_default()
+}
+
+#[gpui::test]
+fn text_can_be_selected_across_rows(cx: &mut TestAppContext) {
+    let (view, cx) = selectable("First words.\n\nMiddle.\n\nLast words.", cx);
+    let row =
+        |index: usize| view.read_with(cx, |live, _| live.list.bounds_for_item(index).unwrap());
+    let from = row(2).bottom_left() + point(px(39.), px(-12.));
+    let to = row(4).bottom_right() + point(px(-60.), px(-12.));
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+    assert_eq!(copy(cx), "First words.\n\nMiddle.\n\nLast words.");
+}
+
+#[gpui::test]
+fn a_selection_keeps_rows_that_scroll_away(cx: &mut TestAppContext) {
+    let reply: String = (0..60).map(|i| format!("Row {i} ends.\n\n")).collect();
+    let (view, cx) = selectable(&reply, cx);
+    let list = view.read_with(cx, |live, _| live.list.clone());
+    list.scroll_to(gpui::ListOffset::default());
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+
+    let from = point(px(39.), px(200.));
+    let to = point(px(600.), px(480.));
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+    let first = view.read_with(cx, |live, _| live.selection.unwrap().first);
+    for _ in 0..12 {
+        scroll(cx, -60.);
+    }
+    let to = to + point(px(1.), px(0.));
+    cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+    assert!(list.logical_scroll_top().item_ix > first + 2);
+    // The prompt and the author come before the reply.
+    let copied = copy(cx);
+    let expected = (first - 2..60).map(|i| format!("Row {i} ends."));
+    let rows: Vec<_> = expected.take(copied.lines().count().div_ceil(2)).collect();
+    assert!(rows.len() > 20, "{copied:?}");
+    assert_eq!(copied, rows.join("\n\n"));
+
+    // It is still there after scrolling somewhere else, and gone with the next click.
+    for _ in 0..40 {
+        scroll(cx, -80.);
+    }
+    assert!(list.logical_scroll_top().item_ix > first + rows.len() + 1);
+    assert_eq!(copy(cx), copied);
+    cx.simulate_click(from, Modifiers::default());
+    scroll(cx, 0.);
+    assert_eq!(copy(cx), "");
+    assert!(view.read_with(cx, |live, _| live.selection.is_none()));
+}
+
+#[gpui::test]
+fn a_release_outside_the_window_ends_the_drag(cx: &mut TestAppContext) {
+    let (view, _, cx) = long(cx);
+    let map = cx.debug_bounds("map").unwrap();
+    let at = |y: f32| point(map.right() - px(12.), map.top() + px(y));
+    cx.simulate_mouse_down(at(100.), MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    let place = |cx: &VisualTestContext| {
+        view.read_with(cx, |live, _| live.list.logical_scroll_top().item_ix)
+    };
+    let held = place(cx);
+    // No button is down any more, and nobody said so.
+    cx.simulate_mouse_move(at(300.), None, Modifiers::default());
+    cx.simulate_mouse_move(at(500.), MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(place(cx), held);
 }

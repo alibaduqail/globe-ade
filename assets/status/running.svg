@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.5" stroke-linecap="round">
+  <!-- A planet with a satellite in orbit. The app turns it clockwise. -->
+  <circle cx="8" cy="8" r="2.7" fill="black" stroke="none"/>
+  <path d="M8 1.9A6.1 6.1 0 0 0 1.9 8" opacity="0.75"/>
+  <path d="M1.9 8A6.1 6.1 0 0 0 8 14.1" opacity="0.3"/>
+  <circle cx="8.6" cy="1.95" r="1.65" fill="black" stroke="none"/>
+</svg>

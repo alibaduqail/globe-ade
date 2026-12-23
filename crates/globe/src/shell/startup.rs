@@ -1,0 +1,238 @@
+use crate::{
+    archive::{Archive, Worker},
+    history::Record,
+    spaces::{Project, Settings},
+    theme::Theme,
+};
+use async_channel::Receiver;
+use std::path::PathBuf;
+
+/// What the shell needs from disk. None of it needs a window, so the app
+/// starts reading while macOS is still creating the first one.
+pub(crate) struct Startup {
+    pub(super) preferences: Option<PathBuf>,
+    pub(super) first_run: bool,
+    pub(super) settings: Settings,
+    pub(super) worker: Option<Worker>,
+    /// The threads of each space, by its index in the settings.
+    pub(super) threads: Vec<(usize, Threads)>,
+}
+
+pub(super) type Threads = Receiver<Result<Vec<Record>, String>>;
+
+impl Startup {
+    pub fn begin(preferences: Option<PathBuf>) -> Self {
+        let first_run = preferences.as_ref().is_some_and(|path| !path.exists());
+        let mut settings = preferences
+            .as_deref()
+            .and_then(|path| Settings::load(path).ok())
+            .unwrap_or_default();
+        if settings.projects.is_empty() {
+            let root = std::env::current_dir()
+                .ok()
+                .filter(|p| p.parent().is_some() && Some(p) != dirs::home_dir().as_ref())
+                .or_else(|| {
+                    let scratch = preferences.as_ref()?.parent()?.join("Workspace");
+                    std::fs::create_dir_all(&scratch).ok()?;
+                    Some(scratch)
+                })
+                .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
+            settings.projects.push(Project {
+                root: root.canonicalize().unwrap_or(root),
+                theme: Theme::for_space(0),
+                profile: Default::default(),
+                last_thread: None,
+                groups: Default::default(),
+                used_ms: 0,
+            });
+        }
+        let worker = preferences
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(|root| Worker::start(root.to_owned()));
+        let threads = worker
+            .as_ref()
+            .map(|worker| load(&worker.archive, &settings))
+            .unwrap_or_default();
+        Self {
+            preferences,
+            first_run,
+            settings,
+            worker,
+            threads,
+        }
+    }
+}
+
+/// The archive reads one project at a time, so the space on screen goes first.
+fn load(archive: &Archive, settings: &Settings) -> Vec<(usize, Threads)> {
+    let mut order: Vec<_> = (0..settings.projects.len()).collect();
+    order.sort_by_key(|&i| i != settings.active);
+    order
+        .into_iter()
+        .map(|i| (i, archive.load(settings.projects[i].root.clone())))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Startup;
+    use crate::{
+        history::{History, Record},
+        shell::Shell,
+        spaces::{Project, Settings},
+        theme::Theme,
+    };
+    use globe_core::session::{Command, Event};
+    use gpui::{AppContext, Entity, TestAppContext, VisualTestContext};
+    use std::{cell::Cell, path::PathBuf, rc::Rc};
+
+    struct Store {
+        dir: tempfile::TempDir,
+        projects: Vec<PathBuf>,
+    }
+
+    impl Store {
+        /// Three spaces with the last one on screen.
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let projects: Vec<_> = ["a", "b", "c"].map(|p| dir.path().join(p)).into();
+            Settings {
+                projects: projects
+                    .iter()
+                    .map(|root| Project {
+                        root: root.clone(),
+                        theme: Theme::for_space(0),
+                        profile: Default::default(),
+                        last_thread: None,
+                        groups: Default::default(),
+                        used_ms: 0,
+                    })
+                    .collect(),
+                active: 2,
+                ..Default::default()
+            }
+            .save(&dir.path().join("spaces.json"))
+            .unwrap();
+            Self { dir, projects }
+        }
+
+        fn save(&self, space: usize, title: &str, events: Vec<Event>) {
+            let mut record = Record::new(self.projects[space].clone());
+            record.title = title.into();
+            for event in events {
+                record.session.apply(event);
+            }
+            History::new(self.dir.path().into()).save(&record).unwrap();
+        }
+
+        /// Starts up with every thread already read, before a window exists.
+        fn begin(&self) -> Startup {
+            let mut startup = Startup::begin(Some(self.dir.path().join("spaces.json")));
+            startup.worker.as_mut().unwrap().finish();
+            startup
+        }
+    }
+
+    fn show(cx: &mut TestAppContext, startup: Startup) -> (Entity<Shell>, &mut VisualTestContext) {
+        cx.update(crate::initialize);
+        cx.add_window_view(|window, cx| Shell::new(startup, window, cx))
+    }
+
+    fn titles(shell: &Shell, cx: &gpui::App) -> Vec<(usize, String)> {
+        shell
+            .spaces
+            .iter()
+            .map(|space| {
+                let selected = space.threads[space.selected].read(cx).title();
+                (space.threads.len(), selected.to_owned())
+            })
+            .collect()
+    }
+
+    #[gpui::test]
+    fn threads_read_before_the_window_reach_their_own_space(cx: &mut TestAppContext) {
+        let store = Store::new();
+        store.save(0, "First", vec![]);
+        store.save(2, "Third", vec![]);
+        let startup = store.begin();
+        let order: Vec<_> = startup.threads.iter().map(|(i, _)| *i).collect();
+        assert_eq!(order, [2, 0, 1]);
+        cx.update(crate::initialize);
+        cx.add_window_view(|window, cx| {
+            let shell = cx.new(|cx| Shell::new(startup, window, cx));
+            // Listed before the first frame, not after it.
+            assert_eq!(
+                titles(shell.read(cx), cx),
+                [
+                    (1, "First".into()),
+                    (1, "New thread".into()),
+                    (1, "Third".into())
+                ]
+            );
+            gpui_component::Root::new(shell, window, cx)
+        });
+    }
+
+    #[gpui::test]
+    fn typing_right_after_launch_goes_to_the_restored_thread(cx: &mut TestAppContext) {
+        let store = Store::new();
+        store.save(2, "Third", vec![]);
+        cx.update(crate::initialize);
+        let startup = store.begin();
+        let (root, cx) = cx.add_window_view(|window, cx| {
+            let shell = cx.new(|cx| Shell::new(startup, window, cx));
+            gpui_component::Root::new(shell, window, cx)
+        });
+        cx.run_until_parked();
+        cx.simulate_input("hello");
+        let shell = root.read_with(cx, |root, _| {
+            root.view().clone().downcast::<Shell>().unwrap()
+        });
+        shell.read_with(cx, |s, cx| {
+            let chat = s.spaces[2].threads[s.spaces[2].selected].read(cx);
+            assert_eq!(chat.title(), "Third");
+            assert_eq!(chat.draft_text(cx).as_deref(), Some("hello"));
+        });
+    }
+
+    #[gpui::test]
+    fn only_a_visible_change_redraws_when_a_space_loads(cx: &mut TestAppContext) {
+        let store = Store::new();
+        let (shell, cx) = show(cx, store.begin());
+        let redraws = Rc::new(Cell::new(0));
+        let count = redraws.clone();
+        cx.update(|_, cx| {
+            cx.observe(&shell, move |_, _| count.set(count.get() + 1))
+                .detach();
+        });
+        let mut load = |space: usize, title: &str, events| {
+            store.save(space, title, events);
+            let history = History::new(store.dir.path().into());
+            let (reply, threads) = async_channel::bounded(1);
+            reply
+                .try_send(history.load(&store.projects[space]))
+                .unwrap();
+            redraws.set(0);
+            cx.update(|window, cx| {
+                shell.update(cx, |s, cx| s.receive_threads(space, threads, window, cx));
+            });
+            cx.run_until_parked();
+            redraws.get() > 0
+        };
+        assert!(load(2, "On screen", vec![]));
+        assert!(!load(0, "Off screen", vec![]));
+        // Nothing runs in a loaded thread, so the switcher has nothing to add.
+        let prompt = vec![Event::Sent(Command::Prompt("Go".into()))];
+        assert!(!load(1, "Interrupted", prompt));
+        shell.read_with(cx, |s, cx| {
+            assert!(!s.spaces[1].threads[0].read(cx).busy());
+        });
+
+        // The space that loaded off screen is current as soon as it is shown.
+        cx.update(|window, cx| shell.update(cx, |s, cx| s.switch(0, window, cx)));
+        shell.read_with(cx, |s, cx| {
+            assert_eq!(titles(s, cx)[0], (1, "Off screen".into()));
+        });
+    }
+}

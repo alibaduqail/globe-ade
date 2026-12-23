@@ -130,6 +130,10 @@ export function RequestCard({
                     key={option.label}
                     accessibilityRole={question.multi_select ? 'checkbox' : 'radio'}
                     accessibilityState={{ checked: on, disabled: !live }}
+                    // Without this VoiceOver reads the drawn circle or box aloud.
+                    accessibilityLabel={visible(
+                      [option.label, option.description].filter(Boolean).join(', '),
+                    )}
                     disabled={!live}
                     onPress={() => choose(i, option.label, question.multi_select)}
                     style={[styles.option, on && styles.on]}

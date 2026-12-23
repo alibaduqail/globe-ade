@@ -131,7 +131,7 @@ impl Chat {
                 Some(level) => format!("{title}, {} effort", effort::name(level)),
                 None => title.clone(),
             };
-            // The level's name is the first thing to go. Its globe still shows it.
+            // The level's name is the first thing to go. The small slider still shows it.
             let named = level.filter(|_| room.width >= px(250.));
             let pill = div()
                 .id("choose-model")
@@ -172,7 +172,7 @@ impl Chat {
                             .flex_shrink_0()
                             .bg(rgba(0xffffff26)),
                     )
-                    .child(effort::glyph(&gauge, px(16.), cx))
+                    .child(effort::glyph(&gauge, cx))
                 })
                 .when_some(named, |pill, level| {
                     pill.child(

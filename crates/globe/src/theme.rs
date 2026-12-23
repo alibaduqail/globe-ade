@@ -151,18 +151,25 @@ impl Theme {
     }
 }
 
-/// The active space's bright colour, for the controls of the chat it shows.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Accent(pub Rgba);
+/// The active space's colours, for the controls of the chat it shows.
+#[derive(Clone)]
+pub(crate) struct Accent {
+    pub palette: Palette,
+    /// The [`dither`] tile that every surface shares.
+    pub tile: Arc<RenderImage>,
+}
 
-/// Text and icons drawn on [`Accent`].
+/// Text and icons drawn on a palette's ink.
 pub(crate) const ON_ACCENT: u32 = 0x17171c;
 
 impl Global for Accent {}
 
 impl Default for Accent {
     fn default() -> Self {
-        Self(Theme::for_space(0).palette().ink)
+        Self {
+            palette: Theme::for_space(0).palette(),
+            tile: dither(),
+        }
     }
 }
 
@@ -184,6 +191,66 @@ impl Palette {
             *opacity = *opacity * (1. - t) + target * t;
         }
         self
+    }
+
+    /// The gradient and grain on a control, for white text. They span its whole height, but only
+    /// the bottom `share` of them shows. A sidebar's shade would be too dim on so small an area.
+    pub fn fill(self, tile: &Arc<RenderImage>, share: f32, radius: Pixels) -> Div {
+        let shown = move |control: Bounds<Pixels>| {
+            // Whole pixels keep the grain sharp.
+            let height = (control.size.height * share).round();
+            Bounds::new(
+                point(control.left(), control.bottom() - height),
+                size(control.size.width, height),
+            )
+        };
+        let edge = self.top.blend(self.bottom.opacity(1. - share));
+        let gradient = linear_gradient(
+            163.,
+            linear_color_stop(edge, 0.),
+            linear_color_stop(self.bottom, 1.),
+        );
+        div()
+            .absolute()
+            .inset_0()
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        window.paint_quad(fill(shown(bounds), gradient).corner_radii(radius));
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .children(
+                self.grain
+                    .into_iter()
+                    .filter(|(_, opacity)| *opacity > 0.)
+                    .map(|(pitch, opacity)| {
+                        let tile = tile.clone();
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, _, window, _| {
+                                for (piece, corners) in pieces(shown(bounds), pitch, radius) {
+                                    let side = px(TILE as f32 * pitch);
+                                    let image = Bounds::new(piece.origin, size(side, side));
+                                    let _ = window.paint_image(
+                                        piece,
+                                        image,
+                                        corners,
+                                        tile.clone(),
+                                        0,
+                                        false,
+                                    );
+                                }
+                            },
+                        )
+                        .absolute()
+                        .inset_0()
+                        .opacity(opacity)
+                    }),
+            )
     }
 
     pub fn backdrop(self, tile: &Arc<RenderImage>, sidebar_width: Option<Pixels>) -> Div {
@@ -247,6 +314,44 @@ impl Palette {
     }
 }
 
+/// Cuts a rounded area into pieces that one tile each can cover. An image rounds only its own
+/// corners, so the pieces are about equal and never too small to hold one.
+fn pieces(
+    area: Bounds<Pixels>,
+    pitch: f32,
+    radius: Pixels,
+) -> Vec<(Bounds<Pixels>, Corners<Pixels>)> {
+    let cut = |length: Pixels| {
+        let count = (length / px(TILE as f32 * pitch)).ceil() as usize;
+        // The pattern repeats every four cells, so it carries on across a cut.
+        let step = px(4. * pitch);
+        let each = step * (length / count as f32 / step).ceil();
+        (0..count).map(move |i| {
+            let start = each * i as f32;
+            let end = if i + 1 == count { length } else { start + each };
+            (start, end, i == 0, i + 1 == count)
+        })
+    };
+    let round = |corner: bool| if corner { radius } else { Pixels::ZERO };
+    cut(area.size.height)
+        .flat_map(|(top, bottom, first, last)| {
+            cut(area.size.width).map(move |(left, right, leftmost, rightmost)| {
+                let piece = Bounds::from_corners(
+                    area.origin + point(left, top),
+                    area.origin + point(right, bottom),
+                );
+                let corners = Corners {
+                    top_left: round(first && leftmost),
+                    top_right: round(first && rightmost),
+                    bottom_right: round(last && rightmost),
+                    bottom_left: round(last && leftmost),
+                };
+                (piece, corners)
+            })
+        })
+        .collect()
+}
+
 const TILE: u32 = 160;
 pub fn dither() -> Arc<RenderImage> {
     const BAYER: [[i32; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
@@ -263,11 +368,11 @@ pub fn dither() -> Arc<RenderImage> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Grain, HUES, ON_ACCENT, Theme, dither};
-    use gpui::{Rgba, rgb};
+    use super::{Grain, HUES, ON_ACCENT, Theme, dither, pieces};
+    use crate::effort::BELOW;
+    use gpui::{Bounds, Pixels, Rgba, point, px, rgb, rgba, size};
 
-    #[test]
-    fn dark_text_is_readable_on_every_space_colour() {
+    fn contrast(a: Rgba, b: Rgba) -> f32 {
         let light = |color: Rgba| {
             let part = |c: f32| {
                 if c <= 0.04045 {
@@ -276,8 +381,65 @@ mod tests {
                     ((c + 0.055) / 1.055).powf(2.4)
                 }
             };
-            0.2126 * part(color.r) + 0.7152 * part(color.g) + 0.0722 * part(color.b)
+            0.2126 * part(color.r) + 0.7152 * part(color.g) + 0.0722 * part(color.b) + 0.05
         };
+        let (a, b) = (light(a), light(b));
+        a.max(b) / a.min(b)
+    }
+
+    #[test]
+    fn faded_white_text_is_readable_on_every_filled_control() {
+        for hue in HUES {
+            let color = rgb(hue.colors().0);
+            let contrast = contrast(color.blend(rgba(BELOW)), color);
+            assert!(contrast >= 4.5, "{hue:?}: {contrast}");
+        }
+    }
+
+    #[test]
+    fn grain_covers_a_control_and_rounds_only_its_corners() {
+        let radius = px(14.);
+        for (width, height) in [
+            (33., 21.),
+            (84., 41.),
+            (84., 163.),
+            (84., 366.),
+            (330., 21.),
+        ] {
+            for pitch in [1., 2.] {
+                let area = Bounds::new(point(px(5.), px(9.)), size(px(width), px(height)));
+                let pieces = pieces(area, pitch, radius);
+                let mut covered = 0.;
+                for (piece, corners) in &pieces {
+                    let (w, h) = (piece.size.width, piece.size.height);
+                    assert!(w <= px(160. * pitch) && h <= px(160. * pitch));
+                    // A smaller piece could not hold the corner, and grain would spill past it.
+                    assert!(w >= radius.min(area.size.width) && h >= radius.min(area.size.height));
+                    assert_eq!(piece.intersect(&area), *piece);
+                    covered += f32::from(w) * f32::from(h);
+                    for (rounded, corner, of) in [
+                        (corners.top_left, piece.origin, area.origin),
+                        (corners.top_right, piece.top_right(), area.top_right()),
+                        (corners.bottom_left, piece.bottom_left(), area.bottom_left()),
+                        (
+                            corners.bottom_right,
+                            piece.bottom_right(),
+                            area.bottom_right(),
+                        ),
+                    ] {
+                        let expected = if corner == of { radius } else { Pixels::ZERO };
+                        assert_eq!(rounded, expected);
+                    }
+                }
+                assert_eq!(covered, width * height);
+            }
+        }
+        let empty = Bounds::new(point(px(5.), px(9.)), size(px(84.), px(0.)));
+        assert!(pieces(empty, 1., radius).is_empty());
+    }
+
+    #[test]
+    fn dark_text_is_readable_on_every_space_colour() {
         for top in HUES {
             for bottom in HUES {
                 let theme = Theme {
@@ -287,7 +449,7 @@ mod tests {
                 };
                 let ink = theme.palette().ink;
                 assert_eq!(ink.a, 1.);
-                let contrast = (light(ink) + 0.05) / (light(rgb(ON_ACCENT)) + 0.05);
+                let contrast = contrast(ink, rgb(ON_ACCENT));
                 assert!(contrast >= 4.5, "{top:?} {bottom:?}: {contrast}");
             }
         }

@@ -38,7 +38,7 @@ fn open(cx: &mut TestAppContext, current: Model) -> (Entity<ModelPicker>, &mut V
     show(cx, current, None)
 }
 
-/// `effort` adds the globe, starting from the level that was chosen before.
+/// `effort` adds the slider, starting from the level that was chosen before.
 fn show<'a>(
     cx: &'a mut TestAppContext,
     current: Model,
@@ -347,17 +347,17 @@ fn a_backend_is_named_and_an_empty_one_says_how_to_use_it(cx: &mut TestAppContex
 }
 
 #[gpui::test]
-fn the_globe_sets_a_level_by_click_drag_and_keyboard(cx: &mut TestAppContext) {
+fn the_slider_sets_a_level_by_click_drag_and_keyboard(cx: &mut TestAppContext) {
     cx.update(crate::initialize);
     let (picker, cx) = show(cx, Model::default(), Some(None));
     let mut events = cx.events(&picker);
     click(cx, "effort-low");
     assert_eq!(events.try_recv().unwrap(), level("low"));
-    // Pressing a band does the same as pressing the name beside it.
-    let globe = cx.debug_bounds("effort-globe").unwrap();
+    // Pressing beside a name does the same as pressing the name.
+    let slider = cx.debug_bounds("effort-slider").unwrap();
     let at = |cx: &mut VisualTestContext, name| {
         let name = cx.debug_bounds(name).unwrap();
-        point(globe.left() + px(60.), name.center().y)
+        point(slider.left() + px(3.), name.center().y)
     };
     let max = at(cx, "effort-max");
     cx.simulate_mouse_down(max, MouseButton::Left, Modifiers::default());
@@ -365,15 +365,15 @@ fn the_globe_sets_a_level_by_click_drag_and_keyboard(cx: &mut TestAppContext) {
     let medium = at(cx, "effort-medium");
     cx.simulate_mouse_move(medium, MouseButton::Left, Modifiers::default());
     assert_eq!(events.try_recv().unwrap(), level("medium"));
-    // The drag keeps going outside the globe, and stops at its ends.
-    let below = point(globe.left() - px(40.), px(395.));
+    // The drag keeps going outside the slider, and stops at its ends.
+    let below = point(slider.left() - px(40.), px(395.));
     cx.simulate_mouse_move(below, MouseButton::Left, Modifiers::default());
     assert_eq!(events.try_recv().unwrap(), level("low"));
     cx.simulate_mouse_up(below, MouseButton::Left, Modifiers::default());
     cx.simulate_mouse_move(max, None, Modifiers::default());
     assert!(events.try_recv().is_err());
 
-    // The arrows stay on the globe until Tab, a search or the pointer takes them back.
+    // The arrows stay on the slider until Tab, a search or the pointer takes them back.
     cx.simulate_keystrokes("up up");
     assert_eq!(events.try_recv().unwrap(), level("medium"));
     assert_eq!(events.try_recv().unwrap(), level("high"));
@@ -388,7 +388,7 @@ fn the_globe_sets_a_level_by_click_drag_and_keyboard(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn the_globe_follows_the_model(cx: &mut TestAppContext) {
+fn the_slider_follows_the_model(cx: &mut TestAppContext) {
     cx.update(crate::initialize);
     let (picker, cx) = show(cx, Model::default(), Some(Some("xhigh")));
     let shown = |cx: &VisualTestContext| {
@@ -409,7 +409,40 @@ fn the_globe_follows_the_model(cx: &mut TestAppContext) {
     // The choice is still there for a model that takes it.
     click(cx, "model-gpt-6.3-astra");
     assert_eq!(shown(cx), Some((7, 4, Some("xhigh".into()))));
-    assert!(cx.debug_bounds("effort-persistent").is_some());
+    // Its seven levels share the height that five had, and every name fits.
+    let slider = cx.debug_bounds("effort-slider").unwrap();
+    let mut floor = slider.bottom();
+    for name in [
+        "effort-low",
+        "effort-medium",
+        "effort-high",
+        "effort-xhigh",
+        "effort-max",
+        "effort-ultra",
+        "effort-persistent",
+    ] {
+        let step = cx.debug_bounds(name).unwrap();
+        assert!((step.bottom() - floor).abs() < px(1.), "{name}");
+        assert!(step.size.height >= px(18.), "{name}");
+        floor = step.top();
+    }
+    assert!((floor - slider.top()).abs() < px(1.));
+}
+
+#[gpui::test]
+fn the_slider_is_empty_until_a_level_is_known(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    let (picker, cx) = show(cx, Model::default(), Some(None));
+    let mut events = cx.events(&picker);
+    assert!(cx.debug_bounds("effort-handle").is_some());
+    // Claude has not reported what this one runs at, though it has as many levels.
+    click(cx, "model-haiku");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("effort-handle").is_none());
+    assert_eq!(events.try_recv().unwrap(), claude("haiku"));
+    click(cx, "effort-low");
+    assert_eq!(events.try_recv().unwrap(), level("low"));
+    assert!(cx.debug_bounds("effort-handle").is_some());
 }
 
 #[gpui::test]
@@ -417,7 +450,7 @@ fn versions_that_do_not_fit_scroll_into_view(cx: &mut TestAppContext) {
     cx.update(crate::initialize);
     let (picker, cx) = show(cx, Model::default(), Some(None));
     let mut events = cx.events(&picker);
-    cx.simulate_resize(size(px(520.), px(400.)));
+    cx.simulate_resize(size(px(391.), px(400.)));
     cx.run_until_parked();
     let edge = cx.debug_bounds("effort").unwrap().left();
     let right = |cx: &mut VisualTestContext, name| cx.debug_bounds(name).unwrap().right();

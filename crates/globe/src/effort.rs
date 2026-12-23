@@ -1,16 +1,15 @@
-//! Effort drawn as a globe. It has one band per level, lit from the bottom up, cut along the same
-//! curves as the app's mark.
+//! Effort drawn as an upright slider. It has one step per level and fills from the bottom up, in
+//! the colours of the active space.
 use crate::{
     models::{Catalog, Model},
     theme::Accent,
 };
 use gpui::{prelude::*, *};
-use std::time::Duration;
+use std::{cmp::Ordering, time::Duration};
 
-/// The box the globe is drawn in, and the disc inside it.
-const BOX: f32 = 84.;
-const DISC: f32 = 78.;
-const UNLIT: f32 = 0.17;
+const CORNER: Pixels = px(14.);
+/// The names of the levels under the current one, on the fill.
+pub(crate) const BELOW: u32 = 0xffffffe0;
 
 pub(crate) fn name(level: &str) -> String {
     if level == "xhigh" {
@@ -46,98 +45,119 @@ impl Gauge {
     }
 }
 
-/// The part of a globe with `count` bands that lies between two of its cuts, counted from the
-/// bottom. Every shape it can return is one of a few, because each stays in GPUI's image cache.
-fn bands(count: usize, from: usize, to: usize, gap: f32) -> Svg {
-    let curve = |cut: usize| {
-        let y = 50. + DISC / 2. - cut as f32 * DISC / count as f32;
-        format!("M0 {:.2}Q50 {:.2} 100 {:.2}", y - 3., y + 13., y - 9.)
-    };
-    let mut mask = if to == count {
-        r#"<path d="M0 0H100V100H0Z" fill="white"/>"#.to_owned()
-    } else {
-        format!(r#"<path d="{}V100H0Z" fill="white"/>"#, curve(to))
-    };
-    if from > 0 {
-        mask += &format!(r#"<path d="{}V100H0Z" fill="black"/>"#, curve(from));
-    }
-    for cut in from.max(1)..=to.min(count - 1) {
-        mask += &format!(
-            r#"<path d="{}" fill="none" stroke="black" stroke-width="{gap}"/>"#,
-            curve(cut)
-        );
-    }
-    let edge = (100. - BOX) / 2.;
-    let radius = DISC / 2.;
-    svg()
-        .data(
-            format!(
-                r#"<svg xmlns="http://www.w3.org/2000/svg" width="{BOX}" height="{BOX}" viewBox="{edge} {edge} {BOX} {BOX}"><mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="100">{mask}</mask><circle cx="50" cy="50" r="{radius}" mask="url(#m)"/></svg>"#
-            )
-            .as_bytes(),
-        )
-        .absolute()
-        .inset_0()
-        .size_full()
-}
-
-/// A small globe for the button beside a level's name.
-pub(crate) fn glyph(gauge: &Gauge, size: Pixels, cx: &App) -> Div {
-    let (count, lit) = (gauge.levels.len(), gauge.lit());
-    let accent = cx.global::<Accent>().0;
-    let gap = if count > 5 { 4. } else { 5. };
+/// A small copy of the slider for the button beside a level's name.
+pub(crate) fn glyph(gauge: &Gauge, cx: &App) -> Div {
+    let top = 14. * (1. - gauge.lit() as f32 / gauge.levels.len() as f32);
     div()
         .relative()
         .flex_shrink_0()
-        .size(size)
-        .when(lit < count, |el| {
-            el.child(bands(count, lit, count, gap).text_color(accent.opacity(UNLIT * 1.6)))
-        })
-        .when(lit > 0, |el| {
-            el.child(bands(count, 0, lit, gap).text_color(accent))
-        })
+        .w(px(7.))
+        .h(px(14.))
+        .rounded(px(3.5))
+        .bg(rgba(0xffffff2b))
+        .child(
+            // A short fill has to follow the pill's round end, which clipping in GPUI cannot do.
+            svg()
+                .data(
+                    format!(
+                        r#"<svg xmlns="http://www.w3.org/2000/svg" width="7" height="14" viewBox="0 0 7 14"><clipPath id="c"><rect width="7" height="14" rx="3.5"/></clipPath><rect y="{top:.2}" width="7" height="14" clip-path="url(#c)"/></svg>"#
+                    )
+                    .as_bytes(),
+                )
+                .absolute()
+                .inset_0()
+                .size_full()
+                .text_color(cx.global::<Accent>().palette.ink),
+        )
 }
 
-/// A change from one number of lit bands to another, numbered so that each one plays once.
+/// A change from one number of lit levels to another, numbered so that each one plays once.
 #[derive(Clone, Copy)]
 pub(crate) struct Fade {
     pub from: usize,
     pub number: usize,
 }
 
-/// The large globe. `fade` crosses over from the bands that were lit before.
-pub(crate) fn globe(gauge: &Gauge, size: Pixels, fade: Option<Fade>, cx: &App) -> Div {
+/// The slider's track, with a name for each level. Its fill rises to the current one, and `fade`
+/// starts it from the level that was lit before.
+pub(crate) fn track(gauge: &Gauge, fade: Option<Fade>, cx: &App) -> Div {
     let (count, lit) = (gauge.levels.len(), gauge.lit());
-    let accent = cx.global::<Accent>().0;
-    let strength = |on: bool| if on { 1. } else { UNLIT };
+    let Accent { palette, tile } = cx.global::<Accent>().clone();
+    let rise = move |el: Div, share: f32| {
+        el.child(palette.fill(&tile, share, CORNER)).child(
+            div()
+                .absolute()
+                .bottom_0()
+                .w_full()
+                .h(relative(share))
+                .pt(px(5.))
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .debug_selector(|| "effort-handle".into())
+                        .w(px(22.))
+                        .h(px(3.))
+                        .rounded(px(1.5))
+                        .bg(rgba(0xffffff80)),
+                ),
+        )
+    };
+    let level = div().absolute().inset_0();
+    let now = lit as f32 / count as f32;
+    let level = match fade {
+        // Without a known level the slider is empty, and has no handle to lower.
+        Some(fade) if lit > 0 && fade.from != lit => {
+            let before = fade.from as f32 / count as f32;
+            level
+                .with_animation(
+                    ElementId::named_usize("rise", fade.number),
+                    Animation::new(Duration::from_millis(190)).with_easing(ease_out_quint()),
+                    move |el, t| rise(el, before + (now - before) * t),
+                )
+                .into_any_element()
+        }
+        _ if lit > 0 => rise(level, now).into_any_element(),
+        _ => level.into_any_element(),
+    };
+    let names = gauge.levels.iter().enumerate().rev().map(|(i, level)| {
+        let selector = format!("effort-{level}");
+        div()
+            .debug_selector(move || selector)
+            .flex_1()
+            .min_h_0()
+            .px(px(4.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(12.5))
+            .map(|el| match (i + 1).cmp(&lit) {
+                Ordering::Less => el.text_color(rgba(BELOW)),
+                // The handle is above this one.
+                Ordering::Equal => el
+                    .pt(px(4.))
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(0xffffff)),
+                Ordering::Greater => el
+                    .text_color(rgb(0xa9a5b5))
+                    .hover(|el| el.text_color(rgb(0xf0edf7))),
+            })
+            .child(div().min_w_0().truncate().child(name(level)))
+    });
     div()
         .relative()
-        .flex_shrink_0()
-        .size(size)
-        .children((0..count).map(|band| {
-            let shape = bands(count, band, band + 1, 2.2);
-            let (before, now) = match fade {
-                Some(fade) => (strength(band < fade.from), strength(band < lit)),
-                None => (0., strength(band < lit)),
-            };
-            match fade {
-                Some(fade) if before != now => shape
-                    .with_animation(
-                        ElementId::named_usize("band", fade.number * 100 + band),
-                        Animation::new(Duration::from_millis(190)).with_easing(ease_out_quint()),
-                        move |shape, t| {
-                            shape.text_color(accent.opacity(before + (now - before) * t))
-                        },
-                    )
-                    .into_any_element(),
-                _ => shape.text_color(accent.opacity(now)).into_any_element(),
-            }
-        }))
-}
-
-/// Where the disc starts inside a globe of this size, and how tall it is.
-pub(crate) fn disc(size: Pixels) -> (Pixels, Pixels) {
-    (size * ((BOX - DISC) / 2. / BOX), size * (DISC / BOX))
+        .rounded(CORNER)
+        .bg(rgba(0xffffff0f))
+        .child(level)
+        .child(
+            div()
+                .relative()
+                .size_full()
+                .flex()
+                .flex_col()
+                .children(names),
+        )
 }
 
 #[cfg(test)]

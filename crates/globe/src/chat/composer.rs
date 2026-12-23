@@ -63,7 +63,7 @@ impl Chat {
         typed: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let accent = cx.global::<Accent>().0;
+        let accent = cx.global::<Accent>().palette.ink;
         round(id, name, px(32.))
             .bg(accent)
             .when(!typed, |button| button.opacity(0.35))
@@ -84,7 +84,7 @@ impl Chat {
 
     /// `small` leaves room for the button that queues a draft or sends a reply.
     fn stop_button(&self, small: bool, cx: &mut Context<Self>) -> Stateful<Div> {
-        let accent = cx.global::<Accent>().0;
+        let accent = cx.global::<Accent>().palette.ink;
         let waiting = self.record.session.status() == Status::WaitingOnUser;
         let moving = !self.stopping && !waiting && !reduce_motion(cx);
         let square = if small { px(8.) } else { px(10.) };

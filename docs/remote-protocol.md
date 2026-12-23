@@ -501,13 +501,13 @@ The pairing code, device lifetime and ping times come from [T3 Code](https://git
 | Ping | Every 5 seconds | App sends, host replies |
 | Silence before a drop | 15 seconds | Both |
 | Tool `input` or `output` | 4 KiB (4,096 bytes of UTF-8) | Host |
-| Turns in a snapshot or a `load_earlier` reply | 20 | Host |
+| Turns in a snapshot or a `load_earlier` reply | 20, or 512 KiB of turns, and always at least one | Host |
 | Wrong codes, over all connections | 5, then the code is dead | Host |
 | Connections at once | 8 | Host |
 | Watches of one connection | 16 | Host |
 | Changes of one connection that wait for a result | 32 | Host |
 | Handshake and signing in, from the first byte | 10 seconds | Host |
-| One message to the app | 10 seconds to send, or the host drops the connection | Host |
+| One message to the app | 10 seconds and 1 second for each 32 KiB to send, or the host drops the connection | Host |
 
 ## Never logged
 

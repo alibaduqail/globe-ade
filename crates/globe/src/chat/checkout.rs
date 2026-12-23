@@ -1,5 +1,8 @@
 use super::{Changed, Chat, Intent, Record};
-use crate::review::{Closed, Review};
+use crate::{
+    review::{Closed, Review},
+    work::{self, Part},
+};
 use globe_core::git::{self, Repository, Target};
 use gpui::{prelude::*, *};
 use gpui_component::input::InputState;
@@ -63,11 +66,9 @@ impl Checkout {
 }
 
 /// Asks the disk about each parent folder. Drawing reads [`Checkout::repository`].
-#[expect(
-    clippy::disallowed_methods,
-    reason = "runs once, on show or on a click"
-)]
+#[expect(clippy::disallowed_methods, reason = "the cost tests count the calls")]
 fn in_repository(record: &Record) -> bool {
+    work::drew(Part::DiskLookup);
     git::checkout_root(&record.project).is_some()
 }
 
@@ -76,7 +77,18 @@ impl Chat {
         format!("globe/{}", &self.record.id[..8])
     }
 
-    /// Checks the disk, so that a repository created a moment ago counts.
+    /// Looks again when the user comes back, for a repository created meanwhile.
+    pub(crate) fn look_for_repository(&mut self, cx: &mut Context<Self>) {
+        if !self.checkout.repository {
+            self.checkout.find_repository(&self.record);
+            if self.checkout.repository {
+                cx.notify();
+            }
+        }
+    }
+
+    /// Checks the disk, so that a repository created a moment ago counts. Don't
+    /// call it to draw.
     pub(super) fn needs_worktree(&self) -> bool {
         self.can_branch() && (self.checkout.repository || in_repository(&self.record))
     }

@@ -35,6 +35,7 @@ impl Shell {
         }
         self.close_finder(window, cx);
         let chat = self.focused_chat(window, cx);
+        chat.update(cx, |chat, cx| chat.look_for_repository(cx));
         let current = chat.read(cx);
         let mut items = vec![];
         let mut actions = vec![];

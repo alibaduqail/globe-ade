@@ -50,6 +50,11 @@ fn list(shell: &Entity<Shell>, cx: &mut VisualTestContext, records: Vec<Record>)
     cx.run_until_parked();
 }
 
+fn publish(cx: &mut VisualTestContext) {
+    cx.update(|_, cx| cx.update_global(|_: &mut Catalog, _| ()));
+    cx.run_until_parked();
+}
+
 fn redraw(cx: &mut VisualTestContext) {
     cx.update(|window, _| window.refresh());
     cx.run_until_parked();
@@ -81,6 +86,46 @@ fn a_saved_thread_builds_no_views_until_it_is_opened(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_saved_thread_ignores_new_model_lists_until_it_is_opened(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx);
+    let saved = records(&shell, cx, 3, 1);
+    list(&shell, cx, saved);
+    let notices = Rc::new(Cell::new(0));
+    let threads = shell.read_with(cx, |s, _| s.spaces[0].threads.clone());
+    let mut heard = |i: usize| {
+        let seen = notices.clone();
+        let watching =
+            cx.update(|_, cx| cx.observe(&threads[i], move |_, _| seen.set(seen.get() + 1)));
+        cx.run_until_parked();
+        notices.set(0);
+        publish(cx);
+        drop(watching);
+        notices.get()
+    };
+    assert_eq!(heard(0), 1, "the open thread names its model");
+    assert_eq!(heard(1), 0);
+}
+
+#[gpui::test]
+fn only_an_open_thread_looks_for_its_repository(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx);
+    let outside = tempfile::tempdir().unwrap();
+    let mut saved = records(&shell, cx, 100, 0);
+    for record in &mut saved {
+        record.project = outside.path().into();
+        record.draft = "Not sent yet".into();
+    }
+    let looks = count(Part::DiskLookup, || list(&shell, cx, saved));
+    assert!((1..5).contains(&looks), "{looks} for 100 threads");
+    let mut drawn = 0;
+    let looks = count(Part::DiskLookup, || {
+        drawn = count(Part::Window, || redraw(cx));
+    });
+    assert!(drawn > 0);
+    assert_eq!(looks, 0, "drawing uses the stored answer");
+}
+
+#[gpui::test]
 fn threads_that_load_off_screen_draw_nothing(cx: &mut TestAppContext) {
     let (shell, cx) = open(cx);
     add_project(cx);
@@ -98,10 +143,6 @@ fn threads_that_load_off_screen_draw_nothing(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_new_model_list_redraws_only_where_models_are_named(cx: &mut TestAppContext) {
     let (_, cx) = open(cx);
-    let publish = |cx: &mut VisualTestContext| {
-        cx.update(|_, cx| cx.update_global(|_: &mut Catalog, _| ()));
-        cx.run_until_parked();
-    };
     assert_eq!(count(Part::Sidebar, || publish(cx)), 0);
     click(cx, "settings");
     assert!(count(Part::Window, || publish(cx)) > 0);

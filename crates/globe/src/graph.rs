@@ -224,16 +224,7 @@ impl Graph {
                     previous = atlas.clone();
                 }
                 if this
-                    .update(cx, |graph, cx| {
-                        match result {
-                            Ok(atlas) if graph.shows(&atlas, &changed) => return,
-                            Ok(atlas) => {
-                                graph.install(atlas, &changed, cx.background_executor().now())
-                            }
-                            Err(_) => graph.status = Some("Folder unavailable"),
-                        }
-                        cx.notify();
-                    })
+                    .update(cx, |graph, cx| graph.scanned(result, &changed, cx))
                     .is_err()
                 {
                     break;
@@ -253,6 +244,20 @@ impl Graph {
                 }
             }
         })
+    }
+
+    fn scanned(
+        &mut self,
+        result: std::io::Result<Arc<Atlas>>,
+        changes: &[PathBuf],
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(atlas) if self.shows(&atlas, changes) => return,
+            Ok(atlas) => self.install(atlas, changes, cx.background_executor().now()),
+            Err(_) => self.status = Some("Folder unavailable"),
+        }
+        cx.notify();
     }
 
     /// Whether installing `atlas` would show nothing new. An ignored file that keeps changing, such
@@ -849,7 +854,7 @@ pub(crate) fn perf(root: &Path, sample: Sampler) {
 #[cfg(test)]
 mod tests {
     use super::{Atlas, Graph, Snapshot, Theme, visible_edges};
-    use gpui::{Modifiers, MouseButton, TestAppContext, point, px};
+    use gpui::{AppContext as _, Modifiers, MouseButton, TestAppContext, point, px};
     use std::{
         sync::Arc,
         time::{Duration, Instant},
@@ -936,6 +941,24 @@ mod tests {
         assert!(!graph.shows(&project(&["a.rs", "b.rs"]), &[]));
         graph.status = Some("Folder unavailable");
         assert!(!graph.shows(&base, &[]));
+    }
+
+    #[gpui::test]
+    fn a_scan_that_finds_nothing_new_draws_nothing(cx: &mut TestAppContext) {
+        let graph = cx.new(|_| Graph::new(Theme::for_space(0)));
+        let notices = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = notices.clone();
+        cx.update(|cx| {
+            cx.observe(&graph, move |_, _| seen.set(seen.get() + 1))
+                .detach()
+        });
+        let atlas = project(&["a.rs", "b.rs"]);
+        for (changed, expected) in [("a.rs", 1), ("debug.log", 1), ("b.rs", 2)] {
+            graph.update(cx, |graph, cx| {
+                graph.scanned(Ok(atlas.clone()), &[changed.into()], cx)
+            });
+            assert_eq!(notices.get(), expected, "{changed}");
+        }
     }
 
     #[gpui::test]

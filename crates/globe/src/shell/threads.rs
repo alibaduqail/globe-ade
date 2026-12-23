@@ -198,6 +198,8 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Entity<Chat> {
         let archive = self.worker.as_ref().map(|w| w.archive.clone());
+        // This runs for every saved thread. Listen here only to the chat itself.
+        // What an open chat needs goes in `Shown`.
         let chat = cx.new(|_| Chat::with_default(record, archive, default.clone(), environment));
         cx.subscribe(&chat, |shell, chat, _: &Focused, cx| {
             let space = &mut shell.spaces[shell.active];

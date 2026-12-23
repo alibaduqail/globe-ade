@@ -418,6 +418,7 @@ impl Chat {
     }
 
     pub fn draft_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) -> FocusHandle {
+        self.look_for_repository(cx);
         if let Some(picker) = &self.picker {
             picker.read(cx).focus_handle(cx)
         } else if let Page::Loading(focus) = &self.checkout.page {

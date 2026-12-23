@@ -376,6 +376,21 @@ mod replies;
 mod worktrees;
 
 #[gpui::test]
+fn a_repository_created_later_offers_github_when_the_user_returns(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    let project = tempfile::tempdir().unwrap();
+    let chat = cx.new(|cx| Chat::new(Record::new(project.path().into()), None, cx));
+    let shown = chat.clone();
+    let (_, cx) = cx.add_window_view(move |w, cx| Root::new(shown, w, cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("github").is_none());
+    fs::create_dir(project.path().join(".git")).unwrap();
+    cx.update(|w, cx| chat.update(cx, |chat, cx| chat.focus(w, cx)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("github").is_some());
+}
+
+#[gpui::test]
 fn a_chat_builds_its_draft_when_it_is_first_shown(cx: &mut TestAppContext) {
     cx.update(crate::initialize);
     let project = tempfile::tempdir().unwrap();

@@ -4,4 +4,4 @@ allow-unwrap-in-tests = true
 path = "globe_core::git::checkout_root"
 # globe-core cannot see itself under this name.
 allow-invalid = true
-reason = "it reads the disk for every parent folder, which stalls the window. Read `Checkout::repository`, or look it up in `cx.background_spawn`"
+reason = "it reads the disk for every parent folder, which stalls the window. Read `Checkout::repository`, or call it in `cx.background_spawn`"

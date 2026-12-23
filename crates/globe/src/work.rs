@@ -1,4 +1,4 @@
-//! Counts how often each part of the window is drawn, so a test can say what a
+//! Counts drawing and other work on the UI thread, so a test can say what a
 //! change may cost. Times swing too much on a shared machine to fail a build.
 
 #[derive(Clone, Copy)]
@@ -8,6 +8,8 @@ pub(crate) enum Part {
     Sidebar,
     ThreadRow,
     MessageRow,
+    /// A look at the disk for a chat's repository.
+    DiskLookup,
 }
 
 #[cfg(not(test))]
@@ -21,7 +23,7 @@ mod counting {
     use super::Part;
     use std::cell::Cell;
 
-    thread_local!(static DRAWN: Cell<[usize; 4]> = const { Cell::new([0; 4]) });
+    thread_local!(static DRAWN: Cell<[usize; 5]> = const { Cell::new([0; 5]) });
 
     pub(crate) fn drew(part: Part) {
         let mut drawn = DRAWN.get();
@@ -29,7 +31,7 @@ mod counting {
         DRAWN.set(drawn);
     }
 
-    /// How often `part` is drawn while `f` runs.
+    /// How often `part` is drawn, or done, while `f` runs.
     pub(crate) fn count(part: Part, f: impl FnOnce()) -> usize {
         let before = DRAWN.get()[part as usize];
         f();

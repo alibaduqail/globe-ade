@@ -10,6 +10,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 
 import {
   AccessibilityInfo,
   ActivityIndicator,
+  Keyboard,
   KeyboardAvoidingView,
   Pressable,
   ScrollView,
@@ -170,6 +171,8 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
     try {
       client.sendPrompt(id, draft, settings, status.settings);
       setDraft('');
+      // The reply and the prompt's state need the room.
+      Keyboard.dismiss();
       list.current?.scrollToEnd({ animated: !reduceMotion });
     } catch {
       setNotice('This phone couldn’t save the prompt, so it wasn’t sent. Your text is still here.');
@@ -321,7 +324,7 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
 
       <View style={[styles.bottom, { paddingBottom: keyboard ? 8 : insets.bottom + 4 }]}>
         {notice ? (
-          <Notice text={notice} tone="warning">
+          <Notice text={notice} tone="warning" inset>
             <Button label="OK" tone="quiet" onPress={() => setNotice(null)} />
           </Notice>
         ) : null}
@@ -338,7 +341,8 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
             answer={(value) => void answer(request.id, value)}
           />
         ) : null}
-        {pending.length || queued.length ? (
+        {/* Typing under an open request, there is no room for both. */}
+        {(pending.length || queued.length) && !(keyboard && request) ? (
           <ScrollView style={{ maxHeight: 150 * Math.min(fontScale, 1.6), flexGrow: 0 }}>
             <View style={styles.pending}>
               {queued.map((prompt, i) => (
@@ -359,7 +363,7 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
         ) : null}
 
         {archived ? (
-          <Notice text="This thread is archived. Restore it on your computer to continue." />
+          <Notice text="This thread is archived. Restore it on your computer to continue." inset />
         ) : (
           <View style={styles.composer}>
             <TextInput

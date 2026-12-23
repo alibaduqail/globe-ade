@@ -1,8 +1,10 @@
 //! Script a local app-server. Record the actual requests and replay v2 responses
 //! without signing in, contacting a provider or running any tool.
 
+// Fixtures write plain files. See `clippy.toml`.
+#![allow(clippy::disallowed_methods)]
+
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 
@@ -10,7 +12,8 @@ use async_channel::Receiver;
 use async_io::{Timer, block_on};
 use futures_lite::future::FutureExt;
 use globe_core::claude;
-use globe_core::runtime::{Runtime, Update, start_codex, start_codex_with_effort};
+use globe_core::git::{Checked, Workspace};
+use globe_core::runtime::{Runtime, Update, start_codex};
 use globe_core::session::{
     Ask, BlockState, Command, Decision, Diagnostics, Event, ItemContent, Outcome, Session,
     ToolInput, TurnState,
@@ -31,8 +34,15 @@ fn real_codex_answers_in_a_temporary_project() {
         })
         .expect("set CODEX_TEST_BIN or HOME");
     let session = Session::new();
-    let (runtime, updates) =
-        start_codex(program, dir.path().to_owned(), &session, None, None, None);
+    let (runtime, updates) = start_codex(
+        program,
+        checked(dir.path()),
+        &session,
+        None,
+        None,
+        None,
+        None,
+    );
     runtime
         .send(Command::Prompt(
             "Reply with exactly: Linux verification successful".into(),
@@ -60,6 +70,12 @@ fn real_codex_answers_in_a_temporary_project() {
         text.contains("Linux verification successful"),
         "unexpected response: {text:?}"
     );
+}
+
+fn checked(project: &Path) -> Checked {
+    Workspace::Project(project.into())
+        .check()
+        .expect("check project")
 }
 
 fn start(dir: &Path, session: &Session, model: &str, body: &str) -> (Runtime, Receiver<Update>) {
@@ -93,11 +109,10 @@ recv
 echo '{"id":2,"result":{"turn":{"id":"t","status":"inProgress"}}}'
 echo '{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"t","status":"inProgress"}}}'
 "#.replace("CONFIG",&config.to_string());
-    fs::write(&program, script + body).expect("write mock");
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).expect("chmod");
-    let (runtime, updates) = start_codex_with_effort(
+    globe_testing::script(&program, &(script + body));
+    let (runtime, updates) = start_codex(
         program,
-        dir.to_owned(),
+        checked(dir),
         session,
         session.info().map(|i| i.id.clone()),
         Some(model.into()),
@@ -294,6 +309,11 @@ echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t",
     };
     assert!(matches!(&tool.input,ToolInput::Complete(input) if input["command"]=="pwd"));
     assert_eq!(tool.result.as_ref().expect("output").output, "/tmp");
+    assert!(tool.files().is_empty());
+    let ItemContent::ToolCall(edit) = &session.turns()[0].items[1].content else {
+        panic!("missing file change")
+    };
+    assert_eq!(edit.files(), ["x"]);
     assert!(session.requests().is_empty());
 }
 

@@ -1988,6 +1988,7 @@ dependencies = [
  "dirs",
  "euclid",
  "globe-core",
+ "globe-testing",
  "gpui",
  "gpui-base",
  "gpui-component",
@@ -2018,9 +2019,18 @@ dependencies = [
  "async-channel",
  "async-io",
  "futures-lite",
+ "globe-core",
+ "globe-testing",
  "rustix",
  "serde",
  "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "globe-testing"
+version = "0.1.0"
+dependencies = [
  "tempfile",
 ]
 
@@ -2354,6 +2364,7 @@ dependencies = [
  "gpui_platform_macos",
  "gpui_platform_web",
  "gpui_platform_windows",
+ "gpui_renderer_wgpu",
 ]
 
 [[package]]
@@ -2582,6 +2593,7 @@ dependencies = [
  "find-msvc-tools",
  "gpui",
  "gpui_util",
+ "image",
  "itertools 0.14.0",
  "log",
  "parking_lot",
@@ -2600,6 +2612,7 @@ dependencies = [
  "etagere",
  "gpui",
  "gpui_util",
+ "image",
  "itertools 0.14.0",
  "js-sys",
  "log",

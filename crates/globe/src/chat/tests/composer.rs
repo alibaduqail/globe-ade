@@ -1,8 +1,11 @@
 use super::{Chat, Record, Worker, click, open, wait};
 use crate::{chat::Changed, history::History};
-use globe_core::{runtime::Update, session::Event};
-use gpui::{Entity, TestAppContext, VisualTestContext, px, size};
-use std::{cell::Cell, fs, os::unix::fs::PermissionsExt, path::Path};
+use globe_core::{
+    runtime::Update,
+    session::{Command, Event, Outcome},
+};
+use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, px, size};
+use std::{cell::Cell, fs, path::Path};
 
 #[gpui::test]
 fn a_mention_and_the_panel_leave_the_draft_alone(cx: &mut TestAppContext) {
@@ -111,8 +114,7 @@ fn program(dir: &Path) -> std::path::PathBuf {
         }
     }
     script.push_str("done\n");
-    fs::write(&path, script).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    globe_testing::script(&path, &script);
     path
 }
 
@@ -144,23 +146,13 @@ fn queued_turns_wait_for_success_and_keep_the_new_draft(cx: &mut TestAppContext)
         wait(&chat, w, |c| !c.busy());
         let lines = fs::read_to_string(tmp.path().join("prompts")).unwrap();
         chat.read_with(w, |c, cx| {
-            assert_eq!(
-                c.draft.as_ref().unwrap().read(cx).value().as_ref(),
-                "unsent"
-            )
+            assert_eq!(c.draft_field().unwrap().read(cx).value().as_ref(), "unsent")
         });
         if pause {
             assert_eq!(lines.lines().count(), 1);
             click(w, "queue-edit");
             chat.read_with(w, |c, cx| {
-                assert!(
-                    c.draft
-                        .as_ref()
-                        .unwrap()
-                        .read(cx)
-                        .value()
-                        .contains("second")
-                )
+                assert!(c.draft_field().unwrap().read(cx).value().contains("second"))
             });
         } else {
             assert_eq!(lines.lines().count(), 3);
@@ -183,7 +175,7 @@ fn failed_turn_leaves_followup_for_review(cx: &mut TestAppContext) {
     let source = fs::read_to_string(&script)
         .unwrap()
         .replace("sleep 0.02; done", "sleep 0.02; done\nexit 5");
-    fs::write(&script, source).unwrap();
+    globe_testing::script(&script, &source);
     chat.update(w, |c, _| c.executable = Some(script));
     w.simulate_input("first");
     click(w, "send");
@@ -443,7 +435,7 @@ fn claude_runs_the_model_and_effort_named_on_the_button(cx: &mut TestAppContext)
         let source = fs::read_to_string(&script)
             .unwrap()
             .replace("set -eu", "set -eu\nprintf '%s\\n' \"$@\" > args");
-        fs::write(&script, source).unwrap();
+        globe_testing::script(&script, &source);
         fs::write(tmp.path().join("release"), "").unwrap();
         chat.update(w, |c, _| c.executable = Some(script));
         chat.read_with(w, |c, cx| {
@@ -566,4 +558,30 @@ fn the_picker_stays_inside_a_small_window_and_closes_without_a_choice(cx: &mut T
         assert!(w.debug_bounds("model-picker").is_none());
         chat.read_with(w, |c, _| assert!(c.record.model.is_none()));
     }
+}
+
+#[gpui::test]
+fn stop_pressed_during_one_reply_leaves_the_next_one_running(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let tmp = tempfile::tempdir().unwrap();
+    let worker = Worker::start(tmp.path().join("support"));
+    let (chat, w) = open(cx, Record::new(tmp.path().into()), &worker);
+    let feed = |w: &mut VisualTestContext, events: Vec<Event>| {
+        w.update(|window, cx| chat.update(cx, |c, cx| c.feed(events, window, cx)));
+        w.run_until_parked();
+    };
+    let prompt = |text: &str| Event::Sent(Command::Prompt(text.into()));
+    let done = Event::TurnFinished {
+        outcome: Outcome::Completed,
+    };
+    feed(w, vec![prompt("First")]);
+    let stop = w.debug_bounds("stop").unwrap().center();
+    w.simulate_mouse_down(stop, MouseButton::Left, Modifiers::default());
+    feed(w, vec![done, prompt("Second")]);
+    assert!(w.debug_bounds("stop").unwrap().contains(&stop));
+    w.simulate_mouse_up(stop, MouseButton::Left, Modifiers::default());
+    chat.read_with(w, |c, _| assert!(!c.queue.paused));
+    click(w, "stop");
+    chat.read_with(w, |c, _| assert!(c.queue.paused));
 }

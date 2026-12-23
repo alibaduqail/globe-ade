@@ -1,18 +1,21 @@
 use crate::{
     accounts::Provider,
     archive::Archive,
+    graph::Graph,
     history::{Record, Source},
     live::Live,
     model_picker::ModelPicker,
     models::{Catalog, Model},
 };
 use globe_core::{
+    git::Checked,
     runtime::{self, Runtime, Update},
     session::{Command, Decision, Event, Outcome, RequestId, Status, TurnState},
 };
 use gpui::{prelude::*, *};
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use std::{
+    borrow::Cow,
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -23,7 +26,9 @@ mod mentions;
 mod queue;
 mod requests;
 mod selection;
+mod submission;
 use checkout::{Checkout, Page};
+use submission::{Confirmed, Submission};
 mod tools;
 mod view;
 pub(crate) use tools::Tool;
@@ -38,22 +43,9 @@ impl EventEmitter<Changed> for Chat {}
 pub(crate) struct Settled;
 impl EventEmitter<Settled> for Chat {}
 
-#[derive(Clone)]
-struct Submission {
-    /// The level the user picked, if any. `effort` is the one that runs.
-    chosen: Option<String>,
-    text: String,
-    model: Model,
-    effort: Option<String>,
-}
-
-impl Submission {
-    // The choice alone can match, so a prompt sent before the model lists loaded still goes out.
-    fn matches(&self, chat: &Chat, cx: &App) -> bool {
-        (self.model == *chat.choice() || self.model == chat.model(cx))
-            && (self.chosen == chat.record.effort || self.effort == chat.level(cx))
-    }
-}
+/// The user moved into this chat's pane.
+pub(crate) struct Focused;
+impl EventEmitter<Focused> for Chat {}
 
 /// What the agent is doing, or how its last turn ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,18 +94,41 @@ impl State {
     }
 }
 
+/// Everything the shell can read about a chat. The shell redraws when one of
+/// these changes, so [`Chat`] keeps its own accessors private: a fact that isn't
+/// here would go stale in the sidebar.
 #[derive(PartialEq)]
-pub(crate) struct Summary {
-    title: String,
-    branch: Option<String>,
-    state: State,
-    pinned: bool,
-    archived: bool,
-    settled: bool,
-    vacant: bool,
-    unread: bool,
-    needs_attention: bool,
-    busy: bool,
+pub(crate) struct Summary<'a> {
+    pub title: Cow<'a, str>,
+    pub branch: Option<Cow<'a, str>>,
+    pub state: State,
+    pub pinned: bool,
+    pub archived: bool,
+    pub settled: bool,
+    /// Unsent text puts a new thread at the top of the sidebar.
+    pub drafted: bool,
+    /// An empty new thread. The sidebar leaves it out, and opening another
+    /// thread drops it.
+    pub vacant: bool,
+    pub unread: bool,
+    pub needs_attention: bool,
+    pub busy: bool,
+    pub can_settle: bool,
+}
+
+impl Summary<'_> {
+    /// Neither settled nor archived.
+    pub fn open(&self) -> bool {
+        !self.settled && !self.archived
+    }
+
+    pub fn into_owned(self) -> Summary<'static> {
+        Summary {
+            title: self.title.into_owned().into(),
+            branch: self.branch.map(|branch| branch.into_owned().into()),
+            ..self
+        }
+    }
 }
 
 struct Agent {
@@ -124,8 +139,15 @@ struct Agent {
     receiver: Task<()>,
 }
 
+/// What a chat needs once it is on screen. Most saved threads never are, so
+/// views, observers and lookups belong here and not in [`Chat::with_default`].
+struct Shown {
+    draft: Entity<TextareaState>,
+    live: Entity<Live>,
+    focus: FocusHandle,
+}
+
 pub(crate) struct Chat {
-    pub(crate) pane_focus: FocusHandle,
     mentions: mentions::Mentions,
     queue: queue::Queue,
     record: Record,
@@ -134,6 +156,8 @@ pub(crate) struct Chat {
     checkout: Checkout,
     tools: Tools,
     environment: Entity<crate::environment::Environment>,
+    /// The graph of the space, which a waiting reply shows small.
+    graph: Entity<Graph>,
     archive: Option<Archive>,
     last_save: Instant,
     dirty: bool,
@@ -148,35 +172,38 @@ pub(crate) struct Chat {
     choices: Vec<Vec<String>>,
     /// The request on screen when the draft was last blank.
     reply_to: Option<RequestId>,
-    live: Entity<Live>,
     needs_sync: bool,
-    /// Built when the chat is first shown. Most saved threads never are.
-    draft: Option<Entity<TextareaState>>,
+    /// When the oldest event came that the transcript has not shown.
+    unshown: Option<Instant>,
+    shown: Option<Shown>,
     draft_save: Option<Task<()>>,
     rename: Option<Entity<InputState>>,
 }
 
 impl Chat {
     #[cfg(test)]
-    pub fn new(record: Record, archive: Option<Archive>, cx: &mut Context<Self>) -> Self {
+    pub fn new(record: Record, archive: Option<Archive>, cx: &mut App) -> Self {
         let environment = cx.new(|_| Default::default());
-        Self::with_default(record, archive, Model::default(), environment, cx)
+        let graph = cx.new(|_| Graph::new(crate::theme::Theme::for_space(0)));
+        Self::with_default(record, archive, Model::default(), environment, graph)
     }
 
+    /// Runs for every saved thread at launch. It takes no context, so that it
+    /// can't create or observe anything. That belongs in [`Shown`].
     pub fn with_default(
         record: Record,
         archive: Option<Archive>,
         default_model: Model,
         environment: Entity<crate::environment::Environment>,
-        cx: &mut Context<Self>,
+        graph: Entity<Graph>,
     ) -> Self {
         Self {
-            pane_focus: cx.focus_handle(),
             mentions: Default::default(),
             queue: Default::default(),
             checkout: Checkout::new(&record),
             tools: Tools::default(),
             environment,
+            graph,
             record,
             default_model,
             picker: None,
@@ -192,18 +219,40 @@ impl Chat {
             error: None,
             choices: Vec::new(),
             reply_to: None,
-            live: cx.new(Live::new),
             needs_sync: true,
-            draft: None,
+            unshown: None,
+            shown: None,
             draft_save: None,
             rename: None,
         }
     }
 
     fn draft(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<TextareaState> {
-        if let Some(draft) = &self.draft {
-            return draft.clone();
+        self.shown(window, cx).draft.clone()
+    }
+
+    fn live(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<Live> {
+        self.shown(window, cx).live.clone()
+    }
+
+    /// The handle of the pane around the chat, which sends [`Focused`].
+    pub fn pane_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) -> FocusHandle {
+        self.shown(window, cx).focus.clone()
+    }
+
+    pub fn pane_focused(&self, window: &Window, cx: &App) -> bool {
+        let shown = self.shown.as_ref();
+        shown.is_some_and(|shown| shown.focus.contains_focused(window, cx))
+    }
+
+    fn shown(&mut self, window: &mut Window, cx: &mut Context<Self>) -> &Shown {
+        if self.shown.is_none() {
+            self.shown = Some(self.build(window, cx));
         }
+        self.shown.as_ref().expect("built above")
+    }
+
+    fn build(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Shown {
         let draft = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 5)
@@ -222,20 +271,32 @@ impl Chat {
         })
         .detach();
         cx.observe_global::<Catalog>(|chat, cx| {
-            chat.live.update(cx, |_, cx| cx.notify());
+            if let Some(shown) = &chat.shown {
+                shown.live.update(cx, |_, cx| cx.notify());
+            }
             cx.notify();
         })
         .detach();
-        self.draft = Some(draft.clone());
+        let focus = cx.focus_handle();
+        cx.on_focus_in(&focus, window, |_, _, cx| cx.emit(Focused))
+            .detach();
         self.checkout.find_repository(&self.record);
-        draft
+        Shown {
+            draft,
+            live: cx.new(|cx| Live::new(self.graph.clone(), cx)),
+            focus,
+        }
+    }
+
+    /// The composer, if this chat has been on screen.
+    fn draft_field(&self) -> Option<&Entity<TextareaState>> {
+        self.shown.as_ref().map(|shown| &shown.draft)
     }
 
     /// Blank until the composer is built. Only a new thread has text before
     /// that, and a new thread has no requests or queue.
     fn draft_value(&self, cx: &App) -> SharedString {
-        let draft = self.draft.as_ref();
-        draft
+        self.draft_field()
             .map(|draft| draft.read(cx).value())
             .unwrap_or_default()
     }
@@ -251,7 +312,7 @@ impl Chat {
         &self.record.id
     }
 
-    pub fn pinned(&self) -> bool {
+    fn pinned(&self) -> bool {
         self.record.pinned
     }
 
@@ -264,10 +325,6 @@ impl Chat {
         }
     }
 
-    pub fn unread(&self) -> bool {
-        self.unread
-    }
-
     pub fn mark_read(&mut self, cx: &mut Context<Self>) {
         if self.unread {
             self.unread = false;
@@ -275,30 +332,20 @@ impl Chat {
         }
     }
 
-    pub fn title(&self) -> &str {
-        &self.record.title
-    }
-    pub fn heading(&self) -> String {
-        self.record.heading()
-    }
-    pub fn archived(&self) -> bool {
+    fn archived(&self) -> bool {
         self.record.archived
     }
-    pub fn settled(&self) -> bool {
+    fn settled(&self) -> bool {
         self.record.settled && !self.archived()
     }
-    /// Neither settled nor archived.
-    pub fn open(&self) -> bool {
+    fn open(&self) -> bool {
         !self.settled() && !self.archived()
     }
-    /// Unsent text puts a new thread at the top of the sidebar.
-    pub fn drafted(&self) -> bool {
+    fn drafted(&self) -> bool {
         self.record.drafted() && self.open() && !self.busy()
     }
 
-    /// An empty new thread. The sidebar leaves it out, and opening another
-    /// thread drops it.
-    pub fn vacant(&self) -> bool {
+    fn vacant(&self) -> bool {
         self.record.vacant() && !self.tools.in_use() && !self.busy()
     }
 
@@ -315,14 +362,14 @@ impl Chat {
         self.can_reuse() && self.record.model.is_none() && self.record.effort.is_none()
     }
 
-    pub fn needs_attention(&self) -> bool {
+    fn needs_attention(&self) -> bool {
         !self.archived()
             && !self.stopping
             && self.pending.is_none()
             && self.record.session.status() == Status::WaitingOnUser
     }
 
-    pub fn busy(&self) -> bool {
+    fn busy(&self) -> bool {
         self.checkout.preparing.is_some() || self.stopping || self.agent_active()
     }
 
@@ -334,23 +381,24 @@ impl Chat {
             )
     }
 
-    /// Everything the sidebar shows of this chat.
-    pub fn summary(&self) -> Summary {
+    pub fn summary(&self) -> Summary<'_> {
         Summary {
-            title: self.heading(),
-            branch: self.branch_name().map(str::to_owned),
+            title: self.record.heading(),
+            branch: self.branch_name().map(Cow::from),
             state: self.state(),
             pinned: self.pinned(),
             archived: self.archived(),
             settled: self.settled(),
+            drafted: self.drafted(),
             vacant: self.vacant(),
             unread: self.unread,
             needs_attention: self.needs_attention(),
             busy: self.busy(),
+            can_settle: self.can_settle(),
         }
     }
 
-    pub fn state(&self) -> State {
+    fn state(&self) -> State {
         if let Some(pending) = &self.checkout.preparing {
             return State::Preparing(pending.label());
         }
@@ -376,6 +424,7 @@ impl Chat {
     }
 
     pub fn draft_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) -> FocusHandle {
+        self.look_for_repository(cx);
         if let Some(picker) = &self.picker {
             picker.read(cx).focus_handle(cx)
         } else if let Page::Loading(focus) = &self.checkout.page {
@@ -431,7 +480,7 @@ impl Chat {
     /// Copies the composer into the record until the first prompt is sent. The
     /// file follows once typing pauses, or when the chat shuts down.
     fn keep_draft(&mut self, cx: &mut Context<Self>) {
-        let Some(draft) = self.draft.as_ref().filter(|_| self.record.unsent()) else {
+        let Some(draft) = self.draft_field().filter(|_| self.record.unsent()) else {
             return;
         };
         self.record.draft = draft.read(cx).value().to_string();
@@ -465,15 +514,6 @@ impl Chat {
             });
         })
         .detach();
-    }
-
-    fn submission(&self, text: String, cx: &App) -> Submission {
-        Submission {
-            text,
-            model: self.model(cx),
-            chosen: self.record.effort.clone(),
-            effort: self.level(cx),
-        }
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -513,7 +553,7 @@ impl Chat {
         }
         self.mentions = Default::default();
         self.in_workspace(
-            Intent::Prompt(self.submission(text.to_string(), cx)),
+            Intent::Prompt(Submission::new(self, text.to_string(), cx)),
             window,
             cx,
         );
@@ -521,12 +561,17 @@ impl Chat {
 
     fn submit_in(
         &mut self,
-        cwd: PathBuf,
+        cwd: Checked,
         submission: Submission,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !submission.matches(self, cx) {
+        let Some(Confirmed {
+            text,
+            model,
+            effort,
+        }) = submission.confirm(self, cx)
+        else {
             self.pause_queue();
             self.error = Some(
                 "Model or effort changed during checkout. Review the message before sending."
@@ -534,13 +579,7 @@ impl Chat {
             );
             cx.notify();
             return;
-        }
-        let Submission {
-            text,
-            model,
-            effort,
-            chosen: _,
-        } = submission;
+        };
         if self
             .agent
             .as_ref()
@@ -556,7 +595,7 @@ impl Chat {
             };
             let resume = self.record.resume(&model);
             let (runtime, updates) = match model.provider {
-                Provider::Claude => runtime::start_claude_with_effort(
+                Provider::Claude => runtime::start_claude(
                     program,
                     cwd,
                     &self.record.session,
@@ -564,7 +603,7 @@ impl Chat {
                     model.id.clone(),
                     effort.clone(),
                 ),
-                Provider::Codex => runtime::start_codex_with_effort(
+                Provider::Codex => runtime::start_codex(
                     program,
                     cwd,
                     &self.record.session,
@@ -712,7 +751,7 @@ impl Chat {
             match &event {
                 Event::Sent(Command::Prompt(text)) => {
                     if !self.acknowledge_queued(text)
-                        && let Some(draft) = &self.draft
+                        && let Some(draft) = self.draft_field()
                         && draft.read(cx).value().as_ref() == text
                     {
                         draft.update(cx, |draft, cx| draft.set_value("", window, cx));
@@ -724,7 +763,7 @@ impl Chat {
                     decision: Decision::Deny { message },
                     ..
                 }) if *message == requests::denial(&self.draft_value(cx)) => {
-                    if let Some(draft) = &self.draft {
+                    if let Some(draft) = self.draft_field() {
                         draft.update(cx, |draft, cx| draft.set_value("", window, cx));
                     }
                 }
@@ -761,7 +800,7 @@ impl Chat {
         if old_request != self.request_id() {
             self.choices.clear();
             let hint = self.placeholder();
-            if let Some(draft) = &self.draft {
+            if let Some(draft) = self.draft_field() {
                 draft.update(cx, |draft, cx| draft.set_placeholder(hint, window, cx));
             }
         }
@@ -779,17 +818,24 @@ impl Chat {
             cx.emit(Changed);
             other = true;
         }
+        let now = cx.background_executor().now();
         // Streamed text changes one row, and that row draws itself.
-        if !other
-            && let Some(block) = streamed
-            && (waiting
-                || self
+        if !other && let Some(block) = streamed {
+            if waiting {
+                self.unshown.get_or_insert(now);
+                return;
+            }
+            let session = &self.record.session;
+            if self.shown.as_ref().is_some_and(|shown| {
+                shown
                     .live
-                    .update(cx, |live, cx| live.stream(&self.record.session, block, cx)))
-        {
-            return;
+                    .update(cx, |live, cx| live.stream(session, block, cx))
+            }) {
+                return;
+            }
         }
         self.needs_sync = true;
+        self.unshown.get_or_insert(now);
         cx.notify();
     }
 
@@ -840,7 +886,7 @@ impl Chat {
         cx.notify();
     }
 
-    pub fn can_settle(&self) -> bool {
+    fn can_settle(&self) -> bool {
         !self.record.unsent() && !self.archived() && !self.busy()
     }
 
@@ -863,23 +909,23 @@ impl Chat {
 
     /// Settles a chat that nobody has used for a week, or a new one that has
     /// a worktree and no text. This skips the save, because the next launch
-    /// reaches the same answer.
-    pub fn settle_if_idle(&mut self, now_ms: u64, cx: &mut Context<Self>) {
+    /// reaches the same answer. Returns whether it did, because only the shell
+    /// knows if the thread's row is on screen.
+    pub fn settle_if_idle(&mut self, now_ms: u64, cx: &App) -> bool {
         let composing = self
-            .draft
-            .as_ref()
+            .draft_field()
             .is_some_and(|draft| !draft.read(cx).value().trim().is_empty());
-        if self.open()
+        let idle = self.open()
             && (self.record.bare() || self.record.idle(now_ms))
             && !self.busy()
             && !self.unread
             && !composing
             && self.queue.is_empty()
-            && !self.tools.in_use()
-        {
+            && !self.tools.in_use();
+        if idle {
             self.settle();
-            cx.notify();
         }
+        idle
     }
 
     fn settle(&mut self) {

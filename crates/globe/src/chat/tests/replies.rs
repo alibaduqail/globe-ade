@@ -9,7 +9,6 @@ use gpui::{Entity, TestAppContext, VisualTestContext};
 use serde_json::Value;
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
 
@@ -27,8 +26,7 @@ gate() { while ! test -f "$1"; do sleep 0.02; done; }
 
 fn write_agent(dir: &Path, script: &str) -> PathBuf {
     let path = dir.join("replay");
-    fs::write(&path, format!("{SHELL}{script}while recv; do :; done\n")).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    globe_testing::script(&path, &format!("{SHELL}{script}while recv; do :; done\n"));
     path
 }
 
@@ -152,8 +150,7 @@ fn draft(chat: &Entity<Chat>, w: &mut VisualTestContext) -> String {
 
 fn placeholder(chat: &Entity<Chat>, w: &mut VisualTestContext) -> String {
     chat.read_with(w, |c, cx| {
-        c.draft
-            .as_ref()
+        c.draft_field()
             .unwrap()
             .read(cx)
             .presentation()
@@ -187,6 +184,11 @@ fn typing_over_a_request_declines_it_with_that_text(cx: &mut TestAppContext) {
         assert!(w.debug_bounds("queue").is_none() && w.debug_bounds("stop").is_some());
         if let Some(button) = button {
             click(w, button);
+            // Enter would send the same answer, so check the click first.
+            assert!(
+                chat.read_with(w, |c, _| c.pending.is_some() || c.request_id().is_none()),
+                "{button} did nothing"
+            );
             w.simulate_keystrokes("enter");
         } else {
             w.simulate_keystrokes("enter enter");

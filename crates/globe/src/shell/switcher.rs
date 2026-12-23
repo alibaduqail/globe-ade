@@ -1,6 +1,7 @@
 //! The row of spaces under the sidebar. It holds the ones in use, in their
 //! saved order, so a long list of projects doesn't crowd out the current work.
-use super::{PRIMARY_KEY, Shell, sidebar::SpaceTip};
+use super::{Shell, shortcuts, sidebar::SpaceTip};
+use crate::press::{Fixed, Press};
 use gpui::{prelude::*, *};
 use std::{
     cmp::Reverse,
@@ -99,6 +100,7 @@ impl Shell {
                         .text_color(rgba(0xffffffc9))
                         .hover(|s| s.bg(rgba(0xffffff32)).text_color(white()))
                         .child(format!("+{hidden}"))
+                        .acts_on(Fixed)
                         .on_click(cx.listener(|this, _, w, cx| this.open_finder(w, cx))),
                 )
             })
@@ -117,11 +119,11 @@ impl Shell {
         if selected {
             tip.push_str(" · Edit profile");
         } else if i < 9 {
-            tip.push_str(&format!("  {PRIMARY_KEY}{}", i + 1));
+            tip.push_str(&format!("  {}", shortcuts::space_label(i, cx)));
         }
         let tip = SharedString::from(tip);
-        div()
-            .id(("space", space.graph.entity_id()))
+        let button = div()
+            .id(("space", space.id()))
             .debug_selector(move || format!("space-{i}"))
             .role(Role::Button)
             .aria_selected(selected)
@@ -161,13 +163,18 @@ impl Shell {
                         .bg(rgb(0x272032))
                         .child(mark.icon(px(11.), cx)),
                 )
-            })
-            .on_click(cx.listener(move |this, _, window, cx| {
-                if this.active == i {
-                    this.open_profile(window, cx);
-                } else {
-                    this.switch(i, window, cx);
+            });
+        let id = space.id();
+        if selected {
+            button
+                .acts_on(id)
+                .on_click(cx.listener(|this, _, w, cx| this.open_profile(w, cx)))
+        } else {
+            button.acts_on(id).on_click(cx.listener(|this, id, w, cx| {
+                if let Some(i) = this.find(*id) {
+                    this.switch(i, w, cx);
                 }
             }))
+        }
     }
 }

@@ -1,4 +1,5 @@
 use super::Shell;
+use crate::work::{self, Part};
 use gpui::{prelude::*, *};
 
 type Draw = fn(&mut Shell, EntityId, &mut Window, &mut Context<Shell>) -> AnyElement;
@@ -46,6 +47,7 @@ pub(super) fn reusable<V: Render>(view: &Entity<V>, window: &Window) -> AnyEleme
 
 impl Render for Pane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        work::drew(Part::Sidebar);
         let id = cx.entity_id();
         self.shell
             .update(cx, |shell, cx| (self.draw)(shell, id, window, cx))

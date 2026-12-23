@@ -1,5 +1,8 @@
 //! The shell owns command targets. The palette only ranks and selects them.
-use crate::files;
+use crate::{
+    files,
+    press::{Fixed, Press},
+};
 use gpui::{prelude::*, *};
 use gpui_component::input::{Enter, Escape, Input, InputEvent, InputState, MoveDown, MoveUp};
 use std::path::PathBuf;
@@ -9,7 +12,7 @@ pub(crate) struct Entry {
     pub detail: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub(crate) enum Pick {
     Cancel,
     Index(usize),
@@ -211,16 +214,9 @@ impl Palette {
                     .text_color(rgb(0xc3bed3))
                     .child(entry.detail.clone()),
             )
-            .on_click(move |_, _, cx| {
-                palette.update(cx, |this, cx| {
-                    if this
-                        .results
-                        .get(i)
-                        .is_some_and(|&(_, current)| current == index)
-                    {
-                        this.choose(this.catalog[index].pick.clone(), cx);
-                    }
-                })
+            .acts_on(pick.clone())
+            .on_click(move |pick, _, cx| {
+                palette.update(cx, |this, cx| this.choose(pick.clone(), cx))
             })
     }
 }
@@ -297,6 +293,7 @@ impl Render for Palette {
                             .p(px(6.))
                             .hover(|el| el.bg(rgba(0xffffff16)))
                             .child("Cancel")
+                            .acts_on(Fixed)
                             .on_click(cx.listener(|this, _, _, cx| this.choose(Pick::Cancel, cx))),
                     ),
             )

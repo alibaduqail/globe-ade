@@ -1,13 +1,14 @@
-use super::{Key, Live};
+use super::{Key, Live, Update};
+use crate::{graph::Graph, theme::Theme};
 use globe_core::claude::{self, Decoder};
 use globe_core::session::{
     BlockContent, BlockId, BlockKind, Command, Event, Outcome, Session, ToolCallId,
 };
 use gpui::{
-    AppContext, Entity, Modifiers, MouseButton, Pixels, Point, ScrollDelta, ScrollEvent,
+    App, AppContext, Entity, Modifiers, MouseButton, Pixels, Point, ScrollDelta, ScrollEvent,
     TestAppContext, VisualTestContext, point, px, size,
 };
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 impl Live {
     /// The Markdown the last row has parsed, if that row is in view.
@@ -18,16 +19,27 @@ impl Live {
     }
 }
 
+fn empty_graph(cx: &mut App) -> Entity<Graph> {
+    cx.new(|_| Graph::new(Theme::for_space(0)))
+}
+
 fn open(cx: &mut TestAppContext) -> (Entity<Live>, &mut VisualTestContext) {
     cx.update(crate::initialize);
-    let (live, cx) = cx.add_window_view(|_, cx| Live::new(cx));
+    let (live, cx) = cx.add_window_view(|_, cx| Live::new(empty_graph(cx), cx));
     cx.simulate_resize(size(px(820.), px(620.)));
     cx.run_until_parked();
     (live, cx)
 }
 
-fn sync(view: &Entity<Live>, session: &Session, cx: &mut VisualTestContext) {
-    view.update(cx, |live, cx| live.sync(session, &Default::default(), cx));
+pub(super) fn sync(view: &Entity<Live>, session: &Session, cx: &mut VisualTestContext) {
+    let update = Update {
+        session,
+        sources: &Default::default(),
+        next: None,
+        folder: Path::new("/project"),
+        arrived: None,
+    };
+    view.update(cx, |live, cx| live.sync(update, cx));
     cx.run_until_parked();
 }
 
@@ -422,7 +434,7 @@ fn selectable<'a>(
     cx.update(crate::initialize);
     let mut live = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
-        let view = cx.new(Live::new);
+        let view = cx.new(|cx| Live::new(empty_graph(cx), cx));
         live = Some(view.clone());
         gpui_component::Root::new(view, window, cx)
     });
@@ -436,11 +448,7 @@ fn selectable<'a>(
 
 fn copy(cx: &mut VisualTestContext) -> String {
     cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
-    cx.simulate_keystrokes(if cfg!(target_os = "linux") {
-        "ctrl-c"
-    } else {
-        "cmd-c"
-    });
+    cx.simulate_keystrokes("secondary-c");
     let copied = cx.read_from_clipboard().and_then(|item| item.text());
     copied.unwrap_or_default()
 }

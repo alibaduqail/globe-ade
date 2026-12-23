@@ -9,8 +9,10 @@ use crate::{
     icon::Icon,
     models::{Catalog, Model},
     motion::reduce_motion,
+    press::{Fixed, Press},
     spaces::{Intent, Project, Settings, Swipe},
     theme::{self, Accent, Theme},
+    work::{self, Part},
 };
 use gpui::{prelude::*, *};
 use pane::{Pane, reusable};
@@ -39,30 +41,7 @@ actions!(
 );
 
 pub(crate) fn register_menu(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("cmd-k", OpenCommands, None),
-        KeyBinding::new("cmd-,", OpenSettings, None),
-        KeyBinding::new("ctrl-`", ToggleTerminal, None),
-        KeyBinding::new("cmd-shift-i", ImportProjects, None),
-        KeyBinding::new("cmd-s", ToggleSidebar, None),
-        KeyBinding::new("cmd-n", NewThread, None),
-        KeyBinding::new("cmd-shift-s", SettleThread, None),
-        KeyBinding::new("ctrl-tab", NextSpace, None),
-        KeyBinding::new("ctrl-shift-tab", PreviousSpace, None),
-        KeyBinding::new("cmd-shift-,", EditSpace, None),
-        KeyBinding::new("cmd-q", Quit, None),
-    ]);
-    #[cfg(target_os = "linux")]
-    cx.bind_keys([
-        KeyBinding::new("ctrl-k", OpenCommands, None),
-        KeyBinding::new("ctrl-,", OpenSettings, None),
-        KeyBinding::new("ctrl-shift-i", ImportProjects, None),
-        KeyBinding::new("ctrl-s", ToggleSidebar, None),
-        KeyBinding::new("ctrl-n", NewThread, None),
-        KeyBinding::new("ctrl-shift-s", SettleThread, None),
-        KeyBinding::new("ctrl-shift-,", EditSpace, None),
-        KeyBinding::new("ctrl-q", Quit, None),
-    ]);
+    shortcuts::bind(cx);
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.set_menus([Menu::new("globe").items([
         MenuItem::action("Command bar…", OpenCommands),
@@ -81,10 +60,6 @@ pub(crate) fn register_menu(cx: &mut App) {
     ])]);
 }
 
-#[cfg(target_os = "linux")]
-const PRIMARY_KEY: &str = "Ctrl+";
-#[cfg(not(target_os = "linux"))]
-const PRIMARY_KEY: &str = "⌘";
 const SIDEBAR_TOP: Pixels = px(44.);
 const CARD_INSET: Pixels = px(8.);
 
@@ -114,6 +89,11 @@ struct Space {
 }
 
 impl Space {
+    /// The graph lives as long as its space, so its id names the space.
+    fn id(&self) -> EntityId {
+        self.graph.entity_id()
+    }
+
     fn shutdown(&self, cx: &mut App) {
         for thread in &self.threads {
             thread.update(cx, |chat, _| chat.shutdown());
@@ -236,7 +216,13 @@ impl Shell {
         // Opening a folder below saves the spaces, which clears the message.
         let load_error = this.error;
         Self::settle_idle_threads(cx);
-        cx.observe_global::<Catalog>(|_, cx| cx.notify()).detach();
+        // Outside the settings, only a chat shows model names, and it draws itself.
+        cx.observe_global::<Catalog>(|shell, cx| {
+            if shell.panel.is_some() {
+                cx.notify();
+            }
+        })
+        .detach();
         cx.on_release(Self::shutdown).detach();
         cx.on_app_quit(|this, cx| {
             this.shutdown(cx);
@@ -285,14 +271,15 @@ impl Shell {
             }
         })
         .detach();
+        let graph = cx.new(|_| Graph::new(project.theme));
         let chat = self.chat(
             Record::new(project.root.clone()),
             &project.profile.model,
             environment.clone(),
+            graph.clone(),
             window,
             cx,
         );
-        let graph = cx.new(|_| Graph::new(project.theme));
         self.spaces.push(Space {
             project,
             environment,
@@ -455,10 +442,6 @@ impl Shell {
         }
     }
 
-    fn add(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.choose_folder(window, cx);
-    }
-
     fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let result = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -482,7 +465,11 @@ impl Shell {
         .detach();
     }
 
-    fn remove(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn find(&self, space: EntityId) -> Option<usize> {
+        self.spaces.iter().position(|s| s.id() == space)
+    }
+
+    fn remove(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.spaces.len() == 1 {
             return;
         }
@@ -577,7 +564,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn content(&self, index: usize, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn content(&self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let space = &self.spaces[index];
         let card = div()
             .debug_selector(|| "card".into())
@@ -629,6 +616,7 @@ impl Shell {
                     .text_color(rgb(0xbab8cc))
                     .hover(|s| s.text_color(white()))
                     .child("Back to thread")
+                    .acts_on(Fixed)
                     .on_click(cx.listener(|this, _, window, cx| this.show(Page::Chat, window, cx))),
             );
         card.child(header)
@@ -731,6 +719,7 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        work::drew(Part::Window);
         // Every way to change the space or its theme ends in a render, so the colour follows here.
         let ink = self.spaces[self.active].project.theme.palette().ink;
         if cx.global::<Accent>().0 != ink {
@@ -861,8 +850,7 @@ impl Render for Shell {
                 }))
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
                     let key = &event.keystroke;
-                    if (key.modifiers.platform
-                        || cfg!(target_os = "linux") && key.modifiers.control)
+                    if key.modifiers.secondary(cx)
                         && !key.modifiers.alt
                         && !key.modifiers.shift
                         && let Ok(number @ 1..=9) = key.key.parse::<usize>()
@@ -930,6 +918,7 @@ mod pane;
 mod peek;
 mod profile;
 mod settings;
+mod shortcuts;
 mod sidebar;
 mod startup;
 mod status;

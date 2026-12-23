@@ -1,11 +1,12 @@
 //! One foreground process group per thread. Only the Run panel starts commands.
+use crate::press::{Fixed, Press};
 use async_channel::{Sender, bounded};
+use globe_core::git::{Checked, Workspace};
 use gpui::{prelude::*, *};
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 use std::{
     io::{self, Read},
     os::unix::process::CommandExt,
-    path::PathBuf,
     process::{Command, Stdio},
     sync::{Arc, Mutex},
     thread,
@@ -40,12 +41,13 @@ impl Stop {
 }
 
 fn execute(
-    cwd: PathBuf,
+    cwd: Checked,
     command: String,
     variables: Vec<(String, String)>,
     updates: Sender<Update>,
     stop: Stop,
 ) -> io::Result<String> {
+    let cwd = cwd.into_path();
     let mut control = stop.0.lock().expect("run control");
     if control.cancelled {
         return Ok("Stopped".into());
@@ -153,8 +155,7 @@ impl Runner {
 
     pub fn run(
         &mut self,
-        cwd: PathBuf,
-        target: Option<globe_core::git::Target>,
+        workspace: Workspace,
         command: String,
         variables: Vec<(String, String)>,
         cx: &mut Context<Self>,
@@ -168,9 +169,8 @@ impl Runner {
         self.stop = Some(stop.clone());
         let (tx, rx) = bounded(32);
         thread::spawn(move || {
-            let status = target
-                .as_ref()
-                .map_or(Ok(cwd), globe_core::git::validate)
+            let status = workspace
+                .check()
                 .map_err(io::Error::other)
                 .and_then(|cwd| execute(cwd, command, variables, tx.clone(), stop))
                 .unwrap_or_else(|e| format!("Couldn’t run command. {e}"));
@@ -242,6 +242,7 @@ impl Render for Runner {
                                 .px(px(10.))
                                 .py(px(4.))
                                 .child("Stop")
+                                .acts_on(Fixed)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(stop) = &this.stop {
                                         stop.cancel();
@@ -271,14 +272,19 @@ impl Render for Runner {
 
 #[cfg(test)]
 mod tests {
-    use super::{Runner, Stop, Update, bounded, execute};
+    use super::{Checked, Runner, Stop, Update, Workspace, bounded, execute};
+
+    fn checked(project: &std::path::Path) -> Checked {
+        Workspace::Project(project.to_owned()).check().unwrap()
+    }
+
     #[test]
     fn commands_use_thread_cwd_environment_and_both_streams() {
         let tmp = tempfile::tempdir().unwrap();
         let (tx, rx) = bounded(8);
         let stop = Stop::default();
         let result = execute(
-            tmp.path().into(),
+            checked(tmp.path()),
             "printf %s \"$ANSWER\" > result; echo one; echo two >&2; exit 4".into(),
             vec![("ANSWER".into(), "$literal".into())],
             tx,
@@ -309,7 +315,7 @@ mod tests {
         let before = std::time::Instant::now();
         assert_eq!(
             execute(
-                tmp.path().into(),
+                checked(tmp.path()),
                 "sleep 10 & wait".into(),
                 vec![],
                 tx,
@@ -328,7 +334,7 @@ mod tests {
         let stop = Stop::default();
         let mut runner = Runner::default();
         runner.stop = Some(stop.clone());
-        let dir = tmp.path().to_owned();
+        let dir = checked(tmp.path());
         let task = std::thread::spawn(move || {
             execute(
                 dir,

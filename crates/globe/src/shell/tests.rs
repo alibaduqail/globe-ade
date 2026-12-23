@@ -7,12 +7,7 @@ use crate::{
 use gpui::{Entity, TestAppContext, px, size};
 
 fn setup(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
-    cx.update(|cx| {
-        // The same order as the app. The later binding wins, and debug builds of
-        // gpui-component bind Ctrl+Shift+I on Linux.
-        crate::initialize(cx);
-        super::register_menu(cx);
-    });
+    cx.update(crate::initialize);
     let (root, cx) = cx.add_window_view(crate::root);
     let shell = root.read_with(cx, |root, _| {
         root.view().clone().downcast::<Shell>().unwrap()
@@ -140,17 +135,40 @@ fn collapsing_the_sidebar_keeps_focus_and_restores_the_resized_width(cx: &mut Te
     assert!(saved.sidebar_collapsed);
     assert_eq!(saved.sidebar_width, px(360.));
 
-    cx.simulate_keystrokes(if cfg!(target_os = "linux") {
-        "ctrl-s"
-    } else {
-        "cmd-s"
-    });
+    cx.simulate_keystrokes("secondary-s");
     assert!(cx.update(|w, _| focus.is_focused(w)));
     assert_eq!(cx.debug_bounds("sidebar").unwrap().right(), px(360.));
     assert_eq!(cx.debug_bounds("card").unwrap().left(), px(360.));
     assert!(!super::Settings::load(&file).unwrap().sidebar_collapsed);
-    cx.simulate_keystrokes("cmd-s");
+    cx.simulate_keystrokes("secondary-s");
     assert!(cx.debug_bounds("sidebar").is_none());
+}
+
+/// Runs on macOS too, where a shortcut that only works there would otherwise pass.
+#[gpui::test]
+fn linux_uses_control_where_macos_uses_command(cx: &mut TestAppContext) {
+    use gpui::{OperatingSystem, PlatformInfo, PlatformTarget};
+    cx.set_platform_info(PlatformInfo {
+        os: OperatingSystem::Linux,
+        target: PlatformTarget::Native,
+    });
+    let (shell, cx) = setup(cx);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    cx.run_until_parked();
+    let sidebar = |cx: &mut VisualTestContext| cx.debug_bounds("sidebar").is_some();
+    cx.simulate_keystrokes("super-s");
+    assert!(sidebar(cx));
+    cx.simulate_keystrokes("ctrl-s");
+    assert!(!sidebar(cx));
+    cx.simulate_keystrokes("ctrl-s");
+    cx.simulate_keystrokes("ctrl-shift-i");
+    assert!(cx.debug_bounds("import-projects").is_some());
+    cx.simulate_keystrokes("escape");
+    add_project(cx);
+    cx.simulate_keystrokes("super-1");
+    assert_eq!(shell.read_with(cx, |s, _| s.active), 1);
+    cx.simulate_keystrokes("ctrl-1");
+    assert_eq!(shell.read_with(cx, |s, _| s.active), 0);
 }
 
 #[gpui::test]
@@ -424,11 +442,7 @@ fn command_comma_and_escape_restore_the_active_page(cx: &mut TestAppContext) {
     cx.update(|_, cx| cx.set_reduce_motion(true));
     cx.run_until_parked();
     cx.simulate_input("before");
-    cx.simulate_keystrokes(if cfg!(target_os = "linux") {
-        "ctrl-,"
-    } else {
-        "cmd-,"
-    });
+    cx.simulate_keystrokes("secondary-,");
     assert!(cx.debug_bounds("settings-panel").is_some());
     click(cx, "subscriptions");
     assert!(cx.debug_bounds("accounts").is_some());
@@ -439,12 +453,12 @@ fn command_comma_and_escape_restore_the_active_page(cx: &mut TestAppContext) {
     cx.run_until_parked();
     shell.read_with(cx, |shell, cx| {
         assert_eq!(
-            shell.spaces[0].threads[0].read(cx).heading(),
+            shell.spaces[0].threads[0].read(cx).summary().title,
             "before and after"
         );
     });
     click(cx, "graph-toggle");
-    cx.simulate_keystrokes("cmd-,");
+    cx.simulate_keystrokes("secondary-,");
     assert!(cx.debug_bounds("appearance").is_some());
     click(cx, "done");
     assert!(cx.debug_bounds("back").is_some());
@@ -611,8 +625,8 @@ fn drafts_rename_and_archive_follow_the_selected_thread(cx: &mut TestAppContext)
             let chat = space.threads[space.selected].read(cx);
             (
                 space.threads.len(),
-                chat.title().to_owned(),
-                chat.archived(),
+                chat.summary().title.into_owned(),
+                chat.summary().archived,
             )
         })
     };
@@ -620,11 +634,7 @@ fn drafts_rename_and_archive_follow_the_selected_thread(cx: &mut TestAppContext)
     cx.simulate_keystrokes("shift-enter");
     cx.simulate_input("second line");
     assert!(cx.debug_bounds("send").is_some());
-    cx.simulate_keystrokes(if cfg!(target_os = "linux") {
-        "ctrl-n"
-    } else {
-        "cmd-n"
-    });
+    cx.simulate_keystrokes("secondary-n");
     assert_eq!(selected(cx).0, 2);
     click(cx, "thread-1");
     click(cx, "rename");
@@ -657,18 +667,16 @@ fn drafts_rename_and_archive_follow_the_selected_thread(cx: &mut TestAppContext)
 
 #[gpui::test]
 fn removing_a_space_saves_the_sent_prompt_before_the_next_ui_batch(cx: &mut TestAppContext) {
-    use std::{fs, os::unix::fs::PermissionsExt, time::Instant};
+    use std::time::Instant;
     cx.executor().allow_parking();
     let storage = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
     let path = project.path().canonicalize().unwrap();
     let program = project.path().join("replay");
-    fs::write(
+    globe_testing::script(
         &program,
         "#!/bin/sh\nset -e\nread -r line\n: > received\nread -r line\n",
-    )
-    .unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    );
 
     let (shell, view) = setup(cx);
     view.update(|w, cx| {
@@ -696,7 +704,7 @@ fn removing_a_space_saves_the_sent_prompt_before_the_next_ui_batch(cx: &mut Test
     }
     view.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            s.remove(&Default::default(), w, cx);
+            s.remove(w, cx);
             assert_eq!(s.spaces.len(), 1);
             s.open_folders(vec![path], w, cx);
             s.worker.as_mut().unwrap().finish();
@@ -709,7 +717,7 @@ fn removing_a_space_saves_the_sent_prompt_before_the_next_ui_batch(cx: &mut Test
         let chat = space.threads[space.selected].read(cx);
         assert_eq!(chat.turns().len(), 1);
         assert_eq!(chat.turns()[0].prompt.as_deref(), Some("test prompt"));
-        assert_eq!(chat.title(), "test prompt");
+        assert_eq!(chat.summary().title, "test prompt");
     });
 }
 
@@ -778,13 +786,16 @@ fn loading_history_respects_a_new_thread_selection(cx: &mut TestAppContext) {
     shell.read_with(view, |s, cx| {
         let restored = &s.spaces[1];
         assert_eq!(
-            restored.threads[restored.selected].read(cx).title(),
+            restored.threads[restored.selected].read(cx).summary().title,
             "Previous conversation"
         );
         let space = &s.spaces[s.active];
         assert_eq!(space.threads.len(), 2);
         assert!(space.threads[space.selected].read(cx).untouched());
-        assert_eq!(space.threads[1].read(cx).title(), "Previous conversation");
+        assert_eq!(
+            space.threads[1].read(cx).summary().title,
+            "Previous conversation"
+        );
     });
 }
 
@@ -812,6 +823,7 @@ fn commands_persist_for_only_their_space(cx: &mut TestAppContext) {
     w.run_until_parked();
     shell.read_with(w, |s, _| assert_eq!(s.spaces[1].threads.len(), 2));
 }
+mod cost;
 mod lifecycle;
 mod sidebar;
 mod split;
@@ -824,11 +836,7 @@ fn commands_can_cancel_open_a_file_and_return_to_another_space(cx: &mut TestAppC
     w.run_until_parked();
     let previous = w.update(|window, cx| window.focused(cx).unwrap());
     let first = shell.read_with(w, |s, _| s.spaces[0].project.name());
-    w.simulate_keystrokes(if cfg!(target_os = "linux") {
-        "ctrl-k"
-    } else {
-        "cmd-k"
-    });
+    w.simulate_keystrokes("secondary-k");
     assert!(w.debug_bounds("palette").is_some());
     w.simulate_input("New thread");
     w.simulate_keystrokes("escape");
@@ -853,11 +861,7 @@ fn commands_can_cancel_open_a_file_and_return_to_another_space(cx: &mut TestAppC
     w.run_until_parked();
     assert!(w.debug_bounds("explorer-preview").is_some());
     click(w, "tool-back");
-    w.simulate_keystrokes(if cfg!(target_os = "linux") {
-        "ctrl-k"
-    } else {
-        "cmd-k"
-    });
+    w.simulate_keystrokes("secondary-k");
     w.simulate_input(&first);
     w.simulate_keystrokes("enter");
     finish_slide(w);
@@ -879,11 +883,7 @@ fn command_bar_targets_the_focused_split(cx: &mut TestAppContext) {
     click(w, "new-thread");
     w.simulate_input("second");
     drag(w, "thread-1", "thread-0");
-    w.simulate_keystrokes(if cfg!(target_os = "linux") {
-        "ctrl-k"
-    } else {
-        "cmd-k"
-    });
+    w.simulate_keystrokes("secondary-k");
     w.simulate_input("Run space commands");
     w.simulate_keystrokes("enter");
     w.run_until_parked();
@@ -904,18 +904,17 @@ fn command_bar_finds_named_threads_across_spaces(cx: &mut TestAppContext) {
     click(w, "rename-save");
     click(w, "new-thread");
     add_project(w);
-    w.simulate_keystrokes(if cfg!(target_os = "linux") {
-        "ctrl-k"
-    } else {
-        "cmd-k"
-    });
+    w.simulate_keystrokes("secondary-k");
     w.simulate_input("compiler");
     w.simulate_keystrokes("enter");
     finish_slide(w);
     shell.read_with(w, |s, cx| {
         assert_eq!(s.active, 0);
         assert_eq!(
-            s.spaces[0].threads[s.spaces[0].selected].read(cx).title(),
+            s.spaces[0].threads[s.spaces[0].selected]
+                .read(cx)
+                .summary()
+                .title,
             "Compare compiler output"
         );
     });
@@ -1000,11 +999,7 @@ fn import_projects_dismisses_without_opening_and_rechecks_moved_folders(cx: &mut
     let folders = [folder.path().canonicalize().unwrap()];
     cx.simulate_resize(size(px(1320.), px(840.)));
     cx.run_until_parked();
-    let import_shortcut = if cfg!(target_os = "linux") {
-        "ctrl-shift-i"
-    } else {
-        "cmd-shift-i"
-    };
+    let import_shortcut = "secondary-shift-i";
     cx.simulate_keystrokes(import_shortcut);
     show_imports(&shell, cx, &folders);
     click(cx, "import-row-0");

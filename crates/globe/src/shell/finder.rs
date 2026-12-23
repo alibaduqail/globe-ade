@@ -1,5 +1,6 @@
 //! The list of every space, opened from the space name in the sidebar.
 use super::Shell;
+use crate::press::{Fixed, Press};
 use gpui::{prelude::*, *};
 use gpui_component::input::{Enter, Escape, Input, InputEvent, InputState, MoveDown, MoveUp};
 use std::cmp::Reverse;
@@ -39,10 +40,7 @@ impl Shell {
         search.focus_handle(cx).focus(window, cx);
         self.finder = Some(Finder {
             search,
-            order: order
-                .into_iter()
-                .map(|i| self.spaces[i].graph.entity_id())
-                .collect(),
+            order: order.into_iter().map(|i| self.spaces[i].id()).collect(),
             cursor: first_choice(""),
             scroll: ScrollHandle::new(),
         });
@@ -62,7 +60,7 @@ impl Shell {
         finder
             .order
             .iter()
-            .filter_map(|id| self.spaces.iter().position(|s| s.graph.entity_id() == *id))
+            .filter_map(|id| self.find(*id))
             .filter(|&i| {
                 let project = &self.spaces[i].project;
                 let text = format!("{} {}", project.name(), project.root.display()).to_lowercase();
@@ -86,7 +84,7 @@ impl Shell {
 
     fn pick_space(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
         self.close_finder(window, cx);
-        if let Some(i) = self.spaces.iter().position(|s| s.graph.entity_id() == id) {
+        if let Some(i) = self.find(id) {
             self.switch(i, window, cx);
         }
     }
@@ -94,7 +92,7 @@ impl Shell {
     pub(super) fn finder_view(&self, finder: &Finder, cx: &mut Context<Self>) -> Div {
         let found = self.found(finder, cx);
         let cursor = finder.cursor.min(found.len().saturating_sub(1));
-        let chosen = found.get(cursor).map(|&i| self.spaces[i].graph.entity_id());
+        let chosen = found.get(cursor).map(|&i| self.spaces[i].id());
         let rows: Vec<_> = found
             .iter()
             .enumerate()
@@ -146,21 +144,27 @@ impl Shell {
                     .pt(px(6.))
                     .border_t_1()
                     .border_color(rgba(0xffffff1c))
-                    .child(entry("open-folder", "Add project…").on_click(cx.listener(
-                        |this, _, window, cx| {
-                            this.close_finder(window, cx);
-                            this.choose_folder(window, cx);
-                        },
-                    )))
-                    .child(entry("profile", "Edit this space…").on_click(
-                        cx.listener(|this, _, window, cx| this.open_profile(window, cx)),
-                    )),
+                    .child(
+                        entry("open-folder", "Add project…")
+                            .acts_on(Fixed)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_finder(window, cx);
+                                this.choose_folder(window, cx);
+                            })),
+                    )
+                    .child(
+                        entry("profile", "Edit this space…")
+                            .acts_on(self.spaces[self.active].id())
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.open_profile(window, cx)),
+                            ),
+                    ),
             )
     }
 
     fn finder_row(&self, i: usize, chosen: bool, cx: &Context<Self>) -> Stateful<Div> {
         let space = &self.spaces[i];
-        let id = space.graph.entity_id();
+        let id = space.id();
         let active = self.active == i;
         let mark = self.space_mark(i, cx);
         let mut label = space.project.name();
@@ -201,7 +205,8 @@ impl Shell {
                     .child(space.project.name()),
             )
             .children(mark.map(|mark| mark.icon(px(15.), cx)))
-            .on_click(cx.listener(move |this, _, window, cx| this.pick_space(id, window, cx)))
+            .acts_on(id)
+            .on_click(cx.listener(|this, id, window, cx| this.pick_space(*id, window, cx)))
     }
 }
 

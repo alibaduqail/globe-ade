@@ -69,7 +69,7 @@ fn a_space_profile_is_one_edit_and_keeps_the_folder(cx: &mut TestAppContext) {
     click(cx, "settings");
     click(cx, "spaces");
     click(cx, "edit-profile");
-    cx.simulate_keystrokes("cmd-a backspace");
+    cx.simulate_keystrokes("secondary-a backspace");
     click(cx, "profile-symbol-0");
     click(cx, "profile-save");
     assert!(cx.debug_bounds("edit-profile").is_some());
@@ -154,7 +154,6 @@ fn the_switcher_shows_background_work_and_keeps_the_active_space_visible(cx: &mu
 
 #[gpui::test]
 fn overrides_stay_with_their_thread_and_pins_stay_with_their_space(cx: &mut TestAppContext) {
-    cx.update(super::super::register_menu);
     let (shell, w) = setup(cx);
     let storage = tempfile::tempdir().unwrap();
     let file = storage.path().join("spaces.json");
@@ -166,7 +165,7 @@ fn overrides_stay_with_their_thread_and_pins_stay_with_their_space(cx: &mut Test
             (
                 s.active,
                 chat.model(cx).provider,
-                chat.pinned(),
+                chat.summary().pinned,
                 chat.id().to_owned(),
             )
         })
@@ -203,7 +202,7 @@ fn overrides_stay_with_their_thread_and_pins_stay_with_their_space(cx: &mut Test
     assert_eq!(selected(w).0, 1);
     assert!(!selected(w).2);
     assert!(w.debug_bounds("pinned-threads").is_none());
-    w.simulate_keystrokes("cmd-1");
+    w.simulate_keystrokes("secondary-1");
     assert_eq!(selected(w), first);
     click(w, "choose-model");
     click(w, "model-gpt-6.2-sol");

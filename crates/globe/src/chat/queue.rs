@@ -1,4 +1,5 @@
-use super::{Chat, Intent, Submission, view::button};
+use super::{Chat, Intent, submission::Submission, view::button};
+use crate::press::{Press, Serial};
 use globe_core::session::{Command, Decision, Status};
 use gpui::{prelude::*, *};
 use std::collections::VecDeque;
@@ -6,6 +7,8 @@ use std::collections::VecDeque;
 #[derive(Default)]
 pub(super) struct Queue {
     messages: VecDeque<Submission>,
+    /// How many messages have left the front, which tells the first ones apart.
+    taken: usize,
     pub sending: bool,
     pub paused: bool,
 }
@@ -13,6 +16,11 @@ pub(super) struct Queue {
 impl Queue {
     pub fn is_empty(&self) -> bool {
         self.messages.is_empty()
+    }
+
+    fn pop(&mut self) -> Option<Submission> {
+        self.taken += 1;
+        self.messages.pop_front()
     }
 }
 
@@ -47,7 +55,8 @@ impl Chat {
         if self.queue.messages.is_empty() {
             self.queue.paused = false;
         }
-        self.queue.messages.push_back(self.submission(text, cx));
+        let next = Submission::new(self, text, cx);
+        self.queue.messages.push_back(next);
         draft.update(cx, |input, cx| input.set_value("", window, cx));
         self.track_reply(cx);
         self.mentions = Default::default();
@@ -83,8 +92,8 @@ impl Chat {
     }
 
     pub(super) fn acknowledge_queued(&mut self, text: &str) -> bool {
-        if self.queue.sending && self.queue.messages.front().is_some_and(|m| m.text == text) {
-            self.queue.messages.pop_front();
+        if self.queue.sending && self.queue.messages.front().is_some_and(|m| m.is(text)) {
+            self.queue.pop();
             self.queue.sending = false;
             return true;
         }
@@ -101,6 +110,7 @@ impl Chat {
             "Queued"
         };
         let count = self.queue.messages.len();
+        let first = Serial(self.queue.taken);
         let mut row = div()
             .debug_selector(|| "queue-bar".into())
             .flex()
@@ -110,49 +120,49 @@ impl Chat {
             .text_color(rgb(0xd6cdeb))
             .child(format!("{label} · {count}"))
             .child(
-                div().min_w_0().flex_1().truncate().child(
-                    next.text
-                        .lines()
-                        .next()
-                        .unwrap_or_default()
-                        .chars()
-                        .take(96)
-                        .collect::<String>(),
-                ),
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .child(next.preview().chars().take(96).collect::<String>()),
             );
         if !self.queue.sending {
             if !self.busy() && next.matches(self, cx) {
-                row = row.child(button("queue-resume", "Resume").on_click(cx.listener(
-                    |this, _, w, cx| {
+                row = row.child(button("queue-resume", "Resume").acts_on(first).on_click(
+                    cx.listener(|this, _, w, cx| {
                         this.queue.paused = false;
                         this.error = None;
                         this.advance(w, cx);
                         cx.notify();
-                    },
-                )));
+                    }),
+                ));
             }
             row = row
                 .child(
-                    button("queue-edit", "Edit").on_click(cx.listener(|this, _, w, cx| {
-                        if !this.queue.sending
-                            && let Some(next) = this.queue.messages.pop_front()
-                        {
-                            this.queue.paused = true;
-                            this.append_draft(&next.text, w, cx);
-                            // Written as a follow-up, so it must not answer an open request.
-                            this.reply_to = None;
-                            this.focus(w, cx);
-                            cx.notify();
-                        }
-                    })),
+                    button("queue-edit", "Edit")
+                        .acts_on(first)
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            if !this.queue.sending
+                                && let Some(next) = this.queue.pop()
+                            {
+                                this.queue.paused = true;
+                                this.append_draft(&next.into_draft(), w, cx);
+                                // Written as a follow-up, so it must not answer an open request.
+                                this.reply_to = None;
+                                this.focus(w, cx);
+                                cx.notify();
+                            }
+                        })),
                 )
                 .child(
-                    button("queue-remove", "Remove").on_click(cx.listener(|this, _, _, cx| {
-                        if !this.queue.sending {
-                            this.queue.messages.pop_front();
-                            cx.notify();
-                        }
-                    })),
+                    button("queue-remove", "Remove")
+                        .acts_on(first)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if !this.queue.sending {
+                                this.queue.pop();
+                                cx.notify();
+                            }
+                        })),
                 );
         }
         Some(row)

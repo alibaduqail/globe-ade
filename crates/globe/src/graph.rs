@@ -1,6 +1,7 @@
 //! A project is a globe of files. Real imports and folder membership are
 //! separate kinds of edges. Only the active space needs a filesystem watcher.
 mod orbit;
+pub(crate) mod small;
 use crate::{
     index::{self, Index, Snapshot},
     motion::reduce_motion,
@@ -44,6 +45,11 @@ fn direction(path: &Path) -> Position {
     let y = next() * 2. - 1.;
     let r = (1. - y * y).sqrt();
     [r * az.cos(), y, r * az.sin()]
+}
+
+/// The yaw and pitch that put a place near the middle of the globe.
+fn toward([x, y, z]: Position) -> [f32; 2] {
+    [(-x).atan2(z) + 0.14, y.atan2(x.hypot(z)) + 0.12]
 }
 
 impl Atlas {
@@ -128,6 +134,23 @@ impl Atlas {
             degree,
             folders,
         }
+    }
+
+    /// The colour of a file or folder that nothing highlights.
+    fn tint(&self, i: usize, warm: Hsla, cool: Hsla) -> Hsla {
+        match self.degree[i] {
+            _ if i >= self.data.files.len() => cool,
+            0 => gpui::white(),
+            1 => cool,
+            _ => warm,
+        }
+    }
+
+    /// The name on the label of a file or folder.
+    fn name(&self, i: usize) -> Option<SharedString> {
+        let name = self.paths[i].file_name()?.to_string_lossy();
+        let shown = name.chars().filter(|c| !c.is_control()).take(32);
+        Some(shown.collect::<String>().into())
     }
 }
 
@@ -224,16 +247,7 @@ impl Graph {
                     previous = atlas.clone();
                 }
                 if this
-                    .update(cx, |graph, cx| {
-                        match result {
-                            Ok(atlas) if graph.shows(&atlas, &changed) => return,
-                            Ok(atlas) => {
-                                graph.install(atlas, &changed, cx.background_executor().now())
-                            }
-                            Err(_) => graph.status = Some("Folder unavailable"),
-                        }
-                        cx.notify();
-                    })
+                    .update(cx, |graph, cx| graph.receive(result, &changed, cx))
                     .is_err()
                 {
                     break;
@@ -255,6 +269,20 @@ impl Graph {
         })
     }
 
+    fn receive(
+        &mut self,
+        result: std::io::Result<Arc<Atlas>>,
+        changes: &[PathBuf],
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok(atlas) if self.shows(&atlas, changes) => return,
+            Ok(atlas) => self.install(atlas, changes, cx.background_executor().now()),
+            Err(_) => self.status = Some("Folder unavailable"),
+        }
+        cx.notify();
+    }
+
     /// Whether installing `atlas` would show nothing new. An ignored file that keeps changing, such
     /// as a log, should not redraw the window.
     fn shows(&self, atlas: &Arc<Atlas>, changes: &[PathBuf]) -> bool {
@@ -272,8 +300,8 @@ impl Graph {
                 .enumerate()
                 .max_by_key(|(_, degree)| *degree)
         {
-            let [x, y, z] = atlas.points[i];
-            self.orbit = Orbit::facing((-x).atan2(z) + 0.14, y.atan2(x.hypot(z)) + 0.12);
+            let [yaw, pitch] = toward(atlas.points[i]);
+            self.orbit = Orbit::facing(yaw, pitch);
         }
         let initial = self.atlas.paths.is_empty() && changes.is_empty();
         self.status = atlas.status();
@@ -453,6 +481,45 @@ fn paint_lines(window: &mut Window, path: PathBuilder, color: Hsla) {
     }
 }
 
+/// The circles of latitude, and the `meridians`, of a globe that `project` puts on screen.
+fn graticule(
+    latitudes: impl Iterator<Item = f32>,
+    meridians: usize,
+    width: f32,
+    project: impl Fn(Position) -> Point<Pixels>,
+) -> PathBuilder {
+    let mut grid = PathBuilder::fill();
+    let longitudes = (0..meridians).map(|i| i as f32 * std::f32::consts::PI / meridians as f32);
+    let circles = latitudes.map(|lat| (lat, None));
+    for (latitude, longitude) in circles.chain(longitudes.map(|lon| (0., Some(lon)))) {
+        // Interpolate projected midpoints with quadratic arcs. This keeps
+        // the grid smooth with far fewer stroke joins per rotation.
+        let project = |k: usize| {
+            let a = k as f32 * std::f32::consts::TAU / 32.;
+            let (lat, lon) = longitude.map_or((latitude, a), |lon| (a, lon));
+            let (x, z) = lon.sin_cos();
+            let (y, r) = lat.sin_cos();
+            project([x * r, y, z * r])
+        };
+        let mut start = project(0);
+        for k in 0..16 {
+            let mid = project(2 * k + 1);
+            let end = project(2 * k + 2);
+            ribbon(&mut grid, start, mid * 2. - (start + end) * 0.5, end, width);
+            start = end;
+        }
+    }
+    grid
+}
+
+/// The control point of a link from `p` to `q` that bows away from the `center` of its globe.
+fn bowed(p: Point<Pixels>, q: Point<Pixels>, center: Point<Pixels>, radius: f32) -> Point<Pixels> {
+    // Short links at the limb should not curl back on themselves.
+    let bow = 0.12 * (f32::from((p.x - q.x).abs() + (p.y - q.y).abs()) / radius).min(1.);
+    let mid = (p + q) * 0.5;
+    mid + (mid - center) * bow
+}
+
 /// Above this many links, hubs lose their glow.
 const CROWDED_LINKS: usize = 120;
 const DRAWN_LINKS: usize = 288;
@@ -504,31 +571,8 @@ impl Graph {
         window
             .paint_quad(outline(sphere, white.opacity(0.17), BorderStyle::Solid).corner_radii(rim));
         // Project the graticule in the same coordinate system as the files.
-        let mut grid = PathBuilder::fill();
-        let mut circle = |latitude: f32, longitude: Option<f32>| {
-            // Interpolate projected midpoints with quadratic arcs. This keeps
-            // the grid smooth with far fewer stroke joins per rotation.
-            let project = |k: usize| {
-                let a = k as f32 * std::f32::consts::TAU / 32.;
-                let (lat, lon) = longitude.map_or((latitude, a), |lon| (a, lon));
-                let (x, z) = lon.sin_cos();
-                let (y, r) = lat.sin_cos();
-                self.screen([x * r, y, z * r]).0
-            };
-            let mut start = project(0);
-            for k in 0..16 {
-                let mid = project(2 * k + 1);
-                let end = project(2 * k + 2);
-                ribbon(&mut grid, start, mid * 2. - (start + end) * 0.5, end, 0.65);
-                start = end;
-            }
-        };
-        for i in -3..=3 {
-            circle(i as f32 * 0.39, None);
-        }
-        for i in 0..7 {
-            circle(0., Some(i as f32 * std::f32::consts::PI / 7.));
-        }
+        let latitudes = (-3..=3).map(|i| i as f32 * 0.39);
+        let grid = graticule(latitudes, 7, 0.65, |p| self.screen(p).0);
         paint_lines(window, grid, white.opacity(0.115));
         let coords = (0..world.points.len())
             .map(|i| self.screen(self.position(i, t)))
@@ -549,15 +593,12 @@ impl Graph {
                 } else {
                     (&mut lines, if files { 1.15 } else { 0.7 })
                 };
-                let mid = (p + q) * 0.5;
-                // Short links at the limb should not curl back on themselves.
-                let bow = if files {
-                    0.12 * (f32::from((p.x - q.x).abs() + (p.y - q.y).abs()) / self.radius())
-                        .min(1.)
+                let via = if files {
+                    bowed(p, q, center, self.radius())
                 } else {
-                    0.
+                    (p + q) * 0.5
                 };
-                ribbon(path, p, mid + (mid - center) * bow, q, width);
+                ribbon(path, p, via, q, width);
             }
             let dim = if self.hover.is_some() { 0.45 } else { 1. };
             paint_lines(
@@ -591,14 +632,8 @@ impl Graph {
             };
             let tint = if selected || fresh {
                 white
-            } else if folder {
-                cool
-            } else if hub {
-                warm
-            } else if world.degree[i] > 0 {
-                cool
             } else {
-                white
+                world.tint(i, warm, cool)
             };
             let r = 2.
                 + front * 1.9
@@ -640,16 +675,9 @@ impl Graph {
         labels.sort_by_key(|(i, _)| (self.hover != Some(*i), std::cmp::Reverse(world.degree[*i])));
         let mut occupied = Vec::new();
         for (i, p) in labels.into_iter().take(20) {
-            let Some(name) = world.paths[i].file_name() else {
+            let Some(text) = world.name(i) else {
                 continue;
             };
-            let text: SharedString = name
-                .to_string_lossy()
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(32)
-                .collect::<String>()
-                .into();
             let mut style = window.text_style();
             style.color = white.opacity(0.92 * label_opacity);
             let run = style.to_run(text.len());
@@ -784,6 +812,28 @@ impl Render for Graph {
     }
 }
 
+#[cfg(test)]
+impl Graph {
+    /// The graph of `root` as [`Self::watch`] first shows it.
+    pub(crate) fn scanned(root: &Path, theme: Theme) -> Self {
+        let mut data = index::scan(root).unwrap();
+        Atlas::simplify(&mut data);
+        let mut graph = Self::new(theme);
+        graph.install(Arc::new(Atlas::build(data)), &[], Instant::now());
+        graph
+    }
+
+    /// Shows a project that holds these files.
+    pub(crate) fn show(&mut self, files: &[&str]) {
+        let data = Snapshot {
+            files: files.iter().map(PathBuf::from).collect(),
+            links: Vec::new(),
+            limited: false,
+        };
+        self.install(Arc::new(Atlas::build(data)), &[], Instant::now());
+    }
+}
+
 /// Takes a name, a number of samples, and what one sample runs.
 #[cfg(test)]
 type Sampler<'a> = &'a mut dyn FnMut(&str, usize, &mut dyn FnMut());
@@ -849,7 +899,7 @@ pub(crate) fn perf(root: &Path, sample: Sampler) {
 #[cfg(test)]
 mod tests {
     use super::{Atlas, Graph, Snapshot, Theme, visible_edges};
-    use gpui::{Modifiers, MouseButton, TestAppContext, point, px};
+    use gpui::{AppContext as _, Modifiers, MouseButton, TestAppContext, point, px};
     use std::{
         sync::Arc,
         time::{Duration, Instant},
@@ -936,6 +986,24 @@ mod tests {
         assert!(!graph.shows(&project(&["a.rs", "b.rs"]), &[]));
         graph.status = Some("Folder unavailable");
         assert!(!graph.shows(&base, &[]));
+    }
+
+    #[gpui::test]
+    fn a_scan_that_finds_nothing_new_draws_nothing(cx: &mut TestAppContext) {
+        let graph = cx.new(|_| Graph::new(Theme::for_space(0)));
+        let notices = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = notices.clone();
+        cx.update(|cx| {
+            cx.observe(&graph, move |_, _| seen.set(seen.get() + 1))
+                .detach()
+        });
+        let atlas = project(&["a.rs", "b.rs"]);
+        for (changed, expected) in [("a.rs", 1), ("debug.log", 1), ("b.rs", 2)] {
+            graph.update(cx, |graph, cx| {
+                graph.receive(Ok(atlas.clone()), &[changed.into()], cx)
+            });
+            assert_eq!(notices.get(), expected, "{changed}");
+        }
     }
 
     #[gpui::test]

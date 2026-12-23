@@ -29,7 +29,8 @@ fn add_threads(
                     let mut record = Record::new(root.clone());
                     record.title = title;
                     let environment = s.spaces[0].environment.clone();
-                    s.chat(record, &Default::default(), environment, window, cx)
+                    let graph = s.spaces[0].graph.clone();
+                    s.chat(record, &Default::default(), environment, graph, window, cx)
                 })
                 .collect();
             s.spaces[0].threads.splice(0..0, chats.clone());
@@ -41,7 +42,8 @@ fn add_threads(
     chats
 }
 
-/// Counts how often GPUI was told that `view` can't be reused.
+/// Counts how often `view` said that it changed. That is not how often it was
+/// drawn: a change inside it also draws it. For that, use [`crate::work`].
 fn changes<T: 'static>(view: &Entity<T>, cx: &mut VisualTestContext) -> Rc<Cell<usize>> {
     let count = Rc::new(Cell::new(0));
     let seen = count.clone();
@@ -124,7 +126,7 @@ fn the_sidebar_redraws_when_a_thread_changes_but_not_for_streamed_text(cx: &mut 
     });
     cx.run_until_parked();
     assert_eq!(
-        chats[0].read_with(cx, |chat, _| chat.state().label()),
+        chats[0].read_with(cx, |chat, _| chat.summary().state.label()),
         "Error"
     );
     assert!(column.get() > before, "Done became Error");
@@ -151,12 +153,12 @@ fn a_streamed_reply_is_complete_wherever_the_thread_is_shown(cx: &mut TestAppCon
     select(0, cx);
     begin(&chats[0], cx);
     check(&chats[0], cx);
-    let frames = changes(&chats[0], cx);
+    let syncs = changes(&chats[0], cx);
     for _ in 0..5 {
         feed(&chats[0], cx, vec![delta("more words ")]);
         check(&chats[0], cx);
     }
-    assert_eq!(frames.get(), 0, "only the row of the reply drew");
+    assert_eq!(syncs.get(), 0, "the row took the text by itself");
     // Long enough to start new rows several times.
     for i in 0..60 {
         feed(
@@ -277,4 +279,21 @@ fn rows_below_a_thread_group_start_where_it_ends(cx: &mut TestAppContext) {
     assert_eq!(below.top(), group.bottom() + px(3.));
     assert_eq!(below.left(), group.left());
     assert_eq!(below.right(), group.right());
+}
+
+#[gpui::test]
+fn a_named_draft_shows_in_the_sidebar_after_an_error(cx: &mut TestAppContext) {
+    let (shell, cx) = setup(cx);
+    let chat = add_threads(&shell, cx, ["Plan"].map(String::from).into_iter()).remove(0);
+    let row = cx.debug_bounds("thread-0").unwrap().center();
+    cx.simulate_click(row, Modifiers::default());
+    cx.update(|window, cx| chat.update(cx, |chat, cx| chat.fail_validation(window, cx)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("draft-line-0").is_none());
+    cx.simulate_input(" again");
+    assert_eq!(
+        chat.read_with(cx, |chat, _| chat.summary().state.label()),
+        "Error"
+    );
+    assert!(cx.debug_bounds("draft-line-0").is_some());
 }

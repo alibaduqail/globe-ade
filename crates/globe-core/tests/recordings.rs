@@ -5,7 +5,9 @@ mod common;
 
 use common::{Line, recording, recording_names, records, replay, transcript};
 use globe_core::claude::{self, Decoder};
-use globe_core::session::{Command, Decision, Diagnostics, Event, Session};
+use globe_core::session::{
+    Command, Decision, Diagnostics, Event, ItemContent, Session, ToolCall, ToolCallId, ToolInput,
+};
 use serde_json::{Value, json};
 
 #[test]
@@ -89,6 +91,51 @@ fn every_recording_replays_with_nothing_unexplained() {
             "{name}: Seq must strictly increase"
         );
     }
+}
+
+#[test]
+fn a_tool_call_names_its_files_once_its_input_is_complete() {
+    let calls = |session: &Session| {
+        let items = session.turns().iter().flat_map(|turn| &turn.items);
+        let calls = items.filter_map(|item| match &item.content {
+            ItemContent::ToolCall(call) => Some(call.clone()),
+            _ => None,
+        });
+        calls.collect::<Vec<_>>()
+    };
+    for (name, file) in [("tool", "notes.txt"), ("permission-deny", "hello.txt")] {
+        let replay = replay(recording(name));
+        let mut partial = replay.steps.iter().flat_map(|step| calls(&step.after));
+        assert!(
+            partial.any(
+                |call| matches!(&call.input, ToolInput::Partial(text) if text.contains("file_path"))
+                    && call.files().is_empty()
+            ),
+            "{name}"
+        );
+        let calls = calls(&replay.session);
+        let files: Vec<_> = calls.iter().flat_map(ToolCall::files).collect();
+        assert_eq!(files, [format!("/private/tmp/globe-fixture/{name}/{file}")]);
+    }
+}
+
+#[test]
+fn a_tool_call_without_files_names_none() {
+    let call = |input| ToolCall {
+        call: ToolCallId::new("t"),
+        name: "Tool".into(),
+        input: ToolInput::Complete(input),
+        result: None,
+    };
+    for input in [
+        json!({ "command": "ls" }),
+        json!({ "file_path": 3, "changes": "none" }),
+        json!(null),
+    ] {
+        assert!(call(input).files().is_empty());
+    }
+    let notebook = json!({ "notebook_path": "/a/b.ipynb", "new_source": "" });
+    assert_eq!(call(notebook).files(), ["/a/b.ipynb"]);
 }
 
 #[test]

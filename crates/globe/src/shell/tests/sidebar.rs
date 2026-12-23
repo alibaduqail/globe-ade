@@ -121,16 +121,16 @@ fn threads_that_need_the_user_come_first_and_a_seen_reply_goes_quiet(cx: &mut Te
     feed(&works, w, vec![finished()]);
     assert!(w.debug_bounds("running-threads").is_none());
     assert!(top(w, "other-threads") > top(w, "thread-3"));
-    assert!(works.read_with(w, |chat, _| chat.unread()));
+    assert!(works.read_with(w, |chat, _| chat.summary().unread));
     assert!(w.debug_bounds("thread-status-2").is_some());
     click(w, "thread-2");
-    assert!(!works.read_with(w, |chat, _| chat.unread()));
+    assert!(!works.read_with(w, |chat, _| chat.summary().unread));
     // Opening it dropped the empty thread, so it is now 1.
     assert!(w.debug_bounds("thread-1").is_some());
     assert!(w.debug_bounds("thread-status-1").is_none());
     // A reply that ends on screen was seen.
     feed(&works, w, vec![prompt(), finished()]);
-    assert!(!works.read_with(w, |chat, _| chat.unread()));
+    assert!(!works.read_with(w, |chat, _| chat.summary().unread));
 }
 
 #[gpui::test]
@@ -209,12 +209,10 @@ fn the_list_of_spaces_finds_one_by_name_and_returns_the_focus(cx: &mut TestAppCo
     assert!(w.debug_bounds("finder").is_none());
     w.simulate_input(" kept");
     let draft = |w: &mut VisualTestContext| {
-        w.simulate_keystrokes("cmd-a cmd-c");
+        w.simulate_keystrokes("secondary-a secondary-c");
         w.read_from_clipboard().and_then(|item| item.text())
     };
-    if !cfg!(target_os = "linux") {
-        assert_eq!(draft(w).as_deref(), Some("draft kept"));
-    }
+    assert_eq!(draft(w).as_deref(), Some("draft kept"));
 
     click(w, "space-menu");
     w.simulate_input("bak");
@@ -246,7 +244,7 @@ fn a_hidden_sidebar_peeks_from_the_edge_and_leaves_with_the_pointer(cx: &mut Tes
     click(w, "new-thread");
     let draft = chat(&shell, w, 0, 1);
     move_to(w, 600., 300.);
-    w.simulate_keystrokes("cmd-s");
+    w.simulate_keystrokes("secondary-s");
     w.run_until_parked();
     let card = w.debug_bounds("card").unwrap();
     assert!(w.debug_bounds("peek").is_none());
@@ -283,7 +281,7 @@ fn a_hidden_sidebar_peeks_from_the_edge_and_leaves_with_the_pointer(cx: &mut Tes
     // Showing the sidebar while it peeks keeps it.
     move_to(w, 3., 300.);
     wait(w, 200);
-    w.simulate_keystrokes("cmd-s");
+    w.simulate_keystrokes("secondary-s");
     w.run_until_parked();
     assert!(w.debug_bounds("peek").is_none());
     assert_eq!(w.debug_bounds("card").unwrap().left(), px(264.));
@@ -310,7 +308,7 @@ fn a_right_click_manages_a_thread_without_opening_it(cx: &mut TestAppContext) {
     };
     choose(w, "escape");
     choose(w, "down down enter");
-    assert!(first.read_with(w, |chat, _| chat.pinned()));
+    assert!(first.read_with(w, |chat, _| chat.summary().pinned));
     assert!(w.debug_bounds("pinned-threads").is_some());
     assert_eq!(shell.read_with(w, |s, _| s.spaces[0].selected), 0);
     choose(w, "down enter");
@@ -318,7 +316,7 @@ fn a_right_click_manages_a_thread_without_opening_it(cx: &mut TestAppContext) {
     choose(w, "down enter");
     assert!(w.debug_bounds("split-right").is_none());
     choose(w, "up enter");
-    assert!(first.read_with(w, |chat, _| chat.archived()));
+    assert!(first.read_with(w, |chat, _| chat.summary().archived));
 }
 
 #[gpui::test]

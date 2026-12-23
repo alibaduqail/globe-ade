@@ -9,12 +9,12 @@ An agentic development environment: an app for running and supervising coding ag
 These are assumptions the owner can overturn, not settled decisions. Build on them, and settle a doubt by prototype instead of by asking.
 
 - Built from scratch as a native desktop app in Rust. GPUI draws the interface. The owner chose it over Tauri on 2026-12-19, and the evidence is under "Why GPUI" below.
-- macOS only for the first version.
-- The app drives existing coding agents, Claude Code first, behind an interface that other agents can implement later. It has no agent loop of its own.
+- It runs on macOS and Linux. CI tests both, so a change has to work on each.
+- The app drives existing coding agents, Claude Code and Codex, behind an interface that other agents can implement later. It has no agent loop of its own.
 - It is single-user, with no accounts, cloud, or sync of its own. globe keeps its state on the local machine. The agents it drives still call their own remote model services.
 - Each task gets its own git worktree. A worktree separates changes. It is not a security sandbox.
 - It borrows Arc's organizing ideas (spaces, pinned items, split view, a command bar) and its feel. It does not copy Arc's branding or exact visuals.
-- The repository is meant to become public under the MIT license. Today it is private and has no license file. Publishing is the owner's call.
+- Treat every push as public. Keep secrets, personal details and real chat text out of commits, fixtures and screenshots. The owner plans an MIT license. Adding it is the owner's call.
 
 The feature set is undecided.
 
@@ -65,8 +65,10 @@ Run `. "$HOME/.cargo/env"` first in a fresh shell.
 - `cargo run` starts the app.
 - `cargo test --locked` runs the headless views, session model and CLI simulations. `cargo test --locked -p globe-core` runs the model and runtime tests without GPUI.
 - `cargo fmt --all --check` and `cargo clippy --all-targets --locked -- -D warnings` must pass before work is called done.
-- `scripts/perf.sh` prints the UI thread cost of startup, streaming, saving, frames and the project graph. Compare two commits on the same machine, in alternating runs. `scripts/perf-launch.sh` times the real window.
+- `scripts/perf.sh` prints the UI thread cost of startup, streaming, the waiting globe, saving, frames and the project graph. Compare two commits on the same machine, in alternating runs. `scripts/perf-launch.sh` times the real window.
+- `scripts/film.sh <out-dir> [ms,ms,…]` draws a scripted turn of a chat off screen and saves pictures of it, without opening a window.
 - `scripts/screenshot.sh "$PWD/.verify/globe/<name>.png"` saves a picture of the real window.
+- `scripts/open.sh` opens the app for the owner to try, and leaves it open. Use it whenever they ask to see the app.
 
 Use the `verify-globe` skill in `.claude/skills/` to prove any change a user can see.
 
@@ -90,21 +92,34 @@ The [CI workflow](.github/workflows/ci.yml) runs the tests below with `cargo tes
 |---|---|
 | Upgrade GPUI deliberately. Keep `runtime_shaders` for builds without full Xcode and `font-kit` for text. | [Workspace dependency pins and features](Cargo.toml), locked builds and [native window checks](.claude/skills/verify-globe/SKILL.md). Review the rendered text. |
 | Import GPUI test names individually. | The Rust test build catches the recursion error when a glob import shadows the test macro. |
+| Write a shortcut once, as `secondary-`, for Command on macOS and Control on Linux. | [shortcuts.rs](crates/globe/src/shell/shortcuts.rs) binds them and reads their labels back. [Source rules](crates/globe-core/tests/source_rules.rs) reject `cmd-` and `⌘` elsewhere. A [shell test](crates/globe/src/shell/tests.rs) runs the app as Linux on any system. |
+| Write a fake CLI or Git hook in a test with `globe_testing::script`. | Linux can refuse to run a script that a test wrote itself, and macOS never does. The [helper](crates/globe-testing/src/lib.rs) makes the script read-only, so editing it in place fails everywhere. [Source rules](crates/globe-core/tests/source_rules.rs) reject making one executable by hand. |
+| Name the real value in a label. Never write "Default" or "space default". | [Source rules](crates/globe-core/tests/source_rules.rs) reject both. `models::name` gives the name of a model. |
+| Run `scripts/check.sh` before work is called done, and merge only when CI's `linux` check is green. | CI runs the same script. Nothing stops a red merge until the owner protects `main` on GitHub. macOS jobs can be cancelled when GitHub has no runner, so `linux` is the check to wait for. |
 | Keep unsafe Rust out of the workspace. | The workspace lint forbids `unsafe_code`. |
 | Keep experiments out of the app and GPUI out of `globe-core`. | Review imports and check `cargo tree --locked -p globe-core`. |
+| Export from `globe-core` only what the app calls. To add a parameter, change the function instead of adding a second one. | [callers.rs](crates/globe-core/tests/callers.rs) names each export that neither crate uses outside tests. Helpers for tests go behind the `test-support` feature. |
+| Docs say what the code does. They never cite a pull request number or the current commit of `main`. | [docs.rs](crates/globe-core/tests/docs.rs) names the file and line. Review statements about platforms and features. |
+| Build a feature into real chats and spaces. Never add a sample or demo page. | `lib.rs` exports only `run`, so Clippy fails on code the app can't reach. A demo page would hide that code. Review how the owner gets to the feature. |
+| After a merge, every control that either side showed must still be there and work. | [Reply tests](crates/globe/src/chat/tests/replies.rs) press the round button and [worktree tests](crates/globe/src/chat/tests/worktrees.rs) look for the running step. Review other views against both parents. |
 | Keep Claude Code wire fields in `globe_core::claude`. Use session types elsewhere. | Review the boundary. [Recording tests](crates/globe-core/tests/recordings.rs) check decoding and encoding against saved exchanges. |
 | Change sessions through `Session::apply`. Add events for new facts and derive status from turns, requests and process state. | Private fields, `Session::status` and [scenario tests](crates/globe-core/tests/scenarios.rs). |
 | Answer only the displayed, still-open request. | `Event::request_expiry` drives the runtime and session. [Runtime tests](crates/globe-core/tests/runtime.rs) cover buffered withdrawals and turn endings. [Button tests](crates/globe/src/chat/tests.rs) replace a request mid-click. |
-| A press must still refer to the same command and settings on release. | [RunPanel](crates/globe/src/environment.rs) keys its buttons and listeners to a revision. Its tests edit a command, change variables or save from another thread during a click. |
-| Check the linked worktree again before restarting a terminal. | [TerminalPane](crates/globe/src/terminal.rs) sends Restart through the chat’s checkout path. [Worktree tests](crates/globe/src/chat/tests/worktrees.rs) switch branches between launches and verify recovery. |
-| Send a prompt only to the model, provider and effort selected when it was submitted. | [Submission](crates/globe/src/chat.rs) travels through checkout validation. [Composer tests](crates/globe/src/chat/tests/composer.rs) change space defaults while direct and queued messages are pending. |
-| A click on a project or thread must stay with the item pressed, even when a list reloads. | GPUI keys rows by canonical path or chat entity. [Shell tests](crates/globe/src/shell/tests.rs) replace each row between press and release, then check a fresh click. |
-| Streamed text must not redraw the sidebar, and the sidebar must never be stale. | Put anything new the sidebar shows of a chat in `Chat::summary`. `Space::row_height` must match what a row draws. [Pane tests](crates/globe/src/shell/pane/tests.rs) check both. |
+| A click acts only on what was under the pointer when the mouse button went down. | Clippy rejects a bare `on_click`. [press.rs](crates/globe/src/press.rs) makes every button say what it acts on, and a position in a list doesn't compile. Its [tests](crates/globe/src/press/tests.rs) replace a button mid-click. Review each use of `Fixed`, which claims that nothing on screen changes what the button does. |
+| Start a process only in a folder that was just checked, and leave none running in a folder its chat has left. | Everything that starts one takes a [git::Checked](crates/globe-core/src/git.rs), which only `Workspace::check` makes and nothing can copy. `Record::worktree` is private, so a chat changes folder through [Chat::move_to](crates/globe/src/chat/checkout.rs), which closes its tools and agent. [Worktree tests](crates/globe/src/chat/tests/worktrees.rs) switch branches between launches and move a chat with a terminal open. |
+| Send a prompt only to the model, provider and effort selected when it was submitted. | [Submission](crates/globe/src/chat/submission.rs) travels through the worktree check and keeps its fields private. `confirm` compares it with the chat before giving up the prompt. [Composer tests](crates/globe/src/chat/tests/composer.rs) change space defaults while direct and queued messages are pending. |
+| Streamed text must not redraw the sidebar, and the sidebar must never be stale. | `Chat` keeps its accessors private, so the shell reads [`Chat::summary`](crates/globe/src/chat.rs) and redraws when it changes. Review any new public accessor. A row whose height differs from `Space::row_height` fails every test that draws it. [Pane tests](crates/globe/src/shell/pane/tests.rs) check both. |
+| What sharpens or flies over a reply must never change its text, its layout at rest, or what can be copied. Text nobody saw arrive shows at once. | [Reveal](crates/globe/src/live/reveal.rs) only paints over the transcript. [Its tests](crates/globe/src/live/reveal_tests.rs) cover saved, hidden and corrected text, Reduce Motion, and that drawing stops. Look at `scripts/film.sh` pictures. |
+| A saved thread costs nothing until it is opened. | `Chat::with_default` takes no GPUI context, so it can't create or observe anything. `Shell::chat` also runs for every saved thread. Put what an open chat needs in `Shown` in [chat.rs](crates/globe/src/chat.rs). [Cost tests](crates/globe/src/shell/tests/cost.rs) count the views, the disk lookups and the chats that hear of a new model list. |
+| A change off screen draws nothing, and a list builds only the rows in view. | [Cost tests](crates/globe/src/shell/tests/cost.rs) count draws and rows through [work.rs](crates/globe/src/work.rs). Add a case for each new way that threads, models or settings change in the background. Don't assert times. `Live::held` breaks the rule for selected text and has no test. |
+| Drawing doesn't read the disk. A chat looks for its repository once, when it is first shown, and again when the user returns to it. | [clippy.toml](clippy.toml) rejects a direct lookup and says what to use, and the [cost tests](crates/globe/src/shell/tests/cost.rs) count the rest. Review other file and process calls outside `cx.background_spawn`. |
 | Reimporting a chat through another app must preserve the local copy. | [Migration tests](crates/globe/src/migration.rs) check both import orders, project and provider boundaries, and saved session IDs after Start fresh. |
 | A damaged source record must leave unrelated chats available. | [T3 tests](crates/globe/src/migration/t3.rs) isolate project settings and malformed chat data. [Codex tests](crates/globe/src/migration/native/tests.rs) load a healthy chat beside a damaged one. |
+| Save files so that only their owner can read them and a crash keeps the old version. | [clippy.toml](clippy.toml) rejects the standard library’s ways to create a file and names [saved_file::prepare](crates/globe/src/saved_file.rs). Tests in [spaces.rs](crates/globe/src/spaces.rs) and [history.rs](crates/globe/src/history.rs) check the permissions and a failed save. |
+| Leave the app open and in front when the owner asks to try it. | [scripts/open.sh](scripts/open.sh) lets macOS start it without the agent’s own variables, fails if no window stays up, and refuses to open a second copy over the same threads. Review that it was used. |
 | Preserve acknowledged prompts and partial replies when a project or window closes. | `Space::shutdown` drains each chat before the archive worker finishes. [Shell tests](crates/globe/src/shell/tests.rs) reopen removed spaces and check window close and app quit. |
 | Detect CLI exit and honor Stop even when output is blocked or inherited. | The process monitor in [runtime.rs](crates/globe-core/src/runtime.rs) runs independently of the message queue. [Runtime tests](crates/globe-core/tests/runtime.rs) hold pipes open and pause the reader. [Run tests](crates/globe/src/runner.rs) close a command with blocked output. |
-| Preserve CLI results when a child holds stdout or stderr open. | [process::capture](crates/globe-core/src/process.rs) checks for exit before draining the final buffered bytes. [Account](crates/globe/src/accounts.rs) and [Git command](crates/globe-core/src/git/command.rs) tests leave inherited pipes open. |
+| Preserve CLI results when a child holds stdout or stderr open. | [process::capture](crates/globe-core/src/process.rs) checks for exit before draining the final buffered bytes. [Clippy](clippy.toml) rejects `Command::output`, and [source rules](crates/globe-core/tests/source_rules.rs) reject taking the pipe by hand. [Account](crates/globe/src/accounts.rs) and [Git command](crates/globe-core/src/git/command.rs) tests leave inherited pipes open. |
 
 ## Workflow
 

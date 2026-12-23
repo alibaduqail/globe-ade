@@ -1,4 +1,9 @@
 use super::{Chat, Page};
+use crate::{
+    history::Source,
+    live::Update,
+    press::{Fixed, Press},
+};
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, Textarea};
 
@@ -50,10 +55,12 @@ impl Chat {
                 )
                 .child(
                     button("rename-cancel", "Cancel")
+                        .acts_on(Fixed)
                         .on_click(cx.listener(|this, _, w, cx| this.finish_rename(false, w, cx))),
                 )
                 .child(
                     button("rename-save", "Save")
+                        .acts_on(Fixed)
                         .on_click(cx.listener(|this, _, w, cx| this.finish_rename(true, w, cx))),
                 );
         }
@@ -103,37 +110,41 @@ impl Chat {
             .h_full(),
         )
         .when(self.open() && self.checkout.preparing.is_none(), |bar| {
+            let title = if self.pinned() { "Unpin" } else { "Pin" };
             bar.child(
-                button("pin", if self.pinned() { "Unpin" } else { "Pin" })
+                button("pin", title)
                     .when(self.pinned(), |b| b.text_color(rgb(0xd5c0ff)))
+                    .acts_on(title)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_pin(cx))),
             )
         })
         .child(
-            button("rename", "Rename").on_click(cx.listener(|this, _, w, cx| {
-                if this.checkout.preparing.is_none() {
-                    this.start_rename(w, cx);
-                }
-            })),
+            button("rename", "Rename")
+                .acts_on(Fixed)
+                .on_click(cx.listener(|this, _, w, cx| {
+                    if this.checkout.preparing.is_none() {
+                        this.start_rename(w, cx);
+                    }
+                })),
         )
         .when(self.can_settle(), |s| {
             let title = if self.settled() { "Reopen" } else { "Settle" };
             s.child(
                 button("settle", title)
+                    .acts_on(title)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_settled(cx))),
             )
         })
         .when(!self.busy(), |s| {
+            let title = if self.archived() {
+                "Restore"
+            } else {
+                "Archive"
+            };
             s.child(
-                button(
-                    "archive",
-                    if self.archived() {
-                        "Restore"
-                    } else {
-                        "Archive"
-                    },
-                )
-                .on_click(cx.listener(|this, _, w, cx| this.toggle_archive(w, cx))),
+                button("archive", title)
+                    .acts_on(title)
+                    .on_click(cx.listener(|this, _, w, cx| this.toggle_archive(w, cx))),
             )
         })
     }
@@ -161,7 +172,7 @@ impl Chat {
                     .child("What are we working on?"),
             )
             .child(div().text_size(px(13.)).text_color(rgb(0xaaa7b7)).child(
-                if self.record.worktree.is_some() {
+                if self.record.worktree().is_some() {
                     "The agent will work on this thread’s branch in its own folder."
                 } else if self.checkout.repository {
                     "Sending or opening a tool creates an isolated branch from HEAD. Uncommitted edits stay here."
@@ -224,6 +235,7 @@ impl Render for Chat {
                     .child("Reading branches…")
                     .child(
                         button("git-cancel-setup", "Cancel")
+                            .acts_on(Fixed)
                             .on_click(cx.listener(|this, _, w, cx| this.back_to_chat(w, cx))),
                     );
             }
@@ -255,9 +267,21 @@ impl Chat {
     ) -> Div {
         let empty = self.record.session.turns().is_empty();
         if self.needs_sync && !empty {
-            self.live.update(cx, |live, cx| {
-                live.sync(&self.record.session, &self.record.sources, cx)
-            });
+            let live = self.live(window, cx);
+            let next = Source {
+                model: self.active_choice().clone(),
+                session: None,
+                resolved: String::new(),
+            };
+            let folder = self.working_directory();
+            let update = Update {
+                session: &self.record.session,
+                sources: &self.record.sources,
+                next: Some(&next),
+                folder: &folder,
+                arrived: self.unshown.take(),
+            };
+            live.update(cx, |live, cx| live.sync(update, cx));
             self.needs_sync = false;
         }
         let inset = if window.viewport_size().width < px(900.) {
@@ -266,6 +290,7 @@ impl Chat {
             px(30.)
         };
         // The transcript runs to the edge of the pane, where its map is.
+        let live = self.live(window, cx);
         let mut body = div()
             .flex()
             .flex_col()
@@ -300,6 +325,7 @@ impl Chat {
                     .child("Couldn’t save thread.")
                     .child(
                         button("retry", "Retry")
+                            .acts_on(Fixed)
                             .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
                     ),
             );
@@ -349,7 +375,7 @@ impl Chat {
                     .flex_1()
                     .min_h_0()
                     .when(!empty, |el| {
-                        el.child(div().w_full().flex_1().min_h_0().child(self.live.clone()))
+                        el.child(div().w_full().flex_1().min_h_0().child(live))
                     })
                     .child(body),
             )

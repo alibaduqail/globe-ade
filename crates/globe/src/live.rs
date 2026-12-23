@@ -1,23 +1,36 @@
 mod chunks;
 mod drift;
+mod reveal;
 
 use crate::{
     accounts::Provider,
     flow::{Band, MAP_INSET},
+    graph::Graph,
     history::Source,
     logo,
     models::Catalog,
     motion::reduce_motion,
+    press::{Fixed, Press, Serial},
+    work::{self, Part},
 };
 use chunks::{Body, Rows};
 use drift::{Drift, Drifting, Frame, OVERSCAN, Page};
 use globe_core::session::{
-    BlockId, BlockState, Item, ItemContent, Outcome, Session, ToolInput, TurnState,
+    BlockId, BlockState, Item, ItemContent, Outcome, Session, Status, ToolInput, TurnState,
 };
 use gpui::{prelude::*, *};
 use gpui_base::TextSelection;
 use gpui_component::text::{TextView, TextViewState};
-use std::{cell::RefCell, collections::BTreeMap, ops::Range, rc::Rc, sync::Arc};
+use reveal::{Next, ROOM, Reveal, Words};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    ops::Range,
+    path::Path,
+    rc::Rc,
+    sync::Arc,
+    time::Instant,
+};
 
 /// The widest column of text.
 const COLUMN: f32 = 740.;
@@ -37,6 +50,25 @@ pub(crate) struct Live {
     finished_sections: usize,
     /// The text of the last row, when the last frame showed one.
     tail: Option<WeakEntity<TextViewState>>,
+    reveal: Reveal,
+    /// Where this frame draws the row that waits for the reply.
+    room: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Where this frame draws the words that move.
+    words: Words,
+    /// Wakes the view for the next frame of a slow motion.
+    timer: Option<Task<()>>,
+}
+
+/// What a chat shows, for [`Live::sync`].
+pub(crate) struct Update<'a> {
+    pub session: &'a Session,
+    pub sources: &'a BTreeMap<usize, Source>,
+    /// Who writes the reply to a prompt that the agent has not answered yet.
+    pub next: Option<&'a Source>,
+    /// Where the agent works.
+    pub folder: &'a Path,
+    /// When the oldest news came, or `None` if all of it is from before the chat was shown.
+    pub arrived: Option<Instant>,
 }
 
 /// The rows that the mouse has passed while selecting text.
@@ -60,6 +92,8 @@ enum Key {
     Author(usize),
     Item(BlockId),
     Notice(usize),
+    /// The room for the globe while the agent works.
+    Wait,
 }
 
 struct Section {
@@ -68,6 +102,8 @@ struct Section {
     body: Body,
     details: Option<Details>,
     author: Option<Source>,
+    /// Who will write the reply, until the agent says who does.
+    next: Option<Source>,
     // Completing the block and receiving its tool result are separate events.
     version: Option<(BlockState, bool)>,
 }
@@ -90,6 +126,7 @@ impl Section {
             body: Body::default(),
             details: None,
             author: None,
+            next: None,
             version: None,
         }
     }
@@ -101,7 +138,7 @@ impl Section {
             }
             return 1 + self.body.len() + d.output.as_ref().map_or(0, Body::len);
         }
-        if matches!(self.key, Key::Author(_)) {
+        if matches!(self.key, Key::Author(_) | Key::Wait) {
             return 1;
         }
         self.body.len()
@@ -118,6 +155,7 @@ impl Section {
             Key::Prompt(_) => 2.,
             Key::Author(_) => 20.,
             Key::Notice(_) => 12.,
+            Key::Wait => 0.,
             Key::Item(_) if self.details.is_none() => self.body.row(part).gap.into(),
             Key::Item(_) if part == 0 => 9.,
             Key::Item(_) => 0.,
@@ -135,6 +173,7 @@ impl Section {
             (Key::Prompt(_), _) => (text(&self.body, part, 24.) + 24., 0xcbabff, 1.),
             (Key::Author(_), _) => (24., 0xffab80, 0.3),
             (Key::Notice(_), _) => (text(&self.body, part, 24.), 0xffbf9f, 0.6),
+            (Key::Wait, _) => (ROOM, 0, 0.),
             (Key::Item(_), Some(details)) if part == 0 => {
                 let color = if details.error { 0xffafbc } else { 0x87dcbd };
                 (35., color, 0.45)
@@ -236,7 +275,7 @@ impl Section {
 }
 
 impl Live {
-    pub(crate) fn new(_: &mut Context<Self>) -> Self {
+    pub(crate) fn new(graph: Entity<Graph>, cx: &mut Context<Self>) -> Self {
         let list = ListState::new(0, ListAlignment::Top, px(90.));
         list.set_follow_mode(FollowMode::Tail);
         Self {
@@ -248,6 +287,10 @@ impl Live {
             finished_turns: 0,
             finished_sections: 0,
             tail: None,
+            reveal: Reveal::new(graph, cx.background_executor().now()),
+            room: Rc::default(),
+            words: Words::default(),
+            timer: None,
         }
     }
 
@@ -287,14 +330,19 @@ impl Live {
         bands
     }
 
-    pub(crate) fn sync(
-        &mut self,
-        session: &Session,
-        sources: &BTreeMap<usize, Source>,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn sync(&mut self, update: Update, cx: &mut Context<Self>) {
+        let Update {
+            session,
+            sources,
+            next: writer,
+            folder,
+            arrived,
+        } = update;
+        let now = cx.background_executor().now();
+        let folders = session.info().map(|info| Path::new(&info.cwd));
+        let folders: Vec<_> = [folder].into_iter().chain(folders).collect();
         let old = self.list.item_count();
-        let mut first_changed_row = old;
+        let mut first_changed_row = self.waiting_row().unwrap_or(old);
         let mut next = self.finished_sections;
         for (i, turn) in session.turns().iter().enumerate().skip(self.finished_turns) {
             if let Some(prompt) = &turn.prompt {
@@ -303,18 +351,38 @@ impl Live {
                     section.body = Body::plain(prompt);
                 }
             }
-            if !turn.items.is_empty() {
+            let running = !matches!(turn.state, TurnState::Finished(_));
+            if running || !turn.items.is_empty() {
                 let author = self.section(&mut next, Key::Author(i));
+                if let Some(source) = sources.get(&i) {
+                    author.author.get_or_insert_with(|| source.clone());
+                }
                 if author.author.is_none() {
-                    author.author = sources.get(&i).cloned();
+                    author.next = writer.cloned();
                 }
             }
+            let last = i + 1 == session.turns().len();
             for item in &turn.items {
-                if let Some(row) = self
-                    .section(&mut next, Key::Item(item.block))
-                    .update_item(item)
-                {
-                    first_changed_row = first_changed_row.min(row);
+                let section = self.section(&mut next, Key::Item(item.block));
+                let streamed = section
+                    .version
+                    .is_none_or(|(state, _)| state == BlockState::Streaming);
+                let Some(row) = section.update_item(item) else {
+                    continue;
+                };
+                first_changed_row = first_changed_row.min(row);
+                if !last {
+                    continue;
+                }
+                let settled = item.state != BlockState::Streaming;
+                match &item.content {
+                    ItemContent::Text(text) => {
+                        self.reveal.write(item.block, text, settled, arrived, now);
+                    }
+                    ItemContent::ToolCall(tool) if settled && streamed => {
+                        self.reveal.open(&folders, &tool.files(), now, cx);
+                    }
+                    _ => {}
                 }
             }
             if let TurnState::Finished(outcome) = &turn.state {
@@ -338,6 +406,18 @@ impl Live {
                     self.finished_sections = next;
                 }
             }
+        }
+        if let Some(turn) = session.turns().last() {
+            let writes = turn.items.last().is_some_and(|item| {
+                let text = matches!(&item.content, ItemContent::Text(text) if !text.is_empty());
+                text && item.state == BlockState::Streaming
+            });
+            let works = session.status() == Status::Working;
+            self.reveal
+                .wait(works && !writes, turn.items.is_empty(), now);
+        }
+        if self.reveal.room(now).is_some() {
+            self.section(&mut next, Key::Wait);
         }
         self.sections.truncate(next);
         let count = self.sections.last().map_or(0, Section::end);
@@ -385,6 +465,8 @@ impl Live {
             return false;
         };
         section.body.extend(text, true);
+        let now = cx.background_executor().now();
+        self.reveal.write(block, text, false, Some(now), now);
         self.list.remeasure_items(row..row + 1);
         let end = section.end();
         if end > row + 1 {
@@ -399,6 +481,93 @@ impl Live {
             tail.update(cx, |tail, cx| tail.set_text(&text, cx));
         }
         true
+    }
+
+    /// The row where the globe waits, which is always the last one.
+    fn waiting_row(&self) -> Option<usize> {
+        let last = self.sections.last()?;
+        (last.key == Key::Wait).then_some(last.start)
+    }
+
+    /// Prepares the globe and the words for a frame, and adds or removes the row for the globe.
+    fn advance(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        self.room.set(None);
+        self.reveal
+            .begin(reduce_motion(cx), window.scale_factor(), now, cx);
+        let count = self.list.item_count();
+        match (self.reveal.room(now).is_some(), self.waiting_row()) {
+            (true, None) if count > 0 => {
+                let mut next = self.sections.len();
+                self.section(&mut next, Key::Wait);
+                self.list.splice(count..count, 1);
+                self.map_rows(count..count, count + 1);
+            }
+            (false, Some(row)) => {
+                self.sections.pop();
+                self.list.splice(row..count, 0);
+                self.map_rows(row..count, row);
+            }
+            _ => {}
+        }
+        if self.reveal.is_resizing()
+            && let Some(last) = self.list.item_count().checked_sub(1)
+        {
+            self.list.remeasure_items(last..last + 1);
+        }
+    }
+
+    /// Asks for the next frame of the globe and the words, if they still move.
+    fn schedule(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.timer = None;
+        match self.reveal.next() {
+            Some(Next::Frame) => window.request_animation_frame(),
+            Some(Next::In(wait)) => {
+                self.timer = Some(cx.spawn(async move |live, cx| {
+                    cx.background_executor().timer(wait).await;
+                    let _ = live.update(cx, |_, cx| cx.notify());
+                }));
+            }
+            None => {}
+        }
+    }
+
+    /// Paints the globe and the words over the transcript.
+    fn overlay(&self, cx: &mut Context<Self>) -> [Div; 3] {
+        let layer = |paint: fn(&mut Self, Point<Pixels>, &mut Window, &mut Context<Self>)| {
+            let live = cx.entity();
+            let layer = canvas(
+                |_, _, _| (),
+                move |bounds, _, window, cx| {
+                    live.update(cx, |live, cx| {
+                        let scrolled = live.drift.borrow().offset();
+                        paint(
+                            live,
+                            bounds.origin - point(px(0.), px(scrolled)),
+                            window,
+                            cx,
+                        );
+                    });
+                },
+            )
+            .size_full();
+            // A canvas has no opacity of its own.
+            div().absolute().size_full().child(layer)
+        };
+        [
+            layer(|live, origin, window, cx| {
+                live.words = live.reveal.paint_words(origin, window, cx);
+            }),
+            layer(|live, origin, window, _| {
+                live.reveal.paint_body(live.room.get(), origin, window);
+            })
+            .opacity(self.reveal.body()),
+            layer(|live, origin, window, cx| {
+                let (room, words) = (live.room.get(), std::mem::take(&mut live.words));
+                live.reveal.paint_globe(room, origin, &words, window, cx);
+                live.schedule(window, cx);
+            }),
+        ]
     }
 
     fn toggle(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -426,6 +595,7 @@ impl Live {
     }
 
     fn row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        work::drew(Part::MessageRow);
         let section_ix = self.sections.partition_point(|s| s.start <= index) - 1;
         let section = &self.sections[section_ix];
         let part = index - section.start;
@@ -451,7 +621,7 @@ impl Live {
                     .child(section.body.part(part)),
             ),
             Key::Author(_) => {
-                let (provider, label) = match &section.author {
+                let (provider, label) = match section.author.as_ref().or(section.next.as_ref()) {
                     Some(source) => (
                         source.model.provider,
                         cx.global::<Catalog>()
@@ -471,6 +641,13 @@ impl Live {
                 .text_size(px(13.))
                 .text_color(rgb(0xffbf9f))
                 .child(section.body.part(part)),
+            Key::Wait => {
+                let room = self.room.clone();
+                let height = self.reveal.room(cx.background_executor().now());
+                row.h(px(height.unwrap_or_default())).child(
+                    canvas(|_, _, _| (), move |bounds, _, _, _| room.set(Some(bounds))).size_full(),
+                )
+            }
             Key::Item(_) => match &section.details {
                 Some(details) if part == 0 => row.child(details.header(section_ix, cx.entity())),
                 Some(details) => {
@@ -514,7 +691,24 @@ impl Live {
                     let state = window.use_keyed_state(("live-body", index), cx, |_, cx| {
                         TextViewState::markdown(&text, cx)
                     });
-                    state.update(cx, |state, cx| state.set_text(&text, cx));
+                    let watched = match section.key {
+                        Key::Item(block) => self.reveal.watches(block),
+                        _ => false,
+                    };
+                    state.update(cx, |state, cx| {
+                        state.set_text(&text, cx);
+                        state.set_hit_testable(watched, cx);
+                    });
+                    if watched {
+                        let (range, fence) = section.body.place(part);
+                        self.reveal.add_row(reveal::Row {
+                            part,
+                            state: state.clone(),
+                            range,
+                            fence,
+                            code: section.body.row(part).code,
+                        });
+                    }
                     if section_ix + 1 == self.sections.len() && index + 1 == section.end() {
                         self.tail = Some(state.downgrade());
                     }
@@ -527,17 +721,34 @@ impl Live {
                 }
             },
         };
+        let floor = match section.key {
+            Key::Item(block) if index + 1 == section.end() => {
+                let above = self.drift.borrow().span(section.start..index);
+                (self.reveal.floor(block) - above).max(0.)
+            }
+            _ => 0.,
+        };
+        let waits = section.key == Key::Wait;
         // Line up with the composer, which has less room beside it in a small window.
         let narrow = window.viewport_size().width < px(900.);
-        div()
+        let row = div()
             .flex()
             .justify_center()
             .w_full()
             .when(index == 0, |row| row.pt(px(OVERSCAN)))
             .pl(px(if narrow { 38. } else { GUTTER }))
             .pr(px(GUTTER))
-            .child(content)
-            .into_any_element()
+            .min_h(px(floor))
+            .child(content);
+        if waits {
+            return row
+                .id("waiting")
+                .debug_selector(|| "waiting".into())
+                .role(Role::Status)
+                .aria_label("Working")
+                .into_any_element();
+        }
+        row.into_any_element()
     }
 
     /// Prepares the motion for a frame, before the list lays its rows out.
@@ -779,13 +990,17 @@ impl Details {
                     div().text_color(rgb(0x87dcbd)).child("✓")
                 })
             })
-            .on_click(move |_, _, cx| view.update(cx, |live, cx| live.toggle(index, cx)))
+            .acts_on(Serial(index))
+            .on_click(move |&Serial(index), _, cx| {
+                view.update(cx, |live, cx| live.toggle(index, cx))
+            })
     }
 }
 
 impl Render for Live {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.tail = None;
+        self.advance(window, cx);
         let page = Page {
             list: list(self.list.clone(), {
                 let (view, drift) = (cx.entity(), self.drift.clone());
@@ -822,6 +1037,7 @@ impl Render for Live {
                     .bottom(px(-OVERSCAN))
                     .child(page),
             )
+            .children(self.overlay(cx))
             .children(self.map_hint(window.mouse_position()))
             .when(self.drift.borrow().limit() > 0., |el| {
                 el.child(
@@ -867,6 +1083,7 @@ impl Render for Live {
                                 .text_size(px(12.))
                                 .cursor_pointer()
                                 .child("↓  Latest")
+                                .acts_on(Fixed)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.list.set_follow_mode(FollowMode::Tail);
                                     cx.notify();
@@ -877,5 +1094,10 @@ impl Render for Live {
     }
 }
 
+#[cfg(test)]
+#[cfg(target_os = "macos")]
+mod film;
+#[cfg(test)]
+mod reveal_tests;
 #[cfg(test)]
 mod tests;

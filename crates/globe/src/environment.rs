@@ -1,5 +1,9 @@
 //! The space shares saved settings. Each thread keeps its own draft and process.
-use crate::runner::Runner;
+use crate::{
+    press::{self, Serial},
+    runner::Runner,
+};
+use globe_core::git::Workspace;
 use gpui::{prelude::*, *};
 use gpui_component::{
     Disableable, Sizable,
@@ -7,7 +11,7 @@ use gpui_component::{
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, path::PathBuf};
+use std::collections::HashSet;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -50,8 +54,7 @@ impl Environment {
 }
 
 pub(crate) struct RunPanel {
-    cwd: PathBuf,
-    target: Option<globe_core::git::Target>,
+    workspace: Workspace,
     settings: Entity<Environment>,
     revision: usize,
     base: Environment,
@@ -62,8 +65,7 @@ pub(crate) struct RunPanel {
 
 impl RunPanel {
     pub fn new(
-        cwd: PathBuf,
-        target: Option<globe_core::git::Target>,
+        workspace: Workspace,
         settings: Entity<Environment>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -114,8 +116,7 @@ impl RunPanel {
         .detach();
 
         Self {
-            cwd,
-            target,
+            workspace,
             settings,
             revision: 0,
             base,
@@ -155,17 +156,15 @@ impl RunPanel {
         &self,
         id: &'static str,
         cx: &Context<Self>,
-        press: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        act: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Button {
         // Draft edits and shared saves invalidate both a held press and its pre-redraw listener.
-        let revision = self.revision;
-        Button::new((id, revision))
-            .small()
-            .on_click(cx.listener(move |this, _, window, cx| {
-                if this.revision == revision {
-                    press(this, window, cx);
-                }
-            }))
+        let act = cx.listener(move |this, revision, window, cx| {
+            if Serial(this.revision) == *revision {
+                act(this, window, cx);
+            }
+        });
+        press::button(id, Serial(self.revision), act).small()
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
@@ -187,13 +186,7 @@ impl RunPanel {
         }
         if let Ok(variables) = self.draft(cx).variables() {
             self.runner.update(cx, |runner, cx| {
-                runner.run(
-                    self.cwd.clone(),
-                    self.target.clone(),
-                    command.to_string(),
-                    variables,
-                    cx,
-                );
+                runner.run(self.workspace.clone(), command.to_string(), variables, cx);
             });
             cx.notify();
         }
@@ -246,7 +239,7 @@ impl Render for RunPanel {
                     .truncate()
                     .text_ellipsis_middle()
                     .text_color(rgb(0xaaa7b7))
-                    .child(format!("Run in {}", self.cwd.display())),
+                    .child(format!("Run in {}", self.workspace.path().display())),
             )
             .when(conflict, |s| {
                 s.child(
@@ -328,7 +321,7 @@ impl Render for RunPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::{Environment, RunPanel};
+    use super::{Environment, RunPanel, Workspace};
     use gpui::{
         AppContext, Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, px, size,
     };
@@ -387,8 +380,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let settings = cx.new(|_| Environment::default());
         let (_root, cx) = cx.add_window_view(|window, cx| {
-            let pane = cx
-                .new(|cx| RunPanel::new(dir.path().to_owned(), None, settings.clone(), window, cx));
+            let pane = cx.new(|cx| {
+                RunPanel::new(
+                    Workspace::Project(dir.path().to_owned()),
+                    settings.clone(),
+                    window,
+                    cx,
+                )
+            });
             pane.read(cx).focus_handle(cx).focus(window, cx);
             Root::new(pane, window, cx)
         });
@@ -491,11 +490,7 @@ mod tests {
             Environment::default()
         );
         click(cx, "run-variables");
-        cx.simulate_keystrokes(if cfg!(target_os = "linux") {
-            "ctrl-a"
-        } else {
-            "cmd-a"
-        });
+        cx.simulate_keystrokes("secondary-a");
         cx.simulate_input("PORT=1234");
         click(cx, "run-save");
         assert_eq!(
@@ -515,11 +510,7 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("run-reload").is_none());
         click(cx, "run-variables");
-        cx.simulate_keystrokes(if cfg!(target_os = "linux") {
-            "ctrl-a"
-        } else {
-            "cmd-a"
-        });
+        cx.simulate_keystrokes("secondary-a");
         cx.simulate_input("PORT=5678");
         settings.update(cx, |s, cx| {
             s.variables = "PORT=9999".into();

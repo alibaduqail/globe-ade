@@ -1,0 +1,61 @@
+//! A prompt on its way to the agent. The worktree check runs in between, and the
+//! user can pick another model while it does.
+use super::{Chat, Model};
+use gpui::App;
+
+/// The fields stay private to this file: [`Submission::confirm`] is the only way
+/// to get the prompt out for sending.
+#[derive(Clone)]
+pub(super) struct Submission {
+    /// The level the user picked, if any. `effort` is the one that runs.
+    chosen: Option<String>,
+    text: String,
+    model: Model,
+    effort: Option<String>,
+}
+
+/// A prompt that still goes to the model and effort shown when it was submitted.
+pub(super) struct Confirmed {
+    pub text: String,
+    pub model: Model,
+    pub effort: Option<String>,
+}
+
+impl Submission {
+    pub fn new(chat: &Chat, text: String, cx: &App) -> Self {
+        Self {
+            text,
+            model: chat.model(cx),
+            chosen: chat.record.effort.clone(),
+            effort: chat.level(cx),
+        }
+    }
+
+    /// The first line, for the queue.
+    pub fn preview(&self) -> &str {
+        self.text.lines().next().unwrap_or_default()
+    }
+
+    pub fn is(&self, text: &str) -> bool {
+        self.text == text
+    }
+
+    /// Gives the text back to the composer, where the user can see what it goes to.
+    pub fn into_draft(self) -> String {
+        self.text
+    }
+
+    // The choice alone can match, so a prompt sent before the model lists loaded still goes out.
+    pub fn matches(&self, chat: &Chat, cx: &App) -> bool {
+        (self.model == *chat.choice() || self.model == chat.model(cx))
+            && (self.chosen == chat.record.effort || self.effort == chat.level(cx))
+    }
+
+    pub fn confirm(self, chat: &Chat, cx: &App) -> Option<Confirmed> {
+        self.matches(chat, cx).then_some(Confirmed {
+            text: self.text,
+            model: self.model,
+            effort: self.effort,
+        })
+    }
+}

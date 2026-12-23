@@ -1,5 +1,9 @@
-use super::{Chat, Page, view::button};
-use crate::terminal::{TerminalAction, TerminalPane};
+use super::{Chat, Page, submission::Submission, view::button};
+use crate::{
+    press::{Fixed, Press},
+    terminal::{TerminalAction, TerminalPane},
+};
+use globe_core::git::{Checked, Workspace};
 use gpui::{prelude::*, *};
 use std::path::PathBuf;
 
@@ -12,7 +16,7 @@ pub(crate) enum Tool {
 }
 
 pub(super) enum Intent {
-    Prompt(super::Submission),
+    Prompt(Submission),
     Open(Tool),
     File(PathBuf),
 }
@@ -41,18 +45,22 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.record.worktree.is_some() {
+        if self.record.worktree().is_some() {
             self.check_workspace(intent, window, cx);
         } else if self.needs_worktree() {
             self.create_checkout(self.default_branch(), None, Some(intent), window, cx);
         } else {
-            self.ready(self.record.project.clone(), intent, window, cx);
+            // A project folder has no branch to check, so nothing waits for it.
+            match Workspace::Project(self.record.project.clone()).check() {
+                Ok(cwd) => self.ready(cwd, intent, window, cx),
+                Err(error) => self.checkout_error(error, cx),
+            }
         }
     }
 
     pub(super) fn ready(
         &mut self,
-        cwd: PathBuf,
+        cwd: Checked,
         intent: Intent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -77,8 +85,9 @@ impl Chat {
                 if let Some(view) = &self.tools.github {
                     view.update(cx, |view, cx| view.refresh(cx));
                 } else {
-                    let view =
-                        cx.new(|cx| crate::github::GitHub::new(target, self.title(), window, cx));
+                    let view = cx.new(|cx| {
+                        crate::github::GitHub::new(target, &self.record.title, window, cx)
+                    });
                     cx.subscribe_in(
                         &view,
                         window,
@@ -98,7 +107,8 @@ impl Chat {
             }
             Intent::Open(Tool::Files) => {
                 if self.tools.files.is_none() {
-                    let files = cx.new(|cx| crate::explorer::Explorer::new(cwd, window, cx));
+                    let files =
+                        cx.new(|cx| crate::explorer::Explorer::new(cwd.into_path(), window, cx));
                     cx.subscribe_in(
                         &files,
                         window,
@@ -117,16 +127,13 @@ impl Chat {
                 self.tools.active = Some(Tool::Files);
             }
             Intent::Open(Tool::Run) => {
-                let target = self.target();
+                let Some(workspace) = self.workspace() else {
+                    return;
+                };
                 self.tools.run.get_or_insert_with(|| {
+                    let environment = self.environment.clone();
                     cx.new(|cx| {
-                        crate::environment::RunPanel::new(
-                            cwd,
-                            target,
-                            self.environment.clone(),
-                            window,
-                            cx,
-                        )
+                        crate::environment::RunPanel::new(workspace, environment, window, cx)
                     })
                 });
                 self.tools.active = Some(Tool::Run);
@@ -182,7 +189,7 @@ impl Chat {
         cx.notify();
     }
 
-    /// Tools keep the folder they opened in, so they close when the chat's folder changes.
+    /// See [`Chat::move_to`].
     pub(super) fn close_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let focused = self
             .tool_focus(cx)
@@ -194,7 +201,7 @@ impl Chat {
     }
 
     pub(crate) fn supports_github(&self) -> bool {
-        self.record.worktree.is_some() || self.needs_worktree()
+        self.record.worktree().is_some() || self.checkout.repository && self.can_branch()
     }
 
     pub(crate) fn can_open_tool(&self) -> bool {
@@ -261,6 +268,7 @@ impl Chat {
         if self.tools.active.is_some() {
             bar = bar.child(
                 button("tool-back", "‹ Chat")
+                    .acts_on(Fixed)
                     .on_click(cx.listener(|this, _, w, cx| this.hide_tool(w, cx))),
             );
         }
@@ -279,23 +287,23 @@ impl Chat {
                     .text_size(px(12.))
                     .h(px(25.))
                     .when(self.tools.active == Some(tool), |b| b.bg(rgb(0x473e64)))
+                    .acts_on(Fixed)
                     .on_click(cx.listener(move |this, _, w, cx| this.open_tool(tool, w, cx))),
             );
         }
         if self.tools.active.is_some() {
+            let title = if self.tools.docked { "Expand" } else { "Split" };
             bar = bar.child(div().flex_1()).child(
-                button(
-                    "tool-split",
-                    if self.tools.docked { "Expand" } else { "Split" },
-                )
-                .text_size(px(12.))
-                .h(px(25.))
-                .px(px(8.))
-                .on_click(cx.listener(|this, _, w, cx| {
-                    this.tools.docked = !this.tools.docked;
-                    this.focus(w, cx);
-                    cx.notify();
-                })),
+                button("tool-split", title)
+                    .text_size(px(12.))
+                    .h(px(25.))
+                    .px(px(8.))
+                    .acts_on(title)
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.tools.docked = !this.tools.docked;
+                        this.focus(w, cx);
+                        cx.notify();
+                    })),
             );
         }
         bar
@@ -330,7 +338,7 @@ mod tests {
         w.simulate_input("please");
         chat.read_with(w, |chat, cx| {
             assert_eq!(
-                chat.draft.as_ref().unwrap().read(cx).value().as_ref(),
+                chat.draft_field().unwrap().read(cx).value().as_ref(),
                 r#"Explain @"design spec.md" please"#
             );
             assert!(chat.tools.active.is_none());

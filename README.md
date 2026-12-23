@@ -48,6 +48,8 @@ Use the account for the agent you want to run.
 
 The strip at the right edge of a chat is a map of the conversation. Point at it to see which prompt a part belongs to, click to jump there, or drag to skim.
 
+While the agent works, a small globe of your project turns to the files it opens. The files then fly to the words of the reply. To see less of this, turn on Reduce Motion in macOS, or lower **Dither** in **Settings → Appearance**.
+
 Click the graph button at the top of the sidebar to open the map of your project. Rotate the globe and hover over a file to see its connections.
 
 To change project colors, open **Settings** and choose **Appearance**. On macOS, you can also change Globe's Dock icon there.

@@ -1,6 +1,6 @@
 use globe_core::session::{Item, ItemContent};
 use gpui::SharedString;
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 const BYTES: usize = 3072;
 const LINES: usize = 64;
@@ -43,6 +43,14 @@ impl Body {
     pub fn bytes(&self, index: usize) -> usize {
         let rows = self.rows();
         (rows[index].end - start(rows, index)) as usize
+    }
+
+    /// Where a row is in the text, and the length of the fence that [`Self::part`] repeats.
+    pub fn place(&self, index: usize) -> (Range<usize>, usize) {
+        let rows = self.rows();
+        let place = start(rows, index) as usize..rows[index].end as usize;
+        let fence = self.part(index).len() - place.len();
+        (place, fence)
     }
 
     pub fn part(&self, index: usize) -> SharedString {

@@ -132,7 +132,7 @@ fn failed_launch_keeps_multiline_draft_and_allows_retry(cx: &mut TestAppContext)
     click(cx, "send");
     wait(&chat, cx, |chat| chat.agent.is_none());
     chat.read_with(cx, |chat, cx| {
-        assert_eq!(chat.draft.as_ref().unwrap().read(cx).value(), "one\ntwo");
+        assert_eq!(chat.draft_field().unwrap().read(cx).value(), "one\ntwo");
         assert!(chat.error.is_some());
         assert!(chat.record.session.turns().is_empty());
     });
@@ -197,12 +197,13 @@ impl Chat {
             panic!("not a reply");
         };
         let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-        let drawn = self.live.read(cx).drawn_tail(cx);
+        let live = self.shown.as_ref().map(|shown| shown.live.read(cx));
+        let drawn = live.and_then(|live| live.drawn_tail(cx));
         (words(reply), drawn.as_deref().map(words))
     }
 
     pub(crate) fn draft_text(&self, cx: &gpui::App) -> Option<String> {
-        Some(self.draft.as_ref()?.read(cx).value().to_string())
+        Some(self.draft_field()?.read(cx).value().to_string())
     }
 
     /// Blocks until the archive has finished every job queued before this one.
@@ -243,7 +244,6 @@ fn request_buttons_send_the_displayed_decision(cx: &mut TestAppContext) {
         claude,
         session::{Command, Decision},
     };
-    use std::os::unix::fs::PermissionsExt;
     cx.update(crate::initialize);
     cx.executor().allow_parking();
     for (fixture, button) in [
@@ -283,8 +283,7 @@ fn request_buttons_send_the_displayed_decision(cx: &mut TestAppContext) {
                 _ => {}
             }
         }
-        fs::write(&program, script).unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        globe_testing::script(&program, &script);
         let worker = Worker::start(project.path().into());
         let (chat, view) = open(cx, Record::new(project.path().into()), &worker);
         chat.update(view, |chat, _| chat.executable = Some(program));
@@ -375,12 +374,27 @@ mod replies;
 mod worktrees;
 
 #[gpui::test]
+fn a_repository_created_later_offers_github_when_the_user_returns(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    let project = tempfile::tempdir().unwrap();
+    let chat = cx.new(|cx| Chat::new(Record::new(project.path().into()), None, cx));
+    let shown = chat.clone();
+    let (_, cx) = cx.add_window_view(move |w, cx| Root::new(shown, w, cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("github").is_none());
+    fs::create_dir(project.path().join(".git")).unwrap();
+    cx.update(|w, cx| chat.update(cx, |chat, cx| chat.focus(w, cx)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("github").is_some());
+}
+
+#[gpui::test]
 fn a_chat_builds_its_draft_when_it_is_first_shown(cx: &mut TestAppContext) {
     cx.update(crate::initialize);
     let project = tempfile::tempdir().unwrap();
     let chat = cx.new(|cx| Chat::new(Record::new(project.path().into()), None, cx));
     chat.read_with(cx, |chat, _| {
-        assert!(chat.draft.is_none());
+        assert!(chat.shown.is_none());
         assert!(chat.untouched());
         assert!(!chat.checkout.repository);
     });
@@ -390,11 +404,11 @@ fn a_chat_builds_its_draft_when_it_is_first_shown(cx: &mut TestAppContext) {
     let (_, cx) = cx.add_window_view(move |w, cx| Root::new(shown, w, cx));
     cx.run_until_parked();
     assert!(chat.read_with(cx, |chat, _| chat.checkout.repository));
-    let draft = chat.read_with(cx, |chat, _| chat.draft.clone().unwrap());
+    let draft = chat.read_with(cx, |chat, _| chat.draft_field().cloned().unwrap());
     cx.update(|w, cx| chat.update(cx, |chat, cx| chat.draft_focus(w, cx).focus(w, cx)));
     cx.simulate_input("unsent words");
     chat.read_with(cx, |chat, cx| {
-        assert_eq!(chat.draft.as_ref(), Some(&draft));
+        assert_eq!(chat.draft_field(), Some(&draft));
         assert_eq!(draft.read(cx).value(), "unsent words");
         assert!(!chat.untouched());
     });

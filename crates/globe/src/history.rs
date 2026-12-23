@@ -1,13 +1,13 @@
-use crate::{accounts::Provider, models::Model};
+use crate::{accounts::Provider, models::Model, saved_file};
 use globe_core::{
     git::Worktree,
     session::{Event, Process, Session, SessionId},
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
-    fs,
-    io::{self, BufWriter, Write},
+    fs, io,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -60,7 +60,7 @@ pub(crate) struct Record {
     pub id: String,
     pub project: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub worktree: Option<Worktree>,
+    worktree: Option<Worktree>,
     pub title: String,
     pub archived: bool,
     #[serde(default)]
@@ -117,6 +117,17 @@ impl Record {
             .and_then(|source| source.session.clone())
     }
 
+    pub fn worktree(&self) -> Option<&Worktree> {
+        self.worktree.as_ref()
+    }
+
+    /// For a record that no chat shows yet. An open chat goes through `Chat::move_to`,
+    /// which also closes what still runs in the old folder.
+    pub fn in_worktree(mut self, tree: Worktree) -> Self {
+        self.worktree = Some(tree);
+        self
+    }
+
     pub fn unsent(&self) -> bool {
         self.session.turns().is_empty()
     }
@@ -147,11 +158,11 @@ impl Record {
     }
 
     /// The title. A draft without one goes by its first words.
-    pub fn heading(&self) -> String {
+    pub fn heading(&self) -> Cow<'_, str> {
         if self.untitled() && self.drafted() {
-            summary(&self.draft)
+            summary(&self.draft).into()
         } else {
-            self.title.clone()
+            self.title.as_str().into()
         }
     }
 
@@ -262,16 +273,7 @@ fn write_snapshot(directory: &Path, path: &Path, record: &Record) -> io::Result<
 }
 
 fn snapshot(directory: &Path, record: &Record) -> io::Result<NamedTempFile> {
-    fs::create_dir_all(directory)?;
-    // The private temporary file is on the same volume as the destination.
-    // Only replace the previous snapshot once the new one is fully written.
-    let mut temp = NamedTempFile::new_in(directory)?;
-    {
-        // With the default 8 KiB, most of a large save goes to write calls.
-        let mut writer = BufWriter::with_capacity(256 << 10, &mut temp);
-        serde_json::to_writer(&mut writer, record)?;
-        writer.flush()?;
-    }
+    let temp = saved_file::prepare(directory, |file| Ok(serde_json::to_writer(file, record)?))?;
     temp.as_file().sync_all()?;
     Ok(temp)
 }

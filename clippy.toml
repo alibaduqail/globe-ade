@@ -1,1 +1,17 @@
 allow-unwrap-in-tests = true
+
+# An entry says what to use instead. Test builds are exempt, because fixtures
+# write plain files.
+disallowed-methods = [
+    { path = "std::process::Command::output", reason = "It waits, with no time limit, for every process that inherited the pipe. Use `globe_core::process::capture`." },
+    { path = "std::process::Child::wait_with_output", reason = "It waits, with no time limit, for every process that inherited the pipe. Use `globe_core::process::capture`." },
+    { path = "std::fs::write", reason = "everyone can read the file, and a crash leaves half of it. Use `saved_file::prepare`" },
+    { path = "std::fs::File::create", reason = "everyone can read the file, and a crash leaves half of it. Use `saved_file::prepare`" },
+    { path = "std::fs::File::create_new", reason = "everyone can read the file. Use `saved_file::prepare` and `persist_noclobber`" },
+    { path = "std::fs::File::options", reason = "everyone can read a file it creates. Use `saved_file::prepare`" },
+    { path = "std::fs::OpenOptions::new", reason = "everyone can read a file it creates. Use `saved_file::prepare`" },
+    { path = "gpui::StatefulInteractiveElement::on_click", reason = "a click could land on whatever replaced the pressed item. Import `crate::press::Press` and call `.acts_on(…)` before `.on_click(…)`" },
+    { path = "gpui_component::button::Button::on_click", reason = "a click could land on whatever replaced the pressed item. Use `button` from `crate::press`, and name what the click acts on" },
+    # globe-core cannot see itself under this name.
+    { path = "globe_core::git::checkout_root", allow-invalid = true, reason = "it reads the disk for every parent folder, which stalls the window. Read `Checkout::repository`, or call it in `cx.background_spawn`" },
+]

@@ -1,6 +1,9 @@
 use super::{Changed, Chat, Intent, Record};
-use crate::review::{Closed, Review};
-use globe_core::git::{self, Repository, Target};
+use crate::{
+    review::{Closed, Review},
+    work::{self, Part},
+};
+use globe_core::git::{self, Repository, Target, Workspace, Worktree};
 use gpui::{prelude::*, *};
 use gpui_component::input::InputState;
 use std::path::PathBuf;
@@ -52,14 +55,21 @@ impl Checkout {
         Self {
             page: Page::Chat,
             preparing: None,
-            repository: record.worktree.is_some(),
+            repository: record.worktree().is_some(),
         }
     }
 
     /// Checks each parent folder on disk, so only a chat on screen does it.
     pub fn find_repository(&mut self, record: &Record) {
-        self.repository = self.repository || git::checkout_root(&record.project).is_some();
+        self.repository = self.repository || in_repository(record);
     }
+}
+
+/// Asks the disk about each parent folder. Drawing reads [`Checkout::repository`].
+#[expect(clippy::disallowed_methods, reason = "the cost tests count the calls")]
+fn in_repository(record: &Record) -> bool {
+    work::drew(Part::DiskLookup);
+    git::checkout_root(&record.project).is_some()
 }
 
 impl Chat {
@@ -67,7 +77,24 @@ impl Chat {
         format!("globe/{}", &self.record.id[..8])
     }
 
+    /// Looks again when the user comes back, for a repository created meanwhile.
+    pub(crate) fn look_for_repository(&mut self, cx: &mut Context<Self>) {
+        if !self.checkout.repository {
+            self.checkout.find_repository(&self.record);
+            if self.checkout.repository {
+                cx.notify();
+            }
+        }
+    }
+
+    /// Checks the disk, so that a repository created a moment ago counts. Don't
+    /// call it to draw.
     pub(super) fn needs_worktree(&self) -> bool {
+        self.can_branch() && (self.checkout.repository || in_repository(&self.record))
+    }
+
+    /// Whether the thread may still move to its own worktree, if it is in Git.
+    pub(super) fn can_branch(&self) -> bool {
         (self.record.session.turns().is_empty()
             || self.record.origin.as_ref().is_some_and(|origin| {
                 self.record
@@ -76,37 +103,50 @@ impl Chat {
                     .is_some_and(|(i, _)| *i < origin.turns)
                     && self.record.resume(self.choice()).is_none()
             }))
-            && self.record.worktree.is_none()
-            && (self.checkout.repository || git::checkout_root(&self.record.project).is_some())
+            && self.record.worktree().is_none()
     }
 
     pub(super) fn target(&self) -> Option<Target> {
         Some(Target {
             root: self.archive.as_ref()?.worktree_root(&self.record),
             project: self.record.project.clone(),
-            tree: self.record.worktree.clone()?,
+            tree: self.record.worktree()?.clone(),
         })
     }
 
+    /// Nothing when the thread has a worktree that Globe cannot locate. It must
+    /// not fall back to the project folder.
+    pub(super) fn workspace(&self) -> Option<Workspace> {
+        match self.target() {
+            Some(target) => Some(Workspace::Worktree(target)),
+            None if self.record.worktree().is_some() => None,
+            None => Some(Workspace::Project(self.record.project.clone())),
+        }
+    }
+
     pub fn working_directory(&self) -> PathBuf {
-        self.target().map_or_else(
-            || self.record.project.clone(),
-            |t| t.root.join(t.tree.subdir),
-        )
+        self.workspace()
+            .map_or_else(|| self.record.project.clone(), |place| place.path())
     }
 
-    pub fn branch_name(&self) -> Option<&str> {
-        self.record
-            .worktree
-            .as_ref()
-            .map(|tree| tree.branch.as_str())
+    pub(super) fn branch_name(&self) -> Option<&str> {
+        self.record.worktree().map(|tree| tree.branch.as_str())
     }
 
-    fn checkout_error(&mut self, message: String, cx: &mut Context<Self>) {
+    pub(super) fn checkout_error(&mut self, message: String, cx: &mut Context<Self>) {
         self.pause_queue();
         self.error = Some(message);
         cx.emit(Changed);
         cx.notify();
+    }
+
+    /// The only way a chat changes folder. Its tools and agent keep the folder
+    /// they started in, so none of them may outlive the move.
+    fn move_to(&mut self, tree: Worktree, window: &mut Window, cx: &mut Context<Self>) {
+        self.record = self.record.clone().in_worktree(tree);
+        self.checkout.repository = true;
+        self.agent = None;
+        self.close_tools(window, cx);
     }
 
     pub(super) fn create_checkout(
@@ -146,9 +186,7 @@ impl Chat {
                         Ok(created) => created,
                         Err(error) => return chat.checkout_error(error, cx),
                     };
-                    chat.record.worktree = Some(created.tree);
-                    chat.close_tools(window, cx);
-                    chat.checkout.repository = true;
+                    chat.move_to(created.tree, window, cx);
                     if let Page::Setup(form) = &chat.checkout.page {
                         let focused = form.name.focus_handle(cx).is_focused(window);
                         chat.checkout.page = Page::Chat;
@@ -176,7 +214,7 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(target) = self.target() else {
+        let Some(workspace) = self.workspace() else {
             self.checkout_error("Cannot locate this thread’s worktree.".into(), cx);
             return;
         };
@@ -191,9 +229,7 @@ impl Chat {
         cx.emit(Changed);
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let result = cx
-                .background_spawn(async move { git::validate(&target) })
-                .await;
+            let result = cx.background_spawn(async move { workspace.check() }).await;
             let _ = cx.update(|window, cx| {
                 this.update(cx, |chat, cx| {
                     let Some(Preparation::Checking(prompt)) = chat.checkout.preparing.take() else {

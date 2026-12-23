@@ -1,5 +1,8 @@
 //! globe, an app for running and supervising coding agents.
 
+// Fixtures write plain files. See `clippy.toml`.
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 mod accounts;
 mod archive;
 mod chat;
@@ -22,13 +25,16 @@ mod model_picker;
 mod models;
 mod motion;
 mod palette;
+mod press;
 mod review;
 mod runner;
+mod saved_file;
 mod shell;
 mod spaces;
 mod split;
 mod terminal;
 mod theme;
+mod work;
 
 use gpui::{prelude::*, *};
 use shell::{Shell, Startup};
@@ -42,6 +48,8 @@ fn initialize(cx: &mut App) {
     });
     cx.set_global(theme::Accent::default());
     models::initialize(cx);
+    // Last, because the later binding wins and gpui-component binds shortcuts too.
+    shell::register_menu(cx);
 }
 
 #[cfg(test)]
@@ -72,7 +80,6 @@ pub fn run() {
     let startup = Startup::begin(spaces::Settings::path());
     gpui_platform::application().run(move |cx: &mut App| {
         initialize(cx);
-        shell::register_menu(cx);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         let bounds = Bounds::centered(None, size(px(1320.), px(840.)), cx);
         cx.open_window(

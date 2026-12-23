@@ -1,6 +1,7 @@
-//! Key the whole panel by request so GPUI cannot carry a mouse press over
-//! to a replacement request. Recheck the id if the model changed before redraw.
+//! Every button acts on the request it was drawn for. Recheck the id if the
+//! model changed before redraw.
 use super::{Chat, Provider, view::button};
+use crate::press::Press;
 use globe_core::{
     claude,
     session::{Ask, Command, Decision, RequestId},
@@ -157,7 +158,6 @@ impl Chat {
                         let label = option.label.clone();
                         let selected = self.choices.get(i).is_some_and(|set| set.contains(&label));
                         let multi = q.multi_select;
-                        let id = request.id.clone();
                         content = content.child(
                             div()
                                 .id(SharedString::from(format!("choice-{i}-{j}")))
@@ -183,8 +183,9 @@ impl Chat {
                                 .when_some(option.description.clone(), |s, d| {
                                     s.child(div().text_color(rgb(0xc3c1cf)).child(d))
                                 })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if this.request_id().as_ref() != Some(&id) {
+                                .acts_on(request.id.clone())
+                                .on_click(cx.listener(move |this, id, _, cx| {
+                                    if this.request_id().as_ref() != Some(id) {
                                         return;
                                     }
                                     if this.choices.len() <= i {
@@ -216,8 +217,6 @@ impl Chat {
             Some(_) => format!("{}  ↵", self.decline_name()),
             None => "Deny".into(),
         };
-        let yes = request.id.clone();
-        let no = yes.clone();
         Some(
             div()
                 .id(format!("request-{}", request.id.as_str()))
@@ -240,16 +239,19 @@ impl Chat {
                         .flex_shrink_0()
                         .justify_end()
                         .gap(px(8.))
-                        .child(button("deny", deny).on_click(
-                            cx.listener(move |this, _, w, cx| this.answer(&no, false, w, cx)),
-                        ))
+                        .child(
+                            button("deny", deny).acts_on(request.id.clone()).on_click(
+                                cx.listener(|this, id, w, cx| this.answer(id, false, w, cx)),
+                            ),
+                        )
                         .child(
                             button("allow", label)
                                 .bg(rgb(0x615688))
                                 .when(!ready, |s| s.opacity(0.45))
-                                .on_click(cx.listener(move |this, _, w, cx| {
-                                    this.answer(&yes, true, w, cx)
-                                })),
+                                .acts_on(request.id.clone())
+                                .on_click(
+                                    cx.listener(|this, id, w, cx| this.answer(id, true, w, cx)),
+                                ),
                         ),
                 ),
         )

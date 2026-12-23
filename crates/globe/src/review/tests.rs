@@ -1,8 +1,16 @@
 use super::Review;
-use globe_core::git::{self, Target};
+use globe_core::{
+    git::{self, Target},
+    process::{Leftovers, Limit, capture},
+};
 use gpui::{AppContext, Modifiers, TestAppContext, VisualTestContext, px, size};
 use gpui_component::Root;
-use std::{fs, path::Path, process::Command};
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Stdio},
+    time::Duration,
+};
 use tempfile::{TempDir, tempdir};
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -12,12 +20,15 @@ fn git(dir: &Path, args: &[&str]) -> String {
             command.env_remove(name);
         }
     }
-    let output = command
+    command
         .current_dir(dir)
         .args(["-c", "core.hooksPath=/dev/null"])
         .args(args)
-        .output()
-        .expect("run Git");
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let timeout = Duration::from_secs(30);
+    let limit = Limit::Complete(1 << 20);
+    let output = capture(&mut command, timeout, limit, Leftovers::Stop, || false).expect("run Git");
     assert!(
         output.status.success(),
         "{args:?} {}",

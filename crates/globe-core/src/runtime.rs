@@ -24,9 +24,10 @@ use rustix::process::{
 };
 
 use crate::claude::{self, Decoder};
+use crate::git::Checked;
 use crate::session::{Command, Event, RequestExpiry, Session, SessionId};
 
-mod codex;
+pub(crate) mod codex;
 
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const LINE_LIMIT: u64 = 16 * 1024 * 1024;
@@ -91,31 +92,11 @@ impl Drop for Runtime {
     }
 }
 
-/// Start Claude in the selected project. If this session has run before, the
-/// CLI resumes its own conversation while Globe keeps its existing transcript.
-pub fn start(executable: PathBuf, cwd: PathBuf, session: &Session) -> (Runtime, Receiver<Update>) {
-    start_claude(
-        executable,
-        cwd,
-        session,
-        session.info().map(|info| info.id.clone()),
-        None,
-    )
-}
-
+/// Starts Claude in `cwd`. `resume` continues that Claude session, while Globe
+/// keeps its own transcript.
 pub fn start_claude(
     executable: PathBuf,
-    cwd: PathBuf,
-    session: &Session,
-    resume: Option<SessionId>,
-    model: Option<String>,
-) -> (Runtime, Receiver<Update>) {
-    start_claude_with_effort(executable, cwd, session, resume, model, None)
-}
-
-pub fn start_claude_with_effort(
-    executable: PathBuf,
-    cwd: PathBuf,
+    cwd: Checked,
     session: &Session,
     resume: Option<SessionId>,
     model: Option<String>,
@@ -123,7 +104,7 @@ pub fn start_claude_with_effort(
 ) -> (Runtime, Receiver<Update>) {
     spawn(
         executable,
-        cwd,
+        cwd.into_path(),
         Protocol::Claude {
             decoder: Decoder::continuing(session),
             model,
@@ -135,24 +116,14 @@ pub fn start_claude_with_effort(
 
 pub fn start_codex(
     executable: PathBuf,
-    cwd: PathBuf,
-    session: &Session,
-    resume: Option<SessionId>,
-    model: Option<String>,
-    backend: Option<String>,
-) -> (Runtime, Receiver<Update>) {
-    start_codex_with_effort(executable, cwd, session, resume, model, backend, None)
-}
-
-pub fn start_codex_with_effort(
-    executable: PathBuf,
-    cwd: PathBuf,
+    cwd: Checked,
     session: &Session,
     resume: Option<SessionId>,
     model: Option<String>,
     backend: Option<String>,
     effort: Option<String>,
 ) -> (Runtime, Receiver<Update>) {
+    let cwd = cwd.into_path();
     let launch = CodexLaunch {
         resume,
         model,

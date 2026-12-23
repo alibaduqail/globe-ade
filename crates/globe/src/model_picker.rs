@@ -6,6 +6,7 @@ use crate::{
     logo,
     models::{self, Catalog, Entry, Group, Model, State},
     motion::reduce_motion,
+    press::{Fixed, Press},
     theme::{Accent, ON_ACCENT},
 };
 use gpui::{prelude::*, *};
@@ -15,16 +16,17 @@ use gpui_component::input::{
 };
 
 const LIST: Pixels = px(346.);
-const EFFORT: Pixels = px(238.);
+/// The slider, the space on both sides of it and the line before them.
+const EFFORT: Pixels = px(109.);
+const BESIDE: Pixels = px(12.);
 const TALLEST: Pixels = px(420.);
-/// Room for the globe above and below its middle.
-const SHORTEST: Pixels = px(214.);
+/// Room for seven names on the slider.
+const SHORTEST: Pixels = px(250.);
 const SEARCH: Pixels = px(40.);
 const ROW: Pixels = px(33.);
 const GAP: Pixels = px(3.);
 const INSET: Pixels = px(6.);
 const CORNER: Pixels = px(16.);
-const GLOBE: Pixels = px(128.);
 /// Space kept between the popover and the window's edge.
 const MARGIN: Pixels = px(8.);
 const MUTED: u32 = 0x928e9f;
@@ -89,8 +91,8 @@ pub(crate) struct ModelPicker {
     /// Wide enough for the longest family name, so that the newest versions form a column.
     names: Pixels,
     highlight: Option<Model>,
-    /// Whether the arrow keys act on the globe. The search field keeps the keyboard either way.
-    on_globe: bool,
+    /// Whether the arrow keys act on the slider. The search field keeps the keyboard either way.
+    on_effort: bool,
     scroll: UniformListScrollHandle,
 }
 
@@ -282,7 +284,7 @@ impl ModelPicker {
             cx.new(|cx| InputState::new(window, cx).placeholder("Search or type a model ID"));
         cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
-                this.on_globe = false;
+                this.on_effort = false;
                 this.arrange(cx);
                 this.start(cx);
             }
@@ -297,7 +299,7 @@ impl ModelPicker {
             rows: Vec::new(),
             names: Pixels::ZERO,
             highlight: None,
-            on_globe: false,
+            on_effort: false,
             scroll: UniformListScrollHandle::new(),
         };
         picker.arrange(cx);
@@ -306,7 +308,7 @@ impl ModelPicker {
         picker
     }
 
-    /// Adds the effort globe, starting from the level the chat's user chose, if any.
+    /// Adds the effort slider, starting from the level the chat's user chose, if any.
     pub fn with_effort(mut self, chosen: Option<String>) -> Self {
         self.dial = Some(Dial {
             chosen,
@@ -412,7 +414,7 @@ impl ModelPicker {
 
     fn step(&mut self, forward: bool, cx: &mut Context<Self>) {
         cx.stop_propagation();
-        if self.on_globe {
+        if self.on_effort {
             self.turn(!forward, cx);
             return;
         }
@@ -441,7 +443,7 @@ impl ModelPicker {
 
     /// Moves along a family's versions. The keys still move the caret in a search.
     fn step_version(&mut self, older: bool, cx: &mut Context<Self>) {
-        if self.on_globe || !self.browsing(cx) {
+        if self.on_effort || !self.browsing(cx) {
             return;
         }
         cx.stop_propagation();
@@ -465,14 +467,14 @@ impl ModelPicker {
 
     fn switch_side(&mut self, cx: &mut Context<Self>) {
         cx.stop_propagation();
-        self.on_globe = !self.on_globe && matches!(self.gauge(cx), Some(Ok(_)));
+        self.on_effort = !self.on_effort && matches!(self.gauge(cx), Some(Ok(_)));
         cx.notify();
     }
 
     fn point_at(&mut self, model: &Model, cx: &mut Context<Self>) {
-        if self.highlight.as_ref() != Some(model) || self.on_globe {
+        if self.highlight.as_ref() != Some(model) || self.on_effort {
             self.highlight = Some(model.clone());
-            self.on_globe = false;
+            self.on_effort = false;
             cx.notify();
         }
     }
@@ -482,16 +484,16 @@ impl ModelPicker {
         Some(Gauge::read(&self.current, dial.chosen.as_deref(), cx))
     }
 
-    fn bands(&self, cx: &App) -> Option<(usize, usize)> {
+    fn steps(&self, cx: &App) -> Option<(usize, usize)> {
         let gauge = self.gauge(cx)?.ok()?;
         Some((gauge.levels.len(), gauge.lit()))
     }
 
-    /// Makes a change that can move the globe, and fades from the bands that were lit before it.
+    /// Makes a change that can move the slider, which then starts from where it was before.
     fn change(&mut self, change: impl FnOnce(&mut Self), cx: &mut Context<Self>) {
-        let before = self.bands(cx);
+        let before = self.steps(cx);
         change(self);
-        let after = self.bands(cx);
+        let after = self.steps(cx);
         let still = reduce_motion(cx);
         if let Some(dial) = &mut self.dial {
             let from = match (before, after) {
@@ -546,16 +548,15 @@ impl ModelPicker {
         }
     }
 
-    /// Follows the pointer up and down the globe, over its bands and the names beside them.
+    /// Follows the pointer up and down the slider.
     fn drag_to(&mut self, y: Pixels, cx: &mut Context<Self>) {
         let (Some(dial), Some(Ok(gauge))) = (&self.dial, self.gauge(cx)) else {
             return;
         };
-        let (top, height) = effort::disc(GLOBE);
-        let depth = (y - dial.track.top() - top) / height;
+        let height = (dial.track.bottom() - y) / dial.track.size.height;
         let count = gauge.levels.len();
-        let from_top = (depth * count as f32).floor().clamp(0., count as f32 - 1.) as usize;
-        self.set_level(&gauge.levels[count - 1 - from_top], cx);
+        let step = (height * count as f32).floor().clamp(0., count as f32 - 1.) as usize;
+        self.set_level(&gauge.levels[step], cx);
     }
 
     /// Tall enough for the whole list, whatever the search has filtered out of it.
@@ -635,16 +636,17 @@ impl ModelPicker {
     /// reloads between press and release cannot turn the click into a different choice.
     fn press(&self, el: Stateful<Div>, model: &Model, picker: &Entity<Self>) -> Stateful<Div> {
         let (hovered, pressed) = (picker.clone(), picker.clone());
-        let (hover, press) = (model.clone(), model.clone());
+        let hover = model.clone();
         el.role(Role::ListBoxOption)
             .cursor_pointer()
             .on_mouse_move(move |_, _, cx| {
                 cx.stop_propagation();
                 hovered.update(cx, |this, cx| this.point_at(&hover, cx));
             })
-            .on_click(move |_, _, cx| {
+            .acts_on(model.clone())
+            .on_click(move |model, _, cx| {
                 cx.stop_propagation();
-                pressed.update(cx, |this, cx| this.pick(press.clone(), cx));
+                pressed.update(cx, |this, cx| this.pick(model.clone(), cx));
             })
     }
 
@@ -744,11 +746,10 @@ impl ModelPicker {
             .w(EFFORT)
             .h_full()
             .flex_shrink_0()
-            .relative()
             .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgb(0x1f1f25))
+            .flex_col()
+            // The arrow keys act on whichever side is lifted.
+            .bg(rgb(if self.on_effort { 0x28282f } else { 0x1f1f25 }))
             // Clipping is square, so the column rounds its own corners inside the border.
             .rounded_r(CORNER - px(1.))
             .border_l_1()
@@ -757,7 +758,7 @@ impl ModelPicker {
             Ok(gauge) => gauge,
             Err(reason) => {
                 return Some(
-                    column.px(px(24.)).child(
+                    column.justify_center().px(BESIDE).child(
                         div()
                             .debug_selector(|| "effort-none".into())
                             .text_center()
@@ -768,26 +769,8 @@ impl ModelPicker {
                 );
             }
         };
-        let accent = cx.global::<Accent>().0;
         let (count, lit) = (gauge.levels.len(), gauge.lit());
         let value = gauge.level.as_deref().map(effort::name).unwrap_or_default();
-        let (_, height) = effort::disc(GLOBE);
-        let names = gauge.levels.iter().rev().map(|level| {
-            let on = Some(level) == gauge.level.as_ref();
-            let selector = format!("effort-{level}");
-            div()
-                .debug_selector(move || selector)
-                .h(height / count as f32)
-                .flex()
-                .items_center()
-                .whitespace_nowrap()
-                .text_size(px(12.5))
-                .text_color(rgb(MUTED))
-                .when(on, |el| {
-                    el.text_color(accent).font_weight(FontWeight::SEMIBOLD)
-                })
-                .child(effort::name(level))
-        });
         let motion = cx.listener(|this, e: &MouseMoveEvent, _, cx| {
             if e.dragging() && this.dial.as_ref().is_some_and(|dial| dial.dragging) {
                 this.drag_to(e.position.y, cx);
@@ -804,9 +787,9 @@ impl ModelPicker {
                 let _ = picker.update(cx, |this, cx| this.turn(up, cx));
             }
         };
-        let slider = div()
-            .id("effort-globe")
-            .debug_selector(|| "effort-globe".into())
+        let slider = effort::track(&gauge, dial.fade, cx)
+            .id("effort-slider")
+            .debug_selector(|| "effort-slider".into())
             .role(Role::Slider)
             .aria_label("Effort")
             .aria_value(value)
@@ -816,10 +799,10 @@ impl ModelPicker {
             .aria_numeric_value(lit as f64)
             .on_a11y_action(AccessibleAction::Increment, nudge(true))
             .on_a11y_action(AccessibleAction::Decrement, nudge(false))
-            .relative()
-            .flex()
-            .items_center()
-            .gap(px(12.))
+            .flex_1()
+            .min_h_0()
+            .mx(BESIDE)
+            .mb(BESIDE)
             .cursor(CursorStyle::PointingHand)
             .on_mouse_down(
                 MouseButton::Left,
@@ -827,7 +810,7 @@ impl ModelPicker {
                     if let Some(dial) = &mut this.dial {
                         dial.dragging = true;
                     }
-                    this.on_globe = true;
+                    this.on_effort = true;
                     this.drag_to(e.position.y, cx);
                     cx.notify();
                 }),
@@ -854,29 +837,21 @@ impl ModelPicker {
                 )
                 .absolute()
                 .inset_0(),
-            )
-            .child(effort::globe(&gauge, GLOBE, dial.fade, cx))
-            .child(div().w(px(76.)).h(height).flex().flex_col().children(names));
+            );
         Some(
             column
                 .child(
                     div()
-                        .absolute()
-                        .top(px(12.))
-                        .left(px(14.))
+                        .h(SEARCH)
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .pl(px(15.))
                         .text_size(px(12.))
-                        .text_color(rgb(if self.on_globe { 0xdcd8e7 } else { MUTED }))
+                        .text_color(rgb(if self.on_effort { 0xdcd8e7 } else { MUTED }))
                         .child("Effort"),
                 )
-                .child(
-                    // The arrow keys act on whichever side is lifted.
-                    div()
-                        .px(px(5.))
-                        .py(px(8.))
-                        .rounded(px(12.))
-                        .when(self.on_globe, |el| el.bg(rgba(0xffffff0a)))
-                        .child(slider),
-                ),
+                .child(slider),
         )
     }
 }
@@ -920,7 +895,7 @@ impl Render for ModelPicker {
             }))
             .capture_action(cx.listener(|this, _: &Enter, _, cx| {
                 cx.stop_propagation();
-                if !this.on_globe {
+                if !this.on_effort {
                     let Some(model) = this.highlight.clone() else {
                         return;
                     };
@@ -1001,6 +976,7 @@ pub(crate) fn popover(picker: &Entity<ModelPicker>) -> impl IntoElement {
                 .h(room.height)
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .acts_on(Fixed)
                 .on_click(move |_, _, cx| dismissed.update(cx, |_, cx| cx.emit(Picked::Done)))
                 .child(
                     div()

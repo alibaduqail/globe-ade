@@ -40,8 +40,12 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSWo
 gpui_platform = { workspace = true, features = ["wayland", "x11"] }
 
 [dev-dependencies]
+globe-core = { path = "../globe-core", features = ["test-support"] }
+globe-testing = { path = "../globe-testing" }
 gpui = { workspace = true, features = ["test-support"] }
 rustix = { version = "1", features = ["process", "time"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 gpui_platform_apple = { version = "=0.3.0", features = ["font-kit"] }
+gpui_platform = { workspace = true, features = ["test-support"] }
+image = { version = "0.25", default-features = false, features = ["png"] }

@@ -7,8 +7,8 @@
 //! commands, so everything that arrives is untrusted until it has paired.
 //!
 //! Nothing listens until [`Listener::start`], and it costs nothing then.
-//! Dropping the [`Listener`] closes the port and every connection before it
-//! returns.
+//! [`Listener::close`], or dropping the [`Listener`], closes the port and every
+//! connection before it returns. [`Tailscale`] brings a phone to the port.
 //!
 //! Which calls touch the disk, and so can take a moment:
 //! [`Listener::start`] and [`Listener::remove_device`]. The others only wait for
@@ -20,8 +20,10 @@ mod clock;
 mod connection;
 mod convert;
 mod http;
+mod tailscale;
 
 pub use access::{Device, PairingOffer};
+pub use tailscale::{Problem, Tailscale};
 
 use access::Access;
 use async_channel::{Receiver, Sender};
@@ -132,8 +134,8 @@ impl Shared {
 pub struct Listener {
     shared: Arc<Shared>,
     port: u16,
-    stop: Option<Sender<()>>,
-    accepting: Option<JoinHandle<Vec<JoinHandle<()>>>>,
+    stop: Sender<()>,
+    accepting: Mutex<Option<JoinHandle<Vec<JoinHandle<()>>>>>,
 }
 
 impl Listener {
@@ -166,8 +168,8 @@ impl Listener {
         Ok(Self {
             shared,
             port,
-            stop: Some(stop),
-            accepting: Some(accepting),
+            stop,
+            accepting: Mutex::new(Some(accepting)),
         })
     }
 
@@ -221,13 +223,18 @@ impl Listener {
     pub fn changes(&self) -> Receiver<()> {
         self.shared.access.changes()
     }
-}
 
-impl Drop for Listener {
-    fn drop(&mut self) {
+    /// Closes the port and every connection, for a caller that shares the
+    /// listener and can't just drop it.
+    pub fn close(&self) {
         // No new connection starts once the accepting thread is gone.
-        self.stop.take();
-        let threads = self.accepting.take().and_then(|a| a.join().ok());
+        self.stop.close();
+        let accepting = self
+            .accepting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let threads = accepting.and_then(|a| a.join().ok());
         for open in self.shared.open().values() {
             let _ = open.end.try_send(End::Stopping);
             let _ = open.socket.shutdown(Shutdown::Both);
@@ -235,6 +242,12 @@ impl Drop for Listener {
         for thread in threads.unwrap_or_default() {
             let _ = thread.join();
         }
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 

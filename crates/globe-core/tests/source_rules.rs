@@ -27,6 +27,16 @@ const RULES: &[Rule] = &[
         instead: "Use `globe_core::process::capture`. A pipe can stay open after the command exits.",
     },
     Rule {
+        text: "\"Default",
+        owners: &["globe-core/src/claude.rs", "globe/src/models/tests.rs"],
+        instead: "Name the real value, such as `models::name`. The owner rejected \"Default\" labels twice.",
+    },
+    Rule {
+        text: "space default\"",
+        owners: &[],
+        instead: "Name the real value, such as `models::name`. The owner rejected \"Default\" labels twice.",
+    },
+    Rule {
         text: "from_mode(0o7",
         owners: &[],
         instead: "Use `globe_testing::script`. Linux can refuse to run a script that a test wrote itself.",

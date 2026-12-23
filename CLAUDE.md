@@ -92,6 +92,7 @@ The [CI workflow](.github/workflows/ci.yml) runs the tests below with `cargo tes
 | Import GPUI test names individually. | The Rust test build catches the recursion error when a glob import shadows the test macro. |
 | Write a shortcut once, as `secondary-`, for Command on macOS and Control on Linux. | [shortcuts.rs](crates/globe/src/shell/shortcuts.rs) binds them and reads their labels back. [Source rules](crates/globe-core/tests/source_rules.rs) reject `cmd-` and `⌘` elsewhere. A [shell test](crates/globe/src/shell/tests.rs) runs the app as Linux on any system. |
 | Write a fake CLI or Git hook in a test with `globe_testing::script`. | Linux can refuse to run a script that a test wrote itself, and macOS never does. The [helper](crates/globe-testing/src/lib.rs) makes the script read-only, so editing it in place fails everywhere. [Source rules](crates/globe-core/tests/source_rules.rs) reject making one executable by hand. |
+| Name the real value in a label. Never write "Default" or "space default". | [Source rules](crates/globe-core/tests/source_rules.rs) reject both. `models::name` gives the name of a model. |
 | Keep unsafe Rust out of the workspace. | The workspace lint forbids `unsafe_code`. |
 | Keep experiments out of the app and GPUI out of `globe-core`. | Review imports and check `cargo tree --locked -p globe-core`. |
 | Keep Claude Code wire fields in `globe_core::claude`. Use session types elsewhere. | Review the boundary. [Recording tests](crates/globe-core/tests/recordings.rs) check decoding and encoding against saved exchanges. |

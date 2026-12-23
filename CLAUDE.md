@@ -92,6 +92,7 @@ The [CI workflow](.github/workflows/ci.yml) runs the tests below with `cargo tes
 | Import GPUI test names individually. | The Rust test build catches the recursion error when a glob import shadows the test macro. |
 | Keep unsafe Rust out of the workspace. | The workspace lint forbids `unsafe_code`. |
 | Keep experiments out of the app and GPUI out of `globe-core`. | Review imports and check `cargo tree --locked -p globe-core`. |
+| Export from `globe-core` only what the app calls. To add a parameter, change the function instead of adding a second one. | [callers.rs](crates/globe-core/tests/callers.rs) names each export that neither crate uses outside tests. Helpers for tests go behind the `test-support` feature. |
 | Keep Claude Code wire fields in `globe_core::claude`. Use session types elsewhere. | Review the boundary. [Recording tests](crates/globe-core/tests/recordings.rs) check decoding and encoding against saved exchanges. |
 | Change sessions through `Session::apply`. Add events for new facts and derive status from turns, requests and process state. | Private fields, `Session::status` and [scenario tests](crates/globe-core/tests/scenarios.rs). |
 | Answer only the displayed, still-open request. | `Event::request_expiry` drives the runtime and session. [Runtime tests](crates/globe-core/tests/runtime.rs) cover buffered withdrawals and turn endings. [Button tests](crates/globe/src/chat/tests.rs) replace a request mid-click. |

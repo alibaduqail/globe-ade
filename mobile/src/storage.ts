@@ -44,6 +44,29 @@ const INDEX = 'cache.v1.index';
 const LIST = 'cache.v1.list';
 const entry = (id: string) => `cache.v1.thread.${id}`;
 
+export const DRAFT_LIMIT = 50;
+
+const DRAFTS = 'drafts.v1';
+
+/** Text the user typed and hasn't sent, by thread id. Kept over a restart. */
+export function createDrafts(store: Store) {
+  // The newest last, so that the oldest is the one dropped.
+  const read = () => readJson<[string, string][]>(store, DRAFTS) ?? [];
+  return {
+    get: (key: string) => read().find(([other]) => other === key)?.[1] ?? '',
+    set(key: string, text: string) {
+      const rest = read().filter(([other]) => other !== key);
+      const next: [string, string][] = text ? [...rest, [key, text]] : rest;
+      try {
+        store.set(DRAFTS, JSON.stringify(next.slice(-DRAFT_LIMIT)));
+      } catch {
+        // The text is still on screen.
+      }
+    },
+    clear: () => store.delete(DRAFTS),
+  };
+}
+
 export function createCache(store: Store) {
   const index = () => readJson<string[]>(store, INDEX) ?? [];
   /** A cache that can't be written is only a slower start next time. */

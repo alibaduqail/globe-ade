@@ -1,0 +1,294 @@
+// What the screens show, worked out without a screen: order, labels and which
+// buttons make sense. No function here has a side effect.
+
+import type { ClientState, ThreadView } from './client.ts';
+import type { Refusal, Reply } from './connection.ts';
+import type { OutboxItem } from './outbox.ts';
+import type { ModelGroup, ModelRef, Settings, Thread, ThreadState, Turn } from './protocol.ts';
+import { isRunning, mainThreads } from './threads.ts';
+
+// Characters that draw nothing, look like a space, or reorder the text around
+// them. In a command they can hide what it does.
+const HIDDEN =
+  /[\u0000-\u0008\u000b-\u001f\u007f-\u00a0\u00ad\u034f\u061c\u115f\u1160\u1680\u17b4\u17b5\u180e\u2000-\u200f\u2028-\u202f\u205f-\u206f\u3000\u3164\ufeff\uffa0]|\udb40[\udc00-\udc7f]/g;
+
+/** `text` with every hidden character written out, such as `⟨U+202E⟩`. */
+export function visible(text: string): string {
+  return text.replace(HIDDEN, (found) => {
+    const code = found.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0');
+    return `⟨U+${code}⟩`;
+  });
+}
+
+export type Field = { name: string | null; value: string };
+
+/** The whole input of a permission request. Text stays as it is, line by line. */
+export function inputFields(input: unknown): Field[] {
+  const show = (value: unknown) =>
+    visible(typeof value === 'string' ? value : (JSON.stringify(value, null, 2) ?? ''));
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+    return [{ name: null, value: show(input) }];
+  }
+  const fields = Object.entries(input).map(([name, value]) => ({
+    name: visible(name),
+    value: show(value),
+  }));
+  return fields.length ? fields : [{ name: null, value: '{}' }];
+}
+
+export function providerName(provider: string): string {
+  if (provider === 'claude') return 'Claude';
+  if (provider === 'codex') return 'Codex';
+  return visible(provider);
+}
+
+export type Section = { title: 'Needs you' | 'Running' | 'Recent'; data: Thread[] };
+
+/** The main list in the plan's three groups. `space` narrows it to one space. */
+export function sections(threads: Thread[], space: string | null): Section[] {
+  const main = mainThreads(threads).filter((t) => !space || t.space === space);
+  const groups: Section[] = [
+    { title: 'Needs you', data: main.filter((t) => t.needs_attention) },
+    { title: 'Running', data: main.filter((t) => !t.needs_attention && isRunning(t.state)) },
+    { title: 'Recent', data: main.filter((t) => !t.needs_attention && !isRunning(t.state)) },
+  ];
+  return groups.filter((group) => group.data.length > 0);
+}
+
+/** The turn that Stop names: the one the agent works on now. */
+export function runningTurn(turns: Turn[]): Turn | null {
+  return turns.findLast((t) => t.state === 'running' || t.state === 'stopping') ?? null;
+}
+
+export type PromptAction = 'again' | 'edit' | 'discard';
+
+export type PromptRow = {
+  id: string;
+  text: string;
+  label: string;
+  detail?: string;
+  /** The label reports a problem. */
+  warn: boolean;
+  actions: PromptAction[];
+};
+
+function promptRow(item: OutboxItem, connected: boolean): PromptRow {
+  const row = { id: item.id, text: item.message.text };
+  const again: PromptAction[] = connected ? ['again'] : [];
+  switch (item.state) {
+    case 'sending':
+      return { ...row, label: 'Sending…', warn: false, actions: [] };
+    case 'queued':
+      return { ...row, label: 'Queued', warn: false, actions: [] };
+    case 'started':
+      return { ...row, label: 'Started', warn: false, actions: ['discard'] };
+    case 'not_sent':
+      return {
+        ...row,
+        label: 'Not sent',
+        detail: item.error?.message,
+        warn: true,
+        actions: [...again, 'edit', 'discard'],
+      };
+    case 'unknown':
+      return {
+        ...row,
+        label: 'Unknown: it may have arrived',
+        detail: 'Check the thread. Sending again can’t run it twice.',
+        warn: true,
+        actions: [...again, 'discard'],
+      };
+  }
+}
+
+/** This thread's prompts on their way from this phone, oldest first. */
+export function promptRows(
+  outbox: ClientState['outbox'],
+  thread: string,
+  view: ThreadView | undefined,
+  connected: boolean,
+): PromptRow[] {
+  return outbox.flatMap((item) => {
+    const { message } = item;
+    if (message.op !== 'send_prompt' || message.thread !== thread) return [];
+    if (view?.turns.some((turn) => turn.prompt_id === item.id)) return [];
+    const row = promptRow(item, connected);
+    if (item.state !== 'queued' || !view?.live || !view.status) return [row];
+    const { paused, prompts } = view.status.queue;
+    if (prompts.some((queued) => queued.id === item.id)) {
+      return [{ ...row, label: paused ? 'Queued, paused on your computer' : 'Queued' }];
+    }
+    // Neither waiting nor run: someone took it out of the queue.
+    return [
+      {
+        ...row,
+        label: 'Removed from the queue on your computer',
+        detail: view.earlier ? 'Or it ran before the turns shown here.' : undefined,
+        warn: true,
+        actions: ['edit', 'discard'],
+      },
+    ];
+  });
+}
+
+/** Prompts that wait on the computer and were not sent from this phone. */
+export function otherQueued(outbox: ClientState['outbox'], view: ThreadView | undefined) {
+  const mine = new Set(outbox.map((item) => item.id));
+  return view?.status?.queue.prompts.filter((p) => p.id === undefined || !mine.has(p.id)) ?? [];
+}
+
+/** New threads that have not started, so their text is not lost from sight. */
+export function newThreadRows(outbox: ClientState['outbox'], connected: boolean): PromptRow[] {
+  return outbox
+    .filter((item) => item.message.op === 'start_thread' && item.state !== 'started')
+    .map((item) => promptRow(item, connected));
+}
+
+/**
+ * The text a denial takes with it. Only text written while this request was on
+ * screen counts, so a half-typed prompt is never sent as an answer by surprise.
+ */
+export function denyText(draft: string, replyTo: string | null, request: string) {
+  return replyTo === request && draft.trim() ? draft : undefined;
+}
+
+export function denyLabel(how: 'sent' | 'queued', text: string | undefined): string {
+  if (text === undefined) return 'Deny';
+  return how === 'sent' ? 'Deny and send' : 'Deny and queue';
+}
+
+/** Why an answer or a stop didn't count, or `null` if it did. */
+export function replyNotice(reply: Reply, what: 'answer' | 'stop'): string | null {
+  if (reply.kind === 'result') return null;
+  const lead = what === 'answer' ? 'Your answer didn’t count.' : 'The turn wasn’t stopped.';
+  if (reply.kind === 'not_sent') return `${lead} You’re offline.`;
+  if (reply.kind === 'lost') {
+    return what === 'answer'
+      ? 'The connection dropped. Your answer may not have arrived.'
+      : 'The connection dropped. Stop may not have arrived.';
+  }
+  if (reply.error.code === 'turn_ended') return null;
+  if (reply.error.code === 'request_closed') {
+    return `${lead} The request was already answered or withdrawn.`;
+  }
+  return `${lead} ${reply.error.message}`;
+}
+
+/** What the user can do about a refusal. */
+export function nextStep({ code, update }: Refusal): string {
+  switch (code) {
+    case 'version_mismatch':
+      return update === 'app'
+        ? 'Install the newer Globe app, then open it again.'
+        : 'Update Globe on your computer, then try again.';
+    case 'bad_code':
+      return 'Show a new code on your computer and use that one.';
+    case 'too_many_attempts':
+      return 'Wait a few minutes, then show a new code on your computer.';
+    case 'unreachable':
+      return 'Check that Tailscale is on for this phone and that Globe is open on your computer.';
+    case 'pair_lost':
+      return 'Show a new code on your computer and scan it.';
+    case 'wrong_host':
+      return 'If you moved to another computer, unpair and pair again.';
+    case 'device_removed':
+      return 'Turn on Phone access on your computer and pair this phone again.';
+    case 'insecure':
+      return 'Unpair, then pair with the link your computer shows.';
+    case 'too_many_connections':
+      return 'Close Globe on another phone, then try again.';
+    case 'could_not_save':
+      return 'Free some space on this phone, then pair again.';
+    default:
+      return 'Try again. If it keeps happening, restart Globe on your computer.';
+  }
+}
+
+/** The end of the thread counts as seen only while someone can be looking. */
+export function sawEnd(at: {
+  focused: boolean;
+  active: boolean;
+  atEnd: boolean;
+  live: boolean;
+  unread: boolean;
+}): boolean {
+  return at.focused && at.active && at.atEnd && at.live && at.unread;
+}
+
+export const sameModel = (a: ModelRef, b: ModelRef) =>
+  a.provider === b.provider && a.id === b.id && a.backend === b.backend;
+
+export function findModel(groups: ModelGroup[], ref: ModelRef) {
+  return groups.flatMap((group) => group.models).find((m) => sameModel(m.model, ref));
+}
+
+/** The model's real name. Never "Default". */
+export function modelName(groups: ModelGroup[], ref: ModelRef): string {
+  return findModel(groups, ref)?.name ?? (ref.id ? visible(ref.id) : providerName(ref.provider));
+}
+
+export const capitalize = (word: string) => word.charAt(0).toUpperCase() + word.slice(1);
+
+/** The effort that will run, by name, or `null` if the model has none. */
+export function effortName(groups: ModelGroup[], settings: Settings): string | null {
+  const effort = settings.effort ?? findModel(groups, settings.model)?.effort_if_unset;
+  return effort ? capitalize(effort) : null;
+}
+
+/** Another model keeps the effort only if it has that level. */
+export function withModel(groups: ModelGroup[], settings: Settings, model: ModelRef): Settings {
+  const { effort, ...rest } = settings;
+  const keeps = effort && findModel(groups, model)?.efforts.includes(effort);
+  return { ...rest, model, ...(keeps ? { effort } : {}) };
+}
+
+export const PERMISSIONS = {
+  manual: { label: 'Manual', meaning: 'You answer each request.' },
+  auto: { label: 'Auto', meaning: 'The provider’s own reviewer answers.' },
+  bypass: {
+    label: 'Bypass permissions',
+    meaning: 'Nothing is asked, even outside the project folder.',
+  },
+} as const;
+
+/** The colors of the computer's states. */
+export const STATE_COLORS: Record<ThreadState, string> = {
+  preparing: '#c8bafb',
+  running: '#9ed6ff',
+  waiting: '#ffcc81',
+  stopping: '#f4c779',
+  error: '#ffaca9',
+  failed: '#ffaca9',
+  stopped: '#c7c3d1',
+  done: '#a9e3c1',
+  draft: '#ff9d4d',
+  new: '#cecad9',
+};
+
+const HEX = /^#[0-9a-f]{6}$/i;
+
+/** A space's two colors, checked, and the one bright color drawn from them. */
+export function spaceColors(colors: string[] | undefined) {
+  const [first, second] = colors ?? [];
+  // Globe's first space, for a space that is gone or has colors this can't read.
+  const top = first && HEX.test(first) ? first : '#ffaf8c';
+  const bottom = second && HEX.test(second) ? second : '#bba6ff';
+  // As the computer mixes it: the warm color, a fifth of the cool, then white.
+  const channel = (at: number) => {
+    const warm = parseInt(top.slice(at, at + 2), 16);
+    const cool = parseInt(bottom.slice(at, at + 2), 16);
+    const mixed = warm * 0.8 + cool * 0.2;
+    return Math.round(mixed * 0.75 + 255 * 0.25)
+      .toString(16)
+      .padStart(2, '0');
+  };
+  return { top, bottom, accent: `#${channel(1)}${channel(3)}${channel(5)}` };
+}
+
+/** `3:42 PM` for today, and the date with it for any other day. */
+export function timeLabel(at: number, now: number): string {
+  const date = new Date(at);
+  const time = date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  if (date.toDateString() === new Date(now).toDateString()) return time;
+  return `${date.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${time}`;
+}

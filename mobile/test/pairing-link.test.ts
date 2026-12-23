@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { normalizeCode, parsePairingLink, parseTypedAddress } from '../src/pairing-link.ts';
+import {
+  normalizeCode,
+  parseAppLink,
+  parsePairingLink,
+  parseTypedAddress,
+} from '../src/pairing-link.ts';
 
 const HOST = 'studio.example-tailnet.ts.net';
 
@@ -63,4 +68,18 @@ test('tidies a typed code and checks it', () => {
   for (const typed of ['abcd2345efg', 'abcd2345efghj', 'abcd2345efg1', 'abcd2345efgo']) {
     assert.equal(normalizeCode(typed), null, typed);
   }
+});
+
+test('a link may open the app as globe://, and a development build from Expo Go', () => {
+  const code = 'ABCD2345EFGH';
+  const real = { url: `wss://${HOST}/ws`, code };
+  assert.deepEqual(parseAppLink(`https://${HOST}/pair#code=${code}`), real);
+  assert.deepEqual(parseAppLink(`globe://${HOST}/pair#code=${code}`), real);
+  const local = `127.0.0.1:8787/pair#code=${code}`;
+  assert.equal(parseAppLink(`globe://${local}`, true)?.url, 'ws://127.0.0.1:8787/ws');
+  assert.equal(parseAppLink(`exp://127.0.0.1:8081/--/${local}`, true)?.url, 'ws://127.0.0.1:8787/ws');
+  assert.equal(parseAppLink(`globe://${local}`), null);
+  assert.equal(parseAppLink(`exp://127.0.0.1:8081/--/${HOST}/pair#code=${code}`), null);
+  assert.equal(parseAppLink('globe://example.com/pair#code=ABCD2345EFGH'), null);
+  assert.equal(parseAppLink('exp://127.0.0.1:8081', true), null);
 });

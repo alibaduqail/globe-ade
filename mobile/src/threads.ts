@@ -111,9 +111,11 @@ export function prependTurns(
 
 const RUNNING: ThreadState[] = ['preparing', 'running', 'waiting', 'stopping'];
 
+export const isRunning = (state: ThreadState) => RUNNING.includes(state);
+
 /** The main list: what needs the user, then what runs, then the latest. */
 export function mainThreads(threads: Thread[]): Thread[] {
-  const rank = (t: Thread) => (t.needs_attention ? 0 : RUNNING.includes(t.state) ? 1 : 2);
+  const rank = (t: Thread) => (t.needs_attention ? 0 : isRunning(t.state) ? 1 : 2);
   return threads
     .filter((t) => !t.settled && !t.archived)
     .sort((a, b) => rank(a) - rank(b) || b.active_ms - a.active_ms);

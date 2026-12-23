@@ -37,6 +37,18 @@ export function parsePairingLink(link: string, dev = false): { url: string; code
   return url ? { url, code } : null;
 }
 
+/**
+ * A link that opened the app. iPhone gives an app no `https` link to a host it
+ * can't name ahead of time, so the same link may arrive as `globe://`.
+ */
+export function parseAppLink(link: string, dev = false) {
+  // A development build may run inside Expo Go, which owns the scheme.
+  const inExpoGo = dev ? /^exp:\/\/[^/]+\/--\/(.+)$/.exec(link)?.[1] : undefined;
+  const rest = inExpoGo ?? /^globe:\/\/(.+)$/.exec(link)?.[1];
+  if (rest === undefined) return parsePairingLink(link, dev);
+  return parsePairingLink(`https://${rest}`) ?? parsePairingLink(`http://${rest}`, dev);
+}
+
 /** A typed address, such as `computer.tailnet.ts.net:8443`. */
 export function parseTypedAddress(typed: string, dev = false): string | null {
   const shape = /^(?:(https?|wss?):\/\/)?([^/:?#@\s]+)(?::(\d{1,5}))?\/?$/i;

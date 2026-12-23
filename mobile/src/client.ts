@@ -27,7 +27,14 @@ import {
   type Thread,
   type Turn,
 } from './protocol.ts';
-import { PAIRING_KEY, createCache, readJson, type Pairing, type Store } from './storage.ts';
+import {
+  PAIRING_KEY,
+  createCache,
+  createDrafts,
+  readJson,
+  type Pairing,
+  type Store,
+} from './storage.ts';
 import {
   applyListPush,
   applyPush,
@@ -63,6 +70,8 @@ export type ClientState = {
   /** The threads that are open, by id. */
   open: Readonly<Record<string, ThreadView>>;
   outbox: readonly OutboxItem[];
+  /** When the computer was last heard from, for text that says what may be old. */
+  lastContact: number | null;
 };
 
 export type HostFound = { id: string; name: string };
@@ -71,6 +80,8 @@ type Open = { refs: number; watch: string | null; view: ThreadView; savedAt: num
 
 /** How often a streaming reply is written to the cache. */
 const SAVE_EVERY = 2_000;
+
+const CONTACT_KEY = 'contact.v1';
 
 const unreachable: Refusal = { code: 'unreachable', message: "Couldn't reach your computer." };
 const cancelled: Refusal = { code: 'cancelled', message: 'Pairing was cancelled.' };
@@ -84,6 +95,8 @@ function deviceName(name: string): string {
 export function createClient(deps: ClientDeps) {
   const { clock, secrets, data, dev = false } = deps;
   const cache = createCache(data);
+  const drafts = createDrafts(data);
+  let lastContact = readJson<number>(data, CONTACT_KEY);
   let pairing = readJson<Pairing>(secrets, PAIRING_KEY);
   let pairingWith: Omit<Pairing, 'device' | 'key'> | null = null;
   let pairingDone: ((refusal: Refusal | null) => void) | null = null;
@@ -95,9 +108,18 @@ export function createClient(deps: ClientDeps) {
   const listeners = new Set<() => void>();
   const outbox = createOutbox(data, changed);
 
+  /** Remembers now as the last time the computer was known to be there. */
+  function touch() {
+    lastContact = clock.now();
+    try {
+      data.set(CONTACT_KEY, JSON.stringify(lastContact));
+    } catch {}
+  }
+
   const connection = createConnection(deps, {
     state(next) {
       if (next.phase !== 'connected') {
+        if (state.connection.phase === 'connected') touch();
         listLive = false;
         listWatch = null;
         for (const thread of open.values()) {
@@ -164,6 +186,7 @@ export function createClient(deps: ClientDeps) {
       listLive,
       open: Object.fromEntries([...open].map(([id, thread]) => [id, thread.view])),
       outbox: outbox.items(),
+      lastContact,
     };
   }
 
@@ -183,11 +206,18 @@ export function createClient(deps: ClientDeps) {
     pairing = null;
     list = null;
     listLive = false;
+    lastContact = null;
     for (const thread of open.values()) {
       thread.view = { ...emptyCopy, live: false, error: null };
     }
     // One store that fails must not keep the others from being emptied.
-    for (const erase of [() => secrets.delete(PAIRING_KEY), cache.clear, outbox.clear]) {
+    for (const erase of [
+      () => secrets.delete(PAIRING_KEY),
+      () => data.delete(CONTACT_KEY),
+      cache.clear,
+      outbox.clear,
+      drafts.clear,
+    ]) {
       try {
         erase();
       } catch {}
@@ -291,7 +321,12 @@ export function createClient(deps: ClientDeps) {
     },
     setForeground(active: boolean) {
       connection.setForeground(active);
-      if (!active) for (const [id, thread] of open) save(id, thread);
+      if (active) return;
+      if (state.connection.phase === 'connected') {
+        touch();
+        changed();
+      }
+      for (const [id, thread] of open) save(id, thread);
     },
     setOnline: (online: boolean) => connection.setOnline(online),
     retry: () => connection.retry(),
@@ -435,6 +470,9 @@ export function createClient(deps: ClientDeps) {
       return submit({ ...item.message, ...update }, deps.newId(), item.id);
     },
     discard: (id: string) => outbox.remove(id),
+    /** Unsent text by thread id, or `new` for a new thread. */
+    draft: drafts.get,
+    setDraft: drafts.set,
 
     answer(thread: string, requestId: string, answer: Answer): Promise<Reply> {
       if (answer.kind === 'deny' && byteLength(answer.message ?? '') > LIMITS.textBytes) {

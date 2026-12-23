@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { CACHE_LIMITS, createCache, memoryStore } from '../src/storage.ts';
+import {
+  CACHE_LIMITS,
+  DRAFT_LIMIT,
+  createCache,
+  createDrafts,
+  memoryStore,
+} from '../src/storage.ts';
 import { mainThreads, newThreadSettings, stateLabel } from '../src/threads.ts';
 import type { Thread } from '../src/protocol.ts';
 import { openWithSnapshot, rig } from './support.ts';
@@ -91,6 +97,48 @@ test('a streaming reply is saved when the app leaves', () => {
   assert.equal(stored()?.cursor?.seq, 10, 'not on every piece of a reply');
   r.client.setForeground(false);
   assert.equal(stored()?.cursor?.seq, 11);
+});
+
+test('typed text survives a restart and goes with the pairing', async () => {
+  const data = new Map<string, string>();
+  const first = rig({ data });
+  first.client.setDraft('thread-1', 'half a prompt');
+  first.client.setDraft('new', 'an idea');
+  first.client.setDraft('new', '');
+
+  const second = rig({ data });
+  assert.equal(second.client.draft('thread-1'), 'half a prompt');
+  assert.equal(second.client.draft('new'), '');
+  second.client.start();
+  second.signIn();
+  const done = second.client.unpair();
+  second.socket().reply('unpair');
+  await done;
+  assert.equal(second.client.draft('thread-1'), '');
+  assert.equal(data.size, 0, 'nothing of the computer is left');
+});
+
+test('the oldest drafts make room', () => {
+  const store = memoryStore();
+  const drafts = createDrafts(store);
+  for (let i = 0; i <= DRAFT_LIMIT; i += 1) drafts.set(`t${i}`, 'x');
+  assert.equal(drafts.get('t0'), '');
+  assert.equal(drafts.get('t1'), 'x');
+});
+
+test('the time of the last contact is kept', () => {
+  const data = new Map<string, string>();
+  const r = rig({ data });
+  r.client.start();
+  r.signIn();
+  assert.equal(r.client.getState().lastContact, null);
+  r.live(20_000);
+  r.socket().fail();
+  const lost = r.clock.now();
+  assert.equal(r.client.getState().lastContact, lost);
+  r.clock.advance(60_000);
+  assert.equal(r.client.getState().lastContact, lost, 'failed retries are no contact');
+  assert.equal(rig({ data }).client.getState().lastContact, lost);
 });
 
 test('the main list puts what needs the user first', () => {

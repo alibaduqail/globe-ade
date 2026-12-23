@@ -341,7 +341,7 @@ fn stream_long_thread() {
 }
 
 /// A thread that has just been sent a prompt, with the graph of this repository.
-fn waiting<'a>(cx: &'a mut TestAppContext) -> (Entity<Chat>, &'a mut VisualTestContext) {
+fn waiting(cx: &mut TestAppContext) -> (Entity<Chat>, &mut VisualTestContext) {
     let store = Store::new(1, 7, 1);
     let (shell, view) = launch(&store, cx);
     view.simulate_resize(size(px(1320.), px(840.)));

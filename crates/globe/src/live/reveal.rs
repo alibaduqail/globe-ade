@@ -308,6 +308,13 @@ impl Reveal {
         }
         if let Some(reply) = &mut self.text {
             let noticed = reply.pace.advance(now);
+            // Words that are still to come are text too, so the globe lets them go first.
+            if let Some(wait) = &mut self.wait
+                && now < wait.from
+                && !reply.pace.is_caught_up()
+            {
+                wait.from = wait.from.max(now + QUIET / 2);
+            }
             if let Some(swarm) = &mut self.swarm {
                 let words = reply.pace.words();
                 for word in words.filter(|word| noticed.contains(&word.id)) {

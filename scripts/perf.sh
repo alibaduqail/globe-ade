@@ -1,5 +1,5 @@
 #!/bin/sh
-# Prints the cost of startup, streaming, saving, frames and the project graph.
+# Prints the cost of startup, streaming, the waiting globe, saving, frames and the project graph.
 # Tests run one at a time so they don't compete. Pass a test name to run only that one.
 # PROFILE=dev measures the build that `cargo run` starts. The default is release.
 set -eu

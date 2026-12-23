@@ -32,6 +32,8 @@ One JSON object per line:
 | `permission-allow.jsonl` | The agent asks to run a command that writes a file. The host waits 1.5 seconds, then allows it. |
 | `permission-deny.jsonl` | The same request. The host denies it and the agent carries on. |
 | `permission-interrupt.jsonl` | The same request. The host interrupts instead of answering. |
+| `permission-auto.jsonl` | The same prompt with `--permission-mode auto`. The command runs and the host is never asked. Recorded on 2026-12-22 from version 2.1.356. |
+| `permission-bypass.jsonl` | The same with `--permission-mode bypassPermissions`. Recorded on 2026-12-22 from version 2.1.356. |
 | `ask-question.jsonl` | The agent asks the user a multiple-choice question. The host answers it. |
 | `interrupt.jsonl` | The host interrupts a long text reply after 12 chunks. |
 | `interrupt-then-continue.jsonl` | The same interrupt, then a second prompt in the same process. |
@@ -51,7 +53,7 @@ claude --print --model haiku --safe-mode --strict-mcp-config \
   --include-partial-messages --verbose
 ```
 
-`models` adds `--no-session-persistence`. Scenarios in which the host answers a request add `--permission-prompt-tool stdio`. That flag changes what the session offers. With it, `init` lists 30 tools instead of 25. The extra ones are `AskUserQuestion`, `EnterPlanMode`, `ExitPlanMode`, `SendToProject` and `SendToProjectContext`.
+`models` adds `--no-session-persistence`. Scenarios in which the host answers a request, and the two that name a permission mode, add `--permission-prompt-tool stdio`. That flag changes what the session offers. With it, `init` lists 30 tools instead of 25. The extra ones are `AskUserQuestion`, `EnterPlanMode`, `ExitPlanMode`, `SendToProject` and `SendToProjectContext`.
 
 `--safe-mode` and `--strict-mcp-config` turn off the user's plugins, skills, hooks, and MCP servers. A normal session in a real project will have more tools and may emit messages these files do not contain.
 
@@ -82,7 +84,7 @@ claude --print --model haiku --safe-mode --strict-mcp-config \
 | `rate_limit_event` | | The account's rate-limit state. |
 | `result` | `success`, `error_during_execution` | The end of a turn. |
 
-- `init` is emitted at the start of every turn, not once per process. The 17 turns that started have 17 `init` lines.
+- `init` is emitted at the start of every turn, not once per process. The 19 turns that started have 19 `init` lines.
 - `uuid` and `session_id` are on most lines but not all. Lines the host writes have neither, and neither do `control_request`, `control_response` and `control_cancel_request`. A control line is tied to its exchange by `request_id`.
 - No line carries a sequence number. `result_index` numbers results within one process and says nothing about the lines between them. globe must number events itself as it reads them.
 
@@ -93,7 +95,7 @@ claude --print --model haiku --safe-mode --strict-mcp-config \
 - A tool call's input streams as fragments of JSON text in `input_json_delta.partial_json`. A fragment can split a string anywhere, including in the middle of a file path.
 - One model message with several blocks produces several `assistant` lines with the same `message.id`, one per block.
 - In every case here, the `assistant` line for a block arrives just before that block's `content_block_stop`.
-- Joining a block's deltas reproduces its `assistant` snapshot. This held for all 22 blocks in these files. The one thinking block has empty visible thinking, so joining real thinking text is not tested.
+- Joining a block's deltas reproduces its `assistant` snapshot. This held for all 26 blocks in these files. The one thinking block has empty visible thinking, so joining real thinking text is not tested.
 - Pace in `text.jsonl`: 24 chunks in 0.47 seconds, about 51 chunks per second and 13.5 characters per chunk.
 
 ### Tools
@@ -109,6 +111,7 @@ claude --print --model haiku --safe-mode --strict-mcp-config \
 - The request is a `control_request` with `request.subtype: "can_use_tool"`. All four requests here have `tool_name`, `display_name`, `input` and `tool_use_id`. The `Bash` requests also have `description` and `permission_suggestions`, and two of the three have `blocked_path`. Treat every field beyond the first four as optional.
 - The request arrives around the end of the tool call's block. The model's message then finishes at once: `message_delta` and `message_stop` follow within 2 milliseconds, before the host has answered.
 - While the host decides, the CLI emits nothing. In `permission-allow.jsonl` there is a silent gap of 1.5 seconds between the request and the answer.
+- `--permission-mode` decides what is asked. `init` reports the mode as `permissionMode`: `auto` and `bypassPermissions` by the same name, and `default` when the flag is `manual` or absent. `claude --help` lists `manual` and not `default`.
 - To allow, the host writes:
   ```json
   {"type": "control_response", "response": {"subtype": "success", "request_id": "<from the request>", "response": {"behavior": "allow", "updatedInput": { ... }}}}

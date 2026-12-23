@@ -76,7 +76,7 @@ fn answering_a_withdrawn_request_changes_nothing_but_is_counted() {
 #[test]
 fn every_recording_replays_with_nothing_unexplained() {
     let names = recording_names();
-    assert_eq!(names.len(), 15, "the README lists 15 recorded sessions");
+    assert_eq!(names.len(), 17, "the README lists 17 recorded sessions");
     for name in &names {
         let replay = replay(recording(name));
         assert!(!replay.steps.is_empty(), "{name}");
@@ -90,6 +90,34 @@ fn every_recording_replays_with_nothing_unexplained() {
             replay.steps.windows(2).all(|w| w[0].seq < w[1].seq),
             "{name}: Seq must strictly increase"
         );
+    }
+}
+
+#[test]
+fn auto_and_bypass_write_a_file_without_asking() {
+    for (name, mode) in [
+        ("permission-auto", "auto"),
+        ("permission-bypass", "bypassPermissions"),
+    ] {
+        let modes: Vec<_> = recording(name)
+            .into_iter()
+            .filter_map(|line| match line {
+                Line::Out(text) => serde_json::from_str::<Value>(&text).ok(),
+                _ => None,
+            })
+            .filter_map(|line| Some(line["permissionMode"].as_str()?.to_owned()))
+            .collect();
+        assert_eq!(modes, [mode]);
+        let events = replay(recording(name)).steps;
+        let has = |wanted: fn(&Event) -> bool| events.iter().any(|step| wanted(&step.event));
+        assert!(!has(|event| matches!(event, Event::RequestOpened { .. })));
+        assert!(has(|event| matches!(
+            event,
+            Event::ToolFinished {
+                is_error: false,
+                ..
+            }
+        )));
     }
 }
 

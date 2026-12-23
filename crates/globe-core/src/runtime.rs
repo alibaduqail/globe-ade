@@ -22,6 +22,7 @@ use rustix::io::ioctl_fionread;
 use rustix::process::{
     Pid, Signal, WaitId, WaitIdOptions, WaitIdStatus, kill_process_group, waitid,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::claude::{self, Decoder};
 use crate::git::Checked;
@@ -40,11 +41,32 @@ pub enum Update {
     Error(String),
 }
 
+/// What the agent may do without asking the user.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Permissions {
+    /// The user answers each request.
+    #[default]
+    Manual,
+    /// The provider's own reviewer answers in place of the user.
+    Auto,
+    /// Nothing is asked, and Codex runs without its sandbox.
+    Bypass,
+}
+
+/// What the user picked for an agent, passed on every launch. Without a model
+/// or an effort, the CLI's own setting applies.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Settings {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub permissions: Permissions,
+}
+
 struct CodexLaunch {
     resume: Option<SessionId>,
-    model: Option<String>,
     backend: Option<String>,
-    effort: Option<String>,
+    settings: Settings,
     cwd: PathBuf,
     next_block: u64,
 }
@@ -52,8 +74,7 @@ struct CodexLaunch {
 enum Protocol {
     Claude {
         decoder: Decoder,
-        model: Option<String>,
-        effort: Option<String>,
+        settings: Settings,
         resume: Option<SessionId>,
     },
     Codex(CodexLaunch),
@@ -99,16 +120,14 @@ pub fn start_claude(
     cwd: Checked,
     session: &Session,
     resume: Option<SessionId>,
-    model: Option<String>,
-    effort: Option<String>,
+    settings: Settings,
 ) -> (Runtime, Receiver<Update>) {
     spawn(
         executable,
         cwd.into_path(),
         Protocol::Claude {
             decoder: Decoder::continuing(session),
-            model,
-            effort,
+            settings,
             resume,
         },
     )
@@ -119,16 +138,14 @@ pub fn start_codex(
     cwd: Checked,
     session: &Session,
     resume: Option<SessionId>,
-    model: Option<String>,
     backend: Option<String>,
-    effort: Option<String>,
+    settings: Settings,
 ) -> (Runtime, Receiver<Update>) {
     let cwd = cwd.into_path();
     let launch = CodexLaunch {
         resume,
-        model,
         backend,
-        effort,
+        settings,
         cwd: cwd.clone(),
         next_block: session.next_block_number(),
     };
@@ -239,10 +256,7 @@ fn launch(executable: &Path, cwd: &Path, protocol: &Protocol) -> io::Result<Chil
         // CLI diagnostics can contain credentials. Use structured turn errors and exit status.
         .stderr(Stdio::null());
     let Protocol::Claude {
-        model,
-        effort,
-        resume,
-        ..
+        settings, resume, ..
     } = protocol
     else {
         return process
@@ -251,7 +265,7 @@ fn launch(executable: &Path, cwd: &Path, protocol: &Protocol) -> io::Result<Chil
             .env_remove("CODEX_SESSION_ID")
             .spawn();
     };
-    if let Some(id) = model {
+    if let Some(id) = &settings.model {
         if id.is_empty()
             || id.starts_with('-')
             || id.chars().any(|c| c.is_whitespace() || c.is_control())
@@ -260,7 +274,7 @@ fn launch(executable: &Path, cwd: &Path, protocol: &Protocol) -> io::Result<Chil
         }
         process.args(["--model", id]);
     }
-    if let Some(level) = effort {
+    if let Some(level) = &settings.effort {
         if !CLAUDE_EFFORTS.contains(&level.as_str()) {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
@@ -269,6 +283,13 @@ fn launch(executable: &Path, cwd: &Path, protocol: &Protocol) -> io::Result<Chil
         }
         process.args(["--effort", level]);
     }
+    // Always passed, because the user's own settings can name another mode.
+    let mode = match settings.permissions {
+        Permissions::Manual => "manual",
+        Permissions::Auto => "auto",
+        Permissions::Bypass => "bypassPermissions",
+    };
+    process.args(["--permission-mode", mode]);
     process.args([
         "--print",
         "--safe-mode",

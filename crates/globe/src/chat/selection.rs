@@ -1,4 +1,4 @@
-use super::{Changed, Chat, Model, ModelPicker, Page, Provider, view::button};
+use super::{Changed, Chat, Model, ModelPicker, Page, Picker, Provider, permissions, view::button};
 use crate::{
     effort::{self, Gauge},
     logo,
@@ -8,6 +8,9 @@ use crate::{
 };
 use globe_core::session::ItemContent;
 use gpui::{prelude::*, *};
+
+/// Space between the model and the permissions.
+const GAP: Pixels = px(6.);
 
 impl Chat {
     /// The saved choice, which may leave the model to the provider. See [`Self::model`].
@@ -77,7 +80,7 @@ impl Chat {
         let effort = self.record.effort.clone();
         let picker = cx.new(|cx| ModelPicker::new(model, window, cx).with_effort(effort));
         cx.subscribe_in(&picker, window, |this, source, pick: &Picked, w, cx| {
-            if this.picker.as_ref() != Some(source) {
+            if !matches!(&this.picker, Some(Picker::Model(open)) if open == source) {
                 return;
             }
             match pick {
@@ -102,7 +105,7 @@ impl Chat {
             cx.notify();
         })
         .detach();
-        self.picker = Some(picker);
+        self.picker = Some(Picker::Model(picker));
         self.focus(window, cx);
         cx.notify();
     }
@@ -114,6 +117,7 @@ impl Chat {
     }
 
     /// Names the model and effort the next prompt goes to, and opens the panel that sets them.
+    /// A new thread's permissions are beside it.
     pub(super) fn selector(&self, cx: &mut Context<Self>) -> ContainerQuery {
         let model = self.model(cx);
         let mut title = models::name(&model, cx);
@@ -124,16 +128,24 @@ impl Chat {
             .ok()
             .filter(|gauge| gauge.level.is_some());
         let level = gauge.as_ref().and_then(|gauge| gauge.level.clone());
-        let picker = self.picker.clone();
+        let picker = match &self.picker {
+            Some(Picker::Model(picker)) => Some(picker.clone()),
+            _ => None,
+        };
+        let permissions = self.permissions_button(cx);
         let enabled = self.checkout.preparing.is_none();
         let chat = cx.entity();
-        container_query(move |room, _, cx| {
+        container_query(move |room, window, cx| {
             let label = match &level {
                 Some(level) => format!("{title}, {} effort", effort::name(level)),
                 None => title.clone(),
             };
             // The level's name is the first thing to go. The small slider still shows it.
-            let named = level.filter(|_| room.width >= px(250.));
+            let taken = match &permissions {
+                Some(_) => permissions::SMALL + GAP,
+                None => Pixels::ZERO,
+            };
+            let named = level.filter(|_| room.width - taken >= px(250.));
             let pill = div()
                 .id("choose-model")
                 .debug_selector(|| "choose-model".into())
@@ -192,7 +204,14 @@ impl Chat {
                             chat.update(cx, |chat, cx| chat.open_picker(w, cx));
                         })
                 });
-            div().size_full().flex().child(pill)
+            // The model keeps its room, so the permissions show their icon alone in a narrow pane.
+            let permissions = permissions.map(|button| button(room.width >= px(420.), window));
+            div()
+                .size_full()
+                .flex()
+                .gap(GAP)
+                .child(pill)
+                .children(permissions)
         })
     }
 

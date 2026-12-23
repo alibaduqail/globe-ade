@@ -1,6 +1,7 @@
 use crate::{accounts::Provider, models::Model, saved_file};
 use globe_core::{
     git::Worktree,
+    runtime::Permissions,
     session::{Event, Process, Session, SessionId},
 };
 use serde::{Deserialize, Serialize};
@@ -81,6 +82,9 @@ pub(crate) struct Record {
     /// The effort level chosen for this thread. Without one, the model's own level applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// Set in the composer before the first prompt, and kept from then on.
+    #[serde(default)]
+    pub permissions: Permissions,
     #[serde(default)]
     pub sources: BTreeMap<usize, Source>,
     /// When the file this came from was last written.
@@ -104,6 +108,7 @@ impl Record {
             session: Session::new(),
             model: None,
             effort: None,
+            permissions: Permissions::default(),
             sources: BTreeMap::new(),
             saved: None,
         }

@@ -17,10 +17,41 @@ use futures_lite::future::FutureExt;
 use futures_lite::io::AsyncWriteExt;
 use serde_json::{Value, json};
 
-use super::{CodexLaunch, Incoming, LINE_LIMIT, Reader, STOP_TIMEOUT, Update, emit};
+use super::{CodexLaunch, Incoming, LINE_LIMIT, Permissions, Reader, STOP_TIMEOUT, Update, emit};
 use crate::session::{Command, Event, Outcome, SessionId, SessionInfo};
 use items::Items;
 use requests::Requests;
+
+/// What [`Permissions`] mean to Codex.
+struct Rules {
+    /// The sandbox, as a thread names it.
+    sandbox: &'static str,
+    /// The same sandbox, as a turn sets it and as Codex reports it.
+    policy: Value,
+    approval: &'static str,
+    reviewer: &'static str,
+}
+
+impl Rules {
+    fn new(permissions: Permissions) -> Self {
+        let sandboxed = |reviewer| Self {
+            sandbox: "workspace-write",
+            policy: json!({ "type":"workspaceWrite", "networkAccess":false }),
+            approval: "on-request",
+            reviewer,
+        };
+        match permissions {
+            Permissions::Manual => sandboxed("user"),
+            Permissions::Auto => sandboxed("auto_review"),
+            Permissions::Bypass => Self {
+                sandbox: "danger-full-access",
+                policy: json!({ "type":"dangerFullAccess" }),
+                approval: "never",
+                reviewer: "user",
+            },
+        }
+    }
+}
 
 pub(super) async fn exchange(
     stdin: Async<ChildStdin>,
@@ -37,7 +68,8 @@ pub(super) async fn exchange(
         reader: Reader::new(stdout),
         exited,
     };
-    let thread = server.connect(&launch).await?;
+    let rules = Rules::new(launch.settings.permissions);
+    let thread = server.connect(&launch, &rules).await?;
     let mut items = Items::new(launch.next_block);
     let mut active: Option<Turn> = None;
     let mut serial = 2;
@@ -54,11 +86,11 @@ pub(super) async fn exchange(
                 }
                 let mut params = json!({
                     "threadId": thread.id, "cwd": thread.cwd, "model": thread.model,
-                    "approvalPolicy": "on-request", "approvalsReviewer": "user",
-                    "sandboxPolicy": { "type":"workspaceWrite", "networkAccess":false },
+                    "approvalPolicy": rules.approval, "approvalsReviewer": rules.reviewer,
+                    "sandboxPolicy": rules.policy,
                     "input":[{"type":"text","text":text}]
                 });
-                if let Some(effort) = &launch.effort {
+                if let Some(effort) = &launch.settings.effort {
                     params["effort"] = json!(effort);
                 }
                 server
@@ -194,7 +226,7 @@ struct Server<'a> {
 }
 
 impl Server<'_> {
-    async fn connect(&mut self, launch: &CodexLaunch) -> io::Result<SessionInfo> {
+    async fn connect(&mut self, launch: &CodexLaunch, rules: &Rules) -> io::Result<SessionInfo> {
         self.write(json!({"method":"initialize","id":0,"params":{
             "clientInfo":{"name":"globe","title":"Globe","version":env!("CARGO_PKG_VERSION")}
         }}))
@@ -211,9 +243,9 @@ impl Server<'_> {
             .to_str()
             .ok_or_else(|| Error::other("Codex requires a UTF-8 project path."))?;
         let mut params = json!({
-            "cwd":cwd,"sandbox":"workspace-write","approvalPolicy":"on-request","approvalsReviewer":"user"
+            "cwd":cwd,"sandbox":rules.sandbox,"approvalPolicy":rules.approval,"approvalsReviewer":rules.reviewer
         });
-        if let Some(model) = &launch.model {
+        if let Some(model) = &launch.settings.model {
             params["model"] = json!(model);
         }
         if let Some(provider) = &launch.backend {
@@ -240,6 +272,7 @@ impl Server<'_> {
         let actual_cwd = field(result, "cwd")?;
         if launch.resume.as_ref().is_some_and(|saved| saved != &id)
             || launch
+                .settings
                 .model
                 .as_ref()
                 .is_some_and(|requested| requested != model)
@@ -254,12 +287,12 @@ impl Server<'_> {
                 "Codex opened a different thread, project, model or provider.",
             ));
         }
-        if result["sandbox"]["type"] != "workspaceWrite"
-            || result["approvalPolicy"] != "on-request"
-            || result["approvalsReviewer"] != "user"
+        if result["sandbox"]["type"] != rules.policy["type"]
+            || result["approvalPolicy"] != rules.approval
+            || result["approvalsReviewer"] != rules.reviewer
         {
             return Err(Error::other(
-                "Codex did not apply the workspace sandbox and manual approval settings.",
+                "Codex did not apply the permissions chosen for this thread.",
             ));
         }
         Ok(SessionInfo {

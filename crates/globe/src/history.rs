@@ -154,6 +154,7 @@ impl Record {
             && self.origin.is_none()
             && !self.pinned
             && !self.archived
+            && self.permissions == Permissions::Manual
     }
 
     /// A bare thread that also has no folder of its own, so nothing is lost
@@ -332,6 +333,7 @@ mod tests {
     use super::{History, Record};
     use globe_core::{
         claude::{self, Decoder},
+        runtime::Permissions,
         session::{BlockState, Command, Event, Outcome, Process, Session, Status, TurnState},
     };
     use serde_json::Value;
@@ -340,6 +342,25 @@ mod tests {
         path::Path,
         time::{Duration, SystemTime},
     };
+
+    #[test]
+    fn an_unsent_permission_choice_survives_a_save_and_is_not_vacant() {
+        let root = tempfile::tempdir().unwrap();
+        let history = History::new(root.path().to_owned());
+        let project = Path::new("/a/globe");
+        for permissions in [Permissions::Auto, Permissions::Bypass] {
+            let mut record = Record::new(project.to_owned());
+            record.permissions = permissions;
+            history.save(&record).unwrap();
+        }
+        let records = history.load(project).unwrap();
+        assert_eq!(records.len(), 2);
+        for record in records {
+            assert_ne!(record.permissions, Permissions::Manual);
+            assert!(!record.vacant());
+            assert!(!record.bare());
+        }
+    }
 
     #[test]
     fn threads_are_isolated_by_project_and_sorted_by_last_save() {

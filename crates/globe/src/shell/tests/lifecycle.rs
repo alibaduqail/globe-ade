@@ -179,7 +179,7 @@ fn choosing_a_model_does_not_leave_an_empty_thread_behind(cx: &mut TestAppContex
     // The next new thread starts from the space default again.
     click(w, "new-thread");
     assert!(selected(&shell, w).read_with(w, |chat, _| chat.untouched()));
-    // Permissions work the same way, so a new thread never starts on Bypass by itself.
+    // Choosing permissions keeps the thread, while another new thread starts on Manual.
     click(w, "choose-permissions");
     w.dispatch_action(crate::shell::NewThread);
     assert!(w.debug_bounds("permissions-menu").is_none());
@@ -187,7 +187,7 @@ fn choosing_a_model_does_not_leave_an_empty_thread_behind(cx: &mut TestAppContex
     click(w, "permissions-bypass");
     assert!(!selected(&shell, w).read_with(w, |chat, _| chat.untouched()));
     click(w, "thread-1");
-    assert_eq!(thread_count(&shell, w), 1);
+    assert_eq!(thread_count(&shell, w), 2);
     click(w, "new-thread");
     assert!(selected(&shell, w).read_with(w, |chat, _| chat.untouched()));
 }

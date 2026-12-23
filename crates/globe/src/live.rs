@@ -1,6 +1,6 @@
 mod chunks;
 
-use crate::{accounts::Provider, history::Source};
+use crate::{accounts::Provider, history::Source, logo, models::Catalog};
 use chunks::Chunks;
 use globe_core::session::{
     BlockId, BlockState, Item, ItemContent, Outcome, Session, ToolInput, TurnState,
@@ -29,7 +29,7 @@ struct Section {
     start: usize,
     body: Chunks,
     details: Option<Details>,
-    author: Option<(Provider, SharedString)>,
+    author: Option<Source>,
     // Completing the block and receiving its tool result are separate events.
     version: Option<(BlockState, bool)>,
 }
@@ -160,16 +160,8 @@ impl Live {
             }
             if !turn.items.is_empty() {
                 let author = self.section(&mut next, Key::Author(i));
-                if author.author.is_none()
-                    && let Some(source) = sources.get(&i)
-                {
-                    let provider = source.model.provider;
-                    let label = if source.resolved.is_empty() {
-                        source.model.label()
-                    } else {
-                        format!("{} · {}", provider.name(), source.resolved)
-                    };
-                    author.author = Some((provider, label.into()));
+                if author.author.is_none() {
+                    author.author = sources.get(&i).cloned();
                 }
             }
             for item in &turn.items {
@@ -233,7 +225,7 @@ impl Live {
         cx.notify();
     }
 
-    fn row(&self, index: usize, view: Entity<Self>) -> AnyElement {
+    fn row(&self, index: usize, view: Entity<Self>, cx: &App) -> AnyElement {
         let section_ix = self.sections.partition_point(|s| s.start <= index) - 1;
         let section = &self.sections[section_ix];
         let part = index - section.start;
@@ -261,30 +253,21 @@ impl Live {
                         .child(section.body.parts[part].clone()),
                 ),
             Key::Author(_) => {
-                let (provider, label) = section
-                    .author
-                    .clone()
-                    .unwrap_or((Provider::Claude, "Claude Code".into()));
+                let (provider, label) = match &section.author {
+                    Some(source) => (
+                        source.model.provider,
+                        cx.global::<Catalog>()
+                            .author(&source.model, &source.resolved),
+                    ),
+                    None => (Provider::Claude, Provider::Claude.name().into()),
+                };
                 row.pt(px(20.))
                     .flex_row()
                     .items_center()
                     .gap(px(8.))
                     .text_size(px(14.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(
-                        div()
-                            .text_size(px(20.))
-                            .text_color(rgb(if provider == Provider::Claude {
-                                0xffa678
-                            } else {
-                                0x83d3be
-                            }))
-                            .child(if provider == Provider::Claude {
-                                "✳"
-                            } else {
-                                "◇"
-                            }),
-                    )
+                    .child(logo::mark(provider, px(17.)))
                     .child(div().min_w_0().truncate().child(label))
             }
             Key::Notice(_) => row
@@ -409,7 +392,7 @@ impl Render for Live {
             .overflow_hidden()
             .child(
                 list(self.list.clone(), move |ix, _, cx| {
-                    view.read(cx).row(ix, view.clone())
+                    view.read(cx).row(ix, view.clone(), cx)
                 })
                 .size_full()
                 .pb(px(20.)),

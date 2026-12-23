@@ -388,7 +388,7 @@ impl Shell {
                         .text_size(px(12.))
                         .truncate()
                         .text_color(rgb(0xd0ceda))
-                        .child(project.profile.model.label()),
+                        .child(crate::models::name(&project.profile.model, cx)),
                 )
                 .child(
                     div()

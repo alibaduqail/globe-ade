@@ -8,13 +8,14 @@ use crate::{
     graph::Graph,
     history::Record,
     icon::Icon,
-    models::Model,
+    models::{Catalog, Model},
     spaces::{Intent, Project, Settings, Swipe},
-    theme::{self, Theme},
+    theme::{self, Accent, Theme},
     transcript::{PromptChanged, Transcript, reduce_motion},
 };
 use gpui::{prelude::*, *};
 use settings::Panel;
+pub(crate) use sidebar::SpaceTip;
 use std::{path::PathBuf, sync::Arc, time::Instant};
 use subscriptions::Subscriptions;
 
@@ -224,6 +225,7 @@ impl Shell {
         for project in settings.projects {
             this.insert(project, window, cx);
         }
+        cx.observe_global::<Catalog>(|_, cx| cx.notify()).detach();
         cx.on_release(Self::shutdown).detach();
         cx.on_app_quit(|this, cx| {
             this.shutdown(cx);
@@ -776,6 +778,11 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Every way to change the space or its theme ends in a render, so the colour follows here.
+        let ink = self.spaces[self.active].project.theme.palette().ink;
+        if cx.global::<Accent>().0 != ink {
+            cx.set_global(Accent(ink));
+        }
         let viewport = window.viewport_size();
         let requested = self
             .sidebar_drag_offset

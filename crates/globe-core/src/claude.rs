@@ -3,10 +3,12 @@
 //!
 //! [`parse`] reads one line from stdout, and a [`Decoder`] turns it into
 //! session events. [`encode`] writes a [`Command`] as a line for stdin, and
-//! [`parse_host_line`] reads such a line back.
+//! [`parse_host_line`] reads such a line back. [`list_models`] and
+//! [`model_effort`] ask a process what it offers.
 
 use std::collections::HashMap;
 use std::fmt;
+use std::io::{self, BufRead, Read, Write};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -355,11 +357,186 @@ pub fn parse_host_line(line: &str) -> Option<HostLine> {
             request_id,
             request: HostRequest::Interrupt,
         } => (Command::Interrupt, Some(request_id)),
+        HostWire::ControlRequest { .. } => return None,
     };
     Some(HostLine {
         command,
         interrupt_id,
     })
+}
+
+/// One model Claude Code offers the signed-in account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedModel {
+    /// What `--model` takes. It can be an alias such as `opus`.
+    pub value: String,
+    /// The model `value` runs today, as a turn reports it.
+    pub resolved: String,
+    pub name: String,
+    pub efforts: Vec<String>,
+    /// Claude Code keeps older versions out of its short list.
+    pub older: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelList {
+    pub models: Vec<ListedModel>,
+    /// The model a session runs when it starts without `--model`.
+    pub configured: Option<String>,
+    /// The effort that session runs without `--effort`.
+    pub configured_effort: Option<String>,
+}
+
+/// Asks a process that has not been sent a prompt which models it offers.
+///
+/// The answers also describe the account and its settings. Only the fields of
+/// [`ModelList`] are read from them.
+pub fn list_models(mut stdin: impl Write, mut stdout: impl BufRead) -> io::Result<ModelList> {
+    let offered = query(&mut stdin, &mut stdout, "models", HostRequest::Initialize)?;
+    let settings = query(
+        &mut stdin,
+        &mut stdout,
+        "settings",
+        HostRequest::GetSettings,
+    )?;
+    let applied = settings.applied.unwrap_or_default();
+
+    let mut models: Vec<ListedModel> = offered
+        .models
+        .into_iter()
+        .filter_map(|model| serde_json::from_value::<OfferedModel>(model).ok())
+        .map(|model| ListedModel {
+            resolved: model.resolved_model.unwrap_or_else(|| model.value.clone()),
+            name: versioned(
+                model.display_name.unwrap_or_else(|| model.value.clone()),
+                &model.description,
+            ),
+            value: model.value,
+            efforts: model.supported_effort_levels,
+            older: model.overflow,
+        })
+        .collect();
+    // This row repeats another one under the name "Default".
+    let recommended = models
+        .iter()
+        .position(|model| model.value == "default")
+        .map(|i| models.remove(i).resolved);
+    if models.is_empty() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(ModelList {
+        models,
+        configured: applied.model.or(recommended),
+        configured_effort: applied.effort,
+    })
+}
+
+/// Reads the effort a session of `model` runs without `--effort`.
+///
+/// Moves the process to that model, so use it only on one that lists models.
+/// `None` means the model has no effort setting or the process refused it.
+pub fn model_effort(
+    mut stdin: impl Write,
+    mut stdout: impl BufRead,
+    model: &str,
+) -> io::Result<Option<String>> {
+    let set = HostRequest::SetModel {
+        model: model.to_owned(),
+    };
+    if query(&mut stdin, &mut stdout, "model", set)?.refused {
+        return Ok(None);
+    }
+    let settings = query(&mut stdin, &mut stdout, "effort", HostRequest::GetSettings)?;
+    Ok(settings.applied.and_then(|applied| applied.effort))
+}
+
+/// Sends one request and waits for its answer. Skips anything else.
+fn query(
+    stdin: &mut impl Write,
+    stdout: &mut impl BufRead,
+    id: &str,
+    request: HostRequest,
+) -> io::Result<AnswerFields> {
+    const LONGEST_LINE: u64 = 8 * 1024 * 1024;
+    let line = HostWire::ControlRequest {
+        request_id: id.to_owned(),
+        request,
+    };
+    serde_json::to_writer(&mut *stdin, &line)?;
+    stdin.write_all(b"\n")?;
+    stdin.flush()?;
+    loop {
+        let mut line = String::new();
+        stdout.by_ref().take(LONGEST_LINE).read_line(&mut line)?;
+        if !line.ends_with('\n') {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        if let Ok(Answer { response }) = serde_json::from_str::<Answer>(&line)
+            && response.request_id == id
+        {
+            return Ok(AnswerFields {
+                refused: response.subtype.as_deref() == Some("error"),
+                ..response.response.unwrap_or_default()
+            });
+        }
+    }
+}
+
+/// A signed-out CLI lists "Opus" and gives the version only at the start of
+/// the description, as in "Opus 5.6 · For complex work".
+fn versioned(name: String, description: &str) -> String {
+    let numbered = |text: &str| text.contains(|c: char| c.is_ascii_digit());
+    let lead = description.split(" · ").next().unwrap_or_default();
+    let version = lead.strip_prefix(&name).is_some_and(|rest| {
+        rest.strip_prefix(' ')
+            .is_some_and(|rest| numbered(rest) && !rest.contains(' '))
+    });
+    if version && !numbered(&name) {
+        lead.to_owned()
+    } else {
+        name
+    }
+}
+
+#[derive(Deserialize)]
+struct Answer {
+    response: AnswerTo,
+}
+
+#[derive(Deserialize)]
+struct AnswerTo {
+    request_id: String,
+    subtype: Option<String>,
+    response: Option<AnswerFields>,
+}
+
+#[derive(Default, Deserialize)]
+struct AnswerFields {
+    #[serde(default)]
+    models: Vec<Value>,
+    applied: Option<Applied>,
+    #[serde(skip)]
+    refused: bool,
+}
+
+#[derive(Default, Deserialize)]
+struct Applied {
+    model: Option<String>,
+    effort: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OfferedModel {
+    value: String,
+    resolved_model: Option<String>,
+    display_name: Option<String>,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    supported_effort_levels: Vec<String>,
+    #[serde(default)]
+    overflow: bool,
 }
 
 // What the CLI writes.
@@ -650,4 +827,7 @@ enum Behavior {
 #[serde(tag = "subtype", rename_all = "snake_case")]
 enum HostRequest {
     Interrupt,
+    Initialize,
+    GetSettings,
+    SetModel { model: String },
 }

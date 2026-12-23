@@ -41,6 +41,7 @@ One JSON object per line:
 | `kill-mid-turn.jsonl` | The host sends SIGTERM while a reply is streaming. |
 | `resume-1.jsonl`, `resume-2.jsonl` | Two processes. The second starts with `--resume <session id>` and remembers the first. |
 | `resume-missing.jsonl` | A process started with `--resume` and a session id that does not exist. |
+| `models.jsonl` | The host asks which models the account can use, switches to one and asks what it would run at. It sends no prompt, so no session starts. Recorded on 2026-12-22 from version 2.1.356. |
 
 ## How the CLI was started
 
@@ -50,7 +51,7 @@ claude --print --model haiku --safe-mode --strict-mcp-config \
   --include-partial-messages --verbose
 ```
 
-Scenarios in which the host answers a request add `--permission-prompt-tool stdio`. That flag changes what the session offers. With it, `init` lists 30 tools instead of 25. The extra ones are `AskUserQuestion`, `EnterPlanMode`, `ExitPlanMode`, `SendToProject` and `SendToProjectContext`.
+`models` adds `--no-session-persistence`. Scenarios in which the host answers a request add `--permission-prompt-tool stdio`. That flag changes what the session offers. With it, `init` lists 30 tools instead of 25. The extra ones are `AskUserQuestion`, `EnterPlanMode`, `ExitPlanMode`, `SendToProject` and `SendToProjectContext`.
 
 `--safe-mode` and `--strict-mcp-config` turn off the user's plugins, skills, hooks, and MCP servers. A normal session in a real project will have more tools and may emit messages these files do not contain.
 
@@ -130,6 +131,15 @@ The host writes `{"type": "control_request", "request_id": "<any>", "request": {
 - When the host interrupts instead of answering, `control_cancel_request` arrives before the interrupt's own `control_response`. After it, the host must not answer the withdrawn request.
 - The process stays alive after an interrupt. In `interrupt-then-continue.jsonl` the next prompt works and its `result` has `result_index: 1`.
 
+### Listing models
+
+- The host can write a `control_request` with `subtype: "initialize"` or `"get_settings"` before any prompt. Both were answered within half a second.
+- The `initialize` answer has `models`. Each has `value`, which `--model` takes, `resolvedModel`, `displayName`, `description` and, for most, `supportedEffortLevels`. Older versions have `overflow: true`.
+- The first entry has the value `default`. It is what Claude Code recommends, which is not always what a session runs.
+- `applied.model` in the `get_settings` answer is what a session runs without `--model`. It follows `--model` when that is given, as here, and the `model` in the user's settings otherwise.
+- `applied.effort` is what that session runs without `--effort`. It depends on the model, so the host sends `set_model` with a `value` and asks for the settings again. This changes the process and not the user's settings file. It is `null` for a model without effort levels.
+- Without `--safe-mode`, starting a process this way ran the user's `SessionStart` hooks.
+
 ### A prompt sent during a turn
 
 - A second prompt written while a reply is streaming does not join the open turn. The first reply finishes and gets its `result`. Then the second prompt runs as its own turn, with its own `init` and a `result` with `result_index: 1`.
@@ -174,6 +184,7 @@ These files are committed, so the recorder removes what is personal before writi
 - Every UUID, message id, request id and tool id is renumbered in order of appearance. Equal ids stay equal within a scenario, including across the two resume files.
 - Every timestamp is moved so the scenario starts at 2026-01-01T00:00:00Z. Gaps between timestamps are kept.
 - In `init`, the lists `plugins`, `skills`, `slash_commands` and `terminal_slash_commands` are emptied, and `messaging_socket_path` is replaced.
+- In the answers in `models.jsonl`, only `models`, `applied.model` and `applied.effort` are kept. The originals also hold the account and its settings.
 - In `rate_limit_event`, `rate_limit_info` keeps only `status` and `rateLimitType`.
 - A thinking block's `signature` holds the model's thinking in encrypted form. It is replaced with the word `scrubbed`.
 - In `result`, `credential_expires_at` is replaced with a fixed date.

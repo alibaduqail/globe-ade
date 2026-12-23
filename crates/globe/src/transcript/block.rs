@@ -1,7 +1,7 @@
 use gpui::{prelude::*, *};
 use std::ops::Range;
 
-use crate::flow::Band;
+use crate::{accounts::Provider, flow::Band, logo};
 
 pub struct Block {
     kind: Kind,
@@ -147,12 +147,7 @@ impl Block {
                         .gap(px(8.))
                         .text_size(px(14.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(
-                            div()
-                                .text_size(px(20.))
-                                .text_color(rgb(0xffa678))
-                                .child("✳"),
-                        )
+                        .child(logo::mark(Provider::Claude, px(17.)))
                         .child(author.clone()),
                 )
                 .child(text),

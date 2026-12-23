@@ -391,7 +391,10 @@ impl Shell {
                                             .truncate()
                                             .text_size(px(11.))
                                             .text_color(rgba(0xffffffcd))
-                                            .child(space.project.profile.model.label()),
+                                            .child(crate::models::name(
+                                                &space.project.profile.model,
+                                                cx,
+                                            )),
                                     ),
                             )
                             .child(div().text_color(rgba(0xffffffcd)).child("›"))
@@ -613,7 +616,7 @@ fn label(name: &'static str) -> Div {
         .child(name)
 }
 
-pub(super) struct SpaceTip(pub(super) SharedString);
+pub(crate) struct SpaceTip(pub(crate) SharedString);
 
 impl Render for SpaceTip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {

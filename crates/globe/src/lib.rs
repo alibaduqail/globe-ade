@@ -4,6 +4,7 @@ mod accounts;
 mod archive;
 mod chat;
 mod discovery;
+mod effort;
 mod environment;
 mod example;
 mod explorer;
@@ -16,6 +17,7 @@ mod history;
 mod icon;
 mod index;
 mod live;
+mod logo;
 mod migration;
 mod model_picker;
 mod models;
@@ -35,6 +37,8 @@ use shell::Shell;
 fn initialize(cx: &mut App) {
     gpui_component::init(cx);
     gpui_component::Theme::change(gpui_component::ThemeMode::Dark, None, cx);
+    cx.set_global(theme::Accent::default());
+    models::initialize(cx);
 }
 
 fn root(window: &mut Window, cx: &mut Context<gpui_component::Root>) -> gpui_component::Root {

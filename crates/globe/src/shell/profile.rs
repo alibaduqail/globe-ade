@@ -1,7 +1,8 @@
 use super::{Panel, Project, Shell, Theme, settings::button};
 use crate::{
-    model_picker::{ModelPicker, Picked},
-    models::Model,
+    logo,
+    model_picker::{ModelPicker, Picked, popover},
+    models::{self, Model},
 };
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -150,7 +151,7 @@ impl Shell {
         let Some(editor) = &mut self.profile else {
             return;
         };
-        let picker = cx.new(|cx| ModelPicker::new(editor.model.clone(), None, window, cx));
+        let picker = cx.new(|cx| ModelPicker::new(editor.model.clone(), window, cx));
         cx.subscribe_in(
             &picker,
             window,
@@ -174,15 +175,6 @@ impl Shell {
 
 impl Editor {
     pub(super) fn view(&self, project: &Project, cx: &mut Context<Shell>) -> Div {
-        if let Some(picker) = &self.picker {
-            return div()
-                .debug_selector(|| "profile-picker".into())
-                .w_full()
-                .max_w(px(480.))
-                .h(px(360.))
-                .child(picker.clone());
-        }
-
         let theme = project.theme;
         let name = self.name.read(cx).value();
         let name = match name.trim() {
@@ -299,25 +291,33 @@ impl Editor {
             )
             .child(div().child(caption("Symbol")).child(symbols))
             .child(
-                div().child(caption("Default model for new threads")).child(
-                    button("profile-model", "")
-                        .debug_selector(|| "profile-model".into())
-                        .role(Role::Button)
-                        .aria_label("Choose default model")
-                        .h(px(36.))
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .child(self.model.label()),
-                        )
-                        .child("⌄")
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.choose_default(window, cx)),
-                        ),
-                ),
+                // The open panel covers the caption, except where its corner is round.
+                div()
+                    .child(
+                        caption("Model for new threads")
+                            .when(self.picker.is_some(), |el| el.opacity(0.)),
+                    )
+                    .child(
+                        button("profile-model", "")
+                            .debug_selector(|| "profile-model".into())
+                            .role(Role::Button)
+                            .aria_label("Choose the model for new threads")
+                            .h(px(36.))
+                            .relative()
+                            .children(self.picker.as_ref().map(popover))
+                            .child(logo::mark(self.model.provider, px(15.)).mr(px(8.)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(models::name(&self.model, cx)),
+                            )
+                            .child("⌄")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.choose_default(window, cx)),
+                            ),
+                    ),
             )
             .child(
                 div()

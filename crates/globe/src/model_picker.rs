@@ -1,283 +1,883 @@
-//! The picker emits a choice. Its caller owns the thread or space it applies to.
+//! The panel that sets a model and, for a chat, its effort. It reports each choice as it is made,
+//! and its caller owns the thread or space the choice applies to.
 use crate::{
     accounts::Provider,
-    models::{self, Model, OptionRow},
+    effort::{self, Fade, Gauge},
+    logo,
+    models::{self, Catalog, Entry, Group, Model, State},
+    theme::{Accent, ON_ACCENT},
+    transcript::reduce_motion,
 };
 use gpui::{prelude::*, *};
 use gpui_component::input::{
-    Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, OutdentInline,
+    Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveLeft, MoveRight,
+    MoveUp, OutdentInline,
 };
+
+const LIST: Pixels = px(346.);
+const EFFORT: Pixels = px(238.);
+const TALLEST: Pixels = px(420.);
+/// Room for the globe above and below its middle.
+const SHORTEST: Pixels = px(214.);
+const SEARCH: Pixels = px(40.);
+const ROW: Pixels = px(33.);
+const GAP: Pixels = px(3.);
+const INSET: Pixels = px(6.);
+const CORNER: Pixels = px(16.);
+const GLOBE: Pixels = px(128.);
+/// Space kept between the popover and the window's edge.
+const MARGIN: Pixels = px(8.);
+const MUTED: u32 = 0x928e9f;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Picked {
     Model(Model),
-    Inherit,
-    Cancel,
+    Effort(String),
+    /// Close the panel. Everything picked before this already applies.
+    Done,
 }
 
 impl EventEmitter<Picked> for ModelPicker {}
 
-pub(crate) struct ModelPicker {
-    search: Entity<InputState>,
-    selected: Model,
-    inherited: Option<Model>,
-    catalog: Vec<OptionRow>,
-    rows: Vec<Row>,
-    cursor: Option<usize>,
-    scroll: UniformListScrollHandle,
-    status: &'static str,
-    error: Option<String>,
+#[derive(Clone, Debug)]
+struct Version {
+    model: Model,
+    /// The number alone. `None` when the name does not hold exactly one.
+    number: Option<String>,
+    name: String,
+}
+
+#[derive(Clone, Debug)]
+struct Family {
+    name: String,
+    /// Newest first, and never empty.
+    versions: Vec<Version>,
+    scroll: ScrollHandle,
+}
+
+#[derive(Clone, Debug)]
+enum Kind {
+    Family(Family),
+    /// An id that no provider lists, for one that could still know it.
+    Typed {
+        model: Model,
+        group: String,
+    },
+    Title(String),
+    Note(Option<Provider>, &'static str),
 }
 
 struct Row {
-    title: String,
-    group: String,
-    pick: Picked,
-    selector: String,
+    kind: Kind,
+    /// Whether another provider's rows end just above.
+    divided: bool,
 }
 
-impl Row {
-    fn listed(row: &OptionRow) -> Self {
-        let model = &row.model;
-        let selector = match (model.provider, model.id.as_deref(), &model.backend) {
-            (Provider::Claude, None, None) => "model-claude".into(),
-            (Provider::Codex, None, None) => "model-codex".into(),
-            (Provider::Claude, Some(id @ ("opus" | "sonnet" | "haiku" | "fable")), None) => {
-                format!("model-{id}")
-            }
-            _ => format!("model-option-{model:?}"),
-        };
-        Self {
-            title: row.title.clone(),
-            group: row.group.clone(),
-            pick: Picked::Model(model.clone()),
-            selector,
-        }
-    }
+/// The effort half of the panel.
+struct Dial {
+    chosen: Option<String>,
+    track: Bounds<Pixels>,
+    dragging: bool,
+    fade: Option<Fade>,
+}
 
-    fn custom(source: &OptionRow, id: &str) -> Self {
-        let model = Model {
-            id: Some(id.into()),
-            ..source.model.clone()
-        };
-        let selector = match (model.provider, &model.backend) {
-            (Provider::Claude, _) => "model-custom-claude".into(),
-            (Provider::Codex, None) => "model-custom-codex".into(),
-            (Provider::Codex, Some(key)) => format!("model-custom-codex-{key}"),
-        };
-        Self {
-            title: format!("Use “{id}”"),
-            group: source.group.clone(),
-            pick: Picked::Model(model),
-            selector,
-        }
+pub(crate) struct ModelPicker {
+    search: Entity<InputState>,
+    current: Model,
+    dial: Option<Dial>,
+    rows: Vec<Row>,
+    /// Wide enough for the longest family name, so that the newest versions form a column.
+    names: Pixels,
+    highlight: Option<Model>,
+    /// Whether the arrow keys act on the globe. The search field keeps the keyboard either way.
+    on_globe: bool,
+    scroll: UniformListScrollHandle,
+}
+
+/// Splits "GPT-6.3-Astra" into "GPT Astra" and "6.3". A name has to hold exactly one version.
+fn split(name: &str) -> Option<(String, String)> {
+    let numeric = |word: &str| {
+        word.split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let (numbers, words): (Vec<&str>, Vec<&str>) = name
+        .split([' ', '-'])
+        .filter(|word| !word.is_empty())
+        .partition(|word| numeric(word));
+    match numbers[..] {
+        [number] if !words.is_empty() => Some((words.join(" "), number.into())),
+        _ => None,
     }
+}
+
+fn place(provider: Provider, backend: Option<&str>) -> String {
+    let provider = match provider {
+        Provider::Claude => "claude",
+        Provider::Codex => "codex",
+    };
+    match backend {
+        Some(backend) => format!("{provider}-{backend}"),
+        None => provider.into(),
+    }
+}
+
+fn selector(model: &Model) -> String {
+    let id = model.id.as_deref().unwrap_or_default();
+    match &model.backend {
+        Some(backend) => format!("model-{backend}-{id}"),
+        None => format!("model-{id}"),
+    }
+}
+
+impl Family {
+    fn collect(group: &Group, entries: &[&Entry]) -> Vec<Self> {
+        let mut families: Vec<Self> = Vec::new();
+        for entry in entries {
+            let (name, number) = match split(&entry.name) {
+                Some((name, number)) => (name, Some(number)),
+                None => (entry.name.clone(), None),
+            };
+            let version = Version {
+                model: group.model(&entry.id),
+                number,
+                name: entry.name.clone(),
+            };
+            match families
+                .iter_mut()
+                .find(|f| f.name == name && version.number.is_some())
+            {
+                Some(family) => family.versions.push(version),
+                None => families.push(Self {
+                    name,
+                    versions: vec![version],
+                    scroll: ScrollHandle::new(),
+                }),
+            }
+        }
+        for family in &mut families {
+            family.versions.sort_by_cached_key(|version| {
+                let number = version.number.as_deref().unwrap_or_default();
+                std::cmp::Reverse(
+                    number
+                        .split('.')
+                        .map(|part| part.parse::<u64>().unwrap_or(0))
+                        .collect::<Vec<_>>(),
+                )
+            });
+        }
+        families
+    }
+}
+
+/// Whether every word of a search fits a model. A number has to begin its version, so that
+/// "opus 5" finds 5.6 and 5 but not 4.5.
+fn matches(group: &Group, entry: &Entry, query: &str) -> bool {
+    let version = split(&entry.name).map(|(_, number)| number);
+    let text = format!(
+        "{} {} {} {} {}",
+        group.provider.name(),
+        group.name,
+        entry.name,
+        entry.id,
+        entry.resolved
+    )
+    .to_lowercase();
+    query.split_whitespace().all(|word| match &version {
+        Some(version) if word.bytes().all(|b| b.is_ascii_digit() || b == b'.') => {
+            version.starts_with(word)
+        }
+        _ => text.contains(&word.to_lowercase()),
+    })
+}
+
+/// Names a model by the id its provider lists, because a saved chat can hold the id behind an alias.
+fn canonical(catalog: &Catalog, model: &Model) -> Model {
+    match catalog.listed(model) {
+        Some((group, entry)) => group.model(&entry.id),
+        None => catalog.settle(model),
+    }
+}
+
+fn rows(catalog: &Catalog, current: &Model, query: &str) -> Vec<Row> {
+    let current = canonical(catalog, current);
+    let mut rows: Vec<Row> = Vec::new();
+    let mut known = false;
+    for group in catalog.groups() {
+        let found: Vec<&Entry> = group
+            .entries
+            .iter()
+            .filter(|entry| matches(group, entry, query))
+            .collect();
+        known |= found.iter().any(|entry| {
+            entry.id.eq_ignore_ascii_case(query) || entry.resolved.eq_ignore_ascii_case(query)
+        });
+        let mut families = Family::collect(group, &found);
+        // A typed id is not in the list, but it is what the next prompt goes to.
+        if query.is_empty()
+            && current.provider == group.provider
+            && current.backend == group.backend
+            && catalog.listed(&current).is_none()
+            && let Some(id) = &current.id
+        {
+            families.insert(
+                0,
+                Family {
+                    name: id.clone(),
+                    versions: vec![Version {
+                        model: current.clone(),
+                        number: None,
+                        name: id.clone(),
+                    }],
+                    scroll: ScrollHandle::new(),
+                },
+            );
+        }
+        let mut kinds: Vec<Kind> = families.into_iter().map(Kind::Family).collect();
+        if query.is_empty() && group.entries.is_empty() {
+            let note = match group.state {
+                State::Loading => "Loading models…",
+                State::Ready => "No models listed. Type an ID above.",
+                State::Failed(reason) => reason,
+            };
+            kinds.push(Kind::Note(Some(group.provider), note));
+        }
+        if group.backend.is_some() && !kinds.is_empty() {
+            kinds.insert(0, Kind::Title(group.name.clone()));
+        }
+        let follows = !rows.is_empty();
+        rows.extend(kinds.into_iter().enumerate().map(|(i, kind)| Row {
+            kind,
+            divided: follows && i == 0,
+        }));
+    }
+    // A new model can be typed before its CLI lists it. These rows are never highlighted first.
+    if !query.is_empty() && (rows.is_empty() || (query.contains('-') && !known)) {
+        let follows = !rows.is_empty();
+        let typed = catalog
+            .groups()
+            .iter()
+            .filter(|group| group.model(query).validate().is_ok())
+            .enumerate()
+            .map(|(i, group)| Row {
+                kind: Kind::Typed {
+                    model: group.model(query),
+                    group: group.name.clone(),
+                },
+                divided: follows && i == 0,
+            });
+        rows.extend(typed);
+    }
+    if rows.is_empty() {
+        rows.push(Row {
+            kind: Kind::Note(None, "No models found"),
+            divided: false,
+        });
+    }
+    rows
 }
 
 impl ModelPicker {
-    pub fn new(
-        selected: Model,
-        inherited: Option<Model>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let search = cx
-            .new(|cx| InputState::new(window, cx).placeholder("Search models or enter a model ID"));
+    pub fn new(current: Model, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search or type a model ID"));
         cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
-                this.error = None;
-                this.filter(None, cx);
-                cx.notify();
+                this.on_globe = false;
+                this.arrange(cx);
+                this.start(cx);
             }
         })
         .detach();
-
+        cx.observe_global::<Catalog>(Self::reload).detach();
+        cx.observe_global::<Accent>(|_, cx| cx.notify()).detach();
         let mut picker = Self {
             search,
-            selected,
-            inherited,
-            catalog: models::builtins(),
+            current,
+            dial: None,
             rows: Vec::new(),
-            cursor: None,
+            names: Pixels::ZERO,
+            highlight: None,
+            on_globe: false,
             scroll: UniformListScrollHandle::new(),
-            status: "",
-            error: None,
         };
         picker.arrange(cx);
-        if !cx.background_executor().is_test() {
-            picker.status = "Loading more models…";
-            cx.spawn(async move |this, cx| {
-                let catalog = cx.background_spawn(async { models::catalog() }).await;
-                let _ = this.update(cx, |this, cx| {
-                    this.load(catalog, cx);
-                    cx.notify();
-                });
-            })
-            .detach();
-        }
+        picker.start(cx);
+        models::refresh(cx);
         picker
+    }
+
+    /// Adds the effort globe, starting from the level the chat's user chose, if any.
+    pub fn with_effort(mut self, chosen: Option<String>) -> Self {
+        self.dial = Some(Dial {
+            chosen,
+            track: Bounds::default(),
+            dragging: false,
+            fade: None,
+        });
+        self
     }
 
     pub fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.search.focus_handle(cx)
     }
 
-    fn load(&mut self, catalog: Result<Vec<OptionRow>, String>, cx: &App) {
-        if let Ok(rows) = catalog {
-            self.catalog = rows;
-            self.status = "";
-            self.arrange(cx);
-        } else {
-            self.status = "Offline list · You can enter a model ID";
+    fn browsing(&self, cx: &App) -> bool {
+        self.search.read(cx).value().trim().is_empty()
+    }
+
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        let held = self.highlight.take();
+        self.arrange(cx);
+        self.highlight = held.filter(|model| self.find(model).is_some());
+        if self.highlight.is_none() {
+            self.start(cx);
         }
+        cx.notify();
     }
 
     fn arrange(&mut self, cx: &App) {
-        // Keep a previously typed ID selectable even if discovery is offline.
-        if !self.catalog.iter().any(|row| row.model == self.selected) {
-            let model = self.selected.clone();
-            self.catalog.push(OptionRow {
-                efforts: vec![],
-                is_default: false,
-                title: model.id.clone().unwrap_or_else(|| "Default".into()),
-                group: match &model.backend {
-                    Some(name) => format!("{} · {name}", model.provider.name()),
-                    None => model.provider.name().into(),
-                },
-                model,
-            });
-        }
-        self.catalog.sort_by_key(|row| {
-            if row.model.id.is_none() && row.model.backend.is_none() {
-                0
-            } else if row.model == self.selected {
-                1
-            } else {
-                2
-            }
-        });
-        // Arrival of a provider's models must not change what Enter selects.
-        let cursor = self.cursor.map(|i| self.rows[i].pick.clone());
-        self.filter(cursor, cx);
+        let query = self.search.read(cx).value();
+        self.rows = rows(cx.global::<Catalog>(), &self.current, query.trim());
+        let longest = self
+            .rows
+            .iter()
+            .filter_map(|row| match &row.kind {
+                Kind::Family(family) if family.versions[0].number.is_some() => {
+                    Some(family.name.chars().count())
+                }
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        self.names = px(longest as f32 * 7.6).clamp(px(78.), px(150.));
     }
 
-    fn filter(&mut self, cursor: Option<Picked>, cx: &App) {
-        let input = self.search.read(cx).value();
-        let query = input.trim();
-        let needle = query.to_lowercase();
-        let mut rows = Vec::new();
-        if query.is_empty()
-            && let Some(model) = &self.inherited
-        {
-            rows.push(Row {
-                title: "Use space default".into(),
-                group: model.label(),
-                pick: Picked::Inherit,
-                selector: "model-inherit".into(),
-            });
-        }
+    /// Highlights the current model if it is in the list, or else the first one that matches.
+    fn start(&mut self, cx: &mut Context<Self>) {
+        let current = canonical(cx.global::<Catalog>(), &self.current);
+        let first = self.rows.iter().find_map(|row| match &row.kind {
+            Kind::Family(family) => Some(family.versions[0].model.clone()),
+            _ => None,
+        });
+        self.highlight = Some(current)
+            .filter(|current| self.browsing(cx) && self.find(current).is_some())
+            .or(first);
+        self.reveal(ScrollStrategy::Center);
+        cx.notify();
+    }
 
-        let mut providers: Vec<&OptionRow> = Vec::new();
-        for row in &self.catalog {
-            let model = &row.model;
-            let matches = || {
-                let id = model.id.as_deref().unwrap_or_default();
-                let backend = model.backend.as_deref().unwrap_or_default();
-                let text = format!("{} {} {id} {backend}", row.group, row.title).to_lowercase();
-                needle.split_whitespace().all(|part| text.contains(part))
-            };
-            if query.is_empty() || matches() {
-                rows.push(Row::listed(row));
-            }
-            if !query.is_empty()
-                && !providers
+    fn reveal(&self, strategy: ScrollStrategy) {
+        let Some((row, version)) = self.highlight.as_ref().and_then(|model| self.find(model))
+        else {
+            self.scroll.scroll_to_item(0, strategy);
+            return;
+        };
+        self.scroll.scroll_to_item(row, strategy);
+        if let Kind::Family(family) = &self.rows[row].kind {
+            family.scroll.scroll_to_item(version);
+        }
+    }
+
+    /// Where a model is, as its row and its place among that row's versions.
+    fn find(&self, model: &Model) -> Option<(usize, usize)> {
+        self.rows
+            .iter()
+            .enumerate()
+            .find_map(|(i, row)| match &row.kind {
+                Kind::Family(family) => {
+                    let version = family.versions.iter().position(|v| v.model == *model)?;
+                    Some((i, version))
+                }
+                Kind::Typed { model: typed, .. } => (typed == model).then_some((i, 0)),
+                Kind::Title(_) | Kind::Note(..) => None,
+            })
+    }
+
+    /// What a row stands for when it is reached as a whole: its current version, or else its newest.
+    fn stop(&self, row: &Row, current: &Model) -> Option<Model> {
+        match &row.kind {
+            Kind::Family(family) => Some(
+                family
+                    .versions
                     .iter()
-                    .any(|other| model.same_provider(&other.model))
-            {
-                providers.push(row);
-            }
+                    .find(|version| version.model == *current)
+                    .unwrap_or(&family.versions[0])
+                    .model
+                    .clone(),
+            ),
+            Kind::Typed { model, .. } => Some(model.clone()),
+            Kind::Title(_) | Kind::Note(..) => None,
         }
-
-        // Only an actual match starts highlighted. A new ID needs an explicit provider.
-        let first = (!rows.is_empty()).then_some(0);
-        for source in providers {
-            let custom = Row::custom(source, query);
-            if !rows.iter().any(|row| row.pick == custom.pick) {
-                rows.push(custom);
-            }
-        }
-        let preferred = cursor.unwrap_or_else(|| Picked::Model(self.selected.clone()));
-        self.cursor = rows.iter().position(|row| row.pick == preferred).or(first);
-        self.rows = rows;
-        self.scroll
-            .scroll_to_item(self.cursor.unwrap_or(0), ScrollStrategy::Nearest);
     }
 
     fn step(&mut self, forward: bool, cx: &mut Context<Self>) {
         cx.stop_propagation();
-        let count = self.rows.len();
-        if count == 0 {
+        if self.on_globe {
+            self.turn(!forward, cx);
             return;
         }
-        let index = if forward {
-            self.cursor.map_or(0, |i| (i + 1) % count)
-        } else {
-            self.cursor.unwrap_or(0).checked_sub(1).unwrap_or(count - 1)
+        let current = canonical(cx.global::<Catalog>(), &self.current);
+        let stops: Vec<Model> = self
+            .rows
+            .iter()
+            .filter_map(|row| self.stop(row, &current))
+            .collect();
+        if stops.is_empty() {
+            return;
+        }
+        let row = |model: &Model| self.find(model).map(|(row, _)| row);
+        let held = self.highlight.as_ref().and_then(row);
+        let at = stops.iter().position(|stop| row(stop) == held);
+        let next = match (at, forward) {
+            (None, true) => 0,
+            (None, false) => stops.len() - 1,
+            (Some(at), true) => (at + 1) % stops.len(),
+            (Some(at), false) => (at + stops.len() - 1) % stops.len(),
         };
-        self.cursor = Some(index);
-        self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
+        self.highlight = Some(stops[next].clone());
+        self.reveal(ScrollStrategy::Nearest);
         cx.notify();
     }
 
-    fn choose(&mut self, pick: Picked, cx: &mut Context<Self>) {
-        cx.stop_propagation();
-        if let Picked::Model(model) = &pick
-            && let Err(error) = model.validate()
-        {
-            self.error = Some(error);
-            cx.notify();
+    /// Moves along a family's versions. The keys still move the caret in a search.
+    fn step_version(&mut self, older: bool, cx: &mut Context<Self>) {
+        if self.on_globe || !self.browsing(cx) {
             return;
         }
-        cx.emit(pick);
+        cx.stop_propagation();
+        let Some((row, version)) = self.highlight.as_ref().and_then(|model| self.find(model))
+        else {
+            return;
+        };
+        if let Kind::Family(family) = &self.rows[row].kind {
+            let next = if older {
+                version + 1
+            } else {
+                version.saturating_sub(1)
+            };
+            if let Some(version) = family.versions.get(next) {
+                self.highlight = Some(version.model.clone());
+                self.reveal(ScrollStrategy::Nearest);
+                cx.notify();
+            }
+        }
     }
 
-    fn item(&self, i: usize, picker: Entity<Self>) -> Stateful<Div> {
+    fn switch_side(&mut self, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        self.on_globe = !self.on_globe && matches!(self.gauge(cx), Some(Ok(_)));
+        cx.notify();
+    }
+
+    fn point_at(&mut self, model: &Model, cx: &mut Context<Self>) {
+        if self.highlight.as_ref() != Some(model) || self.on_globe {
+            self.highlight = Some(model.clone());
+            self.on_globe = false;
+            cx.notify();
+        }
+    }
+
+    fn gauge(&self, cx: &App) -> Option<Result<Gauge, String>> {
+        let dial = self.dial.as_ref()?;
+        Some(Gauge::read(&self.current, dial.chosen.as_deref(), cx))
+    }
+
+    fn bands(&self, cx: &App) -> Option<(usize, usize)> {
+        let gauge = self.gauge(cx)?.ok()?;
+        Some((gauge.levels.len(), gauge.lit()))
+    }
+
+    /// Makes a change that can move the globe, and fades from the bands that were lit before it.
+    fn change(&mut self, change: impl FnOnce(&mut Self), cx: &mut Context<Self>) {
+        let before = self.bands(cx);
+        change(self);
+        let after = self.bands(cx);
+        let still = reduce_motion(cx);
+        if let Some(dial) = &mut self.dial {
+            let from = match (before, after) {
+                (Some((was, from)), Some((count, _))) if was == count && from > 0 && !still => from,
+                (_, Some((_, lit))) => lit,
+                _ => 0,
+            };
+            let number = dial.fade.map_or(1, |fade| fade.number + 1);
+            dial.fade = Some(Fade { from, number });
+        }
+        cx.notify();
+    }
+
+    fn pick(&mut self, model: Model, cx: &mut Context<Self>) {
+        self.change(
+            |this| {
+                this.current = model.clone();
+                this.highlight = Some(model.clone());
+            },
+            cx,
+        );
+        self.reveal(ScrollStrategy::Nearest);
+        cx.emit(Picked::Model(model));
+    }
+
+    fn set_level(&mut self, level: &str, cx: &mut Context<Self>) {
+        let Some(Ok(gauge)) = self.gauge(cx) else {
+            return;
+        };
+        if gauge.level.as_deref() == Some(level) {
+            return;
+        }
+        self.change(
+            |this| {
+                if let Some(dial) = &mut this.dial {
+                    dial.chosen = Some(level.into());
+                }
+            },
+            cx,
+        );
+        cx.emit(Picked::Effort(level.into()));
+    }
+
+    fn turn(&mut self, up: bool, cx: &mut Context<Self>) {
+        let Some(Ok(gauge)) = self.gauge(cx) else {
+            return;
+        };
+        let lit = gauge.lit();
+        let next = if up { lit + 1 } else { lit.saturating_sub(1) };
+        if let Some(level) = gauge.levels.get(next.clamp(1, gauge.levels.len()) - 1) {
+            self.set_level(level, cx);
+        }
+    }
+
+    /// Follows the pointer up and down the globe, over its bands and the names beside them.
+    fn drag_to(&mut self, y: Pixels, cx: &mut Context<Self>) {
+        let (Some(dial), Some(Ok(gauge))) = (&self.dial, self.gauge(cx)) else {
+            return;
+        };
+        let (top, height) = effort::disc(GLOBE);
+        let depth = (y - dial.track.top() - top) / height;
+        let count = gauge.levels.len();
+        let from_top = (depth * count as f32).floor().clamp(0., count as f32 - 1.) as usize;
+        self.set_level(&gauge.levels[count - 1 - from_top], cx);
+    }
+
+    /// Tall enough for the whole list, whatever the search has filtered out of it.
+    fn size(&self, cx: &App) -> Size<Pixels> {
+        let count = rows(cx.global::<Catalog>(), &self.current, "").len();
+        let list = SEARCH + INSET * 2. + (ROW + GAP) * count as f32;
+        let (width, least) = match self.dial {
+            Some(_) => (LIST + EFFORT, SHORTEST),
+            None => (LIST, Pixels::ZERO),
+        };
+        size(width, list.clamp(least, TALLEST))
+    }
+
+    fn row(&self, i: usize, picker: &Entity<Self>, cx: &App) -> AnyElement {
         let row = &self.rows[i];
-        let current = matches!(&row.pick, Picked::Model(m) if m == &self.selected);
-        let pick = row.pick.clone();
-        div()
-            .id(row.selector.clone())
-            .debug_selector(|| row.selector.clone())
-            .role(Role::ListBoxOption)
-            .aria_label(format!("{} · {}", row.title, row.group))
-            .aria_selected(current)
+        let line = div()
+            .relative()
             .w_full()
-            .h(px(32.))
+            .h(ROW)
             .flex()
             .items_center()
-            .gap(px(6.))
+            .gap(px(9.))
             .px(px(9.))
-            .rounded(px(7.))
+            .rounded(px(9.));
+        let line = match &row.kind {
+            Kind::Family(family) => self.family(family, line, picker, cx),
+            Kind::Typed { model, group } => {
+                let label = format!(
+                    "Use “{}” with {group}",
+                    model.id.as_deref().unwrap_or_default()
+                );
+                let place = place(model.provider, model.backend.as_deref());
+                let on = self.highlight.as_ref() == Some(model);
+                self.press(line.id(format!("typed {model:?}")), model, picker)
+                    .debug_selector(move || format!("model-typed-{place}"))
+                    .aria_label(label.clone())
+                    .when(on, |el| el.bg(rgba(0xffffff12)))
+                    .child(logo::mark(model.provider, px(16.)))
+                    .child(div().min_w_0().truncate().child(label))
+                    .into_any_element()
+            }
+            Kind::Title(name) => line
+                .items_end()
+                .pb(px(6.))
+                .text_size(px(12.))
+                .text_color(rgb(MUTED))
+                .child(name.clone())
+                .into_any_element(),
+            Kind::Note(provider, text) => line
+                .debug_selector(|| "model-note".into())
+                .text_color(rgb(MUTED))
+                .children(provider.map(|provider| logo::mark(provider, px(16.))))
+                .child(div().min_w_0().truncate().child(*text))
+                .into_any_element(),
+        };
+        div()
+            .relative()
+            .w_full()
+            .h(ROW + GAP)
+            .pt(GAP)
+            .when(row.divided, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(1.))
+                        .left(px(9.))
+                        .right(px(9.))
+                        .h(px(1.))
+                        .bg(rgba(0xffffff14)),
+                )
+            })
+            .child(line)
+            .into_any_element()
+    }
+
+    /// Makes an element choose `model`. Its id has to name the model as well, so that a list that
+    /// reloads between press and release cannot turn the click into a different choice.
+    fn press(&self, el: Stateful<Div>, model: &Model, picker: &Entity<Self>) -> Stateful<Div> {
+        let (hovered, pressed) = (picker.clone(), picker.clone());
+        let (hover, press) = (model.clone(), model.clone());
+        el.role(Role::ListBoxOption)
             .cursor_pointer()
-            .when(self.cursor == Some(i), |el| el.bg(rgb(0x443c5d)))
-            .hover(|el| el.bg(rgb(0x51476f)))
-            .child(
-                div()
-                    .w(px(13.))
-                    .flex_shrink_0()
-                    .text_color(rgb(0xcebbff))
-                    .child(if current { "✓" } else { "" }),
+            .on_mouse_move(move |_, _, cx| {
+                cx.stop_propagation();
+                hovered.update(cx, |this, cx| this.point_at(&hover, cx));
+            })
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                pressed.update(cx, |this, cx| this.pick(press.clone(), cx));
+            })
+    }
+
+    fn family(&self, family: &Family, line: Div, picker: &Entity<Self>, cx: &App) -> AnyElement {
+        let newest = &family.versions[0];
+        let provider = newest.model.provider;
+        let current = canonical(cx.global::<Catalog>(), &self.current);
+        let accent = cx.global::<Accent>().0;
+        let held = |version: &Version| self.highlight.as_ref() == Some(&version.model);
+        let row_held = family.versions.iter().any(held);
+        let chip = |el: Stateful<Div>, version: &Version| {
+            let is_current = version.model == current;
+            let selector = selector(&version.model);
+            el.debug_selector(move || selector)
+                .aria_label(format!("{}, {}", version.name, provider.name()))
+                .aria_selected(is_current)
+                .h(px(21.))
+                .px(px(6.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(7.))
+                .when(held(version) && !is_current, |el| {
+                    el.bg(rgba(0xffffff1f)).text_color(rgb(0xf0edf7))
+                })
+                .when(is_current, |el| {
+                    el.bg(accent)
+                        .text_color(rgb(ON_ACCENT))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(
+                            div()
+                                .debug_selector(|| "model-current".into())
+                                .absolute()
+                                .size_full(),
+                        )
+                })
+        };
+        let line = self
+            .press(
+                line.id(format!("row {:?}", newest.model)),
+                &newest.model,
+                picker,
             )
-            .child(div().flex_1().min_w_0().truncate().child(row.title.clone()))
-            .child(
-                div()
-                    .max_w(relative(0.46))
-                    .truncate()
-                    .text_size(px(12.))
-                    .text_color(rgb(0xc3bed3))
-                    .child(row.group.clone()),
+            .when(row_held, |el| el.bg(rgba(0xffffff0e)))
+            .child(logo::mark(provider, px(16.)));
+        if newest.number.is_none() {
+            // The name is the only thing to mark, so it stands in for the version.
+            return line
+                .child(
+                    chip(
+                        div().id(format!("name {:?}", newest.model)).relative(),
+                        newest,
+                    )
+                    .ml(px(-6.))
+                    .min_w_0()
+                    .child(div().min_w_0().truncate().child(family.name.clone())),
+                )
+                .into_any_element();
+        }
+        let versions = family.versions.iter().enumerate().map(|(i, version)| {
+            let el = div()
+                .id(format!("{:?}", version.model))
+                .relative()
+                .flex_shrink_0()
+                // Wide enough for a bold number, so choosing one does not push the others along.
+                .min_w(px(33.))
+                .text_size(px(12.5))
+                .text_color(rgb(if i == 0 { 0xdcd8e7 } else { MUTED }));
+            chip(self.press(el, &version.model, picker), version).children(version.number.clone())
+        });
+        line.child(
+            div()
+                .w(self.names)
+                .flex_shrink_0()
+                .truncate()
+                .child(family.name.clone()),
+        )
+        .child(
+            div()
+                .id(format!("versions {:?}", newest.model))
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .gap(px(1.))
+                .overflow_x_scroll()
+                .restrict_scroll_to_axis()
+                .track_scroll(&family.scroll)
+                .children(versions),
+        )
+        .into_any_element()
+    }
+
+    fn effort(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let dial = self.dial.as_ref()?;
+        let column = div()
+            .debug_selector(|| "effort".into())
+            .w(EFFORT)
+            .h_full()
+            .flex_shrink_0()
+            .relative()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgb(0x1f1f25))
+            // Clipping is square, so the column rounds its own corners inside the border.
+            .rounded_r(CORNER - px(1.))
+            .border_l_1()
+            .border_color(rgba(0xffffff14));
+        let gauge = match self.gauge(cx)? {
+            Ok(gauge) => gauge,
+            Err(reason) => {
+                return Some(
+                    column.px(px(24.)).child(
+                        div()
+                            .debug_selector(|| "effort-none".into())
+                            .text_center()
+                            .text_size(px(12.5))
+                            .text_color(rgb(MUTED))
+                            .child(reason),
+                    ),
+                );
+            }
+        };
+        let accent = cx.global::<Accent>().0;
+        let (count, lit) = (gauge.levels.len(), gauge.lit());
+        let value = gauge.level.as_deref().map(effort::name).unwrap_or_default();
+        let (_, height) = effort::disc(GLOBE);
+        let names = gauge.levels.iter().rev().map(|level| {
+            let on = Some(level) == gauge.level.as_ref();
+            let selector = format!("effort-{level}");
+            div()
+                .debug_selector(move || selector)
+                .h(height / count as f32)
+                .flex()
+                .items_center()
+                .whitespace_nowrap()
+                .text_size(px(12.5))
+                .text_color(rgb(MUTED))
+                .when(on, |el| {
+                    el.text_color(accent).font_weight(FontWeight::SEMIBOLD)
+                })
+                .child(effort::name(level))
+        });
+        let motion = cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+            if e.dragging() && this.dial.as_ref().is_some_and(|dial| dial.dragging) {
+                this.drag_to(e.position.y, cx);
+            }
+        });
+        let release = cx.listener(|this, _: &MouseUpEvent, _, _| {
+            if let Some(dial) = &mut this.dial {
+                dial.dragging = false;
+            }
+        });
+        let nudge = |up| {
+            let picker = cx.weak_entity();
+            move |_: Option<&accesskit::ActionData>, _: &mut Window, cx: &mut App| {
+                let _ = picker.update(cx, |this, cx| this.turn(up, cx));
+            }
+        };
+        let slider = div()
+            .id("effort-globe")
+            .debug_selector(|| "effort-globe".into())
+            .role(Role::Slider)
+            .aria_label("Effort")
+            .aria_value(value)
+            .aria_min_numeric_value(1.)
+            .aria_max_numeric_value(count as f64)
+            .aria_numeric_value_step(1.)
+            .aria_numeric_value(lit as f64)
+            .on_a11y_action(AccessibleAction::Increment, nudge(true))
+            .on_a11y_action(AccessibleAction::Decrement, nudge(false))
+            .relative()
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .cursor(CursorStyle::PointingHand)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                    if let Some(dial) = &mut this.dial {
+                        dial.dragging = true;
+                    }
+                    this.on_globe = true;
+                    this.drag_to(e.position.y, cx);
+                    cx.notify();
+                }),
             )
-            .on_click(move |_, _, cx| picker.update(cx, |this, cx| this.choose(pick.clone(), cx)))
+            .child(
+                canvas(
+                    cx.processor(|this, bounds, _, _| {
+                        if let Some(dial) = &mut this.dial {
+                            dial.track = bounds;
+                        }
+                    }),
+                    move |_, _, window, _| {
+                        window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Capture {
+                                motion(e, window, cx);
+                            }
+                        });
+                        window.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Capture && e.button == MouseButton::Left {
+                                release(e, window, cx);
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(effort::globe(&gauge, GLOBE, dial.fade, cx))
+            .child(div().w(px(76.)).h(height).flex().flex_col().children(names));
+        Some(
+            column
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(12.))
+                        .left(px(14.))
+                        .text_size(px(12.))
+                        .text_color(rgb(if self.on_globe { 0xdcd8e7 } else { MUTED }))
+                        .child("Effort"),
+                )
+                .child(
+                    // The arrow keys act on whichever side is lifted.
+                    div()
+                        .px(px(5.))
+                        .py(px(8.))
+                        .rounded(px(12.))
+                        .when(self.on_globe, |el| el.bg(rgba(0xffffff0a)))
+                        .child(slider),
+                ),
+        )
     }
 }
 
@@ -286,16 +886,12 @@ impl Render for ModelPicker {
         let picker = cx.entity();
         let rows = uniform_list("model-options", self.rows.len(), move |range, _, cx| {
             let this = picker.read(cx);
-            range.map(|i| this.item(i, picker.clone())).collect()
+            range.map(|i| this.row(i, &picker, cx)).collect()
         })
         .track_scroll(&self.scroll)
+        .px(INSET)
+        .pb(INSET * 2.)
         .size_full();
-        let hint = match &self.error {
-            Some(error) => error.as_str(),
-            None if self.cursor.is_none() => "Choose a provider for this model ID",
-            None if !self.status.is_empty() => self.status,
-            None => "↑ ↓  Navigate     ↵  Select     Esc  Cancel",
-        };
         div()
             .id("model-picker")
             .debug_selector(|| "model-picker".into())
@@ -303,26 +899,34 @@ impl Render for ModelPicker {
             .size_full()
             .overflow_hidden()
             .flex()
-            .flex_col()
-            .gap(px(7.))
-            .p(px(10.))
-            .rounded(px(14.))
+            .rounded(CORNER)
             .border_1()
-            .border_color(rgba(0xffffff23))
-            .bg(rgb(0x24242d))
+            .border_color(rgba(0xffffff1f))
+            .bg(rgb(0x232329))
             .shadow_lg()
-            .text_color(rgb(0xf4f0fd))
-            .text_size(px(13.))
+            .text_color(rgb(0xf0edf7))
+            .text_size(px(13.5))
+            .line_height(px(18.))
+            .font_weight(FontWeight::NORMAL)
             .capture_action(cx.listener(|this, _: &MoveDown, _, cx| this.step(true, cx)))
             .capture_action(cx.listener(|this, _: &MoveUp, _, cx| this.step(false, cx)))
-            .capture_action(cx.listener(|this, _: &IndentInline, _, cx| this.step(true, cx)))
-            .capture_action(cx.listener(|this, _: &OutdentInline, _, cx| this.step(false, cx)))
-            .capture_action(cx.listener(|this, _: &Escape, _, cx| this.choose(Picked::Cancel, cx)))
+            .capture_action(cx.listener(|this, _: &MoveRight, _, cx| this.step_version(true, cx)))
+            .capture_action(cx.listener(|this, _: &MoveLeft, _, cx| this.step_version(false, cx)))
+            .capture_action(cx.listener(|this, _: &IndentInline, _, cx| this.switch_side(cx)))
+            .capture_action(cx.listener(|this, _: &OutdentInline, _, cx| this.switch_side(cx)))
+            .capture_action(cx.listener(|_, _: &Escape, _, cx| {
+                cx.stop_propagation();
+                cx.emit(Picked::Done);
+            }))
             .capture_action(cx.listener(|this, _: &Enter, _, cx| {
                 cx.stop_propagation();
-                if let Some(i) = this.cursor {
-                    this.choose(this.rows[i].pick.clone(), cx);
+                if !this.on_globe {
+                    let Some(model) = this.highlight.clone() else {
+                        return;
+                    };
+                    this.pick(model, cx);
                 }
+                cx.emit(Picked::Done);
             }))
             .on_key_down(|e: &KeyDownEvent, _, cx| {
                 if matches!(e.keystroke.key.as_str(), "enter" | "escape") {
@@ -332,59 +936,89 @@ impl Render for ModelPicker {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
                     .flex()
-                    .items_center()
-                    .gap(px(8.))
+                    .flex_col()
                     .child(
                         div()
                             .debug_selector(|| "model-search".into())
-                            .flex_1()
-                            .min_w_0()
+                            .h(SEARCH)
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .pl(px(15.))
                             .child(
-                                Input::new(&self.search)
-                                    .cleanable(true)
-                                    .aria_label("Search models or enter a model ID"),
+                                svg()
+                                    .data(include_bytes!("../../../assets/search.svg"))
+                                    .size(px(15.))
+                                    .flex_shrink_0()
+                                    .text_color(rgb(MUTED)),
+                            )
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(&self.search)
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .cleanable(true)
+                                        .aria_label("Search or type a model ID"),
+                                ),
                             ),
                     )
                     .child(
                         div()
-                            .id("model-cancel")
-                            .debug_selector(|| "model-cancel".into())
-                            .role(Role::Button)
-                            .aria_label("Cancel model selection")
-                            .cursor_pointer()
-                            .rounded(px(6.))
-                            .p(px(6.))
-                            .hover(|el| el.bg(rgba(0xffffff16)))
-                            .child("Cancel")
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.choose(Picked::Cancel, cx)),
-                            ),
+                            .id("model-results")
+                            .role(Role::ListBox)
+                            .aria_label("Models")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .child(rows),
                     ),
             )
-            .child(
-                div()
-                    .id("model-results")
-                    .role(Role::ListBox)
-                    .aria_label("Models")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .child(rows),
-            )
-            .child(
-                div()
-                    .px(px(5.))
-                    .truncate()
-                    .text_size(px(12.))
-                    .text_color(rgb(0xbab5ca))
-                    .when(self.error.is_some(), |el| {
-                        el.debug_selector(|| "model-error".into())
-                            .text_color(rgb(0xffafa8))
-                    })
-                    .child(hint.to_string()),
-            )
+            .children(self.effort(cx))
     }
+}
+
+/// Opens `picker` above the element this is added to, which must be `relative`.
+///
+/// It slides to stay inside the window, over its button if the window is too short.
+pub(crate) fn popover(picker: &Entity<ModelPicker>) -> impl IntoElement {
+    let picker = picker.clone();
+    canvas(
+        move |button, window, cx| {
+            let room = window.viewport_size();
+            let size = picker.read(cx).size(cx);
+            let width = size.width.min(room.width - MARGIN * 2.);
+            let height = size.height.min(room.height - MARGIN * 2.);
+            let left = button.left().min(room.width - width - MARGIN).max(MARGIN);
+            let top = (button.top() - px(8.) - height).max(MARGIN);
+            let dismissed = picker.clone();
+            let mut layer = div()
+                .id("dismiss-picker")
+                .w(room.width)
+                .h(room.height)
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| dismissed.update(cx, |_, cx| cx.emit(Picked::Done)))
+                .child(
+                    div()
+                        .absolute()
+                        .left(left)
+                        .top(top)
+                        .w(width)
+                        .h(height)
+                        .child(picker),
+                )
+                .into_any_element();
+            layer.layout_as_root(room.map(AvailableSpace::Definite), window, cx);
+            window.defer_draw(layer, Point::default(), 1, None);
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
 }
 
 #[cfg(test)]

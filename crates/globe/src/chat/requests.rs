@@ -79,7 +79,7 @@ impl Chat {
                 content = content
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(format!(
                         "Allow {} to use {tool}?",
-                        self.active_model().provider.name()
+                        self.active_provider().name()
                     )))
                     .when_some(description.clone(), |s, d| s.child(d))
                     .child(

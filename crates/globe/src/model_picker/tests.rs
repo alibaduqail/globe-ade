@@ -1,18 +1,19 @@
-use super::{ModelPicker, Picked};
+use super::{ModelPicker, Picked, split};
 use crate::{
     accounts::Provider,
-    models::{self, Model, OptionRow},
+    models::{Catalog, Model},
 };
 use gpui::{
     AppContext, Context, Entity, InteractiveElement, IntoElement, KeyDownEvent, Modifiers,
-    ParentElement, Render, Styled, TestAppContext, VisualTestContext, Window, div, px, size,
+    MouseButton, ParentElement, Render, Styled, TestAppContext, VisualTestContext, Window, div,
+    point, px, size,
 };
 use gpui_component::{
     Root,
     input::{Enter, Escape},
 };
 
-struct Host(Entity<ModelPicker>);
+struct Host(Option<Entity<ModelPicker>>);
 
 impl Render for Host {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -23,31 +24,41 @@ impl Render for Host {
             .on_key_down(|e: &KeyDownEvent, _, _| {
                 assert!(!matches!(e.keystroke.key.as_str(), "enter" | "escape"))
             })
-            .child(self.0.clone())
+            .children(self.0.clone())
     }
 }
 
-fn open(
-    cx: &mut TestAppContext,
-    inherited: Option<Model>,
-) -> (Entity<ModelPicker>, &mut VisualTestContext) {
-    cx.update(crate::initialize);
-    let (root, cx) = cx.add_window_view(move |window, cx| {
-        let picker = cx.new(|cx| ModelPicker::new(Model::default(), inherited, window, cx));
-        picker.read(cx).focus_handle(cx).focus(window, cx);
-        let host = cx.new(|_| Host(picker));
+fn open(cx: &mut TestAppContext, current: Model) -> (Entity<ModelPicker>, &mut VisualTestContext) {
+    show(cx, current, None)
+}
+
+/// `effort` adds the globe, starting from the level that was chosen before.
+fn show<'a>(
+    cx: &'a mut TestAppContext,
+    current: Model,
+    effort: Option<Option<&str>>,
+) -> (Entity<ModelPicker>, &'a mut VisualTestContext) {
+    let (root, cx) = cx.add_window_view(|window, cx| {
+        let host = cx.new(|_| Host(None));
         Root::new(host, window, cx)
     });
-    let picker = root.read_with(cx, |root, cx| {
-        root.view()
-            .clone()
-            .downcast::<Host>()
-            .unwrap()
-            .read(cx)
-            .0
-            .clone()
+    cx.simulate_resize(size(px(600.), px(400.)));
+    let picker = cx.update(|window, cx| {
+        let picker = cx.new(|cx| {
+            let picker = ModelPicker::new(current, window, cx);
+            match effort {
+                Some(chosen) => picker.with_effort(chosen.map(String::from)),
+                None => picker,
+            }
+        });
+        picker.read(cx).focus_handle(cx).focus(window, cx);
+        let host = root.read(cx).view().clone().downcast::<Host>().unwrap();
+        host.update(cx, |host, cx| {
+            host.0 = Some(picker.clone());
+            cx.notify();
+        });
+        picker
     });
-    cx.simulate_resize(size(px(355.), px(270.)));
     cx.run_until_parked();
     (picker, cx)
 }
@@ -64,150 +75,357 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
     cx.simulate_click(bounds.center(), Modifiers::default());
 }
 
-fn codex() -> Model {
+fn model(provider: Provider, id: &str) -> Model {
     Model {
-        provider: Provider::Codex,
-        ..Model::default()
+        provider,
+        id: Some(id.into()),
+        backend: None,
+    }
+}
+
+fn claude(id: &str) -> Picked {
+    Picked::Model(model(Provider::Claude, id))
+}
+
+fn codex(id: &str) -> Picked {
+    Picked::Model(model(Provider::Codex, id))
+}
+
+fn level(name: &str) -> Picked {
+    Picked::Effort(name.into())
+}
+
+#[test]
+fn a_name_splits_into_a_family_and_exactly_one_version() {
+    for (name, family, version) in [
+        ("Opus 5.6", "Opus", "5.6"),
+        ("GPT-6.3-Astra", "GPT Astra", "6.3"),
+        ("GPT-6.1 Terra", "GPT Terra", "6.1"),
+        ("Sonnet 5", "Sonnet", "5"),
+        ("Llama 3.1 70B", "Llama 70B", "3.1"),
+    ] {
+        assert_eq!(split(name), Some((family.into(), version.into())), "{name}");
+    }
+    for name in [
+        "o3",
+        "qwen3-coder:30b",
+        "Mix 2 of 3",
+        "4.5",
+        "Local",
+        "v1. beta",
+        "",
+    ] {
+        assert_eq!(split(name), None, "{name}");
     }
 }
 
 #[gpui::test]
-fn composer_can_switch_providers_or_return_to_the_space_default(cx: &mut TestAppContext) {
-    let (picker, cx) = open(cx, Some(codex()));
-    assert_eq!(
-        cx.debug_bounds("model-picker").unwrap().size,
-        size(px(355.), px(270.))
-    );
-    let search = cx.debug_bounds("model-search").unwrap();
-    assert!(search.right() <= cx.debug_bounds("model-cancel").unwrap().left());
-    assert!(search.bottom() <= cx.debug_bounds("model-inherit").unwrap().top());
+fn every_version_of_every_provider_is_in_one_list(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    // An unset choice opens on the model it would run.
+    let (picker, cx) = open(cx, Model::default());
     let mut events = cx.events(&picker);
-    click(cx, "model-codex");
-    assert_eq!(events.try_recv().unwrap(), Picked::Model(codex()));
-    click(cx, "model-claude");
-    assert_eq!(events.try_recv().unwrap(), Picked::Model(Model::default()));
-    click(cx, "model-inherit");
-    assert_eq!(events.try_recv().unwrap(), Picked::Inherit);
-    click(cx, "model-cancel");
-    assert_eq!(events.try_recv().unwrap(), Picked::Cancel);
+    let current = cx.debug_bounds("model-current").unwrap();
+    let fable = cx.debug_bounds("model-fable").unwrap();
+    assert!(fable.contains(&current.center()));
+    let newest = cx.debug_bounds("model-opus").unwrap();
+    let older = cx.debug_bounds("model-claude-opus-5-5").unwrap();
+    let oldest = cx.debug_bounds("model-claude-opus-4-6").unwrap();
+    assert_eq!(newest.top(), older.top());
+    assert!(newest.right() <= older.left() && older.right() <= oldest.left());
+    // The newest version of each family starts at the same place, whoever made it.
+    let codex_row = cx.debug_bounds("model-gpt-6.3-astra").unwrap();
+    assert_eq!(
+        (fable.left(), codex_row.left()),
+        (newest.left(), newest.left())
+    );
+    assert!(codex_row.top() > fable.bottom());
+
+    click(cx, "model-claude-opus-4-8");
+    assert_eq!(events.try_recv().unwrap(), claude("claude-opus-4-8"));
+    let current = cx.debug_bounds("model-current").unwrap();
+    assert_eq!(current.top(), newest.top());
+    // The name of a family picks its newest version.
+    let name = point(newest.left() - px(30.), newest.center().y);
+    cx.simulate_click(name, Modifiers::default());
+    assert_eq!(events.try_recv().unwrap(), claude("opus"));
     assert!(events.try_recv().is_err());
 }
 
 #[gpui::test]
-fn settings_filters_and_navigates_without_submitting_the_form(cx: &mut TestAppContext) {
-    let (picker, cx) = open(cx, None);
+fn arrows_move_between_families_and_versions(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    let (picker, cx) = open(cx, Model::default());
     let mut events = cx.events(&picker);
-    assert!(cx.debug_bounds("model-inherit").is_none());
-    cx.simulate_keystrokes("down enter");
-    assert_eq!(events.try_recv().unwrap(), Picked::Model(codex()));
-    cx.simulate_input("Claude SoNn");
-    assert!(cx.debug_bounds("model-sonnet").is_some());
-    assert!(cx.debug_bounds("model-codex").is_none());
     cx.simulate_keystrokes("enter");
-    assert_eq!(
-        events.try_recv().unwrap(),
-        Picked::Model(Model {
-            id: Some("sonnet".into()),
-            ..Model::default()
-        })
-    );
+    assert_eq!(events.try_recv().unwrap(), claude("fable"));
+    assert_eq!(events.try_recv().unwrap(), Picked::Done);
+    cx.simulate_keystrokes("up right right enter");
+    assert_eq!(events.try_recv().unwrap(), claude("claude-opus-5"));
+    assert_eq!(events.try_recv().unwrap(), Picked::Done);
+    // A family that holds the current version is entered there. Its ends stop the arrows.
+    cx.simulate_keystrokes("down up left left left left enter");
+    assert_eq!(events.try_recv().unwrap(), claude("opus"));
+    assert_eq!(events.try_recv().unwrap(), Picked::Done);
+    cx.simulate_keystrokes("up right enter");
+    assert_eq!(events.try_recv().unwrap(), codex("gpt-6.2-sol"));
+    assert_eq!(events.try_recv().unwrap(), Picked::Done);
+    cx.simulate_keystrokes("tab down enter");
+    assert_eq!(events.try_recv().unwrap(), claude("opus"));
+    assert_eq!(events.try_recv().unwrap(), Picked::Done);
     cx.simulate_keystrokes("escape");
-    assert_eq!(events.try_recv().unwrap(), Picked::Cancel);
+    assert_eq!(events.try_recv().unwrap(), Picked::Done);
     assert!(events.try_recv().is_err());
 }
 
 #[gpui::test]
-fn a_custom_id_requires_a_provider_and_passes_validation(cx: &mut TestAppContext) {
-    let (picker, cx) = open(cx, None);
+fn searching_filters_families_and_versions_together(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    let (picker, cx) = open(cx, model(Provider::Codex, "gpt-6.3-astra"));
+    let mut events = cx.events(&picker);
+    cx.simulate_input("5.6");
+    for shown in ["model-opus", "model-sonnet"] {
+        assert!(cx.debug_bounds(shown).is_some(), "{shown}");
+    }
+    for hidden in [
+        "model-claude-opus-5-5",
+        "model-fable",
+        "model-gpt-6.3-astra",
+    ] {
+        assert!(cx.debug_bounds(hidden).is_none(), "{hidden}");
+    }
+    cx.simulate_keystrokes("cmd-a");
+    cx.simulate_input("opus 5");
+    assert!(cx.debug_bounds("model-claude-opus-5-5").is_some());
+    assert!(cx.debug_bounds("model-claude-opus-4-8").is_none());
+    assert!(cx.debug_bounds("model-sonnet").is_none());
+    // The arrow keys still edit a search instead of changing the version.
+    cx.simulate_keystrokes("left right enter");
+    assert_eq!(events.try_recv().unwrap(), claude("opus"));
+    assert_eq!(events.try_recv().unwrap(), Picked::Done);
+    cx.simulate_keystrokes("cmd-a");
+    cx.simulate_input("codex sol");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(events.try_recv().unwrap(), codex("gpt-6.2-sol"));
+    assert_eq!(events.try_recv().unwrap(), Picked::Done);
+    cx.simulate_keystrokes("cmd-a backspace");
+    let current = cx.debug_bounds("model-current").unwrap();
+    assert!(
+        cx.debug_bounds("model-gpt-6.2-sol")
+            .unwrap()
+            .contains(&current.center())
+    );
+}
+
+#[gpui::test]
+fn an_unlisted_id_needs_an_explicit_provider(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    let (picker, cx) = open(cx, Model::default());
     let mut events = cx.events(&picker);
     cx.simulate_input("my-MODEL");
     cx.simulate_keystrokes("enter");
     assert!(events.try_recv().is_err());
-    click(cx, "model-custom-codex");
+    click(cx, "model-typed-codex");
+    assert_eq!(events.try_recv().unwrap(), codex("my-MODEL"));
+    cx.simulate_input(" with spaces");
+    assert!(cx.debug_bounds("model-typed-codex").is_none());
+    assert!(cx.debug_bounds("model-note").is_some());
+
+    // Part of a listed id can still be an id of its own, after the real matches.
+    cx.simulate_keystrokes("cmd-a");
+    cx.simulate_input("gpt-6");
+    let typed = cx.debug_bounds("model-typed-claude").unwrap();
+    assert!(cx.debug_bounds("model-gpt-6.2-sol").unwrap().bottom() <= typed.top());
+    cx.simulate_keystrokes("enter");
+    assert_eq!(events.try_recv().unwrap(), codex("gpt-6.3-astra"));
+    cx.simulate_keystrokes("cmd-a");
+    cx.simulate_input("gpt-6.2-sol");
+    assert!(cx.debug_bounds("model-typed-claude").is_none());
+}
+
+#[gpui::test]
+fn a_typed_current_model_stays_visible(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    let (picker, cx) = show(cx, model(Provider::Codex, "local-model"), Some(None));
+    let mut events = cx.events(&picker);
+    let row = cx.debug_bounds("model-local-model").unwrap();
+    let current = cx.debug_bounds("model-current").unwrap();
+    assert!(row.contains(&current.center()));
+    // Codex has not said which levels it takes, so none are offered.
+    assert!(cx.debug_bounds("effort-none").is_some());
+    cx.simulate_keystrokes("tab enter");
+    assert_eq!(events.try_recv().unwrap(), codex("local-model"));
+    assert_eq!(events.try_recv().unwrap(), Picked::Done);
+}
+
+#[gpui::test]
+fn a_list_that_reloads_under_the_pointer_cannot_change_the_choice(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    let (picker, cx) = open(cx, Model::default());
+    let mut events = cx.events(&picker);
+    let remove = |cx: &mut VisualTestContext, id: &str| {
+        cx.update(|_, cx| {
+            let catalog = cx.global_mut::<Catalog>();
+            let mut groups = catalog.groups().to_vec();
+            groups.retain(|group| group.provider == Provider::Claude);
+            groups[0].entries.retain(|entry| entry.id != id);
+            catalog.accept(Provider::Claude, Ok(groups));
+        });
+        cx.run_until_parked();
+    };
+    // The version under the pointer moves away.
+    let version = cx.debug_bounds("model-claude-sonnet-5-5").unwrap().center();
+    cx.simulate_mouse_down(version, MouseButton::Left, Modifiers::default());
+    remove(cx, "sonnet");
+    let moved = cx.debug_bounds("model-claude-sonnet-5-5").unwrap();
+    assert!(!moved.contains(&version));
+    cx.simulate_mouse_up(version, MouseButton::Left, Modifiers::default());
+    assert!(events.try_recv().is_err());
+    // The name under the pointer stays, but would now mean another version.
+    let newest = cx.debug_bounds("model-opus").unwrap();
+    let name = point(newest.left() - px(30.), newest.center().y);
+    cx.simulate_mouse_down(name, MouseButton::Left, Modifiers::default());
+    remove(cx, "opus");
+    cx.simulate_mouse_up(name, MouseButton::Left, Modifiers::default());
+    assert!(events.try_recv().is_err());
+    let newest = cx.debug_bounds("model-claude-opus-5-5").unwrap();
+    let name = point(newest.left() - px(30.), newest.center().y);
+    cx.simulate_click(name, Modifiers::default());
+    assert_eq!(events.try_recv().unwrap(), claude("claude-opus-5-5"));
+}
+
+#[gpui::test]
+fn a_backend_is_named_and_an_empty_one_says_how_to_use_it(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    let work = Model {
+        backend: Some("work".into()),
+        ..model(Provider::Codex, "gpt-6.3-astra")
+    };
+    cx.update(|cx| {
+        let catalog = cx.global_mut::<Catalog>();
+        let codex = catalog
+            .groups()
+            .iter()
+            .find(|g| g.provider == Provider::Codex)
+            .unwrap()
+            .clone();
+        let mut backend = codex.clone();
+        backend.backend = Some("work".into());
+        backend.name = "Codex · Work".into();
+        let mut empty = backend.clone();
+        empty.backend = Some("local".into());
+        empty.entries.clear();
+        catalog.accept(Provider::Codex, Ok(vec![codex, backend, empty]));
+    });
+    let (picker, cx) = open(cx, Model::default());
+    let mut events = cx.events(&picker);
+    let own = cx.debug_bounds("model-gpt-6.2-sol").unwrap();
+    let theirs = cx.debug_bounds("model-work-gpt-6.3-astra").unwrap();
+    // A row between them holds the backend's name.
+    assert!(theirs.top() - own.bottom() > own.size.height);
+    click(cx, "model-work-gpt-6.3-astra");
+    assert_eq!(events.try_recv().unwrap(), Picked::Model(work));
+    cx.simulate_keystrokes("up up up up up up up down down down down down down down enter");
+    assert!(matches!(events.try_recv().unwrap(), Picked::Model(_)));
+    assert_eq!(events.try_recv().unwrap(), Picked::Done);
+    cx.simulate_input("llama-4");
+    click(cx, "model-typed-codex-local");
     assert_eq!(
         events.try_recv().unwrap(),
         Picked::Model(Model {
-            id: Some("my-MODEL".into()),
-            ..codex()
+            backend: Some("local".into()),
+            ..model(Provider::Codex, "llama-4")
         })
     );
-    cx.simulate_input(" invalid");
-    click(cx, "model-custom-claude");
-    assert!(cx.debug_bounds("model-error").is_some());
+}
+
+#[gpui::test]
+fn the_globe_sets_a_level_by_click_drag_and_keyboard(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    let (picker, cx) = show(cx, Model::default(), Some(None));
+    let mut events = cx.events(&picker);
+    click(cx, "effort-low");
+    assert_eq!(events.try_recv().unwrap(), level("low"));
+    // Pressing a band does the same as pressing the name beside it.
+    let globe = cx.debug_bounds("effort-globe").unwrap();
+    let at = |cx: &mut VisualTestContext, name| {
+        let name = cx.debug_bounds(name).unwrap();
+        point(globe.left() + px(60.), name.center().y)
+    };
+    let max = at(cx, "effort-max");
+    cx.simulate_mouse_down(max, MouseButton::Left, Modifiers::default());
+    assert_eq!(events.try_recv().unwrap(), level("max"));
+    let medium = at(cx, "effort-medium");
+    cx.simulate_mouse_move(medium, MouseButton::Left, Modifiers::default());
+    assert_eq!(events.try_recv().unwrap(), level("medium"));
+    // The drag keeps going outside the globe, and stops at its ends.
+    let below = point(globe.left() - px(40.), px(395.));
+    cx.simulate_mouse_move(below, MouseButton::Left, Modifiers::default());
+    assert_eq!(events.try_recv().unwrap(), level("low"));
+    cx.simulate_mouse_up(below, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(max, None, Modifiers::default());
+    assert!(events.try_recv().is_err());
+
+    // The arrows stay on the globe until Tab, a search or the pointer takes them back.
+    cx.simulate_keystrokes("up up");
+    assert_eq!(events.try_recv().unwrap(), level("medium"));
+    assert_eq!(events.try_recv().unwrap(), level("high"));
+    cx.simulate_keystrokes("tab up tab down tab");
+    assert_eq!(events.try_recv().unwrap(), level("medium"));
+    cx.simulate_keystrokes("enter");
+    assert_eq!(events.try_recv().unwrap(), claude("opus"));
+    assert_eq!(events.try_recv().unwrap(), Picked::Done);
+    cx.simulate_keystrokes("tab enter");
+    assert_eq!(events.try_recv().unwrap(), Picked::Done);
     assert!(events.try_recv().is_err());
 }
 
 #[gpui::test]
-fn discovery_keeps_the_keyboard_choice_and_includes_gateway_models(cx: &mut TestAppContext) {
-    let (picker, cx) = open(cx, None);
-    let mut events = cx.events(&picker);
-    cx.simulate_input("test-model");
-    cx.simulate_keystrokes("down down");
-    let mut catalog = models::builtins();
-    catalog.push(OptionRow {
-        efforts: vec![],
-        is_default: false,
-        title: "Test model".into(),
-        group: "Codex · Work".into(),
-        model: Model {
-            id: Some("test-model".into()),
-            backend: Some("work".into()),
-            ..codex()
-        },
-    });
-    picker.update(cx, |picker, cx| {
-        picker.load(Ok(catalog), cx);
-        cx.notify();
-    });
-    cx.simulate_keystrokes("enter");
-    assert_eq!(
-        events.try_recv().unwrap(),
-        Picked::Model(Model {
-            id: Some("test-model".into()),
-            ..codex()
+fn the_globe_follows_the_model(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    let (picker, cx) = show(cx, Model::default(), Some(Some("xhigh")));
+    let shown = |cx: &VisualTestContext| {
+        picker.read_with(cx, |picker, cx| {
+            picker.gauge(cx).unwrap().ok().map(|gauge| {
+                let lit = gauge.lit();
+                (gauge.levels.len(), lit, gauge.level)
+            })
         })
-    );
-    cx.simulate_keystrokes("up up enter");
-    assert_eq!(
-        events.try_recv().unwrap(),
-        Picked::Model(Model {
-            id: Some("test-model".into()),
-            backend: Some("work".into()),
-            ..codex()
-        })
-    );
-    cx.simulate_input("-v2");
-    click(cx, "model-custom-codex-work");
-    assert_eq!(
-        events.try_recv().unwrap(),
-        Picked::Model(Model {
-            id: Some("test-model-v2".into()),
-            backend: Some("work".into()),
-            ..codex()
-        })
-    );
+    };
+    assert_eq!(shown(cx), Some((5, 4, Some("xhigh".into()))));
+    // This version has no extra high, and the next one has no levels at all.
+    click(cx, "model-claude-opus-4-6");
+    assert_eq!(shown(cx), Some((4, 2, Some("medium".into()))));
+    click(cx, "model-claude-haiku-4-5-20251001");
+    assert_eq!(shown(cx), None);
+    assert!(cx.debug_bounds("effort-none").is_some());
+    // The choice is still there for a model that takes it.
+    click(cx, "model-gpt-6.3-astra");
+    assert_eq!(shown(cx), Some((7, 4, Some("xhigh".into()))));
+    assert!(cx.debug_bounds("effort-persistent").is_some());
 }
 
 #[gpui::test]
-fn offline_picker_scrolls_and_keeps_provider_defaults_available(cx: &mut TestAppContext) {
-    let (picker, cx) = open(cx, Some(codex()));
-    picker.update(cx, |picker, cx| {
-        picker.load(Err("Offline".into()), cx);
-        cx.notify();
-    });
+fn versions_that_do_not_fit_scroll_into_view(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    let (picker, cx) = show(cx, Model::default(), Some(None));
     let mut events = cx.events(&picker);
-    cx.simulate_keystrokes("up enter");
-    assert_eq!(events.try_recv().unwrap(), Picked::Inherit);
-    cx.simulate_keystrokes("up enter");
-    let expected = models::builtins()
-        .into_iter()
-        .rev()
-        .find(|row| row.model.id.is_some())
-        .unwrap();
-    let last = cx.debug_bounds("model-fable").unwrap();
-    assert!(last.bottom() <= cx.debug_bounds("model-picker").unwrap().bottom());
-    assert_eq!(events.try_recv().unwrap(), Picked::Model(expected.model));
-    cx.simulate_input("Codex");
-    click(cx, "model-codex");
-    assert_eq!(events.try_recv().unwrap(), Picked::Model(codex()));
+    cx.simulate_resize(size(px(520.), px(400.)));
+    cx.run_until_parked();
+    let edge = cx.debug_bounds("effort").unwrap().left();
+    let right = |cx: &mut VisualTestContext, name| cx.debug_bounds(name).unwrap().right();
+    assert!(right(cx, "model-claude-opus-4-6") > edge);
+    cx.simulate_keystrokes("up right right right right right");
+    cx.run_until_parked();
+    assert!(right(cx, "model-claude-opus-4-6") <= edge);
+    assert!(events.try_recv().is_err());
+    // It can be clicked where it is now, and going back brings the newest one with it.
+    click(cx, "model-claude-opus-4-6");
+    assert_eq!(events.try_recv().unwrap(), claude("claude-opus-4-6"));
+    cx.simulate_keystrokes("left left left left left enter");
+    assert_eq!(events.try_recv().unwrap(), claude("opus"));
+    assert_eq!(
+        cx.debug_bounds("model-opus").unwrap().left(),
+        cx.debug_bounds("model-sonnet").unwrap().left()
+    );
 }

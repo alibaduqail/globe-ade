@@ -67,6 +67,7 @@ Run `. "$HOME/.cargo/env"` first in a fresh shell.
 - `cargo fmt --all --check` and `cargo clippy --all-targets --locked -- -D warnings` must pass before work is called done.
 - `scripts/perf.sh` prints the UI thread cost of startup, streaming, saving, frames and the project graph. Compare two commits on the same machine, in alternating runs. `scripts/perf-launch.sh` times the real window.
 - `scripts/screenshot.sh "$PWD/.verify/globe/<name>.png"` saves a picture of the real window.
+- `scripts/open.sh` opens the app for the owner to try, and leaves it open. Use it whenever they ask to see the app.
 
 Use the `verify-globe` skill in `.claude/skills/` to prove any change a user can see.
 
@@ -103,6 +104,7 @@ The [CI workflow](.github/workflows/ci.yml) runs the tests below with `cargo tes
 | Reimporting a chat through another app must preserve the local copy. | [Migration tests](crates/globe/src/migration.rs) check both import orders, project and provider boundaries, and saved session IDs after Start fresh. |
 | A damaged source record must leave unrelated chats available. | [T3 tests](crates/globe/src/migration/t3.rs) isolate project settings and malformed chat data. [Codex tests](crates/globe/src/migration/native/tests.rs) load a healthy chat beside a damaged one. |
 | Save files so that only their owner can read them and a crash keeps the old version. | [clippy.toml](clippy.toml) rejects the standard library’s ways to create a file and names [saved_file::prepare](crates/globe/src/saved_file.rs). Tests in [spaces.rs](crates/globe/src/spaces.rs) and [history.rs](crates/globe/src/history.rs) check the permissions and a failed save. |
+| Leave the app open and in front when the owner asks to try it. | [scripts/open.sh](scripts/open.sh) lets macOS start it without the agent’s own variables, fails if no window stays up, and refuses to open a second copy over the same threads. Review that it was used. |
 | Preserve acknowledged prompts and partial replies when a project or window closes. | `Space::shutdown` drains each chat before the archive worker finishes. [Shell tests](crates/globe/src/shell/tests.rs) reopen removed spaces and check window close and app quit. |
 | Detect CLI exit and honor Stop even when output is blocked or inherited. | The process monitor in [runtime.rs](crates/globe-core/src/runtime.rs) runs independently of the message queue. [Runtime tests](crates/globe-core/tests/runtime.rs) hold pipes open and pause the reader. [Run tests](crates/globe/src/runner.rs) close a command with blocked output. |
 | Preserve CLI results when a child holds stdout or stderr open. | [process::capture](crates/globe-core/src/process.rs) checks for exit before draining the final buffered bytes. [Account](crates/globe/src/accounts.rs) and [Git command](crates/globe-core/src/git/command.rs) tests leave inherited pipes open. |

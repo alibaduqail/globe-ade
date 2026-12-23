@@ -52,6 +52,17 @@ This builds the app, starts it, saves a picture of its window and quits the copy
 - The window shows on the owner's screen for about two seconds. Keep launches few.
 - There is no way yet to click or type in the real window from a script. Prove interaction with a headless test and appearance with a screenshot. Say so in your report when a claim rests on only one of the two.
 
+### 3. Open it for the owner
+
+```sh
+scripts/open.sh
+```
+
+Use this when the owner asks to open or try the app. An app started from your own shell closes when your turn ends. This one stays, and the script prints the branch and commit it was built from. Repeat that line to the owner, because several branches are often in progress.
+
+- It stops if Globe is already open. Ask the owner to quit that copy. Never end it for them, because agents may be running in it.
+- To try it without the owner's threads, set `HOME` to a temporary folder and `CARGO_HOME` and `RUSTUP_HOME` to the real ones.
+
 ## Evidence
 
 - Save screenshots under `.verify/globe/`. That folder is ignored by git and survives cleanup.
@@ -65,5 +76,6 @@ This builds the app, starts it, saves a picture of its window and quits the copy
 
 ## Helpers
 
+- `scripts/open.sh` is described above.
 - `scripts/screenshot.sh <out.png>` is described above.
 - `scripts/window-id.swift <pid>` prints the id of that process's window, waiting up to ten seconds. The screenshot script calls it.

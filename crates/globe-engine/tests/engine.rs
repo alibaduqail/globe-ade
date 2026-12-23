@@ -411,7 +411,17 @@ fn a_watcher_that_never_reads_is_dropped_and_holds_nothing_up() {
 
 #[test]
 fn quitting_during_a_reply_loses_nothing() {
-    let host = Host::new(&replay(TEXT, &[RESULT]));
+    quit_with_the_cli_held_at(RESULT);
+}
+
+/// The block is still streaming, so only quitting can cut it off.
+#[test]
+fn quitting_while_text_streams_tells_the_watcher_it_was_cut_off() {
+    quit_with_the_cli_held_at((r#""type":"assistant""#, "release"));
+}
+
+fn quit_with_the_cli_held_at(hold: (&str, &str)) {
+    let host = Host::new(&replay(TEXT, &[hold]));
     let thread = host.thread();
     let mut client = Client::new(&thread);
     verdict(send(&host, "p", &thread, "What is a git worktree?")).unwrap();

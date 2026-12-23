@@ -858,6 +858,8 @@ impl Thread {
     /// Stops the agent and keeps everything it said. Nothing is left to carry out.
     pub fn shutdown(&mut self) {
         self.preparing = None;
+        self.pending = None;
+        self.stopping = false;
         if let Some(agent) = self.agent.take() {
             // Join the writer before draining the events the owner hasn't taken yet.
             drop(agent.runtime);
@@ -865,6 +867,15 @@ impl Thread {
                 if let Update::Event(event) = update {
                     self.record_event(event, &agent.model);
                 }
+            }
+            // A process stopped this way says no last word. Loading the file
+            // would add the end for it, so add it now, or a watcher keeps a
+            // reply that still streams.
+            if matches!(
+                self.record.session.status(),
+                Status::Working | Status::WaitingOnUser | Status::Interrupting
+            ) {
+                self.record_event(Event::ProcessExited { code: None }, &agent.model);
             }
         }
         if self.dirty

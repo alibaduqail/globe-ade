@@ -16,6 +16,7 @@ use crate::{
 use globe_engine::engine::{Engine, Feed};
 use gpui::{prelude::*, *};
 use pane::{Pane, reusable};
+use phone::PhoneAccess;
 use settings::Panel;
 pub(crate) use sidebar::SpaceTip;
 pub(crate) use startup::Startup;
@@ -150,6 +151,7 @@ pub struct Shell {
     dial: dial::Dial,
     focus: FocusHandle,
     subscriptions: Entity<Subscriptions>,
+    phone: Entity<PhoneAccess>,
     swipe: Swipe,
     slide: Option<Slide>,
     error: Option<&'static str>,
@@ -169,7 +171,9 @@ impl Shell {
             settings,
             worker,
             threads,
+            phone,
         } = startup;
+        let engine = Engine::new(worker);
         if !test {
             // Decoding the artwork for the Dock takes longer than building the
             // shell. The second callback runs once the first frame is on screen.
@@ -189,7 +193,8 @@ impl Shell {
             finder: None,
             thread_menu: None,
             lifted: None,
-            engine: Engine::new(worker),
+            phone: cx.new(|cx| PhoneAccess::new(engine.clone(), phone, cx)),
+            engine,
             preferences,
             watcher: None,
             grain: theme::dither(),
@@ -289,6 +294,8 @@ impl Shell {
     }
 
     fn shutdown(&mut self, cx: &mut App) {
+        // Phones first, so that none asks a stopping engine for anything.
+        self.phone.update(cx, |phone, _| phone.shutdown());
         self.engine.shutdown();
         for space in &self.spaces {
             space.shutdown(cx);
@@ -1034,6 +1041,7 @@ mod finder;
 mod imports;
 mod pane;
 mod peek;
+mod phone;
 mod profile;
 mod settings;
 mod shortcuts;

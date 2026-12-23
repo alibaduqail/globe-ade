@@ -79,7 +79,14 @@ impl Tailscale {
     /// Makes `https://<name>:<https>` on the network reach `127.0.0.1:<local>`,
     /// and returns the name. `before` are the ports of ours that an earlier
     /// handler may still send to. A handler that is not ours is never replaced.
-    pub fn publish(&self, https: u16, local: u16, before: &[u16]) -> Result<String, Problem> {
+    /// `serving` runs just before a handler is made, to note it down.
+    pub fn publish(
+        &self,
+        https: u16,
+        local: u16,
+        before: &[u16],
+        serving: impl FnOnce(),
+    ) -> Result<String, Problem> {
         let node = self.node()?;
         node.up?;
         if !node.https {
@@ -100,6 +107,7 @@ impl Tailscale {
         }
         let https_flag = format!("--https={https}");
         let target = format!("http://127.0.0.1:{local}");
+        serving();
         let served = self.run(&["serve", "--bg", &https_flag, &target], SERVE_LIMIT);
         // Only what `serve` says now counts.
         let port = self.port(&node.name, https, &ours)?;

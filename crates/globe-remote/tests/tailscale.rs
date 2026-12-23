@@ -53,11 +53,11 @@ fn changes(dir: &Path) -> Vec<String> {
 #[test]
 fn a_port_is_published_once_and_removed_again() {
     let (dir, tailscale) = computer();
-    let name = tailscale.publish(HTTPS, 4000, &[]).unwrap();
+    let name = tailscale.publish(HTTPS, 4000, &[], || {}).unwrap();
     assert_eq!(name, NAME);
     assert_eq!(served(dir.path()), handler("http://127.0.0.1:4000"));
     // Already right, so nothing is changed.
-    tailscale.publish(HTTPS, 4000, &[]).unwrap();
+    tailscale.publish(HTTPS, 4000, &[], || {}).unwrap();
     tailscale.unpublish(HTTPS, &[4000]).unwrap();
     assert_eq!(served(dir.path()), json!({}));
     tailscale.unpublish(HTTPS, &[4000]).unwrap();
@@ -74,7 +74,7 @@ fn a_port_is_published_once_and_removed_again() {
 fn a_handler_left_at_an_old_port_of_ours_is_repaired() {
     let (dir, tailscale) = computer();
     serves(dir.path(), &handler("http://127.0.0.1:4000"));
-    tailscale.publish(HTTPS, 5000, &[4000]).unwrap();
+    tailscale.publish(HTTPS, 5000, &[4000], || {}).unwrap();
     assert_eq!(served(dir.path()), handler("http://127.0.0.1:5000"));
 }
 
@@ -83,7 +83,7 @@ fn a_handler_that_is_not_ours_is_left_alone() {
     let (dir, tailscale) = computer();
     let theirs = handler("http://127.0.0.1:3000");
     serves(dir.path(), &theirs);
-    let refused = tailscale.publish(HTTPS, 5000, &[4000]);
+    let refused = tailscale.publish(HTTPS, 5000, &[4000], || {});
     assert_eq!(refused, Err(Problem::PortInUse));
     tailscale.unpublish(HTTPS, &[4000, 5000]).unwrap();
     assert_eq!(served(dir.path()), theirs);
@@ -96,7 +96,7 @@ fn funnel_is_refused_and_our_handler_comes_off() {
     let mut public = handler("http://127.0.0.1:4000");
     public["AllowFunnel"] = json!({format!("{NAME}:8790"): true});
     serves(dir.path(), &public);
-    let refused = tailscale.publish(HTTPS, 4000, &[]);
+    let refused = tailscale.publish(HTTPS, 4000, &[], || {});
     assert_eq!(refused, Err(Problem::Funnel));
     assert_eq!(served(dir.path()), json!({}));
 
@@ -104,7 +104,7 @@ fn funnel_is_refused_and_our_handler_comes_off() {
     let mut public = handler("http://127.0.0.1:3000");
     public["AllowFunnel"] = json!({format!("{NAME}:8790"): true});
     serves(dir.path(), &public);
-    let refused = tailscale.publish(HTTPS, 4000, &[]);
+    let refused = tailscale.publish(HTTPS, 4000, &[], || {});
     assert_eq!(refused, Err(Problem::Funnel));
     assert_eq!(served(dir.path()), public);
 }
@@ -119,16 +119,16 @@ fn a_network_that_is_not_ready_is_named_and_not_touched() {
         ("Running", &json!({"ssh": null}), Problem::HttpsOff),
     ] {
         status(dir.path(), state, capabilities);
-        assert_eq!(tailscale.publish(HTTPS, 4000, &[]), Err(problem));
+        assert_eq!(tailscale.publish(HTTPS, 4000, &[], || {}), Err(problem));
     }
     let daemon = "failed to connect to local tailscaled; it doesn't appear to be running";
     fs::write(dir.path().join("fail"), daemon).unwrap();
-    let refused = tailscale.publish(HTTPS, 4000, &[]);
+    let refused = tailscale.publish(HTTPS, 4000, &[], || {});
     assert_eq!(refused, Err(Problem::NotRunning));
     assert_eq!(changes(dir.path()), <[&str; 0]>::default());
 
     let missing = Tailscale::at(dir.path().join("no-such-program"));
-    let refused = missing.publish(HTTPS, 4000, &[]);
+    let refused = missing.publish(HTTPS, 4000, &[], || {});
     assert_eq!(refused, Err(Problem::NotInstalled));
 }
 
@@ -136,7 +136,7 @@ fn a_network_that_is_not_ready_is_named_and_not_touched() {
 fn success_is_believed_only_when_the_handler_is_there() {
     let (dir, tailscale) = computer();
     fs::write(dir.path().join("serve-ignored"), "").unwrap();
-    let ignored = tailscale.publish(HTTPS, 4000, &[]);
+    let ignored = tailscale.publish(HTTPS, 4000, &[], || {});
     assert_eq!(ignored, Err(Problem::Failed));
     // A handler that will not go is reported, not forgotten.
     serves(dir.path(), &handler("http://127.0.0.1:4000"));
@@ -147,6 +147,6 @@ fn success_is_believed_only_when_the_handler_is_there() {
     fs::remove_file(dir.path().join("serve.json")).unwrap();
     let denied = "Access denied: serve config denied";
     fs::write(dir.path().join("serve-fails"), denied).unwrap();
-    let refused = tailscale.publish(HTTPS, 4000, &[]);
+    let refused = tailscale.publish(HTTPS, 4000, &[], || {});
     assert_eq!(refused, Err(Problem::PermissionDenied));
 }

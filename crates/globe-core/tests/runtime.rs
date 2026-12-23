@@ -10,7 +10,7 @@ use async_io::{Timer, block_on};
 use common::{Line, recording, replay, transcript};
 use futures_lite::future::FutureExt;
 use globe_core::claude;
-use globe_core::runtime::{Update, start, start_claude_with_effort};
+use globe_core::runtime::{Runtime, Update, start_claude};
 use globe_core::session::{Command, Diagnostics, Event, Outcome, Session};
 use rustix::process::{Pid, test_kill_process};
 use tempfile::tempdir;
@@ -21,6 +21,12 @@ fn executable(folder: &Path, script: &str) -> PathBuf {
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
         .expect("make mock CLI executable");
     path
+}
+
+/// Resumes the session's own conversation with the CLI's default model and effort.
+fn start(program: PathBuf, cwd: PathBuf, session: &Session) -> (Runtime, Receiver<Update>) {
+    let resume = session.info().map(|info| info.id.clone());
+    start_claude(program, cwd, session, resume, None, None)
 }
 
 fn next(updates: &Receiver<Update>) -> Update {
@@ -98,7 +104,7 @@ fn play(session: &mut Session, scenario: &str) {
 fn claude_receives_the_selected_effort() {
     let dir = tempdir().expect("project");
     let program = executable(dir.path(), "printf '%s\\n' \"$@\" > args");
-    let (_runtime, updates) = start_claude_with_effort(
+    let (_runtime, updates) = start_claude(
         program,
         dir.path().into(),
         &Session::new(),

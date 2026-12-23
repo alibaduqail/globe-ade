@@ -556,7 +556,7 @@ impl Chat {
             };
             let resume = self.record.resume(&model);
             let (runtime, updates) = match model.provider {
-                Provider::Claude => runtime::start_claude_with_effort(
+                Provider::Claude => runtime::start_claude(
                     program,
                     cwd,
                     &self.record.session,
@@ -564,7 +564,7 @@ impl Chat {
                     model.id.clone(),
                     effort.clone(),
                 ),
-                Provider::Codex => runtime::start_codex_with_effort(
+                Provider::Codex => runtime::start_codex(
                     program,
                     cwd,
                     &self.record.session,

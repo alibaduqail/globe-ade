@@ -10,7 +10,7 @@ use async_channel::Receiver;
 use async_io::{Timer, block_on};
 use futures_lite::future::FutureExt;
 use globe_core::claude;
-use globe_core::runtime::{Runtime, Update, start_codex, start_codex_with_effort};
+use globe_core::runtime::{Runtime, Update, start_codex};
 use globe_core::session::{
     Ask, BlockState, Command, Decision, Diagnostics, Event, ItemContent, Outcome, Session,
     ToolInput, TurnState,
@@ -31,8 +31,15 @@ fn real_codex_answers_in_a_temporary_project() {
         })
         .expect("set CODEX_TEST_BIN or HOME");
     let session = Session::new();
-    let (runtime, updates) =
-        start_codex(program, dir.path().to_owned(), &session, None, None, None);
+    let (runtime, updates) = start_codex(
+        program,
+        dir.path().to_owned(),
+        &session,
+        None,
+        None,
+        None,
+        None,
+    );
     runtime
         .send(Command::Prompt(
             "Reply with exactly: Linux verification successful".into(),
@@ -95,7 +102,7 @@ echo '{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"t","s
 "#.replace("CONFIG",&config.to_string());
     fs::write(&program, script + body).expect("write mock");
     fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).expect("chmod");
-    let (runtime, updates) = start_codex_with_effort(
+    let (runtime, updates) = start_codex(
         program,
         dir.to_owned(),
         session,

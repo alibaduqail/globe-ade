@@ -13,7 +13,7 @@ import {
 import type { ClientState } from '../client.ts';
 import { spaceColors, timeLabel } from '../present.ts';
 import type { Space } from '../protocol.ts';
-import { colors, type } from './theme.ts';
+import { CHROME_SCALE, colors, type } from './theme.ts';
 
 export function Button({
   label,
@@ -23,6 +23,7 @@ export function Button({
   disabled = false,
   hint,
   style,
+  maxScale = CHROME_SCALE,
 }: {
   label: string;
   onPress: () => void;
@@ -31,6 +32,8 @@ export function Button({
   disabled?: boolean;
   hint?: string;
   style?: StyleProp<ViewStyle>;
+  /** Lower for a place that can't grow, such as the navigation bar. */
+  maxScale?: number;
 }) {
   const back = {
     plain: colors.chip,
@@ -53,7 +56,9 @@ export function Button({
         style,
       ]}
     >
-      <Text style={[styles.buttonText, { color }]}>{label}</Text>
+      <Text maxFontSizeMultiplier={maxScale} style={[styles.buttonText, { color }]}>
+        {label}
+      </Text>
     </Pressable>
   );
 }
@@ -109,7 +114,10 @@ export function Notice({
         warning && { backgroundColor: colors.warningBack },
       ]}
     >
-      <Text style={[type.small, styles.noticeText, warning && { color: colors.warning }]}>
+      <Text
+        maxFontSizeMultiplier={CHROME_SCALE}
+        style={[type.small, styles.noticeText, warning && { color: colors.warning }]}
+      >
         {text}
       </Text>
       {children}

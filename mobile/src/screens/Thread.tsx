@@ -53,7 +53,7 @@ import {
   useModels,
   useReduceMotion,
 } from '../ui/phone.ts';
-import { colors, type } from '../ui/theme.ts';
+import { CHROME_SCALE, colors, type } from '../ui/theme.ts';
 import { ModelSheet } from './ModelSheet.tsx';
 import { PromptCard } from './Prompts.tsx';
 import { RequestCard } from './Request.tsx';
@@ -228,7 +228,11 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
       <ConnectionStrip state={state} live={live || !!gone} retry={client.retry} />
       <View style={styles.meta}>
         {thread ? (
-          <Text numberOfLines={2} style={[type.small, styles.metaText]}>
+          <Text
+            maxFontSizeMultiplier={CHROME_SCALE}
+            numberOfLines={2}
+            style={[type.small, styles.metaText]}
+          >
             <Text style={{ color: STATE_COLORS[status?.state ?? thread.state], fontWeight: '600' }}>
               {stateLabel(status ?? thread)}
             </Text>
@@ -237,7 +241,10 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
           </Text>
         ) : null}
         {permissions && permissions !== 'manual' ? (
-          <Text style={[styles.permission, permissions === 'bypass' && styles.bypass]}>
+          <Text
+            maxFontSizeMultiplier={CHROME_SCALE}
+            style={[styles.permission, permissions === 'bypass' && styles.bypass]}
+          >
             {permissions === 'bypass' ? '⚠︎ ' : ''}
             {PERMISSIONS[permissions].label}
           </Text>
@@ -317,7 +324,9 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
             onPress={() => list.current?.scrollToEnd({ animated: !reduceMotion })}
             style={styles.jump}
           >
-            <Text style={styles.jumpText}>↓</Text>
+            <Text allowFontScaling={false} style={styles.jumpText}>
+              ↓
+            </Text>
           </Pressable>
         )}
       </View>
@@ -368,6 +377,7 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
           <View style={styles.composer}>
             <TextInput
               accessibilityLabel="Prompt"
+              maxFontSizeMultiplier={CHROME_SCALE}
               placeholder={running ? 'Queue a prompt' : 'Ask the agent'}
               placeholderTextColor={colors.muted}
               value={draft}
@@ -388,7 +398,7 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
                   }}
                   style={styles.model}
                 >
-                  <Text numberOfLines={1} style={type.small}>
+                  <Text maxFontSizeMultiplier={CHROME_SCALE} numberOfLines={1} style={type.small}>
                     {[modelName(groups, settings.model), effortName(groups, settings)]
                       .filter(Boolean)
                       .join(' · ')}
@@ -406,7 +416,9 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
                   onPress={() => stopTarget.current && void stop(stopTarget.current)}
                   style={[styles.stop, (stopping || !live) && styles.off]}
                 >
-                  <Text style={styles.stopText}>{stopping ? 'Stopping…' : '■ Stop'}</Text>
+                  <Text maxFontSizeMultiplier={CHROME_SCALE} style={styles.stopText}>
+                    {stopping ? 'Stopping…' : '■ Stop'}
+                  </Text>
                 </Pressable>
               ) : null}
               <Button

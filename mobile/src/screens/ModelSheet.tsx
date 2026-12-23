@@ -33,7 +33,7 @@ export function ModelSheet({
     >
       <SafeAreaView edges={['bottom']} style={styles.sheet}>
         <View style={styles.bar}>
-          <Text accessibilityRole="header" style={type.title}>
+          <Text accessibilityRole="header" style={[type.title, styles.title]}>
             Model and effort
           </Text>
           <Button label="Done" tone="quiet" onPress={close} />
@@ -97,6 +97,7 @@ const styles = StyleSheet.create({
     paddingRight: 8,
     paddingTop: 12,
   },
+  title: { flexShrink: 1 },
   body: { padding: 16, gap: 8 },
   heading: { ...type.small, fontWeight: '700', textTransform: 'uppercase', marginVertical: 8 },
   efforts: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },

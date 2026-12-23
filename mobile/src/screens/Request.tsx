@@ -14,7 +14,7 @@ import {
 import { denyLabel, inputFields, visible } from '../present.ts';
 import type { Answer, OpenRequest } from '../protocol.ts';
 import { Button } from '../ui/common.tsx';
-import { colors, type } from '../ui/theme.ts';
+import { CHROME_SCALE, colors, type } from '../ui/theme.ts';
 
 /** A second tap meant for the last card must not answer the next one. */
 const ARM_MS = 500;
@@ -75,15 +75,6 @@ export function RequestCard({
 
   return (
     <View style={[styles.card, { maxHeight: height * 0.6 }]}>
-      <Text accessibilityRole="header" style={type.title}>
-        {request.kind === 'permission'
-          ? `Allow ${agent} to use ${visible(request.tool)}?`
-          : `${agent} asks`}
-      </Text>
-      <Text style={type.small}>
-        {where}
-        {count > 1 ? ` · 1 of ${count}` : ''}
-      </Text>
       <ScrollView
         style={styles.scroll}
         contentContainerStyle={styles.content}
@@ -100,6 +91,18 @@ export function RequestCard({
         }}
         onScroll={(event) => overflows(event.nativeEvent.contentOffset.y)}
       >
+        {/* Inside the scroll, so that large text leaves the buttons on screen. */}
+        <View>
+          <Text accessibilityRole="header" style={type.title}>
+            {request.kind === 'permission'
+              ? `Allow ${agent} to use ${visible(request.tool)}?`
+              : `${agent} asks`}
+          </Text>
+          <Text style={type.small}>
+            {where}
+            {count > 1 ? ` · 1 of ${count}` : ''}
+          </Text>
+        </View>
         {request.kind === 'permission' ? (
           <>
             {/* The input comes first: it is what gets allowed, and a short screen shows the top. */}
@@ -138,7 +141,7 @@ export function RequestCard({
                     onPress={() => choose(i, option.label, question.multi_select)}
                     style={[styles.option, on && styles.on]}
                   >
-                    <Text style={type.body}>
+                    <Text maxFontSizeMultiplier={CHROME_SCALE} style={type.body}>
                       {question.multi_select ? (on ? '☑' : '☐') : on ? '◉' : '○'}
                     </Text>
                     <View style={styles.optionText}>
@@ -154,9 +157,16 @@ export function RequestCard({
           ))
         )}
       </ScrollView>
-      {more ? <Text style={[type.small, styles.more]}>Scroll to read all of it ↓</Text> : null}
+      {more ? (
+        <Text maxFontSizeMultiplier={CHROME_SCALE} style={[type.small, styles.more]}>
+          Scroll to read all of it ↓
+        </Text>
+      ) : null}
       {live ? null : (
-        <Text style={[type.small, { color: colors.warning }]}>
+        <Text
+          maxFontSizeMultiplier={CHROME_SCALE}
+          style={[type.small, { color: colors.warning }]}
+        >
           Answers wait until this thread is up to date.
         </Text>
       )}

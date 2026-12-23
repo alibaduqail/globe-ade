@@ -32,12 +32,18 @@ export function ThreadsScreen({ navigation }: NativeStackScreenProps<Routes, 'Th
   useLayoutEffect(() => {
     navigation.setOptions({
       headerLeft: () => (
-        <Button label="Settings" tone="quiet" onPress={() => navigation.navigate('Settings')} />
+        <Button
+          label="Settings"
+          tone="quiet"
+          maxScale={1.3}
+          onPress={() => navigation.navigate('Settings')}
+        />
       ),
       headerRight: () => (
         <Button
           label="New"
           tone="quiet"
+          maxScale={1.3}
           hint="Starts a new thread"
           onPress={() => navigation.navigate('NewThread', { space: filter ?? undefined })}
         />

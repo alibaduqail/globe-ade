@@ -29,7 +29,7 @@ import type { Permissions, Settings } from '../protocol.ts';
 import { newThreadSettings } from '../threads.ts';
 import { Button, ConnectionStrip, Notice, SpaceBadge } from '../ui/common.tsx';
 import { client, useClient, useModels } from '../ui/phone.ts';
-import { colors, type } from '../ui/theme.ts';
+import { CHROME_SCALE, colors, type } from '../ui/theme.ts';
 import { ModelSheet } from './ModelSheet.tsx';
 import { PromptCard } from './Prompts.tsx';
 import type { Routes } from './routes.ts';
@@ -129,7 +129,7 @@ export function NewThreadScreen({
               style={[styles.space, s.id === space?.id && styles.on]}
             >
               <SpaceBadge space={s} size={26} />
-              <Text style={type.body}>{visible(s.name)}</Text>
+              <Text style={[type.body, styles.spaceName]}>{visible(s.name)}</Text>
             </Pressable>
           ))}
         </View>
@@ -177,7 +177,9 @@ export function NewThreadScreen({
                   onPress={() => setPermissions(level)}
                   style={[styles.level, on && (warn ? styles.onWarning : styles.on)]}
                 >
-                  <Text style={type.body}>{on ? '◉' : '○'}</Text>
+                  <Text maxFontSizeMultiplier={CHROME_SCALE} style={type.body}>
+                    {on ? '◉' : '○'}
+                  </Text>
                   <View style={styles.levelText}>
                     <Text style={[type.body, warn && { color: colors.warning }]}>
                       {warn ? '⚠︎ ' : ''}
@@ -229,7 +231,9 @@ const styles = StyleSheet.create({
   body: { padding: 16, gap: 10 },
   heading: { ...type.small, fontWeight: '700', textTransform: 'uppercase', marginTop: 8 },
   spaces: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+  spaceName: { flexShrink: 1 },
   space: {
+    maxWidth: '100%',
     minHeight: 44,
     flexDirection: 'row',
     alignItems: 'center',

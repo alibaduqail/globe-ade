@@ -28,6 +28,12 @@ export const colors = {
 
 export const mono = Platform.select({ ios: 'Menlo', default: 'monospace' });
 
+/**
+ * How far the text on fixed controls grows. Past this, the largest text sizes
+ * push the answer buttons off the screen. Text that can scroll grows in full.
+ */
+export const CHROME_SCALE = 1.6;
+
 /** Text sizes. All of them follow the phone's text size setting. */
 export const type = {
   body: { fontSize: 16, lineHeight: 23, color: colors.text },

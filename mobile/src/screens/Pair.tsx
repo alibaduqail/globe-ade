@@ -109,7 +109,7 @@ export function PairScreen({ link, onLinkUsed }: { link: string | null; onLinkUs
     <SafeAreaView style={styles.screen}>
       <KeyboardAvoidingView behavior="padding" style={styles.screen}>
         <ScrollView contentContainerStyle={styles.body} keyboardShouldPersistTaps="handled">
-          <Text accessibilityRole="header" style={styles.title}>
+          <Text accessibilityRole="header" maxFontSizeMultiplier={1.6} style={styles.title}>
             {step.name === 'confirm' ? 'Is this your computer?' : 'Pair with your computer'}
           </Text>
 
@@ -204,7 +204,11 @@ function Scanner({ found, cancel }: { found: (data: string) => void; cancel: () 
   }, [permission]);
   return (
     <SafeAreaView style={styles.screen}>
-      <Text accessibilityRole="header" style={[styles.title, styles.scanTitle]}>
+      <Text
+        accessibilityRole="header"
+        maxFontSizeMultiplier={1.6}
+        style={[styles.title, styles.scanTitle]}
+      >
         Scan the code on your computer
       </Text>
       <View style={styles.camera}>

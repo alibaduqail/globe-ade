@@ -127,7 +127,8 @@ fn scene(root: &str) -> Script {
     script.now += 1000;
     script.tool("Read", read("crates/globe/src/groups.rs"));
     script.now += 1000;
-    script.text(REPLY);
+    let reply = std::env::var("FILM_TEXT").map(|file| std::fs::read_to_string(file).unwrap());
+    script.text(reply.as_deref().unwrap_or(REPLY));
     script.now += 100;
     script.tool("Bash", serde_json::json!({ "command": "cargo test" }));
     script.now += 2000;

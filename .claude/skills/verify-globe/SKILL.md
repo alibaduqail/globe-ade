@@ -46,7 +46,7 @@ cargo test
 scripts/film.sh .verify/globe/film 200,1200,2900,3400
 ```
 
-This plays a scripted turn through a real chat view with the real fonts and renderer, and saves a picture for each time in milliseconds. No window opens. It draws one scene, which `crates/globe/src/live/film.rs` describes. `FILM_GRAIN`, `FILM_THEME`, `FILM_WIDTH`, `FILM_HEIGHT` and `FILM_STILL=true` change it. macOS only.
+This plays a scripted turn through a real chat view with the real fonts and renderer, and saves a picture for each time in milliseconds. No window opens. It draws one scene, which `crates/globe/src/live/film.rs` describes. `FILM_GRAIN`, `FILM_THEME`, `FILM_WIDTH`, `FILM_HEIGHT` and `FILM_STILL=true` change it, and `FILM_TEXT` takes the reply from a Markdown file. macOS only.
 
 ### 3. The real window
 

@@ -58,13 +58,19 @@ pub(super) struct Pace {
     lead: usize,
     in_code: bool,
     line: Line,
+    /// The marks at the start of the line that could open or close a code block.
+    marks: usize,
+    fenced: bool,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Line {
     #[default]
     Start,
+    /// So far it has only backticks or tildes.
+    Marks,
     Text,
+    /// A row of a table, or HTML.
     Plain,
 }
 
@@ -80,7 +86,7 @@ impl Pace {
 
     /// Reads what `text`, the whole reply so far, has gained.
     pub fn extend(&mut self, text: &str, now: Instant) {
-        for (offset, c) in text[self.read..].char_indices() {
+        for (offset, c) in text.get(self.read..).unwrap_or_default().char_indices() {
             let at = self.read + offset;
             if c.is_whitespace() {
                 self.complete(now);
@@ -90,10 +96,20 @@ impl Pace {
                 continue;
             }
             if self.line == Line::Start {
+                self.marks = 0;
                 self.line = match c {
-                    '|' | '<' => Line::Plain,
+                    '`' | '~' => Line::Marks,
+                    '|' | '<' if !self.fenced => Line::Plain,
                     _ => Line::Text,
                 };
+            }
+            if self.line == Line::Marks {
+                if matches!(c, '`' | '~') {
+                    self.marks += 1;
+                    self.fenced ^= self.marks == 3;
+                } else {
+                    self.line = Line::Text;
+                }
             }
             // Inline code is a word of its own, because it can name a file.
             if c == '`' && !self.in_code {
@@ -190,13 +206,8 @@ impl Pace {
     }
 
     /// Shows all of `text`, the whole reply so far, as it is.
-    pub fn skip(&mut self, text: &str) {
-        self.words.clear();
-        // Only the last line decides how the rest of it is read.
-        let line = text.rfind('\n').map_or(0, |i| i + 1);
-        (self.read, self.lead) = (line, line);
-        (self.line, self.in_code) = (Line::Start, false);
-        self.extend(text, Instant::now());
+    pub fn skip(&mut self, text: &str, now: Instant) {
+        self.extend(text, now);
         self.words.clear();
     }
 
@@ -379,6 +390,16 @@ mod tests {
         pace.advance(now + SHARPEN + SWEEP);
         assert_eq!(pace.words().count(), 0);
         assert_eq!(pace.next(now), None);
+    }
+
+    #[test]
+    fn code_that_looks_like_a_table_is_still_code() {
+        let now = Instant::now();
+        let mut pace = Pace::new(0, None);
+        pace.extend("```tsx\n<App />\n| tee\n```\n<b>x</b>\n", now);
+        let plain: Vec<_> = pace.words().filter(|word| word.plain).collect();
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0].text, "<b>x</b>");
     }
 
     #[test]

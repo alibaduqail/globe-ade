@@ -61,12 +61,12 @@ impl Reveal {
             let area = state.bounds();
             found.right = found.right.max(area.right());
             let text = state.rendered_text();
-            if shows_at_once(text.source()) {
-                continue;
-            }
-            // A code panel waits for its first word.
+            // A code panel waits for its first word, and a table for the text above it.
             if hidden || row.code && text.is_empty() {
                 canvas.curtains.push(fill(area, rgb(PAGE)));
+                continue;
+            }
+            if !row.code && shows_at_once(text.source()) {
                 continue;
             }
             let words = reply.pace.words().filter(|word| {
@@ -90,9 +90,14 @@ impl Reveal {
 
 /// Whether a row holds a table or HTML. Their words have no simple order on screen.
 fn shows_at_once(text: &str) -> bool {
-    text.lines().any(|line| {
+    let fences = fences(text);
+    let mut at = 0;
+    text.split_inclusive('\n').any(|line| {
+        let start = at;
+        at += line.len();
         let line = line.trim_start();
-        line.starts_with('|') || line.starts_with('<') || line.starts_with("---|")
+        let code = || fences.iter().any(|fence| fence.contains(&start));
+        !code() && (line.starts_with('|') || line.starts_with('<') || line.starts_with("---|"))
     })
 }
 

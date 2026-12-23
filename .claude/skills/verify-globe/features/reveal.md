@@ -12,7 +12,7 @@ These show at once, without any motion:
 
 - a saved chat, and text that streamed while its chat was not on screen
 - a final reply that differs from the text that streamed
-- tables and HTML
+- tables and HTML, once the text above them has started
 - everything, with macOS Reduce Motion. The globe then holds still, and files still light up.
 
 ## Checks

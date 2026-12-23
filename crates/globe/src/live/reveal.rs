@@ -214,6 +214,9 @@ impl Reveal {
         arrived: Option<Instant>,
         now: Instant,
     ) {
+        if arrived.is_none() && settled {
+            return;
+        }
         if self.text.as_ref().is_none_or(|t| t.block != block) {
             if text.is_empty() {
                 return;
@@ -233,12 +236,13 @@ impl Reveal {
             // The final text corrects what streamed, so there is nothing left to play.
             None => {
                 reply.text = text.to_owned();
-                reply.pace.skip(text);
+                reply.pace = Pace::new(reply.pace.next_id(), None);
+                reply.pace.skip(text, now);
             }
         }
         match arrived {
             Some(arrived) => reply.pace.extend(text, arrived),
-            None => reply.pace.skip(text),
+            None => reply.pace.skip(text, now),
         }
         if settled {
             reply.settled = true;
@@ -285,7 +289,7 @@ impl Reveal {
             if let Some(reply) = &mut self.text
                 && reply.pace.words().next().is_some()
             {
-                reply.pace.skip(&reply.text);
+                reply.pace.skip(&reply.text, now);
             }
         }
         if self
@@ -326,6 +330,13 @@ impl Reveal {
             }
         }
         self.swarm.take_if(|swarm| swarm.is_done(now));
+        if let Some(reply) = &mut self.text
+            && reply.settled
+            && reply.pace.words().next().is_none()
+        {
+            // The session has the text. This copy only served to spot a correction.
+            reply.text = String::new();
+        }
         self.look = self.is_active().then(|| Look {
             theme: self.graph.read(cx).theme,
             scale,

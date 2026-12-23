@@ -109,6 +109,12 @@ impl Items {
     }
 }
 
+/// The files that a call's input names.
+pub(crate) fn files(input: &Value) -> impl Iterator<Item = &str> {
+    let changes = input["changes"].as_array().into_iter().flatten();
+    changes.filter_map(|change| change["path"].as_str())
+}
+
 fn tool(kind: &str, item: &Value) -> Option<(String, Value)> {
     Some(match kind {
         "commandExecution" => (

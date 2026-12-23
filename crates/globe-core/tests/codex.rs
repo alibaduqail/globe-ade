@@ -294,6 +294,11 @@ echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t",
     };
     assert!(matches!(&tool.input,ToolInput::Complete(input) if input["command"]=="pwd"));
     assert_eq!(tool.result.as_ref().expect("output").output, "/tmp");
+    assert!(tool.files().is_empty());
+    let ItemContent::ToolCall(edit) = &session.turns()[0].items[1].content else {
+        panic!("missing file change")
+    };
+    assert_eq!(edit.files(), ["x"]);
     assert!(session.requests().is_empty());
 }
 

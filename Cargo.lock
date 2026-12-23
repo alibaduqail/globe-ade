@@ -1988,6 +1988,7 @@ dependencies = [
  "dirs",
  "euclid",
  "globe-core",
+ "globe-engine",
  "globe-testing",
  "gpui",
  "gpui-base",
@@ -2025,6 +2026,29 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "globe-engine"
+version = "0.1.0"
+dependencies = [
+ "async-channel",
+ "dirs",
+ "globe-core",
+ "globe-engine",
+ "globe-testing",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
+name = "globe-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -10,7 +10,7 @@ use tempfile::NamedTempFile;
 
 /// Writes a complete, private file without a name in `directory`. Persist it over
 /// the previous version, which stays intact if writing fails or Globe crashes.
-pub(crate) fn prepare(
+pub fn prepare(
     directory: &Path,
     write: impl FnOnce(&mut BufWriter<&mut NamedTempFile>) -> io::Result<()>,
 ) -> io::Result<NamedTempFile> {

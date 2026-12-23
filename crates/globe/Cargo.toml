@@ -14,6 +14,7 @@ gpui-rio = "=0.1.0"
 gpui-base = "=1.0.0"
 gpui-component = "=1.0.0"
 globe-core = { path = "../globe-core" }
+globe-engine = { path = "../globe-engine" }
 gpui_platform.workspace = true
 async-channel = "2"
 dirs = "6"
@@ -41,6 +42,7 @@ gpui_platform = { workspace = true, features = ["wayland", "x11"] }
 
 [dev-dependencies]
 globe-core = { path = "../globe-core", features = ["test-support"] }
+globe-engine = { path = "../globe-engine", features = ["test-support"] }
 globe-testing = { path = "../globe-testing" }
 gpui = { workspace = true, features = ["test-support"] }
 rustix = { version = "1", features = ["process", "time"] }

@@ -4,7 +4,6 @@
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
 mod accounts;
-mod archive;
 mod chat;
 mod discovery;
 mod effort;
@@ -15,7 +14,6 @@ mod flow;
 mod github;
 mod graph;
 mod groups;
-mod history;
 mod icon;
 mod index;
 mod live;
@@ -28,7 +26,6 @@ mod palette;
 mod press;
 mod review;
 mod runner;
-mod saved_file;
 mod shell;
 mod spaces;
 mod split;
@@ -36,6 +33,7 @@ mod terminal;
 mod theme;
 mod work;
 
+use globe_engine::{archive, history, saved_file};
 use gpui::{prelude::*, *};
 use shell::{Shell, Startup};
 

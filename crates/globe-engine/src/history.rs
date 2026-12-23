@@ -18,7 +18,7 @@ use uuid::Uuid;
 const UNTITLED: &str = "New thread";
 const SETTLE_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-pub(crate) fn millis(time: SystemTime) -> u64 {
+pub fn millis(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
         .map_or(0, |age| age.as_millis() as u64)
 }
@@ -36,14 +36,14 @@ fn summary(prompt: &str) -> String {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct Source {
+pub struct Source {
     pub model: Model,
     pub session: Option<SessionId>,
     pub resolved: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct Origin {
+pub struct Origin {
     #[serde(default)]
     pub t3: bool,
     #[serde(default)]
@@ -55,7 +55,7 @@ pub(crate) struct Origin {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct Record {
+pub struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<Origin>,
     pub id: String,
@@ -194,7 +194,7 @@ impl Record {
     }
 }
 
-pub(crate) struct History {
+pub struct History {
     root: PathBuf,
 }
 

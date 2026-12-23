@@ -185,6 +185,11 @@ fn typing_over_a_request_declines_it_with_that_text(cx: &mut TestAppContext) {
         assert!(w.debug_bounds("queue").is_none() && w.debug_bounds("stop").is_some());
         if let Some(button) = button {
             click(w, button);
+            // Enter would send the same answer, so check the click first.
+            assert!(
+                chat.read_with(w, |c, _| c.pending.is_some() || c.request_id().is_none()),
+                "{button} did nothing"
+            );
             w.simulate_keystrokes("enter");
         } else {
             w.simulate_keystrokes("enter enter");

@@ -558,7 +558,7 @@ fn text_can_be_copied_before_it_is_sharp(cx: &mut TestAppContext) {
     let keys = if cfg!(target_os = "linux") {
         "ctrl-c"
     } else {
-        "cmd-c"
+        "secondary-c"
     };
     stage.cx.simulate_keystrokes(keys);
     let copied = stage.cx.read_from_clipboard().and_then(|item| item.text());

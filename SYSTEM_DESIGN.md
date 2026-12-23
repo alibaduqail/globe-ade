@@ -1,6 +1,6 @@
 # System design: Globe
 
-> **Status:** Living doc · **Last updated:** 2026-12-21 · **Owners:** the repository owner makes decisions. Agents keep the file current.
+> **Status:** Living doc · **Owners:** the repository owner makes decisions. Agents keep the file current.
 >
 > Grounded in *Designing Data-Intensive Applications*, 2nd ed. (Kleppmann & Riccomini). `[Ch N]` points to the chapter to read when a section feels hard.
 
@@ -10,7 +10,7 @@ Globe is a local, single-user desktop app. It has no server, so the template's q
 
 When two goals conflict, use this order: agents and their work survive a crash, then the window stays responsive, then memory stays low, then new features.
 
-This file describes `main` at commit `7538e8e`. It does not cover the terminals, commands and split views in open pull request #3.
+This file does not cover terminals, Run commands or split views.
 
 Most sections separate what the code does today, marked **Now**, from the planned design, marked **Target**. A target item stays a proposal until the decision log in §15 marks it accepted.
 
@@ -121,7 +121,7 @@ The scale target is about 10 times a heavy user today: 1,500 threads, 5 GB of tr
 
 ## 3. Back-of-envelope estimates  `[Ch 2]`
 
-Globe has no usage data yet. The app is three days old, and no Globe threads were available to measure. The estimates below use one developer's Claude Code transcripts as a stand-in for a heavy user, plus a benchmark of Globe's own snapshot code.
+Globe has no usage data yet. When these numbers were taken, on 2026-12-21, there were no Globe threads to measure. The estimates below use one developer's Claude Code transcripts as a stand-in for a heavy user, plus a benchmark of Globe's own snapshot code.
 
 | Quantity | Estimate | Working |
 |---|---|---|
@@ -614,7 +614,7 @@ Globe writes each session to one store, so there are no dual writes. The provide
 | Agents that wake each other spend the user's allowance | Unexpected cost | Automatic wakes stay off until the user turns them on for a project (D17). The limits in §4.5 apply after that. | Owner to accept D17 and the limits in D14 |
 | A post carries a hidden instruction from one agent to another | A misled agent spreads bad instructions | Label posts as untrusted, and keep permission with the user. Labels lower the risk and don't remove it. | Open |
 | Codex behavior after a crash, and Codex board posts in a real turn, are untested | The design may need a Codex-specific step | Test both before §4.6, steps 1 and 5 | Open |
-| Pull request #3 starts terminals and commands from the window's process | A window crash would still cut them off after the agents move to the host | Decide whether the host owns them before §4.6, step 4 | Open |
+| Terminals and Run commands start from the window's process | A window crash would still cut them off after the agents move to the host | Decide whether the host owns them before §4.6, step 4 | Open |
 | Linux desktops may end the host together with the window | The crash guarantee could fail on some desktops | Run the first test in §4.4 on GNOME and KDE | Open |
 | Each save rewrites the whole transcript | Disk wear and battery drain on long runs. Dropped frames at 120 Hz on very long threads. | §4.3, item 2 | Owner to accept D10 |
 | Startup parses every transcript | Slow launch and high memory at the target scale | §4.3, item 1 | Owner to accept D10 |
@@ -625,7 +625,6 @@ Globe writes each session to one store, so there are no dual writes. The provide
 | Several streams at once were never measured | The frame-rate target with 10 agents is unproven | Benchmark with the scripted Codex server or replayed Claude fixtures before relying on it | Open |
 | GPUI is pre-1.0 | API churn at each upgrade | Exact version pins. Tauri stays the fallback (D2). | Owner |
 | VoiceOver and physical input-method typing are untested | Accessibility gap | Listed as untested in CLAUDE.md | Open |
-| CLAUDE.md still says the first version is macOS only, but Linux builds have shipped since 2026-12-21 | Agents read a stale assumption | Update the working assumptions in CLAUDE.md | Owner |
 
 ---
 
@@ -639,7 +638,7 @@ Newest entries first. **Requested** marks a product direction that a contributor
 | D21 | 2026-12-22 | **Requested:** Flow scrolling in real chats. Each paragraph, list or code block of a reply is a row of its own. The map guesses the height of a row until the row is first drawn. | Move the old rows of up to 64 lines. Measure every row when a thread opens. | A row taller than the window has no neighbour to move against, so the motion would not show. Measuring a long thread would delay opening it. | A long thread has many more rows, about 18 times as many in the benchmark. In a release build, a frame of a flick takes 1 ms of UI thread time instead of 0.5 ms, a streamed batch at 1,000 chunks per second takes 1.1 to 1.3 ms instead of 0.5 ms, and opening a 38 MB thread takes 50 ms instead of 6 ms. The map shifts slightly while its guesses are replaced. Selected rows are drawn even when they scroll out of view, because GPUI's text selection forgets a row that is not drawn. |
 | D20 | 2026-12-22 | Compile the dev profile at `opt-level = 1`, dependencies included | Leave it unoptimized. Dependencies at level 3. Tell people to use `--release`. | `cargo run` is the documented way to start Globe. Unoptimized, a streamed batch took 28 ms of UI thread time, which misses a 60 Hz frame. Now it takes 1 ms. | A first build uses about 4 times the CPU time. A rebuild after an edit takes about 1 s longer. |
 | D19 | 2026-12-22 | Let GPUI reuse the sidebar, the switcher and the chat between frames, and build only the thread rows in view | Redraw everything each frame | A streamed batch costs 0.5 ms of UI thread time instead of 2 ms in a release build | Anything new the sidebar shows of a chat must be in `Chat::summary`. Views are not reused while a screen reader is on. |
-| D19 | 2026-12-22 | **Requested:** settled threads, and no sidebar row for a new thread without unsent text. **Proposed:** settle after a week without activity, and save the drafts of new threads to disk | Settle only by hand. Keep drafts in memory, or save them after the user opts in. | Most saved threads are old, and hid the current ones. A highlighted draft that vanished on quit would lose the user's text. | Draft text is on disk unencrypted, like the transcripts. The week is not configurable. |
+| D19b | 2026-12-22 | **Requested:** settled threads, and no sidebar row for a new thread without unsent text. **Proposed:** settle after a week without activity, and save the drafts of new threads to disk | Settle only by hand. Keep drafts in memory, or save them after the user opts in. | Most saved threads are old, and hid the current ones. A highlighted draft that vanished on quit would lose the user's text. | Draft text is on disk unencrypted, like the transcripts. The week is not configurable. |
 | D18 | 2026-12-22 | Share turns and blocks between a session, its queued saves and the transcript view (`Arc` with copy on write) | Clone on another thread. Wait for D10. | A save and the first view of a thread no longer copy its text. The file format stays the same. | The first change to a block after a save copies that block |
 | D17 | 2026-12-21 | **Proposed:** a mention wakes an idle agent only in a project where the user turned on automatic wakes | Wakes on by default, as an earlier draft had it. Ask the user before each wake. | A wake can spend the user's allowance and send post text to another provider before the user opens the board | Mentions wait for an agent to read them during a turn unless the user enables automatic wakes for that project. |
 | D16 | 2026-12-21 | **Requested:** `SYSTEM_DESIGN.md` is Globe's architecture document | Notes spread over CLAUDE.md and the README | Contributors and agents need one place to look | Every design change must update this file |

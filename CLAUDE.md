@@ -9,12 +9,12 @@ An agentic development environment: an app for running and supervising coding ag
 These are assumptions the owner can overturn, not settled decisions. Build on them, and settle a doubt by prototype instead of by asking.
 
 - Built from scratch as a native desktop app in Rust. GPUI draws the interface. The owner chose it over Tauri on 2026-12-19, and the evidence is under "Why GPUI" below.
-- macOS only for the first version.
-- The app drives existing coding agents, Claude Code first, behind an interface that other agents can implement later. It has no agent loop of its own.
+- It runs on macOS and Linux. CI tests both, so a change has to work on each.
+- The app drives existing coding agents, Claude Code and Codex, behind an interface that other agents can implement later. It has no agent loop of its own.
 - It is single-user, with no accounts, cloud, or sync of its own. globe keeps its state on the local machine. The agents it drives still call their own remote model services.
 - Each task gets its own git worktree. A worktree separates changes. It is not a security sandbox.
 - It borrows Arc's organizing ideas (spaces, pinned items, split view, a command bar) and its feel. It does not copy Arc's branding or exact visuals.
-- The repository is meant to become public under the MIT license. Today it is private and has no license file. Publishing is the owner's call.
+- Treat every push as public. Keep secrets, personal details and real chat text out of commits, fixtures and screenshots. The owner plans an MIT license. Adding it is the owner's call.
 
 The feature set is undecided.
 
@@ -97,6 +97,10 @@ The [CI workflow](.github/workflows/ci.yml) runs the tests below with `cargo tes
 | Run `scripts/check.sh` before work is called done, and merge only when CI's `linux` check is green. | CI runs the same script. Nothing stops a red merge until the owner protects `main` on GitHub. macOS jobs can be cancelled when GitHub has no runner, so `linux` is the check to wait for. |
 | Keep unsafe Rust out of the workspace. | The workspace lint forbids `unsafe_code`. |
 | Keep experiments out of the app and GPUI out of `globe-core`. | Review imports and check `cargo tree --locked -p globe-core`. |
+| Export from `globe-core` only what the app calls. To add a parameter, change the function instead of adding a second one. | [callers.rs](crates/globe-core/tests/callers.rs) names each export that neither crate uses outside tests. Helpers for tests go behind the `test-support` feature. |
+| Docs say what the code does. They never cite a pull request number or the current commit of `main`. | [docs.rs](crates/globe-core/tests/docs.rs) names the file and line. Review statements about platforms and features. |
+| Build a feature into real chats and spaces. Never add a sample or demo page. | `lib.rs` exports only `run`, so Clippy fails on code the app can't reach. A demo page would hide that code. Review how the owner gets to the feature. |
+| After a merge, every control that either side showed must still be there and work. | [Reply tests](crates/globe/src/chat/tests/replies.rs) press the round button and [worktree tests](crates/globe/src/chat/tests/worktrees.rs) look for the running step. Review other views against both parents. |
 | Keep Claude Code wire fields in `globe_core::claude`. Use session types elsewhere. | Review the boundary. [Recording tests](crates/globe-core/tests/recordings.rs) check decoding and encoding against saved exchanges. |
 | Change sessions through `Session::apply`. Add events for new facts and derive status from turns, requests and process state. | Private fields, `Session::status` and [scenario tests](crates/globe-core/tests/scenarios.rs). |
 | Answer only the displayed, still-open request. | `Event::request_expiry` drives the runtime and session. [Runtime tests](crates/globe-core/tests/runtime.rs) cover buffered withdrawals and turn endings. [Button tests](crates/globe/src/chat/tests.rs) replace a request mid-click. |

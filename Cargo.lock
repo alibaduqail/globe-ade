@@ -2019,6 +2019,7 @@ dependencies = [
  "async-channel",
  "async-io",
  "futures-lite",
+ "globe-core",
  "globe-testing",
  "rustix",
  "serde",

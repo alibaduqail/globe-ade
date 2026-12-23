@@ -2,9 +2,8 @@
 //! them.
 //!
 //! [`parse`] reads one line from stdout, and a [`Decoder`] turns it into
-//! session events. [`encode`] writes a [`Command`] as a line for stdin, and
-//! [`parse_host_line`] reads such a line back. [`list_models`] and
-//! [`model_effort`] ask a process what it offers.
+//! session events. [`encode`] writes a [`Command`] as a line for stdin.
+//! [`list_models`] and [`model_effort`] ask a process what it offers.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -330,6 +329,7 @@ pub fn answer_questions(input: &Value, chosen: &[(&str, &str)]) -> Decision {
 }
 
 /// A line the host wrote to stdin, read back.
+#[cfg(feature = "test-support")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostLine {
     pub command: Command,
@@ -338,6 +338,7 @@ pub struct HostLine {
 }
 
 /// Reads back a line [`encode`] could have written. `None` for anything else.
+#[cfg(feature = "test-support")]
 pub fn parse_host_line(line: &str) -> Option<HostLine> {
     let (command, interrupt_id) = match serde_json::from_str(line).ok()? {
         HostWire::User { message } => (Command::Prompt(message.content), None),

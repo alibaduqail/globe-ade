@@ -8,6 +8,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Helpers that only tests may use. tests/callers.rs keeps them out of the app.
+test-support = []
+
 [dependencies]
 async-channel = "2"
 async-io = "2"
@@ -17,5 +21,6 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 
 [dev-dependencies]
+globe-core = { path = ".", features = ["test-support"] }
 globe-testing = { path = "../globe-testing" }
 tempfile = "3"

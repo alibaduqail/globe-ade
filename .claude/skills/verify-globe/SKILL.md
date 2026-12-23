@@ -66,6 +66,7 @@ This builds the app, starts it, saves a picture of its window and quits the copy
 - A passing headless test proves layout and state. It does not prove what was drawn. The headless text system once drew no glyphs at all while every test passed.
 - A picture from `scripts/film.sh` proves what the chat view draws. It does not prove that the app shows it, or how the motion feels.
 - A screenshot proves what was drawn at one moment. It does not prove behavior.
+- Say how the owner reaches the change from a launched app with their own project. Scroll motion once shipped only in a sample page, and the owner never saw it.
 - For frame-rate claims, check that the window was visible and focused for the whole run. A covered window stops drawing and the numbers mean nothing.
 
 ## Cleanup

@@ -10,7 +10,7 @@ Right-click a thread to split, pin, rename, settle or archive it without opening
 
 ### Drafts and empty threads
 
-A new thread has no row until it holds unsent text. **New thread** is highlighted while an empty one is open. Type, and the row appears under **Drafts** with an orange line and the first words as its title. Clear the text and it goes. Change the model or effort of an empty thread, open another one, and check that nothing stays behind. A new thread with a name, a pin, a terminal or a run panel keeps its row without the orange line. One that only has a worktree moves to Settled when you leave it, because the folder can hold edits.
+A new thread has no row until it holds unsent text. **New thread** is highlighted while an empty one is open. Type, and the row appears under **Drafts** with an orange line and the first words as its title. Clear the text and it goes. Change the model, effort or permissions of an empty thread, open another one, and check that nothing stays behind. A new thread with a name, a pin, a terminal or a run panel keeps its row without the orange line. One that only has a worktree moves to Settled when you leave it, because the folder can hold edits.
 
 The text is saved a second after typing pauses, and when the space closes. Reopen the space and check that the composer has it, with the cursor at the end.
 

@@ -1,7 +1,7 @@
 use super::{Chat, Record, Worker, click, open, wait};
-use crate::{chat::Changed, history::History};
+use crate::{accounts::Provider, chat::Changed, history::History, models::Model};
 use globe_core::{
-    runtime::Update,
+    runtime::{Permissions, Update},
     session::{Command, Event, Outcome},
 };
 use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, px, size};
@@ -209,7 +209,6 @@ fn changing_the_space_model_during_checkout_never_redirects_a_queued_prompt(
 }
 
 fn check_submission(cx: &mut TestAppContext, queued: bool) {
-    use crate::{chat::Changed, models::Model};
     cx.update(crate::initialize);
     cx.executor().allow_parking();
     let tmp = tempfile::tempdir().unwrap();
@@ -356,10 +355,7 @@ fn stop_reaches_the_agent_while_a_tool_is_opening(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn claude_runs_the_model_and_effort_named_on_the_button(cx: &mut TestAppContext) {
-    use crate::{
-        history::Source,
-        models::{self, Model},
-    };
+    use crate::{history::Source, models};
     cx.update(crate::initialize);
     cx.executor().allow_parking();
     let named = |id: &str| Model {
@@ -461,7 +457,6 @@ fn claude_runs_the_model_and_effort_named_on_the_button(cx: &mut TestAppContext)
 
 #[gpui::test]
 fn codex_runs_the_effort_named_on_the_button(cx: &mut TestAppContext) {
-    use crate::{accounts::Provider, models::Model};
     cx.update(crate::initialize);
     cx.executor().allow_parking();
     for (chosen, effort) in [(None, "xhigh"), (Some("persistent"), "persistent")] {
@@ -496,7 +491,7 @@ fn codex_runs_the_effort_named_on_the_button(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_level_reported_late_does_not_hold_back_a_queued_prompt(cx: &mut TestAppContext) {
-    use crate::{accounts::Provider, models::Catalog};
+    use crate::models::Catalog;
     cx.update(crate::initialize);
     cx.executor().allow_parking();
     let set = |w: &mut VisualTestContext, level: Option<&str>| {
@@ -584,4 +579,217 @@ fn stop_pressed_during_one_reply_leaves_the_next_one_running(cx: &mut TestAppCon
     chat.read_with(w, |c, _| assert!(!c.queue.paused));
     click(w, "stop");
     chat.read_with(w, |c, _| assert!(c.queue.paused));
+}
+
+/// Like [`program`], and keeps the arguments of each launch in `args`.
+fn recorded_program(dir: &Path) -> std::path::PathBuf {
+    let path = program(dir);
+    let script = fs::read_to_string(&path).unwrap();
+    let script = script.replace("set -eu", "set -eu\nprintf '%s\\n' \"$@\" >> args");
+    globe_testing::script(&path, &script);
+    path
+}
+
+fn permissions(chat: &Entity<Chat>, w: &VisualTestContext) -> Permissions {
+    chat.read_with(w, |c, _| c.record.permissions)
+}
+
+#[gpui::test]
+fn a_thread_keeps_the_permissions_its_first_prompt_was_sent_with(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    for (row, chosen, mode) in [
+        (None, Permissions::Manual, "manual"),
+        (Some("permissions-auto"), Permissions::Auto, "auto"),
+        (
+            Some("permissions-bypass"),
+            Permissions::Bypass,
+            "bypassPermissions",
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = tmp.path().join("support");
+        let mut worker = Worker::start(storage.clone());
+        let (chat, w) = open(cx, Record::new(tmp.path().into()), &worker);
+        fs::write(tmp.path().join("release"), "").unwrap();
+        chat.update(w, |c, _| c.executable = Some(recorded_program(tmp.path())));
+        w.simulate_input("go");
+        if let Some(row) = row {
+            click(w, "choose-permissions");
+            click(w, row);
+            assert!(w.debug_bounds("permissions-menu").is_none());
+        }
+        assert_eq!(permissions(&chat, w), chosen);
+        // The menu gives the keyboard back to the draft, which it left alone.
+        w.simulate_input(" on");
+        chat.read_with(w, |c, cx| assert_eq!(c.draft_value(cx).as_ref(), "go on"));
+        click(w, "send");
+        wait(&chat, w, |c| !c.busy());
+        assert!(w.debug_bounds("choose-permissions").is_none());
+        chat.update(w, |c, _| c.shutdown());
+        worker.finish();
+
+        // Reopening the thread starts a new process with the same permissions.
+        let worker = Worker::start(storage.clone());
+        let saved = History::new(storage).load(tmp.path()).unwrap().remove(0);
+        let (chat, w) = open(cx, saved, &worker);
+        assert!(w.debug_bounds("choose-permissions").is_none());
+        chat.update(w, |c, _| c.executable = Some(tmp.path().join("replay")));
+        w.simulate_input("again");
+        click(w, "send");
+        wait(&chat, w, |c| !c.busy());
+        let args = fs::read_to_string(tmp.path().join("args")).unwrap();
+        let args: Vec<_> = args.lines().collect();
+        let modes: Vec<_> = args
+            .windows(2)
+            .filter(|pair| pair[0] == "--permission-mode")
+            .map(|pair| pair[1])
+            .collect();
+        assert_eq!(modes, [mode, mode]);
+        chat.update(w, |c, _| c.shutdown());
+    }
+}
+
+#[gpui::test]
+fn codex_receives_the_permissions_of_the_thread(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let worker = Worker::start(root.join("support"));
+    let mut record = Record::new(root.clone());
+    record.model = Some(Model {
+        provider: Provider::Codex,
+        ..Model::default()
+    });
+    let (chat, w) = open(cx, record, &worker);
+    let program = super::worktrees::codex(&root, &root, "gpt-6.2-sol");
+    let script = fs::read_to_string(&program)
+        .unwrap()
+        .replace("workspaceWrite", "dangerFullAccess")
+        .replace("on-request", "never");
+    globe_testing::script(&program, &script);
+    chat.update(w, |c, _| c.executable = Some(program));
+    click(w, "choose-permissions");
+    click(w, "permissions-bypass");
+    w.simulate_input("go");
+    click(w, "send");
+    wait(&chat, w, |c| !c.busy());
+    let wire = fs::read_to_string(root.join("codex-input")).unwrap();
+    let turn: serde_json::Value = serde_json::from_str(wire.lines().last().unwrap()).unwrap();
+    assert_eq!(turn["method"], "turn/start");
+    assert_eq!(turn["params"]["sandboxPolicy"]["type"], "dangerFullAccess");
+    assert_eq!(turn["params"]["approvalPolicy"], "never");
+    chat.update(w, |c, _| c.shutdown());
+}
+
+#[gpui::test]
+fn the_permissions_menu_closes_without_a_choice_and_works_from_the_keyboard(
+    cx: &mut TestAppContext,
+) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let tmp = tempfile::tempdir().unwrap();
+    let worker = Worker::start(tmp.path().join("support"));
+    let (chat, w) = open(cx, Record::new(tmp.path().into()), &worker);
+    // The label goes in a narrow pane, and the button and its menu stay inside the window.
+    for (width, height, labelled) in [
+        (1000., 700., true),
+        (740., 520., true),
+        (448., 484., false),
+        (330., 300., false),
+        (200., 300., false),
+    ] {
+        w.simulate_resize(size(px(width), px(height)));
+        w.run_until_parked();
+        let button = w.debug_bounds("choose-permissions").unwrap();
+        assert!(w.debug_bounds("choose-model").unwrap().right() < button.left());
+        assert!(button.right() < w.debug_bounds("send").unwrap().left());
+        assert_eq!(
+            w.debug_bounds("permissions-label").is_some(),
+            labelled,
+            "{width}"
+        );
+        if width < 300. {
+            continue;
+        }
+        for close in 0..3 {
+            click(w, "choose-permissions");
+            let menu = w.debug_bounds("permissions-menu").unwrap();
+            assert!(
+                menu.left() >= px(0.) && menu.right() <= px(width),
+                "{width}"
+            );
+            assert!(menu.top() >= px(0.) && menu.bottom() <= button.top());
+            match close {
+                0 => w.simulate_keystrokes("escape"),
+                1 => click(w, "choose-permissions"),
+                _ => w.simulate_click(gpui::point(px(3.), px(3.)), Default::default()),
+            }
+            assert!(w.debug_bounds("permissions-menu").is_none(), "{close}");
+            assert_eq!(permissions(&chat, w), Permissions::Manual);
+        }
+    }
+    click(w, "choose-permissions");
+    w.simulate_keystrokes("down down enter");
+    assert_eq!(permissions(&chat, w), Permissions::Auto);
+    w.simulate_input("typed");
+    chat.read_with(w, |c, cx| {
+        assert_eq!(c.draft_value(cx).as_ref(), "typed");
+        assert!(!c.untouched());
+    });
+}
+
+#[gpui::test]
+fn permissions_that_change_during_the_worktree_check_hold_the_prompt_back(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = super::worktrees::project(tmp.path());
+    let worker = Worker::start(tmp.path().join("support"));
+    let (chat, w) = open(cx, Record::new(root), &worker);
+    chat.update(w, |c, _| c.executable = Some(program(tmp.path())));
+    w.simulate_input("careful");
+    let change = w.update(|_, cx| {
+        cx.subscribe(&chat, |chat, _: &Changed, cx| {
+            chat.update(cx, |c, _| {
+                if c.checkout.preparing.is_some() {
+                    c.record.permissions = Permissions::Bypass;
+                }
+            });
+        })
+    });
+    click(w, "send");
+    wait(&chat, w, |c| !c.busy());
+    drop(change);
+    chat.read_with(w, |c, cx| {
+        assert!(c.agent.is_none() && c.turns().is_empty());
+        assert!(c.error.as_ref().unwrap().contains("permissions"));
+        assert_eq!(c.draft_value(cx).as_ref(), "careful");
+    });
+}
+
+#[gpui::test]
+fn a_thread_that_already_has_messages_never_offers_permissions(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    let tmp = tempfile::tempdir().unwrap();
+    let worker = Worker::start(tmp.path().join("support"));
+    let mut record = Record::new(tmp.path().into());
+    record
+        .session
+        .import_exchange("before".into(), "reply".into());
+    // Threads saved before this setting existed asked about everything.
+    let mut saved = serde_json::to_value(&record).unwrap();
+    assert!(
+        saved
+            .as_object_mut()
+            .unwrap()
+            .remove("permissions")
+            .is_some()
+    );
+    let record: Record = serde_json::from_value(saved).unwrap();
+    let (chat, w) = open(cx, record, &worker);
+    assert_eq!(permissions(&chat, w), Permissions::Manual);
+    assert!(w.debug_bounds("choose-model").is_some());
+    assert!(w.debug_bounds("choose-permissions").is_none());
 }

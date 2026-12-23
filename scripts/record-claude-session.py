@@ -311,6 +311,17 @@ def permission_interrupt(session):
     session.wait_result()
 
 
+def permission_mode(session):
+    # The mode decides, so a request here ends the turn early and fails the script.
+    session.say(WRITE_HELLO)
+    msg = session.wait(
+        lambda m: is_permission_request(m) or m.get("type") == "result", "the turn's result"
+    )
+    if is_permission_request(msg):
+        answer(session, msg, {"behavior": "deny", "message": "Not the expected request."})
+        raise Failed("this mode asked for permission")
+
+
 def interrupt(session):
     session.say(COUNT)
     session.wait_deltas(12)
@@ -419,6 +430,12 @@ SCENARIOS = {
     "permission-allow": [("permission-allow", permission_allow, ASK_HOST)],
     "permission-deny": [("permission-deny", permission_deny, ASK_HOST)],
     "permission-interrupt": [("permission-interrupt", permission_interrupt, ASK_HOST)],
+    "permission-auto": [
+        ("permission-auto", permission_mode, (*ASK_HOST, "--permission-mode", "auto")),
+    ],
+    "permission-bypass": [
+        ("permission-bypass", permission_mode, (*ASK_HOST, "--permission-mode", "bypassPermissions")),
+    ],
     "ask-question": [("ask-question", ask_question, ASK_HOST)],
     "interrupt": [("interrupt", interrupt, ())],
     "interrupt-then-continue": [("interrupt-then-continue", interrupt_then_continue, ())],

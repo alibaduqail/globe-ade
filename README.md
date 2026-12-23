@@ -62,6 +62,12 @@ The row at the bottom of the sidebar holds the spaces you used last, and any spa
 
 The button under each draft names the model and effort the next prompt will use. Click it to change them. Each model family that Claude Code and Codex offer your account has one row, with its versions beside it. You can also search, or type an exact model ID and choose its provider. The globe beside the list sets how hard the model works: click a band, or drag up and down. Changing either during a reply affects the next prompt.
 
+In a new thread, the button beside it sets what the agent may do without asking. The thread keeps that choice, and the button goes away once you send the first message. Every new thread starts on **Manual**.
+
+- **Manual** asks you. Claude Code asks before edits and most commands. Codex works freely in its folder and asks before it leaves its sandbox.
+- **Auto** lets the provider’s own reviewer answer in your place. It can refuse a step.
+- **Bypass permissions** never asks for permission. The agent can change anything your account can, and Codex runs without its sandbox.
+
 Switching providers keeps the transcript and working folder but starts a fresh provider session. To give the new agent context, click **Insert last exchange**. Review or edit the text before sending. Globe never transfers earlier messages automatically.
 
 ## Work inside a thread
@@ -99,7 +105,7 @@ Check which folder the agent will work in.
 - **With Git**, sending the first message or opening a tool in a new chat creates a separate worktree from the selected base. Newer edits stay in your original folder. When the agent finishes, click **Changes** to review its work.
 - **Without Git**, agents edit files directly in the folder you opened. All chats for that project share those files.
 
-Agents can take some actions without asking. When an agent asks for permission, choose **Allow once** or **Deny**. Clicking **Stop** interrupts the agent. It doesn't undo earlier edits.
+Agents can take some actions without asking, and on **Bypass permissions** they never ask first. When an agent asks for permission, choose **Allow once** or **Deny**. Clicking **Stop** interrupts the agent. It doesn't undo earlier edits.
 
 Globe saves your chats on your computer without encrypting them. Each provider can send your messages and relevant project content to its online service.
 

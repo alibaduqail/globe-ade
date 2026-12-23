@@ -13,7 +13,7 @@ use common::{Line, recording, replay, transcript};
 use futures_lite::future::FutureExt;
 use globe_core::claude;
 use globe_core::git::{Checked, Workspace};
-use globe_core::runtime::{Runtime, Update, start_claude};
+use globe_core::runtime::{Permissions, Runtime, Settings, Update, start_claude};
 use globe_core::session::{Command, Diagnostics, Event, Outcome, Session};
 use rustix::process::{Pid, test_kill_process};
 use tempfile::tempdir;
@@ -24,10 +24,10 @@ fn executable(folder: &Path, script: &str) -> PathBuf {
     path
 }
 
-/// Resumes the session's own conversation with the CLI's default model and effort.
+/// Resumes the session's own conversation with nothing picked.
 fn start(program: PathBuf, cwd: Checked, session: &Session) -> (Runtime, Receiver<Update>) {
     let resume = session.info().map(|info| info.id.clone());
-    start_claude(program, cwd, session, resume, None, None)
+    start_claude(program, cwd, session, resume, Settings::default())
 }
 
 fn checked(project: &Path) -> Checked {
@@ -103,28 +103,42 @@ fn play(session: &mut Session, scenario: &str) {
     );
     assert!(args.contains(&"--safe-mode") && args.contains(&"--strict-mcp-config"));
     assert!(!args.contains(&"--effort"));
+    assert!(
+        args.windows(2)
+            .any(|a| a == ["--permission-mode", "manual"])
+    );
     let target = args.windows(2).find(|a| a[0] == "--resume").map(|a| a[1]);
     assert_eq!(target, resume.as_ref().map(|id| id.as_str()));
 }
 
 #[test]
-fn claude_receives_the_selected_effort() {
-    let dir = tempdir().expect("project");
-    let program = executable(dir.path(), "printf '%s\\n' \"$@\" > args");
-    let (_runtime, updates) = start_claude(
-        program,
-        checked(dir.path()),
-        &Session::new(),
-        None,
-        Some("opus".into()),
-        Some("xhigh".into()),
-    );
-    assert_eq!(event(&updates), Event::ProcessStarted);
-    assert_eq!(event(&updates), Event::ProcessExited { code: Some(0) });
-    let args = fs::read_to_string(dir.path().join("args")).expect("read CLI arguments");
-    let args: Vec<_> = args.lines().collect();
-    assert!(args.windows(2).any(|a| a == ["--model", "opus"]));
-    assert!(args.windows(2).any(|a| a == ["--effort", "xhigh"]));
+fn claude_receives_the_selected_settings() {
+    for (permissions, mode) in [
+        (Permissions::Manual, "manual"),
+        (Permissions::Auto, "auto"),
+        (Permissions::Bypass, "bypassPermissions"),
+    ] {
+        let dir = tempdir().expect("project");
+        let program = executable(dir.path(), "printf '%s\\n' \"$@\" > args");
+        let (_runtime, updates) = start_claude(
+            program,
+            checked(dir.path()),
+            &Session::new(),
+            None,
+            Settings {
+                model: Some("opus".into()),
+                effort: Some("xhigh".into()),
+                permissions,
+            },
+        );
+        assert_eq!(event(&updates), Event::ProcessStarted);
+        assert_eq!(event(&updates), Event::ProcessExited { code: Some(0) });
+        let args = fs::read_to_string(dir.path().join("args")).expect("read CLI arguments");
+        let args: Vec<_> = args.lines().collect();
+        assert!(args.windows(2).any(|a| a == ["--model", "opus"]));
+        assert!(args.windows(2).any(|a| a == ["--effort", "xhigh"]));
+        assert!(args.windows(2).any(|a| a == ["--permission-mode", mode]));
+    }
 }
 
 #[test]

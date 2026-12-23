@@ -1,6 +1,7 @@
 //! A prompt on its way to the agent. The worktree check runs in between, and the
 //! user can pick another model while it does.
 use super::{Chat, Model};
+use globe_core::runtime::{Permissions, Settings};
 use gpui::App;
 
 /// The fields stay private to this file: [`Submission::confirm`] is the only way
@@ -12,13 +13,14 @@ pub(super) struct Submission {
     text: String,
     model: Model,
     effort: Option<String>,
+    permissions: Permissions,
 }
 
-/// A prompt that still goes to the model and effort shown when it was submitted.
+/// A prompt that still goes to the model, effort and permissions shown when it was submitted.
 pub(super) struct Confirmed {
     pub text: String,
     pub model: Model,
-    pub effort: Option<String>,
+    pub settings: Settings,
 }
 
 impl Submission {
@@ -28,6 +30,7 @@ impl Submission {
             model: chat.model(cx),
             chosen: chat.record.effort.clone(),
             effort: chat.level(cx),
+            permissions: chat.record.permissions,
         }
     }
 
@@ -49,13 +52,18 @@ impl Submission {
     pub fn matches(&self, chat: &Chat, cx: &App) -> bool {
         (self.model == *chat.choice() || self.model == chat.model(cx))
             && (self.chosen == chat.record.effort || self.effort == chat.level(cx))
+            && self.permissions == chat.record.permissions
     }
 
     pub fn confirm(self, chat: &Chat, cx: &App) -> Option<Confirmed> {
         self.matches(chat, cx).then_some(Confirmed {
             text: self.text,
+            settings: Settings {
+                model: self.model.id.clone(),
+                effort: self.effort,
+                permissions: self.permissions,
+            },
             model: self.model,
-            effort: self.effort,
         })
     }
 }

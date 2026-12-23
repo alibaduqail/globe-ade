@@ -9,11 +9,14 @@ use crate::{
 };
 use globe_core::{
     git::Checked,
-    runtime::{self, Runtime, Update},
+    runtime::{self, Runtime, Settings, Update},
     session::{Command, Decision, Event, Outcome, RequestId, Status, TurnState},
 };
 use gpui::{prelude::*, *};
-use gpui_component::input::{InputEvent, InputState, TextareaState};
+use gpui_component::{
+    input::{InputEvent, InputState, TextareaState},
+    menu::PopupMenu,
+};
 use std::{
     borrow::Cow,
     path::PathBuf,
@@ -23,6 +26,7 @@ use std::{
 mod checkout;
 mod composer;
 mod mentions;
+mod permissions;
 mod queue;
 mod requests;
 mod selection;
@@ -132,11 +136,17 @@ impl Summary<'_> {
 }
 
 struct Agent {
-    effort: Option<String>,
     model: Model,
+    settings: Settings,
     runtime: Runtime,
     updates: async_channel::Receiver<Update>,
     receiver: Task<()>,
+}
+
+/// What is open above the composer.
+enum Picker {
+    Model(Entity<ModelPicker>),
+    Permissions(Entity<PopupMenu>),
 }
 
 /// What a chat needs once it is on screen. Most saved threads never are, so
@@ -152,7 +162,7 @@ pub(crate) struct Chat {
     queue: queue::Queue,
     record: Record,
     default_model: Model,
-    picker: Option<Entity<ModelPicker>>,
+    picker: Option<Picker>,
     checkout: Checkout,
     tools: Tools,
     environment: Entity<crate::environment::Environment>,
@@ -359,7 +369,10 @@ impl Chat {
 
     /// The user has not chosen anything here yet.
     pub fn untouched(&self) -> bool {
-        self.can_reuse() && self.record.model.is_none() && self.record.effort.is_none()
+        self.can_reuse()
+            && self.record.model.is_none()
+            && self.record.effort.is_none()
+            && self.record.permissions == Default::default()
     }
 
     fn needs_attention(&self) -> bool {
@@ -426,7 +439,10 @@ impl Chat {
     pub fn draft_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) -> FocusHandle {
         self.look_for_repository(cx);
         if let Some(picker) = &self.picker {
-            picker.read(cx).focus_handle(cx)
+            match picker {
+                Picker::Model(picker) => picker.read(cx).focus_handle(cx),
+                Picker::Permissions(menu) => menu.focus_handle(cx),
+            }
         } else if let Page::Loading(focus) = &self.checkout.page {
             focus.clone()
         } else if let Page::Review(review) = &self.checkout.page {
@@ -569,12 +585,12 @@ impl Chat {
         let Some(Confirmed {
             text,
             model,
-            effort,
+            settings,
         }) = submission.confirm(self, cx)
         else {
             self.pause_queue();
             self.error = Some(
-                "Model or effort changed during checkout. Review the message before sending."
+                "Model, effort or permissions changed during checkout. Review the message before sending."
                     .into(),
             );
             cx.notify();
@@ -583,7 +599,7 @@ impl Chat {
         if self
             .agent
             .as_ref()
-            .is_some_and(|agent| agent.model != model || agent.effort != effort)
+            .is_some_and(|agent| agent.model != model || agent.settings != settings)
         {
             self.agent = None;
         }
@@ -600,17 +616,15 @@ impl Chat {
                     cwd,
                     &self.record.session,
                     resume,
-                    model.id.clone(),
-                    effort.clone(),
+                    settings.clone(),
                 ),
                 Provider::Codex => runtime::start_codex(
                     program,
                     cwd,
                     &self.record.session,
                     resume,
-                    model.id.clone(),
                     model.backend.clone(),
-                    effort.clone(),
+                    settings.clone(),
                 ),
             };
             let queued = updates.clone();
@@ -633,8 +647,8 @@ impl Chat {
                 }
             });
             self.agent = Some(Agent {
-                effort,
                 model,
+                settings,
                 runtime,
                 updates: queued,
                 receiver,

@@ -13,7 +13,7 @@ use async_io::{Timer, block_on};
 use futures_lite::future::FutureExt;
 use globe_core::claude;
 use globe_core::git::{Checked, Workspace};
-use globe_core::runtime::{Runtime, Update, start_codex};
+use globe_core::runtime::{Permissions, Runtime, Settings, Update, start_codex};
 use globe_core::session::{
     Ask, BlockState, Command, Decision, Diagnostics, Event, ItemContent, Outcome, Session,
     ToolInput, TurnState,
@@ -40,8 +40,7 @@ fn real_codex_answers_in_a_temporary_project() {
         &session,
         None,
         None,
-        None,
-        None,
+        Settings::default(),
     );
     runtime
         .send(Command::Prompt(
@@ -79,21 +78,40 @@ fn checked(project: &Path) -> Checked {
 }
 
 fn start(dir: &Path, session: &Session, model: &str, body: &str) -> (Runtime, Receiver<Update>) {
-    start_with_options(dir, session, model, body, "user", None)
+    let settings = Settings {
+        model: Some(model.into()),
+        ..Settings::default()
+    };
+    start_with_settings(dir, session, settings, body, Permissions::Manual)
 }
 
-fn start_with_options(
+/// The sandbox a thread asks for, the one Codex reports, when it asks and who answers.
+fn rules(permissions: Permissions) -> [&'static str; 4] {
+    match permissions {
+        Permissions::Manual => ["workspace-write", "workspaceWrite", "on-request", "user"],
+        Permissions::Auto => [
+            "workspace-write",
+            "workspaceWrite",
+            "on-request",
+            "auto_review",
+        ],
+        Permissions::Bypass => ["danger-full-access", "dangerFullAccess", "never", "user"],
+    }
+}
+
+/// `applied` is what the server says it runs, whatever it was asked for.
+fn start_with_settings(
     dir: &Path,
     session: &Session,
-    model: &str,
+    settings: Settings,
     body: &str,
-    reviewer: &str,
-    effort: Option<&str>,
+    applied: Permissions,
 ) -> (Runtime, Receiver<Update>) {
+    let [_, sandbox, approval, reviewer] = rules(applied);
     let program = dir.join("mock codex");
     let config = json!({
-        "thread":{"id":"thread"}, "model":model,"modelProvider":"local", "cwd":dir,
-        "sandbox":{"type":"workspaceWrite"},"approvalPolicy":"on-request","approvalsReviewer":reviewer
+        "thread":{"id":"thread"}, "model":settings.model,"modelProvider":"local", "cwd":dir,
+        "sandbox":{"type":sandbox},"approvalPolicy":approval,"approvalsReviewer":reviewer
     });
     let script = r#"#!/bin/sh
 set -eu
@@ -115,9 +133,8 @@ echo '{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"t","s
         checked(dir),
         session,
         session.info().map(|i| i.id.clone()),
-        Some(model.into()),
         Some("local".into()),
-        effort.map(str::to_owned),
+        settings,
     );
     runtime
         .send(Command::Prompt("prompt\nwith newline".into()))
@@ -162,10 +179,14 @@ fn stream_and_resume_the_same_thread_with_a_new_model_and_effort() {
         .into_iter()
         .enumerate()
     {
-        let (_runtime, updates) = start_with_options(
+        let (_runtime, updates) = start_with_settings(
             dir.path(),
             &session,
-            model,
+            Settings {
+                model: Some(model.into()),
+                effort: effort.map(str::to_owned),
+                ..Settings::default()
+            },
             r#"
 cat <<'JSON'
 {"method":"item/started","params":{"threadId":"thread","turnId":"t","item":{"type":"agentMessage","id":"a","text":""}}}
@@ -175,8 +196,7 @@ cat <<'JSON'
 {"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t","status":"completed"}}}
 JSON
 "#,
-            "user",
-            effort,
+            Permissions::Manual,
         );
         let mut streamed = String::new();
         drain(&updates, &mut session, |event| {
@@ -371,21 +391,43 @@ echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"nex
 }
 
 #[test]
-fn never_send_a_prompt_if_codex_substitutes_automatic_review() {
-    let dir = tempdir().expect("worktree");
-    let (_runtime, updates) =
-        start_with_options(dir.path(), &Session::new(), "test", "", "auto_review", None);
-    let mut error = false;
-    while let Ok(update) = updates.recv_blocking() {
-        match update {
-            Update::Event(Event::ProcessStarted | Event::ProcessExited { .. }) => {}
-            Update::Error(message) => {
-                assert!(message.contains("manual approval"), "{message}");
-                error = true;
+fn a_prompt_runs_only_under_the_permissions_chosen_for_it() {
+    let all = [Permissions::Manual, Permissions::Auto, Permissions::Bypass];
+    for (chosen, applied) in all.iter().flat_map(|a| all.iter().map(move |b| (*a, *b))) {
+        let dir = tempdir().expect("worktree");
+        let settings = Settings {
+            model: Some("test".into()),
+            permissions: chosen,
+            ..Settings::default()
+        };
+        let done = r#"echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t","status":"completed"}}}'"#;
+        let (_runtime, updates) =
+            start_with_settings(dir.path(), &Session::new(), settings, done, applied);
+        let (mut errors, mut finished) = (Vec::new(), false);
+        while let Ok(update) = updates.recv_blocking() {
+            match update {
+                Update::Error(message) => errors.push(message),
+                Update::Event(Event::TurnFinished { outcome }) => {
+                    finished = outcome == Outcome::Completed
+                }
+                Update::Event(_) => {}
             }
-            other => panic!("unexpected {other:?}"),
+        }
+        let lines = received(dir.path());
+        let [sandbox, policy, approval, reviewer] = rules(chosen);
+        assert_eq!(lines[2]["params"]["sandbox"], sandbox);
+        for line in &lines[2..] {
+            assert_eq!(line["params"]["approvalPolicy"], approval);
+            assert_eq!(line["params"]["approvalsReviewer"], reviewer);
+        }
+        if chosen == applied {
+            assert_eq!(errors, Vec::<String>::new());
+            assert!(finished);
+            assert_eq!(lines[3]["method"], "turn/start");
+            assert_eq!(lines[3]["params"]["sandboxPolicy"]["type"], policy);
+        } else {
+            assert!(errors[0].contains("permissions"), "{errors:?}");
+            assert_eq!(lines.len(), 3, "{chosen:?} ran as {applied:?}");
         }
     }
-    assert!(error);
-    assert_eq!(received(dir.path()).len(), 3);
 }

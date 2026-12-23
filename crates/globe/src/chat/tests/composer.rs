@@ -144,23 +144,13 @@ fn queued_turns_wait_for_success_and_keep_the_new_draft(cx: &mut TestAppContext)
         wait(&chat, w, |c| !c.busy());
         let lines = fs::read_to_string(tmp.path().join("prompts")).unwrap();
         chat.read_with(w, |c, cx| {
-            assert_eq!(
-                c.draft.as_ref().unwrap().read(cx).value().as_ref(),
-                "unsent"
-            )
+            assert_eq!(c.draft_field().unwrap().read(cx).value().as_ref(), "unsent")
         });
         if pause {
             assert_eq!(lines.lines().count(), 1);
             click(w, "queue-edit");
             chat.read_with(w, |c, cx| {
-                assert!(
-                    c.draft
-                        .as_ref()
-                        .unwrap()
-                        .read(cx)
-                        .value()
-                        .contains("second")
-                )
+                assert!(c.draft_field().unwrap().read(cx).value().contains("second"))
             });
         } else {
             assert_eq!(lines.lines().count(), 3);

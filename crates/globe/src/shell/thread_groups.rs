@@ -142,7 +142,7 @@ impl Shell {
         if space.page == Page::Chat {
             for i in space.panes(cx) {
                 let thread = &space.threads[i];
-                if thread.read(cx).pane_focus.contains_focused(w, cx) {
+                if thread.read(cx).pane_focused(w, cx) {
                     return thread.clone();
                 }
             }
@@ -260,7 +260,7 @@ impl Shell {
     pub(super) fn thread_content(
         &self,
         index: usize,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let space = &self.spaces[index];
@@ -329,11 +329,12 @@ impl Shell {
             .track_scroll(&space.pane_scroll);
         for (pos, i) in panes.into_iter().enumerate() {
             let thread = &space.threads[i];
+            let focus = thread.update(cx, |chat, cx| chat.pane_focus(window, cx));
             strip = strip.child(
                 div()
                     .id(("pane", thread.entity_id()))
                     .debug_selector(move || format!("thread-pane-{pos}"))
-                    .track_focus(&thread.read(cx).pane_focus)
+                    .track_focus(&focus)
                     .flex_1()
                     .min_w(px(424.))
                     .h_full()

@@ -38,6 +38,10 @@ impl EventEmitter<Changed> for Chat {}
 pub(crate) struct Settled;
 impl EventEmitter<Settled> for Chat {}
 
+/// The user moved into this chat's pane.
+pub(crate) struct Focused;
+impl EventEmitter<Focused> for Chat {}
+
 #[derive(Clone)]
 struct Submission {
     /// The level the user picked, if any. `effort` is the one that runs.
@@ -124,8 +128,15 @@ struct Agent {
     receiver: Task<()>,
 }
 
+/// What a chat needs once it is on screen. Most saved threads never are, so
+/// views, observers and lookups belong here and not in [`Chat::with_default`].
+struct Shown {
+    draft: Entity<TextareaState>,
+    live: Entity<Live>,
+    focus: FocusHandle,
+}
+
 pub(crate) struct Chat {
-    pub(crate) pane_focus: FocusHandle,
     mentions: mentions::Mentions,
     queue: queue::Queue,
     record: Record,
@@ -148,30 +159,28 @@ pub(crate) struct Chat {
     choices: Vec<Vec<String>>,
     /// The request on screen when the draft was last blank.
     reply_to: Option<RequestId>,
-    live: Entity<Live>,
     needs_sync: bool,
-    /// Built when the chat is first shown. Most saved threads never are.
-    draft: Option<Entity<TextareaState>>,
+    shown: Option<Shown>,
     draft_save: Option<Task<()>>,
     rename: Option<Entity<InputState>>,
 }
 
 impl Chat {
     #[cfg(test)]
-    pub fn new(record: Record, archive: Option<Archive>, cx: &mut Context<Self>) -> Self {
+    pub fn new(record: Record, archive: Option<Archive>, cx: &mut App) -> Self {
         let environment = cx.new(|_| Default::default());
-        Self::with_default(record, archive, Model::default(), environment, cx)
+        Self::with_default(record, archive, Model::default(), environment)
     }
 
+    /// Runs for every saved thread at launch. It takes no context, so that it
+    /// can't create or observe anything. That belongs in [`Shown`].
     pub fn with_default(
         record: Record,
         archive: Option<Archive>,
         default_model: Model,
         environment: Entity<crate::environment::Environment>,
-        cx: &mut Context<Self>,
     ) -> Self {
         Self {
-            pane_focus: cx.focus_handle(),
             mentions: Default::default(),
             queue: Default::default(),
             checkout: Checkout::new(&record),
@@ -192,18 +201,39 @@ impl Chat {
             error: None,
             choices: Vec::new(),
             reply_to: None,
-            live: cx.new(Live::new),
             needs_sync: true,
-            draft: None,
+            shown: None,
             draft_save: None,
             rename: None,
         }
     }
 
     fn draft(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<TextareaState> {
-        if let Some(draft) = &self.draft {
-            return draft.clone();
+        self.shown(window, cx).draft.clone()
+    }
+
+    fn live(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<Live> {
+        self.shown(window, cx).live.clone()
+    }
+
+    /// The handle of the pane around the chat, which sends [`Focused`].
+    pub fn pane_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) -> FocusHandle {
+        self.shown(window, cx).focus.clone()
+    }
+
+    pub fn pane_focused(&self, window: &Window, cx: &App) -> bool {
+        let shown = self.shown.as_ref();
+        shown.is_some_and(|shown| shown.focus.contains_focused(window, cx))
+    }
+
+    fn shown(&mut self, window: &mut Window, cx: &mut Context<Self>) -> &Shown {
+        if self.shown.is_none() {
+            self.shown = Some(self.build(window, cx));
         }
+        self.shown.as_ref().expect("built above")
+    }
+
+    fn build(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Shown {
         let draft = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 5)
@@ -222,20 +252,32 @@ impl Chat {
         })
         .detach();
         cx.observe_global::<Catalog>(|chat, cx| {
-            chat.live.update(cx, |_, cx| cx.notify());
+            if let Some(shown) = &chat.shown {
+                shown.live.update(cx, |_, cx| cx.notify());
+            }
             cx.notify();
         })
         .detach();
-        self.draft = Some(draft.clone());
+        let focus = cx.focus_handle();
+        cx.on_focus_in(&focus, window, |_, _, cx| cx.emit(Focused))
+            .detach();
         self.checkout.find_repository(&self.record);
-        draft
+        Shown {
+            draft,
+            live: cx.new(Live::new),
+            focus,
+        }
+    }
+
+    /// The composer, if this chat has been on screen.
+    fn draft_field(&self) -> Option<&Entity<TextareaState>> {
+        self.shown.as_ref().map(|shown| &shown.draft)
     }
 
     /// Blank until the composer is built. Only a new thread has text before
     /// that, and a new thread has no requests or queue.
     fn draft_value(&self, cx: &App) -> SharedString {
-        let draft = self.draft.as_ref();
-        draft
+        self.draft_field()
             .map(|draft| draft.read(cx).value())
             .unwrap_or_default()
     }
@@ -431,7 +473,7 @@ impl Chat {
     /// Copies the composer into the record until the first prompt is sent. The
     /// file follows once typing pauses, or when the chat shuts down.
     fn keep_draft(&mut self, cx: &mut Context<Self>) {
-        let Some(draft) = self.draft.as_ref().filter(|_| self.record.unsent()) else {
+        let Some(draft) = self.draft_field().filter(|_| self.record.unsent()) else {
             return;
         };
         self.record.draft = draft.read(cx).value().to_string();
@@ -712,7 +754,7 @@ impl Chat {
             match &event {
                 Event::Sent(Command::Prompt(text)) => {
                     if !self.acknowledge_queued(text)
-                        && let Some(draft) = &self.draft
+                        && let Some(draft) = self.draft_field()
                         && draft.read(cx).value().as_ref() == text
                     {
                         draft.update(cx, |draft, cx| draft.set_value("", window, cx));
@@ -724,7 +766,7 @@ impl Chat {
                     decision: Decision::Deny { message },
                     ..
                 }) if *message == requests::denial(&self.draft_value(cx)) => {
-                    if let Some(draft) = &self.draft {
+                    if let Some(draft) = self.draft_field() {
                         draft.update(cx, |draft, cx| draft.set_value("", window, cx));
                     }
                 }
@@ -761,7 +803,7 @@ impl Chat {
         if old_request != self.request_id() {
             self.choices.clear();
             let hint = self.placeholder();
-            if let Some(draft) = &self.draft {
+            if let Some(draft) = self.draft_field() {
                 draft.update(cx, |draft, cx| draft.set_placeholder(hint, window, cx));
             }
         }
@@ -783,9 +825,11 @@ impl Chat {
         if !other
             && let Some(block) = streamed
             && (waiting
-                || self
-                    .live
-                    .update(cx, |live, cx| live.stream(&self.record.session, block, cx)))
+                || self.shown.as_ref().is_some_and(|shown| {
+                    shown
+                        .live
+                        .update(cx, |live, cx| live.stream(&self.record.session, block, cx))
+                }))
         {
             return;
         }
@@ -866,8 +910,7 @@ impl Chat {
     /// reaches the same answer.
     pub fn settle_if_idle(&mut self, now_ms: u64, cx: &mut Context<Self>) {
         let composing = self
-            .draft
-            .as_ref()
+            .draft_field()
             .is_some_and(|draft| !draft.read(cx).value().trim().is_empty());
         if self.open()
             && (self.record.bare() || self.record.idle(now_ms))

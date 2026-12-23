@@ -255,7 +255,7 @@ impl Chat {
     ) -> Div {
         let empty = self.record.session.turns().is_empty();
         if self.needs_sync && !empty {
-            self.live.update(cx, |live, cx| {
+            self.live(window, cx).update(cx, |live, cx| {
                 live.sync(&self.record.session, &self.record.sources, cx)
             });
             self.needs_sync = false;
@@ -266,6 +266,7 @@ impl Chat {
             px(30.)
         };
         // The transcript runs to the edge of the pane, where its map is.
+        let live = self.live(window, cx);
         let mut body = div()
             .flex()
             .flex_col()
@@ -349,7 +350,7 @@ impl Chat {
                     .flex_1()
                     .min_h_0()
                     .when(!empty, |el| {
-                        el.child(div().w_full().flex_1().min_h_0().child(self.live.clone()))
+                        el.child(div().w_full().flex_1().min_h_0().child(live))
                     })
                     .child(body),
             )

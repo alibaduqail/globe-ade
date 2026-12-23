@@ -577,7 +577,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn content(&self, index: usize, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn content(&self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let space = &self.spaces[index];
         let card = div()
             .debug_selector(|| "card".into())

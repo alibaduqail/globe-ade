@@ -330,7 +330,7 @@ mod tests {
         w.simulate_input("please");
         chat.read_with(w, |chat, cx| {
             assert_eq!(
-                chat.draft.as_ref().unwrap().read(cx).value().as_ref(),
+                chat.draft_field().unwrap().read(cx).value().as_ref(),
                 r#"Explain @"design spec.md" please"#
             );
             assert!(chat.tools.active.is_none());

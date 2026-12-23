@@ -1,6 +1,6 @@
 use super::{Page, Shell, Space, startup::Threads, thread_groups::Row};
 use crate::{
-    chat::{Changed, Chat, Settled},
+    chat::{Changed, Chat, Focused, Settled},
     history::{Record, millis},
 };
 use gpui::{prelude::*, *};
@@ -195,19 +195,16 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Entity<Chat> {
         let archive = self.worker.as_ref().map(|w| w.archive.clone());
-        let chat =
-            cx.new(|cx| Chat::with_default(record, archive, default.clone(), environment, cx));
-        let id = chat.entity_id();
-        let focus = chat.read(cx).pane_focus.clone();
-        cx.on_focus_in(&focus, window, move |shell, _, cx| {
+        let chat = cx.new(|_| Chat::with_default(record, archive, default.clone(), environment));
+        cx.subscribe(&chat, |shell, chat, _: &Focused, cx| {
             let space = &mut shell.spaces[shell.active];
-            if space.page != Page::Chat || space.threads[space.selected].entity_id() == id {
+            if space.page != Page::Chat || space.threads[space.selected] == chat {
                 return;
             }
             if let Some(index) = space
                 .panes(cx)
                 .into_iter()
-                .find(|i| space.threads[*i].entity_id() == id)
+                .find(|i| space.threads[*i] == chat)
             {
                 space.selected = index;
                 space.project.last_thread = Some(space.threads[index].read(cx).id().to_owned());

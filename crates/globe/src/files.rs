@@ -10,6 +10,10 @@ use std::{
 pub const MAX_FILES: usize = 20_000;
 const PREVIEW_BYTES: usize = 128 * 1024;
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "callers scan on a background thread"
+)]
 pub fn scan(root: &Path) -> Result<Vec<PathBuf>, String> {
     if !root.is_dir() || root.is_symlink() {
         return Err("The working folder is unavailable.".into());

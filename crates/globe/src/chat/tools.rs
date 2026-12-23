@@ -194,7 +194,7 @@ impl Chat {
     }
 
     pub(crate) fn supports_github(&self) -> bool {
-        self.record.worktree.is_some() || self.needs_worktree()
+        self.record.worktree.is_some() || self.checkout.repository && self.can_branch()
     }
 
     pub(crate) fn can_open_tool(&self) -> bool {

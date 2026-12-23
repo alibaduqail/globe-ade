@@ -79,7 +79,7 @@ impl Chat {
                             .on_click(cx.listener(|this, _, w, cx| this.open_review(w, cx))),
                     )
                 })
-        } else if self.needs_worktree() {
+        } else if self.can_branch() {
             bar.child("New worktree")
                 .child(title.child(self.default_branch()))
                 .when(can_edit, |bar| {

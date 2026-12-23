@@ -7,6 +7,7 @@ use crate::{
     models::{Catalog, Model},
 };
 use globe_core::{
+    git::Checked,
     runtime::{self, Runtime, Update},
     session::{Command, Decision, Event, Outcome, RequestId, Status, TurnState},
 };
@@ -497,7 +498,7 @@ impl Chat {
 
     fn submit_in(
         &mut self,
-        cwd: PathBuf,
+        cwd: Checked,
         submission: Submission,
         window: &mut Window,
         cx: &mut Context<Self>,

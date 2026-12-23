@@ -1,4 +1,5 @@
 //! The chat retains this pane while hidden. Dropping Rio's entity ends its PTY.
+use globe_core::git::Checked;
 use gpui::{prelude::*, *};
 use gpui_rio::{TerminalColor, TerminalOptions, TerminalStyle, TerminalTheme};
 use std::path::{Path, PathBuf};
@@ -42,7 +43,8 @@ fn style() -> TerminalStyle {
 }
 
 impl TerminalPane {
-    pub fn new(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(cwd: Checked, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let cwd = cwd.into_path();
         let shell = if cfg!(test) {
             "/bin/sh".into()
         } else {

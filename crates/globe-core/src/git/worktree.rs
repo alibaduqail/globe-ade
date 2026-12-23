@@ -247,7 +247,7 @@ pub fn linked_target(project: &Path, cwd: &Path, expected: Option<&str>) -> Resu
     Ok(target)
 }
 
-pub fn validate(target: &Target) -> Result<PathBuf, String> {
+pub(super) fn validate(target: &Target) -> Result<PathBuf, String> {
     let project = Checkout::open(&target.project)?;
     let root = canonical(&target.root)?;
     let worktree = Checkout::open(&root)?;

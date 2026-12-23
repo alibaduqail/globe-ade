@@ -8,7 +8,8 @@ pub mod github;
 mod worktree;
 
 pub use changes::{changes, commit, diff, discard, push, stage, unstage};
-pub use worktree::{checkout_root, create, discover, linked_target, merge, validate};
+use worktree::validate;
+pub use worktree::{checkout_root, create, discover, linked_target, merge};
 
 // An origin URL can include credentials. Callers only need equality.
 #[derive(PartialEq, Eq, Hash)]
@@ -56,6 +57,44 @@ pub struct Target {
     pub project: PathBuf,
     pub root: PathBuf,
     pub tree: Worktree,
+}
+
+/// The folder a thread works in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Workspace {
+    /// The project itself, for a thread without a worktree.
+    Project(PathBuf),
+    Worktree(Target),
+}
+
+impl Workspace {
+    pub fn path(&self) -> PathBuf {
+        match self {
+            Self::Project(path) => path.clone(),
+            Self::Worktree(target) => target.root.join(&target.tree.subdir),
+        }
+    }
+
+    /// Checking a worktree runs Git, so do that on a background thread.
+    pub fn check(&self) -> Result<Checked, String> {
+        match self {
+            Self::Project(path) => Ok(path.clone()),
+            Self::Worktree(target) => validate(target),
+        }
+        .map(Checked)
+    }
+}
+
+/// A folder that passed [`Workspace::check`] just now. Everything that starts a
+/// process takes one, and starting uses it up: the branch can change while the
+/// process runs, so a restart checks again. Keep it without `Clone`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Checked(PathBuf);
+
+impl Checked {
+    pub fn into_path(self) -> PathBuf {
+        self.0
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

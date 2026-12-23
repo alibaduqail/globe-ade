@@ -24,6 +24,7 @@ use rustix::process::{
 };
 
 use crate::claude::{self, Decoder};
+use crate::git::Checked;
 use crate::session::{Command, Event, RequestExpiry, Session, SessionId};
 
 mod codex;
@@ -93,7 +94,7 @@ impl Drop for Runtime {
 
 /// Start Claude in the selected project. If this session has run before, the
 /// CLI resumes its own conversation while Globe keeps its existing transcript.
-pub fn start(executable: PathBuf, cwd: PathBuf, session: &Session) -> (Runtime, Receiver<Update>) {
+pub fn start(executable: PathBuf, cwd: Checked, session: &Session) -> (Runtime, Receiver<Update>) {
     start_claude(
         executable,
         cwd,
@@ -105,7 +106,7 @@ pub fn start(executable: PathBuf, cwd: PathBuf, session: &Session) -> (Runtime, 
 
 pub fn start_claude(
     executable: PathBuf,
-    cwd: PathBuf,
+    cwd: Checked,
     session: &Session,
     resume: Option<SessionId>,
     model: Option<String>,
@@ -115,7 +116,7 @@ pub fn start_claude(
 
 pub fn start_claude_with_effort(
     executable: PathBuf,
-    cwd: PathBuf,
+    cwd: Checked,
     session: &Session,
     resume: Option<SessionId>,
     model: Option<String>,
@@ -123,7 +124,7 @@ pub fn start_claude_with_effort(
 ) -> (Runtime, Receiver<Update>) {
     spawn(
         executable,
-        cwd,
+        cwd.into_path(),
         Protocol::Claude {
             decoder: Decoder::continuing(session),
             model,
@@ -135,7 +136,7 @@ pub fn start_claude_with_effort(
 
 pub fn start_codex(
     executable: PathBuf,
-    cwd: PathBuf,
+    cwd: Checked,
     session: &Session,
     resume: Option<SessionId>,
     model: Option<String>,
@@ -146,13 +147,14 @@ pub fn start_codex(
 
 pub fn start_codex_with_effort(
     executable: PathBuf,
-    cwd: PathBuf,
+    cwd: Checked,
     session: &Session,
     resume: Option<SessionId>,
     model: Option<String>,
     backend: Option<String>,
     effort: Option<String>,
 ) -> (Runtime, Receiver<Update>) {
+    let cwd = cwd.into_path();
     let launch = CodexLaunch {
         resume,
         model,

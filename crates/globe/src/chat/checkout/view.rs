@@ -57,7 +57,7 @@ impl Chat {
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(0xe0daee));
         let can_edit = !self.busy() && !self.archived() && self.rename.is_none();
-        let bar = if let Some(tree) = &self.record.worktree {
+        let bar = if let Some(tree) = self.record.worktree() {
             let path = self.working_directory();
             bar.child(title.child(tree.branch.clone()))
                 .child(

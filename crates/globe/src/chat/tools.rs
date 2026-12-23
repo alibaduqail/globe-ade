@@ -1,5 +1,6 @@
 use super::{Chat, Page, submission::Submission, view::button};
 use crate::terminal::{TerminalAction, TerminalPane};
+use globe_core::git::{Checked, Workspace};
 use gpui::{prelude::*, *};
 use std::path::PathBuf;
 
@@ -41,18 +42,22 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.record.worktree.is_some() {
+        if self.record.worktree().is_some() {
             self.check_workspace(intent, window, cx);
         } else if self.needs_worktree() {
             self.create_checkout(self.default_branch(), None, Some(intent), window, cx);
         } else {
-            self.ready(self.record.project.clone(), intent, window, cx);
+            // A project folder has no branch to check, so nothing waits for it.
+            match Workspace::Project(self.record.project.clone()).check() {
+                Ok(cwd) => self.ready(cwd, intent, window, cx),
+                Err(error) => self.checkout_error(error, cx),
+            }
         }
     }
 
     pub(super) fn ready(
         &mut self,
-        cwd: PathBuf,
+        cwd: Checked,
         intent: Intent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -98,7 +103,8 @@ impl Chat {
             }
             Intent::Open(Tool::Files) => {
                 if self.tools.files.is_none() {
-                    let files = cx.new(|cx| crate::explorer::Explorer::new(cwd, window, cx));
+                    let files =
+                        cx.new(|cx| crate::explorer::Explorer::new(cwd.into_path(), window, cx));
                     cx.subscribe_in(
                         &files,
                         window,
@@ -117,16 +123,13 @@ impl Chat {
                 self.tools.active = Some(Tool::Files);
             }
             Intent::Open(Tool::Run) => {
-                let target = self.target();
+                let Some(workspace) = self.workspace() else {
+                    return;
+                };
                 self.tools.run.get_or_insert_with(|| {
+                    let environment = self.environment.clone();
                     cx.new(|cx| {
-                        crate::environment::RunPanel::new(
-                            cwd,
-                            target,
-                            self.environment.clone(),
-                            window,
-                            cx,
-                        )
+                        crate::environment::RunPanel::new(workspace, environment, window, cx)
                     })
                 });
                 self.tools.active = Some(Tool::Run);
@@ -182,7 +185,7 @@ impl Chat {
         cx.notify();
     }
 
-    /// Tools keep the folder they opened in, so they close when the chat's folder changes.
+    /// See [`Chat::move_to`].
     pub(super) fn close_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let focused = self
             .tool_focus(cx)
@@ -194,7 +197,7 @@ impl Chat {
     }
 
     pub(crate) fn supports_github(&self) -> bool {
-        self.record.worktree.is_some() || self.needs_worktree()
+        self.record.worktree().is_some() || self.needs_worktree()
     }
 
     pub(crate) fn can_open_tool(&self) -> bool {

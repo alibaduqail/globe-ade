@@ -60,7 +60,7 @@ pub(crate) struct Record {
     pub id: String,
     pub project: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub worktree: Option<Worktree>,
+    worktree: Option<Worktree>,
     pub title: String,
     pub archived: bool,
     #[serde(default)]
@@ -115,6 +115,17 @@ impl Record {
             .next_back()
             .filter(|source| source.model.same_provider(model))
             .and_then(|source| source.session.clone())
+    }
+
+    pub fn worktree(&self) -> Option<&Worktree> {
+        self.worktree.as_ref()
+    }
+
+    /// For a record that no chat shows yet. An open chat goes through `Chat::move_to`,
+    /// which also closes what still runs in the old folder.
+    pub fn in_worktree(mut self, tree: Worktree) -> Self {
+        self.worktree = Some(tree);
+        self
     }
 
     pub fn unsent(&self) -> bool {

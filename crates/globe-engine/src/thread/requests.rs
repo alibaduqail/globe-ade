@@ -56,7 +56,7 @@ impl Thread {
         let decision = match reply {
             Reply::Deny { reason } => {
                 let mut message = denial("");
-                if let Some(reason) = reason {
+                if let Some(reason) = reason.filter(|reason| !reason.trim().is_empty()) {
                     if self.decline_carries_reply() {
                         message = denial(reason);
                     } else {

@@ -1,6 +1,6 @@
 use super::{Page, Shell, Space, startup::Threads, thread_groups::Row};
 use crate::{
-    chat::{Changed, Chat, Settled, Summary},
+    chat::{Changed, Chat, Focused, Settled, Summary},
     history::{Record, millis},
     press::Press,
 };
@@ -188,15 +188,18 @@ impl Space {
         self.threads = kept;
     }
 
-    /// Settles the threads nobody uses. The one on screen and the ones the user
-    /// grouped stay where they are.
-    fn settle_idle(&self, cx: &mut App) {
+    /// Settles the threads nobody uses, and returns whether any row moved. The
+    /// one on screen and the ones the user grouped stay where they are.
+    #[must_use = "redraw if the space is on screen"]
+    fn settle_idle(&self, cx: &mut App) -> bool {
         let now = millis(SystemTime::now());
+        let mut moved = false;
         for (i, thread) in self.threads.iter().enumerate() {
             if i != self.selected && !self.grouped(thread.read(cx)) {
-                thread.update(cx, |chat, cx| chat.settle_if_idle(now, cx));
+                moved |= thread.update(cx, |chat, cx| chat.settle_if_idle(now, cx));
             }
         }
+        moved
     }
 }
 
@@ -211,19 +214,19 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Entity<Chat> {
         let archive = self.worker.as_ref().map(|w| w.archive.clone());
-        let chat = cx
-            .new(|cx| Chat::with_default(record, archive, default.clone(), environment, graph, cx));
-        let id = chat.entity_id();
-        let focus = chat.read(cx).pane_focus.clone();
-        cx.on_focus_in(&focus, window, move |shell, _, cx| {
+        // This runs for every saved thread. Listen here only to the chat itself.
+        // What an open chat needs goes in `Shown`.
+        let chat =
+            cx.new(|_| Chat::with_default(record, archive, default.clone(), environment, graph));
+        cx.subscribe(&chat, |shell, chat, _: &Focused, cx| {
             let space = &mut shell.spaces[shell.active];
-            if space.page != Page::Chat || space.threads[space.selected].entity_id() == id {
+            if space.page != Page::Chat || space.threads[space.selected] == chat {
                 return;
             }
             if let Some(index) = space
                 .panes(cx)
                 .into_iter()
-                .find(|i| space.threads[*i].entity_id() == id)
+                .find(|i| space.threads[*i] == chat)
             {
                 space.selected = index;
                 space.project.last_thread = Some(space.threads[index].read(cx).id().to_owned());
@@ -248,11 +251,11 @@ impl Shell {
         .detach();
         // A streaming reply notifies the chat all the time. The sidebar only
         // draws again for what it shows.
-        let mut shown: Option<Summary> = None;
+        let mut shown = chat.read(cx).summary().into_owned();
         cx.observe(&chat, move |_, chat, cx| {
             let summary = chat.read(cx).summary();
-            if shown.as_ref() != Some(&summary) {
-                shown = Some(summary.into_owned());
+            if shown != summary {
+                shown = summary.into_owned();
                 cx.notify();
             }
         })
@@ -386,7 +389,7 @@ impl Shell {
             space.threads.extend(chats);
             space.restore_groups(cx);
         }
-        self.spaces[i].settle_idle(cx);
+        let _ = self.spaces[i].settle_idle(cx);
         if redraw {
             cx.notify();
         }
@@ -405,7 +408,8 @@ impl Shell {
         space.restore_latest = false;
         space.selected = index;
         space.drop_vacant(cx);
-        space.settle_idle(cx);
+        // `show` redraws below.
+        let _ = space.settle_idle(cx);
         space.reveal_selected(cx);
         let id = space.threads[space.selected].read(cx).id().to_owned();
         space.project.last_thread = Some(id);
@@ -469,8 +473,10 @@ impl Shell {
             loop {
                 cx.background_executor().timer(IDLE_CHECK).await;
                 let settled = this.update(cx, |shell, cx| {
-                    for space in &shell.spaces {
-                        space.settle_idle(cx);
+                    for (i, space) in shell.spaces.iter().enumerate() {
+                        if space.settle_idle(cx) && i == shell.active {
+                            cx.notify();
+                        }
                     }
                 });
                 if settled.is_err() {

@@ -12,6 +12,7 @@ use crate::{
     press::{Fixed, Press},
     spaces::{Intent, Project, Settings, Swipe},
     theme::{self, Accent, Theme},
+    work::{self, Part},
 };
 use gpui::{prelude::*, *};
 use pane::{Pane, reusable};
@@ -215,7 +216,13 @@ impl Shell {
         // Opening a folder below saves the spaces, which clears the message.
         let load_error = this.error;
         Self::settle_idle_threads(cx);
-        cx.observe_global::<Catalog>(|_, cx| cx.notify()).detach();
+        // Outside the settings, only a chat shows model names, and it draws itself.
+        cx.observe_global::<Catalog>(|shell, cx| {
+            if shell.panel.is_some() {
+                cx.notify();
+            }
+        })
+        .detach();
         cx.on_release(Self::shutdown).detach();
         cx.on_app_quit(|this, cx| {
             this.shutdown(cx);
@@ -557,7 +564,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn content(&self, index: usize, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn content(&self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let space = &self.spaces[index];
         let card = div()
             .debug_selector(|| "card".into())
@@ -712,6 +719,7 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        work::drew(Part::Window);
         // Every way to change the space or its theme ends in a render, so the colour follows here.
         let ink = self.spaces[self.active].project.theme.palette().ink;
         if cx.global::<Accent>().0 != ink {

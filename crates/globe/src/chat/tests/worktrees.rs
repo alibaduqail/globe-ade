@@ -133,7 +133,7 @@ fn separate_prompts_use_separate_checkouts_and_resume_in_place(cx: &mut TestAppC
     chat.read_with(w, |chat, cx| {
         assert!(chat.error.is_some());
         assert_eq!(
-            chat.draft.as_ref().unwrap().read(cx).value(),
+            chat.draft_field().unwrap().read(cx).value(),
             "must not reach project"
         );
         assert_eq!(chat.turns().len(), 2);
@@ -181,7 +181,7 @@ fn setup_selects_a_base_and_review_round_trips_to_the_draft(cx: &mut TestAppCont
     click(w, "git-back");
     chat.read_with(w, |chat, cx| {
         assert_eq!(
-            chat.draft.as_ref().unwrap().read(cx).value(),
+            chat.draft_field().unwrap().read(cx).value(),
             "unfinished draft"
         )
     });
@@ -214,7 +214,7 @@ fn invalid_branch_keeps_setup_open_and_the_original_draft_intact(cx: &mut TestAp
     click(w, "git-cancel-setup");
     chat.read_with(w, |chat, cx| {
         assert_eq!(
-            chat.draft.as_ref().unwrap().read(cx).value(),
+            chat.draft_field().unwrap().read(cx).value(),
             "keep this draft"
         );
         assert_eq!(chat.working_directory(), root);
@@ -245,7 +245,7 @@ fn cancelling_a_queued_prompt_keeps_the_checkout_and_never_starts_the_agent(
     chat.read_with(w, |chat, cx| {
         assert!(chat.agent.is_none());
         assert!(chat.branch_name().is_some());
-        assert_eq!(chat.draft.as_ref().unwrap().read(cx).value(), "do not send");
+        assert_eq!(chat.draft_field().unwrap().read(cx).value(), "do not send");
         assert_eq!(
             fs::read_to_string(chat.working_directory().join("module")).unwrap(),
             "base"
@@ -333,7 +333,7 @@ fn provider_change_keeps_the_worktree_but_separates_histories(cx: &mut TestAppCo
     assert!(w.debug_bounds("handoff").is_some());
     chat.read_with(w, |chat, cx| {
         assert_eq!(
-            chat.draft.as_ref().unwrap().read(cx).value(),
+            chat.draft_field().unwrap().read(cx).value(),
             "use this draft"
         )
     });
@@ -366,7 +366,7 @@ fn provider_change_keeps_the_worktree_but_separates_histories(cx: &mut TestAppCo
     use_model(w, "model-fable");
     click(w, "handoff");
     chat.read_with(w, |chat, cx| {
-        let draft = chat.draft.as_ref().unwrap().read(cx).value();
+        let draft = chat.draft_field().unwrap().read(cx).value();
         assert!(draft.contains("Codex reply"));
         assert!(draft.ends_with("next request"));
         assert_eq!(chat.turns().len(), 3);
@@ -405,7 +405,7 @@ fn terminal_opens_in_a_persistent_isolated_checkout(cx: &mut TestAppContext) {
     click(w, "tool-back");
     chat.read_with(w, |chat, cx| {
         assert_eq!(
-            chat.draft.as_ref().unwrap().read(cx).value().as_ref(),
+            chat.draft_field().unwrap().read(cx).value().as_ref(),
             "pending question"
         )
     });

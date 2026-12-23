@@ -15,7 +15,7 @@ pub(super) struct Mentions {
 
 impl Chat {
     fn mention_token(&self, cx: &App) -> Option<(Range<usize>, String)> {
-        let input = self.draft.as_ref()?.read(cx);
+        let input = self.draft_field()?.read(cx);
         let value = input.value();
         let end = input.cursor();
         let before = value.get(..end)?;

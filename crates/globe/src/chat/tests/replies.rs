@@ -150,8 +150,7 @@ fn draft(chat: &Entity<Chat>, w: &mut VisualTestContext) -> String {
 
 fn placeholder(chat: &Entity<Chat>, w: &mut VisualTestContext) -> String {
     chat.read_with(w, |c, cx| {
-        c.draft
-            .as_ref()
+        c.draft_field()
             .unwrap()
             .read(cx)
             .presentation()

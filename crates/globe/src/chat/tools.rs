@@ -201,7 +201,7 @@ impl Chat {
     }
 
     pub(crate) fn supports_github(&self) -> bool {
-        self.record.worktree().is_some() || self.needs_worktree()
+        self.record.worktree().is_some() || self.checkout.repository && self.can_branch()
     }
 
     pub(crate) fn can_open_tool(&self) -> bool {
@@ -338,7 +338,7 @@ mod tests {
         w.simulate_input("please");
         chat.read_with(w, |chat, cx| {
             assert_eq!(
-                chat.draft.as_ref().unwrap().read(cx).value().as_ref(),
+                chat.draft_field().unwrap().read(cx).value().as_ref(),
                 r#"Explain @"design spec.md" please"#
             );
             assert!(chat.tools.active.is_none());

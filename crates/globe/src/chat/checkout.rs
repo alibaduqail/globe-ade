@@ -1,5 +1,8 @@
 use super::{Changed, Chat, Intent, Record};
-use crate::review::{Closed, Review};
+use crate::{
+    review::{Closed, Review},
+    work::{self, Part},
+};
 use globe_core::git::{self, Repository, Target, Workspace, Worktree};
 use gpui::{prelude::*, *};
 use gpui_component::input::InputState;
@@ -58,8 +61,15 @@ impl Checkout {
 
     /// Checks each parent folder on disk, so only a chat on screen does it.
     pub fn find_repository(&mut self, record: &Record) {
-        self.repository = self.repository || git::checkout_root(&record.project).is_some();
+        self.repository = self.repository || in_repository(record);
     }
+}
+
+/// Asks the disk about each parent folder. Drawing reads [`Checkout::repository`].
+#[expect(clippy::disallowed_methods, reason = "the cost tests count the calls")]
+fn in_repository(record: &Record) -> bool {
+    work::drew(Part::DiskLookup);
+    git::checkout_root(&record.project).is_some()
 }
 
 impl Chat {
@@ -67,7 +77,24 @@ impl Chat {
         format!("globe/{}", &self.record.id[..8])
     }
 
+    /// Looks again when the user comes back, for a repository created meanwhile.
+    pub(crate) fn look_for_repository(&mut self, cx: &mut Context<Self>) {
+        if !self.checkout.repository {
+            self.checkout.find_repository(&self.record);
+            if self.checkout.repository {
+                cx.notify();
+            }
+        }
+    }
+
+    /// Checks the disk, so that a repository created a moment ago counts. Don't
+    /// call it to draw.
     pub(super) fn needs_worktree(&self) -> bool {
+        self.can_branch() && (self.checkout.repository || in_repository(&self.record))
+    }
+
+    /// Whether the thread may still move to its own worktree, if it is in Git.
+    pub(super) fn can_branch(&self) -> bool {
         (self.record.session.turns().is_empty()
             || self.record.origin.as_ref().is_some_and(|origin| {
                 self.record
@@ -77,7 +104,6 @@ impl Chat {
                     && self.record.resume(self.choice()).is_none()
             }))
             && self.record.worktree().is_none()
-            && (self.checkout.repository || git::checkout_root(&self.record.project).is_some())
     }
 
     pub(super) fn target(&self) -> Option<Target> {

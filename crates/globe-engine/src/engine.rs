@@ -205,6 +205,8 @@ struct Inner {
 
 struct Slot {
     id: String,
+    /// The space it is in, which never changes.
+    space: String,
     inner: Mutex<Inner>,
 }
 
@@ -330,12 +332,14 @@ impl Engine {
     fn insert(&self, lists: &mut Lists, record: Record, default_model: Model) -> Arc<Slot> {
         lock(&self.0.outcomes).remember(&record);
         let id = record.id.clone();
+        let space = space_id(&record.project);
         let (wake, woken) = async_channel::bounded(1);
         let thread = Thread::new(record, self.0.archive.clone(), default_model);
         #[cfg(feature = "test-support")]
         let thread = self.with_program(thread);
         let slot = Arc::new(Slot {
             id: id.clone(),
+            space,
             inner: Mutex::new(Inner {
                 thread,
                 news: News::default(),
@@ -582,7 +586,7 @@ impl ThreadHandle {
         let thread = &inner.thread;
         let listed = (!thread.vacant()).then(|| Listed {
             id: self.slot.id.clone(),
-            space: space_id(&thread.record().project),
+            space: self.slot.space.clone(),
             summary: thread.summary().into_owned(),
             active_ms: thread.record().updated_ms,
         });

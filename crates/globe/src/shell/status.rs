@@ -99,11 +99,13 @@ impl Shell {
 impl Space {
     /// The most urgent thing going on in the space, if anything is.
     pub(super) fn mark(&self, cx: &App) -> Option<Mark> {
+        let mark = |chat: Summary| {
+            let shown = !chat.archived && (chat.busy || chat.unread);
+            shown.then(|| Mark::of(&chat)).flatten()
+        };
         self.threads
             .iter()
-            .map(|thread| thread.read(cx).summary())
-            .filter(|chat| !chat.archived && (chat.busy || chat.unread))
-            .filter_map(|chat| Mark::of(&chat))
+            .filter_map(|thread| thread.read(cx).with_summary(mark))
             .min()
     }
 }

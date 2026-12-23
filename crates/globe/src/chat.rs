@@ -275,9 +275,17 @@ impl Chat {
     }
 
     pub fn summary(&self) -> Summary<'static> {
-        let mut summary = self.thread.read(|thread| thread.summary().into_owned());
-        summary.vacant &= !self.tools.in_use();
-        summary
+        self.with_summary(|summary| summary.into_owned())
+    }
+
+    /// [`Chat::summary`] without copying its text, for what looks at every
+    /// thread in each frame. `look` must not call back into the thread.
+    pub fn with_summary<T>(&self, look: impl FnOnce(Summary<'_>) -> T) -> T {
+        self.thread.read(|thread| {
+            let mut summary = thread.summary();
+            summary.vacant &= !self.tools.in_use();
+            look(summary)
+        })
     }
 
     /// Tells the thread whether something on screen could change where a prompt

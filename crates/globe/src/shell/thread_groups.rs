@@ -95,8 +95,9 @@ impl Space {
     }
 
     fn thread_height(&self, i: usize, cx: &App) -> Pixels {
-        let branch = self.threads[i].read(cx).summary().branch;
-        px(if branch.is_some() { 49. } else { 35. })
+        let chat = self.threads[i].read(cx);
+        let branched = chat.with_summary(|chat| chat.branch.is_some());
+        px(if branched { 49. } else { 35. })
     }
 
     /// The list places rows without laying out the ones out of view, so this
@@ -123,7 +124,7 @@ impl Space {
             .threads
             .iter()
             .map(|thread| thread.read(cx))
-            .filter(|chat| chat.summary().open())
+            .filter(|chat| chat.with_summary(|chat| chat.open()))
             .map(Chat::id)
             .collect();
         self.project.groups.retain(|id| live.contains(id));

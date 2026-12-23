@@ -124,18 +124,20 @@ impl Space {
                 // A group goes where its most urgent thread belongs.
                 Some(group) => {
                     let items = self.indices(group, cx);
-                    let place = items
-                        .iter()
-                        .map(|&i| Section::of(&self.threads[i].read(cx).summary()))
-                        .min();
+                    let of = |i: &usize| {
+                        let chat = self.threads[*i].read(cx);
+                        chat.with_summary(|chat| Section::of(&chat))
+                    };
+                    let place = items.iter().map(of).min();
                     (place.unwrap_or(Section::Threads), Row::Group(items))
                 }
                 None => {
-                    let chat = chat.summary();
-                    if chat.vacant {
+                    let place =
+                        chat.with_summary(|chat| (!chat.vacant).then(|| Section::of(&chat)));
+                    let Some(place) = place else {
                         continue;
-                    }
-                    (Section::of(&chat), Row::Thread(i))
+                    };
+                    (place, Row::Thread(i))
                 }
             };
             sections[place as usize].1.push(row);

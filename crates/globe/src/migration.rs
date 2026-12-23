@@ -290,7 +290,7 @@ impl Thread {
                     globe_core::git::linked_target(&record.project, &cwd, origin.branch.as_deref())
             {
                 origin.linked_root = Some(target.root);
-                record.worktree = Some(target.tree);
+                record = record.in_worktree(target.tree);
             } else {
                 resumable = false;
             }
@@ -537,7 +537,7 @@ mod tests {
         assert_eq!(result.imported, 1);
         let saved = history.load(&project).unwrap().remove(0);
         assert!(!saved.pinned);
-        assert!(saved.worktree.is_none() && saved.model.is_none());
+        assert!(saved.worktree().is_none() && saved.model.is_none());
         assert!(saved.resume(&saved.sources[&0].model).is_none());
         let mut native = fixture(&project);
         native.threads.truncate(1);

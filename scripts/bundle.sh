@@ -1,9 +1,12 @@
 #!/bin/sh
 # Build a local, ad-hoc signed macOS app. Finder uses the default palette.
+# PROFILE=dev bundles the build that `cargo run` starts. The default is release.
 set -eu
 cd "$(dirname "$0")/.."
-cargo build --locked --release -p globe
-app="target/release/Globe ADE.app"
+profile=${PROFILE:-release}
+folder=$([ "$profile" = dev ] && echo debug || echo "$profile")
+cargo build --locked --profile "$profile" -p globe
+app="target/$folder/Globe ADE.app"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 icons="$tmp/Globe.iconset"
@@ -14,7 +17,7 @@ for size in 16 32 128 256 512; do
     sips -z "$((2 * size))" "$((2 * size))" assets/icons/deep-jade.png --out "$stem@2x.png" >/dev/null
 done
 iconutil -c icns "$icons" -o "$app/Contents/Resources/Globe.icns"
-cp target/release/globe "$app/Contents/MacOS/globe"
+cp "target/$folder/globe" "$app/Contents/MacOS/globe"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0">

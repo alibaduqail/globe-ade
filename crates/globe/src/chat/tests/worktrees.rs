@@ -171,7 +171,7 @@ fn setup_selects_a_base_and_review_round_trips_to_the_draft(cx: &mut TestAppCont
             chat.error
         );
         assert_eq!(
-            chat.record.worktree.as_ref().unwrap().base.as_deref(),
+            chat.record.worktree().unwrap().base.as_deref(),
             Some("alternative")
         );
     });
@@ -254,7 +254,7 @@ fn cancelling_a_queued_prompt_keeps_the_checkout_and_never_starts_the_agent(
     click(w, "archive");
     worker.finish();
     let record = History::new(storage).load(&root).unwrap().remove(0);
-    assert!(record.archived && record.worktree.is_some());
+    assert!(record.archived && record.worktree().is_some());
     assert!(record.session.turns().is_empty());
 }
 
@@ -526,7 +526,7 @@ fn imported_chat_resumes_in_a_verified_worktree_or_offers_an_editable_handoff(
         linked_root: Some(linked.clone()),
         branch: Some("alternative".into()),
     });
-    record.worktree = Some(target.tree);
+    let mut record = record.in_worktree(target.tree);
     record
         .session
         .import_exchange("Previous question".into(), "Previous answer".into());

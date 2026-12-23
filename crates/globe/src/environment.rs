@@ -1,5 +1,6 @@
 //! The space shares saved settings. Each thread keeps its own draft and process.
 use crate::runner::Runner;
+use globe_core::git::Workspace;
 use gpui::{prelude::*, *};
 use gpui_component::{
     Disableable, Sizable,
@@ -7,7 +8,7 @@ use gpui_component::{
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, path::PathBuf};
+use std::collections::HashSet;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -50,8 +51,7 @@ impl Environment {
 }
 
 pub(crate) struct RunPanel {
-    cwd: PathBuf,
-    target: Option<globe_core::git::Target>,
+    workspace: Workspace,
     settings: Entity<Environment>,
     revision: usize,
     base: Environment,
@@ -62,8 +62,7 @@ pub(crate) struct RunPanel {
 
 impl RunPanel {
     pub fn new(
-        cwd: PathBuf,
-        target: Option<globe_core::git::Target>,
+        workspace: Workspace,
         settings: Entity<Environment>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -114,8 +113,7 @@ impl RunPanel {
         .detach();
 
         Self {
-            cwd,
-            target,
+            workspace,
             settings,
             revision: 0,
             base,
@@ -187,13 +185,7 @@ impl RunPanel {
         }
         if let Ok(variables) = self.draft(cx).variables() {
             self.runner.update(cx, |runner, cx| {
-                runner.run(
-                    self.cwd.clone(),
-                    self.target.clone(),
-                    command.to_string(),
-                    variables,
-                    cx,
-                );
+                runner.run(self.workspace.clone(), command.to_string(), variables, cx);
             });
             cx.notify();
         }
@@ -246,7 +238,7 @@ impl Render for RunPanel {
                     .truncate()
                     .text_ellipsis_middle()
                     .text_color(rgb(0xaaa7b7))
-                    .child(format!("Run in {}", self.cwd.display())),
+                    .child(format!("Run in {}", self.workspace.path().display())),
             )
             .when(conflict, |s| {
                 s.child(
@@ -328,7 +320,7 @@ impl Render for RunPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::{Environment, RunPanel};
+    use super::{Environment, RunPanel, Workspace};
     use gpui::{
         AppContext, Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, px, size,
     };
@@ -387,8 +379,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let settings = cx.new(|_| Environment::default());
         let (_root, cx) = cx.add_window_view(|window, cx| {
-            let pane = cx
-                .new(|cx| RunPanel::new(dir.path().to_owned(), None, settings.clone(), window, cx));
+            let pane = cx.new(|cx| {
+                RunPanel::new(
+                    Workspace::Project(dir.path().to_owned()),
+                    settings.clone(),
+                    window,
+                    cx,
+                )
+            });
             pane.read(cx).focus_handle(cx).focus(window, cx);
             Root::new(pane, window, cx)
         });

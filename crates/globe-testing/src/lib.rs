@@ -1,5 +1,7 @@
 //! What the tests of both crates share.
 
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 use std::{
     fs::{self, Permissions},
     io::Write,

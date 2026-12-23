@@ -478,8 +478,7 @@ fn an_unused_thread_with_a_worktree_is_set_aside(cx: &mut TestAppContext) {
     let history = saved.history();
     history.save(&saved.record("Real", DAY)).unwrap();
     std::thread::sleep(Duration::from_millis(20));
-    let mut unused = Record::new(saved.root());
-    unused.worktree = Some(
+    let unused = Record::new(saved.root()).in_worktree(
         serde_json::from_value(serde_json::json!({
             "branch": "globe/unused", "base": null, "start": "HEAD", "subdir": ""
         }))

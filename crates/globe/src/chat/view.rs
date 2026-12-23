@@ -162,7 +162,7 @@ impl Chat {
                     .child("What are we working on?"),
             )
             .child(div().text_size(px(13.)).text_color(rgb(0xaaa7b7)).child(
-                if self.record.worktree.is_some() {
+                if self.record.worktree().is_some() {
                     "The agent will work on this thread’s branch in its own folder."
                 } else if self.checkout.repository {
                     "Sending or opening a tool creates an isolated branch from HEAD. Uncommitted edits stay here."

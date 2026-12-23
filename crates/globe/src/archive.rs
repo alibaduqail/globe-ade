@@ -48,7 +48,7 @@ impl Worker {
                         let _ = reply.try_send(history.save(&record));
                     }
                     Job::Create {
-                        mut record,
+                        record,
                         root,
                         branch,
                         base,
@@ -56,12 +56,9 @@ impl Worker {
                     } => {
                         // A space can close and reopen before the UI receives the checkout.
                         let result = git::create(&record.project, &root, &branch, base.as_deref())
-                            .map(|tree| {
-                                record.worktree = Some(tree.clone());
-                                Created {
-                                    tree,
-                                    save_error: history.save(&record).err(),
-                                }
+                            .map(|tree| Created {
+                                save_error: history.save(&record.in_worktree(tree.clone())).err(),
+                                tree,
                             });
                         let _ = reply.try_send(result);
                     }

@@ -8,6 +8,7 @@ use crate::{
     models::{Catalog, Model},
 };
 use globe_core::{
+    git::Checked,
     runtime::{self, Runtime, Update},
     session::{Command, Decision, Event, Outcome, RequestId, Status, TurnState},
 };
@@ -24,7 +25,9 @@ mod mentions;
 mod queue;
 mod requests;
 mod selection;
+mod submission;
 use checkout::{Checkout, Page};
+use submission::{Confirmed, Submission};
 mod tools;
 mod view;
 pub(crate) use tools::Tool;
@@ -38,23 +41,6 @@ impl EventEmitter<Changed> for Chat {}
 /// The user settled this chat, so the shell can move on to the next one.
 pub(crate) struct Settled;
 impl EventEmitter<Settled> for Chat {}
-
-#[derive(Clone)]
-struct Submission {
-    /// The level the user picked, if any. `effort` is the one that runs.
-    chosen: Option<String>,
-    text: String,
-    model: Model,
-    effort: Option<String>,
-}
-
-impl Submission {
-    // The choice alone can match, so a prompt sent before the model lists loaded still goes out.
-    fn matches(&self, chat: &Chat, cx: &App) -> bool {
-        (self.model == *chat.choice() || self.model == chat.model(cx))
-            && (self.chosen == chat.record.effort || self.effort == chat.level(cx))
-    }
-}
 
 /// What the agent is doing, or how its last turn ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -473,15 +459,6 @@ impl Chat {
         .detach();
     }
 
-    fn submission(&self, text: String, cx: &App) -> Submission {
-        Submission {
-            text,
-            model: self.model(cx),
-            chosen: self.record.effort.clone(),
-            effort: self.level(cx),
-        }
-    }
-
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.draft(window, cx).read(cx).value();
         if self.can_queue()
@@ -519,7 +496,7 @@ impl Chat {
         }
         self.mentions = Default::default();
         self.in_workspace(
-            Intent::Prompt(self.submission(text.to_string(), cx)),
+            Intent::Prompt(Submission::new(self, text.to_string(), cx)),
             window,
             cx,
         );
@@ -527,12 +504,17 @@ impl Chat {
 
     fn submit_in(
         &mut self,
-        cwd: PathBuf,
+        cwd: Checked,
         submission: Submission,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !submission.matches(self, cx) {
+        let Some(Confirmed {
+            text,
+            model,
+            effort,
+        }) = submission.confirm(self, cx)
+        else {
             self.pause_queue();
             self.error = Some(
                 "Model or effort changed during checkout. Review the message before sending."
@@ -540,13 +522,7 @@ impl Chat {
             );
             cx.notify();
             return;
-        }
-        let Submission {
-            text,
-            model,
-            effort,
-            chosen: _,
-        } = submission;
+        };
         if self
             .agent
             .as_ref()

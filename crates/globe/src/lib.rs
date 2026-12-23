@@ -1,5 +1,8 @@
 //! globe, an app for running and supervising coding agents.
 
+// Fixtures write plain files. See `clippy.toml`.
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 mod accounts;
 mod archive;
 mod chat;
@@ -24,6 +27,7 @@ mod motion;
 mod palette;
 mod review;
 mod runner;
+mod saved_file;
 mod shell;
 mod spaces;
 mod split;

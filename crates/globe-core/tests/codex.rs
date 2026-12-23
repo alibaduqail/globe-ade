@@ -1,6 +1,9 @@
 //! Script a local app-server. Record the actual requests and replay v2 responses
 //! without signing in, contacting a provider or running any tool.
 
+// Fixtures write plain files. See `clippy.toml`.
+#![allow(clippy::disallowed_methods)]
+
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
@@ -9,6 +12,7 @@ use async_channel::Receiver;
 use async_io::{Timer, block_on};
 use futures_lite::future::FutureExt;
 use globe_core::claude;
+use globe_core::git::{Checked, Workspace};
 use globe_core::runtime::{Runtime, Update, start_codex};
 use globe_core::session::{
     Ask, BlockState, Command, Decision, Diagnostics, Event, ItemContent, Outcome, Session,
@@ -32,7 +36,7 @@ fn real_codex_answers_in_a_temporary_project() {
     let session = Session::new();
     let (runtime, updates) = start_codex(
         program,
-        dir.path().to_owned(),
+        checked(dir.path()),
         &session,
         None,
         None,
@@ -66,6 +70,12 @@ fn real_codex_answers_in_a_temporary_project() {
         text.contains("Linux verification successful"),
         "unexpected response: {text:?}"
     );
+}
+
+fn checked(project: &Path) -> Checked {
+    Workspace::Project(project.into())
+        .check()
+        .expect("check project")
 }
 
 fn start(dir: &Path, session: &Session, model: &str, body: &str) -> (Runtime, Receiver<Update>) {
@@ -102,7 +112,7 @@ echo '{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"t","s
     globe_testing::script(&program, &(script + body));
     let (runtime, updates) = start_codex(
         program,
-        dir.to_owned(),
+        checked(dir),
         session,
         session.info().map(|i| i.id.clone()),
         Some(model.into()),

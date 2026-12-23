@@ -24,6 +24,7 @@ use rustix::process::{
 };
 
 use crate::claude::{self, Decoder};
+use crate::git::Checked;
 use crate::session::{Command, Event, RequestExpiry, Session, SessionId};
 
 pub(crate) mod codex;
@@ -95,7 +96,7 @@ impl Drop for Runtime {
 /// keeps its own transcript.
 pub fn start_claude(
     executable: PathBuf,
-    cwd: PathBuf,
+    cwd: Checked,
     session: &Session,
     resume: Option<SessionId>,
     model: Option<String>,
@@ -103,7 +104,7 @@ pub fn start_claude(
 ) -> (Runtime, Receiver<Update>) {
     spawn(
         executable,
-        cwd,
+        cwd.into_path(),
         Protocol::Claude {
             decoder: Decoder::continuing(session),
             model,
@@ -115,13 +116,14 @@ pub fn start_claude(
 
 pub fn start_codex(
     executable: PathBuf,
-    cwd: PathBuf,
+    cwd: Checked,
     session: &Session,
     resume: Option<SessionId>,
     model: Option<String>,
     backend: Option<String>,
     effort: Option<String>,
 ) -> (Runtime, Receiver<Update>) {
+    let cwd = cwd.into_path();
     let launch = CodexLaunch {
         resume,
         model,

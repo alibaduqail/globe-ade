@@ -555,12 +555,7 @@ fn text_can_be_copied_before_it_is_sharp(cx: &mut TestAppContext) {
     stage.cx.run_until_parked();
     stage.cx.simulate_mouse_up(to, MouseButton::Left, none);
     assert!(stage.unfinished() > 0);
-    let keys = if cfg!(target_os = "linux") {
-        "ctrl-c"
-    } else {
-        "secondary-c"
-    };
-    stage.cx.simulate_keystrokes(keys);
+    stage.cx.simulate_keystrokes("secondary-c");
     let copied = stage.cx.read_from_clipboard().and_then(|item| item.text());
     assert_eq!(copied.unwrap(), "First words.\n\nLast words.");
 }

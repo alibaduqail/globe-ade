@@ -1,4 +1,4 @@
-use super::{Chat, Intent, Submission, view::button};
+use super::{Chat, Intent, submission::Submission, view::button};
 use globe_core::session::{Command, Decision, Status};
 use gpui::{prelude::*, *};
 use std::collections::VecDeque;
@@ -47,7 +47,8 @@ impl Chat {
         if self.queue.messages.is_empty() {
             self.queue.paused = false;
         }
-        self.queue.messages.push_back(self.submission(text, cx));
+        let next = Submission::new(self, text, cx);
+        self.queue.messages.push_back(next);
         draft.update(cx, |input, cx| input.set_value("", window, cx));
         self.track_reply(cx);
         self.mentions = Default::default();
@@ -83,7 +84,7 @@ impl Chat {
     }
 
     pub(super) fn acknowledge_queued(&mut self, text: &str) -> bool {
-        if self.queue.sending && self.queue.messages.front().is_some_and(|m| m.text == text) {
+        if self.queue.sending && self.queue.messages.front().is_some_and(|m| m.is(text)) {
             self.queue.messages.pop_front();
             self.queue.sending = false;
             return true;
@@ -110,15 +111,11 @@ impl Chat {
             .text_color(rgb(0xd6cdeb))
             .child(format!("{label} · {count}"))
             .child(
-                div().min_w_0().flex_1().truncate().child(
-                    next.text
-                        .lines()
-                        .next()
-                        .unwrap_or_default()
-                        .chars()
-                        .take(96)
-                        .collect::<String>(),
-                ),
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .child(next.preview().chars().take(96).collect::<String>()),
             );
         if !self.queue.sending {
             if !self.busy() && next.matches(self, cx) {
@@ -138,7 +135,7 @@ impl Chat {
                             && let Some(next) = this.queue.messages.pop_front()
                         {
                             this.queue.paused = true;
-                            this.append_draft(&next.text, w, cx);
+                            this.append_draft(&next.into_draft(), w, cx);
                             // Written as a follow-up, so it must not answer an open request.
                             this.reply_to = None;
                             this.focus(w, cx);

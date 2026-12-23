@@ -1,4 +1,4 @@
-use super::{Chat, Page, view::button};
+use super::{Chat, Page, submission::Submission, view::button};
 use crate::terminal::{TerminalAction, TerminalPane};
 use gpui::{prelude::*, *};
 use std::path::PathBuf;
@@ -12,7 +12,7 @@ pub(crate) enum Tool {
 }
 
 pub(super) enum Intent {
-    Prompt(super::Submission),
+    Prompt(Submission),
     Open(Tool),
     File(PathBuf),
 }

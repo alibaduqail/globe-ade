@@ -1,1 +1,5 @@
 allow-unwrap-in-tests = true
+disallowed-methods = [
+    { path = "std::process::Command::output", reason = "It waits, with no time limit, for every process that inherited the pipe. Use `globe_core::process::capture`." },
+    { path = "std::process::Child::wait_with_output", reason = "It waits, with no time limit, for every process that inherited the pipe. Use `globe_core::process::capture`." },
+]

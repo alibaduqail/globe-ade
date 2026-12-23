@@ -1,13 +1,16 @@
 use super::{History, Record, Worker, click, open, wait};
+use globe_core::process::{Leftovers, Limit, capture};
 use gpui::{TestAppContext, px, size};
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
+    time::Duration,
 };
 
 fn git(path: &Path, args: &[&str]) -> String {
-    let out = Command::new("/usr/bin/git")
+    let mut command = Command::new("/usr/bin/git");
+    command
         .current_dir(path)
         .args([
             "-c",
@@ -20,8 +23,12 @@ fn git(path: &Path, args: &[&str]) -> String {
             "user.email=test@example.invalid",
         ])
         .args(args)
-        .output()
-        .expect("run fixture Git");
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let timeout = Duration::from_secs(30);
+    let limit = Limit::Complete(1 << 20);
+    let out =
+        capture(&mut command, timeout, limit, Leftovers::Stop, || false).expect("run fixture Git");
     assert!(
         out.status.success(),
         "{args:?}: {}",

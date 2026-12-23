@@ -106,7 +106,7 @@ The [CI workflow](.github/workflows/ci.yml) runs the tests below with `cargo tes
 | A damaged source record must leave unrelated chats available. | [T3 tests](crates/globe/src/migration/t3.rs) isolate project settings and malformed chat data. [Codex tests](crates/globe/src/migration/native/tests.rs) load a healthy chat beside a damaged one. |
 | Preserve acknowledged prompts and partial replies when a project or window closes. | `Space::shutdown` drains each chat before the archive worker finishes. [Shell tests](crates/globe/src/shell/tests.rs) reopen removed spaces and check window close and app quit. |
 | Detect CLI exit and honor Stop even when output is blocked or inherited. | The process monitor in [runtime.rs](crates/globe-core/src/runtime.rs) runs independently of the message queue. [Runtime tests](crates/globe-core/tests/runtime.rs) hold pipes open and pause the reader. [Run tests](crates/globe/src/runner.rs) close a command with blocked output. |
-| Preserve CLI results when a child holds stdout or stderr open. | [process::capture](crates/globe-core/src/process.rs) checks for exit before draining the final buffered bytes. [Account](crates/globe/src/accounts.rs) and [Git command](crates/globe-core/src/git/command.rs) tests leave inherited pipes open. |
+| Preserve CLI results when a child holds stdout or stderr open. | [process::capture](crates/globe-core/src/process.rs) checks for exit before draining the final buffered bytes. [Clippy](clippy.toml) rejects `Command::output`, and [source rules](crates/globe-core/tests/source_rules.rs) reject taking the pipe by hand. [Account](crates/globe/src/accounts.rs) and [Git command](crates/globe-core/src/git/command.rs) tests leave inherited pipes open. |
 
 ## Workflow
 

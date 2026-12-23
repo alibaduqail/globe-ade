@@ -21,6 +21,12 @@ const RULES: &[Rule] = &[
         instead: "Use `shortcuts::label`, which reads the keys from the binding.",
     },
     Rule {
+        text: "stdout.take()",
+        // These talk to a running agent line by line, and stop it by its process group.
+        owners: &["globe-core/src/runtime.rs", "globe/src/models.rs"],
+        instead: "Use `globe_core::process::capture`. A pipe can stay open after the command exits.",
+    },
+    Rule {
         text: "from_mode(0o7",
         owners: &[],
         instead: "Use `globe_testing::script`. Linux can refuse to run a script that a test wrote itself.",

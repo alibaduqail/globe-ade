@@ -31,6 +31,7 @@ impl Chat {
     }
 
     pub(super) fn draft_changed(&mut self, cx: &mut Context<Self>) {
+        self.track_reply(cx);
         let visible = self.mention_token(cx).is_some();
         let menu = &mut self.mentions;
         menu.selected = 0;

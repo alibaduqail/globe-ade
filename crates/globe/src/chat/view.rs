@@ -218,7 +218,9 @@ impl Chat {
                         )
                     })
                     .when(
-                        self.can_queue() && !self.draft.read(cx).value().trim().is_empty(),
+                        self.can_queue()
+                            && self.replying_to(cx).is_none()
+                            && !self.draft.read(cx).value().trim().is_empty(),
                         |s| {
                             s.child(
                                 button("queue", "Queue")

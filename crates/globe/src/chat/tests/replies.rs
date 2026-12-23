@@ -1,0 +1,344 @@
+//! What the agent receives when the user types instead of allowing.
+use super::{Chat, Record, Worker, click, open, wait};
+use crate::{accounts::Provider, models::Model};
+use globe_core::{
+    claude,
+    session::{Command, Decision, RequestId},
+};
+use gpui::{Entity, TestAppContext, VisualTestContext};
+use serde_json::Value;
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+};
+
+const PERMISSION: &str = include_str!("../../../../../fixtures/claude-code/permission-deny.jsonl");
+const QUESTION: &str = include_str!("../../../../../fixtures/claude-code/ask-question.jsonl");
+const PLAIN: &str = "Declined by the user.";
+const REPLY: &str = "The user declined this request and said:\nUse hello.md";
+
+// Every line the agent reads lands in `sent`. It passes a gate once that file exists.
+const SHELL: &str = r#"#!/bin/sh
+set -eu
+recv() { IFS= read -r line; printf '%s\n' "$line" >> sent; }
+gate() { while ! test -f "$1"; do sleep 0.02; done; }
+"#;
+
+fn write_agent(dir: &Path, script: &str) -> PathBuf {
+    let path = dir.join("replay");
+    fs::write(&path, format!("{SHELL}{script}while recv; do :; done\n")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    path
+}
+
+fn say(message: &Value) -> String {
+    format!(
+        "printf '%s\\n' '{}'\n",
+        message.to_string().replace('\'', "'\\''")
+    )
+}
+
+/// Replays a recorded request. With `replaced`, the CLI withdraws it and opens
+/// another one before reading an answer.
+fn claude_agent(dir: &Path, fixture: &str, replaced: bool) -> PathBuf {
+    let mut script = String::new();
+    for line in fixture.lines() {
+        let step: Value = serde_json::from_str(line).unwrap();
+        let message = &step["msg"];
+        match (step["dir"].as_str(), message["type"].as_str()) {
+            (Some("in"), Some("control_response")) => script.push_str("recv\ngate finish\n"),
+            (Some("in"), _) => script.push_str("recv\n"),
+            (Some("out"), Some("control_request")) => {
+                script.push_str("gate ask\n");
+                script.push_str(&say(message));
+                if replaced {
+                    let mut next = message.clone();
+                    next["request_id"] = "replacement".into();
+                    script.push_str("gate withdraw\n");
+                    script.push_str(&say(&serde_json::json!({
+                        "type": "control_cancel_request",
+                        "request_id": message["request_id"],
+                    })));
+                    script.push_str(&say(&next));
+                    script.push_str(": > withdrawn\n");
+                }
+            }
+            (Some("out"), _) => script.push_str(&say(message)),
+            _ => {}
+        }
+    }
+    write_agent(dir, &script)
+}
+
+struct Run {
+    dir: tempfile::TempDir,
+    _worker: Worker,
+}
+
+impl Run {
+    /// Sends a first prompt and leaves its turn running before the request opens.
+    fn start(
+        cx: &mut TestAppContext,
+        model: Model,
+        agent: impl FnOnce(&Path) -> PathBuf,
+    ) -> (Self, Entity<Chat>, &mut VisualTestContext) {
+        cx.update(crate::initialize);
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().unwrap();
+        let worker = Worker::start(dir.path().join("support"));
+        let mut record = Record::new(dir.path().into());
+        record.model = Some(model);
+        let (chat, w) = open(cx, record, &worker);
+        chat.update(w, |c, _| c.executable = Some(agent(dir.path())));
+        w.simulate_input("first");
+        click(w, "send");
+        wait(&chat, w, |c| c.can_queue() || !c.busy());
+        let run = Self {
+            dir,
+            _worker: worker,
+        };
+        (run, chat, w)
+    }
+
+    fn pass(&self, gate: &str) {
+        fs::write(self.dir.path().join(gate), "").unwrap();
+    }
+
+    fn ask(&self, chat: &Entity<Chat>, w: &mut VisualTestContext) {
+        self.pass("ask");
+        wait(chat, w, |c| c.request_id().is_some() || !c.busy());
+        assert!(w.debug_bounds("request").is_some());
+    }
+
+    fn lines(&self) -> Vec<String> {
+        fs::read_to_string(self.dir.path().join("sent"))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The message of the decline on this line, and the request it answers.
+    fn denial(&self, line: usize) -> (RequestId, String) {
+        match claude::parse_host_line(&self.lines()[line])
+            .unwrap()
+            .command
+        {
+            Command::Answer {
+                request,
+                decision: Decision::Deny { message },
+            } => (request, message),
+            other => panic!("expected a decline, got {other:?}"),
+        }
+    }
+
+    fn prompt(&self, line: usize) -> String {
+        match claude::parse_host_line(&self.lines()[line])
+            .unwrap()
+            .command
+        {
+            Command::Prompt(text) => text.trim().to_owned(),
+            other => panic!("expected a prompt, got {other:?}"),
+        }
+    }
+}
+
+// Test keystrokes add a newline on Enter that macOS does not, so drafts are
+// compared without surrounding whitespace.
+fn draft(chat: &Entity<Chat>, w: &mut VisualTestContext) -> String {
+    chat.read_with(w, |c, cx| c.draft.read(cx).value().trim().to_owned())
+}
+
+fn placeholder(chat: &Entity<Chat>, w: &mut VisualTestContext) -> String {
+    chat.read_with(w, |c, cx| {
+        c.draft.read(cx).presentation().placeholder().to_string()
+    })
+}
+
+#[gpui::test]
+fn typing_over_a_request_declines_it_with_that_text(cx: &mut TestAppContext) {
+    for (fixture, button) in [
+        (PERMISSION, false),
+        (PERMISSION, true),
+        (QUESTION, false),
+        (QUESTION, true),
+    ] {
+        let (run, chat, w) = Run::start(cx, Model::default(), |dir| {
+            claude_agent(dir, fixture, false)
+        });
+        let idle = placeholder(&chat, w);
+        run.ask(&chat, w);
+        assert_ne!(placeholder(&chat, w), idle);
+        let request = chat.read_with(w, |c, _| c.request_id().unwrap());
+        let label = w.debug_bounds("deny").unwrap().size.width;
+        w.simulate_input("Use hello.md");
+        w.simulate_keystrokes("shift-enter");
+        w.simulate_input("instead");
+        assert!(w.debug_bounds("deny").unwrap().size.width > label);
+        assert!(w.debug_bounds("queue").is_none());
+        if button {
+            click(w, "deny");
+            w.simulate_keystrokes("enter");
+        } else {
+            w.simulate_keystrokes("enter enter");
+        }
+        assert!(w.debug_bounds("queue-bar").is_none());
+        wait(&chat, w, |c| c.request_id().is_none());
+        assert_eq!(draft(&chat, w), "");
+        assert_eq!(placeholder(&chat, w), idle);
+        w.simulate_keystrokes("enter");
+        run.pass("finish");
+        wait(&chat, w, |c| !c.busy());
+        assert_eq!(run.lines().len(), 2);
+        assert_eq!(run.denial(1), (request, format!("{REPLY}\ninstead")));
+        assert!(w.debug_bounds("queue-bar").is_none());
+        chat.update(w, |c, _| c.shutdown());
+    }
+}
+
+#[gpui::test]
+fn a_followup_begun_elsewhere_never_answers_the_request(cx: &mut TestAppContext) {
+    let (run, chat, w) = Run::start(cx, Model::default(), |dir| {
+        claude_agent(dir, PERMISSION, false)
+    });
+    w.simulate_input("Then run the ");
+    run.ask(&chat, w);
+    w.simulate_input("tests");
+    assert!(w.debug_bounds("queue").is_some());
+    w.simulate_keystrokes("enter");
+    assert!(w.debug_bounds("queue-bar").is_some());
+    // Edit returns the queued message to the draft. It is still a follow-up.
+    click(w, "queue-edit");
+    assert!(w.debug_bounds("queue-bar").is_none());
+    click(w, "queue");
+    assert!(w.debug_bounds("queue-bar").is_some());
+    assert_eq!(draft(&chat, w), "");
+    assert_eq!(chat.read_with(w, |c, _| c.badge().0), "Waiting");
+    assert_eq!(run.lines().len(), 1);
+    w.simulate_input("Use hello.md");
+    w.simulate_keystrokes("enter");
+    run.pass("finish");
+    wait(&chat, w, |c| !c.busy() || run.lines().len() == 3);
+    assert_eq!(run.denial(1).1, REPLY);
+    assert_eq!(run.prompt(2), "Then run the tests");
+    chat.update(w, |c, _| c.shutdown());
+}
+
+#[gpui::test]
+fn erasing_a_followup_makes_the_next_text_a_reply(cx: &mut TestAppContext) {
+    let (run, chat, w) = Run::start(cx, Model::default(), |dir| {
+        claude_agent(dir, PERMISSION, false)
+    });
+    w.simulate_input("Hm");
+    run.ask(&chat, w);
+    w.simulate_keystrokes("backspace backspace");
+    w.simulate_input("Use hello.md");
+    w.simulate_keystrokes("enter");
+    run.pass("finish");
+    wait(&chat, w, |c| !c.busy());
+    assert_eq!(run.lines().len(), 2);
+    assert_eq!(run.denial(1).1, REPLY);
+    chat.update(w, |c, _| c.shutdown());
+}
+
+#[gpui::test]
+fn deny_leaves_an_unrelated_draft_alone(cx: &mut TestAppContext) {
+    let (run, chat, w) = Run::start(cx, Model::default(), |dir| {
+        claude_agent(dir, PERMISSION, false)
+    });
+    w.simulate_input("Then run the tests");
+    run.ask(&chat, w);
+    click(w, "deny");
+    run.pass("finish");
+    wait(&chat, w, |c| !c.busy());
+    assert_eq!(run.lines().len(), 2);
+    assert_eq!(run.denial(1).1, PLAIN);
+    assert_eq!(draft(&chat, w), "Then run the tests");
+    chat.update(w, |c, _| c.shutdown());
+}
+
+#[gpui::test]
+fn a_reply_to_a_withdrawn_request_survives_without_answering_the_next(cx: &mut TestAppContext) {
+    let (run, chat, w) = Run::start(cx, Model::default(), |dir| {
+        claude_agent(dir, PERMISSION, true)
+    });
+    run.ask(&chat, w);
+    let first = chat.read_with(w, |c, _| c.request_id().unwrap());
+    w.simulate_input("Use hello.md");
+    // The first request is gone, but the window has not heard yet.
+    run.pass("withdraw");
+    while !run.dir.path().join("withdrawn").exists() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    w.simulate_keystrokes("enter");
+    wait(&chat, w, |c| {
+        c.badge().0 == "Waiting" && c.request_id().as_ref() != Some(&first)
+    });
+    assert_eq!(run.lines().len(), 1);
+    assert_eq!(draft(&chat, w), "Use hello.md");
+    w.simulate_keystrokes("enter");
+    assert_eq!(chat.read_with(w, |c, _| c.badge().0), "Waiting");
+    assert!(w.debug_bounds("queue-bar").is_some());
+    click(w, "deny");
+    run.pass("finish");
+    wait(&chat, w, |c| !c.busy() || run.lines().len() == 3);
+    assert_eq!(run.denial(1), (RequestId::new("replacement"), PLAIN.into()));
+    assert_eq!(run.prompt(2), "Use hello.md");
+    chat.update(w, |c, _| c.shutdown());
+}
+
+#[gpui::test]
+fn codex_declines_and_takes_the_text_as_the_next_prompt(cx: &mut TestAppContext) {
+    let model = Model {
+        provider: Provider::Codex,
+        ..Default::default()
+    };
+    let (run, chat, w) = Run::start(cx, model, |dir| {
+        let thread = serde_json::json!({"id": 1, "result": {
+            "model": "local-model", "modelProvider": "openai", "thread": {"id": "thread"}, "cwd": dir,
+            "sandbox": {"type": "workspaceWrite"}, "approvalPolicy": "on-request", "approvalsReviewer": "user",
+        }});
+        let script = r#"recv
+echo '{"id":0,"result":{}}'
+recv
+recv
+THREAD
+recv
+echo '{"id":2,"result":{"turn":{"id":"t","status":"inProgress"}}}'
+gate ask
+echo '{"id":7,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread","turnId":"t","itemId":"cmd","command":"rm notes"}}'
+recv
+gate finish
+echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t","status":"completed"}}}'
+recv
+echo '{"id":3,"result":{"turn":{"id":"u","status":"inProgress"}}}'
+echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"u","status":"completed"}}}'
+"#;
+        write_agent(dir, &script.replace("THREAD\n", &say(&thread)))
+    });
+    run.ask(&chat, w);
+    w.simulate_input("Move them instead");
+    assert!(w.debug_bounds("queue").is_none());
+    w.simulate_keystrokes("enter enter");
+    assert_eq!(draft(&chat, w), "");
+    assert!(w.debug_bounds("queue-bar").is_some());
+    wait(&chat, w, |c| c.request_id().is_none());
+    run.pass("finish");
+    wait(&chat, w, |c| !c.busy());
+    let sent: Vec<Value> = run
+        .lines()
+        .iter()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(sent.len(), 6);
+    assert_eq!(
+        sent[4],
+        serde_json::json!({"id": 7, "result": {"decision": "decline"}})
+    );
+    assert_eq!(sent[5]["method"], "turn/start");
+    let prompt = sent[5]["params"]["input"][0]["text"].as_str().unwrap();
+    assert_eq!(prompt.trim(), "Move them instead");
+    assert!(w.debug_bounds("queue-bar").is_none());
+    chat.update(w, |c, _| c.shutdown());
+}

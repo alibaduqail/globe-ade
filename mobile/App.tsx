@@ -12,7 +12,7 @@ import type { Routes } from './src/screens/routes.ts';
 import { SettingsScreen } from './src/screens/Settings.tsx';
 import { ThreadScreen } from './src/screens/Thread.tsx';
 import { ThreadsScreen } from './src/screens/Threads.tsx';
-import { client, useClient, useReduceMotion } from './src/ui/phone.ts';
+import { useClient, useReduceMotion } from './src/ui/phone.ts';
 import { colors } from './src/ui/theme.ts';
 
 const Stack = createNativeStackNavigator<Routes>();
@@ -35,15 +35,21 @@ function usePairingLink() {
   useEffect(() => {
     const open = (url: string | null | undefined) => {
       // Other URLs open the app too, such as the one Expo Go starts it with.
-      if (!url?.includes('/pair')) return;
-      const host = client.getState().host;
-      if (!host) return setLink(url);
-      Alert.alert('Already paired', `Unpair from ${host.name} in Settings first.`);
+      if (url?.includes('/pair')) setLink(url);
     };
     void Linking.getInitialURL().then(open);
     const listener = Linking.addEventListener('url', ({ url }) => open(url));
     return () => listener.remove();
   }, []);
+
+  const { host, connection } = useClient();
+  // A phone that is still signing in may be about to hear that it was removed.
+  const signingIn = connection.phase === 'connecting';
+  useEffect(() => {
+    if (!link || !host || signingIn) return;
+    setLink(null);
+    Alert.alert('Already paired', `Unpair from ${host.name} in Settings first.`);
+  }, [link, host, signingIn]);
   return [link, useCallback(() => setLink(null), [])] as const;
 }
 

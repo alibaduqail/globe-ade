@@ -4,6 +4,7 @@ use crate::{
     logo,
     model_picker::{Picked, popover},
     models::{self, Catalog},
+    press::{Fixed, Press, Serial},
 };
 use globe_core::session::ItemContent;
 use gpui::{prelude::*, *};
@@ -186,6 +187,7 @@ impl Chat {
                 .when(enabled, |pill| {
                     pill.cursor_pointer()
                         .hover(|pill| pill.bg(rgba(0xffffff1a)))
+                        .acts_on(Fixed)
                         .on_click(move |_, w, cx| {
                             chat.update(cx, |chat, cx| chat.open_picker(w, cx));
                         })
@@ -253,24 +255,26 @@ impl Chat {
                         "Send to resume the original {} chat",
                         last.model.provider.name()
                     )))
-                    .child(button("fresh-session", "Start fresh").on_click(cx.listener(
-                        move |this, _, w, cx| {
-                            if this.busy()
-                                || this.record.sources.last_key_value().map(|(i, _)| *i)
-                                    != Some(index)
-                            {
-                                return;
-                            }
-                            if let Some(source) = this.record.sources.get_mut(&index) {
-                                source.session = None;
-                            }
-                            this.agent = None;
-                            this.error = None;
-                            this.save(cx);
-                            this.focus(w, cx);
-                            cx.notify();
-                        },
-                    ))),
+                    .child(
+                        button("fresh-session", "Start fresh")
+                            .acts_on(Serial(index))
+                            .on_click(cx.listener(|this, &Serial(index), w, cx| {
+                                if this.busy()
+                                    || this.record.sources.last_key_value().map(|(i, _)| *i)
+                                        != Some(index)
+                                {
+                                    return;
+                                }
+                                if let Some(source) = this.record.sources.get_mut(&index) {
+                                    source.session = None;
+                                }
+                                this.agent = None;
+                                this.error = None;
+                                this.save(cx);
+                                this.focus(w, cx);
+                                cx.notify();
+                            })),
+                    ),
             );
         }
         Some(
@@ -290,6 +294,7 @@ impl Chat {
                 )
                 .child(
                     button("handoff", "Insert last exchange")
+                        .acts_on(Serial(index))
                         .on_click(cx.listener(|this, _, w, cx| this.handoff(w, cx))),
                 ),
         )

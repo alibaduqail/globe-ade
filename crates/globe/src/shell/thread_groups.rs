@@ -1,6 +1,9 @@
 //! A group stores IDs in pane order. Sidebar rows and panes share the same chat entities.
 use super::{Page, Shell, Space, pane::reusable, sidebar::SpaceTip, status::Mark};
-use crate::chat::{Chat, State};
+use crate::{
+    chat::{Chat, State},
+    press::Press,
+};
 use gpui::{prelude::*, *};
 use std::collections::HashSet;
 
@@ -159,7 +162,7 @@ impl Shell {
     ) {
         let space = &self.spaces[self.active];
         let source = DragThread {
-            space: space.graph.entity_id(),
+            space: space.id(),
             thread: id,
         };
         let target = space.threads[space.selected].entity_id();
@@ -174,7 +177,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let space = &mut self.spaces[self.active];
-        if source.space != space.graph.entity_id() || source.thread == target {
+        if source.space != space.id() || source.thread == target {
             return;
         }
         let live = |id| {
@@ -272,7 +275,7 @@ impl Shell {
         }
         let first = space.threads[panes[0]].entity_id();
         let second = space.threads[panes[1]].entity_id();
-        let space_id = space.graph.entity_id();
+        let space_id = space.id();
         let action = |id: &'static str, label: &'static str| {
             div()
                 .id(id)
@@ -301,22 +304,25 @@ impl Shell {
             .child(format!("{} threads", panes.len()))
             .child(div().flex_1())
             .when(panes.len() == 2, |s| {
-                s.child(action("swap-panes", "Swap").on_click(cx.listener(
-                    move |this, _, w, cx| {
-                        this.join_threads(
-                            DragThread {
-                                space: space_id,
-                                thread: second,
-                            },
-                            first,
-                            w,
-                            cx,
-                        );
-                    },
-                )))
+                s.child(
+                    action("swap-panes", "Swap")
+                        .acts_on((first, second))
+                        .on_click(cx.listener(move |this, &(first, second), w, cx| {
+                            this.join_threads(
+                                DragThread {
+                                    space: space_id,
+                                    thread: second,
+                                },
+                                first,
+                                w,
+                                cx,
+                            );
+                        })),
+                )
             })
             .child(
                 action("close-split", "Ungroup")
+                    .acts_on(first)
                     .on_click(cx.listener(|this, _, w, cx| this.ungroup(w, cx))),
             );
         let mut strip = div()
@@ -385,7 +391,8 @@ impl Shell {
             .child("Thread group")
             .child(div().flex_1())
             .child(items.len().to_string())
-            .on_click(cx.listener(move |this, _, w, cx| this.select_thread(first, w, cx)));
+            .acts_on(first)
+            .on_click(cx.listener(|this, first, w, cx| this.select_thread(*first, w, cx)));
         group = group.child(self.drop_target(header, index, items[0], cx));
         for &i in items {
             group = group.child(self.thread_row(index, i, true, cx));
@@ -417,7 +424,7 @@ impl Shell {
                 if within { "Swap" } else { "Add" }
             }
         };
-        let home = space.graph.entity_id();
+        let home = space.id();
         row.group("thread-row")
             .relative()
             .when(lifted.is_some() && lifted != Some(id), |s| {
@@ -542,12 +549,13 @@ impl Shell {
                     this.open_thread_menu(&menu_for, event.position, w, cx);
                 }),
             )
-            .on_click(cx.listener(move |this, _, w, cx| this.select_thread(id, w, cx)));
+            .acts_on(id)
+            .on_click(cx.listener(|this, id, w, cx| this.select_thread(*id, w, cx)));
         if !chat.open() {
             return row;
         }
         let source = DragThread {
-            space: space.graph.entity_id(),
+            space: space.id(),
             thread: id,
         };
         let shell = cx.weak_entity();
@@ -570,9 +578,10 @@ impl Shell {
                     .group_hover("thread-row", |s| s.opacity(1.))
                     .hover(|s| s.bg(rgba(0xffffff26)))
                     .child("×")
-                    .on_click(cx.listener(move |this, _, w, cx| {
+                    .acts_on(id)
+                    .on_click(cx.listener(|this, id, w, cx| {
                         cx.stop_propagation();
-                        this.detach_thread(id, w, cx);
+                        this.detach_thread(*id, w, cx);
                     })),
             )
         });

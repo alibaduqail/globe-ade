@@ -1,7 +1,10 @@
 use super::{Chat, Record, Worker, click, open, wait};
 use crate::{chat::Changed, history::History};
-use globe_core::{runtime::Update, session::Event};
-use gpui::{Entity, TestAppContext, VisualTestContext, px, size};
+use globe_core::{
+    runtime::Update,
+    session::{Command, Event, Outcome},
+};
+use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, px, size};
 use std::{cell::Cell, fs, os::unix::fs::PermissionsExt, path::Path};
 
 #[gpui::test]
@@ -566,4 +569,30 @@ fn the_picker_stays_inside_a_small_window_and_closes_without_a_choice(cx: &mut T
         assert!(w.debug_bounds("model-picker").is_none());
         chat.read_with(w, |c, _| assert!(c.record.model.is_none()));
     }
+}
+
+#[gpui::test]
+fn stop_pressed_during_one_reply_leaves_the_next_one_running(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let tmp = tempfile::tempdir().unwrap();
+    let worker = Worker::start(tmp.path().join("support"));
+    let (chat, w) = open(cx, Record::new(tmp.path().into()), &worker);
+    let feed = |w: &mut VisualTestContext, events: Vec<Event>| {
+        w.update(|window, cx| chat.update(cx, |c, cx| c.feed(events, window, cx)));
+        w.run_until_parked();
+    };
+    let prompt = |text: &str| Event::Sent(Command::Prompt(text.into()));
+    let done = Event::TurnFinished {
+        outcome: Outcome::Completed,
+    };
+    feed(w, vec![prompt("First")]);
+    let stop = w.debug_bounds("stop").unwrap().center();
+    w.simulate_mouse_down(stop, MouseButton::Left, Modifiers::default());
+    feed(w, vec![done, prompt("Second")]);
+    assert!(w.debug_bounds("stop").unwrap().contains(&stop));
+    w.simulate_mouse_up(stop, MouseButton::Left, Modifiers::default());
+    chat.read_with(w, |c, _| assert!(!c.queue.paused));
+    click(w, "stop");
+    chat.read_with(w, |c, _| assert!(c.queue.paused));
 }

@@ -1,1 +1,10 @@
 allow-unwrap-in-tests = true
+
+# A new entry needs a `reason` that names what to use instead.
+[[disallowed-methods]]
+path = "gpui::StatefulInteractiveElement::on_click"
+reason = "a click could land on whatever replaced the pressed item. Import `crate::press::Press` and call `.acts_on(…)` before `.on_click(…)`"
+
+[[disallowed-methods]]
+path = "gpui_component::button::Button::on_click"
+reason = "a click could land on whatever replaced the pressed item. Use `button` from `crate::press`, and name what the click acts on"

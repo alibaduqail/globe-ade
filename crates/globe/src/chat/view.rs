@@ -1,4 +1,5 @@
 use super::{Chat, Page};
+use crate::press::{Fixed, Press};
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, Textarea};
 
@@ -50,10 +51,12 @@ impl Chat {
                 )
                 .child(
                     button("rename-cancel", "Cancel")
+                        .acts_on(Fixed)
                         .on_click(cx.listener(|this, _, w, cx| this.finish_rename(false, w, cx))),
                 )
                 .child(
                     button("rename-save", "Save")
+                        .acts_on(Fixed)
                         .on_click(cx.listener(|this, _, w, cx| this.finish_rename(true, w, cx))),
                 );
         }
@@ -103,37 +106,41 @@ impl Chat {
             .h_full(),
         )
         .when(self.open() && self.checkout.preparing.is_none(), |bar| {
+            let title = if self.pinned() { "Unpin" } else { "Pin" };
             bar.child(
-                button("pin", if self.pinned() { "Unpin" } else { "Pin" })
+                button("pin", title)
                     .when(self.pinned(), |b| b.text_color(rgb(0xd5c0ff)))
+                    .acts_on(title)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_pin(cx))),
             )
         })
         .child(
-            button("rename", "Rename").on_click(cx.listener(|this, _, w, cx| {
-                if this.checkout.preparing.is_none() {
-                    this.start_rename(w, cx);
-                }
-            })),
+            button("rename", "Rename")
+                .acts_on(Fixed)
+                .on_click(cx.listener(|this, _, w, cx| {
+                    if this.checkout.preparing.is_none() {
+                        this.start_rename(w, cx);
+                    }
+                })),
         )
         .when(self.can_settle(), |s| {
             let title = if self.settled() { "Reopen" } else { "Settle" };
             s.child(
                 button("settle", title)
+                    .acts_on(title)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_settled(cx))),
             )
         })
         .when(!self.busy(), |s| {
+            let title = if self.archived() {
+                "Restore"
+            } else {
+                "Archive"
+            };
             s.child(
-                button(
-                    "archive",
-                    if self.archived() {
-                        "Restore"
-                    } else {
-                        "Archive"
-                    },
-                )
-                .on_click(cx.listener(|this, _, w, cx| this.toggle_archive(w, cx))),
+                button("archive", title)
+                    .acts_on(title)
+                    .on_click(cx.listener(|this, _, w, cx| this.toggle_archive(w, cx))),
             )
         })
     }
@@ -224,6 +231,7 @@ impl Render for Chat {
                     .child("Reading branches…")
                     .child(
                         button("git-cancel-setup", "Cancel")
+                            .acts_on(Fixed)
                             .on_click(cx.listener(|this, _, w, cx| this.back_to_chat(w, cx))),
                     );
             }
@@ -300,6 +308,7 @@ impl Chat {
                     .child("Couldn’t save thread.")
                     .child(
                         button("retry", "Retry")
+                            .acts_on(Fixed)
                             .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
                     ),
             );

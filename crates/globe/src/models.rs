@@ -21,7 +21,7 @@ const LIST_TIMEOUT: Duration = Duration::from_secs(10);
 const LEVELS_TIMEOUT: Duration = Duration::from_secs(40);
 
 /// A model choice. Without an `id`, it means whatever the provider's CLI is set to use.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Hash, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Model {
     pub provider: Provider,
     #[serde(default)]

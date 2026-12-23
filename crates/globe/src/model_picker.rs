@@ -6,6 +6,7 @@ use crate::{
     logo,
     models::{self, Catalog, Entry, Group, Model, State},
     motion::reduce_motion,
+    press::{Fixed, Press},
     theme::{Accent, ON_ACCENT},
 };
 use gpui::{prelude::*, *};
@@ -635,16 +636,17 @@ impl ModelPicker {
     /// reloads between press and release cannot turn the click into a different choice.
     fn press(&self, el: Stateful<Div>, model: &Model, picker: &Entity<Self>) -> Stateful<Div> {
         let (hovered, pressed) = (picker.clone(), picker.clone());
-        let (hover, press) = (model.clone(), model.clone());
+        let hover = model.clone();
         el.role(Role::ListBoxOption)
             .cursor_pointer()
             .on_mouse_move(move |_, _, cx| {
                 cx.stop_propagation();
                 hovered.update(cx, |this, cx| this.point_at(&hover, cx));
             })
-            .on_click(move |_, _, cx| {
+            .acts_on(model.clone())
+            .on_click(move |model, _, cx| {
                 cx.stop_propagation();
-                pressed.update(cx, |this, cx| this.pick(press.clone(), cx));
+                pressed.update(cx, |this, cx| this.pick(model.clone(), cx));
             })
     }
 
@@ -1001,6 +1003,7 @@ pub(crate) fn popover(picker: &Entity<ModelPicker>) -> impl IntoElement {
                 .h(room.height)
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .acts_on(Fixed)
                 .on_click(move |_, _, cx| dismissed.update(cx, |_, cx| cx.emit(Picked::Done)))
                 .child(
                     div()

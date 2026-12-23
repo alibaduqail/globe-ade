@@ -4,6 +4,7 @@ use super::{CARD_INSET, Page, Shell, Theme, imports::Picker};
 use crate::{
     discovery::{self, Discovery},
     icon::Icon,
+    press::{Fixed, Press},
     spaces::Swipe,
     theme::HUES,
 };
@@ -189,6 +190,7 @@ impl Shell {
                                 .child(icon),
                         )
                         .child(item.title())
+                        .acts_on(Fixed)
                         .on_click(cx.listener(move |this, _, w, cx| this.select_panel(item, w, cx)))
                 }),
             )
@@ -248,6 +250,7 @@ impl Shell {
                 heading = heading.child(
                     button("reset-theme", "Reset theme")
                         .debug_selector(|| "reset-theme".into())
+                        .acts_on(self.spaces[self.active].id())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.set_theme(Theme::for_space(this.active), cx)
                         })),
@@ -261,7 +264,8 @@ impl Shell {
                     heading = heading.child(
                         button("add-space", "+ Project")
                             .debug_selector(|| "add-space".into())
-                            .on_click(cx.listener(Self::add)),
+                            .acts_on(Fixed)
+                            .on_click(cx.listener(|this, _, w, cx| this.choose_folder(w, cx))),
                     );
                     self.space_list(cx)
                 }
@@ -271,6 +275,7 @@ impl Shell {
                     heading = heading.child(
                         button("refresh-projects", "Refresh")
                             .debug_selector(|| "refresh-projects".into())
+                            .acts_on(Fixed)
                             .on_click(cx.listener(|this, _, _, cx| this.refresh_projects(cx))),
                     );
                     picker.view(cx)
@@ -284,6 +289,7 @@ impl Shell {
                 heading = heading.child(
                     button("refresh", "Refresh")
                         .debug_selector(|| "refresh".into())
+                        .acts_on(Fixed)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.subscriptions.update(cx, |view, cx| view.refresh(cx));
                         })),
@@ -349,6 +355,27 @@ impl Shell {
             )
     }
 
+    /// The place next to `index` in the order of the spaces, unless it's at the end.
+    fn beside(&self, index: usize, direction: isize) -> Option<usize> {
+        let to = index.checked_add_signed(direction)?;
+        (to < self.spaces.len()).then_some(to)
+    }
+
+    fn move_space(&mut self, space: EntityId, direction: isize, cx: &mut Context<Self>) {
+        let Some(from) = self.find(space) else { return };
+        let Some(to) = self.beside(from, direction) else {
+            return;
+        };
+        self.spaces.swap(from, to);
+        if self.active == from {
+            self.active = to;
+        } else if self.active == to {
+            self.active = from;
+        }
+        self.save();
+        cx.notify();
+    }
+
     fn space_list(&self, cx: &mut Context<Self>) -> Div {
         let instructions = "Use the arrows to change swipe order. Removing a space keeps its folder and files on this computer.";
         let rows = self.spaces.iter().enumerate().map(|(index, space)| {
@@ -400,9 +427,7 @@ impl Shell {
                 );
 
             let arrow = |id: &'static str, label, direction: isize| {
-                let target = index
-                    .checked_add_signed(direction)
-                    .filter(|&i| i < self.spaces.len());
+                let target = self.beside(index, direction);
                 button((id, index), label)
                     .debug_selector(move || format!("{id}-{index}"))
                     .role(Role::Button)
@@ -415,17 +440,10 @@ impl Shell {
                     .px_0()
                     .text_size(px(15.))
                     .when(target.is_none(), |s| s.opacity(0.3).cursor_default())
-                    .when_some(target, |s, to| {
-                        s.on_click(cx.listener(move |this, _, _, cx| {
-                            this.spaces.swap(index, to);
-                            if this.active == index {
-                                this.active = to;
-                            } else if this.active == to {
-                                this.active = index;
-                            }
-                            this.save();
-                            cx.notify();
-                        }))
+                    .when(target.is_some(), |s| {
+                        s.acts_on(space.id()).on_click(
+                            cx.listener(move |this, id, _, cx| this.move_space(*id, direction, cx)),
+                        )
                     })
             };
             let mut controls = div().flex().items_center().gap(px(5.));
@@ -440,6 +458,7 @@ impl Shell {
                     .child(
                         button("edit-profile", "Edit")
                             .debug_selector(|| "edit-profile".into())
+                            .acts_on(space.id())
                             .on_click(cx.listener(|this, _, w, cx| this.open_profile(w, cx))),
                     )
                     .when(self.spaces.len() > 1, |s| {
@@ -447,14 +466,20 @@ impl Shell {
                             button("remove", "Remove")
                                 .debug_selector(|| "remove".into())
                                 .text_color(rgb(0xffb6b0))
-                                .on_click(cx.listener(Self::remove)),
+                                .acts_on(space.id())
+                                .on_click(cx.listener(|this, _, w, cx| this.remove(w, cx))),
                         )
                     })
             } else {
                 controls = controls.child(
                     button(("activate", index), "Switch")
                         .debug_selector(move || format!("activate-{index}"))
-                        .on_click(cx.listener(move |this, _, w, cx| this.switch(index, w, cx))),
+                        .acts_on(space.id())
+                        .on_click(cx.listener(|this, id, w, cx| {
+                            if let Some(i) = this.find(*id) {
+                                this.switch(i, w, cx);
+                            }
+                        })),
                 )
             }
             div()
@@ -558,6 +583,7 @@ impl Shell {
                                     .hover(|s| s.border_color(rgba(0xffffff55)))
                                     .when(hue == selected, |s| s.border_color(color))
                                     .child(div().size_full().rounded_full().bg(color))
+                                    .acts_on(self.spaces[self.active].id())
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let mut next = this.spaces[this.active].project.theme;
                                         if name == "Top" {
@@ -597,6 +623,7 @@ impl Shell {
                 .when(!selected, |s| s.hover(|s| s.border_color(rgba(0xffffff55))))
                 .when(selected, |s| s.border_color(rgb(0xffffff)))
                 .child(img(icon.preview()).size_full())
+                .acts_on(Fixed)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.icon = icon;
                     if !cx.background_executor().is_test() {

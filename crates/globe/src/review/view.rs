@@ -1,4 +1,5 @@
 use super::{Closed, Job, Phase, Review, Snapshot};
+use crate::press::{Press, Serial};
 use globe_core::git::{Area, Change};
 use gpui::{prelude::*, *};
 use gpui_component::input::Input;
@@ -44,7 +45,6 @@ impl Review {
         cx: &Context<Self>,
         press: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Stateful<Div> {
-        let revision = self.revision;
         div()
             .id(id)
             .debug_selector(move || id.into())
@@ -63,8 +63,9 @@ impl Review {
             .when(enabled, |s| {
                 s.cursor_pointer()
                     .hover(|s| s.opacity(0.8))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.revision == revision {
+                    .acts_on(Serial(self.revision))
+                    .on_click(cx.listener(move |this, revision, window, cx| {
+                        if Serial(this.revision) == *revision {
                             press(this, window, cx);
                         }
                     }))
@@ -156,7 +157,6 @@ impl Review {
             || area.to_owned(),
             |p| format!("{area}  ·  {}", path_label(p.as_os_str())),
         );
-        let revision = self.revision;
         div()
             .id(("git-file", index))
             .debug_selector(move || format!("git-file-{index}"))
@@ -193,9 +193,10 @@ impl Review {
                     let changes = snapshot.changes.clone();
                     s.cursor_pointer()
                         .hover(|s| s.bg(rgba(0xffffff0b)))
-                        .on_click(move |_, window, cx| {
+                        .acts_on(Serial(self.revision))
+                        .on_click(move |revision, window, cx| {
                             view.update(cx, |this, cx| {
-                                if this.revision == revision {
+                                if Serial(this.revision) == *revision {
                                     this.start(Job::Select(changes.clone(), index), window, cx);
                                 }
                             })

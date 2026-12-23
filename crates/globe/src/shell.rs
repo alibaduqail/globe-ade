@@ -9,6 +9,7 @@ use crate::{
     icon::Icon,
     models::{Catalog, Model},
     motion::reduce_motion,
+    press::{Fixed, Press},
     spaces::{Intent, Project, Settings, Swipe},
     theme::{self, Accent, Theme},
 };
@@ -114,6 +115,11 @@ struct Space {
 }
 
 impl Space {
+    /// The graph lives as long as its space, so its id names the space.
+    fn id(&self) -> EntityId {
+        self.graph.entity_id()
+    }
+
     fn shutdown(&self, cx: &mut App) {
         for thread in &self.threads {
             thread.update(cx, |chat, _| chat.shutdown());
@@ -455,10 +461,6 @@ impl Shell {
         }
     }
 
-    fn add(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.choose_folder(window, cx);
-    }
-
     fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let result = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -482,7 +484,11 @@ impl Shell {
         .detach();
     }
 
-    fn remove(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn find(&self, space: EntityId) -> Option<usize> {
+        self.spaces.iter().position(|s| s.id() == space)
+    }
+
+    fn remove(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.spaces.len() == 1 {
             return;
         }
@@ -629,6 +635,7 @@ impl Shell {
                     .text_color(rgb(0xbab8cc))
                     .hover(|s| s.text_color(white()))
                     .child("Back to thread")
+                    .acts_on(Fixed)
                     .on_click(cx.listener(|this, _, window, cx| this.show(Page::Chat, window, cx))),
             );
         card.child(header)

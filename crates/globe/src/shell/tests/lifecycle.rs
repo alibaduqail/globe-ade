@@ -140,7 +140,7 @@ impl Saved {
     /// Closes the project and opens it again from disk.
     fn reopen(&self, shell: &Entity<Shell>, w: &mut VisualTestContext) {
         w.update(|window, cx| {
-            shell.update(cx, |s, cx| s.remove(&Default::default(), window, cx));
+            shell.update(cx, |s, cx| s.remove(window, cx));
         });
         w.run_until_parked();
         self.open(shell, w);

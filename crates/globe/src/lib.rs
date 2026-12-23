@@ -22,6 +22,7 @@ mod model_picker;
 mod models;
 mod motion;
 mod palette;
+mod press;
 mod review;
 mod runner;
 mod shell;

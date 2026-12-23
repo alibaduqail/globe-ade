@@ -1,5 +1,8 @@
 use super::{Chat, Page, Setup};
-use crate::chat::view::button;
+use crate::{
+    chat::view::button,
+    press::{Fixed, Press},
+};
 use gpui::{prelude::*, *};
 use gpui_component::input::Input;
 
@@ -69,13 +72,15 @@ impl Chat {
                             "Finder"
                         },
                     )
-                    .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                    .acts_on(path)
+                    .on_click(|path, _, cx| cx.reveal_path(path)),
                 )
                 .when(can_edit, |bar| {
                     bar.child(
                         button("git-changes", "Changes")
                             .bg(rgb(0x433b5d))
                             .text_color(rgb(0xf0ecff))
+                            .acts_on(Fixed)
                             .on_click(cx.listener(|this, _, w, cx| this.open_review(w, cx))),
                     )
                 })
@@ -85,6 +90,7 @@ impl Chat {
                 .when(can_edit, |bar| {
                     bar.child(
                         button("git-setup", "Set up…")
+                            .acts_on(Fixed)
                             .on_click(cx.listener(|this, _, w, cx| this.open_setup(w, cx))),
                     )
                 })
@@ -195,12 +201,14 @@ impl Chat {
                     .justify_end()
                     .gap(px(8.))
                     .when(!creating, |row| {
-                        row.child(button("git-cancel-setup", "Cancel").on_click(cx.listener(
-                            |this, _, w, cx| {
-                                this.error = None;
-                                this.back_to_chat(w, cx)
-                            },
-                        )))
+                        row.child(
+                            button("git-cancel-setup", "Cancel")
+                                .acts_on(Fixed)
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    this.error = None;
+                                    this.back_to_chat(w, cx)
+                                })),
+                        )
                     })
                     .child(
                         button(
@@ -213,6 +221,7 @@ impl Chat {
                         )
                         .bg(rgb(0xd5cafc))
                         .text_color(rgb(0x231b34))
+                        .acts_on(Fixed)
                         .on_click(cx.listener(|this, _, w, cx| {
                             this.confirm_setup(w, cx);
                         })),
@@ -277,7 +286,8 @@ impl Setup {
                         .child("Current"),
                 )
             })
-            .on_click(move |_, _, cx| {
+            .acts_on(base)
+            .on_click(move |base, _, cx| {
                 chat.update(cx, |this, cx| {
                     if this.checkout.preparing.is_none()
                         && let Page::Setup(form) = &mut this.checkout.page

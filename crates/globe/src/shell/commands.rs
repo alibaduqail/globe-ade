@@ -2,6 +2,7 @@ use super::{Page, Shell};
 use crate::{
     chat::{Chat, Tool},
     palette::{Entry, Palette, Pick},
+    press::{Fixed, Press},
 };
 use gpui::{prelude::*, *};
 use std::path::PathBuf;
@@ -214,6 +215,7 @@ impl Shell {
                         .inset_0()
                         .occlude()
                         .bg(rgba(0x07070c88))
+                        .acts_on(Fixed)
                         .on_click(cx.listener(|this, _, w, cx| this.pick(&Pick::Cancel, w, cx))),
                 )
                 .child(

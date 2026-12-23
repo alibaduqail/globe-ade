@@ -696,7 +696,7 @@ fn removing_a_space_saves_the_sent_prompt_before_the_next_ui_batch(cx: &mut Test
     }
     view.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            s.remove(&Default::default(), w, cx);
+            s.remove(w, cx);
             assert_eq!(s.spaces.len(), 1);
             s.open_folders(vec![path], w, cx);
             s.worker.as_mut().unwrap().finish();

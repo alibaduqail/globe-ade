@@ -2,6 +2,7 @@ use super::{Page, Shell, Space, startup::Threads, thread_groups::Row};
 use crate::{
     chat::{Changed, Chat, Settled},
     history::{Record, millis},
+    press::Press,
 };
 use gpui::{prelude::*, *};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -77,7 +78,13 @@ fn heading(section: Section, first: bool) -> Div {
 }
 
 /// The heading of a section that starts folded.
-fn fold(section: Section, count: usize, open: bool, cx: &Context<Shell>) -> Stateful<Div> {
+fn fold(
+    section: Section,
+    count: usize,
+    open: bool,
+    space: EntityId,
+    cx: &Context<Shell>,
+) -> Stateful<Div> {
     let (title, selector) = section.name();
     div()
         .id(selector)
@@ -95,9 +102,12 @@ fn fold(section: Section, count: usize, open: bool, cx: &Context<Shell>) -> Stat
             "{}  {title} ({count})",
             if open { "⌄" } else { "›" }
         ))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.spaces[this.active].unfold(section, !open);
-            cx.notify();
+        .acts_on(space)
+        .on_click(cx.listener(move |this, space, _, cx| {
+            if let Some(i) = this.find(*space) {
+                this.spaces[i].unfold(section, !open);
+                cx.notify();
+            }
         }))
 }
 
@@ -489,7 +499,7 @@ impl Shell {
                 continue;
             }
             if let Some(open) = space.unfolded(section) {
-                list = list.child(fold(section, rows.len(), open, cx));
+                list = list.child(fold(section, rows.len(), open, space.id(), cx));
                 if !open {
                     // The open thread keeps its row, so the list shows where you are.
                     rows.retain(|row| space.page == Page::Chat && row.first() == space.selected);

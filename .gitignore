@@ -2,3 +2,9 @@ target/
 node_modules/
 .verify/
 .DS_Store
+# The phone app. Expo writes these, and the native projects are made from app.json.
+mobile/.expo/
+mobile/android/
+mobile/ios/
+mobile/dist/
+mobile/expo-env.d.ts

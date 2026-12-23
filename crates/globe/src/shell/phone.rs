@@ -18,7 +18,9 @@ use std::{
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
+    thread,
     time::{Duration, SystemTime},
 };
 
@@ -30,6 +32,8 @@ const QUIET: usize = 4;
 /// How soon to look again while Tailscale is not running, as after a restart
 /// of the computer when it comes up later than Globe.
 const AGAIN: Duration = Duration::from_secs(30);
+/// The longest that quitting waits for Tailscale.
+const QUIT: Duration = Duration::from_secs(3);
 
 /// A stand-in for `tailscale`. With one set, the listener takes any free port.
 #[cfg(test)]
@@ -173,6 +177,23 @@ fn computer_name() -> String {
 
 fn tailscale(program: Option<PathBuf>) -> Result<Tailscale, Problem> {
     program.map_or_else(Tailscale::find, |program| Ok(Tailscale::at(program)))
+}
+
+/// Takes down the handler that may send to one of our ports, if one may.
+fn remove_handler(store: &Store, program: Option<PathBuf>) -> Result<(), Problem> {
+    let ports = store.ports().clone();
+    if ports.is_empty() {
+        return Ok(());
+    }
+    match tailscale(program).and_then(|tailscale| tailscale.unpublish(PORT, &ports)) {
+        // Without Tailscale there is no handler.
+        Ok(()) | Err(Problem::NotInstalled) => {
+            store.ports().clear();
+            let _ = store.write();
+            Ok(())
+        }
+        Err(problem) => Err(problem),
+    }
 }
 
 /// What is wrong, and the one thing to do about it.
@@ -345,10 +366,22 @@ impl PhoneAccess {
     /// Call it before the engine shuts down.
     pub fn shutdown(&mut self) {
         self.close();
+        let Some(store) = self.store.clone() else {
+            return;
+        };
         // The write that the switch started may not have run yet.
-        if let (true, Some(store)) = (self.switched, &self.store) {
+        if self.switched {
             let _ = store.write();
         }
+        // While Globe is closed, any program may take its port, and a handler
+        // left behind would show that program to the Tailscale network.
+        let program = self.program.clone();
+        let (done, finished) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = remove_handler(&store, program);
+            let _ = done.send(());
+        });
+        let _ = finished.recv_timeout(QUIT);
     }
 
     /// Runs `job` in the background after the jobs before it, then `done`.
@@ -464,24 +497,7 @@ impl PhoneAccess {
             return;
         };
         let (program, round) = (self.program.clone(), self.round);
-        let job = move || {
-            let ports = store.ports().clone();
-            if ports.is_empty() {
-                return Ok(());
-            }
-            let removed =
-                tailscale(program).and_then(|tailscale| tailscale.unpublish(PORT, &ports));
-            // Without Tailscale there is no handler.
-            let removed = match removed {
-                Err(Problem::NotInstalled) => Ok(()),
-                other => other,
-            };
-            if removed.is_ok() {
-                store.ports().clear();
-                let _ = store.write();
-            }
-            removed
-        };
+        let job = move || remove_handler(&store, program);
         self.queue(cx, job, move |this, removed, cx| {
             if this.round == round && removed.is_err() {
                 let why = format!(

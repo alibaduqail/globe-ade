@@ -352,23 +352,37 @@ fn without_tailscale_the_page_says_to_install_it(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn it_stays_on_after_a_restart_and_repairs_its_old_handler(cx: &mut TestAppContext) {
+fn quitting_takes_the_handler_down_and_a_restart_puts_it_back(cx: &mut TestAppContext) {
     let computer = Computer::new();
     let (first, view) = computer.open(cx);
     show_page(view);
     click(view, "phone-switch");
     let old = port(&first, view).unwrap();
-    // Quitting closes the port. The handler stays, pointing at it.
     view.update(|_, cx| first.update(cx, |shell, cx| shell.shutdown(cx)));
     assert!(TcpStream::connect(("127.0.0.1", old)).is_err());
-    assert_eq!(computer.served(), Some(format!("http://127.0.0.1:{old}")));
-    // Another program may have the port by the next start.
-    let _holder = std::net::TcpListener::bind(("127.0.0.1", old)).unwrap();
+    assert_eq!(computer.served(), None);
 
     let (second, view) = computer.open(cx);
     assert!(ready(&second, view));
     let new = port(&second, view).unwrap();
-    assert_ne!(new, old);
+    assert_eq!(computer.served(), Some(format!("http://127.0.0.1:{new}")));
+}
+
+#[gpui::test]
+fn a_handler_left_by_a_crash_is_repaired(cx: &mut TestAppContext) {
+    let computer = Computer::new();
+    // Another program has the port that Globe used before it crashed.
+    let holder = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let old = holder.local_addr().unwrap().port();
+    let left = json!({"TCP": {"8790": {"HTTPS": true}}, "Web": {ADDRESS: {
+        "Handlers": {"/": {"Proxy": format!("http://127.0.0.1:{old}")}}}}});
+    fs::write(computer.file("serve.json"), left.to_string()).unwrap();
+    let saved = json!({"on": true, "ports": [old]});
+    fs::write(computer.file("phone-access.json"), saved.to_string()).unwrap();
+
+    let (shell, cx) = computer.open(cx);
+    assert!(ready(&shell, cx));
+    let new = port(&shell, cx).unwrap();
     assert_eq!(computer.served(), Some(format!("http://127.0.0.1:{new}")));
 }
 

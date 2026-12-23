@@ -20,9 +20,7 @@ use globe_core::session::RequestId;
 use globe_engine::engine::{self, ListChange, Push, Start, Verdict};
 use globe_protocol::{
     self as protocol, Body, ClientMessage, ErrorCode, HostMessage, MessageId, Op, Response,
-    limits::{
-        CLIENT_MESSAGE_BYTES, PENDING_CHANGES, SIGN_IN_LIMIT, SILENCE_LIMIT, WATCHES, WRITE_LIMIT,
-    },
+    limits::{CLIENT_MESSAGE_BYTES, PENDING_CHANGES, SILENCE_LIMIT, WATCHES, WRITE_LIMIT},
 };
 use std::{
     convert::Infallible,
@@ -139,8 +137,8 @@ pub(crate) async fn serve(
     stream: Async<TcpStream>,
     ended: Receiver<End>,
     crowded: bool,
+    deadline: Instant,
 ) {
-    let deadline = shared.clock.now() + SIGN_IN_LIMIT;
     let socket = upgrade(shared, stream)
         .or(async {
             shared.clock.until(deadline).await;

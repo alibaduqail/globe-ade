@@ -29,7 +29,10 @@ use async_io::Async;
 use clock::Clock;
 use futures_lite::FutureExt;
 use globe_engine::engine::Engine;
-use globe_protocol::{Hello, Host, HostId, VERSIONS, limits::CONNECTIONS};
+use globe_protocol::{
+    Hello, Host, HostId, VERSIONS,
+    limits::{CONNECTIONS, SIGN_IN_LIMIT},
+};
 use std::{
     collections::HashMap,
     io,
@@ -271,6 +274,8 @@ fn accept(
             continue;
         };
         let (end, ended) = async_channel::bounded(1);
+        // Counted from here, so that a slow thread start gives no extra time.
+        let deadline = shared.clock.now() + SIGN_IN_LIMIT;
         let crowded = {
             let mut open = shared.open();
             if open.len() >= CONNECTIONS + TURNED_AWAY {
@@ -292,7 +297,8 @@ fn accept(
         let spawned = thread::Builder::new()
             .name("globe-phone".into())
             .spawn(move || {
-                let serve = connection::serve(&leave.0, leave.1, stream, ended, crowded);
+                let (shared, number) = (&leave.0, leave.1);
+                let serve = connection::serve(shared, number, stream, ended, crowded, deadline);
                 async_io::block_on(serve);
             });
         threads.extend(spawned.ok());

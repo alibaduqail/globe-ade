@@ -287,6 +287,9 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
             scrollEventThrottle={32}
             onStartReached={loadEarlier}
             onStartReachedThreshold={0.5}
+            // A tap on the status bar animates to the top. If earlier turns
+            // arrive on the way, FlashList loses its place and draws nothing.
+            scrollsToTop={!view?.earlier}
             keyboardDismissMode="interactive"
             contentContainerStyle={styles.listContent}
             ListHeaderComponent={

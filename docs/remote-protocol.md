@@ -226,7 +226,7 @@ Answer questions. `choices` has one list of option labels for each question, in 
 
 ### stop
 
-`turn` is the running turn that the user sees. If it has ended, the reply is `turn_ended` and nothing else happens. A late Stop can't end the next turn.
+`turn` is the running turn that the user sees. If it has ended, the reply is `turn_ended` and nothing else happens. A late Stop can't end the next turn. Stop also pauses the queue, so that nothing waiting starts on its own.
 
 ```json
 {"id":"00000000-0000-4000-8000-000000000021","op":"stop","thread":"thread-1","turn":"2"}

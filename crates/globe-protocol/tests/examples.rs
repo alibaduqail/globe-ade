@@ -321,7 +321,7 @@ fn an_answer_settles_the_request() {
     assert!(matches!(
         tool(&allowed),
         ToolState::Done {
-            shortened: true,
+            shortened: false,
             ..
         }
     ));

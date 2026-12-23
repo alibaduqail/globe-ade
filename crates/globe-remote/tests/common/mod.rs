@@ -289,6 +289,22 @@ impl Phone {
         }
     }
 
+    /// The next message, or nothing when none comes in this long.
+    pub fn heard(&mut self, within: Duration) -> Option<Value> {
+        if let Some(kept) = self.kept.pop_front() {
+            return Some(kept);
+        }
+        let stream = self.socket.get_ref();
+        stream.set_read_timeout(Some(within)).unwrap();
+        let message = match self.socket.read() {
+            Ok(Message::Text(text)) => Some(serde_json::from_str(&text).unwrap()),
+            _ => None,
+        };
+        let stream = self.socket.get_ref();
+        stream.set_read_timeout(Some(PATIENCE)).unwrap();
+        message
+    }
+
     pub fn next(&mut self) -> Value {
         self.kept
             .pop_front()

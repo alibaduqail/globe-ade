@@ -383,12 +383,15 @@ fn request(port: u16, head: &str) -> String {
     stream.write_all(head.as_bytes()).unwrap();
     let mut answer = [0; 1024];
     let mut length = 0;
-    // A socket stays open after its answer, so stop at the end of the headers.
+    // A socket stays open after its answer, and may greet in the same read, so
+    // stop once an upgrade has its headers.
     while length < answer.len() {
         let read = stream.read(&mut answer[length..]).unwrap_or(0);
         length += read;
         let so_far = &answer[..length];
-        if read == 0 || (so_far.starts_with(b"HTTP/1.1 101") && so_far.ends_with(b"\r\n\r\n")) {
+        let upgraded =
+            so_far.starts_with(b"HTTP/1.1 101") && so_far.windows(4).any(|end| end == b"\r\n\r\n");
+        if read == 0 || upgraded {
             break;
         }
     }

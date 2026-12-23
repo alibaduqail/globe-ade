@@ -8,4 +8,4 @@
 {"from":"app","message":{"id":"00000000-0000-4000-8000-000000000003","op":"answer","thread":"thread-1","request":"request-1","answer":{"kind":"allow"}}}
 {"from":"host","message":{"type":"reply","id":"00000000-0000-4000-8000-000000000003","result":{"kind":"done"}}}
 {"from":"host","message":{"type":"status","watch":"00000000-0000-4000-8000-000000000002","status":{"state":"running","queue":{"paused":false,"prompts":[]},"requests":[],"settings":{"model":{"provider":"claude","id":"opus"},"effort":"high","permissions":"manual"},"unread":false}}}
-{"from":"host","message":{"type":"changes","watch":"00000000-0000-4000-8000-000000000002","cursor":{"run":"run-b41e","seq":43},"changes":[{"change":"put_item","turn":"2","item":{"id":"2","kind":"tool","name":"Bash","input":"cargo test","state":"done","output":"test result: ok. 12 passed","shortened":true}}]}}
+{"from":"host","message":{"type":"changes","watch":"00000000-0000-4000-8000-000000000002","cursor":{"run":"run-b41e","seq":43},"changes":[{"change":"put_item","turn":"2","item":{"id":"2","kind":"tool","name":"Bash","input":"cargo test","state":"done","output":"test result: ok. 12 passed","shortened":false}}]}}

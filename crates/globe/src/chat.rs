@@ -45,13 +45,57 @@ impl Submission {
     }
 }
 
+/// What the agent is doing, or how its last turn ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum State {
+    Preparing(&'static str),
+    Running,
+    Waiting,
+    Stopping,
+    Error,
+    Failed,
+    Stopped,
+    Done,
+    Draft,
+}
+
+impl State {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Preparing(step) => step,
+            Self::Running => "Running",
+            Self::Waiting => "Waiting",
+            Self::Stopping => "Stopping",
+            Self::Error => "Error",
+            Self::Failed => "Failed",
+            Self::Stopped => "Stopped",
+            Self::Done => "Done",
+            Self::Draft => "Draft",
+        }
+    }
+
+    pub fn color(self) -> u32 {
+        match self {
+            Self::Preparing(_) => 0xc8bafb,
+            Self::Running => 0x9ed6ff,
+            Self::Waiting => 0xffcc81,
+            Self::Stopping => 0xf4c779,
+            Self::Error | Self::Failed => 0xffaca9,
+            Self::Stopped => 0xc7c3d1,
+            Self::Done => 0xa9e3c1,
+            Self::Draft => 0xcecad9,
+        }
+    }
+}
+
 #[derive(PartialEq)]
 pub(crate) struct Summary {
     title: String,
     branch: Option<String>,
-    badge: (&'static str, u32),
+    state: State,
     pinned: bool,
     archived: bool,
+    unread: bool,
     needs_attention: bool,
     busy: bool,
 }
@@ -79,6 +123,8 @@ pub(crate) struct Chat {
     archive: Option<Archive>,
     last_save: Instant,
     dirty: bool,
+    /// A turn ended while this chat was off screen.
+    unread: bool,
     save_error: bool,
     executable: Option<PathBuf>,
     agent: Option<Agent>,
@@ -122,6 +168,7 @@ impl Chat {
             archive,
             last_save: Instant::now(),
             dirty: false,
+            unread: false,
             save_error: false,
             executable: None,
             agent: None,
@@ -167,11 +214,22 @@ impl Chat {
         self.record.pinned
     }
 
-    fn toggle_pin(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_pin(&mut self, cx: &mut Context<Self>) {
         if !self.archived() && self.checkout.preparing.is_none() {
             self.record.pinned = !self.record.pinned;
             self.save(cx);
             cx.emit(Changed);
+            cx.notify();
+        }
+    }
+
+    pub fn unread(&self) -> bool {
+        self.unread
+    }
+
+    pub fn mark_read(&mut self, cx: &mut Context<Self>) {
+        if self.unread {
+            self.unread = false;
             cx.notify();
         }
     }
@@ -224,34 +282,35 @@ impl Chat {
         Summary {
             title: self.title().to_owned(),
             branch: self.branch_name().map(str::to_owned),
-            badge: self.badge(),
+            state: self.state(),
             pinned: self.pinned(),
             archived: self.archived(),
+            unread: self.unread,
             needs_attention: self.needs_attention(),
             busy: self.busy(),
         }
     }
 
-    pub fn badge(&self) -> (&'static str, u32) {
+    pub fn state(&self) -> State {
         if let Some(pending) = &self.checkout.preparing {
-            return (pending.label(), 0xc8bafb);
+            return State::Preparing(pending.label());
         }
         if self.stopping {
-            return ("Stopping", 0xf4c779);
+            return State::Stopping;
         }
         if self.pending.is_some() {
-            return ("Running", 0x9ed6ff);
+            return State::Running;
         }
         match self.record.session.status() {
-            Status::WaitingOnUser => ("Waiting", 0xffcc81),
-            Status::Working => ("Running", 0x9ed6ff),
-            Status::Interrupting => ("Stopping", 0xf4c779),
-            _ if self.error.is_some() || self.save_error => ("Error", 0xffaca9),
+            Status::WaitingOnUser => State::Waiting,
+            Status::Working => State::Running,
+            Status::Interrupting => State::Stopping,
+            _ if self.error.is_some() || self.save_error => State::Error,
             _ => match self.record.session.turns().last().map(|turn| &turn.state) {
-                Some(TurnState::Finished(Outcome::Completed)) => ("Done", 0xa9e3c1),
-                Some(TurnState::Finished(Outcome::Failed { .. })) => ("Failed", 0xffaca9),
-                Some(_) => ("Stopped", 0xc7c3d1),
-                None => ("Draft", 0xcecad9),
+                Some(TurnState::Finished(Outcome::Completed)) => State::Done,
+                Some(TurnState::Finished(Outcome::Failed { .. })) => State::Failed,
+                Some(_) => State::Stopped,
+                None => State::Draft,
             },
         }
     }
@@ -538,7 +597,8 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let before = self.badge();
+        let before = self.state();
+        let active = self.agent_active();
         let model = self.active_model().clone();
         let old_request = self.request_id();
         let mut checkpoint = false;
@@ -612,7 +672,10 @@ impl Chat {
         if completed {
             self.advance(window, cx);
         }
-        if before != self.badge() || checkpoint {
+        if active && !self.agent_active() {
+            self.unread = true;
+        }
+        if before != self.state() || checkpoint {
             cx.emit(Changed);
             other = true;
         }
@@ -630,7 +693,7 @@ impl Chat {
         cx.notify();
     }
 
-    fn start_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn start_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let input =
             cx.new(|cx| InputState::new(window, cx).default_value(self.record.title.clone()));
         cx.subscribe_in(&input, window, |this, _, event: &InputEvent, w, cx| {
@@ -660,7 +723,7 @@ impl Chat {
         cx.notify();
     }
 
-    fn toggle_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn toggle_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy() {
             return;
         }

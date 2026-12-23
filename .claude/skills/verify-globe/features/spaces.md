@@ -1,6 +1,10 @@
 # Project spaces
 
-Use **+ Project** to add a folder. Horizontal trackpad scrolling and the bottom controls switch spaces. Open **Settings → Appearance** to change the two colors and dither. The sidebar graph expands when clicked. In the expanded graph, two-finger scrolling rotates the globe, and a flick starts a coast. Click to brake. Swipe in the sidebar to switch spaces.
+Click the space name to open the list of every space. Type to filter it, press Enter to open the highlighted one, or choose **Add project…** or **Edit this space…**. With an empty search, Enter returns to the last space. Escape or a click on the page closes the list.
+
+The row at the bottom shows as many spaces as fit, in their saved order: the active one, those with an agent at work or a reply to read, then the most recently used. **+N** opens the full list. Horizontal trackpad scrolling and **Control+Tab** move through that row. **Command+1** to **Command+9** follow the saved order of every space.
+
+Open **Settings → Appearance** to change the two colors and dither. The graph button in the title bar opens and closes the project graph. In the graph, two-finger scrolling rotates the globe, and a flick starts a coast. Click to brake. Swipe in the sidebar to switch spaces.
 
 ## Import projects
 
@@ -26,4 +30,4 @@ Open a migrated chat. A resume notice means that sending a message will try the 
 - `scripts/screenshot.sh "$PWD/.verify/globe/spaces.png"` captures the window. A capture while the background scan is starting may still show “Reading files…”.
 - For a live check, use a temporary folder with two local modules. Add an import and a third file, verify that the counts change, then remove the temporary file. Headless shell tests use simulated folder selection and do not touch the owner's saved settings.
 
-Selectors include `open-folder`, `settings`, `prev-space`, `next-space`, `space-0` and friends, `graph-preview`, `graph` and `back`.
+Selectors include `space-menu`, `finder`, `finder-0` and friends, `open-folder` and `profile` in the open list, `settings`, `space-0` and friends, `space-status-0`, `more-spaces`, `graph-toggle`, `graph` and `back`. `cargo test --locked -p globe --lib shell::tests::sidebar` covers the list, the row and recency.

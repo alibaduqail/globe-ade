@@ -43,22 +43,28 @@ Run these commands from the project directory. The first build can take several 
 Use the account for the agent you want to run.
 
 1. Install [Claude Code](https://code.claude.com/docs/en/quickstart) or [Codex](https://developers.openai.com/codex/cli/). In Globe, open **Settings**, then **AI subscriptions**, and sign in if needed.
-2. Click **+ Project** and choose your project folder.
+2. Click the project name at the top of the sidebar, then **Add project…**, and choose your project folder.
 3. Click **New thread**, choose a model beside **Send**, and ask, "What does this project do, and which file should I read first?"
 
-Click **Project graph** to open the map. Rotate the globe and hover over a file to see its connections.
+Click the graph button at the top of the sidebar to open the map. Rotate the globe and hover over a file to see its connections.
 
 To change project colors, open **Settings** and choose **Appearance**. On macOS, you can also change Globe's Dock icon there.
 
 ## Make a space your own
 
-Click the project name to set its name, symbol and default model. Reorder spaces in **Settings → Spaces**. Use **Control+Tab** to cycle through them or **Command+1** through **Command+9** on macOS (Ctrl+1 through Ctrl+9 on Linux) to jump directly. **Pin** keeps a chat at the top of its space.
+Click the project name to see every space. Type to find one, or choose **Edit this space…** to set its name, symbol and default model. Reorder spaces in **Settings → Spaces**.
+
+The row at the bottom of the sidebar holds the spaces you used last, and any space where an agent is working or needs you. Swipe or press **Control+Tab** to move through that row, or press **Command+1** through **Command+9** on macOS (Ctrl+1 through Ctrl+9 on Linux) to jump directly. **Pin** keeps a chat at the top of its space.
 
 Every composer has its own model picker. Search for a model or enter an exact model ID and choose its provider. You can return to **Use space default**. Changing models during a reply affects the next prompt.
 
 Switching providers keeps the transcript and working folder but starts a fresh provider session. To give the new agent context, click **Insert last exchange**. Review or edit the text before sending. Globe never transfers earlier messages automatically.
 
 ## Work inside a thread
+
+The sidebar lists threads that need you first, then the ones that are running. A green check marks a reply you haven't opened yet. Right-click a thread to pin, rename, archive or split it.
+
+Press **⌘S** to hide the sidebar. Move the pointer to the left edge of the window to bring it back for a moment.
 
 Drag one sidebar thread onto another in the same space. Globe opens a **Thread group** with the thread you dropped on at the left and the one you dragged at the right. Drop more threads onto the group to add panes. Each chat keeps its own model, worktree and draft.
 

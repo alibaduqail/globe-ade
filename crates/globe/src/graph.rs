@@ -141,7 +141,6 @@ struct Arrival {
 pub struct Graph {
     atlas: Arc<Atlas>,
     arrival: Arrival,
-    pub expanded: bool,
     pub theme: Theme,
     orbit: Orbit,
     drag: Option<Point<Pixels>>,
@@ -186,7 +185,6 @@ impl Graph {
         Self {
             atlas: Arc::default(),
             arrival: Arrival::default(),
-            expanded: false,
             theme,
             orbit: Orbit::facing(0.24, -0.18),
             drag: None,
@@ -333,7 +331,7 @@ impl Graph {
     }
 
     pub fn contains(&self, point: Point<Pixels>) -> bool {
-        self.expanded && self.bounds.contains(&point)
+        self.bounds.contains(&point)
     }
 
     pub fn stop(&mut self) {
@@ -347,9 +345,6 @@ impl Graph {
     }
 
     pub fn scroll(&mut self, e: &ScrollEvent, now: Instant, cx: &mut Context<Self>) {
-        if !self.expanded {
-            return;
-        }
         self.drag = None;
         self.hover = None;
         let delta = self.rotation_delta(e.delta.pixel_delta(px(22.)));
@@ -363,7 +358,7 @@ impl Graph {
     fn radius(&self) -> f32 {
         let w = f32::from(self.bounds.size.width);
         let h = f32::from(self.bounds.size.height);
-        (w.min(h) * if self.expanded { 0.415 } else { 0.46 }).max(1.)
+        (w.min(h) * 0.415).max(1.)
     }
 
     fn screen(&self, p: Position) -> (Point<Pixels>, f32) {
@@ -376,8 +371,7 @@ impl Graph {
     }
 
     fn pointer(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.expanded
-            && ev.dragging()
+        if ev.dragging()
             && let Some(from) = self.drag
         {
             let delta = ev.position - from;
@@ -399,7 +393,7 @@ impl Graph {
             .filter_map(|(i, &p)| {
                 let d = ev.position - self.screen(p).0;
                 let dist = f32::from(d.x).hypot(f32::from(d.y));
-                (dist < if self.expanded { 14. } else { 8. }).then_some((i, dist))
+                (dist < 14.).then_some((i, dist))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(i, _)| i);
@@ -407,12 +401,6 @@ impl Graph {
             self.hover = hit;
             cx.notify();
         }
-    }
-
-    pub fn toggle(&mut self, expanded: bool, cx: &mut Context<Self>) {
-        self.expanded = expanded;
-        self.stop();
-        cx.notify();
     }
 }
 
@@ -465,8 +453,9 @@ fn paint_lines(window: &mut Window, path: PathBuilder, color: Hsla) {
     }
 }
 
-const PREVIEW_LINKS: usize = 120;
-const EXPANDED_LINKS: usize = 288;
+/// Above this many links, hubs lose their glow.
+const CROWDED_LINKS: usize = 120;
+const DRAWN_LINKS: usize = 288;
 
 fn visible_edges(
     edges: &[(usize, usize)],
@@ -494,16 +483,13 @@ impl Graph {
         let warm = Hsla::from(rgb(self.theme.top.colors().1));
         let cool = Hsla::from(rgb(self.theme.bottom.colors().1));
         let white = gpui::white();
-        let big = self.expanded;
         let rim = px(self.radius() * 0.95);
         let sphere = Bounds::new(center - point(rim, rim), size(rim * 2., rim * 2.));
-        if big {
-            window.paint_drop_shadows(
-                sphere,
-                Corners::all(rim),
-                &[BoxShadow::new(px(0.), px(0.), cool.opacity(0.13)).blur_radius(rim * 0.18)],
-            );
-        }
+        window.paint_drop_shadows(
+            sphere,
+            Corners::all(rim),
+            &[BoxShadow::new(px(0.), px(0.), cool.opacity(0.13)).blur_radius(rim * 0.18)],
+        );
         window.paint_quad(
             fill(
                 sphere,
@@ -543,19 +529,15 @@ impl Graph {
         for i in 0..7 {
             circle(0., Some(i as f32 * std::f32::consts::PI / 7.));
         }
-        paint_lines(window, grid, white.opacity(if big { 0.115 } else { 0.17 }));
+        paint_lines(window, grid, white.opacity(0.115));
         let coords = (0..world.points.len())
             .map(|i| self.screen(self.position(i, t)))
             .collect::<Vec<_>>();
         let mut active = vec![false; coords.len()];
         let mut emphasis = PathBuilder::fill();
         for (edges, files, budget) in [
-            (&world.folders, false, if big { 1500 } else { 500 }),
-            (
-                &world.data.links,
-                true,
-                if big { EXPANDED_LINKS } else { PREVIEW_LINKS },
-            ),
+            (&world.folders, false, 1500),
+            (&world.data.links, true, DRAWN_LINKS),
         ] {
             let mut lines = PathBuilder::fill();
             for (i, j, highlighted) in visible_edges(edges, budget, self.hover) {
@@ -563,7 +545,7 @@ impl Graph {
                 let (path, width) = if highlighted {
                     active[i] = true;
                     active[j] = true;
-                    (&mut emphasis, if big { 1.5 } else { 1. })
+                    (&mut emphasis, 1.5)
                 } else {
                     (&mut lines, if files { 1.15 } else { 0.7 })
                 };
@@ -591,7 +573,7 @@ impl Graph {
         paint_lines(window, emphasis, white.opacity(0.92));
         let mut dots = Vec::new();
         let mut labels = Vec::new();
-        let crowded = world.data.links.len() > PREVIEW_LINKS;
+        let crowded = world.data.links.len() > CROWDED_LINKS;
         for (i, &(p, z)) in coords.iter().enumerate() {
             let front = (1. + z) / 2.;
             let folder = i >= world.data.files.len();
@@ -618,12 +600,10 @@ impl Graph {
             } else {
                 white
             };
-            let scale = if big { 1. } else { 0.68 };
-            let r = (2.
+            let r = 2.
                 + front * 1.9
                 + (world.degree[i] as f32).sqrt() * 1.4
-                + if bright { 2. } else { 0. })
-                * scale;
+                + if bright { 2. } else { 0. };
             if fresh {
                 dots.push(dot(p, r * (2. + 5. * t), warm.opacity(0.29 * pulse)));
             }
@@ -649,8 +629,7 @@ impl Graph {
             if folder {
                 dots.push(dot(p, r * 0.55, Hsla::from(rgb(0x262231))));
             }
-            if big
-                && label_opacity > 0.
+            if label_opacity > 0.
                 && (bright || (self.hover.is_none() && !folder && (hub || world.paths.len() < 14)))
             {
                 labels.push((i, p));
@@ -712,7 +691,7 @@ impl Render for Graph {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = cx.background_executor().now();
         let reduced = reduce_motion(cx);
-        if reduced || !self.expanded {
+        if reduced {
             self.orbit.stop();
         }
         let t = if reduced {
@@ -752,7 +731,6 @@ impl Render for Graph {
                 }
             )
         };
-        let big = self.expanded;
         div()
             .id("graph")
             .debug_selector(|| "graph".into())
@@ -769,21 +747,19 @@ impl Render for Graph {
                 }
             }))
             .on_mouse_move(cx.listener(Self::pointer))
-            .when(big, |s| {
-                s.cursor(CursorStyle::OpenHand)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                            this.stop();
-                            this.drag = Some(event.position);
-                            cx.notify();
-                        }),
-                    )
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, _| this.drag = None),
-                    )
-            })
+            .cursor(CursorStyle::OpenHand)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    this.stop();
+                    this.drag = Some(event.position);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.drag = None),
+            )
             .child(
                 canvas(
                     cx.processor(|this, bounds: Bounds<Pixels>, _, _| this.bounds = bounds),
@@ -798,7 +774,7 @@ impl Render for Graph {
             .child(
                 div()
                     .flex_shrink_0()
-                    .text_size(px(if big { 13. } else { 11.5 }))
+                    .text_size(px(13.))
                     .line_height(px(20.))
                     .text_color(rgba(0xffffffc0))
                     .max_w(relative(0.94))
@@ -844,7 +820,7 @@ pub(crate) fn perf(root: &Path, sample: Sampler) {
         Atlas::build(data.clone());
     });
 
-    // The same text system as the app, because the expanded globe shapes labels.
+    // The same text system as the app, because the globe shapes labels.
     let dispatcher = TestDispatcher::new(0);
     #[cfg(target_os = "macos")]
     let mut cx = {
@@ -856,7 +832,7 @@ pub(crate) fn perf(root: &Path, sample: Sampler) {
     let atlas = Arc::new(Atlas::build(data));
     let (graph, view) = cx.add_window_view(|_, _| Graph::new(Theme::for_space(0)));
     graph.update(view, |graph, cx| {
-        graph.install(atlas.clone(), &[], cx.background_executor().now());
+        graph.install(atlas, &[], cx.background_executor().now());
     });
     let turn = |view: &mut VisualTestContext| {
         view.update(|window, cx| {
@@ -866,17 +842,7 @@ pub(crate) fn perf(root: &Path, sample: Sampler) {
         });
     };
     view.simulate_resize(size(px(1000.), px(800.)));
-    graph.update(view, |graph, cx| graph.toggle(true, cx));
-    sample("graph_frame_expanded", 60, &mut || turn(view));
-    // Every edit to a listed file animates the small globe in the sidebar.
-    view.simulate_resize(size(px(240.), px(240.)));
-    graph.update(view, |graph, cx| {
-        graph.toggle(false, cx);
-        let now = cx.background_executor().now();
-        graph.install(atlas, &["crates/globe/src/lib.rs".into()], now);
-    });
-    view.executor().advance_clock(Duration::from_millis(300));
-    sample("graph_frame_preview", 60, &mut || turn(view));
+    sample("graph_frame", 60, &mut || turn(view));
     cx.quit();
 }
 
@@ -976,7 +942,6 @@ mod tests {
     fn files_respond_to_hover_and_the_globe_rotates(cx: &mut TestAppContext) {
         let (graph, cx) = cx.add_window_view(|_, cx| {
             let mut graph = Graph::new(Theme::for_space(0));
-            graph.expanded = true;
             graph.install(
                 project(&["a.rs", "b.rs", "c.rs"]),
                 &[],

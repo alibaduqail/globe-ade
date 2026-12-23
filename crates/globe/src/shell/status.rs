@@ -1,0 +1,108 @@
+//! The marks that say what a thread or a space is doing.
+use super::{Shell, Space};
+use crate::{
+    chat::{Chat, State},
+    transcript::reduce_motion,
+};
+use gpui::{prelude::*, *};
+use std::time::Duration;
+
+/// The first one wins when a space has several.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Mark {
+    Waiting,
+    Running,
+    Failed,
+    Done,
+    Stopped,
+    Draft,
+}
+
+impl Mark {
+    /// A thread whose last reply the user has seen has nothing to report.
+    pub fn of(chat: &Chat) -> Option<Self> {
+        Some(match chat.state() {
+            State::Waiting => Self::Waiting,
+            State::Preparing(_) | State::Running | State::Stopping => Self::Running,
+            State::Error | State::Failed => Self::Failed,
+            State::Done if chat.unread() => Self::Done,
+            State::Done => return None,
+            State::Stopped => Self::Stopped,
+            State::Draft => Self::Draft,
+        })
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Waiting => "Needs you",
+            Self::Running => "Running",
+            Self::Failed => "Failed",
+            Self::Done => "Finished",
+            Self::Stopped => "Stopped",
+            Self::Draft => "Draft",
+        }
+    }
+
+    pub fn icon(self, edge: Pixels, cx: &App) -> Svg {
+        let (art, color): (&[u8], _) = match self {
+            Self::Waiting => (
+                include_bytes!("../../../../assets/status/waiting.svg"),
+                State::Waiting.color(),
+            ),
+            Self::Running => (
+                include_bytes!("../../../../assets/status/running.svg"),
+                State::Running.color(),
+            ),
+            Self::Failed => (
+                include_bytes!("../../../../assets/status/failed.svg"),
+                State::Failed.color(),
+            ),
+            Self::Done => (
+                include_bytes!("../../../../assets/status/done.svg"),
+                State::Done.color(),
+            ),
+            Self::Stopped => (
+                include_bytes!("../../../../assets/status/stopped.svg"),
+                State::Stopped.color(),
+            ),
+            Self::Draft => (
+                include_bytes!("../../../../assets/status/draft.svg"),
+                State::Draft.color(),
+            ),
+        };
+        let icon = svg()
+            .data(art)
+            .size(edge)
+            .flex_shrink_0()
+            .text_color(rgb(color));
+        if self != Self::Running || reduce_motion(cx) {
+            return icon;
+        }
+        // GPUI turns the icon in the finished frame, so nothing draws again.
+        icon.with_timed_transformation(
+            TimedTransformation::rotation(Duration::from_millis(2400), Default::default())
+                .with_max_fps(30.),
+        )
+    }
+}
+
+impl Shell {
+    /// What a list of spaces shows for one of them. The thread list already
+    /// marks the finished threads of the space on screen.
+    pub(super) fn space_mark(&self, index: usize, cx: &App) -> Option<Mark> {
+        let mark = self.spaces[index].mark(cx);
+        mark.filter(|&mark| index != self.active || mark < Mark::Done)
+    }
+}
+
+impl Space {
+    /// The most urgent thing going on in the space, if anything is.
+    pub(super) fn mark(&self, cx: &App) -> Option<Mark> {
+        self.threads
+            .iter()
+            .map(|thread| thread.read(cx))
+            .filter(|chat| !chat.archived() && (chat.busy() || chat.unread()))
+            .filter_map(Mark::of)
+            .min()
+    }
+}

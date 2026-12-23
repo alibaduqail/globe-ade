@@ -42,7 +42,7 @@ fn wait(chat: &Entity<Chat>, cx: &mut VisualTestContext, condition: impl Fn(&Cha
         assert!(
             Instant::now() < deadline,
             "timed out, last state {:?}",
-            chat.read_with(cx, |chat, _| (chat.badge(), chat.error.clone()))
+            chat.read_with(cx, |chat, _| (chat.state(), chat.error.clone()))
         );
         std::thread::sleep(Duration::from_millis(20));
         cx.executor().advance_clock(Duration::from_millis(20));
@@ -86,7 +86,7 @@ fn real_claude_approval_and_resume(cx: &mut TestAppContext) {
     click(view, "allow");
     wait(&chat, view, |chat| !chat.busy());
     assert_eq!(fs::read_to_string(&path).unwrap().trim(), "OK");
-    assert_eq!(chat.read_with(view, |chat, _| chat.badge().0), "Done");
+    assert_eq!(chat.read_with(view, |chat, _| chat.state().label()), "Done");
     chat.update(view, |chat, _| chat.shutdown());
     worker.finish();
     let saved = History::new(storage.path().to_owned())
@@ -296,7 +296,10 @@ fn request_buttons_send_the_displayed_decision(cx: &mut TestAppContext) {
         wait(&chat, view, |chat| {
             chat.request_id().is_some() || !chat.busy()
         });
-        assert_eq!(chat.read_with(view, |chat, _| chat.badge().0), "Waiting");
+        assert_eq!(
+            chat.read_with(view, |chat, _| chat.state().label()),
+            "Waiting"
+        );
         let panel = view.debug_bounds("request").unwrap();
         assert!(panel.bottom() <= view.debug_bounds("composer").unwrap().top());
         assert!(view.debug_bounds("stop").unwrap().bottom() <= px(484.));
@@ -328,7 +331,7 @@ fn request_buttons_send_the_displayed_decision(cx: &mut TestAppContext) {
         assert!(view.debug_bounds("request").is_none());
         assert!(view.debug_bounds("send").is_some());
         assert_eq!(
-            chat.read_with(view, |chat, _| chat.badge().0),
+            chat.read_with(view, |chat, _| chat.state().label()),
             if button == "stop" { "Stopped" } else { "Done" }
         );
     }

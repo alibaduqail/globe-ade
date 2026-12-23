@@ -80,7 +80,7 @@ fn separate_prompts_use_separate_checkouts_and_resume_in_place(cx: &mut TestAppC
         click(w, "send");
         wait(&chat, w, |chat| !chat.busy() && chat.agent.is_none());
         let path = chat.read_with(w, |chat, _| {
-            assert_eq!(chat.badge().0, "Done", "{:?}", chat.error);
+            assert_eq!(chat.state().label(), "Done", "{:?}", chat.error);
             assert!(chat.branch_name().unwrap().starts_with("globe/"));
             chat.working_directory()
         });
@@ -331,7 +331,7 @@ echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t",
     click(w, "send");
     wait(&chat, w, |chat| !chat.busy() && chat.agent.is_none());
     chat.read_with(w, |chat, _| {
-        assert_eq!(chat.badge().0, "Done", "{:?}", chat.error);
+        assert_eq!(chat.state().label(), "Done", "{:?}", chat.error);
         assert_eq!(chat.working_directory(), cwd);
         assert_eq!(chat.turns().len(), 3);
         assert_eq!(chat.record.sources[&0].model.provider, Provider::Claude);

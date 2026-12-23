@@ -116,6 +116,7 @@ impl Store {
                     profile: Default::default(),
                     last_thread: None,
                     groups: Default::default(),
+                    used_ms: 0,
                 })
                 .collect(),
             ..Default::default()

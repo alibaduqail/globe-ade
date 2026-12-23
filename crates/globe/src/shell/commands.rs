@@ -32,6 +32,7 @@ impl Shell {
             self.pick(&Pick::Cancel, window, cx);
             return;
         }
+        self.close_finder(window, cx);
         let chat = self.focused_chat(window, cx);
         let current = chat.read(cx);
         let mut items = vec![];
@@ -143,7 +144,7 @@ impl Shell {
             Some(Destination::Settings) => self.open_settings(w, cx),
             Some(Destination::Profile) => self.open_profile(w, cx),
             Some(Destination::Graph) => self.show(Page::Graph, w, cx),
-            Some(Destination::Sidebar) => self.toggle_sidebar(cx),
+            Some(Destination::Sidebar) => self.toggle_sidebar(w, cx),
             Some(Destination::Space(path)) => {
                 if let Some(i) = self.spaces.iter().position(|s| &s.project.root == path) {
                     self.switch(i, w, cx);

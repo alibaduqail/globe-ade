@@ -160,7 +160,8 @@ impl Chat {
     fn composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let draft = self.draft(window, cx);
         let busy = self.busy();
-        let (state, color) = self.badge();
+        let state = self.state();
+        let (state, color) = (state.label(), state.color());
         let action = if busy {
             button("stop", if self.stopping { "Stopping…" } else { "Stop" })
                 .bg(rgb(0x6e3e46))

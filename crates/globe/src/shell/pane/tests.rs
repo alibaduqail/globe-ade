@@ -123,7 +123,10 @@ fn the_sidebar_redraws_when_a_thread_changes_but_not_for_streamed_text(cx: &mut 
         chats[0].update(cx, |chat, cx| chat.fail_validation(window, cx));
     });
     cx.run_until_parked();
-    assert_eq!(chats[0].read_with(cx, |chat, _| chat.badge().0), "Error");
+    assert_eq!(
+        chats[0].read_with(cx, |chat, _| chat.state().label()),
+        "Error"
+    );
     assert!(column.get() > before, "Done became Error");
 }
 
@@ -196,8 +199,8 @@ fn a_scrolled_thread_list_opens_the_row_under_the_pointer(cx: &mut TestAppContex
             space.threads[space.selected].clone()
         })
     };
-    // The title bar, the space and "New thread" take 144 px above the list.
-    let first = point(px(100.), px(144. + 17.));
+    // The title bar, the space and "New thread" take 128 px above the list.
+    let first = point(px(100.), px(128. + 17.));
     let row = px(38.);
     cx.simulate_click(first + point(px(0.), row * 2.), Modifiers::default());
     assert_eq!(selected(cx), chats[2]);
@@ -223,9 +226,9 @@ fn a_screen_reader_still_finds_the_sidebar_when_only_the_draft_changes(cx: &mut 
         cx.run_until_parked();
         let tree = cx.update(|window, _| window.debug_a11y_tree_json().unwrap());
         for label in [
-            "space profile",
-            "Add project",
-            "Next space",
+            "switch space",
+            "New thread",
+            "Project graph",
             "Message agent",
         ] {
             assert!(tree.contains(label), "{label}");

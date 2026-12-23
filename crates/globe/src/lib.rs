@@ -35,6 +35,10 @@ use shell::{Shell, Startup};
 fn initialize(cx: &mut App) {
     gpui_component::init(cx);
     gpui_component::Theme::change(gpui_component::ThemeMode::Dark, None, cx);
+    // The library's black menus stand out against the rest of Globe.
+    gpui_component::Theme::update(cx, |theme| {
+        theme.colors.popover = rgb(0x18171d).into();
+    });
 }
 
 #[cfg(test)]

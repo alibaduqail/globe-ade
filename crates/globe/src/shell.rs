@@ -77,6 +77,10 @@ pub(crate) fn register_menu(cx: &mut App) {
     ])]);
 }
 
+#[cfg(target_os = "linux")]
+const PRIMARY_KEY: &str = "Ctrl+";
+#[cfg(not(target_os = "linux"))]
+const PRIMARY_KEY: &str = "⌘";
 const SIDEBAR_TOP: Pixels = px(44.);
 const CARD_INSET: Pixels = px(8.);
 const EXAMPLE: &str = "Event name migration";
@@ -143,12 +147,16 @@ struct SlideFrame {
 pub struct Shell {
     spaces: Vec<Space>,
     active: usize,
-    switcher_start: usize,
     switcher: Entity<Pane>,
     icon: Icon,
     sidebar_width: Pixels,
     sidebar_collapsed: bool,
     sidebar_drag_offset: Option<Pixels>,
+    peek: Option<peek::Peek>,
+    finder: Option<finder::Finder>,
+    thread_menu: Option<thread_menu::ThreadMenu>,
+    /// The thread the user is dragging. It outlives the drag.
+    lifted: Option<EntityId>,
     preferences: Option<PathBuf>,
     worker: Option<Worker>,
     watcher: Option<(PathBuf, Task<()>)>,
@@ -194,12 +202,15 @@ impl Shell {
         let mut this = Self {
             spaces: Vec::new(),
             active: settings.active,
-            switcher_start: 0,
             switcher: Self::pane(Self::switcher, cx),
             icon: settings.icon,
             sidebar_width: settings.sidebar_width,
             sidebar_collapsed: settings.sidebar_collapsed,
             sidebar_drag_offset: None,
+            peek: None,
+            finder: None,
+            thread_menu: None,
+            lifted: None,
             worker,
             preferences,
             watcher: None,
@@ -345,9 +356,11 @@ impl Shell {
         self.focus_page(window, cx);
     }
 
-    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+    fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_finder(window, cx);
         self.sidebar_collapsed = !self.sidebar_collapsed;
         self.sidebar_drag_offset = None;
+        self.peek = None;
         self.swipe = Swipe::default();
         self.slide = None;
         self.save();
@@ -363,7 +376,10 @@ impl Shell {
             return;
         }
         self.profile = None;
+        self.finder = None;
         let from = self.active;
+        self.touch_space(from);
+        self.touch_space(index);
         self.spaces[from].graph.update(cx, |g, _| g.stop());
         self.active = index;
         self.activate(window, cx);
@@ -418,6 +434,7 @@ impl Shell {
                         theme: Theme::for_space(i),
                         last_thread: None,
                         groups: Default::default(),
+                        used_ms: 0,
                     },
                     window,
                     cx,
@@ -491,11 +508,13 @@ impl Shell {
             cx.stop_propagation();
             return;
         }
+        let over_peek = self.over_peek(e.position.x, window);
         let space = &self.spaces[self.active];
         if self.spaces.len() < 2 && space.page != Page::Graph {
             return;
         }
         if space.page == Page::Chat
+            && !over_peek
             && space.panes(cx).len() > 1
             && space.pane_scroll.max_offset().x > px(0.)
             && space.pane_scroll.bounds().contains(&e.position)
@@ -503,7 +522,8 @@ impl Shell {
             return;
         }
         let now = cx.background_executor().now();
-        let over_globe = space.page == Page::Graph && space.graph.read(cx).contains(e.position);
+        let over_globe =
+            space.page == Page::Graph && !over_peek && space.graph.read(cx).contains(e.position);
         match self.swipe.feed(e, now, over_globe) {
             Intent::Rotate => space.graph.update(cx, |g, cx| g.scroll(e, now, cx)),
             Intent::Pass => return,
@@ -511,11 +531,7 @@ impl Shell {
                 if self.can_slide(cx) {
                     self.slide = None;
                     let direction = if dx < 0. { 1 } else { -1 };
-                    if let Some(index) = self
-                        .active
-                        .checked_add_signed(direction)
-                        .filter(|&i| i < self.spaces.len())
-                    {
+                    if let Some(index) = self.neighbor(direction, window, cx) {
                         self.slide = Some(Slide {
                             from: index,
                             direction: -(direction as f32),
@@ -533,11 +549,7 @@ impl Shell {
                     .filter(|s| s.direction == -(direction as f32))
                     .and_then(|s| s.offset_at(now))
                     .unwrap_or(0.);
-                if let Some(index) = self
-                    .active
-                    .checked_add_signed(direction)
-                    .filter(|&i| i < self.spaces.len())
-                {
+                if let Some(index) = self.neighbor(direction, window, cx) {
                     self.switch(index, window, cx);
                     if let Some(slide) = self.slide.as_mut() {
                         slide.offset += offset.clamp(-84., 84.);
@@ -550,15 +562,14 @@ impl Shell {
     }
 
     fn show(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.finder = None;
         let space = &mut self.spaces[self.active];
         self.swipe = Swipe::default();
         if page == Page::Graph && space.page != Page::Graph {
             space.previous = space.page;
         }
         space.page = page;
-        space
-            .graph
-            .update(cx, |g, cx| g.toggle(page == Page::Graph, cx));
+        space.graph.update(cx, |g, _| g.stop());
         self.focus_page(window, cx);
         cx.notify();
     }
@@ -737,7 +748,6 @@ impl Shell {
         x: f32,
         sidebar: Size<Pixels>,
         window: &Window,
-        cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         div()
             .id(("space-panel", index))
@@ -746,7 +756,7 @@ impl Shell {
             .left(px(x))
             .size_full()
             .overflow_hidden()
-            .child(self.sidebar(index, sidebar, window, cx))
+            .child(self.sidebar(index, sidebar, window))
     }
 
     fn slide_frame(&mut self, width: Pixels, window: &mut Window, cx: &App) -> SlideFrame {
@@ -772,22 +782,16 @@ impl Shell {
         }
     }
 
-    fn sidebar_rail(
-        &mut self,
-        sidebar: Size<Pixels>,
-        frame: &SlideFrame,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    fn sidebar_rail(&self, sidebar: Size<Pixels>, frame: &SlideFrame, window: &Window) -> Div {
         let panels = div()
             .relative()
             .flex_1()
             .min_h_0()
             .overflow_hidden()
             .when_some(frame.other, |s, (index, x)| {
-                s.child(self.space_sidebar(index, x, sidebar, window, cx))
+                s.child(self.space_sidebar(index, x, sidebar, window))
             })
-            .child(self.space_sidebar(self.active, frame.active_x, sidebar, window, cx));
+            .child(self.space_sidebar(self.active, frame.active_x, sidebar, window));
         div()
             .h_full()
             .w(sidebar.width)
@@ -909,7 +913,7 @@ impl Render for Shell {
                     this.open_settings(w, cx);
                     this.select_panel(Panel::Import, w, cx);
                 }))
-                .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
+                .on_action(cx.listener(|this, _: &ToggleSidebar, w, cx| this.toggle_sidebar(w, cx)))
                 .on_action(cx.listener(|this, _: &ToggleTerminal, w, cx| {
                     let chat = this.focused_chat(w, cx);
                     if this.spaces[this.active].page != Page::Chat {
@@ -921,16 +925,8 @@ impl Render for Shell {
                 }))
                 .on_action(cx.listener(|this, _: &NewThread, w, cx| this.new_thread(w, cx)))
                 .on_action(cx.listener(|this, _: &EditSpace, w, cx| this.open_profile(w, cx)))
-                .on_action(cx.listener(|this, _: &NextSpace, w, cx| {
-                    this.switch((this.active + 1) % this.spaces.len(), w, cx)
-                }))
-                .on_action(cx.listener(|this, _: &PreviousSpace, w, cx| {
-                    this.switch(
-                        (this.active + this.spaces.len() - 1) % this.spaces.len(),
-                        w,
-                        cx,
-                    )
-                }))
+                .on_action(cx.listener(|this, _: &NextSpace, w, cx| this.cycle(true, w, cx)))
+                .on_action(cx.listener(|this, _: &PreviousSpace, w, cx| this.cycle(false, w, cx)))
                 .capture_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
                     if event.keystroke.key == "escape" && cx.stop_active_drag(w) {
                         this.focus_page(w, cx);
@@ -974,7 +970,7 @@ impl Render for Shell {
                     .size_full()
                     .flex()
                     .when(!collapsed, |s| {
-                        s.child(self.sidebar_rail(size(width, viewport.height), &frame, window, cx))
+                        s.child(self.sidebar_rail(size(width, viewport.height), &frame, window))
                     })
                     .child(
                         div()
@@ -988,24 +984,33 @@ impl Render for Shell {
                             .child(self.content(self.active, window, cx)),
                     ),
             )
+            .when(collapsed, |s| {
+                s.child(self.peek_view(size(width, viewport.height), &frame, window, cx))
+            })
             .child(self.title_bar(width, frame.palette.ink, cx))
             .when(!collapsed && self.slide.is_none(), |s| {
                 s.child(self.sidebar_handle(width, cx))
             })
+            .children(self.thread_menu_view())
             .children(self.command_overlay(cx))
     }
 }
 
 mod commands;
 mod dial;
+mod finder;
 mod imports;
 mod pane;
+mod peek;
 mod profile;
 mod settings;
 mod sidebar;
 mod startup;
+mod status;
 mod subscriptions;
+mod switcher;
 mod thread_groups;
+mod thread_menu;
 mod threads;
 mod welcome;
 

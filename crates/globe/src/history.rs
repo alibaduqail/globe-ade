@@ -50,6 +50,9 @@ pub(crate) struct Record {
     pub model: Option<Model>,
     #[serde(default)]
     pub sources: BTreeMap<usize, Source>,
+    /// When the file this came from was last written.
+    #[serde(skip)]
+    pub saved: Option<SystemTime>,
 }
 
 impl Record {
@@ -65,6 +68,7 @@ impl Record {
             session: Session::new(),
             model: None,
             sources: BTreeMap::new(),
+            saved: None,
         }
     }
 
@@ -217,7 +221,9 @@ fn read_snapshot(path: &Path, project: &Path) -> io::Result<(SystemTime, Record)
     if record.session.process() == Process::Running {
         record.session.apply(Event::ProcessExited { code: None });
     }
-    Ok((metadata.modified()?, record))
+    let saved = metadata.modified()?;
+    record.saved = Some(saved);
+    Ok((saved, record))
 }
 
 #[cfg(test)]

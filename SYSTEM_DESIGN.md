@@ -341,7 +341,7 @@ Crash safety comes before the board, because a board that can wake agents unatte
 
 ```
 Settings(projects: [Project], active, icon, sidebar_width, sidebar_collapsed)        file: spaces.json
-Project(root PK absolute path, theme, profile: Profile, last_thread -> Record.id)
+Project(root PK absolute path, theme, profile: Profile, last_thread -> Record.id, used_ms)
 Profile(name, symbol, model: Model)
 Model(provider: Claude | Codex, id?, backend?)
 Record(id PK canonical UUIDv4, project FK -> Project.root, title, archived, pinned,  file: threads/v1/<UUIDv5 of project path>/<id>.json

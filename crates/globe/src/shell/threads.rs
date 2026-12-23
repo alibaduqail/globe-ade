@@ -4,8 +4,69 @@ use crate::{
     history::Record,
 };
 use gpui::{prelude::*, *};
+use std::time::UNIX_EPOCH;
 
 const ROW_GAP: Pixels = px(3.);
+
+/// The parts of the thread list, from top to bottom.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Section {
+    Waiting,
+    Running,
+    Pinned,
+    Threads,
+    Archived,
+}
+
+impl Section {
+    const ALL: [Self; 5] = [
+        Self::Waiting,
+        Self::Running,
+        Self::Pinned,
+        Self::Threads,
+        Self::Archived,
+    ];
+}
+
+fn heading(section: Section, first: bool) -> Div {
+    let (title, selector) = match section {
+        Section::Waiting => ("Needs you", "waiting-threads"),
+        Section::Running => ("Running", "running-threads"),
+        Section::Pinned => ("Pinned", "pinned-threads"),
+        Section::Threads => ("Threads", "other-threads"),
+        Section::Archived => ("Archived", "archived-threads"),
+    };
+    div()
+        .debug_selector(move || selector.into())
+        .px(px(10.))
+        .pt(px(if first { 2. } else { 8. }))
+        .pb(px(4.))
+        .text_size(px(12.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgba(0xffffffc8))
+        .child(title)
+}
+
+fn archive_toggle(count: usize, open: bool, cx: &Context<Shell>) -> Stateful<Div> {
+    div()
+        .id("archived")
+        .debug_selector(|| "archived".into())
+        .text_color(rgba(0xffffffba))
+        .text_size(px(12.))
+        .px(px(10.))
+        .py(px(5.))
+        .cursor_pointer()
+        .hover(|s| s.text_color(white()))
+        .child(format!(
+            "{}  Archived ({count})",
+            if open { "⌄" } else { "›" }
+        ))
+        .on_click(cx.listener(|this, _, _, cx| {
+            let space = &mut this.spaces[this.active];
+            space.show_archived = !space.show_archived;
+            cx.notify();
+        }))
+}
 
 impl Shell {
     pub(super) fn chat(
@@ -43,6 +104,7 @@ impl Shell {
             if chat.read(cx).archived() {
                 shell.remove_archived_member(chat, window, cx);
             }
+            shell.mark_read(cx);
             shell.watch_selected(cx);
             cx.notify();
         })
@@ -110,7 +172,7 @@ impl Shell {
         .detach();
     }
 
-    fn list_threads(
+    pub(super) fn list_threads(
         &mut self,
         i: usize,
         result: Result<Vec<Record>, String>,
@@ -134,6 +196,17 @@ impl Shell {
         if records.is_empty() {
             return;
         }
+        // A space nobody has opened since this was recorded counts as used when
+        // one of its threads was.
+        let saved = records.iter().filter_map(|record| record.saved).max();
+        let saved = saved
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |time| time.as_millis() as u64);
+        let width = self.sidebar_size(window).width;
+        let shown = self.shown_spaces(width, cx);
+        let project = &mut self.spaces[i].project;
+        project.used_ms = project.used_ms.max(saved);
+        let switched = shown != self.shown_spaces(width, cx);
         let last = self.spaces[i].project.last_thread.as_deref();
         let newest = records
             .iter()
@@ -147,9 +220,12 @@ impl Shell {
                 self.chat(record, default, environment, window, cx)
             })
             .collect::<Vec<_>>();
-        // The switcher shows running agents in every space, but a thread read
-        // from disk has none. The rest of a space only shows while it is visible.
-        let visible = i == self.active || self.slide.as_ref().is_some_and(|slide| slide.from == i);
+        // The switcher shows what is going on in every space, but a thread read
+        // from disk has no agent. The rest of a space only shows while it is
+        // visible, unless its age brings it into the switcher.
+        let redraw = switched
+            || i == self.active
+            || self.slide.as_ref().is_some_and(|slide| slide.from == i);
         let space = &mut self.spaces[i];
         if let Some(newest) = newest
             && space.restore_latest
@@ -168,7 +244,7 @@ impl Shell {
             space.threads.extend(chats);
             space.restore_groups(cx);
         }
-        if visible {
+        if redraw {
             cx.notify();
         }
     }
@@ -212,91 +288,64 @@ impl Shell {
         self.select_thread(id, window, cx);
     }
 
+    /// Marks the replies on screen as seen.
+    pub(super) fn mark_read(&self, cx: &mut Context<Self>) {
+        let space = &self.spaces[self.active];
+        if self.panel.is_none() && space.page == Page::Chat {
+            for i in space.panes(cx) {
+                space.threads[i].update(cx, |chat, cx| chat.mark_read(cx));
+            }
+        }
+    }
+
     pub(super) fn thread_list(&self, index: usize, cx: &mut Context<Self>) -> Div {
         let space = &self.spaces[index];
+        let section = |chat: &Chat| {
+            if chat.archived() {
+                Section::Archived
+            } else if chat.needs_attention() {
+                Section::Waiting
+            } else if chat.busy() {
+                Section::Running
+            } else if chat.pinned() {
+                Section::Pinned
+            } else {
+                Section::Threads
+            }
+        };
+        let mut sections = Section::ALL.map(|section| (section, Vec::new()));
+        for (i, thread) in space.threads.iter().enumerate() {
+            let chat = thread.read(cx);
+            let (place, row) = match space.project.groups.members(chat.id()) {
+                Some(group) if group.first().is_none_or(|first| first != chat.id()) => continue,
+                // A group goes where its most urgent thread belongs.
+                Some(group) => {
+                    let items = space.indices(group, cx);
+                    let place = items.iter().map(|&i| section(space.threads[i].read(cx)));
+                    (place.min().unwrap_or(Section::Threads), Row::Group(items))
+                }
+                None => (section(chat), Row::Thread(i)),
+            };
+            sections[place as usize]
+                .1
+                .push((space.row_height(&row, cx), row));
+        }
         let mut list = div().flex().flex_col().gap(ROW_GAP).pb(px(10.));
-        let archived = space
-            .threads
-            .iter()
-            .filter(|t| t.read(cx).archived())
-            .count();
-        let has_pins = space.threads.iter().any(|t| {
-            let chat = t.read(cx);
-            chat.pinned() && !chat.archived()
-        });
-        for (hidden, pinned) in [(false, true), (false, false), (true, false)] {
-            if has_pins && !hidden {
-                list = list.child(
-                    div()
-                        .debug_selector(move || {
-                            if pinned {
-                                "pinned-threads".into()
-                            } else {
-                                "other-threads".into()
-                            }
-                        })
-                        .px(px(10.))
-                        .pt(px(if pinned { 2. } else { 8. }))
-                        .pb(px(4.))
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgba(0xffffffc8))
-                        .child(if pinned { "Pinned" } else { "Threads" }),
-                );
+        let mut first = true;
+        for (section, rows) in sections {
+            if rows.is_empty() {
+                continue;
             }
-            if hidden {
-                if archived == 0 {
-                    break;
-                }
-                list = list.child(
-                    div()
-                        .id("archived")
-                        .debug_selector(|| "archived".into())
-                        .text_color(rgba(0xffffffba))
-                        .text_size(px(12.))
-                        .px(px(10.))
-                        .py(px(5.))
-                        .cursor_pointer()
-                        .hover(|s| s.text_color(white()))
-                        .child(format!(
-                            "{}  Archived ({archived})",
-                            if space.show_archived { "⌄" } else { "›" }
-                        ))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let space = &mut this.spaces[this.active];
-                            space.show_archived = !space.show_archived;
-                            cx.notify();
-                        })),
-                );
+            if section == Section::Archived {
+                list = list.child(archive_toggle(rows.len(), space.show_archived, cx));
                 if !space.show_archived {
-                    break;
+                    continue;
                 }
+            } else if section != Section::Threads || !first {
+                list = list.child(heading(section, first));
             }
-            let rows: Vec<_> = space
-                .threads
-                .iter()
-                .enumerate()
-                .filter_map(|(i, thread)| {
-                    let chat = thread.read(cx);
-                    if chat.archived() != hidden {
-                        return None;
-                    }
-                    if let Some(group) = space.project.groups.members(chat.id()) {
-                        if group.first().is_none_or(|first| first != chat.id()) {
-                            return None;
-                        }
-                        let items = space.indices(group, cx);
-                        let pin = items.iter().any(|j| space.threads[*j].read(cx).pinned());
-                        (pin == pinned).then_some(Row::Group(items))
-                    } else {
-                        (hidden || chat.pinned() == pinned).then_some(Row::Thread(i))
-                    }
-                })
-                .map(|row| (space.row_height(&row, cx), row))
-                .collect();
-            if !rows.is_empty() {
-                list = list.child(self.thread_rows(index, rows, cx));
-            }
+            first = false;
+            list = list.child(self.thread_rows(index, rows, cx));
         }
         list
     }

@@ -93,14 +93,22 @@ fn sidebar_brand_moves_without_scaling_as_the_divider_moves(cx: &mut TestAppCont
     let initial = cx.debug_bounds("globe-wordmark").unwrap().size;
     let start = cx.debug_bounds("sidebar-handle").unwrap().center();
     cx.simulate_mouse_down(start, Left, Modifiers::default());
-    for width in [220., 232., 244., 264., 360., 480.] {
+    for width in [220., 232., 263., 264., 360., 480.] {
         cx.simulate_mouse_move(point(px(width), start.y), Left, Modifiers::default());
         let brand = cx.debug_bounds("globe-brand").unwrap();
         let symbol = cx.debug_bounds("globe-symbol").unwrap();
-        let wordmark = cx.debug_bounds("globe-wordmark").unwrap();
         assert_eq!(symbol.size, size(px(18.), px(18.)));
-        assert_eq!(wordmark.size, initial);
-        assert_eq!(wordmark.left() - symbol.right(), px(5.));
+        // A narrow sidebar has room for the symbol beside the buttons, not the name.
+        if width < 264. {
+            assert_eq!(
+                (brand.left(), brand.right()),
+                (symbol.left(), symbol.right())
+            );
+        } else {
+            let wordmark = cx.debug_bounds("globe-wordmark").unwrap();
+            assert_eq!(wordmark.size, initial);
+            assert_eq!(wordmark.left() - symbol.right(), px(5.));
+        }
         assert_eq!(brand.center(), point(px(width / 2.), px(22.)));
         assert!(brand.left() >= px(75.));
         assert!(brand.right() <= cx.debug_bounds("settings").unwrap().left());
@@ -253,6 +261,7 @@ fn finish_slide(cx: &mut VisualTestContext) {
 }
 
 fn add_project(cx: &mut VisualTestContext) {
+    click(cx, "space-menu");
     click(cx, "open-folder");
     assert!(cx.did_prompt_for_paths());
     cx.simulate_path_prompt_response(|options| {
@@ -267,9 +276,8 @@ fn add_project(cx: &mut VisualTestContext) {
 fn space_buttons_stay_put_while_the_sidebar_slides(cx: &mut TestAppContext) {
     let (shell, cx) = setup(cx);
     add_project(cx);
-    let buttons = |cx: &mut VisualTestContext| {
-        ["prev-space", "space-0", "space-1", "next-space"].map(|id| cx.debug_bounds(id).unwrap())
-    };
+    let buttons =
+        |cx: &mut VisualTestContext| ["space-0", "space-1"].map(|id| cx.debug_bounds(id).unwrap());
     let initial = buttons(cx);
     swipe(cx, 52., 0., TouchPhase::Started);
     assert_eq!(shell.read_with(cx, |s, _| s.active), 1);
@@ -331,35 +339,13 @@ fn the_window_gradient_follows_the_swipe_and_returns_or_commits(cx: &mut TestApp
 }
 
 #[gpui::test]
-fn overflowing_switcher_only_scrolls_to_reveal_a_hidden_space(cx: &mut TestAppContext) {
-    let (shell, cx) = setup(cx);
-    cx.update(|_, cx| cx.set_reduce_motion(true));
-    drag_sidebar(cx, 220.);
-    let folders = (0..5)
-        .map(|_| tempfile::tempdir().unwrap())
-        .collect::<Vec<_>>();
-    let paths = folders.iter().map(|dir| dir.path().to_owned()).collect();
-    cx.update(|w, cx| shell.update(cx, |s, cx| s.open_folders(paths, w, cx)));
-    cx.run_until_parked();
-    let first = cx.debug_bounds("space-2").unwrap();
-    click(cx, "space-2");
-    assert_eq!(cx.debug_bounds("space-2"), Some(first));
-    assert!(cx.debug_bounds("space-5").is_some());
-    click(cx, "prev-space");
-    assert_eq!(cx.debug_bounds("space-1"), Some(first));
-    assert!(cx.debug_bounds("space-5").is_none());
-    click(cx, "next-space");
-    assert_eq!(cx.debug_bounds("space-1"), Some(first));
-}
-
-#[gpui::test]
 fn swiping_changes_space_but_vertical_flow_keeps_its_place(cx: &mut TestAppContext) {
     let (shell, cx) = setup(cx);
     cx.simulate_resize(size(px(1320.), px(840.)));
     cx.run_until_parked();
     click(cx, "example");
     add_project(cx);
-    click(cx, "graph-preview");
+    click(cx, "graph-toggle");
     assert_eq!(shell.read_with(cx, |s, _| s.active), 1);
     assert!(cx.debug_bounds("back").is_some());
     cx.simulate_event(ScrollEvent {
@@ -398,12 +384,10 @@ fn preferences_and_pages_are_independent_on_a_small_window(cx: &mut TestAppConte
     cx.run_until_parked();
     click(cx, "example");
     let original = shell.read_with(cx, |s, _| s.spaces[0].project.theme);
-    click(cx, "graph-preview");
+    click(cx, "graph-toggle");
     assert!(cx.debug_bounds("back").is_some());
-    let graph_control = cx.debug_bounds("graph-preview").unwrap();
-    let project = cx.debug_bounds("space-0").unwrap();
-    assert!(graph_control.size.height >= px(33.));
-    assert!(graph_control.bottom() <= project.top());
+    let graph_control = cx.debug_bounds("graph-toggle").unwrap();
+    assert!(graph_control.right() <= cx.debug_bounds("toggle-sidebar").unwrap().left());
     click(cx, "back");
     assert!(cx.debug_bounds("transcript").is_some());
     add_project(cx);
@@ -482,7 +466,7 @@ fn command_comma_and_escape_restore_the_active_page(cx: &mut TestAppContext) {
         shell.read_with(cx, |shell, cx| shell.spaces[0].example.read(cx).current),
         2
     );
-    click(cx, "graph-preview");
+    click(cx, "graph-toggle");
     cx.simulate_keystrokes("cmd-,");
     assert!(cx.debug_bounds("appearance").is_some());
     click(cx, "done");
@@ -524,7 +508,7 @@ fn two_finger_rotation_owns_the_graph_but_the_sidebar_still_switches_spaces(
     cx.simulate_resize(size(px(1320.), px(840.)));
     cx.run_until_parked();
     add_project(cx);
-    click(cx, "graph-preview");
+    click(cx, "graph-toggle");
     let orientation = |cx: &VisualTestContext| {
         shell.read_with(cx, |s, cx| {
             assert_eq!(s.active, 1);
@@ -686,7 +670,7 @@ fn drafts_rename_and_archive_follow_the_selected_thread(cx: &mut TestAppContext)
     assert!(selected(cx).2);
     click(cx, "archive");
     assert!(!selected(cx).2);
-    click(cx, "graph-preview");
+    click(cx, "graph-toggle");
     click(cx, "back");
     assert!(cx.debug_bounds("composer").is_some());
     add_project(cx);
@@ -837,6 +821,7 @@ fn commands_persist_for_only_their_space(cx: &mut TestAppContext) {
     let tmp = tempfile::tempdir().unwrap();
     let file = tmp.path().join("spaces.json");
     shell.update(w, |s, _| s.preferences = Some(file.clone()));
+    click(w, "space-menu");
     click(w, "open-folder");
     w.simulate_path_prompt_response(|_| Some(vec![tmp.path().to_path_buf()]));
     w.run_until_parked();
@@ -852,7 +837,9 @@ fn commands_persist_for_only_their_space(cx: &mut TestAppContext) {
     w.run_until_parked();
     shell.read_with(w, |s, _| assert_eq!(s.spaces[1].threads.len(), 2));
 }
+mod sidebar;
 mod split;
+use split::drag;
 
 #[gpui::test]
 fn commands_can_cancel_open_a_file_and_return_to_another_space(cx: &mut TestAppContext) {
@@ -873,6 +860,7 @@ fn commands_can_cancel_open_a_file_and_return_to_another_space(cx: &mut TestAppC
     assert!(w.update(|window, _| previous.is_focused(window)));
     let tmp = tempfile::tempdir().unwrap();
     std::fs::write(tmp.path().join("UniqueCommandPath.txt"), "quick open").unwrap();
+    click(w, "space-menu");
     click(w, "open-folder");
     w.simulate_path_prompt_response(|_| Some(vec![tmp.path().to_path_buf()]));
     w.run_until_parked();
@@ -906,6 +894,7 @@ fn command_bar_targets_the_focused_split(cx: &mut TestAppContext) {
     w.simulate_resize(size(px(1320.), px(840.)));
     w.run_until_parked();
     let tmp = tempfile::tempdir().unwrap();
+    click(w, "space-menu");
     click(w, "open-folder");
     w.simulate_path_prompt_response(|_| Some(vec![tmp.path().to_path_buf()]));
     w.run_until_parked();
@@ -913,7 +902,7 @@ fn command_bar_targets_the_focused_split(cx: &mut TestAppContext) {
     w.simulate_input("first");
     click(w, "new-thread");
     w.simulate_input("second");
-    click(w, "split-thread-1");
+    drag(w, "thread-1", "thread-0");
     w.simulate_keystrokes(if cfg!(target_os = "linux") {
         "ctrl-k"
     } else {
@@ -1202,8 +1191,11 @@ fn replaying_welcome_preserves_existing_spaces_and_honors_import_options(cx: &mu
     click(cx, "import-toggle-all");
     click(cx, "import-selected");
     cx.run_until_parked();
-    let saved = super::Settings::load(&file).unwrap();
+    let mut saved = super::Settings::load(&file).unwrap();
     assert_eq!(saved.projects.len(), 2);
+    // Opening the new space records when this one was last in use.
+    assert!(saved.projects[0].used_ms > original.used_ms);
+    saved.projects[0].used_ms = original.used_ms;
     assert_eq!(saved.projects[0], original);
     assert_eq!(saved.projects[1].root, project);
     assert!(cx.debug_bounds("welcome").is_none());

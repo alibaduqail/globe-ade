@@ -1,4 +1,7 @@
-use super::{PRIMARY_KEY, Page, Shell, Theme, fit_sidebar, pane::reusable};
+use super::{
+    NewThread, OpenCommands, OpenSettings, Page, Shell, Theme, ToggleSidebar, fit_sidebar,
+    pane::reusable, shortcuts,
+};
 use gpui::{prelude::*, *};
 
 impl Shell {
@@ -63,13 +66,13 @@ impl Shell {
                 )
             });
         }
-        let control = |id: &'static str, label: &'static str, tip: &'static str| {
+        let control = |id: &'static str, label: &'static str, tip: SharedString| {
             div()
                 .id(id)
                 .debug_selector(move || id.into())
                 .role(Role::Button)
                 .aria_label(label)
-                .tooltip(move |_, cx| cx.new(|_| SpaceTip(tip.into())).into())
+                .tooltip(move |_, cx| cx.new(|_| SpaceTip(tip.clone())).into())
                 .w(px(24.))
                 .h(px(28.))
                 .flex_shrink_0()
@@ -82,36 +85,19 @@ impl Shell {
                 .hover(|s| s.bg(rgba(0xffffff22)))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         };
-        let (label, tip) = if self.sidebar_collapsed {
-            (
-                "Show sidebar",
-                if cfg!(target_os = "linux") {
-                    "Show sidebar  Ctrl+S"
-                } else {
-                    "Show sidebar  ⌘S"
-                },
-            )
+        let label = if self.sidebar_collapsed {
+            "Show sidebar"
         } else {
-            (
-                "Hide sidebar",
-                if cfg!(target_os = "linux") {
-                    "Hide sidebar  Ctrl+S"
-                } else {
-                    "Hide sidebar  ⌘S"
-                },
-            )
+            "Hide sidebar"
         };
+        let tip = format!("{label}  {}", shortcuts::label(&ToggleSidebar, cx));
         let space = &self.spaces[self.active];
         let graph = space.page == Page::Graph;
         bar.child(
             control(
                 "settings",
                 "Settings",
-                if cfg!(target_os = "linux") {
-                    "Settings  Ctrl+,"
-                } else {
-                    "Settings  ⌘,"
-                },
+                format!("Settings  {}", shortcuts::label(&OpenSettings, cx)).into(),
             )
             .text_size(px(19.))
             .child(div().relative().bottom(px(1.)).child("⚙"))
@@ -125,7 +111,8 @@ impl Shell {
                     "Back to thread"
                 } else {
                     "Project graph"
-                },
+                }
+                .into(),
             )
             .aria_selected(graph)
             .when(graph, |s| s.bg(rgba(0xffffff26)))
@@ -140,7 +127,7 @@ impl Shell {
             })),
         )
         .child(
-            control("toggle-sidebar", label, tip)
+            control("toggle-sidebar", label, tip.into())
                 .child(
                     svg()
                         .data(include_bytes!("../../../../assets/sidebar-toggle.svg"))
@@ -353,7 +340,7 @@ fn new_thread_row(selected: bool, cx: &Context<Shell>) -> Div {
                     div()
                         .text_color(rgba(0xffffffad))
                         .text_size(px(12.))
-                        .child(format!("{PRIMARY_KEY}N")),
+                        .child(shortcuts::label(&NewThread, cx)),
                 ),
         )
         .child(
@@ -371,7 +358,7 @@ fn new_thread_row(selected: bool, cx: &Context<Shell>) -> Div {
                 .justify_center()
                 .w(px(40.))
                 .text_size(px(12.))
-                .child(format!("{PRIMARY_KEY}K"))
+                .child(shortcuts::label(&OpenCommands, cx))
                 .on_click(cx.listener(|this, _, w, cx| this.toggle_commands(w, cx))),
         )
 }

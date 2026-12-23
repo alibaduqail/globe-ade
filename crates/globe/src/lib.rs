@@ -42,6 +42,8 @@ fn initialize(cx: &mut App) {
     });
     cx.set_global(theme::Accent::default());
     models::initialize(cx);
+    // Last, because the later binding wins and gpui-component binds shortcuts too.
+    shell::register_menu(cx);
 }
 
 #[cfg(test)]
@@ -72,7 +74,6 @@ pub fn run() {
     let startup = Startup::begin(spaces::Settings::path());
     gpui_platform::application().run(move |cx: &mut App| {
         initialize(cx);
-        shell::register_menu(cx);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         let bounds = Bounds::centered(None, size(px(1320.), px(840.)), cx);
         cx.open_window(

@@ -39,30 +39,7 @@ actions!(
 );
 
 pub(crate) fn register_menu(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("cmd-k", OpenCommands, None),
-        KeyBinding::new("cmd-,", OpenSettings, None),
-        KeyBinding::new("ctrl-`", ToggleTerminal, None),
-        KeyBinding::new("cmd-shift-i", ImportProjects, None),
-        KeyBinding::new("cmd-s", ToggleSidebar, None),
-        KeyBinding::new("cmd-n", NewThread, None),
-        KeyBinding::new("cmd-shift-s", SettleThread, None),
-        KeyBinding::new("ctrl-tab", NextSpace, None),
-        KeyBinding::new("ctrl-shift-tab", PreviousSpace, None),
-        KeyBinding::new("cmd-shift-,", EditSpace, None),
-        KeyBinding::new("cmd-q", Quit, None),
-    ]);
-    #[cfg(target_os = "linux")]
-    cx.bind_keys([
-        KeyBinding::new("ctrl-k", OpenCommands, None),
-        KeyBinding::new("ctrl-,", OpenSettings, None),
-        KeyBinding::new("ctrl-shift-i", ImportProjects, None),
-        KeyBinding::new("ctrl-s", ToggleSidebar, None),
-        KeyBinding::new("ctrl-n", NewThread, None),
-        KeyBinding::new("ctrl-shift-s", SettleThread, None),
-        KeyBinding::new("ctrl-shift-,", EditSpace, None),
-        KeyBinding::new("ctrl-q", Quit, None),
-    ]);
+    shortcuts::bind(cx);
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.set_menus([Menu::new("globe").items([
         MenuItem::action("Command bar…", OpenCommands),
@@ -81,10 +58,6 @@ pub(crate) fn register_menu(cx: &mut App) {
     ])]);
 }
 
-#[cfg(target_os = "linux")]
-const PRIMARY_KEY: &str = "Ctrl+";
-#[cfg(not(target_os = "linux"))]
-const PRIMARY_KEY: &str = "⌘";
 const SIDEBAR_TOP: Pixels = px(44.);
 const CARD_INSET: Pixels = px(8.);
 
@@ -861,8 +834,7 @@ impl Render for Shell {
                 }))
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
                     let key = &event.keystroke;
-                    if (key.modifiers.platform
-                        || cfg!(target_os = "linux") && key.modifiers.control)
+                    if key.modifiers.secondary(cx)
                         && !key.modifiers.alt
                         && !key.modifiers.shift
                         && let Ok(number @ 1..=9) = key.key.parse::<usize>()
@@ -930,6 +902,7 @@ mod pane;
 mod peek;
 mod profile;
 mod settings;
+mod shortcuts;
 mod sidebar;
 mod startup;
 mod status;

@@ -1,0 +1,66 @@
+//! Text that has gone wrong before and still compiles. Each rule says what to write instead.
+
+use std::{fs, path::Path};
+
+struct Rule {
+    text: &'static str,
+    /// The files that own this text.
+    owners: &'static [&'static str],
+    instead: &'static str,
+}
+
+const RULES: &[Rule] = &[
+    Rule {
+        text: "cmd-",
+        owners: &[],
+        instead: "Write `secondary-`, which is Command on macOS and Control on Linux.",
+    },
+    Rule {
+        text: "⌘",
+        owners: &["globe/src/shell/shortcuts.rs", "globe/src/shell/profile.rs"],
+        instead: "Use `shortcuts::label`, which reads the keys from the binding.",
+    },
+];
+
+fn visit(folder: &Path, check: &mut impl FnMut(&Path, &str)) {
+    for entry in fs::read_dir(folder).expect("list sources") {
+        let path = entry.expect("source entry").path();
+        if path.is_dir() {
+            visit(&path, check);
+        } else if path.extension().is_some_and(|kind| kind == "rs") {
+            check(&path, &fs::read_to_string(&path).expect("read source"));
+        }
+    }
+}
+
+#[test]
+fn sources_use_the_one_supported_way() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let crates = crates.canonicalize().expect("crates folder");
+    let (mut found, mut files) = (Vec::new(), 0);
+    visit(&crates, &mut |path, source| {
+        files += 1;
+        let name = path.strip_prefix(&crates).expect("a source in crates");
+        if name == Path::new("globe-core/tests/source_rules.rs") {
+            return;
+        }
+        for rule in RULES {
+            if rule.owners.iter().any(|owner| name == Path::new(owner)) {
+                continue;
+            }
+            for (number, line) in source.lines().enumerate() {
+                if line.contains(rule.text) {
+                    found.push(format!(
+                        "crates/{}:{}: `{}`. {}",
+                        name.display(),
+                        number + 1,
+                        rule.text,
+                        rule.instead
+                    ));
+                }
+            }
+        }
+    });
+    assert!(files > 50, "only {files} sources were read");
+    assert!(found.is_empty(), "\n{}", found.join("\n"));
+}

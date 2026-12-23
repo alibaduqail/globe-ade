@@ -1,6 +1,6 @@
 //! The row of spaces under the sidebar. It holds the ones in use, in their
 //! saved order, so a long list of projects doesn't crowd out the current work.
-use super::{PRIMARY_KEY, Shell, sidebar::SpaceTip};
+use super::{Shell, shortcuts, sidebar::SpaceTip};
 use gpui::{prelude::*, *};
 use std::{
     cmp::Reverse,
@@ -117,7 +117,7 @@ impl Shell {
         if selected {
             tip.push_str(" · Edit profile");
         } else if i < 9 {
-            tip.push_str(&format!("  {PRIMARY_KEY}{}", i + 1));
+            tip.push_str(&format!("  {}", shortcuts::space_label(i, cx)));
         }
         let tip = SharedString::from(tip);
         div()

@@ -491,11 +491,7 @@ mod tests {
             Environment::default()
         );
         click(cx, "run-variables");
-        cx.simulate_keystrokes(if cfg!(target_os = "linux") {
-            "ctrl-a"
-        } else {
-            "cmd-a"
-        });
+        cx.simulate_keystrokes("secondary-a");
         cx.simulate_input("PORT=1234");
         click(cx, "run-save");
         assert_eq!(
@@ -515,11 +511,7 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("run-reload").is_none());
         click(cx, "run-variables");
-        cx.simulate_keystrokes(if cfg!(target_os = "linux") {
-            "ctrl-a"
-        } else {
-            "cmd-a"
-        });
+        cx.simulate_keystrokes("secondary-a");
         cx.simulate_input("PORT=5678");
         settings.update(cx, |s, cx| {
             s.variables = "PORT=9999".into();

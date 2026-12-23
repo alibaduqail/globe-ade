@@ -209,12 +209,10 @@ fn the_list_of_spaces_finds_one_by_name_and_returns_the_focus(cx: &mut TestAppCo
     assert!(w.debug_bounds("finder").is_none());
     w.simulate_input(" kept");
     let draft = |w: &mut VisualTestContext| {
-        w.simulate_keystrokes("cmd-a cmd-c");
+        w.simulate_keystrokes("secondary-a secondary-c");
         w.read_from_clipboard().and_then(|item| item.text())
     };
-    if !cfg!(target_os = "linux") {
-        assert_eq!(draft(w).as_deref(), Some("draft kept"));
-    }
+    assert_eq!(draft(w).as_deref(), Some("draft kept"));
 
     click(w, "space-menu");
     w.simulate_input("bak");
@@ -246,7 +244,7 @@ fn a_hidden_sidebar_peeks_from_the_edge_and_leaves_with_the_pointer(cx: &mut Tes
     click(w, "new-thread");
     let draft = chat(&shell, w, 0, 1);
     move_to(w, 600., 300.);
-    w.simulate_keystrokes("cmd-s");
+    w.simulate_keystrokes("secondary-s");
     w.run_until_parked();
     let card = w.debug_bounds("card").unwrap();
     assert!(w.debug_bounds("peek").is_none());
@@ -283,7 +281,7 @@ fn a_hidden_sidebar_peeks_from_the_edge_and_leaves_with_the_pointer(cx: &mut Tes
     // Showing the sidebar while it peeks keeps it.
     move_to(w, 3., 300.);
     wait(w, 200);
-    w.simulate_keystrokes("cmd-s");
+    w.simulate_keystrokes("secondary-s");
     w.run_until_parked();
     assert!(w.debug_bounds("peek").is_none());
     assert_eq!(w.debug_bounds("card").unwrap().left(), px(264.));

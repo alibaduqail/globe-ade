@@ -1,48 +1,83 @@
-// One plain screen that shows the connection, so that the app starts. The real
-// screens use `client` from `src/client.ts`.
+// Which screens there are. Everything they show comes from `client` in
+// `src/ui/phone.ts`.
 
-import { useSyncExternalStore } from 'react';
-import { StyleSheet, Text, View, useColorScheme } from 'react-native';
-import type { ClientState } from './src/client.ts';
-import { createPhoneClient } from './src/platform.ts';
+import { DarkTheme, NavigationContainer } from '@react-navigation/native';
+import { createNativeStackNavigator } from '@react-navigation/native-stack';
+import { useCallback, useEffect, useState } from 'react';
+import { Alert, Linking } from 'react-native';
+import { SafeAreaProvider } from 'react-native-safe-area-context';
+import { NewThreadScreen } from './src/screens/NewThread.tsx';
+import { PairScreen } from './src/screens/Pair.tsx';
+import type { Routes } from './src/screens/routes.ts';
+import { SettingsScreen } from './src/screens/Settings.tsx';
+import { ThreadScreen } from './src/screens/Thread.tsx';
+import { ThreadsScreen } from './src/screens/Threads.tsx';
+import { client, useClient, useReduceMotion } from './src/ui/phone.ts';
+import { colors } from './src/ui/theme.ts';
 
-const client = createPhoneClient();
+const Stack = createNativeStackNavigator<Routes>();
 
-function describe({ host, connection }: ClientState): string {
-  if (connection.phase === 'refused') return connection.refusal.message;
-  if (!host) return connection.phase === 'connecting' ? 'Pairing…' : 'Not paired';
-  switch (connection.phase) {
-    case 'connected':
-      return `Connected to ${host.name}`;
-    case 'connecting':
-      return `Connecting to ${host.name}…`;
-    case 'offline':
-      return 'Offline';
-    case 'waiting':
-      return `Can't reach ${host.name}. Trying again.`;
-    case 'stopped':
-      return 'Not connected';
-  }
+const theme = {
+  ...DarkTheme,
+  colors: {
+    ...DarkTheme.colors,
+    background: colors.background,
+    card: colors.deep,
+    text: colors.text,
+    primary: colors.unread,
+    border: colors.line,
+  },
+};
+
+/** A pairing link that opened the app, until the pairing screen takes it. */
+function usePairingLink() {
+  const [link, setLink] = useState<string | null>(null);
+  useEffect(() => {
+    const open = (url: string | null | undefined) => {
+      // Other URLs open the app too, such as the one Expo Go starts it with.
+      if (!url?.includes('/pair')) return;
+      const host = client.getState().host;
+      if (!host) return setLink(url);
+      Alert.alert('Already paired', `Unpair from ${host.name} in Settings first.`);
+    };
+    void Linking.getInitialURL().then(open);
+    const listener = Linking.addEventListener('url', ({ url }) => open(url));
+    return () => listener.remove();
+  }, []);
+  return [link, useCallback(() => setLink(null), [])] as const;
 }
 
 export default function App() {
-  const state = useSyncExternalStore(client.subscribe, client.getState);
-  const color = useColorScheme() === 'dark' ? '#e8eeee' : '#101819';
-  const backgroundColor = useColorScheme() === 'dark' ? '#101819' : '#ffffff';
+  const paired = useClient().host !== null;
+  const [link, used] = usePairingLink();
+  const reduceMotion = useReduceMotion();
   return (
-    <View style={[styles.screen, { backgroundColor }]}>
-      <Text accessibilityRole="header" style={[styles.title, { color }]}>
-        Globe
-      </Text>
-      <Text accessibilityLiveRegion="polite" style={[styles.status, { color }]}>
-        {describe(state)}
-      </Text>
-    </View>
+    <SafeAreaProvider>
+      <NavigationContainer theme={theme}>
+        <Stack.Navigator
+          screenOptions={{
+            animation: reduceMotion ? 'fade' : 'default',
+            headerBackButtonDisplayMode: 'minimal',
+          }}
+        >
+          {paired ? (
+            <>
+              <Stack.Screen name="Threads" component={ThreadsScreen} options={{ title: 'Globe' }} />
+              <Stack.Screen name="Thread" component={ThreadScreen} />
+              <Stack.Screen
+                name="NewThread"
+                component={NewThreadScreen}
+                options={{ title: 'New thread' }}
+              />
+              <Stack.Screen name="Settings" component={SettingsScreen} />
+            </>
+          ) : (
+            <Stack.Screen name="Pair" options={{ headerShown: false }}>
+              {() => <PairScreen link={link} onLinkUsed={used} />}
+            </Stack.Screen>
+          )}
+        </Stack.Navigator>
+      </NavigationContainer>
+    </SafeAreaProvider>
   );
 }
-
-const styles = StyleSheet.create({
-  screen: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24, gap: 8 },
-  title: { fontSize: 28, fontWeight: '600' },
-  status: { fontSize: 17, textAlign: 'center' },
-});

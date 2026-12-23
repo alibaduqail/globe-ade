@@ -50,6 +50,8 @@ impl From<Option<End>> for Close {
     }
 }
 
+// Each is matched as soon as it is made, so its size costs nothing.
+#[allow(clippy::large_enum_variant)]
 enum Event {
     Ended(Option<End>),
     Frame(Option<Result<Message, Error>>),

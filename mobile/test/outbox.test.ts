@@ -158,6 +158,22 @@ test('a new thread knows its id once the computer replies', () => {
   assert.equal(r.client.getState().outbox[0]?.state, 'started');
 });
 
+test('a new thread\'s first prompt survives a restart until a turn shows it', () => {
+  const data = new Map<string, string>();
+  const before = connected({ data });
+  const id = before.client.startThread('space-1', 'Sketch a plane.', SETTINGS)!;
+  before.socket().reply('start_thread', { kind: 'thread_started', thread: 'thread-4' });
+
+  const after = rig({ data });
+  assert.deepEqual(items(after), [['Sketch a plane.', 'started']]);
+  after.client.start();
+  after.signIn();
+  openWithSnapshot(after, 'thread-4', [
+    { id: '1', prompt: 'Sketch a plane.', prompt_id: id, state: 'running', items: [] },
+  ]);
+  assert.deepEqual(items(after), []);
+});
+
 test('the user can throw an item away', () => {
   const r = connected();
   r.client.discard(send(r));

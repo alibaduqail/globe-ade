@@ -101,6 +101,21 @@ function promptRow(item: OutboxItem, connected: boolean): PromptRow {
   }
 }
 
+/**
+ * The prompt that asked for a thread with no turn yet. The computer may fail to
+ * ready the folder after it has made the thread, and then this is the only copy
+ * of the text.
+ */
+function firstPrompt(item: OutboxItem, view: ThreadView | undefined): PromptRow[] {
+  if (view?.turns.length || view?.earlier) return [];
+  const row = { id: item.id, text: item.message.text };
+  const state = view?.live ? view.status?.state : undefined;
+  if (!state || isRunning(state)) {
+    return [{ ...row, label: 'Starting…', warn: false, actions: [] }];
+  }
+  return [{ ...row, label: 'Not sent', warn: true, actions: ['edit', 'discard'] }];
+}
+
 /** This thread's prompts on their way from this phone, oldest first. */
 export function promptRows(
   outbox: ClientState['outbox'],
@@ -110,7 +125,10 @@ export function promptRows(
 ): PromptRow[] {
   return outbox.flatMap((item) => {
     const { message } = item;
-    if (message.op !== 'send_prompt' || message.thread !== thread) return [];
+    if (message.op === 'start_thread') {
+      return item.thread === thread ? firstPrompt(item, view) : [];
+    }
+    if (message.thread !== thread) return [];
     if (view?.turns.some((turn) => turn.prompt_id === item.id)) return [];
     const row = promptRow(item, connected);
     if (item.state !== 'queued' || !view?.live || !view.status) return [row];

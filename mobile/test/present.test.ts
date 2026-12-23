@@ -122,6 +122,23 @@ test('each prompt on its way says where it is and what can be done', () => {
   assert.deepEqual(promptRows([prompt('sending')], 'thread-2', undefined, true), []);
 });
 
+test('a new thread keeps its first prompt until a turn shows it', () => {
+  const started: OutboxItem = {
+    id: 'p-1',
+    state: 'started',
+    thread: 'thread-1',
+    message: { op: 'start_thread', space: 'space-1', text: 'Sketch a plane.', settings: SETTINGS },
+  };
+  const at = (state: ThreadState) => view([], [], { status: { ...STATUS, state } });
+  assert.deepEqual(only([started], undefined), [['Starting…', []]]);
+  assert.deepEqual(only([started], at('preparing')), [['Starting…', []]]);
+  // The computer made the thread and then couldn't ready its folder.
+  assert.deepEqual(only([started], at('error')), [['Not sent', ['edit', 'discard']]]);
+  const ran: Turn = { id: '1', prompt_id: 'p-1', state: 'running', items: [] };
+  assert.deepEqual(only([started], view([], [ran])), []);
+  assert.deepEqual(promptRows([started], 'thread-2', at('error'), true), []);
+});
+
 test('a new thread stays listed until it starts', () => {
   const start = (state: OutboxItem['state']): OutboxItem => ({
     id: state,

@@ -55,9 +55,10 @@ const KEY = 'outbox.v1';
 
 export function createOutbox(store: Store, changed: () => void) {
   // After a restart, a prompt that was on its way has an unknown result, and
-  // one that started needs no more care.
+  // one that started needs no more care. A new thread's first prompt is kept
+  // until a turn shows it, because the thread may have failed to start.
   let items: OutboxItem[] = (readJson<OutboxItem[]>(store, KEY) ?? [])
-    .filter((item) => item.state !== 'started')
+    .filter((item) => item.state !== 'started' || item.thread)
     .map((item) => (item.state === 'sending' ? { ...item, state: 'unknown' } : item));
 
   function keep(next: OutboxItem[]) {

@@ -1,7 +1,12 @@
 //! A computer with a fake agent, and a phone that reaches it over a real
 //! WebSocket.
 
-#![allow(clippy::disallowed_methods, clippy::unwrap_used, dead_code, unused_imports)]
+#![allow(
+    clippy::disallowed_methods,
+    clippy::unwrap_used,
+    dead_code,
+    unused_imports
+)]
 
 #[path = "../../../globe-engine/tests/common/mod.rs"]
 mod agents;
@@ -77,7 +82,9 @@ impl Computer {
     pub fn new(script: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join("project")).unwrap();
-        globe_testing::script(&dir.path().join("agent"), script);
+        // A script can name the test's folder, to leave word of what it saw.
+        let script = script.replace("@DIR@", &dir.path().display().to_string());
+        globe_testing::script(&dir.path().join("agent"), &script);
         let engine = Self::engine(dir.path());
         engine.loaded(&Self::project_of(dir.path()));
         let listener = Self::listen(&engine, dir.path());
@@ -116,6 +123,11 @@ impl Computer {
 
     pub fn project(&self) -> PathBuf {
         Self::project_of(self.dir.path())
+    }
+
+    /// What a fake agent wrote to this file in the test's folder.
+    pub fn written(&self, file: &str) -> String {
+        fs::read_to_string(self.dir.path().join(file)).unwrap_or_default()
     }
 
     /// Where the listener keeps the paired phones.

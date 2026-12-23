@@ -176,6 +176,7 @@ fn restoring_a_group_resolves_persisted_ids_and_archiving_detaches_one_member(
     w.simulate_input("Original");
     click(w, "rename-save");
     click(w, "new-thread");
+    w.simulate_input("unsent");
     drag(w, "thread-0", "thread-1");
     click(w, "new-thread");
     assert!(w.debug_bounds("thread-pane-1").is_none());
@@ -198,9 +199,9 @@ fn restoring_a_group_resolves_persisted_ids_and_archiving_detaches_one_member(
         let titles = space
             .panes(cx)
             .into_iter()
-            .map(|i| space.threads[i].read(cx).title().to_owned())
+            .map(|i| space.threads[i].read(cx).heading())
             .collect::<Vec<_>>();
-        assert_eq!(titles, ["Original", "New thread"]);
+        assert_eq!(titles, ["Original", "unsent"]);
     });
     click(w, "archive");
     assert!(w.debug_bounds("thread-group").is_none());

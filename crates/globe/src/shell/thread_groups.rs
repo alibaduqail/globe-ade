@@ -1,6 +1,6 @@
 //! A group stores IDs in pane order. Sidebar rows and panes share the same chat entities.
 use super::{Page, Shell, Space, pane::reusable, sidebar::SpaceTip, status::Mark};
-use crate::chat::Chat;
+use crate::chat::{Chat, State};
 use gpui::{prelude::*, *};
 use std::collections::HashSet;
 
@@ -14,6 +14,15 @@ const GROUP_EDGE: Pixels = px(5.);
 pub(super) enum Row {
     Thread(usize),
     Group(Vec<usize>),
+}
+
+impl Row {
+    pub(super) fn first(&self) -> usize {
+        match self {
+            Self::Thread(i) => *i,
+            Self::Group(items) => items[0],
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -113,7 +122,7 @@ impl Space {
             .threads
             .iter()
             .map(|thread| thread.read(cx))
-            .filter(|chat| !chat.archived())
+            .filter(|chat| chat.open())
             .map(Chat::id)
             .collect();
         self.project.groups.retain(|id| live.contains(id));
@@ -172,7 +181,7 @@ impl Shell {
             space
                 .threads
                 .iter()
-                .find(|t| t.entity_id() == id && !t.read(cx).archived())
+                .find(|t| t.entity_id() == id && t.read(cx).open())
                 .cloned()
         };
         let (Some(from), Some(to)) = (live(source.thread), live(target)) else {
@@ -199,7 +208,8 @@ impl Shell {
         }
     }
 
-    pub(super) fn remove_archived_member(
+    /// Takes a settled or archived thread out of its group.
+    pub(super) fn remove_closed_member(
         &mut self,
         thread: &Entity<Chat>,
         window: &mut Window,
@@ -463,6 +473,7 @@ impl Shell {
         let chat = thread.read(cx);
         let mark = Mark::of(chat);
         let state = chat.state().label();
+        let title = chat.heading();
         let branch = chat.branch_name().map(str::to_owned);
         let lifted = self.lifted == Some(id) && cx.has_active_drag();
         let menu_for = thread.clone();
@@ -470,7 +481,7 @@ impl Shell {
             .id(("thread", id))
             .debug_selector(move || format!("thread-{i}"))
             .role(Role::Button)
-            .aria_label(format!("{}, {state}", chat.title()))
+            .aria_label(format!("{title}, {state}"))
             .w_full()
             .h(space.thread_height(i, cx))
             .flex_shrink_0()
@@ -481,6 +492,20 @@ impl Shell {
             .rounded(px(8.))
             .cursor_pointer()
             .hover(|s| s.bg(rgba(0xffffff19)))
+            .when(chat.drafted(), |s| {
+                let ink = rgb(State::Draft.color());
+                s.relative().bg(ink.opacity(0.16)).child(
+                    div()
+                        .debug_selector(move || format!("draft-line-{i}"))
+                        .absolute()
+                        .bottom_0()
+                        .left(px(10.))
+                        .right(px(10.))
+                        .h(px(2.))
+                        .rounded_full()
+                        .bg(ink),
+                )
+            })
             .when(space.page == Page::Chat && space.selected == i, |s| {
                 s.bg(rgba(0xffffff26))
             })
@@ -490,7 +515,7 @@ impl Shell {
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
-                    .child(div().truncate().child(chat.title().to_owned()))
+                    .child(div().truncate().child(title.clone()))
                     .when_some(branch, |s, b| {
                         s.child(
                             div()
@@ -518,14 +543,13 @@ impl Shell {
                 }),
             )
             .on_click(cx.listener(move |this, _, w, cx| this.select_thread(id, w, cx)));
-        if chat.archived() {
+        if !chat.open() {
             return row;
         }
         let source = DragThread {
             space: space.graph.entity_id(),
             thread: id,
         };
-        let title = chat.title().to_owned();
         let shell = cx.weak_entity();
         let row = row.when(grouped, |row| {
             row.child(

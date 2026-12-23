@@ -26,9 +26,10 @@ impl Shell {
         }
         let chat = thread.read(cx);
         let (archived, pinned, busy) = (chat.archived(), chat.pinned(), chat.busy());
+        let (settled, can_settle) = (chat.settled(), chat.can_settle());
         let grouped = space.project.groups.members(chat.id()).is_some();
         let current = &space.threads[space.selected];
-        let can_split = current != thread && !current.read(cx).archived();
+        let can_split = current != thread && current.read(cx).open();
         let shell = cx.entity().downgrade();
         let thread = thread.clone();
         let item = move |title: &'static str, act: Act| {
@@ -40,12 +41,26 @@ impl Shell {
         let archive: Act = |_, thread, window, cx| {
             thread.update(cx, |chat, cx| chat.toggle_archive(window, cx));
         };
+        let settle: Act = |_, thread, _, cx| {
+            thread.update(cx, |chat, cx| chat.toggle_settled(cx));
+        };
+        let rename: Act = |shell, thread, window, cx| {
+            shell.select_thread(thread.entity_id(), window, cx);
+            thread.update(cx, |chat, cx| chat.start_rename(window, cx));
+        };
         let focus = window.focused(cx).unwrap_or_else(|| self.focus.clone());
         let view = PopupMenu::build(window, cx, |menu, _, _| {
             // Closing the menu gives the focus back.
             let menu = menu.action_context(focus);
             if archived {
                 return menu.item(item("Restore", archive));
+            }
+            if settled {
+                return menu
+                    .item(item("Reopen", settle).disabled(!can_settle))
+                    .item(item("Rename…", rename))
+                    .separator()
+                    .item(item("Archive", archive).disabled(busy));
             }
             let menu = if grouped {
                 menu.item(item("Remove from group", |shell, thread, window, cx| {
@@ -64,11 +79,9 @@ impl Shell {
                     if pinned { "Unpin" } else { "Pin" },
                     |_, thread, _, cx| thread.update(cx, |chat, cx| chat.toggle_pin(cx)),
                 ))
-                .item(item("Rename…", |shell, thread, window, cx| {
-                    shell.select_thread(thread.entity_id(), window, cx);
-                    thread.update(cx, |chat, cx| chat.start_rename(window, cx));
-                }))
+                .item(item("Rename…", rename))
                 .separator()
+                .item(item("Settle", settle).disabled(!can_settle))
                 .item(item("Archive", archive).disabled(busy))
         });
         let closed = cx.subscribe_in(&view, window, |this, view, _: &DismissEvent, _, cx| {

@@ -130,7 +130,7 @@ pub enum Intent {
 
 impl Swipe {
     // macOS can send phase-less momentum after the finger lifts. Commit at
-    // most one space per gesture, and leave vertical motion entirely to Flow.
+    // most one space per gesture, and leave vertical motion entirely to the page.
     pub fn feed(&mut self, e: &ScrollEvent, now: Instant, over_globe: bool) -> Intent {
         if e.modifiers.platform || e.modifiers.control || e.modifiers.alt {
             return Intent::Pass;

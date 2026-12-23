@@ -61,8 +61,6 @@ impl Shell {
             space.threads[space.selected].update(cx, |chat, cx| {
                 chat.draft_focus(window, cx).focus(window, cx);
             });
-        } else if self.panel.is_none() && space.page == Page::Example {
-            cx.focus_view(&space.example, window);
         } else {
             window.focus(&self.focus, cx);
         }

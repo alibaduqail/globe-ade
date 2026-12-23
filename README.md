@@ -12,7 +12,7 @@ Each project has its own space with pinned chats, a default model and a map of h
 
 ## Try Globe on your Mac
 
-Globe runs on Macs with Apple silicon. You can explore the file map and read the built-in example without signing in.
+Globe runs on Macs with Apple silicon. You can explore the file map without signing in.
 
 <details>
 <summary>Build and open Globe</summary>
@@ -62,13 +62,17 @@ Switching providers keeps the transcript and working folder but starts a fresh p
 
 ## Work inside a thread
 
-The sidebar lists threads that need you first, then the ones that are running. A green check marks a reply you haven't opened yet. Right-click a thread to pin, rename, archive or split it.
+The sidebar lists your drafts first, then threads that need you, then the ones that are running. A green check marks a reply you haven't opened yet. Right-click a thread to pin, rename, settle, archive or split it.
+
+A new thread joins the sidebar once you type in it. Until you send it, it stays at the top with an orange line under it, and Globe saves the text. An empty new thread is gone when you open another one, even if you changed its model. If it already has its own worktree, it moves to **Settled** instead, so you can still reach the folder.
+
+**Settle** a thread when you are done with it for now, or press **⇧⌘S**. It moves to **Settled** at the bottom of the list, and Globe opens the next thread. You can still open, search and read it, and your next message reopens it. Globe settles a thread by itself after a week without a message or a reply. It leaves pinned threads, thread groups and threads with an open terminal or run panel alone.
 
 Press **⌘S** to hide the sidebar. Move the pointer to the left edge of the window to bring it back for a moment.
 
 Drag one sidebar thread onto another in the same space. Globe opens a **Thread group** with the thread you dropped on at the left and the one you dragged at the right. Drop more threads onto the group to add panes. Each chat keeps its own model, worktree and draft.
 
-Click a member to return to the group and focus that pane. Drag one member onto another to swap them. Use **×** to remove a member or **Ungroup** to separate all the chats. Both keep the chats open. Globe remembers group membership and order when you reopen the space. Unsent drafts still live only in memory.
+Click a member to return to the group and focus that pane. Drag one member onto another to swap them. Use **×** to remove a member or **Ungroup** to separate all the chats. Both keep the chats open. Globe remembers group membership and order when you reopen the space.
 
 Press **⌘K** to find a space, thread, file or action. The command bar looks for files in the focused thread.
 
@@ -78,7 +82,7 @@ Press **⌘K** to find a space, thread, file or action. The command bar looks fo
 
 Click **Split** inside a tool to keep the conversation beside it. Narrow windows can scroll sideways across panes.
 
-**Effort** sets a reasoning preference for the next prompt. Inherit leaves the setting to the provider, which can retain an earlier choice in a resumed session. During a reply, press Enter to queue another message. The queue advances on success and pauses on Stop, failure or a model mismatch. Unsent drafts and queued messages are held in memory.
+**Effort** sets a reasoning preference for the next prompt. Inherit leaves the setting to the provider, which can retain an earlier choice in a resumed session. During a reply, press Enter to queue another message. The queue advances on success and pauses on Stop, failure or a model mismatch. Queued messages, and unsent text in a thread that already has messages, are held in memory.
 
 ## Review on GitHub
 

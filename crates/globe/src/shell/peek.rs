@@ -1,6 +1,6 @@
 //! A hidden sidebar slides over the page while the pointer is at the left edge.
 use super::{CARD_INSET, SIDEBAR_TOP, Shell, SlideFrame};
-use crate::transcript::reduce_motion;
+use crate::motion::reduce_motion;
 use gpui::{prelude::*, *};
 use std::time::{Duration, Instant};
 

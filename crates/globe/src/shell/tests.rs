@@ -158,14 +158,14 @@ fn settings_stay_accessible_with_the_workspace_sidebar_hidden(cx: &mut TestAppCo
     let (_, cx) = setup(cx);
     cx.simulate_resize(size(px(720.), px(500.)));
     cx.run_until_parked();
-    click(cx, "example");
+    click(cx, "graph-toggle");
     click(cx, "toggle-sidebar");
     click(cx, "settings");
     assert_eq!(cx.debug_bounds("settings-panel").unwrap().left(), px(264.));
     assert!(cx.debug_bounds("sidebar-handle").is_some());
     click(cx, "spaces");
     click(cx, "done");
-    assert!(cx.debug_bounds("transcript").is_some());
+    assert!(cx.debug_bounds("back").is_some());
     assert!(cx.debug_bounds("sidebar").is_none());
     click(cx, "toggle-sidebar");
     assert!(cx.debug_bounds("sidebar").is_some());
@@ -206,27 +206,6 @@ fn sidebar_limits_keep_settings_usable_and_restore_the_preferred_width(cx: &mut 
     assert_eq!(cx.debug_bounds("card").unwrap().left(), px(480.));
 }
 
-#[gpui::test]
-fn example_and_prompt_navigation(cx: &mut TestAppContext) {
-    let (shell, cx) = setup(cx);
-    cx.simulate_resize(size(px(1320.), px(840.)));
-    cx.run_until_parked();
-    click(cx, "example");
-    cx.update(|_, cx| cx.set_reduce_motion(true));
-    for (button, expected) in [("prompt-2", 2), ("previous", 1), ("next", 2)] {
-        let position = cx.debug_bounds(button).unwrap().center();
-        cx.simulate_click(position, gpui::Modifiers::default());
-        assert_eq!(
-            shell.read_with(cx, |s, cx| s.spaces[s.active].example.read(cx).current),
-            expected
-        );
-    }
-    for (button, is_open) in [("close-example", false), ("example", true)] {
-        let position = cx.debug_bounds(button).unwrap().center();
-        cx.simulate_click(position, gpui::Modifiers::default());
-        assert_eq!(cx.debug_bounds("transcript").is_some(), is_open);
-    }
-}
 use crate::theme::{Grain, Hue};
 use gpui::{Modifiers, ScrollDelta, ScrollEvent, TouchPhase, VisualTestContext, point};
 use std::{path::PathBuf, time::Duration};
@@ -339,11 +318,10 @@ fn the_window_gradient_follows_the_swipe_and_returns_or_commits(cx: &mut TestApp
 }
 
 #[gpui::test]
-fn swiping_changes_space_but_vertical_flow_keeps_its_place(cx: &mut TestAppContext) {
+fn swiping_changes_space_but_vertical_scrolling_does_not(cx: &mut TestAppContext) {
     let (shell, cx) = setup(cx);
     cx.simulate_resize(size(px(1320.), px(840.)));
     cx.run_until_parked();
-    click(cx, "example");
     add_project(cx);
     click(cx, "graph-toggle");
     assert_eq!(shell.read_with(cx, |s, _| s.active), 1);
@@ -356,24 +334,20 @@ fn swiping_changes_space_but_vertical_flow_keeps_its_place(cx: &mut TestAppConte
     });
     finish_slide(cx);
     assert_eq!(shell.read_with(cx, |s, _| s.active), 0);
-    // A diagonal gesture that began vertically stays in the transcript.
+    // A diagonal gesture that began vertically belongs to the page.
     swipe(cx, -3., -900., TouchPhase::Started);
     swipe(cx, -120., -2., TouchPhase::Moved);
-    assert_eq!(
-        shell.read_with(cx, |s, cx| (s.active, s.spaces[0].example.read(cx).current)),
-        (0, 1)
-    );
+    assert_eq!(shell.read_with(cx, |s, _| s.active), 0);
     swipe(cx, -40., -1., TouchPhase::Started);
     swipe(cx, -60., -2., TouchPhase::Moved);
     swipe(cx, -400., 0., TouchPhase::Moved);
     finish_slide(cx);
     assert_eq!(shell.read_with(cx, |s, _| s.active), 1);
+    // Each space keeps the page it was on.
+    assert!(cx.debug_bounds("back").is_some());
     click(cx, "space-0");
     finish_slide(cx);
-    assert_eq!(
-        shell.read_with(cx, |s, cx| (s.active, s.spaces[0].example.read(cx).current)),
-        (0, 1)
-    );
+    assert!(cx.debug_bounds("composer").is_some());
 }
 
 #[gpui::test]
@@ -382,14 +356,13 @@ fn preferences_and_pages_are_independent_on_a_small_window(cx: &mut TestAppConte
     cx.simulate_resize(size(px(720.), px(500.)));
     cx.update(|_, cx| cx.set_reduce_motion(true));
     cx.run_until_parked();
-    click(cx, "example");
     let original = shell.read_with(cx, |s, _| s.spaces[0].project.theme);
     click(cx, "graph-toggle");
     assert!(cx.debug_bounds("back").is_some());
     let graph_control = cx.debug_bounds("graph-toggle").unwrap();
     assert!(graph_control.right() <= cx.debug_bounds("toggle-sidebar").unwrap().left());
     click(cx, "back");
-    assert!(cx.debug_bounds("transcript").is_some());
+    assert!(cx.debug_bounds("composer").is_some());
     add_project(cx);
     add_project(cx);
     click(cx, "settings");
@@ -411,7 +384,7 @@ fn preferences_and_pages_are_independent_on_a_small_window(cx: &mut TestAppConte
     click(cx, "remove");
     click(cx, "done");
     assert_eq!(shell.read_with(cx, |s, _| s.spaces.len()), 1);
-    assert!(cx.debug_bounds("transcript").is_some());
+    assert!(cx.debug_bounds("composer").is_some());
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -450,8 +423,7 @@ fn command_comma_and_escape_restore_the_active_page(cx: &mut TestAppContext) {
     cx.simulate_resize(size(px(1240.), px(820.)));
     cx.update(|_, cx| cx.set_reduce_motion(true));
     cx.run_until_parked();
-    click(cx, "example");
-    click(cx, "prompt-2");
+    cx.simulate_input("before");
     cx.simulate_keystrokes(if cfg!(target_os = "linux") {
         "ctrl-,"
     } else {
@@ -461,11 +433,16 @@ fn command_comma_and_escape_restore_the_active_page(cx: &mut TestAppContext) {
     click(cx, "subscriptions");
     assert!(cx.debug_bounds("accounts").is_some());
     cx.simulate_keystrokes("escape");
-    assert!(cx.debug_bounds("transcript").is_some());
-    assert_eq!(
-        shell.read_with(cx, |shell, cx| shell.spaces[0].example.read(cx).current),
-        2
-    );
+    assert!(cx.debug_bounds("composer").is_some());
+    // The composer has the focus back, with its text.
+    cx.simulate_input(" and after");
+    cx.run_until_parked();
+    shell.read_with(cx, |shell, cx| {
+        assert_eq!(
+            shell.spaces[0].threads[0].read(cx).heading(),
+            "before and after"
+        );
+    });
     click(cx, "graph-toggle");
     cx.simulate_keystrokes("cmd-,");
     assert!(cx.debug_bounds("appearance").is_some());
@@ -604,14 +581,14 @@ fn dither_supports_dragging_past_the_edge_and_keyboard_adjustments(cx: &mut Test
 #[gpui::test]
 fn single_clicks_and_navigation_do_not_zoom_the_window(cx: &mut TestAppContext) {
     use gpui::MouseButton;
-    let (shell, cx) = setup(cx);
+    let (_, cx) = setup(cx);
     cx.simulate_resize(size(px(1320.), px(840.)));
     cx.run_until_parked();
-    click(cx, "example");
+    click(cx, "graph-toggle");
     cx.update(|_, cx| cx.set_reduce_motion(true));
     // GPUI's test window panics on zoom, so exercise the gestures that must skip it.
     cx.simulate_click(point(px(600.), px(30.)), Modifiers::default());
-    let position = cx.debug_bounds("next").unwrap().center();
+    let position = cx.debug_bounds("back").unwrap().center();
     cx.simulate_event(gpui::MouseDownEvent {
         button: MouseButton::Left,
         position,
@@ -619,10 +596,7 @@ fn single_clicks_and_navigation_do_not_zoom_the_window(cx: &mut TestAppContext) 
         ..Default::default()
     });
     cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::default());
-    assert_eq!(
-        shell.read_with(cx, |s, cx| s.spaces[s.active].example.read(cx).current),
-        1
-    );
+    assert!(cx.debug_bounds("composer").is_some());
 }
 
 #[gpui::test]
@@ -656,7 +630,8 @@ fn drafts_rename_and_archive_follow_the_selected_thread(cx: &mut TestAppContext)
     click(cx, "rename");
     cx.simulate_input("First change");
     cx.simulate_keystrokes("enter");
-    assert_eq!(selected(cx), (2, "First change".into(), false));
+    // Opening it dropped the empty thread.
+    assert_eq!(selected(cx), (1, "First change".into(), false));
     click(cx, "rename");
     cx.simulate_input("discarded");
     cx.simulate_keystrokes("escape");
@@ -676,7 +651,7 @@ fn drafts_rename_and_archive_follow_the_selected_thread(cx: &mut TestAppContext)
     add_project(cx);
     assert_eq!(selected(cx).0, 1);
     click(cx, "space-0");
-    assert_eq!(selected(cx), (2, "First change".into(), false));
+    assert_eq!(selected(cx), (1, "First change".into(), false));
     assert!(cx.debug_bounds("composer").is_some());
 }
 
@@ -808,7 +783,7 @@ fn loading_history_respects_a_new_thread_selection(cx: &mut TestAppContext) {
         );
         let space = &s.spaces[s.active];
         assert_eq!(space.threads.len(), 2);
-        assert!(space.threads[space.selected].read(cx).blank(cx));
+        assert!(space.threads[space.selected].read(cx).untouched());
         assert_eq!(space.threads[1].read(cx).title(), "Previous conversation");
     });
 }
@@ -837,6 +812,7 @@ fn commands_persist_for_only_their_space(cx: &mut TestAppContext) {
     w.run_until_parked();
     shell.read_with(w, |s, _| assert_eq!(s.spaces[1].threads.len(), 2));
 }
+mod lifecycle;
 mod sidebar;
 mod split;
 use split::drag;
@@ -1203,19 +1179,18 @@ fn replaying_welcome_preserves_existing_spaces_and_honors_import_options(cx: &mu
 }
 
 #[gpui::test]
-fn a_click_cannot_select_a_different_thread_after_restore(cx: &mut TestAppContext) {
+fn a_click_cannot_select_a_thread_that_moved_under_the_pointer(cx: &mut TestAppContext) {
     use gpui::MouseButton::Left;
     cx.executor().allow_parking();
     let (shell, cx) = setup(cx);
     let storage = tempfile::tempdir().unwrap();
     let root = shell.read_with(cx, |s, _| s.spaces[0].project.root.clone());
-    let mut saved = Record::new(root.clone());
-    saved.title = "Previous conversation".into();
-    History::new(storage.path().into()).save(&saved).unwrap();
+    for title in ["One conversation", "Another conversation"] {
+        let mut saved = Record::new(root.clone());
+        saved.title = title.into();
+        History::new(storage.path().into()).save(&saved).unwrap();
+    }
     cx.simulate_resize(size(px(1200.), px(800.)));
-    cx.run_until_parked();
-    let row = cx.debug_bounds("thread-0").unwrap().center();
-    cx.simulate_mouse_down(row, Left, Modifiers::default());
     cx.update(|w, cx| {
         shell.update(cx, |s, cx| {
             s.worker = Some(Worker::start(storage.path().into()));
@@ -1224,18 +1199,23 @@ fn a_click_cannot_select_a_different_thread_after_restore(cx: &mut TestAppContex
         })
     });
     cx.run_until_parked();
-    assert_eq!(
-        shell.read_with(cx, |s, cx| s.spaces[0].threads[0].read(cx).id().to_owned()),
-        saved.id
-    );
-    assert_eq!(cx.debug_bounds("thread-0").unwrap().center(), row);
+    let row = cx.debug_bounds("thread-0").unwrap().center();
+    cx.simulate_mouse_down(row, Left, Modifiers::default());
+    let [pressed, other] =
+        shell.read_with(cx, |s, _| [0, 1].map(|i| s.spaces[0].threads[i].clone()));
+    cx.update(|w, cx| pressed.update(cx, |chat, cx| chat.toggle_archive(w, cx)));
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("thread-1").unwrap().center(), row);
     cx.simulate_mouse_up(row, Left, Modifiers::default());
     let selected = |cx: &VisualTestContext| {
         shell.read_with(cx, |s, _| s.spaces[0].project.last_thread.clone())
     };
     assert_eq!(selected(cx), None);
-    click(cx, "thread-0");
-    assert_eq!(selected(cx), Some(saved.id));
+    click(cx, "thread-1");
+    assert_eq!(
+        selected(cx),
+        Some(other.read_with(cx, |chat, _| chat.id().to_owned()))
+    );
 }
 
 #[gpui::test]

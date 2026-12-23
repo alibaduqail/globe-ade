@@ -28,8 +28,9 @@ pub(super) struct Tools {
 }
 
 impl Tools {
-    pub fn is_empty(&self) -> bool {
-        self.terminal.is_none() && self.run.is_none() && self.files.is_none()
+    /// Whether closing the tools could stop a process or lose an edit.
+    pub fn in_use(&self) -> bool {
+        self.terminal.is_some() || self.run.is_some()
     }
 }
 

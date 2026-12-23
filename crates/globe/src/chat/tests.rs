@@ -139,12 +139,10 @@ fn failed_launch_keeps_multiline_draft_and_allows_retry(cx: &mut TestAppContext)
     assert!(cx.debug_bounds("send").is_some());
     chat.update(cx, |chat, _| chat.shutdown());
     worker.finish();
-    assert!(
-        History::new(dir.path().into())
-            .load(dir.path())
-            .unwrap()
-            .is_empty()
-    );
+    let saved = History::new(dir.path().into()).load(dir.path()).unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].draft, "one\ntwo");
+    assert!(saved[0].unsent());
 }
 
 impl Chat {
@@ -380,9 +378,9 @@ fn a_chat_builds_its_draft_when_it_is_first_shown(cx: &mut TestAppContext) {
     cx.update(crate::initialize);
     let project = tempfile::tempdir().unwrap();
     let chat = cx.new(|cx| Chat::new(Record::new(project.path().into()), None, cx));
-    chat.read_with(cx, |chat, cx| {
+    chat.read_with(cx, |chat, _| {
         assert!(chat.draft.is_none());
-        assert!(chat.blank(cx));
+        assert!(chat.untouched());
         assert!(!chat.checkout.repository);
     });
     // The checkout is looked up on show, so it isn't stale by then.
@@ -397,6 +395,6 @@ fn a_chat_builds_its_draft_when_it_is_first_shown(cx: &mut TestAppContext) {
     chat.read_with(cx, |chat, cx| {
         assert_eq!(chat.draft.as_ref(), Some(&draft));
         assert_eq!(draft.read(cx).value(), "unsent words");
-        assert!(!chat.blank(cx));
+        assert!(!chat.untouched());
     });
 }

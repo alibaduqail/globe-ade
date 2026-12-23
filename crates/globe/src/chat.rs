@@ -32,6 +32,10 @@ use tools::{Intent, Tools};
 pub(crate) struct Changed;
 impl EventEmitter<Changed> for Chat {}
 
+/// The user settled this chat, so the shell can move on to the next one.
+pub(crate) struct Settled;
+impl EventEmitter<Settled> for Chat {}
+
 #[derive(Clone)]
 struct Submission {
     text: String,
@@ -56,7 +60,9 @@ pub(crate) enum State {
     Failed,
     Stopped,
     Done,
+    /// A new thread with unsent text.
     Draft,
+    New,
 }
 
 impl State {
@@ -71,6 +77,7 @@ impl State {
             Self::Stopped => "Stopped",
             Self::Done => "Done",
             Self::Draft => "Draft",
+            Self::New => "New",
         }
     }
 
@@ -83,7 +90,8 @@ impl State {
             Self::Error | Self::Failed => 0xffaca9,
             Self::Stopped => 0xc7c3d1,
             Self::Done => 0xa9e3c1,
-            Self::Draft => 0xcecad9,
+            Self::Draft => 0xff9d4d,
+            Self::New => 0xcecad9,
         }
     }
 }
@@ -95,6 +103,8 @@ pub(crate) struct Summary {
     state: State,
     pinned: bool,
     archived: bool,
+    settled: bool,
+    vacant: bool,
     unread: bool,
     needs_attention: bool,
     busy: bool,
@@ -136,6 +146,7 @@ pub(crate) struct Chat {
     needs_sync: bool,
     /// Built when the chat is first shown. Most saved threads never are.
     draft: Option<Entity<TextareaState>>,
+    draft_save: Option<Task<()>>,
     rename: Option<Entity<InputState>>,
 }
 
@@ -179,6 +190,7 @@ impl Chat {
             live: cx.new(Live::new),
             needs_sync: true,
             draft: None,
+            draft_save: None,
             rename: None,
         }
     }
@@ -192,7 +204,10 @@ impl Chat {
                 .auto_grow(2, 5)
                 .submit_on_enter(true)
                 .placeholder("Ask the agent to work on this project…")
+                .default_value(self.record.draft.clone())
         });
+        let end = self.record.draft.len();
+        draft.update(cx, |draft, cx| draft.set_selected_range(end..end, cx));
         cx.subscribe_in(&draft, window, |this, _, event: &InputEvent, window, cx| {
             if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
                 this.submit(window, cx);
@@ -215,7 +230,7 @@ impl Chat {
     }
 
     pub fn toggle_pin(&mut self, cx: &mut Context<Self>) {
-        if !self.archived() && self.checkout.preparing.is_none() {
+        if self.open() && self.checkout.preparing.is_none() {
             self.record.pinned = !self.record.pinned;
             self.save(cx);
             cx.emit(Changed);
@@ -237,27 +252,43 @@ impl Chat {
     pub fn title(&self) -> &str {
         &self.record.title
     }
+    pub fn heading(&self) -> String {
+        self.record.heading()
+    }
     pub fn archived(&self) -> bool {
         self.record.archived
     }
-    pub fn blank(&self, cx: &App) -> bool {
-        self.record.worktree.is_none()
-            && self.effort.is_none()
-            && self.tools.is_empty()
-            && !self.pinned()
-            && self.record.model.is_none()
-            && self.picker.is_none()
-            && matches!(self.checkout.page, Page::Chat)
-            && self.record.session.turns().is_empty()
-            && self.rename.is_none()
-            && self.record.title == "New thread"
-            && self
-                .draft
-                .as_ref()
-                .is_none_or(|draft| draft.read(cx).value().is_empty())
-            && !self.busy()
-            && !self.archived()
+    pub fn settled(&self) -> bool {
+        self.record.settled && !self.archived()
     }
+    /// Neither settled nor archived.
+    pub fn open(&self) -> bool {
+        !self.settled() && !self.archived()
+    }
+    /// Unsent text puts a new thread at the top of the sidebar.
+    pub fn drafted(&self) -> bool {
+        self.record.drafted() && self.open() && !self.busy()
+    }
+
+    /// An empty new thread. The sidebar leaves it out, and opening another
+    /// thread drops it.
+    pub fn vacant(&self) -> bool {
+        self.record.vacant() && !self.tools.in_use() && !self.busy()
+    }
+
+    /// An empty new thread that shows its composer, ready for a prompt.
+    pub fn can_reuse(&self) -> bool {
+        self.vacant()
+            && self.picker.is_none()
+            && self.rename.is_none()
+            && matches!(self.checkout.page, Page::Chat)
+    }
+
+    /// The user has not chosen anything here yet.
+    pub fn untouched(&self) -> bool {
+        self.can_reuse() && self.record.model.is_none() && self.effort.is_none()
+    }
+
     pub fn needs_attention(&self) -> bool {
         !self.archived()
             && !self.stopping
@@ -280,11 +311,13 @@ impl Chat {
     /// Everything the sidebar shows of this chat.
     pub fn summary(&self) -> Summary {
         Summary {
-            title: self.title().to_owned(),
+            title: self.heading(),
             branch: self.branch_name().map(str::to_owned),
             state: self.state(),
             pinned: self.pinned(),
             archived: self.archived(),
+            settled: self.settled(),
+            vacant: self.vacant(),
             unread: self.unread,
             needs_attention: self.needs_attention(),
             busy: self.busy(),
@@ -310,7 +343,8 @@ impl Chat {
                 Some(TurnState::Finished(Outcome::Completed)) => State::Done,
                 Some(TurnState::Finished(Outcome::Failed { .. })) => State::Failed,
                 Some(_) => State::Stopped,
-                None => State::Draft,
+                None if self.record.drafted() => State::Draft,
+                None => State::New,
             },
         }
     }
@@ -366,6 +400,27 @@ impl Chat {
         if self.record.session.turns().is_empty() && self.checkout.preparing.is_none() {
             self.save(cx);
         }
+    }
+
+    /// Copies the composer into the record until the first prompt is sent. The
+    /// file follows once typing pauses, or when the chat shuts down.
+    fn keep_draft(&mut self, cx: &mut Context<Self>) {
+        let Some(draft) = self.draft.as_ref().filter(|_| self.record.unsent()) else {
+            return;
+        };
+        self.record.draft = draft.read(cx).value().to_string();
+        if self.record.drafted() {
+            self.record.settled = false;
+        }
+        self.dirty = true;
+        self.draft_save = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let _ = this.update(cx, |chat, cx| {
+                if chat.dirty {
+                    chat.save(cx);
+                }
+            });
+        }));
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
@@ -575,20 +630,22 @@ impl Chat {
             );
         }
         if let Event::Sent(Command::Prompt(text)) = &event
-            && self.record.session.turns().is_empty()
-            && self.title() == "New thread"
+            && self.record.unsent()
         {
-            self.record.title = text
-                .split_whitespace()
-                .take(12)
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(64)
-                .collect();
+            if self.record.untitled() {
+                self.record.name_after(text);
+            }
+            self.record.draft.clear();
+        }
+        if matches!(
+            event,
+            Event::Sent(Command::Prompt(_)) | Event::TurnFinished { .. }
+        ) {
+            self.record.touch();
         }
         self.record.session.apply(event);
-        self.dirty = !self.record.session.turns().is_empty();
+        // An unsent draft may still be waiting for its save.
+        self.dirty |= !self.record.unsent();
     }
 
     fn receive(
@@ -731,10 +788,62 @@ impl Chat {
         self.tools = Tools::default();
         self.queue.paused = true;
         self.record.archived = !self.record.archived;
+        if !self.archived() {
+            self.record.touch();
+        }
         self.save(cx);
         self.focus(window, cx);
         cx.emit(Changed);
         cx.notify();
+    }
+
+    pub fn can_settle(&self) -> bool {
+        !self.record.unsent() && !self.archived() && !self.busy()
+    }
+
+    pub fn toggle_settled(&mut self, cx: &mut Context<Self>) {
+        if !self.can_settle() {
+            return;
+        }
+        if self.settled() {
+            self.record.touch();
+        } else {
+            self.settle();
+        }
+        self.save(cx);
+        cx.emit(Changed);
+        if self.settled() {
+            cx.emit(Settled);
+        }
+        cx.notify();
+    }
+
+    /// Settles a chat that nobody has used for a week, or a new one that has
+    /// a worktree and no text. This skips the save, because the next launch
+    /// reaches the same answer.
+    pub fn settle_if_idle(&mut self, now_ms: u64, cx: &mut Context<Self>) {
+        let composing = self
+            .draft
+            .as_ref()
+            .is_some_and(|draft| !draft.read(cx).value().trim().is_empty());
+        if self.open()
+            && (self.record.bare() || self.record.idle(now_ms))
+            && !self.busy()
+            && !self.unread
+            && !composing
+            && self.queue.is_empty()
+            && !self.tools.in_use()
+        {
+            self.settle();
+            cx.notify();
+        }
+    }
+
+    fn settle(&mut self) {
+        // The next prompt starts a new process and resumes the same session.
+        self.agent = None;
+        self.unread = false;
+        self.record.settled = true;
     }
 }
 

@@ -3,8 +3,8 @@
 mod orbit;
 use crate::{
     index::{self, Index, Snapshot},
+    motion::reduce_motion,
     theme::Theme,
-    transcript::reduce_motion,
 };
 use euclid::default::{Vector2D, Vector3D};
 use gpui::{prelude::*, *};

@@ -100,29 +100,34 @@ fn threads_that_need_the_user_come_first_and_a_seen_reply_goes_quiet(cx: &mut Te
         w.simulate_input(draft);
         click(w, "new-thread");
     }
-    // The open thread is 0. The others work in the background.
+    // The open thread is 0. It is empty, so it has no row. The others work in
+    // the background, except for the draft.
     let [asks, works] = [3, 2].map(|i| chat(&shell, w, 0, i));
     assert!(w.debug_bounds("other-threads").is_none());
     feed(&asks, w, vec![prompt(), started(), question()]);
     feed(&works, w, vec![prompt()]);
     let order = [
+        "draft-threads",
+        "thread-1",
         "waiting-threads",
         "thread-3",
         "running-threads",
         "thread-2",
-        "other-threads",
     ];
     let tops = order.map(|id| top(w, id));
     assert!(tops.is_sorted(), "{tops:?}");
-    assert!(top(w, "thread-0") > tops[4]);
+    assert!(w.debug_bounds("thread-0").is_none());
 
     feed(&works, w, vec![finished()]);
     assert!(w.debug_bounds("running-threads").is_none());
+    assert!(top(w, "other-threads") > top(w, "thread-3"));
     assert!(works.read_with(w, |chat, _| chat.unread()));
     assert!(w.debug_bounds("thread-status-2").is_some());
     click(w, "thread-2");
     assert!(!works.read_with(w, |chat, _| chat.unread()));
-    assert!(w.debug_bounds("thread-status-2").is_none());
+    // Opening it dropped the empty thread, so it is now 1.
+    assert!(w.debug_bounds("thread-1").is_some());
+    assert!(w.debug_bounds("thread-status-1").is_none());
     // A reply that ends on screen was seen.
     feed(&works, w, vec![prompt(), finished()]);
     assert!(!works.read_with(w, |chat, _| chat.unread()));
@@ -174,6 +179,7 @@ fn a_space_that_was_never_opened_ranks_by_its_newest_thread(cx: &mut TestAppCont
     w.update(|window, cx| {
         shell.update(cx, |s, cx| {
             let mut record = Record::new(s.spaces[1].project.root.clone());
+            record.title = "Saved".into();
             record.saved = Some(saved);
             s.list_threads(1, Ok(vec![record]), window, cx);
         })
@@ -238,6 +244,7 @@ fn a_hidden_sidebar_peeks_from_the_edge_and_leaves_with_the_pointer(cx: &mut Tes
     w.run_until_parked();
     w.simulate_input("draft");
     click(w, "new-thread");
+    let draft = chat(&shell, w, 0, 1);
     move_to(w, 600., 300.);
     w.simulate_keystrokes("cmd-s");
     w.run_until_parked();
@@ -254,7 +261,8 @@ fn a_hidden_sidebar_peeks_from_the_edge_and_leaves_with_the_pointer(cx: &mut Tes
 
     // It works like the sidebar, and a short slip doesn't close it.
     click(w, "thread-1");
-    assert_eq!(shell.read_with(w, |s, _| s.spaces[0].selected), 1);
+    let selected = shell.read_with(w, |s, _| s.spaces[0].selected);
+    assert_eq!(chat(&shell, w, 0, selected), draft);
     move_to(w, 500., 300.);
     wait(w, 100);
     move_to(w, 200., 300.);

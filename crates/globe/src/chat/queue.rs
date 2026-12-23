@@ -10,6 +10,12 @@ pub(super) struct Queue {
     pub paused: bool,
 }
 
+impl Queue {
+    pub fn is_empty(&self) -> bool {
+        self.messages.is_empty()
+    }
+}
+
 impl Chat {
     pub(super) fn can_queue(&self) -> bool {
         self.checkout.preparing.is_none()

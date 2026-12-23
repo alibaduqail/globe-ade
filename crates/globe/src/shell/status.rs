@@ -2,7 +2,7 @@
 use super::{Shell, Space};
 use crate::{
     chat::{Chat, State},
-    transcript::reduce_motion,
+    motion::reduce_motion,
 };
 use gpui::{prelude::*, *};
 use std::time::Duration;
@@ -29,6 +29,7 @@ impl Mark {
             State::Done => return None,
             State::Stopped => Self::Stopped,
             State::Draft => Self::Draft,
+            State::New => return None,
         })
     }
 

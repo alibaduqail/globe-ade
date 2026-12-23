@@ -1,4 +1,4 @@
-use super::{EXAMPLE, PRIMARY_KEY, Page, Shell, Theme, fit_sidebar, pane::reusable};
+use super::{PRIMARY_KEY, Page, Shell, Theme, fit_sidebar, pane::reusable};
 use gpui::{prelude::*, *};
 
 impl Shell {
@@ -102,7 +102,7 @@ impl Shell {
             )
         };
         let space = &self.spaces[self.active];
-        let (graph, previous) = (space.page == Page::Graph, space.previous);
+        let graph = space.page == Page::Graph;
         bar.child(
             control(
                 "settings",
@@ -136,7 +136,7 @@ impl Shell {
                     .text_color(rgba(0xffffffe6)),
             )
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.show(if graph { previous } else { Page::Graph }, window, cx)
+                this.show(if graph { Page::Chat } else { Page::Graph }, window, cx)
             })),
         )
         .child(
@@ -251,7 +251,7 @@ impl Shell {
             .when_some(self.error, |s, message| s.child(label(message)));
         let Some(finder) = finder else {
             return column
-                .child(new_thread_row(cx))
+                .child(new_thread_row(self.on_new_thread(index, cx), cx))
                 .child(self.thread_scroll(index, height, cx))
                 .into_any_element();
         };
@@ -309,83 +309,19 @@ impl Shell {
     /// The part of the sidebar that scrolls.
     fn thread_scroll(&self, index: usize, height: Pixels, cx: &mut Context<Self>) -> Stateful<Div> {
         let space = &self.spaces[index];
-        let example = space.example.read(cx);
-        let current = example.current;
-        let titles = example.titles().collect::<Vec<_>>();
-        let expanded = space.page == Page::Graph;
-        let theme = space.project.theme;
-        let show_prompts = space.shows_prompts(height);
         div()
             .id("thread-scroll")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .child(self.thread_list(index, cx))
-            .child(label("Example session"))
-            .child(
-                div()
-                    .id("example")
-                    .debug_selector(|| "example".into())
-                    .h(px(36.))
-                    .px(px(11.))
-                    .rounded(px(10.))
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgba(0xffffff18)))
-                    .when(space.page == Page::Example, |s| s.bg(rgba(0xffffff26)))
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.show(Page::Example, window, cx)),
-                    )
-                    .child(
-                        div()
-                            .size(px(8.))
-                            .rounded_full()
-                            .bg(rgb(theme.bottom.colors().1)),
-                    )
-                    .child(div().truncate().child(EXAMPLE)),
-            )
-            .when(expanded, |s| s.child(graph_key(theme, height < px(590.))))
-            .when(show_prompts, |s| {
-                s.child(div().h(px(18.))).child(label("Prompts")).children(
-                    titles.into_iter().enumerate().map(|(i, title)| {
-                        div()
-                            .id(("prompt", i))
-                            .debug_selector(move || format!("prompt-{i}"))
-                            .h(px(31.))
-                            .px(px(10.))
-                            .rounded(px(8.))
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .text_color(rgba(0xffffffce))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgba(0xffffff14)))
-                            .when(i == current, |s| {
-                                s.bg(rgba(0xffffff15))
-                                    .text_color(white())
-                                    .font_weight(FontWeight::SEMIBOLD)
-                            })
-                            .on_click(
-                                cx.listener(move |this, _, window, cx| this.jump(i, window, cx)),
-                            )
-                            .child(
-                                div()
-                                    .w(px(14.))
-                                    .text_center()
-                                    .text_size(px(11.))
-                                    .text_color(rgba(0xffffffae))
-                                    .child((i + 1).to_string()),
-                            )
-                            .child(div().truncate().child(title))
-                    }),
-                )
+            .when(space.page == Page::Graph, |s| {
+                s.child(graph_key(space.project.theme, height < px(590.)))
             })
     }
 }
 
-fn new_thread_row(cx: &Context<Shell>) -> Div {
+fn new_thread_row(selected: bool, cx: &Context<Shell>) -> Div {
     div()
         .flex()
         .gap(px(5.))
@@ -405,7 +341,8 @@ fn new_thread_row(cx: &Context<Shell>) -> Div {
                 .px(px(10.))
                 .h(px(34.))
                 .rounded(px(9.))
-                .bg(rgba(0xffffff14))
+                .aria_selected(selected)
+                .bg(rgba(if selected { 0xffffff2b } else { 0xffffff14 }))
                 .hover(|s| s.bg(rgba(0xffffff26)))
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, w, cx| this.new_thread(w, cx)))

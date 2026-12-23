@@ -4,14 +4,13 @@
 use crate::{
     archive::Worker,
     chat::Chat,
-    example,
     graph::Graph,
     history::Record,
     icon::Icon,
     models::Model,
+    motion::reduce_motion,
     spaces::{Intent, Project, Settings, Swipe},
     theme::{self, Theme},
-    transcript::{PromptChanged, Transcript, reduce_motion},
 };
 use gpui::{prelude::*, *};
 use pane::{Pane, reusable};
@@ -30,6 +29,7 @@ actions!(
         ToggleSidebar,
         ToggleTerminal,
         NewThread,
+        SettleThread,
         PreviousSpace,
         NextSpace,
         EditSpace,
@@ -45,6 +45,7 @@ pub(crate) fn register_menu(cx: &mut App) {
         KeyBinding::new("cmd-shift-i", ImportProjects, None),
         KeyBinding::new("cmd-s", ToggleSidebar, None),
         KeyBinding::new("cmd-n", NewThread, None),
+        KeyBinding::new("cmd-shift-s", SettleThread, None),
         KeyBinding::new("ctrl-tab", NextSpace, None),
         KeyBinding::new("ctrl-shift-tab", PreviousSpace, None),
         KeyBinding::new("cmd-shift-,", EditSpace, None),
@@ -57,6 +58,7 @@ pub(crate) fn register_menu(cx: &mut App) {
         KeyBinding::new("ctrl-shift-i", ImportProjects, None),
         KeyBinding::new("ctrl-s", ToggleSidebar, None),
         KeyBinding::new("ctrl-n", NewThread, None),
+        KeyBinding::new("ctrl-shift-s", SettleThread, None),
         KeyBinding::new("ctrl-shift-,", EditSpace, None),
         KeyBinding::new("ctrl-q", Quit, None),
     ]);
@@ -64,6 +66,7 @@ pub(crate) fn register_menu(cx: &mut App) {
     cx.set_menus([Menu::new("globe").items([
         MenuItem::action("Command bar…", OpenCommands),
         MenuItem::action("New thread", NewThread),
+        MenuItem::action("Settle or reopen thread", SettleThread),
         MenuItem::action("Toggle terminal", ToggleTerminal),
         MenuItem::action("Import projects…", ImportProjects),
         MenuItem::action("Welcome to Globe…", ShowWelcome),
@@ -83,7 +86,6 @@ const PRIMARY_KEY: &str = "Ctrl+";
 const PRIMARY_KEY: &str = "⌘";
 const SIDEBAR_TOP: Pixels = px(44.);
 const CARD_INSET: Pixels = px(8.);
-const EXAMPLE: &str = "Event name migration";
 
 fn fit_sidebar(width: Pixels, viewport: Pixels) -> Pixels {
     let room = viewport - CARD_INSET - px(448.);
@@ -92,7 +94,6 @@ fn fit_sidebar(width: Pixels, viewport: Pixels) -> Pixels {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
-    Example,
     Graph,
     Chat,
 }
@@ -101,22 +102,17 @@ struct Space {
     project: Project,
     environment: Entity<crate::environment::Environment>,
     graph: Entity<Graph>,
-    example: Entity<Transcript>,
     page: Page,
-    previous: Page,
     threads: Vec<Entity<Chat>>,
     pane_scroll: ScrollHandle,
     column: Entity<Pane>,
     selected: usize,
     restore_latest: bool,
+    show_settled: bool,
     show_archived: bool,
 }
 
 impl Space {
-    fn shows_prompts(&self, height: Pixels) -> bool {
-        self.page == Page::Example && height > px(680.)
-    }
-
     fn shutdown(&self, cx: &mut App) {
         for thread in &self.threads {
             thread.update(cx, |chat, _| chat.shutdown());
@@ -238,6 +234,7 @@ impl Shell {
         }
         // Opening a folder below saves the spaces, which clears the message.
         let load_error = this.error;
+        Self::settle_idle_threads(cx);
         cx.on_release(Self::shutdown).detach();
         cx.on_app_quit(|this, cx| {
             this.shutdown(cx);
@@ -277,9 +274,6 @@ impl Shell {
     }
 
     fn insert(&mut self, project: Project, window: &mut Window, cx: &mut Context<Self>) {
-        let example = cx.new(|cx| Transcript::new(example::conversation(), cx));
-        cx.subscribe(&example, |_, _, _: &PromptChanged, cx| cx.notify())
-            .detach();
         let environment = cx.new(|_| project.profile.environment.clone());
         cx.observe(&environment, |shell, settings, cx| {
             if let Some(space) = shell.spaces.iter_mut().find(|s| s.environment == settings) {
@@ -301,14 +295,13 @@ impl Shell {
             project,
             environment,
             graph,
-            example,
             page: Page::Chat,
-            previous: Page::Chat,
             threads: vec![chat],
             pane_scroll: ScrollHandle::new(),
             column: Self::pane(Self::space_column, cx),
             selected: 0,
             restore_latest: true,
+            show_settled: false,
             show_archived: false,
         });
     }
@@ -565,20 +558,10 @@ impl Shell {
         self.finder = None;
         let space = &mut self.spaces[self.active];
         self.swipe = Swipe::default();
-        if page == Page::Graph && space.page != Page::Graph {
-            space.previous = space.page;
-        }
         space.page = page;
         space.graph.update(cx, |g, _| g.stop());
         self.focus_page(window, cx);
         cx.notify();
-    }
-
-    fn jump(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.show(Page::Example, window, cx);
-        self.spaces[self.active]
-            .example
-            .update(cx, |view, cx| view.jump(index, window, cx));
     }
 
     fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
@@ -606,29 +589,6 @@ impl Shell {
         if space.page == Page::Chat {
             return card.child(self.thread_content(index, window, cx));
         }
-        let previous = space.previous;
-        let current = space.example.read(cx).current;
-        let total = space.example.read(cx).titles().len();
-        let control = || div().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-        let arrow = |name: &'static str, glyph: &'static str, target: Option<usize>| {
-            control()
-                .id(name)
-                .debug_selector(move || name.into())
-                .size(px(28.))
-                .rounded(px(7.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(17.))
-                .child(glyph)
-                .when_some(target, |s, i| {
-                    s.cursor_pointer()
-                        .hover(|s| s.bg(rgba(0xffffff14)))
-                        .on_click(cx.listener(move |this, _, window, cx| this.jump(i, window, cx)))
-                })
-                .when(target.is_none(), |s| s.opacity(0.3))
-        };
-        let expanded = space.page == Page::Graph;
         let header = div()
             .on_mouse_down(MouseButton::Left, |event, window, _| {
                 if event.click_count == 2 {
@@ -652,83 +612,41 @@ impl Shell {
                     .child(space.project.name()),
             )
             .child(div().text_color(rgb(0xaaa7b7)).child("   /   "))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(if expanded {
-                "Project graph"
-            } else {
-                EXAMPLE
-            }))
-            .child(div().flex_1());
-        if expanded {
-            return card
-                .child(
-                    header.child(
-                        control()
-                            .id("back")
-                            .debug_selector(|| "back".into())
-                            .cursor_pointer()
-                            .text_color(rgb(0xbab8cc))
-                            .hover(|s| s.text_color(white()))
-                            .child(if previous == Page::Chat {
-                                "Back to thread"
-                            } else {
-                                "View example"
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.show(previous, window, cx)
-                            })),
-                    ),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .pb(px(10.))
-                        .bg(rgb(0x17171e))
-                        .child(space.graph.clone()),
-                )
-                .child(
-                    div()
-                        .text_center()
-                        .pb(px(18.))
-                        .text_size(px(12.))
-                        .text_color(rgb(0xaba9b7))
-                        .bg(rgb(0x17171e))
-                        .child("Two-finger scroll to spin  ·  Click to stop  ·  Hover for a path"),
-                );
-        }
-        card.child(
-            header
-                .child(div().mr(px(9.)).text_color(rgb(0xaaa7b7)).child(format!(
-                    "{} / {}",
-                    current + 1,
-                    total
-                )))
-                .child(arrow("previous", "↑", current.checked_sub(1)))
-                .child(arrow(
-                    "next",
-                    "↓",
-                    (current + 1 < total).then_some(current + 1),
-                ))
-                .child(
-                    control()
-                        .id("close-example")
-                        .debug_selector(|| "close-example".into())
-                        .cursor_pointer()
-                        .size(px(28.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(7.))
-                        .hover(|s| s.bg(rgba(0xffffff12)))
-                        .text_color(rgb(0xbab8cc))
-                        .text_size(px(18.))
-                        .child("×")
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.show(Page::Chat, window, cx)),
-                        ),
-                ),
-        )
-        .child(space.example.clone())
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Project graph"),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("back")
+                    .debug_selector(|| "back".into())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .cursor_pointer()
+                    .text_color(rgb(0xbab8cc))
+                    .hover(|s| s.text_color(white()))
+                    .child("Back to thread")
+                    .on_click(cx.listener(|this, _, window, cx| this.show(Page::Chat, window, cx))),
+            );
+        card.child(header)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .pb(px(10.))
+                    .bg(rgb(0x17171e))
+                    .child(space.graph.clone()),
+            )
+            .child(
+                div()
+                    .text_center()
+                    .pb(px(18.))
+                    .text_size(px(12.))
+                    .text_color(rgb(0xaba9b7))
+                    .bg(rgb(0x17171e))
+                    .child("Two-finger scroll to spin  ·  Click to stop  ·  Hover for a path"),
+            )
     }
 
     /// The size of the open sidebar, also while the user drags its edge.
@@ -924,6 +842,7 @@ impl Render for Shell {
                     });
                 }))
                 .on_action(cx.listener(|this, _: &NewThread, w, cx| this.new_thread(w, cx)))
+                .on_action(cx.listener(|this, _: &SettleThread, w, cx| this.settle_current(w, cx)))
                 .on_action(cx.listener(|this, _: &EditSpace, w, cx| this.open_profile(w, cx)))
                 .on_action(cx.listener(|this, _: &NextSpace, w, cx| this.cycle(true, w, cx)))
                 .on_action(cx.listener(|this, _: &PreviousSpace, w, cx| this.cycle(false, w, cx)))

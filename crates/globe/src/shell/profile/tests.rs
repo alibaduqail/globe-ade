@@ -90,7 +90,7 @@ fn changing_swipe_order_preserves_the_selected_space_and_its_page(cx: &mut TestA
     click(cx, "open-folder");
     cx.simulate_path_prompt_response(|_| Some(vec![folder.clone()]));
     cx.run_until_parked();
-    click(cx, "example");
+    click(cx, "graph-toggle");
     click(cx, "settings");
     click(cx, "spaces");
     click(cx, "space-up-1");
@@ -102,7 +102,7 @@ fn changing_swipe_order_preserves_the_selected_space_and_its_page(cx: &mut TestA
     assert_eq!(saved.projects[1].root, folder);
     assert_eq!(saved.active, 1);
     click(cx, "done");
-    assert!(cx.debug_bounds("transcript").is_some());
+    assert!(cx.debug_bounds("back").is_some());
     click(cx, "space-0");
     assert!(cx.debug_bounds("composer").is_some());
 }

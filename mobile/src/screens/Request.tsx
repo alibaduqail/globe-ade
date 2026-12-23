@@ -46,6 +46,11 @@ export function RequestCard({
   const [more, setMore] = useState(false);
   const size = useRef({ box: 0, content: 0 });
   const questions = request.kind === 'question' ? request.questions : [];
+  const fields = request.kind === 'permission' ? inputFields(request.input) : [];
+  // Claude repeats the input's own description. Say it once.
+  const description =
+    request.kind === 'permission' && request.description ? visible(request.description) : null;
+  const extra = fields.some((field) => field.value === description) ? null : description;
   const ready = questions.every((_, i) => choices[i]?.length);
 
   const send = (value: Answer) => {
@@ -99,7 +104,7 @@ export function RequestCard({
           <>
             {/* The input comes first: it is what gets allowed, and a short screen shows the top. */}
             <View style={styles.input}>
-              {inputFields(request.input).map((field, i) => (
+              {fields.map((field, i) => (
                 <View key={i}>
                   {field.name ? <Text style={type.small}>{field.name}</Text> : null}
                   <Text selectable style={type.code}>
@@ -108,9 +113,7 @@ export function RequestCard({
                 </View>
               ))}
             </View>
-            {request.description ? (
-              <Text style={type.body}>{visible(request.description)}</Text>
-            ) : null}
+            {extra ? <Text style={type.body}>{extra}</Text> : null}
           </>
         ) : (
           questions.map((question, i) => (

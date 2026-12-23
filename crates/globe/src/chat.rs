@@ -4,7 +4,7 @@ use crate::{
     history::{Record, Source},
     live::Live,
     model_picker::ModelPicker,
-    models::Model,
+    models::{Catalog, Model},
 };
 use globe_core::{
     runtime::{self, Runtime, Update},
@@ -29,22 +29,91 @@ mod view;
 pub(crate) use tools::Tool;
 use tools::{Intent, Tools};
 
-const PLACEHOLDER: &str = "Ask the agent to work on this project…";
+const PLACEHOLDER: &str = "Ask the agent, or type @ to add a file";
 
 pub(crate) struct Changed;
 impl EventEmitter<Changed> for Chat {}
 
+/// The user settled this chat, so the shell can move on to the next one.
+pub(crate) struct Settled;
+impl EventEmitter<Settled> for Chat {}
+
 #[derive(Clone)]
 struct Submission {
+    /// The level the user picked, if any. `effort` is the one that runs.
+    chosen: Option<String>,
     text: String,
     model: Model,
     effort: Option<String>,
 }
 
 impl Submission {
-    fn matches(&self, chat: &Chat) -> bool {
-        &self.model == chat.model() && self.effort == chat.effort
+    // The choice alone can match, so a prompt sent before the model lists loaded still goes out.
+    fn matches(&self, chat: &Chat, cx: &App) -> bool {
+        (self.model == *chat.choice() || self.model == chat.model(cx))
+            && (self.chosen == chat.record.effort || self.effort == chat.level(cx))
     }
+}
+
+/// What the agent is doing, or how its last turn ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum State {
+    Preparing(&'static str),
+    Running,
+    Waiting,
+    Stopping,
+    Error,
+    Failed,
+    Stopped,
+    Done,
+    /// A new thread with unsent text.
+    Draft,
+    New,
+}
+
+impl State {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Preparing(step) => step,
+            Self::Running => "Running",
+            Self::Waiting => "Waiting",
+            Self::Stopping => "Stopping",
+            Self::Error => "Error",
+            Self::Failed => "Failed",
+            Self::Stopped => "Stopped",
+            Self::Done => "Done",
+            Self::Draft => "Draft",
+            Self::New => "New",
+        }
+    }
+
+    pub fn color(self) -> u32 {
+        match self {
+            Self::Preparing(_) => 0xc8bafb,
+            Self::Running => 0x9ed6ff,
+            Self::Waiting => 0xffcc81,
+            Self::Stopping => 0xf4c779,
+            Self::Error | Self::Failed => 0xffaca9,
+            Self::Stopped => 0xc7c3d1,
+            Self::Done => 0xa9e3c1,
+            Self::Draft => 0xff9d4d,
+            Self::New => 0xcecad9,
+        }
+    }
+}
+
+#[derive(PartialEq)]
+pub(crate) struct Summary {
+    title: String,
+    branch: Option<String>,
+    state: State,
+    pinned: bool,
+    archived: bool,
+    settled: bool,
+    vacant: bool,
+    unread: bool,
+    needs_attention: bool,
+    busy: bool,
 }
 
 struct Agent {
@@ -59,8 +128,6 @@ pub(crate) struct Chat {
     pub(crate) pane_focus: FocusHandle,
     mentions: mentions::Mentions,
     queue: queue::Queue,
-    effort: Option<String>,
-    effort_choices: Option<Vec<String>>,
     record: Record,
     default_model: Model,
     picker: Option<Entity<ModelPicker>>,
@@ -70,6 +137,8 @@ pub(crate) struct Chat {
     archive: Option<Archive>,
     last_save: Instant,
     dirty: bool,
+    /// A turn ended while this chat was off screen.
+    unread: bool,
     save_error: bool,
     executable: Option<PathBuf>,
     agent: Option<Agent>,
@@ -81,26 +150,17 @@ pub(crate) struct Chat {
     reply_to: Option<RequestId>,
     live: Entity<Live>,
     needs_sync: bool,
-    draft: Entity<TextareaState>,
+    /// Built when the chat is first shown. Most saved threads never are.
+    draft: Option<Entity<TextareaState>>,
+    draft_save: Option<Task<()>>,
     rename: Option<Entity<InputState>>,
 }
 
 impl Chat {
     #[cfg(test)]
-    pub fn new(
-        record: Record,
-        archive: Option<Archive>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        Self::with_default(
-            record,
-            archive,
-            Model::default(),
-            cx.new(|_| Default::default()),
-            window,
-            cx,
-        )
+    pub fn new(record: Record, archive: Option<Archive>, cx: &mut Context<Self>) -> Self {
+        let environment = cx.new(|_| Default::default());
+        Self::with_default(record, archive, Model::default(), environment, cx)
     }
 
     pub fn with_default(
@@ -108,29 +168,12 @@ impl Chat {
         archive: Option<Archive>,
         default_model: Model,
         environment: Entity<crate::environment::Environment>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let draft = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(2, 5)
-                .submit_on_enter(true)
-                .placeholder(PLACEHOLDER)
-        });
-        cx.subscribe_in(&draft, window, |this, _, event: &InputEvent, window, cx| {
-            if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
-                this.submit(window, cx);
-            } else if matches!(event, InputEvent::Change) {
-                this.draft_changed(cx);
-            }
-        })
-        .detach();
         Self {
             pane_focus: cx.focus_handle(),
             mentions: Default::default(),
             queue: Default::default(),
-            effort: None,
-            effort_choices: None,
             checkout: Checkout::new(&record),
             tools: Tools::default(),
             environment,
@@ -140,6 +183,7 @@ impl Chat {
             archive,
             last_save: Instant::now(),
             dirty: false,
+            unread: false,
             save_error: false,
             executable: None,
             agent: None,
@@ -150,8 +194,56 @@ impl Chat {
             reply_to: None,
             live: cx.new(Live::new),
             needs_sync: true,
-            draft,
+            draft: None,
+            draft_save: None,
             rename: None,
+        }
+    }
+
+    fn draft(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<TextareaState> {
+        if let Some(draft) = &self.draft {
+            return draft.clone();
+        }
+        let draft = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 5)
+                .submit_on_enter(true)
+                .placeholder(self.placeholder())
+                .default_value(self.record.draft.clone())
+        });
+        let end = self.record.draft.len();
+        draft.update(cx, |draft, cx| draft.set_selected_range(end..end, cx));
+        cx.subscribe_in(&draft, window, |this, _, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+                this.submit(window, cx);
+            } else if matches!(event, InputEvent::Change) {
+                this.draft_changed(cx);
+            }
+        })
+        .detach();
+        cx.observe_global::<Catalog>(|chat, cx| {
+            chat.live.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        })
+        .detach();
+        self.draft = Some(draft.clone());
+        self.checkout.find_repository(&self.record);
+        draft
+    }
+
+    /// Blank until the composer is built. Only a new thread has text before
+    /// that, and a new thread has no requests or queue.
+    fn draft_value(&self, cx: &App) -> SharedString {
+        let draft = self.draft.as_ref();
+        draft
+            .map(|draft| draft.read(cx).value())
+            .unwrap_or_default()
+    }
+
+    fn placeholder(&self) -> &'static str {
+        match self.request_id() {
+            Some(_) => "Or say what to do instead…",
+            None => PLACEHOLDER,
         }
     }
 
@@ -163,8 +255,8 @@ impl Chat {
         self.record.pinned
     }
 
-    fn toggle_pin(&mut self, cx: &mut Context<Self>) {
-        if !self.archived() && self.checkout.preparing.is_none() {
+    pub fn toggle_pin(&mut self, cx: &mut Context<Self>) {
+        if self.open() && self.checkout.preparing.is_none() {
             self.record.pinned = !self.record.pinned;
             self.save(cx);
             cx.emit(Changed);
@@ -172,27 +264,57 @@ impl Chat {
         }
     }
 
+    pub fn unread(&self) -> bool {
+        self.unread
+    }
+
+    pub fn mark_read(&mut self, cx: &mut Context<Self>) {
+        if self.unread {
+            self.unread = false;
+            cx.notify();
+        }
+    }
+
     pub fn title(&self) -> &str {
         &self.record.title
+    }
+    pub fn heading(&self) -> String {
+        self.record.heading()
     }
     pub fn archived(&self) -> bool {
         self.record.archived
     }
-    pub fn blank(&self, cx: &App) -> bool {
-        self.record.worktree.is_none()
-            && self.effort.is_none()
-            && self.tools.is_empty()
-            && !self.pinned()
-            && self.record.model.is_none()
-            && self.picker.is_none()
-            && matches!(self.checkout.page, Page::Chat)
-            && self.record.session.turns().is_empty()
-            && self.rename.is_none()
-            && self.record.title == "New thread"
-            && self.draft.read(cx).value().is_empty()
-            && !self.busy()
-            && !self.archived()
+    pub fn settled(&self) -> bool {
+        self.record.settled && !self.archived()
     }
+    /// Neither settled nor archived.
+    pub fn open(&self) -> bool {
+        !self.settled() && !self.archived()
+    }
+    /// Unsent text puts a new thread at the top of the sidebar.
+    pub fn drafted(&self) -> bool {
+        self.record.drafted() && self.open() && !self.busy()
+    }
+
+    /// An empty new thread. The sidebar leaves it out, and opening another
+    /// thread drops it.
+    pub fn vacant(&self) -> bool {
+        self.record.vacant() && !self.tools.in_use() && !self.busy()
+    }
+
+    /// An empty new thread that shows its composer, ready for a prompt.
+    pub fn can_reuse(&self) -> bool {
+        self.vacant()
+            && self.picker.is_none()
+            && self.rename.is_none()
+            && matches!(self.checkout.page, Page::Chat)
+    }
+
+    /// The user has not chosen anything here yet.
+    pub fn untouched(&self) -> bool {
+        self.can_reuse() && self.record.model.is_none() && self.record.effort.is_none()
+    }
+
     pub fn needs_attention(&self) -> bool {
         !self.archived()
             && !self.stopping
@@ -212,31 +334,48 @@ impl Chat {
             )
     }
 
-    pub fn badge(&self) -> (&'static str, u32) {
+    /// Everything the sidebar shows of this chat.
+    pub fn summary(&self) -> Summary {
+        Summary {
+            title: self.heading(),
+            branch: self.branch_name().map(str::to_owned),
+            state: self.state(),
+            pinned: self.pinned(),
+            archived: self.archived(),
+            settled: self.settled(),
+            vacant: self.vacant(),
+            unread: self.unread,
+            needs_attention: self.needs_attention(),
+            busy: self.busy(),
+        }
+    }
+
+    pub fn state(&self) -> State {
         if let Some(pending) = &self.checkout.preparing {
-            return (pending.label(), 0xc8bafb);
+            return State::Preparing(pending.label());
         }
         if self.stopping {
-            return ("Stopping", 0xf4c779);
+            return State::Stopping;
         }
         if self.pending.is_some() {
-            return ("Running", 0x9ed6ff);
+            return State::Running;
         }
         match self.record.session.status() {
-            Status::WaitingOnUser => ("Waiting", 0xffcc81),
-            Status::Working => ("Running", 0x9ed6ff),
-            Status::Interrupting => ("Stopping", 0xf4c779),
-            _ if self.error.is_some() || self.save_error => ("Error", 0xffaca9),
+            Status::WaitingOnUser => State::Waiting,
+            Status::Working => State::Running,
+            Status::Interrupting => State::Stopping,
+            _ if self.error.is_some() || self.save_error => State::Error,
             _ => match self.record.session.turns().last().map(|turn| &turn.state) {
-                Some(TurnState::Finished(Outcome::Completed)) => ("Done", 0xa9e3c1),
-                Some(TurnState::Finished(Outcome::Failed { .. })) => ("Failed", 0xffaca9),
-                Some(_) => ("Stopped", 0xc7c3d1),
-                None => ("Draft", 0xcecad9),
+                Some(TurnState::Finished(Outcome::Completed)) => State::Done,
+                Some(TurnState::Finished(Outcome::Failed { .. })) => State::Failed,
+                Some(_) => State::Stopped,
+                None if self.record.drafted() => State::Draft,
+                None => State::New,
             },
         }
     }
 
-    pub fn draft_focus(&self, cx: &App) -> FocusHandle {
+    pub fn draft_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) -> FocusHandle {
         if let Some(picker) = &self.picker {
             picker.read(cx).focus_handle(cx)
         } else if let Page::Loading(focus) = &self.checkout.page {
@@ -250,13 +389,13 @@ impl Chat {
         } else if let Some(handle) = self.tool_focus(cx) {
             handle
         } else {
-            self.draft.focus_handle(cx)
+            self.draft(window, cx).focus_handle(cx)
         }
     }
 
-    fn focus(&self, window: &mut Window, cx: &mut App) {
+    fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.archived() || self.rename.is_some() {
-            self.draft_focus(cx).focus(window, cx);
+            self.draft_focus(window, cx).focus(window, cx);
         }
     }
 
@@ -289,6 +428,27 @@ impl Chat {
         }
     }
 
+    /// Copies the composer into the record until the first prompt is sent. The
+    /// file follows once typing pauses, or when the chat shuts down.
+    fn keep_draft(&mut self, cx: &mut Context<Self>) {
+        let Some(draft) = self.draft.as_ref().filter(|_| self.record.unsent()) else {
+            return;
+        };
+        self.record.draft = draft.read(cx).value().to_string();
+        if self.record.drafted() {
+            self.record.settled = false;
+        }
+        self.dirty = true;
+        self.draft_save = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let _ = this.update(cx, |chat, cx| {
+                if chat.dirty {
+                    chat.save(cx);
+                }
+            });
+        }));
+    }
+
     fn save(&mut self, cx: &mut Context<Self>) {
         self.last_save = Instant::now();
         self.dirty = false;
@@ -307,16 +467,17 @@ impl Chat {
         .detach();
     }
 
-    fn submission(&self, text: String) -> Submission {
+    fn submission(&self, text: String, cx: &App) -> Submission {
         Submission {
             text,
-            model: self.model().clone(),
-            effort: self.effort.clone(),
+            model: self.model(cx),
+            chosen: self.record.effort.clone(),
+            effort: self.level(cx),
         }
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.draft.read(cx).value();
+        let text = self.draft(window, cx).read(cx).value();
         if self.can_queue()
             && !self.archived()
             && self.picker.is_none()
@@ -336,24 +497,23 @@ impl Chat {
             return;
         }
         self.error = None;
-        if let Err(error) = self.model().validate() {
+        let model = self.model(cx);
+        if let Err(error) = model.validate() {
             self.error = Some(error);
             cx.notify();
             return;
         }
-        if self.executable.is_none() && self.model().provider.program().is_none() {
+        if self.executable.is_none() && model.provider.program().is_none() {
             self.missing_provider(cx);
             return;
         }
-        if self.record.session.turns().is_empty() {
-            self.record
-                .model
-                .get_or_insert_with(|| self.default_model.clone());
+        // The model on the button must not move under a prompt that is already on its way.
+        if self.record.session.turns().is_empty() || self.choice().id.is_none() {
+            self.record.model = Some(model);
         }
-        self.effort_choices = None;
         self.mentions = Default::default();
         self.in_workspace(
-            Intent::Prompt(self.submission(text.to_string())),
+            Intent::Prompt(self.submission(text.to_string(), cx)),
             window,
             cx,
         );
@@ -366,7 +526,7 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !submission.matches(self) {
+        if !submission.matches(self, cx) {
             self.pause_queue();
             self.error = Some(
                 "Model or effort changed during checkout. Review the message before sending."
@@ -379,6 +539,7 @@ impl Chat {
             text,
             model,
             effort,
+            chosen: _,
         } = submission;
         if self
             .agent
@@ -499,20 +660,22 @@ impl Chat {
             );
         }
         if let Event::Sent(Command::Prompt(text)) = &event
-            && self.record.session.turns().is_empty()
-            && self.title() == "New thread"
+            && self.record.unsent()
         {
-            self.record.title = text
-                .split_whitespace()
-                .take(12)
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(64)
-                .collect();
+            if self.record.untitled() {
+                self.record.name_after(text);
+            }
+            self.record.draft.clear();
+        }
+        if matches!(
+            event,
+            Event::Sent(Command::Prompt(_)) | Event::TurnFinished { .. }
+        ) {
+            self.record.touch();
         }
         self.record.session.apply(event);
-        self.dirty = !self.record.session.turns().is_empty();
+        // An unsent draft may still be waiting for its save.
+        self.dirty |= !self.record.unsent();
     }
 
     fn receive(
@@ -521,26 +684,38 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let before = self.badge();
-        let model = self.active_model().clone();
+        let before = self.state();
+        let active = self.agent_active();
+        let model = self.active_choice().clone();
         let old_request = self.request_id();
         let mut checkpoint = false;
         let mut completed = false;
+        let mut other = false;
+        let mut streamed = None;
+        // A frame is on its way already, or this chat isn't on screen.
+        let waiting = self.needs_sync && !self.record.session.turns().is_empty();
         for update in updates {
             let event = match update {
                 Update::Error(error) => {
                     self.error = Some(error);
+                    other = true;
                     continue;
                 }
                 Update::Event(event) => event,
             };
             match &event {
+                Event::BlockDelta { block, .. } if streamed.is_none_or(|b| b == *block) => {
+                    streamed = Some(*block)
+                }
+                _ => other = true,
+            }
+            match &event {
                 Event::Sent(Command::Prompt(text)) => {
                     if !self.acknowledge_queued(text)
-                        && self.draft.read(cx).value().as_ref() == text
+                        && let Some(draft) = &self.draft
+                        && draft.read(cx).value().as_ref() == text
                     {
-                        self.draft
-                            .update(cx, |draft, cx| draft.set_value("", window, cx));
+                        draft.update(cx, |draft, cx| draft.set_value("", window, cx));
                     }
                     self.pending = None;
                     checkpoint = true;
@@ -548,9 +723,10 @@ impl Chat {
                 Event::Sent(Command::Answer {
                     decision: Decision::Deny { message },
                     ..
-                }) if *message == requests::denial(&self.draft.read(cx).value()) => {
-                    self.draft
-                        .update(cx, |draft, cx| draft.set_value("", window, cx));
+                }) if *message == requests::denial(&self.draft_value(cx)) => {
+                    if let Some(draft) = &self.draft {
+                        draft.update(cx, |draft, cx| draft.set_value("", window, cx));
+                    }
                 }
                 Event::TurnStarted { .. } | Event::RequestOpened { .. } => checkpoint = true,
                 Event::TurnFinished { outcome } => {
@@ -584,28 +760,40 @@ impl Chat {
         }
         if old_request != self.request_id() {
             self.choices.clear();
-            let hint = match self.request_id() {
-                Some(_) => "Or say what to do instead…",
-                None => PLACEHOLDER,
-            };
-            self.draft
-                .update(cx, |draft, cx| draft.set_placeholder(hint, window, cx));
+            let hint = self.placeholder();
+            if let Some(draft) = &self.draft {
+                draft.update(cx, |draft, cx| draft.set_placeholder(hint, window, cx));
+            }
         }
         self.track_reply(cx);
-        self.needs_sync = true;
         if self.dirty && (checkpoint || self.last_save.elapsed() >= Duration::from_secs(2)) {
             self.save(cx)
         }
         if completed {
             self.advance(window, cx);
         }
-        if before != self.badge() || checkpoint {
-            cx.emit(Changed);
+        if active && !self.agent_active() {
+            self.unread = true;
         }
+        if before != self.state() || checkpoint {
+            cx.emit(Changed);
+            other = true;
+        }
+        // Streamed text changes one row, and that row draws itself.
+        if !other
+            && let Some(block) = streamed
+            && (waiting
+                || self
+                    .live
+                    .update(cx, |live, cx| live.stream(&self.record.session, block, cx)))
+        {
+            return;
+        }
+        self.needs_sync = true;
         cx.notify();
     }
 
-    fn start_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn start_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let input =
             cx.new(|cx| InputState::new(window, cx).default_value(self.record.title.clone()));
         cx.subscribe_in(&input, window, |this, _, event: &InputEvent, w, cx| {
@@ -635,7 +823,7 @@ impl Chat {
         cx.notify();
     }
 
-    fn toggle_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn toggle_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy() {
             return;
         }
@@ -643,10 +831,62 @@ impl Chat {
         self.tools = Tools::default();
         self.queue.paused = true;
         self.record.archived = !self.record.archived;
+        if !self.archived() {
+            self.record.touch();
+        }
         self.save(cx);
         self.focus(window, cx);
         cx.emit(Changed);
         cx.notify();
+    }
+
+    pub fn can_settle(&self) -> bool {
+        !self.record.unsent() && !self.archived() && !self.busy()
+    }
+
+    pub fn toggle_settled(&mut self, cx: &mut Context<Self>) {
+        if !self.can_settle() {
+            return;
+        }
+        if self.settled() {
+            self.record.touch();
+        } else {
+            self.settle();
+        }
+        self.save(cx);
+        cx.emit(Changed);
+        if self.settled() {
+            cx.emit(Settled);
+        }
+        cx.notify();
+    }
+
+    /// Settles a chat that nobody has used for a week, or a new one that has
+    /// a worktree and no text. This skips the save, because the next launch
+    /// reaches the same answer.
+    pub fn settle_if_idle(&mut self, now_ms: u64, cx: &mut Context<Self>) {
+        let composing = self
+            .draft
+            .as_ref()
+            .is_some_and(|draft| !draft.read(cx).value().trim().is_empty());
+        if self.open()
+            && (self.record.bare() || self.record.idle(now_ms))
+            && !self.busy()
+            && !self.unread
+            && !composing
+            && self.queue.is_empty()
+            && !self.tools.in_use()
+        {
+            self.settle();
+            cx.notify();
+        }
+    }
+
+    fn settle(&mut self) {
+        // The next prompt starts a new process and resumes the same session.
+        self.agent = None;
+        self.unread = false;
+        self.record.settled = true;
     }
 }
 

@@ -147,22 +147,30 @@ impl Run {
 // Test keystrokes add a newline on Enter that macOS does not, so drafts are
 // compared without surrounding whitespace.
 fn draft(chat: &Entity<Chat>, w: &mut VisualTestContext) -> String {
-    chat.read_with(w, |c, cx| c.draft.read(cx).value().trim().to_owned())
+    chat.read_with(w, |c, cx| c.draft_value(cx).trim().to_owned())
 }
 
 fn placeholder(chat: &Entity<Chat>, w: &mut VisualTestContext) -> String {
     chat.read_with(w, |c, cx| {
-        c.draft.read(cx).presentation().placeholder().to_string()
+        c.draft
+            .as_ref()
+            .unwrap()
+            .read(cx)
+            .presentation()
+            .placeholder()
+            .to_string()
     })
 }
 
 #[gpui::test]
 fn typing_over_a_request_declines_it_with_that_text(cx: &mut TestAppContext) {
     for (fixture, button) in [
-        (PERMISSION, false),
-        (PERMISSION, true),
-        (QUESTION, false),
-        (QUESTION, true),
+        (PERMISSION, None),
+        (PERMISSION, Some("deny")),
+        (PERMISSION, Some("reply")),
+        (QUESTION, None),
+        (QUESTION, Some("deny")),
+        (QUESTION, Some("reply")),
     ] {
         let (run, chat, w) = Run::start(cx, Model::default(), |dir| {
             claude_agent(dir, fixture, false)
@@ -176,9 +184,9 @@ fn typing_over_a_request_declines_it_with_that_text(cx: &mut TestAppContext) {
         w.simulate_keystrokes("shift-enter");
         w.simulate_input("instead");
         assert!(w.debug_bounds("deny").unwrap().size.width > label);
-        assert!(w.debug_bounds("queue").is_none());
-        if button {
-            click(w, "deny");
+        assert!(w.debug_bounds("queue").is_none() && w.debug_bounds("stop").is_some());
+        if let Some(button) = button {
+            click(w, button);
             w.simulate_keystrokes("enter");
         } else {
             w.simulate_keystrokes("enter enter");
@@ -214,7 +222,7 @@ fn a_followup_begun_elsewhere_never_answers_the_request(cx: &mut TestAppContext)
     click(w, "queue");
     assert!(w.debug_bounds("queue-bar").is_some());
     assert_eq!(draft(&chat, w), "");
-    assert_eq!(chat.read_with(w, |c, _| c.badge().0), "Waiting");
+    assert_eq!(chat.read_with(w, |c, _| c.state().label()), "Waiting");
     assert_eq!(run.lines().len(), 1);
     w.simulate_input("Use hello.md");
     w.simulate_keystrokes("enter");
@@ -273,12 +281,12 @@ fn a_reply_to_a_withdrawn_request_survives_without_answering_the_next(cx: &mut T
     }
     w.simulate_keystrokes("enter");
     wait(&chat, w, |c| {
-        c.badge().0 == "Waiting" && c.request_id().as_ref() != Some(&first)
+        c.state().label() == "Waiting" && c.request_id().as_ref() != Some(&first)
     });
     assert_eq!(run.lines().len(), 1);
     assert_eq!(draft(&chat, w), "Use hello.md");
     w.simulate_keystrokes("enter");
-    assert_eq!(chat.read_with(w, |c, _| c.badge().0), "Waiting");
+    assert_eq!(chat.read_with(w, |c, _| c.state().label()), "Waiting");
     assert!(w.debug_bounds("queue-bar").is_some());
     click(w, "deny");
     run.pass("finish");
@@ -296,7 +304,7 @@ fn codex_declines_and_takes_the_text_as_the_next_prompt(cx: &mut TestAppContext)
     };
     let (run, chat, w) = Run::start(cx, model, |dir| {
         let thread = serde_json::json!({"id": 1, "result": {
-            "model": "local-model", "modelProvider": "openai", "thread": {"id": "thread"}, "cwd": dir,
+            "model": "gpt-6.2-sol", "modelProvider": "openai", "thread": {"id": "thread"}, "cwd": dir,
             "sandbox": {"type": "workspaceWrite"}, "approvalPolicy": "on-request", "approvalsReviewer": "user",
         }});
         let script = r#"recv

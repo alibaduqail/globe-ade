@@ -20,7 +20,7 @@ impl Chat {
     /// `InputState::set_value` emits no change event, so every caller that
     /// clears the draft with it must also call this.
     pub(super) fn track_reply(&mut self, cx: &App) {
-        if self.draft.read(cx).value().trim().is_empty() {
+        if self.draft_value(cx).trim().is_empty() {
             self.reply_to = self.request_id();
         }
     }
@@ -31,15 +31,24 @@ impl Chat {
             self.reply_to.as_ref() == Some(id)
                 && self.pending.is_none()
                 && self.can_queue()
-                && !self.draft.read(cx).value().trim().is_empty()
+                && !self.draft_value(cx).trim().is_empty()
         })
     }
 
     /// Codex's decline has no field for a reason.
     fn decline_carries_reply(&self) -> bool {
-        match self.active_model().provider {
+        match self.active_provider() {
             Provider::Claude => true,
             Provider::Codex => false,
+        }
+    }
+
+    /// What sending a reply to the open request does.
+    pub(super) fn decline_name(&self) -> &'static str {
+        if self.decline_carries_reply() {
+            "Deny and send"
+        } else {
+            "Deny and queue"
         }
     }
 
@@ -60,7 +69,7 @@ impl Chat {
             let mut message = denial("");
             if self.replying_to(cx).is_some() {
                 if self.decline_carries_reply() {
-                    message = denial(&self.draft.read(cx).value());
+                    message = denial(&self.draft_value(cx));
                 } else {
                     self.enqueue(window, cx);
                 }
@@ -126,7 +135,7 @@ impl Chat {
                 content = content
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(format!(
                         "Allow {} to use {tool}?",
-                        self.active_model().provider.name()
+                        self.active_provider().name()
                     )))
                     .when_some(description.clone(), |s, d| s.child(d))
                     .child(
@@ -204,9 +213,8 @@ impl Chat {
             }
         };
         let deny = match self.replying_to(cx) {
-            Some(_) if self.decline_carries_reply() => "Deny and send  ↵",
-            Some(_) => "Deny and queue  ↵",
-            None => "Deny",
+            Some(_) => format!("{}  ↵", self.decline_name()),
+            None => "Deny".into(),
         };
         let yes = request.id.clone();
         let no = yes.clone();

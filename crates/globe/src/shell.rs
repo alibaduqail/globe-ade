@@ -4,17 +4,19 @@
 use crate::{
     archive::Worker,
     chat::Chat,
-    example,
     graph::Graph,
     history::Record,
     icon::Icon,
-    models::Model,
+    models::{Catalog, Model},
+    motion::reduce_motion,
     spaces::{Intent, Project, Settings, Swipe},
-    theme::{self, Theme},
-    transcript::{PromptChanged, Transcript, reduce_motion},
+    theme::{self, Accent, Theme},
 };
 use gpui::{prelude::*, *};
+use pane::{Pane, reusable};
 use settings::Panel;
+pub(crate) use sidebar::SpaceTip;
+pub(crate) use startup::Startup;
 use std::{path::PathBuf, sync::Arc, time::Instant};
 use subscriptions::Subscriptions;
 
@@ -28,6 +30,7 @@ actions!(
         ToggleSidebar,
         ToggleTerminal,
         NewThread,
+        SettleThread,
         PreviousSpace,
         NextSpace,
         EditSpace,
@@ -43,6 +46,7 @@ pub(crate) fn register_menu(cx: &mut App) {
         KeyBinding::new("cmd-shift-i", ImportProjects, None),
         KeyBinding::new("cmd-s", ToggleSidebar, None),
         KeyBinding::new("cmd-n", NewThread, None),
+        KeyBinding::new("cmd-shift-s", SettleThread, None),
         KeyBinding::new("ctrl-tab", NextSpace, None),
         KeyBinding::new("ctrl-shift-tab", PreviousSpace, None),
         KeyBinding::new("cmd-shift-,", EditSpace, None),
@@ -55,6 +59,7 @@ pub(crate) fn register_menu(cx: &mut App) {
         KeyBinding::new("ctrl-shift-i", ImportProjects, None),
         KeyBinding::new("ctrl-s", ToggleSidebar, None),
         KeyBinding::new("ctrl-n", NewThread, None),
+        KeyBinding::new("ctrl-shift-s", SettleThread, None),
         KeyBinding::new("ctrl-shift-,", EditSpace, None),
         KeyBinding::new("ctrl-q", Quit, None),
     ]);
@@ -62,6 +67,7 @@ pub(crate) fn register_menu(cx: &mut App) {
     cx.set_menus([Menu::new("globe").items([
         MenuItem::action("Command bar…", OpenCommands),
         MenuItem::action("New thread", NewThread),
+        MenuItem::action("Settle or reopen thread", SettleThread),
         MenuItem::action("Toggle terminal", ToggleTerminal),
         MenuItem::action("Import projects…", ImportProjects),
         MenuItem::action("Welcome to Globe…", ShowWelcome),
@@ -75,9 +81,12 @@ pub(crate) fn register_menu(cx: &mut App) {
     ])]);
 }
 
+#[cfg(target_os = "linux")]
+const PRIMARY_KEY: &str = "Ctrl+";
+#[cfg(not(target_os = "linux"))]
+const PRIMARY_KEY: &str = "⌘";
 const SIDEBAR_TOP: Pixels = px(44.);
 const CARD_INSET: Pixels = px(8.);
-const EXAMPLE: &str = "Event name migration";
 
 fn fit_sidebar(width: Pixels, viewport: Pixels) -> Pixels {
     let room = viewport - CARD_INSET - px(448.);
@@ -86,7 +95,6 @@ fn fit_sidebar(width: Pixels, viewport: Pixels) -> Pixels {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
-    Example,
     Graph,
     Chat,
 }
@@ -95,13 +103,13 @@ struct Space {
     project: Project,
     environment: Entity<crate::environment::Environment>,
     graph: Entity<Graph>,
-    example: Entity<Transcript>,
     page: Page,
-    previous: Page,
     threads: Vec<Entity<Chat>>,
     pane_scroll: ScrollHandle,
+    column: Entity<Pane>,
     selected: usize,
     restore_latest: bool,
+    show_settled: bool,
     show_archived: bool,
 }
 
@@ -136,11 +144,16 @@ struct SlideFrame {
 pub struct Shell {
     spaces: Vec<Space>,
     active: usize,
-    switcher_start: usize,
+    switcher: Entity<Pane>,
     icon: Icon,
     sidebar_width: Pixels,
     sidebar_collapsed: bool,
     sidebar_drag_offset: Option<Pixels>,
+    peek: Option<peek::Peek>,
+    finder: Option<finder::Finder>,
+    thread_menu: Option<thread_menu::ThreadMenu>,
+    /// The thread the user is dragging. It outlives the drag.
+    lifted: Option<EntityId>,
     preferences: Option<PathBuf>,
     worker: Option<Worker>,
     watcher: Option<(PathBuf, Task<()>)>,
@@ -162,47 +175,40 @@ pub struct Shell {
 }
 
 impl Shell {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    #[cfg(test)]
+    pub fn open(preferences: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new(Startup::begin(preferences), window, cx)
+    }
+
+    pub fn new(startup: Startup, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let test = cx.background_executor().is_test();
-        let preferences = if test { None } else { Settings::path() };
-        let first_run = preferences.as_ref().is_some_and(|path| !path.exists());
-        let mut settings = preferences
-            .as_deref()
-            .and_then(|path| Settings::load(path).ok())
-            .unwrap_or_default();
+        let Startup {
+            preferences,
+            first_run,
+            settings,
+            worker,
+            threads,
+        } = startup;
         if !test {
-            settings.icon.apply();
-        }
-        if settings.projects.is_empty() {
-            let root = std::env::current_dir()
-                .ok()
-                .filter(|p| p.parent().is_some() && Some(p) != dirs::home_dir().as_ref())
-                .or_else(|| {
-                    let scratch = preferences.as_ref()?.parent()?.join("Workspace");
-                    std::fs::create_dir_all(&scratch).ok()?;
-                    Some(scratch)
-                })
-                .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
-            settings.projects.push(Project {
-                root: root.canonicalize().unwrap_or(root),
-                theme: Theme::for_space(0),
-                profile: Default::default(),
-                last_thread: None,
-                groups: Default::default(),
+            // Decoding the artwork for the Dock takes longer than building the
+            // shell. The second callback runs once the first frame is on screen.
+            cx.on_next_frame(window, |_, window, cx| {
+                cx.on_next_frame(window, |this, _, _| this.icon.apply());
             });
         }
         let mut this = Self {
             spaces: Vec::new(),
             active: settings.active,
-            switcher_start: 0,
+            switcher: Self::pane(Self::switcher, cx),
             icon: settings.icon,
             sidebar_width: settings.sidebar_width,
             sidebar_collapsed: settings.sidebar_collapsed,
             sidebar_drag_offset: None,
-            worker: preferences
-                .as_ref()
-                .and_then(|p| p.parent())
-                .map(|root| Worker::start(root.to_owned())),
+            peek: None,
+            finder: None,
+            thread_menu: None,
+            lifted: None,
+            worker,
             preferences,
             watcher: None,
             grain: theme::dither(),
@@ -224,6 +230,13 @@ impl Shell {
         for project in settings.projects {
             this.insert(project, window, cx);
         }
+        for (index, reply) in threads {
+            this.receive_threads(index, reply, window, cx);
+        }
+        // Opening a folder below saves the spaces, which clears the message.
+        let load_error = this.error;
+        Self::settle_idle_threads(cx);
+        cx.observe_global::<Catalog>(|_, cx| cx.notify()).detach();
         cx.on_release(Self::shutdown).detach();
         cx.on_app_quit(|this, cx| {
             this.shutdown(cx);
@@ -241,7 +254,16 @@ impl Shell {
             this.activate(window, cx);
             this.open_folders(paths, window, cx);
         }
+        this.error = this.error.or(load_error);
         this
+    }
+
+    fn pane(
+        draw: fn(&mut Self, EntityId, &mut Window, &mut Context<Self>) -> AnyElement,
+        cx: &mut Context<Self>,
+    ) -> Entity<Pane> {
+        let shell = cx.entity();
+        cx.new(|cx| Pane::new(&shell, draw, cx))
     }
 
     fn shutdown(&mut self, cx: &mut App) {
@@ -254,9 +276,6 @@ impl Shell {
     }
 
     fn insert(&mut self, project: Project, window: &mut Window, cx: &mut Context<Self>) {
-        let example = cx.new(|cx| Transcript::new(example::conversation(), cx));
-        cx.subscribe(&example, |_, _, _: &PromptChanged, cx| cx.notify())
-            .detach();
         let environment = cx.new(|_| project.profile.environment.clone());
         cx.observe(&environment, |shell, settings, cx| {
             if let Some(space) = shell.spaces.iter_mut().find(|s| s.environment == settings) {
@@ -278,16 +297,15 @@ impl Shell {
             project,
             environment,
             graph,
-            example,
             page: Page::Chat,
-            previous: Page::Chat,
             threads: vec![chat],
             pane_scroll: ScrollHandle::new(),
+            column: Self::pane(Self::space_column, cx),
             selected: 0,
             restore_latest: true,
+            show_settled: false,
             show_archived: false,
         });
-        self.load_threads(self.spaces.len() - 1, window, cx);
     }
 
     fn set_default(&mut self, model: Model, cx: &mut Context<Self>) {
@@ -333,9 +351,11 @@ impl Shell {
         self.focus_page(window, cx);
     }
 
-    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+    fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_finder(window, cx);
         self.sidebar_collapsed = !self.sidebar_collapsed;
         self.sidebar_drag_offset = None;
+        self.peek = None;
         self.swipe = Swipe::default();
         self.slide = None;
         self.save();
@@ -351,7 +371,10 @@ impl Shell {
             return;
         }
         self.profile = None;
+        self.finder = None;
         let from = self.active;
+        self.touch_space(from);
+        self.touch_space(index);
         self.spaces[from].graph.update(cx, |g, _| g.stop());
         self.active = index;
         self.activate(window, cx);
@@ -406,10 +429,12 @@ impl Shell {
                         theme: Theme::for_space(i),
                         last_thread: None,
                         groups: Default::default(),
+                        used_ms: 0,
                     },
                     window,
                     cx,
                 );
+                self.load_threads(i, window, cx);
                 i
             };
         }
@@ -478,11 +503,13 @@ impl Shell {
             cx.stop_propagation();
             return;
         }
+        let over_peek = self.over_peek(e.position.x, window);
         let space = &self.spaces[self.active];
         if self.spaces.len() < 2 && space.page != Page::Graph {
             return;
         }
         if space.page == Page::Chat
+            && !over_peek
             && space.panes(cx).len() > 1
             && space.pane_scroll.max_offset().x > px(0.)
             && space.pane_scroll.bounds().contains(&e.position)
@@ -490,7 +517,8 @@ impl Shell {
             return;
         }
         let now = cx.background_executor().now();
-        let over_globe = space.page == Page::Graph && space.graph.read(cx).contains(e.position);
+        let over_globe =
+            space.page == Page::Graph && !over_peek && space.graph.read(cx).contains(e.position);
         match self.swipe.feed(e, now, over_globe) {
             Intent::Rotate => space.graph.update(cx, |g, cx| g.scroll(e, now, cx)),
             Intent::Pass => return,
@@ -498,11 +526,7 @@ impl Shell {
                 if self.can_slide(cx) {
                     self.slide = None;
                     let direction = if dx < 0. { 1 } else { -1 };
-                    if let Some(index) = self
-                        .active
-                        .checked_add_signed(direction)
-                        .filter(|&i| i < self.spaces.len())
-                    {
+                    if let Some(index) = self.neighbor(direction, window, cx) {
                         self.slide = Some(Slide {
                             from: index,
                             direction: -(direction as f32),
@@ -520,11 +544,7 @@ impl Shell {
                     .filter(|s| s.direction == -(direction as f32))
                     .and_then(|s| s.offset_at(now))
                     .unwrap_or(0.);
-                if let Some(index) = self
-                    .active
-                    .checked_add_signed(direction)
-                    .filter(|&i| i < self.spaces.len())
-                {
+                if let Some(index) = self.neighbor(direction, window, cx) {
                     self.switch(index, window, cx);
                     if let Some(slide) = self.slide.as_mut() {
                         slide.offset += offset.clamp(-84., 84.);
@@ -537,24 +557,13 @@ impl Shell {
     }
 
     fn show(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.finder = None;
         let space = &mut self.spaces[self.active];
         self.swipe = Swipe::default();
-        if page == Page::Graph && space.page != Page::Graph {
-            space.previous = space.page;
-        }
         space.page = page;
-        space
-            .graph
-            .update(cx, |g, cx| g.toggle(page == Page::Graph, cx));
+        space.graph.update(cx, |g, _| g.stop());
         self.focus_page(window, cx);
         cx.notify();
-    }
-
-    fn jump(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.show(Page::Example, window, cx);
-        self.spaces[self.active]
-            .example
-            .update(cx, |view, cx| view.jump(index, window, cx));
     }
 
     fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
@@ -568,7 +577,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn content(&self, index: usize, cx: &mut Context<Self>) -> Div {
+    fn content(&self, index: usize, window: &Window, cx: &mut Context<Self>) -> Div {
         let space = &self.spaces[index];
         let card = div()
             .debug_selector(|| "card".into())
@@ -580,31 +589,8 @@ impl Shell {
             .shadow_lg()
             .overflow_hidden();
         if space.page == Page::Chat {
-            return card.child(self.thread_content(index, cx));
+            return card.child(self.thread_content(index, window, cx));
         }
-        let previous = space.previous;
-        let current = space.example.read(cx).current;
-        let total = space.example.read(cx).titles().len();
-        let control = || div().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-        let arrow = |name: &'static str, glyph: &'static str, target: Option<usize>| {
-            control()
-                .id(name)
-                .debug_selector(move || name.into())
-                .size(px(28.))
-                .rounded(px(7.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(17.))
-                .child(glyph)
-                .when_some(target, |s, i| {
-                    s.cursor_pointer()
-                        .hover(|s| s.bg(rgba(0xffffff14)))
-                        .on_click(cx.listener(move |this, _, window, cx| this.jump(i, window, cx)))
-                })
-                .when(target.is_none(), |s| s.opacity(0.3))
-        };
-        let expanded = space.page == Page::Graph;
         let header = div()
             .on_mouse_down(MouseButton::Left, |event, window, _| {
                 if event.click_count == 2 {
@@ -628,83 +614,52 @@ impl Shell {
                     .child(space.project.name()),
             )
             .child(div().text_color(rgb(0xaaa7b7)).child("   /   "))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(if expanded {
-                "Project graph"
-            } else {
-                EXAMPLE
-            }))
-            .child(div().flex_1());
-        if expanded {
-            return card
-                .child(
-                    header.child(
-                        control()
-                            .id("back")
-                            .debug_selector(|| "back".into())
-                            .cursor_pointer()
-                            .text_color(rgb(0xbab8cc))
-                            .hover(|s| s.text_color(white()))
-                            .child(if previous == Page::Chat {
-                                "Back to thread"
-                            } else {
-                                "View example"
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.show(previous, window, cx)
-                            })),
-                    ),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .pb(px(10.))
-                        .bg(rgb(0x17171e))
-                        .child(space.graph.clone()),
-                )
-                .child(
-                    div()
-                        .text_center()
-                        .pb(px(18.))
-                        .text_size(px(12.))
-                        .text_color(rgb(0xaba9b7))
-                        .bg(rgb(0x17171e))
-                        .child("Two-finger scroll to spin  ·  Click to stop  ·  Hover for a path"),
-                );
-        }
-        card.child(
-            header
-                .child(div().mr(px(9.)).text_color(rgb(0xaaa7b7)).child(format!(
-                    "{} / {}",
-                    current + 1,
-                    total
-                )))
-                .child(arrow("previous", "↑", current.checked_sub(1)))
-                .child(arrow(
-                    "next",
-                    "↓",
-                    (current + 1 < total).then_some(current + 1),
-                ))
-                .child(
-                    control()
-                        .id("close-example")
-                        .debug_selector(|| "close-example".into())
-                        .cursor_pointer()
-                        .size(px(28.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(7.))
-                        .hover(|s| s.bg(rgba(0xffffff12)))
-                        .text_color(rgb(0xbab8cc))
-                        .text_size(px(18.))
-                        .child("×")
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.show(Page::Chat, window, cx)),
-                        ),
-                ),
-        )
-        .child(space.example.clone())
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Project graph"),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("back")
+                    .debug_selector(|| "back".into())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .cursor_pointer()
+                    .text_color(rgb(0xbab8cc))
+                    .hover(|s| s.text_color(white()))
+                    .child("Back to thread")
+                    .on_click(cx.listener(|this, _, window, cx| this.show(Page::Chat, window, cx))),
+            );
+        card.child(header)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .pb(px(10.))
+                    .bg(rgb(0x17171e))
+                    .child(space.graph.clone()),
+            )
+            .child(
+                div()
+                    .text_center()
+                    .pb(px(18.))
+                    .text_size(px(12.))
+                    .text_color(rgb(0xaba9b7))
+                    .bg(rgb(0x17171e))
+                    .child("Two-finger scroll to spin  ·  Click to stop  ·  Hover for a path"),
+            )
+    }
+
+    /// The size of the open sidebar, also while the user drags its edge.
+    fn sidebar_size(&self, window: &Window) -> Size<Pixels> {
+        let viewport = window.viewport_size();
+        let requested = self
+            .sidebar_drag_offset
+            .map_or(self.sidebar_width, |offset| {
+                window.mouse_position().x - offset
+            });
+        size(fit_sidebar(requested, viewport.width), viewport.height)
     }
 
     fn space_sidebar(
@@ -712,7 +667,7 @@ impl Shell {
         index: usize,
         x: f32,
         sidebar: Size<Pixels>,
-        cx: &mut Context<Self>,
+        window: &Window,
     ) -> Stateful<Div> {
         div()
             .id(("space-panel", index))
@@ -721,7 +676,7 @@ impl Shell {
             .left(px(x))
             .size_full()
             .overflow_hidden()
-            .child(self.sidebar(index, sidebar, cx))
+            .child(self.sidebar(index, sidebar, window))
     }
 
     fn slide_frame(&mut self, width: Pixels, window: &mut Window, cx: &App) -> SlideFrame {
@@ -747,21 +702,16 @@ impl Shell {
         }
     }
 
-    fn sidebar_rail(
-        &mut self,
-        sidebar: Size<Pixels>,
-        frame: &SlideFrame,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    fn sidebar_rail(&self, sidebar: Size<Pixels>, frame: &SlideFrame, window: &Window) -> Div {
         let panels = div()
             .relative()
             .flex_1()
             .min_h_0()
             .overflow_hidden()
             .when_some(frame.other, |s, (index, x)| {
-                s.child(self.space_sidebar(index, x, sidebar, cx))
+                s.child(self.space_sidebar(index, x, sidebar, window))
             })
-            .child(self.space_sidebar(self.active, frame.active_x, sidebar, cx));
+            .child(self.space_sidebar(self.active, frame.active_x, sidebar, window));
         div()
             .h_full()
             .w(sidebar.width)
@@ -770,19 +720,24 @@ impl Shell {
             .flex_col()
             .pb(px(10.))
             .child(panels)
-            .child(self.switcher(sidebar.width, cx))
+            .child(
+                div()
+                    .h(px(42.))
+                    .flex_shrink_0()
+                    .child(reusable(&self.switcher, window)),
+            )
     }
 }
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Every way to change the space or its theme ends in a render, so the colour follows here.
+        let ink = self.spaces[self.active].project.theme.palette().ink;
+        if cx.global::<Accent>().0 != ink {
+            cx.set_global(Accent(ink));
+        }
         let viewport = window.viewport_size();
-        let requested = self
-            .sidebar_drag_offset
-            .map_or(self.sidebar_width, |offset| {
-                window.mouse_position().x - offset
-            });
-        let width = fit_sidebar(requested, viewport.width);
+        let width = self.sidebar_size(window).width;
         let collapsed = self.sidebar_collapsed && self.panel.is_none();
         let mut root = div()
             .on_mouse_down(MouseButton::Left, move |event, window, _| {
@@ -883,7 +838,7 @@ impl Render for Shell {
                     this.open_settings(w, cx);
                     this.select_panel(Panel::Import, w, cx);
                 }))
-                .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
+                .on_action(cx.listener(|this, _: &ToggleSidebar, w, cx| this.toggle_sidebar(w, cx)))
                 .on_action(cx.listener(|this, _: &ToggleTerminal, w, cx| {
                     let chat = this.focused_chat(w, cx);
                     if this.spaces[this.active].page != Page::Chat {
@@ -894,17 +849,10 @@ impl Render for Shell {
                     });
                 }))
                 .on_action(cx.listener(|this, _: &NewThread, w, cx| this.new_thread(w, cx)))
+                .on_action(cx.listener(|this, _: &SettleThread, w, cx| this.settle_current(w, cx)))
                 .on_action(cx.listener(|this, _: &EditSpace, w, cx| this.open_profile(w, cx)))
-                .on_action(cx.listener(|this, _: &NextSpace, w, cx| {
-                    this.switch((this.active + 1) % this.spaces.len(), w, cx)
-                }))
-                .on_action(cx.listener(|this, _: &PreviousSpace, w, cx| {
-                    this.switch(
-                        (this.active + this.spaces.len() - 1) % this.spaces.len(),
-                        w,
-                        cx,
-                    )
-                }))
+                .on_action(cx.listener(|this, _: &NextSpace, w, cx| this.cycle(true, w, cx)))
+                .on_action(cx.listener(|this, _: &PreviousSpace, w, cx| this.cycle(false, w, cx)))
                 .capture_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
                     if event.keystroke.key == "escape" && cx.stop_active_drag(w) {
                         this.focus_page(w, cx);
@@ -948,7 +896,7 @@ impl Render for Shell {
                     .size_full()
                     .flex()
                     .when(!collapsed, |s| {
-                        s.child(self.sidebar_rail(size(width, viewport.height), &frame, cx))
+                        s.child(self.sidebar_rail(size(width, viewport.height), &frame, window))
                     })
                     .child(
                         div()
@@ -959,27 +907,40 @@ impl Render for Shell {
                             .py(CARD_INSET)
                             .pr(CARD_INSET)
                             .when(collapsed, |s| s.pl(CARD_INSET).pt(SIDEBAR_TOP))
-                            .child(self.content(self.active, cx)),
+                            .child(self.content(self.active, window, cx)),
                     ),
             )
+            .when(collapsed, |s| {
+                s.child(self.peek_view(size(width, viewport.height), &frame, window, cx))
+            })
             .child(self.title_bar(width, frame.palette.ink, cx))
             .when(!collapsed && self.slide.is_none(), |s| {
                 s.child(self.sidebar_handle(width, cx))
             })
+            .children(self.thread_menu_view())
             .children(self.command_overlay(cx))
     }
 }
 
 mod commands;
 mod dial;
+mod finder;
 mod imports;
+mod pane;
+mod peek;
 mod profile;
 mod settings;
 mod sidebar;
+mod startup;
+mod status;
 mod subscriptions;
+mod switcher;
 mod thread_groups;
+mod thread_menu;
 mod threads;
 mod welcome;
 
+#[cfg(test)]
+mod perf;
 #[cfg(test)]
 mod tests;

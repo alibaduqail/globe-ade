@@ -22,7 +22,7 @@ fn split_keeps_both_drafts_and_closes_to_the_original_thread(cx: &mut TestAppCon
     cx.simulate_input("first draft");
     click(cx, "new-thread");
     cx.simulate_input("second draft");
-    click(cx, "split-thread-1");
+    drag(cx, "thread-1", "thread-0");
 
     let left = cx.debug_bounds("split-left").unwrap();
     let right = cx.debug_bounds("split-right").unwrap();
@@ -50,7 +50,7 @@ fn split_belongs_to_its_space_and_member_clicks_keep_the_group(cx: &mut TestAppC
     cx.simulate_input("first draft");
     click(cx, "new-thread");
     cx.simulate_input("second draft");
-    click(cx, "split-thread-1");
+    drag(cx, "thread-1", "thread-0");
     assert!(cx.debug_bounds("split-right").is_some());
 
     add_project(cx);
@@ -70,6 +70,7 @@ fn files_can_share_the_card_with_the_composer(cx: &mut TestAppContext) {
     cx.simulate_resize(size(px(1320.), px(840.)));
     cx.run_until_parked();
     let project = tempfile::tempdir().unwrap();
+    click(cx, "space-menu");
     click(cx, "open-folder");
     cx.simulate_path_prompt_response(|_| Some(vec![project.path().to_path_buf()]));
     cx.run_until_parked();
@@ -98,13 +99,13 @@ fn swapping_changes_which_draft_stays_after_closing(cx: &mut TestAppContext) {
     cx.simulate_input("first draft");
     click(cx, "new-thread");
     cx.simulate_input("second draft");
-    click(cx, "split-thread-1");
+    drag(cx, "thread-1", "thread-0");
     click(cx, "swap-panes");
     click(cx, "close-split");
     assert_draft(cx, "first draft");
 }
 
-fn drag(w: &mut VisualTestContext, from: &'static str, to: &'static str) {
+pub(super) fn drag(w: &mut VisualTestContext, from: &'static str, to: &'static str) {
     use gpui::MouseButton::Left;
     let start = w.debug_bounds(from).unwrap().center();
     let end = w.debug_bounds(to).unwrap().center();
@@ -175,6 +176,7 @@ fn restoring_a_group_resolves_persisted_ids_and_archiving_detaches_one_member(
     w.simulate_input("Original");
     click(w, "rename-save");
     click(w, "new-thread");
+    w.simulate_input("unsent");
     drag(w, "thread-0", "thread-1");
     click(w, "new-thread");
     assert!(w.debug_bounds("thread-pane-1").is_none());
@@ -185,6 +187,7 @@ fn restoring_a_group_resolves_persisted_ids_and_archiving_detaches_one_member(
         shell.update(cx, |s, cx| {
             s.remove(&Default::default(), window, cx);
             s.insert(saved, window, cx);
+            s.load_threads(1, window, cx);
             s.switch(1, window, cx);
             s.worker.as_mut().unwrap().finish();
         })
@@ -196,9 +199,9 @@ fn restoring_a_group_resolves_persisted_ids_and_archiving_detaches_one_member(
         let titles = space
             .panes(cx)
             .into_iter()
-            .map(|i| space.threads[i].read(cx).title().to_owned())
+            .map(|i| space.threads[i].read(cx).heading())
             .collect::<Vec<_>>();
-        assert_eq!(titles, ["Original", "New thread"]);
+        assert_eq!(titles, ["Original", "unsent"]);
     });
     click(w, "archive");
     assert!(w.debug_bounds("thread-group").is_none());
@@ -289,7 +292,7 @@ fn archiving_the_other_pane_keeps_shortcuts_working(cx: &mut TestAppContext) {
     w.simulate_input("first");
     click(w, "new-thread");
     w.simulate_input("second");
-    click(w, "split-thread-1");
+    drag(w, "thread-1", "thread-0");
     let left = w.debug_bounds("split-left").unwrap();
     w.simulate_click(left.center(), Modifiers::default());
     w.run_until_parked();

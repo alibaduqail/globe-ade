@@ -15,7 +15,7 @@ pub(super) struct Mentions {
 
 impl Chat {
     fn mention_token(&self, cx: &App) -> Option<(Range<usize>, String)> {
-        let input = self.draft.read(cx);
+        let input = self.draft.as_ref()?.read(cx);
         let value = input.value();
         let end = input.cursor();
         let before = value.get(..end)?;
@@ -32,6 +32,7 @@ impl Chat {
 
     pub(super) fn draft_changed(&mut self, cx: &mut Context<Self>) {
         self.track_reply(cx);
+        self.keep_draft(cx);
         let visible = self.mention_token(cx).is_some();
         let menu = &mut self.mentions;
         menu.selected = 0;
@@ -71,7 +72,7 @@ impl Chat {
             return;
         }
         self.mentions = Mentions::default();
-        self.draft.update(cx, |input, cx| {
+        self.draft(window, cx).update(cx, |input, cx| {
             input.set_selected_range(range, cx);
             input.replace(format!("{} ", files::mention(path)), window, cx);
         });

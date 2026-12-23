@@ -17,6 +17,7 @@ enum Destination {
     Sidebar,
     Open(Tool),
     Changes,
+    Settle,
 }
 
 pub(super) struct Commands {
@@ -32,6 +33,7 @@ impl Shell {
             self.pick(&Pick::Cancel, window, cx);
             return;
         }
+        self.close_finder(window, cx);
         let chat = self.focused_chat(window, cx);
         let current = chat.read(cx);
         let mut items = vec![];
@@ -73,6 +75,14 @@ impl Shell {
                 add("Review changes", "Action · Git", Destination::Changes);
             }
         }
+        if current.can_settle() {
+            let title = if current.settled() {
+                "Reopen thread"
+            } else {
+                "Settle thread"
+            };
+            add(title, "Action · ⇧⌘S", Destination::Settle);
+        }
         for space in &self.spaces {
             let name = space.project.name();
             add(
@@ -82,8 +92,15 @@ impl Shell {
             );
             for thread in &space.threads {
                 let record = thread.read(cx);
+                if record.vacant() {
+                    continue;
+                }
                 let kind = if record.archived() {
                     "Archived thread"
+                } else if record.settled() {
+                    "Settled thread"
+                } else if record.drafted() {
+                    "Draft"
                 } else {
                     "Thread"
                 };
@@ -91,7 +108,7 @@ impl Shell {
                     .branch_name()
                     .map_or_else(String::new, |b| format!(" · {b}"));
                 add(
-                    record.title(),
+                    &record.heading(),
                     &format!("{kind} · {name}{branch}"),
                     Destination::Thread(thread.clone()),
                 );
@@ -143,7 +160,7 @@ impl Shell {
             Some(Destination::Settings) => self.open_settings(w, cx),
             Some(Destination::Profile) => self.open_profile(w, cx),
             Some(Destination::Graph) => self.show(Page::Graph, w, cx),
-            Some(Destination::Sidebar) => self.toggle_sidebar(cx),
+            Some(Destination::Sidebar) => self.toggle_sidebar(w, cx),
             Some(Destination::Space(path)) => {
                 if let Some(i) = self.spaces.iter().position(|s| &s.project.root == path) {
                     self.switch(i, w, cx);
@@ -156,9 +173,7 @@ impl Shell {
                     .position(|space| space.threads.contains(thread))
                 {
                     self.switch(i, w, cx);
-                    if thread.read(cx).archived() {
-                        self.spaces[i].show_archived = true;
-                    }
+                    self.spaces[i].uncover(thread, cx);
                     self.select_thread(thread.entity_id(), w, cx);
                 }
             }
@@ -175,6 +190,7 @@ impl Shell {
                 commands.chat.update(cx, |chat, cx| match (action, pick) {
                     (Some(Destination::Open(tool)), _) => chat.open_tool(*tool, w, cx),
                     (Some(Destination::Changes), _) => chat.open_review(w, cx),
+                    (Some(Destination::Settle), _) => chat.toggle_settled(cx),
                     (_, Pick::File(path)) => chat.open_file(path.clone(), w, cx),
                     _ => {}
                 });

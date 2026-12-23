@@ -1,25 +1,55 @@
 use super::{Changed, Chat, Model, ModelPicker, Page, Provider, view::button};
-use crate::model_picker::Picked;
+use crate::{
+    effort::{self, Gauge},
+    logo,
+    model_picker::{Picked, popover},
+    models::{self, Catalog},
+};
 use globe_core::session::ItemContent;
 use gpui::{prelude::*, *};
 
 impl Chat {
-    pub(crate) fn model(&self) -> &Model {
+    /// The saved choice, which may leave the model to the provider. See [`Self::model`].
+    pub(super) fn choice(&self) -> &Model {
         self.record.model.as_ref().unwrap_or(&self.default_model)
     }
 
-    pub(super) fn active_model(&self) -> &Model {
+    /// The model the next prompt goes to, as shown beside Send.
+    pub(crate) fn model(&self, cx: &App) -> Model {
+        self.resolve(self.choice(), cx)
+    }
+
+    /// A thread that never named a model stays on the one that answered last.
+    fn resolve(&self, choice: &Model, cx: &App) -> Model {
+        let catalog = cx.global::<Catalog>();
+        if choice.id.is_none()
+            && let Some(last) = self.record.sources.values().next_back()
+            && last.model.same_provider(choice)
+            && let Some(model) = catalog.running(choice, &last.resolved)
+        {
+            return model;
+        }
+        catalog.settle(choice)
+    }
+
+    /// The effort the next prompt runs at, as shown beside its model.
+    pub(super) fn level(&self, cx: &App) -> Option<String> {
+        cx.global::<Catalog>()
+            .level(&self.model(cx), self.record.effort.as_deref())
+    }
+
+    pub(super) fn active_choice(&self) -> &Model {
         self.agent
             .as_ref()
-            .map_or_else(|| self.model(), |a| &a.model)
+            .map_or_else(|| self.choice(), |a| &a.model)
+    }
+
+    pub(super) fn active_provider(&self) -> Provider {
+        self.active_choice().provider
     }
 
     pub fn set_space_default(&mut self, default: Model, cx: &mut Context<Self>) {
         if self.default_model != default {
-            if self.record.model.is_none() {
-                self.effort = None;
-                self.effort_choices = None;
-            }
             self.default_model = default;
             self.picker = None;
             cx.notify();
@@ -29,7 +59,7 @@ impl Chat {
     pub(super) fn missing_provider(&mut self, cx: &mut Context<Self>) {
         self.error = Some(format!(
             "{} is missing. Open Settings → AI subscriptions to install it.",
-            self.model().provider.name()
+            self.choice().provider.name()
         ));
         cx.emit(Changed);
         cx.notify();
@@ -42,35 +72,32 @@ impl Chat {
         {
             return;
         }
-        let picker = cx.new(|cx| {
-            ModelPicker::new(
-                self.model().clone(),
-                Some(self.default_model.clone()),
-                window,
-                cx,
-            )
-        });
+        let model = self.model(cx);
+        let effort = self.record.effort.clone();
+        let picker = cx.new(|cx| ModelPicker::new(model, window, cx).with_effort(effort));
         cx.subscribe_in(&picker, window, |this, source, pick: &Picked, w, cx| {
             if this.picker.as_ref() != Some(source) {
                 return;
             }
-            this.picker = None;
-            this.focus(w, cx);
-            if !matches!(pick, Picked::Cancel) {
-                let old = this.model().clone();
-                this.record.model = match pick {
-                    Picked::Model(m) => Some(m.clone()),
-                    _ => None,
-                };
-                if this.model() != &old {
-                    this.queue.paused = true;
-                    this.effort = None;
-                    this.effort_choices = None;
+            match pick {
+                Picked::Model(model) => {
+                    let old = this.model(cx);
+                    this.record.model = Some(model.clone());
+                    if *model != old {
+                        this.queue.paused = true;
+                    }
                 }
-                this.error = None;
-                this.save(cx);
-                cx.emit(Changed);
+                Picked::Effort(level) => this.record.effort = Some(level.clone()),
+                Picked::Done => {
+                    this.picker = None;
+                    this.focus(w, cx);
+                    cx.notify();
+                    return;
+                }
             }
+            this.error = None;
+            this.save(cx);
+            cx.emit(Changed);
             cx.notify();
         })
         .detach();
@@ -79,98 +106,99 @@ impl Chat {
         cx.notify();
     }
 
-    pub(super) fn selector(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let next = self.busy() && self.active_model() != self.model();
-        let title = if next {
-            format!("Next · {}", self.model().label())
-        } else {
-            self.model().label()
-        };
-        let color = match self.model().provider {
-            Provider::Claude => 0xffaf85,
-            Provider::Codex => 0x83d3be,
-        };
-        div()
-            .id("choose-model")
-            .debug_selector(|| "choose-model".into())
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .min_w_0()
-            .max_w(relative(0.54))
-            .h(px(27.))
-            .px(px(8.))
-            .rounded(px(7.))
-            .bg(rgba(0xffffff0c))
-            .child(
-                div()
-                    .size(px(7.))
-                    .rounded_full()
-                    .bg(rgb(color))
-                    .flex_shrink_0(),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(rgb(0xe7e5ef))
-                    .child(title),
-            )
-            .child(div().text_color(rgb(0xb9b6c7)).child("⌄"))
-            .when(self.checkout.preparing.is_none(), |s| {
-                s.cursor_pointer()
-                    .hover(|s| s.bg(rgba(0xffffff1a)))
-                    .on_click(cx.listener(|this, _, w, cx| this.open_picker(w, cx)))
-            })
+    pub fn close_picker(&mut self, cx: &mut Context<Self>) {
+        if self.picker.take().is_some() {
+            cx.notify();
+        }
     }
 
-    pub(super) fn model_overlay(
-        &self,
-        picker: &Entity<ModelPicker>,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        div()
-            .absolute()
-            .inset_0()
-            .child(
-                div()
-                    .id("dismiss-picker")
-                    .absolute()
-                    .inset_0()
-                    .bg(rgba(0x05050a55))
-                    .occlude()
-                    .on_click(cx.listener(|this, _, w, cx| {
-                        this.picker = None;
-                        this.focus(w, cx);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left(px(18.))
-                    .bottom(px(65.))
-                    .right(px(18.))
-                    .top(px(14.))
-                    .flex()
-                    .flex_col()
-                    .justify_end()
-                    .child(
+    /// Names the model and effort the next prompt goes to, and opens the panel that sets them.
+    pub(super) fn selector(&self, cx: &mut Context<Self>) -> ContainerQuery {
+        let model = self.model(cx);
+        let mut title = models::name(&model, cx);
+        if self.busy() && self.resolve(self.active_choice(), cx) != model {
+            title = format!("Next · {title}");
+        }
+        let gauge = Gauge::read(&model, self.record.effort.as_deref(), cx)
+            .ok()
+            .filter(|gauge| gauge.level.is_some());
+        let level = gauge.as_ref().and_then(|gauge| gauge.level.clone());
+        let picker = self.picker.clone();
+        let enabled = self.checkout.preparing.is_none();
+        let chat = cx.entity();
+        container_query(move |room, _, cx| {
+            let label = match &level {
+                Some(level) => format!("{title}, {} effort", effort::name(level)),
+                None => title.clone(),
+            };
+            // The level's name is the first thing to go. Its globe still shows it.
+            let named = level.filter(|_| room.width >= px(250.));
+            let pill = div()
+                .id("choose-model")
+                .debug_selector(|| "choose-model".into())
+                .role(Role::Button)
+                .aria_label(label)
+                .relative()
+                .min_w_0()
+                .h(px(30.))
+                .flex()
+                .items_center()
+                .gap(px(7.))
+                .pl(px(9.))
+                .pr(px(11.))
+                .rounded_full()
+                .text_size(px(13.))
+                .bg(rgba(if picker.is_some() {
+                    0xffffff1a
+                } else {
+                    0xffffff0d
+                }))
+                .children(picker.as_ref().map(popover))
+                .child(logo::mark(model.provider, px(14.)))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(0xf0edf7))
+                        .child(title),
+                )
+                .when_some(gauge, |pill, gauge| {
+                    pill.child(
                         div()
-                            .size_full()
-                            .max_w(px(450.))
-                            .max_h(px(352.))
-                            .occlude()
-                            .child(picker.clone()),
-                    ),
-            )
+                            .mx(px(2.))
+                            .w(px(1.))
+                            .h(px(13.))
+                            .flex_shrink_0()
+                            .bg(rgba(0xffffff26)),
+                    )
+                    .child(effort::glyph(&gauge, px(16.), cx))
+                })
+                .when_some(named, |pill, level| {
+                    pill.child(
+                        div()
+                            .debug_selector(|| "effort-level".into())
+                            .flex_shrink_0()
+                            .text_color(rgb(0xbdb8cb))
+                            .child(effort::name(&level)),
+                    )
+                })
+                .when(enabled, |pill| {
+                    pill.cursor_pointer()
+                        .hover(|pill| pill.bg(rgba(0xffffff1a)))
+                        .on_click(move |_, w, cx| {
+                            chat.update(cx, |chat, cx| chat.open_picker(w, cx));
+                        })
+                });
+            div().size_full().flex().child(pill)
+        })
     }
 
     fn handoff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((&index, source)) = self.record.sources.last_key_value() else {
             return;
         };
-        if self.busy() || (source.session.is_some() && source.model.same_provider(self.model())) {
+        if self.busy() || (source.session.is_some() && source.model.same_provider(self.choice())) {
             return;
         }
         let Some(last) = self.record.session.turns().get(index) else {
@@ -193,11 +221,11 @@ impl Chat {
             context.push_str("… [truncated]\n");
         }
         context.push('\n');
-        let draft = self.draft.read(cx).value();
+        let field = self.draft(window, cx);
+        let draft = field.read(cx).value();
         if !draft.starts_with(&context) {
             context.push_str(&draft);
-            self.draft
-                .update(cx, |field, cx| field.set_value(context, window, cx));
+            field.update(cx, |field, cx| field.set_value(context, window, cx));
         }
         self.focus(window, cx);
         cx.notify();
@@ -208,7 +236,7 @@ impl Chat {
         if self.busy() {
             return None;
         }
-        if last.session.is_some() && last.model.same_provider(self.model()) {
+        if last.session.is_some() && last.model.same_provider(self.choice()) {
             let origin = self.record.origin.as_ref()?;
             if index >= origin.turns {
                 return None;
@@ -258,7 +286,7 @@ impl Chat {
                     div()
                         .min_w_0()
                         .flex_1()
-                        .child(format!("Fresh {} session", self.model().provider.name())),
+                        .child(format!("Fresh {} session", self.choice().provider.name())),
                 )
                 .child(
                     button("handoff", "Insert last exchange")

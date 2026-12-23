@@ -1,9 +1,189 @@
-use super::{Page, Shell};
+use super::{Page, Shell, Space, startup::Threads, thread_groups::Row};
 use crate::{
-    chat::{Changed, Chat},
-    history::Record,
+    chat::{Changed, Chat, Settled},
+    history::{Record, millis},
 };
 use gpui::{prelude::*, *};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const IDLE_CHECK: Duration = Duration::from_secs(60 * 60);
+const ROW_GAP: Pixels = px(3.);
+
+/// The parts of the thread list, from top to bottom.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Section {
+    Drafts,
+    Waiting,
+    Running,
+    Pinned,
+    Threads,
+    Settled,
+    Archived,
+}
+
+impl Section {
+    const ALL: [Self; 7] = [
+        Self::Drafts,
+        Self::Waiting,
+        Self::Running,
+        Self::Pinned,
+        Self::Threads,
+        Self::Settled,
+        Self::Archived,
+    ];
+
+    fn of(chat: &Chat) -> Self {
+        if chat.archived() {
+            Self::Archived
+        } else if chat.needs_attention() {
+            Self::Waiting
+        } else if chat.busy() {
+            Self::Running
+        } else if chat.settled() {
+            Self::Settled
+        } else if chat.pinned() {
+            Self::Pinned
+        } else if chat.drafted() {
+            Self::Drafts
+        } else {
+            Self::Threads
+        }
+    }
+
+    fn name(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Drafts => ("Drafts", "draft-threads"),
+            Self::Waiting => ("Needs you", "waiting-threads"),
+            Self::Running => ("Running", "running-threads"),
+            Self::Pinned => ("Pinned", "pinned-threads"),
+            Self::Threads => ("Threads", "other-threads"),
+            Self::Settled => ("Settled", "settled"),
+            Self::Archived => ("Archived", "archived"),
+        }
+    }
+}
+
+fn heading(section: Section, first: bool) -> Div {
+    let (title, selector) = section.name();
+    div()
+        .debug_selector(move || selector.into())
+        .px(px(10.))
+        .pt(px(if first { 2. } else { 8. }))
+        .pb(px(4.))
+        .text_size(px(12.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgba(0xffffffc8))
+        .child(title)
+}
+
+/// The heading of a section that starts folded.
+fn fold(section: Section, count: usize, open: bool, cx: &Context<Shell>) -> Stateful<Div> {
+    let (title, selector) = section.name();
+    div()
+        .id(selector)
+        .debug_selector(move || selector.into())
+        .role(Role::Button)
+        .aria_label(format!("{title}, {count}"))
+        .aria_expanded(open)
+        .text_color(rgba(0xffffffba))
+        .text_size(px(12.))
+        .px(px(10.))
+        .py(px(5.))
+        .cursor_pointer()
+        .hover(|s| s.text_color(white()))
+        .child(format!(
+            "{}  {title} ({count})",
+            if open { "⌄" } else { "›" }
+        ))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.spaces[this.active].unfold(section, !open);
+            cx.notify();
+        }))
+}
+
+impl Space {
+    /// The sidebar rows by section. Groups share one row, and an empty new
+    /// thread has none.
+    fn sections(&self, cx: &App) -> [(Section, Vec<Row>); Section::ALL.len()] {
+        let mut sections = Section::ALL.map(|section| (section, Vec::new()));
+        for (i, thread) in self.threads.iter().enumerate() {
+            let chat = thread.read(cx);
+            let (place, row) = match self.project.groups.members(chat.id()) {
+                Some(group) if group.first().is_none_or(|first| first != chat.id()) => continue,
+                // A group goes where its most urgent thread belongs.
+                Some(group) => {
+                    let items = self.indices(group, cx);
+                    let place = items
+                        .iter()
+                        .map(|&i| Section::of(self.threads[i].read(cx)))
+                        .min();
+                    (place.unwrap_or(Section::Threads), Row::Group(items))
+                }
+                None if chat.vacant() => continue,
+                None => (Section::of(chat), Row::Thread(i)),
+            };
+            sections[place as usize].1.push(row);
+        }
+        sections
+    }
+
+    /// Whether a section shows its rows, if it is one that folds.
+    fn unfolded(&self, section: Section) -> Option<bool> {
+        match section {
+            Section::Settled => Some(self.show_settled),
+            Section::Archived => Some(self.show_archived),
+            _ => None,
+        }
+    }
+
+    fn unfold(&mut self, section: Section, open: bool) {
+        match section {
+            Section::Settled => self.show_settled = open,
+            Section::Archived => self.show_archived = open,
+            _ => {}
+        }
+    }
+
+    /// Unfolds the section that holds a thread.
+    pub(super) fn uncover(&mut self, thread: &Entity<Chat>, cx: &App) {
+        self.unfold(Section::of(thread.read(cx)), true);
+    }
+
+    fn grouped(&self, chat: &Chat) -> bool {
+        self.project.groups.members(chat.id()).is_some()
+    }
+
+    /// Forgets the empty new threads that nobody is looking at.
+    fn drop_vacant(&mut self, cx: &mut App) {
+        let selected = self.threads[self.selected].clone();
+        let (kept, dropped) = std::mem::take(&mut self.threads)
+            .into_iter()
+            .partition::<Vec<_>, _>(|thread| {
+                let chat = thread.read(cx);
+                *thread == selected || !chat.vacant() || self.grouped(chat)
+            });
+        for thread in dropped {
+            // The file can still hold a draft that was cleared a moment ago.
+            thread.update(cx, |chat, _| chat.shutdown());
+        }
+        self.selected = kept
+            .iter()
+            .position(|thread| *thread == selected)
+            .unwrap_or(0);
+        self.threads = kept;
+    }
+
+    /// Settles the threads nobody uses. The one on screen and the ones the user
+    /// grouped stay where they are.
+    fn settle_idle(&self, cx: &mut App) {
+        let now = millis(SystemTime::now());
+        for (i, thread) in self.threads.iter().enumerate() {
+            if i != self.selected && !self.grouped(thread.read(cx)) {
+                thread.update(cx, |chat, cx| chat.settle_if_idle(now, cx));
+            }
+        }
+    }
+}
 
 impl Shell {
     pub(super) fn chat(
@@ -15,9 +195,8 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Entity<Chat> {
         let archive = self.worker.as_ref().map(|w| w.archive.clone());
-        let chat = cx.new(|cx| {
-            Chat::with_default(record, archive, default.clone(), environment, window, cx)
-        });
+        let chat =
+            cx.new(|cx| Chat::with_default(record, archive, default.clone(), environment, cx));
         let id = chat.entity_id();
         let focus = chat.read(cx).pane_focus.clone();
         cx.on_focus_in(&focus, window, move |shell, _, cx| {
@@ -39,11 +218,27 @@ impl Shell {
         })
         .detach();
         cx.subscribe_in(&chat, window, |shell, chat, _: &Changed, window, cx| {
-            if chat.read(cx).archived() {
-                shell.remove_archived_member(chat, window, cx);
+            if !chat.read(cx).open() {
+                shell.remove_closed_member(chat, window, cx);
             }
+            shell.mark_read(cx);
             shell.watch_selected(cx);
             cx.notify();
+        })
+        .detach();
+        cx.subscribe_in(&chat, window, |shell, chat, _: &Settled, window, cx| {
+            shell.leave_settled(chat, window, cx);
+        })
+        .detach();
+        // A streaming reply notifies the chat all the time. The sidebar only
+        // draws again for what it shows.
+        let mut shown = None;
+        cx.observe(&chat, move |_, chat, cx| {
+            let summary = Some(chat.read(cx).summary());
+            if shown != summary {
+                shown = summary;
+                cx.notify();
+            }
         })
         .detach();
         chat
@@ -51,78 +246,133 @@ impl Shell {
 
     pub(super) fn load_threads(&self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(worker) = &self.worker else { return };
-        let space = &self.spaces[index];
-        let graph = space.graph.downgrade();
-        let reply = worker.archive.load(space.project.root.clone());
+        let reply = worker.archive.load(self.spaces[index].project.root.clone());
+        self.await_threads(index, reply, window, cx);
+    }
+
+    /// Lists threads that have already been read at once, so that the first
+    /// frame shows them.
+    pub(super) fn receive_threads(
+        &mut self,
+        index: usize,
+        reply: Threads,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match reply.try_recv() {
+            Ok(result) => self.list_threads(index, result, window, cx),
+            Err(_) => self.await_threads(index, reply, window, cx),
+        }
+    }
+
+    fn await_threads(
+        &self,
+        index: usize,
+        reply: Threads,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let graph = self.spaces[index].graph.downgrade();
         cx.spawn_in(window, async move |this, cx| {
-            let result = reply.recv().await;
+            let result = reply
+                .recv()
+                .await
+                .unwrap_or_else(|_| Err("Thread loading stopped.".into()));
             let _ = cx.update(|window, cx| {
                 this.update(cx, |shell, cx| {
-                    let Some(i) = shell
+                    if let Some(i) = shell
                         .spaces
                         .iter()
                         .position(|space| space.graph.downgrade() == graph)
-                    else {
-                        return;
-                    };
-                    let Ok(Ok(records)) = result else {
-                        shell.error = Some("Couldn’t load threads");
-                        cx.notify();
-                        return;
-                    };
-                    let records: Vec<_> = records
-                        .into_iter()
-                        .filter(|record| {
-                            !shell.spaces[i]
-                                .threads
-                                .iter()
-                                .any(|chat| chat.read(cx).id() == record.id)
-                        })
-                        .collect();
-                    if records.is_empty() {
-                        return;
-                    }
-                    let last = shell.spaces[i].project.last_thread.as_deref();
-                    let newest = records
-                        .iter()
-                        .position(|r| !r.archived && Some(r.id.as_str()) == last)
-                        .or_else(|| records.iter().position(|r| !r.archived));
-                    let default = &shell.spaces[i].project.profile.model;
-                    let chats = records
-                        .into_iter()
-                        .map(|record| {
-                            shell.chat(
-                                record,
-                                default,
-                                shell.spaces[i].environment.clone(),
-                                window,
-                                cx,
-                            )
-                        })
-                        .collect::<Vec<_>>();
-                    let space = &mut shell.spaces[i];
-                    if let Some(newest) = newest
-                        && space.restore_latest
-                        && space.threads.len() == 1
-                        && space.threads[0].read(cx).blank(cx)
                     {
-                        space.threads = chats;
-                        space.selected = newest;
-                        space.restore_groups(cx);
-                        let active_chat = i == shell.active && space.page == Page::Chat;
-                        shell.watch_selected(cx);
-                        if active_chat {
-                            shell.focus_page(window, cx);
-                        }
-                    } else {
-                        space.threads.extend(chats);
-                        space.restore_groups(cx);
+                        shell.list_threads(i, result, window, cx);
                     }
-                    cx.notify();
                 })
             });
         })
         .detach();
+    }
+
+    pub(super) fn list_threads(
+        &mut self,
+        i: usize,
+        result: Result<Vec<Record>, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(records) = result else {
+            self.error = Some("Couldn’t load threads");
+            cx.notify();
+            return;
+        };
+        let space = &self.spaces[i];
+        let records: Vec<_> = records
+            .into_iter()
+            .filter(|record| {
+                let known = |chat: &Entity<Chat>| chat.read(cx).id() == record.id;
+                // Earlier versions kept an empty thread for every model tried.
+                let kept = !record.vacant() || space.project.groups.members(&record.id).is_some();
+                kept && !space.threads.iter().any(known)
+            })
+            .collect();
+        if records.is_empty() {
+            return;
+        }
+        // A space nobody has opened since this was recorded counts as used when
+        // one of its threads was.
+        let saved = records.iter().filter_map(|record| record.saved).max();
+        let saved = saved
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |time| time.as_millis() as u64);
+        let width = self.sidebar_size(window).width;
+        let shown = self.shown_spaces(width, cx);
+        let project = &mut self.spaces[i].project;
+        project.used_ms = project.used_ms.max(saved);
+        let switched = shown != self.shown_spaces(width, cx);
+        let project = &self.spaces[i].project;
+        let last = project.last_thread.as_deref();
+        let shows =
+            |r: &Record| !r.archived && (!r.bare() || project.groups.members(&r.id).is_some());
+        let newest = records
+            .iter()
+            .position(|r| shows(r) && Some(r.id.as_str()) == last)
+            .or_else(|| records.iter().position(|r| shows(r) && !r.settled));
+        let default = &self.spaces[i].project.profile.model;
+        let chats = records
+            .into_iter()
+            .map(|record| {
+                let environment = self.spaces[i].environment.clone();
+                self.chat(record, default, environment, window, cx)
+            })
+            .collect::<Vec<_>>();
+        // The switcher shows what is going on in every space, but a thread read
+        // from disk has no agent. The rest of a space only shows while it is
+        // visible, unless its age brings it into the switcher.
+        let redraw = switched
+            || i == self.active
+            || self.slide.as_ref().is_some_and(|slide| slide.from == i);
+        let space = &mut self.spaces[i];
+        if let Some(newest) = newest
+            && space.restore_latest
+            && space.threads.len() == 1
+            && space.threads[0].read(cx).untouched()
+        {
+            space.threads = chats;
+            space.selected = newest;
+            space.restore_groups(cx);
+            let active_chat = i == self.active && space.page == Page::Chat;
+            self.watch_selected(cx);
+            if active_chat {
+                self.focus_page(window, cx);
+            }
+        } else {
+            space.threads.extend(chats);
+            space.restore_groups(cx);
+        }
+        self.spaces[i].settle_idle(cx);
+        if redraw {
+            cx.notify();
+        }
     }
 
     pub(super) fn select_thread(
@@ -137,8 +387,11 @@ impl Shell {
         };
         space.restore_latest = false;
         space.selected = index;
+        space.drop_vacant(cx);
+        space.settle_idle(cx);
         space.reveal_selected(cx);
-        space.project.last_thread = Some(space.threads[index].read(cx).id().to_owned());
+        let id = space.threads[space.selected].read(cx).id().to_owned();
+        space.project.last_thread = Some(id);
         self.save();
         self.watch_selected(cx);
         self.show(Page::Chat, window, cx);
@@ -146,10 +399,12 @@ impl Shell {
 
     pub(super) fn new_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let space = &self.spaces[self.active];
-        if let Some(thread) = space.threads.iter().find(|t| {
-            t.read(cx).blank(cx) && space.project.groups.members(t.read(cx).id()).is_none()
-        }) {
-            self.select_thread(thread.entity_id(), window, cx);
+        let current = &space.threads[space.selected];
+        // A shortcut can arrive while the panel is open. The model just picked in it stays.
+        current.update(cx, |chat, cx| chat.close_picker(cx));
+        let chat = current.read(cx);
+        if chat.can_reuse() && !space.grouped(chat) {
+            self.select_thread(current.entity_id(), window, cx);
             return;
         }
         let chat = self.chat(
@@ -164,84 +419,134 @@ impl Shell {
         self.select_thread(id, window, cx);
     }
 
-    pub(super) fn thread_list(&self, index: usize, cx: &mut Context<Self>) -> Div {
+    /// Opens the thread below the one that was just settled, or an empty one
+    /// when the list is clear.
+    fn leave_settled(&mut self, chat: &Entity<Chat>, window: &mut Window, cx: &mut Context<Self>) {
+        let space = &self.spaces[self.active];
+        if space.page != Page::Chat || space.threads[space.selected] != *chat {
+            return;
+        }
+        let sections = space.sections(cx);
+        let rows = &sections[Section::Threads as usize].1;
+        let below = rows.iter().find(|row| row.first() > space.selected);
+        match below.or(rows.last()) {
+            Some(row) => {
+                let next = space.threads[row.first()].entity_id();
+                self.select_thread(next, window, cx);
+            }
+            None => self.new_thread(window, cx),
+        }
+    }
+
+    pub(super) fn settle_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.spaces[self.active].page == Page::Chat {
+            self.focused_chat(window, cx)
+                .update(cx, |chat, cx| chat.toggle_settled(cx));
+        }
+    }
+
+    /// Globe can stay open for weeks, so launching is not the only time to look.
+    pub(super) fn settle_idle_threads(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(IDLE_CHECK).await;
+                let settled = this.update(cx, |shell, cx| {
+                    for space in &shell.spaces {
+                        space.settle_idle(cx);
+                    }
+                });
+                if settled.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// An empty new thread has no row of its own, so the button stands for it.
+    pub(super) fn on_new_thread(&self, index: usize, cx: &App) -> bool {
         let space = &self.spaces[index];
-        let mut list = div().flex().flex_col().gap(px(3.)).pb(px(10.));
-        let archived = space
-            .threads
-            .iter()
-            .filter(|t| t.read(cx).archived())
-            .count();
-        let has_pins = space.threads.iter().any(|t| {
-            let chat = t.read(cx);
-            chat.pinned() && !chat.archived()
-        });
-        for (hidden, pinned) in [(false, true), (false, false), (true, false)] {
-            if has_pins && !hidden {
-                list = list.child(
-                    div()
-                        .debug_selector(move || {
-                            if pinned {
-                                "pinned-threads".into()
-                            } else {
-                                "other-threads".into()
-                            }
-                        })
-                        .px(px(10.))
-                        .pt(px(if pinned { 2. } else { 8. }))
-                        .pb(px(4.))
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgba(0xffffffc8))
-                        .child(if pinned { "Pinned" } else { "Threads" }),
-                );
-            }
-            if hidden {
-                if archived == 0 {
-                    break;
-                }
-                list = list.child(
-                    div()
-                        .id("archived")
-                        .debug_selector(|| "archived".into())
-                        .text_color(rgba(0xffffffba))
-                        .text_size(px(12.))
-                        .px(px(10.))
-                        .py(px(5.))
-                        .cursor_pointer()
-                        .hover(|s| s.text_color(white()))
-                        .child(format!(
-                            "{}  Archived ({archived})",
-                            if space.show_archived { "⌄" } else { "›" }
-                        ))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let space = &mut this.spaces[this.active];
-                            space.show_archived = !space.show_archived;
-                            cx.notify();
-                        })),
-                );
-                if !space.show_archived {
-                    break;
-                }
-            }
-            for (i, thread) in space.threads.iter().enumerate() {
-                let chat = thread.read(cx);
-                if chat.archived() != hidden {
-                    continue;
-                }
-                if let Some(group) = space.project.groups.members(chat.id()) {
-                    if group.first().is_none_or(|first| first != chat.id()) {
-                        continue;
-                    }
-                    let indices = space.indices(group, cx);
-                    if indices.iter().any(|j| space.threads[*j].read(cx).pinned()) == pinned {
-                        list = list.child(self.group_row(index, &indices, cx));
-                    }
-                } else if hidden || chat.pinned() == pinned {
-                    list = list.child(self.thread_row(index, i, false, cx));
-                }
+        let chat = space.threads[space.selected].read(cx);
+        space.page == Page::Chat && chat.vacant() && !space.grouped(chat)
+    }
+
+    /// Marks the replies on screen as seen.
+    pub(super) fn mark_read(&self, cx: &mut Context<Self>) {
+        let space = &self.spaces[self.active];
+        if self.panel.is_none() && space.page == Page::Chat {
+            for i in space.panes(cx) {
+                space.threads[i].update(cx, |chat, cx| chat.mark_read(cx));
             }
         }
+    }
+
+    pub(super) fn thread_list(&self, index: usize, cx: &mut Context<Self>) -> Div {
+        let space = &self.spaces[index];
+        let mut list = div().flex().flex_col().gap(ROW_GAP).pb(px(10.));
+        let mut first = true;
+        for (section, mut rows) in space.sections(cx) {
+            if rows.is_empty() {
+                continue;
+            }
+            if let Some(open) = space.unfolded(section) {
+                list = list.child(fold(section, rows.len(), open, cx));
+                if !open {
+                    // The open thread keeps its row, so the list shows where you are.
+                    rows.retain(|row| space.page == Page::Chat && row.first() == space.selected);
+                }
+            } else if section != Section::Threads || !first {
+                list = list.child(heading(section, first));
+            }
+            first = false;
+            if rows.is_empty() {
+                continue;
+            }
+            let rows = rows
+                .into_iter()
+                .map(|row| (space.row_height(&row, cx), row))
+                .collect();
+            list = list.child(self.thread_rows(index, rows, cx));
+        }
         list
+    }
+
+    /// Leaves room for every row, and builds the ones in view.
+    fn thread_rows(
+        &self,
+        index: usize,
+        rows: Vec<(Pixels, Row)>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let shell = cx.entity();
+        let total = rows.iter().fold(-ROW_GAP, |sum, row| sum + row.0 + ROW_GAP);
+        canvas(
+            move |bounds, window, cx| {
+                let view = window.content_mask().bounds;
+                let mut top = bounds.top();
+                let mut drawn = Vec::new();
+                for (height, row) in rows {
+                    let origin = point(bounds.left(), top);
+                    top += height + ROW_GAP;
+                    if origin.y + height <= view.top() || origin.y >= view.bottom() {
+                        continue;
+                    }
+                    let mut row = shell.update(cx, |shell, cx| match row {
+                        Row::Thread(i) => shell.thread_row(index, i, false, cx).into_any_element(),
+                        Row::Group(items) => shell.group_row(index, &items, cx).into_any_element(),
+                    });
+                    let room = size(bounds.size.width, height).map(AvailableSpace::Definite);
+                    row.prepaint_as_root(origin, room, window, cx);
+                    drawn.push(row);
+                }
+                drawn
+            },
+            |_, drawn, window, cx| {
+                for mut row in drawn {
+                    row.paint(window, cx);
+                }
+            },
+        )
+        .w_full()
+        .h(total)
     }
 }

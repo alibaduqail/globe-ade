@@ -74,7 +74,7 @@ fn answering_a_withdrawn_request_changes_nothing_but_is_counted() {
 #[test]
 fn every_recording_replays_with_nothing_unexplained() {
     let names = recording_names();
-    assert_eq!(names.len(), 15, "the README lists 15 recordings");
+    assert_eq!(names.len(), 15, "the README lists 15 recorded sessions");
     for name in &names {
         let replay = replay(recording(name));
         assert!(!replay.steps.is_empty(), "{name}");
@@ -214,4 +214,93 @@ fn snapshots_alone_give_the_same_transcript_as_the_full_stream() {
             "{name}"
         );
     }
+}
+
+#[test]
+fn listing_models_sends_no_prompt_and_reads_versions_and_what_is_configured() {
+    let mut answers = String::new();
+    let mut asked = Vec::new();
+    for record in records("models") {
+        match record.dir.as_str() {
+            "out" => answers += &format!("{}\n", record.msg),
+            "in" => asked.push(record.msg),
+            _ => {}
+        }
+    }
+    let mut sent = Vec::new();
+    let mut answers = answers.as_bytes();
+    let list = claude::list_models(&mut sent, &mut answers).unwrap();
+    let effort = claude::model_effort(&mut sent, &mut answers, "opus").unwrap();
+    assert_eq!(effort.as_deref(), Some("medium"));
+    let sent: Vec<Value> = serde_json::Deserializer::from_slice(&sent)
+        .into_iter()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(sent, asked);
+
+    assert_eq!(list.configured.as_deref(), Some("claude-haiku-5-5"));
+    assert_eq!(list.configured_effort.as_deref(), Some("medium"));
+    assert!(list.models.iter().all(|m| m.value != "default"));
+    let opus = &list.models[0];
+    assert_eq!(
+        (&*opus.value, &*opus.name, &*opus.resolved, opus.older),
+        ("opus", "Opus 5.6", "claude-opus-5-6", false)
+    );
+    assert!(opus.efforts.iter().any(|e| e == "max"));
+    let old = list.models.iter().find(|m| m.name == "Opus 4.6").unwrap();
+    assert!(old.older && old.value == "claude-opus-4-6");
+}
+
+#[test]
+fn listing_models_survives_unknown_shapes_and_reports_a_missing_answer() {
+    let answer = |id: &str, body: Value| {
+        let response = json!({"subtype":"success","request_id":id,"response":body});
+        format!(
+            "{}\n",
+            json!({"type":"control_response","response":response})
+        )
+    };
+    let models =
+        json!({"models":[{"value":"default","resolvedModel":"m-2"},{"value":7},{"value":"m"}]});
+    let noise = "{\"type\":\"system\",\"subtype\":\"new\"}\n";
+    let refused = json!({"type":"control_response","response":{"subtype":"error","request_id":"settings","error":"unknown"}});
+    let lines = format!("{noise}{}{refused}\n", answer("models", models));
+    let list = claude::list_models(Vec::new(), lines.as_bytes()).unwrap();
+    assert_eq!(list.models.len(), 1);
+    assert_eq!(list.models[0].name, "m");
+    assert_eq!(list.configured.as_deref(), Some("m-2"));
+
+    assert!(claude::list_models(Vec::new(), noise.as_bytes()).is_err());
+    let none = answer("models", json!({"models":[]})) + &answer("settings", json!({}));
+    assert!(claude::list_models(Vec::new(), none.as_bytes()).is_err());
+
+    let refused = json!({"type":"control_response","response":{"subtype":"error","request_id":"model","error":"unknown"}});
+    let mut sent = Vec::new();
+    let effort = claude::model_effort(&mut sent, format!("{noise}{refused}\n").as_bytes(), "gone");
+    // A refused model must not be credited with the effort of the one before it.
+    assert_eq!(effort.unwrap(), None);
+    assert_eq!(String::from_utf8(sent).unwrap().lines().count(), 1);
+}
+
+#[test]
+fn a_model_named_without_its_version_gets_it_from_the_description() {
+    let named = |name: &str, description: &str| {
+        let models = serde_json::json!({"type": "control_response", "response": {
+            "request_id": "models",
+            "response": {"models": [
+                {"value": "opus", "displayName": name, "description": description},
+            ]},
+        }});
+        let settings = serde_json::json!({"type": "control_response", "response": {
+            "request_id": "settings",
+            "response": {"applied": {"model": null}},
+        }});
+        let answers = format!("{models}\n{settings}\n");
+        let list = claude::list_models(Vec::new(), answers.as_bytes()).unwrap();
+        list.models[0].name.clone()
+    };
+    assert_eq!(named("Opus", "Opus 5.6 · For complex work"), "Opus 5.6");
+    assert_eq!(named("Opus 5.6", "For complex work"), "Opus 5.6");
+    assert_eq!(named("Opus", "Opus for 2 kinds of work"), "Opus");
+    assert_eq!(named("Opus", "For complex work"), "Opus");
 }

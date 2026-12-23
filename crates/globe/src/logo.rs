@@ -1,0 +1,36 @@
+//! Provider logos. Sources are listed in `assets/providers/README.md`.
+use crate::accounts::Provider;
+use gpui::{prelude::*, *};
+
+fn shape(provider: Provider) -> Svg {
+    let data: &[u8] = match provider {
+        Provider::Claude => include_bytes!("../../../assets/providers/claude.svg"),
+        Provider::Codex => include_bytes!("../../../assets/providers/chatgpt.svg"),
+    };
+    svg().data(data).flex_shrink_0()
+}
+
+/// The bare logo, for use beside a provider or model name.
+pub(crate) fn mark(provider: Provider, size: Pixels) -> Svg {
+    shape(provider).size(size).text_color(rgb(match provider {
+        Provider::Claude => 0xd97757,
+        Provider::Codex => 0xffffff,
+    }))
+}
+
+/// The logo on a tile, coloured like the provider's own app icon.
+pub(crate) fn tile(provider: Provider) -> Div {
+    let (background, logo) = match provider {
+        Provider::Claude => (0xd97757, 0xffffff),
+        Provider::Codex => (0xffffff, 0x0d0d0d),
+    };
+    div()
+        .size(px(40.))
+        .flex_shrink_0()
+        .rounded(px(12.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgb(background))
+        .child(shape(provider).size(px(25.)).text_color(rgb(logo)))
+}

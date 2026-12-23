@@ -28,6 +28,9 @@ pub struct Project {
     pub last_thread: Option<String>,
     #[serde(default, skip_serializing_if = "crate::groups::ThreadGroups::is_empty")]
     pub groups: crate::groups::ThreadGroups,
+    /// When the space was last in use, in milliseconds since 1970.
+    #[serde(default)]
+    pub used_ms: u64,
 }
 
 impl Project {
@@ -127,7 +130,7 @@ pub enum Intent {
 
 impl Swipe {
     // macOS can send phase-less momentum after the finger lifts. Commit at
-    // most one space per gesture, and leave vertical motion entirely to Flow.
+    // most one space per gesture, and leave vertical motion entirely to the page.
     pub fn feed(&mut self, e: &ScrollEvent, now: Instant, over_globe: bool) -> Intent {
         if e.modifiers.platform || e.modifiers.control || e.modifiers.alt {
             return Intent::Pass;
@@ -250,6 +253,7 @@ mod tests {
                     profile: Default::default(),
                     last_thread: None,
                     groups: Default::default(),
+                    used_ms: i as u64,
                 })
                 .collect(),
             active: 1,
@@ -268,12 +272,15 @@ mod tests {
         let mut legacy = serde_json::to_value(&saved).unwrap();
         for project in legacy["projects"].as_array_mut().unwrap() {
             project.as_object_mut().unwrap().remove("profile");
+            project.as_object_mut().unwrap().remove("used_ms");
         }
         legacy.as_object_mut().unwrap().remove("icon");
         legacy.as_object_mut().unwrap().remove("sidebar_width");
         legacy.as_object_mut().unwrap().remove("sidebar_collapsed");
         std::fs::write(&file, legacy.to_string()).unwrap();
-        let read = Settings::load(&file).unwrap();
+        let mut read = Settings::load(&file).unwrap();
+        assert_eq!(read.projects[1].used_ms, 0);
+        read.projects[1].used_ms = 1;
         assert_eq!(read.projects, saved.projects);
         assert_eq!(read.projects[1].name(), "1");
         assert_eq!(read.active, 1);

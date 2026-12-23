@@ -17,15 +17,15 @@ crossed in the pipe.
 
 Recordings are committed, so nothing personal may reach them. Sessions run in
 /tmp/globe-fixture/<scenario>, whose path names no user. Before writing, the
-recorder removes the installed plugin and skill lists, the account's rate-limit
-figures and the encrypted thinking payload, renumbers every id, and moves every
-timestamp to start at 2026-01-01. It then scans the result, and refuses to
-write if anything that looks personal is left.
+recorder removes the installed plugin and skill lists, the account's details,
+settings and rate-limit figures, and the encrypted thinking payload. It
+renumbers every id and moves every timestamp to start at 2026-01-01. It then
+scans the result, and refuses to write if anything that looks personal is left.
 
 Usage: scripts/record-claude-session.py <out-dir> [scenario ...]
 
 Each run spends a little of the signed-in account's usage. The scenarios use
-the cheapest model to keep that small.
+the cheapest model to keep that small. `models` sends no prompt and spends none.
 """
 
 import datetime
@@ -393,9 +393,27 @@ def resume_second(session):
     session.wait_result()
 
 
+def models(session):
+    for request_id, request in (
+        ("models", {"subtype": "initialize"}),
+        ("settings", {"subtype": "get_settings"}),
+        ("model", {"subtype": "set_model", "model": "opus"}),
+        ("effort", {"subtype": "get_settings"}),
+    ):
+        session.send(
+            {"type": "control_request", "request_id": request_id, "request": request}
+        )
+        session.wait(
+            lambda m: m.get("type") == "control_response"
+            and m["response"].get("request_id") == request_id,
+            f"the answer about {request_id}",
+        )
+
+
 # name -> list of (output file, script, extra arguments). A later entry may
 # use the session id of the first through the "{session}" placeholder.
 SCENARIOS = {
+    "models": [("models", models, ("--no-session-persistence",))],
     "text": [("text", text, ())],
     "tool": [("tool", tool, ())],
     "permission-allow": [("permission-allow", permission_allow, ASK_HOST)],
@@ -468,6 +486,16 @@ class Scrubber:
                 "terminal_slash_commands": [],
                 "messaging_socket_path": "/tmp/cc-socks/0.sock",
             }
+        # These answers also hold the account, its settings and its plugins.
+        if msg.get("type") == "control_response":
+            answer = msg["response"].get("response") or {}
+            if "models" in answer:
+                answer = {"models": answer["models"]}
+            elif "applied" in answer:
+                applied = answer["applied"]
+                answer = {"applied": {key: applied.get(key) for key in ("model", "effort")}}
+            if "response" in msg["response"]:
+                msg = {**msg, "response": {**msg["response"], "response": answer}}
         if msg.get("type") == "rate_limit_event":
             info = msg.get("rate_limit_info", {})
             msg = {

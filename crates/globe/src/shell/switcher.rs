@@ -1,0 +1,173 @@
+//! The row of spaces under the sidebar. It holds the ones in use, in their
+//! saved order, so a long list of projects doesn't crowd out the current work.
+use super::{PRIMARY_KEY, Shell, sidebar::SpaceTip};
+use gpui::{prelude::*, *};
+use std::{
+    cmp::Reverse,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const INSET: f32 = 10.;
+const CELL: f32 = 31.;
+/// The button that opens the list of every space.
+const MORE: f32 = 36.;
+
+impl Shell {
+    pub(super) fn touch_space(&mut self, index: usize) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |time| time.as_millis() as u64);
+        let latest = self.spaces.iter().map(|s| s.project.used_ms).max();
+        self.spaces[index].project.used_ms = now.max(latest.unwrap_or(0) + 1);
+    }
+
+    /// The spaces the switcher shows at this width.
+    pub(super) fn shown_spaces(&self, width: Pixels, cx: &App) -> Vec<usize> {
+        let count = self.spaces.len();
+        let room = f32::from(width) - 2. * INSET;
+        if count as f32 * CELL <= room {
+            return (0..count).collect();
+        }
+        let capacity = (((room - MORE) / CELL) as usize).max(1);
+        let mut order: Vec<_> = (0..count).collect();
+        order.sort_by_cached_key(|&i| {
+            let space = &self.spaces[i];
+            let mark = space.mark(cx);
+            (
+                i != self.active,
+                mark.is_none(),
+                mark,
+                Reverse(space.project.used_ms),
+            )
+        });
+        order.truncate(capacity);
+        order.sort_unstable();
+        order
+    }
+
+    /// The next space in the switcher in one direction, if there is one.
+    pub(super) fn neighbor(&self, direction: isize, window: &Window, cx: &App) -> Option<usize> {
+        let shown = self.shown_spaces(self.sidebar_size(window).width, cx);
+        let at = shown.iter().position(|&i| i == self.active)?;
+        shown.get(at.checked_add_signed(direction)?).copied()
+    }
+
+    /// Like `neighbor`, but goes around at the ends.
+    pub(super) fn cycle(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = self.shown_spaces(self.sidebar_size(window).width, cx);
+        if let Some(at) = shown.iter().position(|&i| i == self.active) {
+            let step = if forward { 1 } else { shown.len() - 1 };
+            self.switch(shown[(at + step) % shown.len()], window, cx);
+        }
+    }
+
+    pub(super) fn switcher(
+        &mut self,
+        _: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let shown = self.shown_spaces(self.sidebar_size(window).width, cx);
+        let hidden = self.spaces.len() - shown.len();
+        let buttons = shown
+            .iter()
+            .map(|&i| self.space_button(i, cx))
+            .collect::<Vec<_>>();
+        div()
+            .size_full()
+            .px(px(INSET))
+            .flex()
+            .items_center()
+            .when(hidden == 0, |s| s.justify_center())
+            .children(buttons)
+            .when(hidden > 0, |s| {
+                s.child(div().flex_1()).child(
+                    div()
+                        .id("more-spaces")
+                        .debug_selector(|| "more-spaces".into())
+                        .role(Role::Button)
+                        .aria_label(format!("All spaces, {hidden} not shown"))
+                        .tooltip(|_, cx| cx.new(|_| SpaceTip("All spaces".into())).into())
+                        .w(px(MORE))
+                        .h(px(30.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(9.))
+                        .cursor_pointer()
+                        .text_size(px(12.))
+                        .text_color(rgba(0xffffffc9))
+                        .hover(|s| s.bg(rgba(0xffffff32)).text_color(white()))
+                        .child(format!("+{hidden}"))
+                        .on_click(cx.listener(|this, _, w, cx| this.open_finder(w, cx))),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn space_button(&self, i: usize, cx: &Context<Self>) -> Stateful<Div> {
+        let space = &self.spaces[i];
+        let selected = self.active == i;
+        let symbol = space.project.symbol();
+        let mark = self.space_mark(i, cx);
+        let mut tip = space.project.name();
+        if let Some(mark) = mark {
+            tip.push_str(&format!(" · {}", mark.label()));
+        }
+        if selected {
+            tip.push_str(" · Edit profile");
+        } else if i < 9 {
+            tip.push_str(&format!("  {PRIMARY_KEY}{}", i + 1));
+        }
+        let tip = SharedString::from(tip);
+        div()
+            .id(("space", space.graph.entity_id()))
+            .debug_selector(move || format!("space-{i}"))
+            .role(Role::Button)
+            .aria_selected(selected)
+            .aria_label(tip.clone())
+            .tooltip(move |_, cx| cx.new(|_| SpaceTip(tip.clone())).into())
+            .w(px(CELL))
+            .h(px(32.))
+            .flex_shrink_0()
+            .relative()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(9.))
+            .cursor_pointer()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_size(px(if symbol.chars().count() == 1 {
+                17.
+            } else {
+                13.
+            }))
+            .text_color(rgba(0xffffffc9))
+            .when(selected, |s| s.bg(rgba(0xffffff26)).text_color(white()))
+            .hover(|s| s.bg(rgba(0xffffff32)).text_color(white()))
+            .child(symbol)
+            .when_some(mark, |s, mark| {
+                s.child(
+                    div()
+                        .debug_selector(move || format!("space-status-{i}"))
+                        .absolute()
+                        .top(px(-3.))
+                        .right(px(-1.))
+                        .size(px(15.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(rgb(0x272032))
+                        .child(mark.icon(px(11.), cx)),
+                )
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if this.active == i {
+                    this.open_profile(window, cx);
+                } else {
+                    this.switch(i, window, cx);
+                }
+            }))
+    }
+}

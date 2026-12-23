@@ -52,8 +52,13 @@ impl Checkout {
         Self {
             page: Page::Chat,
             preparing: None,
-            repository: record.worktree.is_some() || git::checkout_root(&record.project).is_some(),
+            repository: record.worktree.is_some(),
         }
+    }
+
+    /// Checks each parent folder on disk, so only a chat on screen does it.
+    pub fn find_repository(&mut self, record: &Record) {
+        self.repository = self.repository || git::checkout_root(&record.project).is_some();
     }
 }
 
@@ -69,7 +74,7 @@ impl Chat {
                     .sources
                     .last_key_value()
                     .is_some_and(|(i, _)| *i < origin.turns)
-                    && self.record.resume(self.model()).is_none()
+                    && self.record.resume(self.choice()).is_none()
             }))
             && self.record.worktree.is_none()
             && (self.checkout.repository || git::checkout_root(&self.record.project).is_some())

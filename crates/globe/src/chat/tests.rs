@@ -18,8 +18,8 @@ pub(super) fn open<'a>(
 ) -> (Entity<Chat>, &'a mut VisualTestContext) {
     let archive = worker.archive.clone();
     let (root, cx) = cx.add_window_view(move |w, cx| {
-        let chat = cx.new(|cx| Chat::new(record, Some(archive), w, cx));
-        chat.read(cx).draft_focus(cx).focus(w, cx);
+        let chat = cx.new(|cx| Chat::new(record, Some(archive), cx));
+        chat.update(cx, |chat, cx| chat.draft_focus(w, cx).focus(w, cx));
         Root::new(chat, w, cx)
     });
     let chat = root.read_with(cx, |r, _| r.view().clone().downcast::<Chat>().unwrap());
@@ -42,7 +42,7 @@ fn wait(chat: &Entity<Chat>, cx: &mut VisualTestContext, condition: impl Fn(&Cha
         assert!(
             Instant::now() < deadline,
             "timed out, last state {:?}",
-            chat.read_with(cx, |chat, _| (chat.badge(), chat.error.clone()))
+            chat.read_with(cx, |chat, _| (chat.state(), chat.error.clone()))
         );
         std::thread::sleep(Duration::from_millis(20));
         cx.executor().advance_clock(Duration::from_millis(20));
@@ -86,7 +86,7 @@ fn real_claude_approval_and_resume(cx: &mut TestAppContext) {
     click(view, "allow");
     wait(&chat, view, |chat| !chat.busy());
     assert_eq!(fs::read_to_string(&path).unwrap().trim(), "OK");
-    assert_eq!(chat.read_with(view, |chat, _| chat.badge().0), "Done");
+    assert_eq!(chat.read_with(view, |chat, _| chat.state().label()), "Done");
     chat.update(view, |chat, _| chat.shutdown());
     worker.finish();
     let saved = History::new(storage.path().to_owned())
@@ -132,19 +132,17 @@ fn failed_launch_keeps_multiline_draft_and_allows_retry(cx: &mut TestAppContext)
     click(cx, "send");
     wait(&chat, cx, |chat| chat.agent.is_none());
     chat.read_with(cx, |chat, cx| {
-        assert_eq!(chat.draft.read(cx).value(), "one\ntwo");
+        assert_eq!(chat.draft.as_ref().unwrap().read(cx).value(), "one\ntwo");
         assert!(chat.error.is_some());
         assert!(chat.record.session.turns().is_empty());
     });
     assert!(cx.debug_bounds("send").is_some());
     chat.update(cx, |chat, _| chat.shutdown());
     worker.finish();
-    assert!(
-        History::new(dir.path().into())
-            .load(dir.path())
-            .unwrap()
-            .is_empty()
-    );
+    let saved = History::new(dir.path().into()).load(dir.path()).unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].draft, "one\ntwo");
+    assert!(saved[0].unsent());
 }
 
 impl Chat {
@@ -158,8 +156,59 @@ impl Chat {
         self.submit(window, cx);
     }
 
-    pub(crate) fn turns(&self) -> &[globe_core::session::Turn] {
+    pub(crate) fn turns(&self) -> &[std::sync::Arc<globe_core::session::Turn>] {
         self.record.session.turns()
+    }
+
+    pub(crate) fn feed(
+        &mut self,
+        events: Vec<globe_core::session::Event>,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let updates = events.into_iter().map(globe_core::runtime::Update::Event);
+        self.receive(updates, window, cx);
+    }
+
+    pub(crate) fn checkpoint(&mut self, cx: &mut gpui::Context<Self>) {
+        self.save(cx);
+    }
+
+    /// Fails in the way an unusable model does when the user sends a prompt.
+    pub(crate) fn fail_validation(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let mut model = self.model(cx);
+        model.id = Some("-invalid".into());
+        assert!(model.validate().is_err());
+        self.record.model = Some(model);
+        self.draft(window, cx)
+            .update(cx, |draft, cx| draft.set_value("Go", window, cx));
+        self.submit(window, cx);
+    }
+
+    /// The whole reply at the end, and the part of it the last row shows.
+    /// White space is collapsed, because Markdown drops some of it.
+    pub(crate) fn reply_and_drawn_tail(&self, cx: &gpui::App) -> (String, Option<String>) {
+        let item = self.turns().last().unwrap().items.last().unwrap();
+        let ItemContent::Text(reply) = &item.content else {
+            panic!("not a reply");
+        };
+        let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let drawn = self.live.read(cx).drawn_tail(cx);
+        (words(reply), drawn.as_deref().map(words))
+    }
+
+    pub(crate) fn draft_text(&self, cx: &gpui::App) -> Option<String> {
+        Some(self.draft.as_ref()?.read(cx).value().to_string())
+    }
+
+    /// Blocks until the archive has finished every job queued before this one.
+    pub(crate) fn drain(&self) {
+        let archive = self.archive.as_ref().unwrap();
+        let _ = archive.load("/nowhere".into()).recv_blocking();
     }
 
     pub(crate) fn receive_partial_reply(
@@ -245,7 +294,10 @@ fn request_buttons_send_the_displayed_decision(cx: &mut TestAppContext) {
         wait(&chat, view, |chat| {
             chat.request_id().is_some() || !chat.busy()
         });
-        assert_eq!(chat.read_with(view, |chat, _| chat.badge().0), "Waiting");
+        assert_eq!(
+            chat.read_with(view, |chat, _| chat.state().label()),
+            "Waiting"
+        );
         let panel = view.debug_bounds("request").unwrap();
         assert!(panel.bottom() <= view.debug_bounds("composer").unwrap().top());
         assert!(view.debug_bounds("stop").unwrap().bottom() <= px(484.));
@@ -277,7 +329,7 @@ fn request_buttons_send_the_displayed_decision(cx: &mut TestAppContext) {
         assert!(view.debug_bounds("request").is_none());
         assert!(view.debug_bounds("send").is_some());
         assert_eq!(
-            chat.read_with(view, |chat, _| chat.badge().0),
+            chat.read_with(view, |chat, _| chat.state().label()),
             if button == "stop" { "Stopped" } else { "Done" }
         );
     }
@@ -321,3 +373,29 @@ fn release_over_replacement(
 mod composer;
 mod replies;
 mod worktrees;
+
+#[gpui::test]
+fn a_chat_builds_its_draft_when_it_is_first_shown(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    let project = tempfile::tempdir().unwrap();
+    let chat = cx.new(|cx| Chat::new(Record::new(project.path().into()), None, cx));
+    chat.read_with(cx, |chat, _| {
+        assert!(chat.draft.is_none());
+        assert!(chat.untouched());
+        assert!(!chat.checkout.repository);
+    });
+    // The checkout is looked up on show, so it isn't stale by then.
+    fs::create_dir(project.path().join(".git")).unwrap();
+    let shown = chat.clone();
+    let (_, cx) = cx.add_window_view(move |w, cx| Root::new(shown, w, cx));
+    cx.run_until_parked();
+    assert!(chat.read_with(cx, |chat, _| chat.checkout.repository));
+    let draft = chat.read_with(cx, |chat, _| chat.draft.clone().unwrap());
+    cx.update(|w, cx| chat.update(cx, |chat, cx| chat.draft_focus(w, cx).focus(w, cx)));
+    cx.simulate_input("unsent words");
+    chat.read_with(cx, |chat, cx| {
+        assert_eq!(chat.draft.as_ref(), Some(&draft));
+        assert_eq!(draft.read(cx).value(), "unsent words");
+        assert!(!chat.untouched());
+    });
+}

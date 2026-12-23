@@ -80,7 +80,7 @@ fn separate_prompts_use_separate_checkouts_and_resume_in_place(cx: &mut TestAppC
         click(w, "send");
         wait(&chat, w, |chat| !chat.busy() && chat.agent.is_none());
         let path = chat.read_with(w, |chat, _| {
-            assert_eq!(chat.badge().0, "Done", "{:?}", chat.error);
+            assert_eq!(chat.state().label(), "Done", "{:?}", chat.error);
             assert!(chat.branch_name().unwrap().starts_with("globe/"));
             chat.working_directory()
         });
@@ -127,7 +127,10 @@ fn separate_prompts_use_separate_checkouts_and_resume_in_place(cx: &mut TestAppC
     wait(&chat, w, |c| !c.busy());
     chat.read_with(w, |chat, cx| {
         assert!(chat.error.is_some());
-        assert_eq!(chat.draft.read(cx).value(), "must not reach project");
+        assert_eq!(
+            chat.draft.as_ref().unwrap().read(cx).value(),
+            "must not reach project"
+        );
         assert_eq!(chat.turns().len(), 2);
     });
     assert_eq!(
@@ -176,7 +179,10 @@ fn setup_selects_a_base_and_review_round_trips_to_the_draft(cx: &mut TestAppCont
     assert!(w.debug_bounds("git-empty").is_some());
     click(w, "git-back");
     chat.read_with(w, |chat, cx| {
-        assert_eq!(chat.draft.read(cx).value(), "unfinished draft")
+        assert_eq!(
+            chat.draft.as_ref().unwrap().read(cx).value(),
+            "unfinished draft"
+        )
     });
     assert!(w.debug_bounds("send").is_some());
     assert_eq!(git(&root, &["branch", "--show-current"]), "main");
@@ -206,7 +212,10 @@ fn invalid_branch_keeps_setup_open_and_the_original_draft_intact(cx: &mut TestAp
     );
     click(w, "git-cancel-setup");
     chat.read_with(w, |chat, cx| {
-        assert_eq!(chat.draft.read(cx).value(), "keep this draft");
+        assert_eq!(
+            chat.draft.as_ref().unwrap().read(cx).value(),
+            "keep this draft"
+        );
         assert_eq!(chat.working_directory(), root);
     });
 }
@@ -229,11 +238,13 @@ fn cancelling_a_queued_prompt_keeps_the_checkout_and_never_starts_the_agent(
             chat.stop(cx);
         });
     });
+    assert!(w.debug_bounds("preparing").is_some());
     wait(&chat, w, |chat| !chat.busy());
+    assert!(w.debug_bounds("preparing").is_none());
     chat.read_with(w, |chat, cx| {
         assert!(chat.agent.is_none());
         assert!(chat.branch_name().is_some());
-        assert_eq!(chat.draft.read(cx).value(), "do not send");
+        assert_eq!(chat.draft.as_ref().unwrap().read(cx).value(), "do not send");
         assert_eq!(
             fs::read_to_string(chat.working_directory().join("module")).unwrap(),
             "base"
@@ -246,10 +257,36 @@ fn cancelling_a_queued_prompt_keeps_the_checkout_and_never_starts_the_agent(
     assert!(record.session.turns().is_empty());
 }
 
+/// A Codex that answers one prompt in `cwd` and keeps what it was sent in `codex-input`.
+pub(super) fn codex(dir: &Path, cwd: &Path, model: &str) -> PathBuf {
+    let program = dir.join("mock codex");
+    let result = serde_json::json!({"model":model,"modelProvider":"openai","thread":{"id":"thread"},"cwd":cwd,
+        "sandbox":{"type":"workspaceWrite"},"approvalPolicy":"on-request","approvalsReviewer":"user"});
+    let script = r#"#!/bin/sh
+set -eu
+[ "$1" = "app-server" ]
+recv() { IFS= read -r line; printf '%s\n' "$line" >> codex-input; }
+recv
+echo '{"id":0,"result":{}}'
+recv
+recv
+echo '{"id":1,"result":CONFIG}'
+recv
+echo '{"id":2,"result":{"turn":{"id":"t","status":"inProgress"}}}'
+echo '{"method":"item/started","params":{"threadId":"thread","turnId":"t","item":{"type":"agentMessage","id":"a","text":""}}}'
+echo '{"method":"item/completed","params":{"threadId":"thread","turnId":"t","item":{"type":"agentMessage","id":"a","text":"Codex reply"}}}'
+echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t","status":"completed"}}}'
+"#;
+    fs::write(&program, script.replace("CONFIG", &result.to_string())).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    program
+}
+
 fn use_model(w: &mut gpui::VisualTestContext, selector: &'static str) {
     click(w, "choose-model");
     assert!(w.debug_bounds("model-picker").is_some());
     click(w, selector);
+    w.simulate_keystrokes("escape");
     assert!(w.debug_bounds("model-picker").is_none());
 }
 
@@ -287,39 +324,24 @@ fn provider_change_keeps_the_worktree_but_separates_histories(cx: &mut TestAppCo
     wait(&chat, w, |chat| !chat.busy() && chat.agent.is_none());
     let args = fs::read_to_string(cwd.join("args")).unwrap();
     assert!(args.contains("--model\nopus\n") && args.contains("--resume\n"));
-    let program = temp.path().join("mock codex");
-    let result = serde_json::json!({"model":"local-model","modelProvider":"openai","thread":{"id":"thread"},"cwd":cwd,
-        "sandbox":{"type":"workspaceWrite"},"approvalPolicy":"on-request","approvalsReviewer":"user"});
-    let script = r#"#!/bin/sh
-set -eu
-[ "$1" = "app-server" ]
-recv() { IFS= read -r line; printf '%s\n' "$line" >> codex-input; }
-recv
-echo '{"id":0,"result":{}}'
-recv
-recv
-echo '{"id":1,"result":CONFIG}'
-recv
-echo '{"id":2,"result":{"turn":{"id":"t","status":"inProgress"}}}'
-echo '{"method":"item/started","params":{"threadId":"thread","turnId":"t","item":{"type":"agentMessage","id":"a","text":""}}}'
-echo '{"method":"item/completed","params":{"threadId":"thread","turnId":"t","item":{"type":"agentMessage","id":"a","text":"Codex reply"}}}'
-echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t","status":"completed"}}}'
-"#;
-    fs::write(&program, script.replace("CONFIG", &result.to_string())).unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    let program = codex(temp.path(), &cwd, "local-model");
     chat.update(w, |chat, _| chat.executable = Some(program));
     w.simulate_input("use this draft");
     click(w, "choose-model");
     w.simulate_input("local-model");
-    click(w, "model-custom-codex");
+    click(w, "model-typed-codex");
+    w.simulate_keystrokes("escape");
     assert!(w.debug_bounds("handoff").is_some());
     chat.read_with(w, |chat, cx| {
-        assert_eq!(chat.draft.read(cx).value(), "use this draft")
+        assert_eq!(
+            chat.draft.as_ref().unwrap().read(cx).value(),
+            "use this draft"
+        )
     });
     click(w, "send");
     wait(&chat, w, |chat| !chat.busy() && chat.agent.is_none());
     chat.read_with(w, |chat, _| {
-        assert_eq!(chat.badge().0, "Done", "{:?}", chat.error);
+        assert_eq!(chat.state().label(), "Done", "{:?}", chat.error);
         assert_eq!(chat.working_directory(), cwd);
         assert_eq!(chat.turns().len(), 3);
         assert_eq!(chat.record.sources[&0].model.provider, Provider::Claude);
@@ -342,10 +364,10 @@ echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t",
     let (chat, w) = open(cx, saved, &worker);
     chat.update(w, |chat, _| chat.executable = Some(claude));
     w.simulate_input("next request");
-    use_model(w, "model-claude");
+    use_model(w, "model-fable");
     click(w, "handoff");
     chat.read_with(w, |chat, cx| {
-        let draft = chat.draft.read(cx).value();
+        let draft = chat.draft.as_ref().unwrap().read(cx).value();
         assert!(draft.contains("Codex reply"));
         assert!(draft.ends_with("next request"));
         assert_eq!(chat.turns().len(), 3);
@@ -354,7 +376,7 @@ echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t",
     wait(&chat, w, |chat| !chat.busy() && chat.agent.is_none());
     let args = fs::read_to_string(cwd.join("args")).unwrap();
     assert!(!args.contains("--resume"), "{args}");
-    assert!(!args.contains("--model"));
+    assert!(args.contains("--model\nfable\n"));
     assert!(
         fs::read_to_string(cwd.join("module"))
             .unwrap()
@@ -383,7 +405,10 @@ fn terminal_opens_in_a_persistent_isolated_checkout(cx: &mut TestAppContext) {
     assert_eq!(fs::read_to_string(cwd.join("module")).unwrap(), "base");
     click(w, "tool-back");
     chat.read_with(w, |chat, cx| {
-        assert_eq!(chat.draft.read(cx).value().as_ref(), "pending question")
+        assert_eq!(
+            chat.draft.as_ref().unwrap().read(cx).value().as_ref(),
+            "pending question"
+        )
     });
     click(w, "terminal");
     wait(&chat, w, |chat| !chat.busy());
@@ -542,8 +567,8 @@ fn imported_chat_resumes_in_a_verified_worktree_or_offers_an_editable_handoff(
     click(w, "fresh-session");
     click(w, "handoff");
     other.read_with(w, |chat, cx| {
-        assert!(chat.record.resume(chat.model()).is_none());
-        let draft = chat.draft.read(cx).value();
+        assert!(chat.record.resume(chat.choice()).is_none());
+        let draft = chat.draft_value(cx);
         assert!(draft.contains("Previous question") && draft.contains("Previous answer"));
         assert!(!chat.busy());
     });

@@ -34,12 +34,13 @@ fn a_space_profile_is_one_edit_and_keeps_the_folder(cx: &mut TestAppContext) {
         s.preferences = Some(file.clone());
         s.spaces[0].project.clone()
     });
+    click(cx, "space-menu");
     click(cx, "profile");
     cx.simulate_input("  Side project  ");
     click(cx, "profile-symbol-9");
     click(cx, "profile-model");
-    assert!(cx.debug_bounds("model-inherit").is_none());
-    click(cx, "model-codex");
+    click(cx, "model-gpt-6.3-astra");
+    assert!(cx.debug_bounds("model-picker").is_none());
     assert!(!file.exists());
     click(cx, "profile-save");
     assert!(cx.debug_bounds("composer").is_some());
@@ -51,8 +52,8 @@ fn a_space_profile_is_one_edit_and_keeps_the_folder(cx: &mut TestAppContext) {
     assert_eq!(saved.profile.model.provider, Provider::Codex);
     shell.read_with(cx, |s, cx| {
         assert_eq!(
-            s.spaces[0].threads[0].read(cx).model(),
-            &saved.profile.model
+            s.spaces[0].threads[0].read(cx).model(cx),
+            saved.profile.model
         );
     });
 
@@ -85,10 +86,11 @@ fn changing_swipe_order_preserves_the_selected_space_and_its_page(cx: &mut TestA
     let file = storage.path().join("spaces.json");
     shell.update(cx, |s, _| s.preferences = Some(file.clone()));
     let folder = storage.path().canonicalize().unwrap();
+    click(cx, "space-menu");
     click(cx, "open-folder");
     cx.simulate_path_prompt_response(|_| Some(vec![folder.clone()]));
     cx.run_until_parked();
-    click(cx, "example");
+    click(cx, "graph-toggle");
     click(cx, "settings");
     click(cx, "spaces");
     click(cx, "space-up-1");
@@ -100,8 +102,8 @@ fn changing_swipe_order_preserves_the_selected_space_and_its_page(cx: &mut TestA
     assert_eq!(saved.projects[1].root, folder);
     assert_eq!(saved.active, 1);
     click(cx, "done");
-    assert!(cx.debug_bounds("transcript").is_some());
-    click(cx, "prev-space");
+    assert!(cx.debug_bounds("back").is_some());
+    click(cx, "space-0");
     assert!(cx.debug_bounds("composer").is_some());
 }
 
@@ -121,21 +123,31 @@ fn the_switcher_shows_background_work_and_keeps_the_active_space_visible(cx: &mu
         cx.notify();
     });
     cx.run_until_parked();
+    click(cx, "space-menu");
     click(cx, "open-folder");
     assert!(cx.did_prompt_for_paths());
     cx.simulate_path_prompt_response(|_| Some(folders));
     cx.run_until_parked();
     let last = cx.debug_bounds("space-8").unwrap();
-    assert!(last.right() <= cx.debug_bounds("next-space").unwrap().left());
+    assert!(last.right() <= cx.debug_bounds("more-spaces").unwrap().left());
     assert!(cx.debug_bounds("space-status-8").is_none());
-    cx.update(|window, cx| {
-        shell.update(cx, |s, cx| {
-            s.spaces[8].threads[0].update(cx, |chat, cx| chat.receive_partial_reply(window, cx));
-        })
-    });
-    click(cx, "prev-space");
+    let start = |i: usize, cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                s.spaces[i].threads[0]
+                    .update(cx, |chat, cx| chat.receive_partial_reply(window, cx));
+            })
+        });
+        cx.run_until_parked();
+    };
+    start(8, cx);
+    click(cx, "space-0");
     assert!(cx.debug_bounds("space-status-8").is_some());
-    assert!(cx.debug_bounds("space-status-7").is_none());
+    assert!(cx.debug_bounds("space-status-1").is_none());
+    // An agent brings its space into the switcher.
+    assert!(cx.debug_bounds("space-6").is_none());
+    start(6, cx);
+    assert!(cx.debug_bounds("space-status-6").is_some());
     click(cx, "space-8");
     assert_eq!(shell.read_with(cx, |s, _| s.active), 8);
 }
@@ -153,19 +165,21 @@ fn overrides_stay_with_their_thread_and_pins_stay_with_their_space(cx: &mut Test
             let chat = space.threads[space.selected].read(cx);
             (
                 s.active,
-                chat.model().provider,
+                chat.model(cx).provider,
                 chat.pinned(),
                 chat.id().to_owned(),
             )
         })
     };
+    click(w, "space-menu");
     click(w, "profile");
     click(w, "profile-model");
-    click(w, "model-codex");
+    click(w, "model-gpt-6.2-sol");
     click(w, "profile-save");
     assert_eq!(selected(w).1, Provider::Codex);
     click(w, "choose-model");
-    click(w, "model-claude");
+    click(w, "model-opus");
+    w.simulate_keystrokes("escape");
     click(w, "pin");
     assert!(w.debug_bounds("pinned-threads").is_some());
     let first = selected(w);
@@ -182,6 +196,7 @@ fn overrides_stay_with_their_thread_and_pins_stay_with_their_space(cx: &mut Test
             .as_ref(),
         Some(&first.3)
     );
+    click(w, "space-menu");
     click(w, "open-folder");
     w.simulate_path_prompt_response(|_| Some(vec![storage.path().to_owned()]));
     w.run_until_parked();
@@ -191,8 +206,11 @@ fn overrides_stay_with_their_thread_and_pins_stay_with_their_space(cx: &mut Test
     w.simulate_keystrokes("cmd-1");
     assert_eq!(selected(w), first);
     click(w, "choose-model");
-    click(w, "model-inherit");
-    assert_eq!(selected(w).1, Provider::Codex);
+    click(w, "model-gpt-6.2-sol");
+    // The panel stays open after a choice, so that the effort can be set as well.
+    assert!(w.debug_bounds("model-picker").is_some());
+    w.simulate_keystrokes("escape");
+    assert_eq!((selected(w).0, selected(w).1), (0, Provider::Codex));
     w.simulate_keystrokes("ctrl-tab");
     assert_eq!(selected(w).0, 1);
     w.simulate_keystrokes("ctrl-shift-tab");
@@ -207,6 +225,7 @@ fn swiping_the_rail_keeps_the_content_card_in_place(cx: &mut TestAppContext) {
     use gpui::{ScrollDelta, ScrollEvent, TouchPhase, point};
     let (shell, w) = setup(cx);
     let dir = tempfile::tempdir().unwrap();
+    click(w, "space-menu");
     click(w, "open-folder");
     w.simulate_path_prompt_response(|_| Some(vec![dir.path().to_owned()]));
     w.run_until_parked();

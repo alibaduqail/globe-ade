@@ -57,7 +57,7 @@ impl Chat {
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(0xe0daee));
         let can_edit = !self.busy() && !self.archived() && self.rename.is_none();
-        Some(if let Some(tree) = &self.record.worktree {
+        let bar = if let Some(tree) = &self.record.worktree {
             let path = self.working_directory();
             bar.child(title.child(tree.branch.clone()))
                 .child(
@@ -99,7 +99,11 @@ impl Chat {
                     || "New threads are isolated".to_owned(),
                     |name| format!("Imported from {name}"),
                 ))
-        })
+        };
+        let step = self.checkout.preparing.as_ref().map(|step| step.label());
+        Some(bar.when_some(step, |bar, step| {
+            bar.child(div().debug_selector(|| "preparing".into()).child(step))
+        }))
     }
 
     pub(in crate::chat) fn setup_view(&self, form: &Setup, cx: &mut Context<Self>) -> Div {

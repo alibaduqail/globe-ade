@@ -15,6 +15,7 @@ fn fixtures() -> PathBuf {
 }
 
 /// Every recording's name, sorted.
+/// Every recorded session. `models` is an exchange that starts none.
 pub fn recording_names() -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(fixtures())
         .expect("the fixtures folder exists")
@@ -22,6 +23,7 @@ pub fn recording_names() -> Vec<String> {
             let name = entry.expect("readable entry").file_name();
             name.to_str()?.strip_suffix(".jsonl").map(str::to_owned)
         })
+        .filter(|name| name != "models")
         .collect();
     names.sort();
     names

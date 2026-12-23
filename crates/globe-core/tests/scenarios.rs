@@ -235,7 +235,8 @@ fn interrupt_tool() {
     let replay = replay(recording("interrupt-tool"));
     let turn = only(replay.session.turns());
     assert_eq!(turn.state, INTERRUPTED);
-    let call = tool_call(only(&turn.items));
+    let item = only(&turn.items);
+    let call = tool_call(item);
     assert_eq!(call.name, "Bash");
     assert_eq!(call.result.as_ref().map(|r| r.is_error), Some(true));
 }
@@ -312,7 +313,8 @@ fn resume() {
     let second = replay(recording("resume-2")).session;
     let id = |s: &globe_core::session::Session| s.info().expect("a turn started").id.clone();
     assert_eq!(id(&first), id(&second));
-    assert_eq!(texts(only(second.turns())), ["marigold"]);
+    let turn = only(second.turns());
+    assert_eq!(texts(turn), ["marigold"]);
 }
 
 #[test]

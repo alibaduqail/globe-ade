@@ -323,6 +323,23 @@ fn each_thing_in_the_way_has_its_own_next_step(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn it_connects_by_itself_once_tailscale_runs(cx: &mut TestAppContext) {
+    let computer = Computer::new();
+    computer.status("Stopped", &json!({"https": null}));
+    fs::write(computer.file("phone-access.json"), r#"{"on":true}"#).unwrap();
+    let (shell, cx) = computer.open(cx);
+    assert_eq!(problem(&shell, cx), Some(Problem::NotRunning));
+    computer.status("Running", &json!({"https": null}));
+    cx.executor().advance_clock(Duration::from_secs(30));
+    cx.run_until_parked();
+    assert!(ready(&shell, cx));
+    let port = port(&shell, cx).unwrap();
+    assert_eq!(computer.served(), Some(format!("http://127.0.0.1:{port}")));
+    // The page was never opened, and a phone gets in.
+    Phone::connect(port);
+}
+
+#[gpui::test]
 fn without_tailscale_the_page_says_to_install_it(cx: &mut TestAppContext) {
     let computer = Computer::new();
     fs::remove_file(computer.file("tailscale")).unwrap();

@@ -27,6 +27,9 @@ use std::{
 const PORT: u16 = 8790;
 /// The empty modules a reader needs around a code.
 const QUIET: usize = 4;
+/// How soon to look again while Tailscale is not running, as after a restart
+/// of the computer when it comes up later than Globe.
+const AGAIN: Duration = Duration::from_secs(30);
 
 /// A stand-in for `tailscale`. With one set, the listener takes any free port.
 #[cfg(test)]
@@ -151,6 +154,8 @@ pub(super) struct PhoneAccess {
     /// The last of the jobs that have to run one after another.
     work: Option<Task<()>>,
     watching: Option<Task<()>>,
+    /// Waits to look for Tailscale again.
+    again: Option<Task<()>>,
     /// Counts the switch, so that what an earlier setting started is dropped.
     round: usize,
     switched: bool,
@@ -276,6 +281,7 @@ impl PhoneAccess {
             removing: None,
             work: None,
             watching: None,
+            again: None,
             round: 0,
             switched: false,
         };
@@ -327,6 +333,7 @@ impl PhoneAccess {
     fn close(&mut self) {
         self.round += 1;
         self.watching = None;
+        self.again = None;
         self.pairing = Pairing::None;
         self.devices.clear();
         self.removing = None;
@@ -391,6 +398,7 @@ impl PhoneAccess {
                     this.listener = Some(Arc::new(listener));
                     this.watch(cx);
                     this.refresh(cx);
+                    this.link = Link::Busy("Checking Tailscale…");
                     this.publish(cx);
                 }
                 Err(error) => {
@@ -408,14 +416,13 @@ impl PhoneAccess {
             return;
         };
         let (program, local, round) = (self.program.clone(), listener.port(), self.round);
-        if !matches!(self.link, Link::Ready(_)) {
-            self.link = Link::Busy("Checking Tailscale…");
-        }
         let job = move || {
             let before = store.ports().clone();
             // On disk before the handler exists, so that a crash leaves a trace.
             let note = || {
-                store.ports().push(local);
+                if !before.contains(&local) {
+                    store.ports().push(local);
+                }
                 let _ = store.write();
             };
             let published = tailscale(program)
@@ -430,6 +437,12 @@ impl PhoneAccess {
             let Some(listener) = this.listener.as_ref().filter(|_| this.round == round) else {
                 return;
             };
+            this.again = matches!(published, Err(Problem::NotRunning)).then(|| {
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(AGAIN).await;
+                    let _ = this.update(cx, |this, cx| this.publish(cx));
+                })
+            });
             match published {
                 Ok(name) => {
                     listener.set_public_name(Some(&name));
@@ -485,7 +498,11 @@ impl PhoneAccess {
     /// Looks again, when the page is shown or the user asks.
     pub fn check(&mut self, cx: &mut Context<Self>) {
         match self.link {
-            Link::Ready(_) | Link::Problem(_) => self.publish(cx),
+            Link::Ready(_) => self.publish(cx),
+            Link::Problem(_) => {
+                self.link = Link::Busy("Checking Tailscale…");
+                self.publish(cx);
+            }
             Link::Broken(_) if self.on() => self.start(cx),
             _ => {}
         }
@@ -734,11 +751,15 @@ impl PhoneAccess {
 
     fn devices_view(&self, cx: &mut Context<Self>) -> Div {
         let list = div().w_full().flex().flex_col();
-        if self.listener.is_none() {
+        if !self.on() {
             return list.child(line(
-                "Phones you paired stay paired while this is off. Turn it on to see or remove \
-                 them.",
+                "No phone can connect while this is off. Turn it on to see or remove the phones \
+                 you paired.",
             ));
+        }
+        // It is still starting, or could not.
+        if self.listener.is_none() {
+            return list;
         }
         let list = list.child(
             div()

@@ -32,6 +32,8 @@ pub enum ErrorCode {
     Busy,
     OutcomeUnknown,
     TooManyConnections,
+    /// The host tried and could not. The message says why.
+    Failed,
     /// A code from a newer host.
     #[serde(other)]
     Unknown,
@@ -74,6 +76,7 @@ impl ErrorCode {
                 "Globe can't tell whether that happened. Check the thread before you try again."
             }
             Self::TooManyConnections => "Too many devices are connected. Close one and try again.",
+            Self::Failed => "Globe tried and could not.",
             Self::Unknown => "Globe couldn't do that.",
         }
     }

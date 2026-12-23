@@ -23,6 +23,25 @@ pub const MODEL_WORD_BYTES: usize = 180;
 /// The largest whole number every JSON reader keeps exactly.
 pub const MAX_SEQ: u64 = (1 << 53) - 1;
 
+/// Binds the host: the text of one tool call's input, and of its output, that a
+/// phone gets.
+pub const TOOL_TEXT_BYTES: usize = 4 * 1024;
+/// Binds the host: the turns in a snapshot, and in one `load_earlier`.
+pub const SNAPSHOT_TURNS: usize = 20;
+
+/// Binds the host: the wrong tries, over all connections, that end a code.
+pub const PAIRING_ATTEMPTS: u32 = 5;
+/// Binds the host: the connections it serves at once.
+pub const CONNECTIONS: usize = 8;
+/// Binds the host: the watches one connection holds at once.
+pub const WATCHES: usize = 16;
+/// Binds the host: the changes of one connection that still wait for a result.
+pub const PENDING_CHANGES: usize = 32;
+/// Binds the host: how long a connection has to finish the handshake and sign in.
+pub const SIGN_IN_LIMIT: Duration = Duration::from_secs(10);
+/// Binds the host: how long it may take to hand one message to a connection.
+pub const WRITE_LIMIT: Duration = Duration::from_secs(10);
+
 /// Binds the client, which sends `ping` this often.
 pub const PING_INTERVAL: Duration = Duration::from_secs(5);
 /// Binds both sides: each drops a connection that says nothing for this long.

@@ -142,7 +142,7 @@ A closed connection ends all its watches. A disconnect never stops a turn.
 
 ### load_earlier
 
-`before` is the oldest turn you hold. Put the returned turns in front. `earlier` says whether there are more.
+`before` is the oldest turn you hold. The reply has up to 20 turns before it. Put them in front. `earlier` says whether there are more.
 
 ```json
 {"id":"00000000-0000-4000-8000-000000000014","op":"load_earlier","thread":"thread-1","before":"2"}
@@ -312,7 +312,7 @@ The states use the same words as the computer:
 
 A thread watch pushes three things:
 
-- `snapshot` has the latest turns. It replaces everything you hold for the thread, including older turns you loaded.
+- `snapshot` has the latest 20 turns. It replaces everything you hold for the thread, including older turns you loaded.
 - `changes` has small changes to apply in order. One message can cover many events.
 - `status` has everything else. Each one replaces the last.
 
@@ -340,6 +340,8 @@ An item has `id` and `kind`. Text is Markdown.
 | `tool` | `name`, a short `input`, and `state` |
 
 A tool `state` is `running`, `done`, `failed` or `aborted`. `done` and `failed` also have `output` and `shortened`. When `shortened` is true, the host cut the output, so mark it.
+
+The host sends at most 4 KiB of `input` and of `output`. A cut `input` ends with `…`. A cut `output` keeps its start and its end, with `…` between them. `input` is a short summary: the command or the file names when the call has them. It is empty while the agent is still writing the call. The `input` of an open request is different: it is exact.
 
 ### Changes
 
@@ -443,6 +445,11 @@ An error has `code` and `message`. Act on `code`. Show `message` if you have not
 | `busy` | The thread takes no prompt right now, as while it stops | Keep the text and let the user retry |
 | `outcome_unknown` | No record of that change | Say the result is unknown. Let the user check the thread |
 | `too_many_connections` | The host has no room | Retry later with backoff |
+| `failed` | Globe tried and could not. `message` says why | Show the message |
+
+The `message` of `failed` comes from Globe on the computer. Like tool input, it can name files.
+
+A host sends `busy` also for a connection that already holds 16 watches, or has 32 changes waiting for a result.
 
 Two errors can come without a request, as `type` `error`:
 
@@ -487,8 +494,14 @@ The pairing code, device lifetime and ping times come from [T3 Code](https://git
 | `seq` | 2^53 - 1 | Both |
 | Ping | Every 5 seconds | App sends, host replies |
 | Silence before a drop | 15 seconds | Both |
-
-The host also limits pairing attempts and open connections.
+| Tool `input` or `output` | 4 KiB (4,096 bytes of UTF-8) | Host |
+| Turns in a snapshot or a `load_earlier` reply | 20 | Host |
+| Wrong codes, over all connections | 5, then the code is dead | Host |
+| Connections at once | 8 | Host |
+| Watches of one connection | 16 | Host |
+| Changes of one connection that wait for a result | 32 | Host |
+| Handshake and signing in, from the first byte | 10 seconds | Host |
+| One message to the app | 10 seconds to send, or the host drops the connection | Host |
 
 ## Never logged
 

@@ -10,4 +10,6 @@ disallowed-methods = [
     { path = "std::fs::File::create_new", reason = "everyone can read the file. Use `saved_file::prepare` and `persist_noclobber`" },
     { path = "std::fs::File::options", reason = "everyone can read a file it creates. Use `saved_file::prepare`" },
     { path = "std::fs::OpenOptions::new", reason = "everyone can read a file it creates. Use `saved_file::prepare`" },
+    { path = "gpui::StatefulInteractiveElement::on_click", reason = "a click could land on whatever replaced the pressed item. Import `crate::press::Press` and call `.acts_on(…)` before `.on_click(…)`" },
+    { path = "gpui_component::button::Button::on_click", reason = "a click could land on whatever replaced the pressed item. Use `button` from `crate::press`, and name what the click acts on" },
 ]

@@ -15,6 +15,7 @@ use globe_core::{
 use gpui::{prelude::*, *};
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use std::{
+    borrow::Cow,
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -89,18 +90,41 @@ impl State {
     }
 }
 
+/// Everything the shell can read about a chat. The shell redraws when one of
+/// these changes, so [`Chat`] keeps its own accessors private: a fact that isn't
+/// here would go stale in the sidebar.
 #[derive(PartialEq)]
-pub(crate) struct Summary {
-    title: String,
-    branch: Option<String>,
-    state: State,
-    pinned: bool,
-    archived: bool,
-    settled: bool,
-    vacant: bool,
-    unread: bool,
-    needs_attention: bool,
-    busy: bool,
+pub(crate) struct Summary<'a> {
+    pub title: Cow<'a, str>,
+    pub branch: Option<Cow<'a, str>>,
+    pub state: State,
+    pub pinned: bool,
+    pub archived: bool,
+    pub settled: bool,
+    /// Unsent text puts a new thread at the top of the sidebar.
+    pub drafted: bool,
+    /// An empty new thread. The sidebar leaves it out, and opening another
+    /// thread drops it.
+    pub vacant: bool,
+    pub unread: bool,
+    pub needs_attention: bool,
+    pub busy: bool,
+    pub can_settle: bool,
+}
+
+impl Summary<'_> {
+    /// Neither settled nor archived.
+    pub fn open(&self) -> bool {
+        !self.settled && !self.archived
+    }
+
+    pub fn into_owned(self) -> Summary<'static> {
+        Summary {
+            title: self.title.into_owned().into(),
+            branch: self.branch.map(|branch| branch.into_owned().into()),
+            ..self
+        }
+    }
 }
 
 struct Agent {
@@ -243,7 +267,7 @@ impl Chat {
         &self.record.id
     }
 
-    pub fn pinned(&self) -> bool {
+    fn pinned(&self) -> bool {
         self.record.pinned
     }
 
@@ -256,10 +280,6 @@ impl Chat {
         }
     }
 
-    pub fn unread(&self) -> bool {
-        self.unread
-    }
-
     pub fn mark_read(&mut self, cx: &mut Context<Self>) {
         if self.unread {
             self.unread = false;
@@ -267,30 +287,20 @@ impl Chat {
         }
     }
 
-    pub fn title(&self) -> &str {
-        &self.record.title
-    }
-    pub fn heading(&self) -> String {
-        self.record.heading()
-    }
-    pub fn archived(&self) -> bool {
+    fn archived(&self) -> bool {
         self.record.archived
     }
-    pub fn settled(&self) -> bool {
+    fn settled(&self) -> bool {
         self.record.settled && !self.archived()
     }
-    /// Neither settled nor archived.
-    pub fn open(&self) -> bool {
+    fn open(&self) -> bool {
         !self.settled() && !self.archived()
     }
-    /// Unsent text puts a new thread at the top of the sidebar.
-    pub fn drafted(&self) -> bool {
+    fn drafted(&self) -> bool {
         self.record.drafted() && self.open() && !self.busy()
     }
 
-    /// An empty new thread. The sidebar leaves it out, and opening another
-    /// thread drops it.
-    pub fn vacant(&self) -> bool {
+    fn vacant(&self) -> bool {
         self.record.vacant() && !self.tools.in_use() && !self.busy()
     }
 
@@ -307,14 +317,14 @@ impl Chat {
         self.can_reuse() && self.record.model.is_none() && self.record.effort.is_none()
     }
 
-    pub fn needs_attention(&self) -> bool {
+    fn needs_attention(&self) -> bool {
         !self.archived()
             && !self.stopping
             && self.pending.is_none()
             && self.record.session.status() == Status::WaitingOnUser
     }
 
-    pub fn busy(&self) -> bool {
+    fn busy(&self) -> bool {
         self.checkout.preparing.is_some() || self.stopping || self.agent_active()
     }
 
@@ -326,23 +336,24 @@ impl Chat {
             )
     }
 
-    /// Everything the sidebar shows of this chat.
-    pub fn summary(&self) -> Summary {
+    pub fn summary(&self) -> Summary<'_> {
         Summary {
-            title: self.heading(),
-            branch: self.branch_name().map(str::to_owned),
+            title: self.record.heading(),
+            branch: self.branch_name().map(Cow::from),
             state: self.state(),
             pinned: self.pinned(),
             archived: self.archived(),
             settled: self.settled(),
+            drafted: self.drafted(),
             vacant: self.vacant(),
             unread: self.unread,
             needs_attention: self.needs_attention(),
             busy: self.busy(),
+            can_settle: self.can_settle(),
         }
     }
 
-    pub fn state(&self) -> State {
+    fn state(&self) -> State {
         if let Some(pending) = &self.checkout.preparing {
             return State::Preparing(pending.label());
         }
@@ -828,7 +839,7 @@ impl Chat {
         cx.notify();
     }
 
-    pub fn can_settle(&self) -> bool {
+    fn can_settle(&self) -> bool {
         !self.record.unsent() && !self.archived() && !self.busy()
     }
 

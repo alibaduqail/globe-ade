@@ -3,6 +3,7 @@ use super::settings::button;
 use crate::{
     accounts::{Provider, Status},
     logo,
+    press::{Fixed, Press},
 };
 use gpui::{prelude::*, *};
 use std::sync::{
@@ -208,6 +209,7 @@ impl Subscriptions {
             State::Ready(Status::SignedOut) | State::Incomplete => row.child(
                 button(name, "Sign in")
                     .debug_selector(move || format!("sign-in-{name}"))
+                    .acts_on(Fixed)
                     .on_click(cx.listener(move |this, _, _, cx| this.sign_in(provider, cx))),
             ),
             State::SigningIn(job) => {
@@ -215,6 +217,7 @@ impl Subscriptions {
                 row.child(
                     button(name, "Cancel")
                         .debug_selector(move || format!("cancel-{name}"))
+                        .acts_on(Fixed)
                         .on_click(cx.listener(move |_, _, _, cx| {
                             flag.store(true, Ordering::Relaxed);
                             cx.notify();
@@ -232,7 +235,8 @@ impl Subscriptions {
                             "Sign-in help ↗"
                         },
                     )
-                    .on_click(move |_, _, cx| cx.open_url(provider.guide(missing))),
+                    .acts_on(provider.guide(missing))
+                    .on_click(|url, _, cx| cx.open_url(url)),
                 )
             }
         }
@@ -290,7 +294,7 @@ impl Render for Subscriptions {
 #[cfg(test)]
 mod tests {
     use super::{State, Status, Subscriptions};
-    use gpui::{Modifiers, TestAppContext};
+    use gpui::{Modifiers, MouseButton, TestAppContext};
     use std::sync::atomic::Ordering;
 
     #[gpui::test]
@@ -313,6 +317,35 @@ mod tests {
                 matches!(&view.claude,State::SigningIn(job) if job.cancel.load(Ordering::Relaxed))
             );
             assert!(matches!(view.codex, State::Ready(Status::SignedIn(None))));
+        });
+    }
+
+    #[gpui::test]
+    fn cancel_does_not_start_a_new_sign_in_when_the_old_one_fails(cx: &mut TestAppContext) {
+        let (accounts, cx) = cx.add_window_view(|_, cx| {
+            let mut view = Subscriptions::new(cx);
+            view.claude = State::Ready(Status::SignedOut);
+            view
+        });
+        cx.run_until_parked();
+        let button = cx.debug_bounds("sign-in-Claude Code").unwrap();
+        cx.simulate_click(button.center(), Modifiers::default());
+        let cancel = cx.debug_bounds("cancel-Claude Code").unwrap().center();
+        cx.simulate_mouse_down(cancel, MouseButton::Left, Modifiers::default());
+        accounts.update(cx, |view, cx| {
+            view.claude = State::Incomplete;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let button = cx.debug_bounds("sign-in-Claude Code").unwrap();
+        assert!(button.contains(&cancel));
+        cx.simulate_mouse_up(cancel, MouseButton::Left, Modifiers::default());
+        accounts.read_with(cx, |view, _| {
+            assert!(matches!(view.claude, State::Incomplete));
+        });
+        cx.simulate_click(cancel, Modifiers::default());
+        accounts.read_with(cx, |view, _| {
+            assert!(matches!(view.claude, State::SigningIn(_)));
         });
     }
 }

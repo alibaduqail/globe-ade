@@ -144,8 +144,8 @@ mod tests {
             .spaces
             .iter()
             .map(|space| {
-                let selected = space.threads[space.selected].read(cx).title();
-                (space.threads.len(), selected.to_owned())
+                let selected = space.threads[space.selected].read(cx).summary().title;
+                (space.threads.len(), selected.into_owned())
             })
             .collect()
     }
@@ -191,7 +191,7 @@ mod tests {
         });
         shell.read_with(cx, |s, cx| {
             let chat = s.spaces[2].threads[s.spaces[2].selected].read(cx);
-            assert_eq!(chat.title(), "Third");
+            assert_eq!(chat.summary().title, "Third");
             assert_eq!(chat.draft_text(cx).as_deref(), Some("hello"));
         });
     }
@@ -226,7 +226,7 @@ mod tests {
         let prompt = vec![Event::Sent(Command::Prompt("Go".into()))];
         assert!(!load(1, "Interrupted", prompt));
         shell.read_with(cx, |s, cx| {
-            assert!(!s.spaces[1].threads[0].read(cx).busy());
+            assert!(!s.spaces[1].threads[0].read(cx).summary().busy);
         });
 
         // The space that loaded off screen is current as soon as it is shown.

@@ -5,6 +5,7 @@ use globe_core::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     fs, io,
     path::{Path, PathBuf},
@@ -157,11 +158,11 @@ impl Record {
     }
 
     /// The title. A draft without one goes by its first words.
-    pub fn heading(&self) -> String {
+    pub fn heading(&self) -> Cow<'_, str> {
         if self.untitled() && self.drafted() {
-            summary(&self.draft)
+            summary(&self.draft).into()
         } else {
-            self.title.clone()
+            self.title.as_str().into()
         }
     }
 

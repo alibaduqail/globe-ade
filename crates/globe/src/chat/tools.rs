@@ -1,5 +1,8 @@
 use super::{Chat, Page, submission::Submission, view::button};
-use crate::terminal::{TerminalAction, TerminalPane};
+use crate::{
+    press::{Fixed, Press},
+    terminal::{TerminalAction, TerminalPane},
+};
 use globe_core::git::{Checked, Workspace};
 use gpui::{prelude::*, *};
 use std::path::PathBuf;
@@ -82,8 +85,9 @@ impl Chat {
                 if let Some(view) = &self.tools.github {
                     view.update(cx, |view, cx| view.refresh(cx));
                 } else {
-                    let view =
-                        cx.new(|cx| crate::github::GitHub::new(target, self.title(), window, cx));
+                    let view = cx.new(|cx| {
+                        crate::github::GitHub::new(target, &self.record.title, window, cx)
+                    });
                     cx.subscribe_in(
                         &view,
                         window,
@@ -264,6 +268,7 @@ impl Chat {
         if self.tools.active.is_some() {
             bar = bar.child(
                 button("tool-back", "‹ Chat")
+                    .acts_on(Fixed)
                     .on_click(cx.listener(|this, _, w, cx| this.hide_tool(w, cx))),
             );
         }
@@ -282,23 +287,23 @@ impl Chat {
                     .text_size(px(12.))
                     .h(px(25.))
                     .when(self.tools.active == Some(tool), |b| b.bg(rgb(0x473e64)))
+                    .acts_on(Fixed)
                     .on_click(cx.listener(move |this, _, w, cx| this.open_tool(tool, w, cx))),
             );
         }
         if self.tools.active.is_some() {
+            let title = if self.tools.docked { "Expand" } else { "Split" };
             bar = bar.child(div().flex_1()).child(
-                button(
-                    "tool-split",
-                    if self.tools.docked { "Expand" } else { "Split" },
-                )
-                .text_size(px(12.))
-                .h(px(25.))
-                .px(px(8.))
-                .on_click(cx.listener(|this, _, w, cx| {
-                    this.tools.docked = !this.tools.docked;
-                    this.focus(w, cx);
-                    cx.notify();
-                })),
+                button("tool-split", title)
+                    .text_size(px(12.))
+                    .h(px(25.))
+                    .px(px(8.))
+                    .acts_on(title)
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.tools.docked = !this.tools.docked;
+                        this.focus(w, cx);
+                        cx.notify();
+                    })),
             );
         }
         bar

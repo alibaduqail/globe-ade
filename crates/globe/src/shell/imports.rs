@@ -2,6 +2,7 @@ use super::{Shell, settings::button};
 use crate::{
     discovery::{Candidate, Discovery},
     migration,
+    press::{Fixed, Press},
 };
 use gpui::{prelude::*, *};
 use std::{
@@ -121,6 +122,7 @@ impl Picker {
                             .when(!disabled, |s| {
                                 s.cursor_pointer()
                                     .hover(|s| s.bg(rgba(0xffffff12)))
+                                    .acts_on(Fixed)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(p) = &mut this.picker {
                                             match i {
@@ -230,13 +232,11 @@ impl Picker {
                     }),
             )
             .child(info)
-            .on_click(move |_, _, cx| {
+            .acts_on(root.to_path_buf())
+            .on_click(move |root, _, cx| {
                 shell.update(cx, |this, cx| {
                     if let Some(picker) = &mut this.picker
-                        && picker
-                            .folders
-                            .get(index)
-                            .is_some_and(|p| p.root == root.as_ref())
+                        && let Some(index) = picker.folders.iter().position(|p| p.root == *root)
                     {
                         if !picker.selected.insert(index) {
                             picker.selected.remove(&index);
@@ -253,6 +253,7 @@ impl Picker {
             if self.editing { "Done" } else { "Options…" },
         )
         .debug_selector(|| "import-options".into())
+        .acts_on(Fixed)
         .on_click(cx.listener(|this, _, _, cx| {
             if let Some(p) = &mut this.picker {
                 p.editing = !p.editing;
@@ -280,6 +281,7 @@ impl Picker {
                     .role(Role::Button)
                     .aria_selected(i == self.filter)
                     .when(i == self.filter, |s| s.bg(rgb(0x443c5d)))
+                    .acts_on(Fixed)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(picker) = &mut this.picker {
                             picker.filter = i;
@@ -298,6 +300,7 @@ impl Picker {
         let toggle_all = button("import-toggle-all", label)
             .debug_selector(|| "import-toggle-all".into())
             .role(Role::Button)
+            .acts_on(label)
             .on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(picker) = &mut this.picker
                     && picker.filter != OTHER_FOLDERS
@@ -366,6 +369,7 @@ impl Picker {
             .when(selected > 0, |s| {
                 s.cursor_pointer()
                     .hover(|s| s.bg(rgb(0xe4dcff)))
+                    .acts_on(self.selected())
                     .on_click(cx.listener(|this, _, w, cx| this.import_selected(w, cx)))
             });
         div()

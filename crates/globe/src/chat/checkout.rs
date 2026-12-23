@@ -103,7 +103,7 @@ impl Chat {
             .map_or_else(|| self.record.project.clone(), |place| place.path())
     }
 
-    pub fn branch_name(&self) -> Option<&str> {
+    pub(super) fn branch_name(&self) -> Option<&str> {
         self.record.worktree().map(|tree| tree.branch.as_str())
     }
 

@@ -181,7 +181,7 @@ fn restoring_a_group_resolves_persisted_ids_and_archiving_detaches_one_member(
     let saved = Settings::load(&file).unwrap().projects.remove(1);
     w.update(|window, cx| {
         shell.update(cx, |s, cx| {
-            s.remove(&Default::default(), window, cx);
+            s.remove(window, cx);
             s.insert(saved, window, cx);
             s.load_threads(1, window, cx);
             s.switch(1, window, cx);
@@ -195,7 +195,7 @@ fn restoring_a_group_resolves_persisted_ids_and_archiving_detaches_one_member(
         let titles = space
             .panes(cx)
             .into_iter()
-            .map(|i| space.threads[i].read(cx).heading())
+            .map(|i| space.threads[i].read(cx).summary().title)
             .collect::<Vec<_>>();
         assert_eq!(titles, ["Original", "unsent"]);
     });
@@ -329,7 +329,7 @@ fn command_search_keeps_the_keyboard_while_saved_threads_load(cx: &mut TestAppCo
     });
     w.run_until_parked();
     shell.read_with(w, |s, cx| {
-        assert_eq!(s.spaces[0].threads[0].read(cx).title(), saved.title);
+        assert_eq!(s.spaces[0].threads[0].read(cx).summary().title, saved.title);
     });
     w.simulate_input("thread");
     assert_draft(w, "New thread");

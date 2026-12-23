@@ -1,5 +1,8 @@
 //! A folder browser and a read-only preview share the chat's working directory.
-use crate::files;
+use crate::{
+    files,
+    press::{Fixed, Press, Subject},
+};
 use gpui::{prelude::*, *};
 use gpui_component::input::{
     Editor, EditorState, Enter, Input, InputEvent, InputState, MoveDown, MoveUp,
@@ -18,10 +21,13 @@ enum Load<T> {
     Failed(String),
 }
 
+#[derive(Clone, Hash, PartialEq, Eq)]
 struct Entry {
     path: PathBuf,
     folder: bool,
 }
+
+impl Subject for Entry {}
 
 pub(crate) struct Explorer {
     cwd: PathBuf,
@@ -175,15 +181,14 @@ impl Explorer {
         }
     }
 
-    fn choose(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(entry) = self.rows.get(i) else {
-            return;
-        };
+    fn choose(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
         if entry.folder {
             self.directory.clone_from(&entry.path);
             self.filter(cx);
         } else {
-            self.cursor = i;
+            if let Some(i) = self.rows.iter().position(|row| row == entry) {
+                self.cursor = i;
+            }
             self.open(entry.path.clone(), cx);
         }
         self.focus_handle(cx).focus(window, cx);
@@ -231,7 +236,10 @@ impl Explorer {
                     })
                     .child(if searching { path } else { name }),
             )
-            .on_click(move |_, window, cx| view.update(cx, |this, cx| this.choose(i, window, cx)))
+            .acts_on(entry.clone())
+            .on_click(move |entry, window, cx| {
+                view.update(cx, |this, cx| this.choose(entry, window, cx))
+            })
     }
 
     fn browser(&self, cx: &Context<Self>) -> Div {
@@ -259,21 +267,25 @@ impl Explorer {
                             .aria_label("Search all files"),
                     ),
             )
-            .child(button("explorer-refresh", "Refresh").on_click(cx.listener(
-                |this, _, _, cx| {
-                    this.files = Self::scan(this.cwd.clone(), cx);
-                    this.filter(cx);
-                },
-            )));
+            .child(
+                button("explorer-refresh", "Refresh")
+                    .acts_on(Fixed)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.files = Self::scan(this.cwd.clone(), cx);
+                        this.filter(cx);
+                    })),
+            );
         let location = bar()
             .when(!searching && self.directory.parent().is_some(), |s| {
-                s.child(button("explorer-up", "↑  Up").on_click(cx.listener(
-                    |this, _, window, cx| {
-                        this.directory.pop();
-                        this.filter(cx);
-                        this.focus_handle(cx).focus(window, cx);
-                    },
-                )))
+                s.child(
+                    button("explorer-up", "↑  Up")
+                        .acts_on(self.directory.clone())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.directory.pop();
+                            this.filter(cx);
+                            this.focus_handle(cx).focus(window, cx);
+                        })),
+                )
             })
             .child(
                 div()
@@ -324,7 +336,9 @@ impl Explorer {
             .capture_action(cx.listener(|this, _: &MoveDown, _, cx| this.step(true, cx)))
             .capture_action(cx.listener(|this, _: &Enter, window, cx| {
                 cx.stop_propagation();
-                this.choose(this.cursor, window, cx);
+                if let Some(entry) = this.rows.get(this.cursor).cloned() {
+                    this.choose(&entry, window, cx);
+                }
             }))
             .child(toolbar)
             .child(location)
@@ -354,6 +368,7 @@ impl Render for Explorer {
         let toolbar = bar()
             .child(
                 button("explorer-back", "‹  Files")
+                    .acts_on(Fixed)
                     .on_click(cx.listener(|this, _, w, cx| this.back(w, cx))),
             )
             .child(
@@ -364,20 +379,24 @@ impl Render for Explorer {
                     .text_ellipsis_middle()
                     .child(path.display().to_string()),
             )
-            .child(button("explorer-refresh", "Refresh").on_click(cx.listener(
-                |this, _, window, cx| {
-                    if let Some((path, _)) = &this.preview {
-                        this.open(path.clone(), cx);
-                        this.preview_focus.focus(window, cx);
-                    }
-                },
-            )))
+            .child(
+                button("explorer-refresh", "Refresh")
+                    .acts_on(Fixed)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if let Some((path, _)) = &this.preview {
+                            this.open(path.clone(), cx);
+                            this.preview_focus.focus(window, cx);
+                        }
+                    })),
+            )
             .when(matches!(content, Load::Ready(_)), |s| {
-                let path = path.clone();
                 s.child(
                     button("explorer-attach", "Add to chat")
                         .bg(rgb(0x51476f))
-                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(Attach(path.clone())))),
+                        .acts_on(path.clone())
+                        .on_click(
+                            cx.listener(|_, path: &PathBuf, _, cx| cx.emit(Attach(path.clone()))),
+                        ),
                 )
             });
         let viewer = div().flex_1().min_h_0().overflow_hidden().p(px(8.));

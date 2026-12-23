@@ -2,6 +2,7 @@ use super::{
     NewThread, OpenCommands, OpenSettings, Page, Shell, Theme, ToggleSidebar, fit_sidebar,
     pane::reusable, shortcuts,
 };
+use crate::press::{Fixed, Press};
 use gpui::{prelude::*, *};
 
 impl Shell {
@@ -62,6 +63,7 @@ impl Shell {
                         .h(px(26.))
                         .bg(rgba(0xffffff26))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .acts_on(Fixed)
                         .on_click(cx.listener(|this, _, w, cx| this.close_settings(w, cx))),
                 )
             });
@@ -101,6 +103,7 @@ impl Shell {
             )
             .text_size(px(19.))
             .child(div().relative().bottom(px(1.)).child("⚙"))
+            .acts_on(Fixed)
             .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
         )
         .child(
@@ -122,6 +125,7 @@ impl Shell {
                     .size(px(19.))
                     .text_color(rgba(0xffffffe6)),
             )
+            .acts_on(space.id())
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.show(if graph { Page::Chat } else { Page::Graph }, window, cx)
             })),
@@ -134,6 +138,7 @@ impl Shell {
                         .size(px(19.))
                         .text_color(rgba(0xffffffe6)),
                 )
+                .acts_on(label)
                 .on_click(cx.listener(|this, _, w, cx| this.toggle_sidebar(w, cx))),
         )
     }
@@ -290,6 +295,7 @@ impl Shell {
                         s.with_transformation(Transformation::rotate(percentage(0.5)))
                     }),
             )
+            .acts_on(Fixed)
             .on_click(cx.listener(|this, _, window, cx| this.open_finder(window, cx)))
     }
 
@@ -332,6 +338,7 @@ fn new_thread_row(selected: bool, cx: &Context<Shell>) -> Div {
                 .bg(rgba(if selected { 0xffffff2b } else { 0xffffff14 }))
                 .hover(|s| s.bg(rgba(0xffffff26)))
                 .cursor_pointer()
+                .acts_on(Fixed)
                 .on_click(cx.listener(|this, _, w, cx| this.new_thread(w, cx)))
                 .child(div().text_size(px(18.)).child("+"))
                 .child("New thread")
@@ -359,6 +366,7 @@ fn new_thread_row(selected: bool, cx: &Context<Shell>) -> Div {
                 .w(px(40.))
                 .text_size(px(12.))
                 .child(shortcuts::label(&OpenCommands, cx))
+                .acts_on(Fixed)
                 .on_click(cx.listener(|this, _, w, cx| this.toggle_commands(w, cx))),
         )
 }

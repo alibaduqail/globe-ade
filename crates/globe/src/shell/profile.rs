@@ -3,6 +3,7 @@ use crate::{
     logo,
     model_picker::{ModelPicker, Picked, popover},
     models::{self, Model},
+    press::{Fixed, Press},
 };
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -257,6 +258,7 @@ impl Editor {
                     } else {
                         symbol.to_owned()
                     })
+                    .acts_on(Fixed)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(editor) = &mut this.profile {
                             editor.symbol = symbol.to_owned();
@@ -314,6 +316,7 @@ impl Editor {
                                     .child(models::name(&self.model, cx)),
                             )
                             .child("⌄")
+                            .acts_on(Fixed)
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.choose_default(window, cx)),
                             ),
@@ -327,6 +330,7 @@ impl Editor {
                     .child(
                         button("profile-cancel", "Cancel")
                             .debug_selector(|| "profile-cancel".into())
+                            .acts_on(Fixed)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.finish_profile(false, window, cx)
                             })),
@@ -348,6 +352,7 @@ impl Editor {
                             .hover(|s| s.bg(rgb(0xe4dcff)))
                             .text_color(rgb(0x231b34))
                             .child("Save")
+                            .acts_on(Fixed)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.finish_profile(true, window, cx)
                             })),

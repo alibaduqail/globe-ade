@@ -1,4 +1,5 @@
 //! The chat retains this pane while hidden. Dropping Rio's entity ends its PTY.
+use crate::press::{Fixed, Press};
 use globe_core::git::Checked;
 use gpui::{prelude::*, *};
 use gpui_rio::{TerminalColor, TerminalOptions, TerminalStyle, TerminalTheme};
@@ -143,10 +144,12 @@ impl Render for TerminalPane {
             })
             .child(
                 button("terminal-restart", "Restart")
+                    .acts_on(Fixed)
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(TerminalAction::Restart))),
             )
             .child(
                 button("terminal-end", "End")
+                    .acts_on(Fixed)
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(TerminalAction::End))),
             );
 

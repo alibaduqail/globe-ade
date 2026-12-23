@@ -4,6 +4,7 @@ use super::{
 use crate::{
     chat::{Chat, Tool},
     palette::{Entry, Palette, Pick},
+    press::{Fixed, Press},
 };
 use gpui::{prelude::*, *};
 use std::path::PathBuf;
@@ -38,6 +39,7 @@ impl Shell {
         self.close_finder(window, cx);
         let chat = self.focused_chat(window, cx);
         let current = chat.read(cx);
+        let facts = current.summary();
         let mut items = vec![];
         let mut actions = vec![];
         let keys = |action: &dyn Action| format!("Action · {}", shortcuts::label(action, cx));
@@ -78,12 +80,12 @@ impl Shell {
                     Destination::Open(Tool::GitHub),
                 );
             }
-            if current.branch_name().is_some() && !current.busy() {
+            if facts.branch.is_some() && !facts.busy {
                 add("Review changes", "Action · Git", Destination::Changes);
             }
         }
-        if current.can_settle() {
-            let title = if current.settled() {
+        if facts.can_settle {
+            let title = if facts.settled {
                 "Reopen thread"
             } else {
                 "Settle thread"
@@ -98,24 +100,25 @@ impl Shell {
                 Destination::Space(space.project.root.clone()),
             );
             for thread in &space.threads {
-                let record = thread.read(cx);
-                if record.vacant() {
+                let chat = thread.read(cx).summary();
+                if chat.vacant {
                     continue;
                 }
-                let kind = if record.archived() {
+                let kind = if chat.archived {
                     "Archived thread"
-                } else if record.settled() {
+                } else if chat.settled {
                     "Settled thread"
-                } else if record.drafted() {
+                } else if chat.drafted {
                     "Draft"
                 } else {
                     "Thread"
                 };
-                let branch = record
-                    .branch_name()
+                let branch = chat
+                    .branch
+                    .as_ref()
                     .map_or_else(String::new, |b| format!(" · {b}"));
                 add(
-                    &record.heading(),
+                    &chat.title,
                     &format!("{kind} · {name}{branch}"),
                     Destination::Thread(thread.clone()),
                 );
@@ -221,6 +224,7 @@ impl Shell {
                         .inset_0()
                         .occlude()
                         .bg(rgba(0x07070c88))
+                        .acts_on(Fixed)
                         .on_click(cx.listener(|this, _, w, cx| this.pick(&Pick::Cancel, w, cx))),
                 )
                 .child(

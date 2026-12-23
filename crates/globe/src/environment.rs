@@ -1,5 +1,8 @@
 //! The space shares saved settings. Each thread keeps its own draft and process.
-use crate::runner::Runner;
+use crate::{
+    press::{self, Serial},
+    runner::Runner,
+};
 use globe_core::git::Workspace;
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -153,17 +156,15 @@ impl RunPanel {
         &self,
         id: &'static str,
         cx: &Context<Self>,
-        press: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        act: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Button {
         // Draft edits and shared saves invalidate both a held press and its pre-redraw listener.
-        let revision = self.revision;
-        Button::new((id, revision))
-            .small()
-            .on_click(cx.listener(move |this, _, window, cx| {
-                if this.revision == revision {
-                    press(this, window, cx);
-                }
-            }))
+        let act = cx.listener(move |this, revision, window, cx| {
+            if Serial(this.revision) == *revision {
+                act(this, window, cx);
+            }
+        });
+        press::button(id, Serial(self.revision), act).small()
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {

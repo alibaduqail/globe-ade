@@ -2,7 +2,7 @@
 use super::{click, drag, finish_slide, setup};
 use crate::{
     archive::Worker,
-    chat::{Chat, State},
+    chat::{Chat, State, Summary},
     history::{History, Record, millis},
     shell::Shell,
 };
@@ -128,7 +128,7 @@ impl Saved {
     /// Closes the project and opens it again from disk.
     fn reopen(&self, shell: &Entity<Shell>, w: &mut VisualTestContext) {
         w.update(|window, cx| {
-            shell.update(cx, |s, cx| s.remove(&Default::default(), window, cx));
+            shell.update(cx, |s, cx| s.remove(window, cx));
         });
         w.run_until_parked();
         self.open(shell, w);
@@ -140,14 +140,14 @@ impl Saved {
     }
 }
 
-fn titles(shell: &Entity<Shell>, w: &VisualTestContext, keep: fn(&Chat) -> bool) -> Vec<String> {
+fn titles(shell: &Entity<Shell>, w: &VisualTestContext, keep: fn(&Summary) -> bool) -> Vec<String> {
     shell.read_with(w, |s, cx| {
         let mut titles: Vec<_> = s.spaces[s.active]
             .threads
             .iter()
-            .map(|thread| thread.read(cx))
-            .filter(|chat| !chat.vacant() && keep(chat))
-            .map(Chat::heading)
+            .map(|thread| thread.read(cx).summary())
+            .filter(|chat| !chat.vacant && keep(chat))
+            .map(|chat| chat.title.into_owned())
             .collect();
         titles.sort();
         titles
@@ -226,7 +226,10 @@ fn a_draft_leads_the_list_with_a_highlight_until_it_is_cleared(cx: &mut TestAppC
     });
     assert!(painted);
     assert!(w.debug_bounds("draft-line-1").is_none());
-    assert_eq!(titles(&shell, w, Chat::drafted), ["Fix the login redirect"]);
+    assert_eq!(
+        titles(&shell, w, |chat| chat.drafted),
+        ["Fix the login redirect"]
+    );
 
     click(w, "thread-0");
     w.simulate_keystrokes(CLEAR);
@@ -247,8 +250,8 @@ fn sending_a_draft_moves_it_out_of_the_drafts(cx: &mut TestAppContext) {
     assert!(w.debug_bounds("draft-line-0").is_none());
     assert!(w.debug_bounds("thread-0").is_some());
     selected(&shell, w).read_with(w, |chat, _| {
-        assert!(!chat.drafted());
-        assert_eq!(chat.title(), "Go");
+        assert!(!chat.summary().drafted);
+        assert_eq!(chat.summary().title, "Go");
     });
 }
 
@@ -268,20 +271,23 @@ fn a_draft_survives_a_restart(cx: &mut TestAppContext) {
     w.simulate_input(" redirect");
     saved.reopen(&shell, w);
     assert_eq!(saved.drafts(), ["Fix the login redirect"]);
-    assert_eq!(titles(&shell, w, Chat::drafted), ["Fix the login redirect"]);
+    assert_eq!(
+        titles(&shell, w, |chat| chat.drafted),
+        ["Fix the login redirect"]
+    );
     assert!(w.debug_bounds("draft-line-0").is_some());
 
     // The composer has the text again, and sending it clears the file.
     w.simulate_input(" now");
     w.run_until_parked();
     assert_eq!(
-        titles(&shell, w, Chat::drafted),
+        titles(&shell, w, |chat| chat.drafted),
         ["Fix the login redirect now"]
     );
     converse(&selected(&shell, w), w);
     saved.reopen(&shell, w);
     assert_eq!(saved.drafts(), [""]);
-    assert_eq!(titles(&shell, w, Chat::drafted), Vec::<String>::new());
+    assert_eq!(titles(&shell, w, |chat| chat.drafted), Vec::<String>::new());
     assert_eq!(titles(&shell, w, |_| true), ["Go"]);
 }
 
@@ -327,7 +333,7 @@ fn settling_opens_the_next_thread_and_a_message_reopens_it(cx: &mut TestAppConte
     assert!(w.debug_bounds("settled").is_none());
 
     click(w, "settle");
-    assert!(middle.read_with(w, |chat, _| chat.settled()));
+    assert!(middle.read_with(w, |chat, _| chat.summary().settled));
     assert_eq!(selected(&shell, w), oldest);
     assert!(w.debug_bounds("settled").is_some());
     assert!(w.debug_bounds("thread-1").is_none());
@@ -343,7 +349,7 @@ fn settling_opens_the_next_thread_and_a_message_reopens_it(cx: &mut TestAppConte
     assert!(w.debug_bounds("composer").is_some());
 
     converse(&middle, w);
-    assert!(middle.read_with(w, |chat, _| chat.open()));
+    assert!(middle.read_with(w, |chat, _| chat.summary().open()));
     assert!(w.debug_bounds("settled").is_none());
     assert!(w.debug_bounds("settled-note").is_none());
 }
@@ -355,7 +361,7 @@ fn settling_the_last_thread_leaves_an_empty_one(cx: &mut TestAppContext) {
     w.simulate_keystrokes(SETTLE);
     w.run_until_parked();
     assert!(selected(&shell, w).read_with(w, |chat, _| chat.untouched()));
-    assert_eq!(titles(&shell, w, Chat::settled), ["Go"]);
+    assert_eq!(titles(&shell, w, |chat| chat.settled), ["Go"]);
     // Nothing to settle in an empty thread.
     w.simulate_keystrokes(SETTLE);
     assert!(w.debug_bounds("settle").is_none());
@@ -365,12 +371,12 @@ fn settling_the_last_thread_leaves_an_empty_one(cx: &mut TestAppContext) {
     w.simulate_input("Go");
     w.simulate_keystrokes("enter");
     w.run_until_parked();
-    assert!(selected(&shell, w).read_with(w, |chat, _| chat.settled()));
+    assert!(selected(&shell, w).read_with(w, |chat, _| chat.summary().settled));
     w.simulate_keystrokes(COMMANDS);
     w.simulate_input("Reopen thread");
     w.simulate_keystrokes("enter");
     w.run_until_parked();
-    assert!(selected(&shell, w).read_with(w, |chat, _| chat.open()));
+    assert!(selected(&shell, w).read_with(w, |chat, _| chat.summary().open()));
 }
 
 #[gpui::test]
@@ -389,11 +395,11 @@ fn a_right_click_settles_a_thread_without_opening_it(cx: &mut TestAppContext) {
     };
     // Open beside, Pin, Rename, Settle.
     menu(w, "down down down down enter");
-    assert_eq!(titles(&shell, w, Chat::settled).len(), 1);
+    assert_eq!(titles(&shell, w, |chat| chat.settled).len(), 1);
     assert_eq!(selected(&shell, w), open);
     click(w, "settled");
     menu(w, "down enter");
-    assert_eq!(titles(&shell, w, Chat::settled).len(), 0);
+    assert_eq!(titles(&shell, w, |chat| chat.settled).len(), 0);
     assert_eq!(selected(&shell, w), open);
 }
 
@@ -406,7 +412,7 @@ fn settling_a_pane_takes_it_out_of_its_group(cx: &mut TestAppContext) {
     let settled = selected(&shell, w);
     w.simulate_keystrokes(SETTLE);
     w.run_until_parked();
-    assert!(settled.read_with(w, |chat, _| chat.settled()));
+    assert!(settled.read_with(w, |chat, _| chat.summary().settled));
     assert!(w.debug_bounds("thread-group").is_none());
     assert_ne!(selected(&shell, w), settled);
     // A settled thread cannot be dragged into a group.
@@ -444,31 +450,31 @@ fn a_week_without_activity_settles_a_thread(cx: &mut TestAppContext) {
     history.save(&saved.record("On screen", 8 * DAY)).unwrap();
     let (shell, w) = window(cx);
     saved.open(&shell, w);
-    assert_eq!(titles(&shell, w, Chat::settled), ["Old", "Older"]);
+    assert_eq!(titles(&shell, w, |chat| chat.settled), ["Old", "Older"]);
     assert_eq!(
-        titles(&shell, w, Chat::open),
+        titles(&shell, w, |chat| chat.open()),
         ["Old draft", "On screen", "Pinned", "Recent"]
     );
 
     // Leaving it settles that one as well.
     click(w, "new-thread");
     assert_eq!(
-        titles(&shell, w, Chat::settled),
+        titles(&shell, w, |chat| chat.settled),
         ["Old", "Older", "On screen"]
     );
 
     // Globe looks again every hour, without the user opening anything.
     let pinned = shell.read_with(w, |s, cx| {
         let threads = &s.spaces[s.active].threads;
-        let pinned = threads.iter().find(|t| t.read(cx).pinned());
+        let pinned = threads.iter().find(|t| t.read(cx).summary().pinned);
         pinned.unwrap().clone()
     });
     pinned.update(w, |chat, cx| chat.toggle_pin(cx));
     w.run_until_parked();
-    assert!(pinned.read_with(w, |chat, _| chat.open()));
+    assert!(pinned.read_with(w, |chat, _| chat.summary().open()));
     w.executor().advance_clock(Duration::from_secs(60 * 60));
     w.run_until_parked();
-    assert!(pinned.read_with(w, |chat, _| chat.settled()));
+    assert!(pinned.read_with(w, |chat, _| chat.summary().settled));
 }
 
 #[gpui::test]
@@ -488,9 +494,11 @@ fn an_unused_thread_with_a_worktree_is_set_aside(cx: &mut TestAppContext) {
     let (shell, w) = window(cx);
     saved.open(&shell, w);
     // It is the newest file, but Globe opens the last real conversation.
-    let title = |w: &VisualTestContext| selected(&shell, w).read_with(w, |c, _| c.heading());
+    let title = |w: &VisualTestContext| {
+        selected(&shell, w).read_with(w, |c, _| c.summary().title.into_owned())
+    };
     assert_eq!(title(w), "Real");
-    assert_eq!(titles(&shell, w, Chat::settled), ["New thread"]);
+    assert_eq!(titles(&shell, w, |chat| chat.settled), ["New thread"]);
 
     // Its folder is still in reach, and writing in it makes it a draft.
     click(w, "settled");
@@ -498,11 +506,11 @@ fn an_unused_thread_with_a_worktree_is_set_aside(cx: &mut TestAppContext) {
     assert!(w.debug_bounds("settle").is_none());
     w.simulate_input("Use it");
     w.run_until_parked();
-    assert_eq!(titles(&shell, w, Chat::drafted), ["Use it"]);
+    assert_eq!(titles(&shell, w, |chat| chat.drafted), ["Use it"]);
     assert!(w.debug_bounds("settled").is_none());
     w.simulate_keystrokes(CLEAR);
     click(w, "thread-1");
-    assert_eq!(titles(&shell, w, Chat::settled), ["New thread"]);
+    assert_eq!(titles(&shell, w, |chat| chat.settled), ["New thread"]);
     assert_eq!(thread_count(&shell, w), 2);
 }
 
@@ -519,17 +527,17 @@ fn a_reopened_thread_stays_open_after_a_restart(cx: &mut TestAppContext) {
     let find = |w: &VisualTestContext, title: &str| {
         shell.read_with(w, |s, cx| {
             let threads = &s.spaces[s.active].threads;
-            let found = threads.iter().find(|t| t.read(cx).title() == title);
+            let found = threads.iter().find(|t| t.read(cx).summary().title == title);
             found.unwrap().clone()
         })
     };
-    assert_eq!(titles(&shell, w, Chat::settled), ["Old"]);
+    assert_eq!(titles(&shell, w, |chat| chat.settled), ["Old"]);
     find(w, "Old").update(w, |chat, cx| chat.toggle_settled(cx));
     find(w, "Recent").update(w, |chat, cx| chat.toggle_settled(cx));
     w.run_until_parked();
     saved.reopen(&shell, w);
-    assert_eq!(titles(&shell, w, Chat::settled), ["Recent"]);
-    assert_eq!(titles(&shell, w, Chat::open), ["Old"]);
+    assert_eq!(titles(&shell, w, |chat| chat.settled), ["Recent"]);
+    assert_eq!(titles(&shell, w, |chat| chat.open()), ["Old"]);
 }
 
 #[gpui::test]
@@ -571,7 +579,7 @@ fn an_archived_draft_loses_its_highlight(cx: &mut TestAppContext) {
     assert!(w.debug_bounds("draft-line-0").is_none());
     click(w, "archive");
     assert!(w.debug_bounds("draft-line-0").is_some());
-    assert_eq!(titles(&shell, w, Chat::drafted), ["Later"]);
+    assert_eq!(titles(&shell, w, |chat| chat.drafted), ["Later"]);
 }
 
 #[gpui::test]

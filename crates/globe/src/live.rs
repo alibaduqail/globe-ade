@@ -10,6 +10,7 @@ use crate::{
     logo,
     models::Catalog,
     motion::reduce_motion,
+    press::{Fixed, Press, Serial},
 };
 use chunks::{Body, Rows};
 use drift::{Drift, Drifting, Frame, OVERSCAN, Page};
@@ -987,7 +988,10 @@ impl Details {
                     div().text_color(rgb(0x87dcbd)).child("✓")
                 })
             })
-            .on_click(move |_, _, cx| view.update(cx, |live, cx| live.toggle(index, cx)))
+            .acts_on(Serial(index))
+            .on_click(move |&Serial(index), _, cx| {
+                view.update(cx, |live, cx| live.toggle(index, cx))
+            })
     }
 }
 
@@ -1077,6 +1081,7 @@ impl Render for Live {
                                 .text_size(px(12.))
                                 .cursor_pointer()
                                 .child("↓  Latest")
+                                .acts_on(Fixed)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.list.set_follow_mode(FollowMode::Tail);
                                     cx.notify();

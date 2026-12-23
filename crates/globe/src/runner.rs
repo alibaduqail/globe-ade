@@ -1,4 +1,5 @@
 //! One foreground process group per thread. Only the Run panel starts commands.
+use crate::press::{Fixed, Press};
 use async_channel::{Sender, bounded};
 use globe_core::git::{Checked, Workspace};
 use gpui::{prelude::*, *};
@@ -241,6 +242,7 @@ impl Render for Runner {
                                 .px(px(10.))
                                 .py(px(4.))
                                 .child("Stop")
+                                .acts_on(Fixed)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(stop) = &this.stop {
                                         stop.cancel();

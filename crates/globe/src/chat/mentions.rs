@@ -1,6 +1,6 @@
 //! Mention completion inserts a relative path, never the contents of a file.
 use super::Chat;
-use crate::files;
+use crate::{files, press::Press};
 use gpui::{prelude::*, *};
 use gpui_component::input::{Enter, Escape, MoveDown, MoveUp};
 use std::{ops::Range, path::PathBuf};
@@ -138,9 +138,10 @@ impl Chat {
                         .when(i == selected, |row| row.bg(rgb(0x483f62)))
                         .hover(|s| s.bg(rgb(0x413c51)))
                         .child(path.display().to_string())
-                        .on_click(
-                            cx.listener(move |this, _, w, cx| this.choose_mention(&path, w, cx)),
-                        ),
+                        .acts_on(path)
+                        .on_click(cx.listener(|this, path: &PathBuf, w, cx| {
+                            this.choose_mention(path, w, cx)
+                        })),
                 );
             }
         } else {

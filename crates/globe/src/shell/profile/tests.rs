@@ -165,7 +165,7 @@ fn overrides_stay_with_their_thread_and_pins_stay_with_their_space(cx: &mut Test
             (
                 s.active,
                 chat.model(cx).provider,
-                chat.pinned(),
+                chat.summary().pinned,
                 chat.id().to_owned(),
             )
         })

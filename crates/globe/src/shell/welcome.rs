@@ -1,5 +1,8 @@
 use super::{Shell, settings::button};
-use crate::theme::{Grain, Hue, Theme};
+use crate::{
+    press::{Fixed, Press},
+    theme::{Grain, Hue, Theme},
+};
 use gpui::{prelude::*, *};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,14 +41,16 @@ impl Shell {
             .font_weight(FontWeight::SEMIBOLD)
             .child(title)
             .when(step == Step::Accounts || self.picker.is_some(), |s| {
-                s.child(action("welcome-refresh", "Refresh").on_click(cx.listener(
-                    move |this, _, _, cx| match step {
-                        Step::Accounts => {
-                            this.subscriptions.update(cx, |view, cx| view.refresh(cx))
-                        }
-                        Step::Projects => this.refresh_projects(cx),
-                    },
-                )))
+                s.child(
+                    action("welcome-refresh", "Refresh")
+                        .acts_on(Fixed)
+                        .on_click(cx.listener(move |this, _, _, cx| match step {
+                            Step::Accounts => {
+                                this.subscriptions.update(cx, |view, cx| view.refresh(cx))
+                            }
+                            Step::Projects => this.refresh_projects(cx),
+                        })),
+                )
             });
         let card = div()
             .debug_selector(|| "welcome-card".into())
@@ -97,6 +102,7 @@ impl Shell {
                     .bg(rgb(0xd5cafc))
                     .text_color(rgb(0x231b34))
                     .hover(|s| s.bg(rgb(0xe4dcff)))
+                    .acts_on(Fixed)
                     .on_click(
                         cx.listener(|this, _, w, cx| this.welcome_step(Step::Projects, w, cx)),
                     );
@@ -117,12 +123,16 @@ impl Shell {
                 };
                 let back = action("welcome-back", "←  Back")
                     .bg(transparent_black())
+                    .acts_on(Fixed)
                     .on_click(
                         cx.listener(|this, _, w, cx| this.welcome_step(Step::Accounts, w, cx)),
                     );
-                let open = action("welcome-open", "Open folder…").on_click(cx.listener(Self::add));
+                let open = action("welcome-open", "Open folder…")
+                    .acts_on(Fixed)
+                    .on_click(cx.listener(|this, _, w, cx| this.choose_folder(w, cx)));
                 let skip = action("welcome-skip", "Skip for now")
                     .bg(transparent_black())
+                    .acts_on(Fixed)
                     .on_click(cx.listener(|this, _, w, cx| this.finish_welcome(w, cx)));
                 let footer = footer
                     .child(back)

@@ -2,12 +2,13 @@
 use super::Chat;
 use crate::{
     motion::reduce_motion,
+    press::{Press, Serial},
     shell::SpaceTip,
     theme::{Accent, ON_ACCENT},
 };
-use globe_core::session::Status;
+use globe_core::session::{Status, Turn, TurnState};
 use gpui::{prelude::*, *};
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 const ARROW: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M8 13V3M3.8 7.2L8 3l4.2 4.2" fill="none" stroke="black" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
 /// A dot on the edge of an otherwise empty square, so that turning the square moves it in a circle.
@@ -36,7 +37,6 @@ impl Chat {
     pub(super) fn composer_row(&self, cx: &mut Context<Self>) -> Div {
         let busy = self.busy();
         let typed = !self.draft_value(cx).trim().is_empty();
-        // The ids differ so that GPUI drops a press whose button changed before the release.
         let (id, name) = if self.replying_to(cx).is_some() {
             ("reply", self.decline_name())
         } else if typed && self.can_queue() {
@@ -71,7 +71,8 @@ impl Chat {
                 button.cursor_pointer().hover(|button| button.opacity(0.85))
             })
             .child(svg().data(ARROW).size(px(15.)).text_color(rgb(ON_ACCENT)))
-            .on_click(cx.listener(move |this, _, w, cx| match id {
+            .acts_on(id)
+            .on_click(cx.listener(|this, id, w, cx| match *id {
                 "reply" => {
                     if let Some(request) = this.replying_to(cx) {
                         this.answer(&request, false, w, cx)
@@ -80,6 +81,14 @@ impl Chat {
                 "queue" => this.enqueue(w, cx),
                 _ => this.submit(w, cx),
             }))
+    }
+
+    /// Stop acts on one reply. This count stays the same from the moment its
+    /// prompt is sent until it ends, and the next reply has another.
+    fn finished_turns(&self) -> Serial {
+        let turns = self.record.session.turns();
+        let finished = |turn: &&Arc<Turn>| matches!(turn.state, TurnState::Finished(_));
+        Serial(turns.iter().filter(finished).count())
     }
 
     /// `small` leaves room for the button that queues a draft or sends a reply.
@@ -130,6 +139,7 @@ impl Chat {
                 button
                     .cursor_pointer()
                     .hover(|button| button.bg(rgba(0xffffff26)))
+                    .acts_on(self.finished_turns())
                     .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
             })
     }

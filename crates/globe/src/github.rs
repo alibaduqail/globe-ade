@@ -1,4 +1,5 @@
 //! GitHub for one linked thread. Publishing always reviews a frozen message and head.
+use crate::press::{Fixed, Press, Serial};
 use globe_core::git::{
     Target,
     github::{self, Pull, Snapshot},
@@ -193,6 +194,11 @@ impl GitHub {
         cx.notify();
     }
 
+    /// What the buttons under a snapshot act on.
+    fn shown(&self) -> Serial {
+        Serial(self.revision)
+    }
+
     fn publish(&mut self, revision: usize, w: &mut Window, cx: &mut Context<Self>) {
         if self.revision != revision || self.publishing {
             return;
@@ -312,17 +318,18 @@ impl GitHub {
                     .child(
                         button("pr-draft", "Review draft PR")
                             .bg(rgb(0x51476f))
+                            .acts_on(self.shown())
                             .on_click(cx.listener(|this, _, _, cx| this.prepare(true, cx))),
                     )
                     .child(
                         button("pr-create", "Review PR")
+                            .acts_on(self.shown())
                             .on_click(cx.listener(|this, _, _, cx| this.prepare(false, cx))),
                     ),
             )
     }
 
     fn confirm(&self, s: &Snapshot, review: &Publication, cx: &mut Context<Self>) -> Div {
-        let revision = self.revision;
         let mut form = column()
             .debug_selector(|| "pr-confirmation".into())
             .child(heading("Review before publishing"));
@@ -350,17 +357,22 @@ impl GitHub {
         form.child(
             row()
                 .child(
-                    button("pr-edit", "Back").on_click(cx.listener(|this, _, _, cx| {
-                        this.review = None;
-                        this.revision += 1;
-                        this.schedule(cx);
-                        cx.notify();
-                    })),
+                    button("pr-edit", "Back")
+                        .acts_on(self.shown())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.review = None;
+                            this.revision += 1;
+                            this.schedule(cx);
+                            cx.notify();
+                        })),
                 )
                 .child(
                     button("pr-confirm", review.label())
                         .bg(rgb(0x51476f))
-                        .on_click(cx.listener(move |this, _, w, cx| this.publish(revision, w, cx))),
+                        .acts_on(self.shown())
+                        .on_click(cx.listener(|this, &Serial(revision), w, cx| {
+                            this.publish(revision, w, cx)
+                        })),
                 ),
         )
     }
@@ -378,10 +390,10 @@ impl GitHub {
                         short(&pr.head)
                     )))
                     .when(pr.url.starts_with("https://github.com/"), |r| {
-                        let url = pr.url.clone();
                         r.child(
                             button("pr-open", "Open on GitHub")
-                                .on_click(move |_, _, cx| cx.open_url(&url)),
+                                .acts_on(pr.url.clone())
+                                .on_click(|url, _, cx| cx.open_url(url)),
                         )
                     }),
             )
@@ -420,7 +432,8 @@ impl GitHub {
                     line.id(("pr-check", i))
                         .cursor_pointer()
                         .child("↗")
-                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                        .acts_on(url)
+                        .on_click(|url, _, cx| cx.open_url(url)),
                 );
             } else {
                 view = view.child(line);
@@ -438,6 +451,7 @@ impl GitHub {
             .child(
                 row().child(
                     button("pr-comment-review", "Review comment")
+                        .acts_on(self.shown())
                         .on_click(cx.listener(|this, _, _, cx| this.prepare(false, cx))),
                 ),
             );
@@ -449,20 +463,22 @@ impl GitHub {
                 row()
                     .child(format!("Page {} of {pages}", page + 1))
                     .when(page > 0, |r| {
-                        r.child(button("pr-prev", "Previous").on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                this.feedback_page = page - 1;
-                                cx.notify();
-                            },
-                        )))
+                        r.child(
+                            button("pr-prev", "Previous")
+                                .acts_on(self.shown())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.feedback_page = page - 1;
+                                    cx.notify();
+                                })),
+                        )
                     })
                     .when(page + 1 < pages, |r| {
-                        r.child(button("pr-next", "Next").on_click(cx.listener(
-                            move |this, _, _, cx| {
+                        r.child(button("pr-next", "Next").acts_on(self.shown()).on_click(
+                            cx.listener(move |this, _, _, cx| {
                                 this.feedback_page = page + 1;
                                 cx.notify();
-                            },
-                        )))
+                            }),
+                        ))
                     }),
             );
         }
@@ -511,7 +527,8 @@ impl GitHub {
                                     .bg(rgb(0x453e5d))
                                     .cursor_pointer()
                                     .child("Add to chat")
-                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                    .acts_on(prompt)
+                                    .on_click(cx.listener(|_, prompt: &String, _, cx| {
                                         cx.emit(Address(prompt.clone()))
                                     })),
                             ),
@@ -554,6 +571,7 @@ impl Render for GitHub {
                             } else {
                                 r.child(
                                     button("pr-refresh", "Refresh")
+                                        .acts_on(Fixed)
                                         .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                                 )
                             }

@@ -314,6 +314,20 @@ fn the_command_bar_offers_what_the_thread_header_does(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn rename_starts_from_the_name_the_sidebar_shows(cx: &mut TestAppContext) {
+    let (shell, w) = window(cx);
+    w.simulate_input("Investigate flaky tests");
+    click(w, "rename");
+    assert_eq!(focused_text(w), "Investigate flaky tests");
+    // Saved unchanged, a draft still goes by its own first words.
+    w.simulate_keystrokes("enter");
+    w.run_until_parked();
+    w.simulate_keystrokes("secondary-a");
+    w.simulate_input("Profile the build");
+    assert_eq!(selected(&shell, w), "Profile the build");
+}
+
+#[gpui::test]
 fn another_space_keeps_its_own_thread(cx: &mut TestAppContext) {
     let (shell, w) = window(cx);
     w.simulate_input("first space");

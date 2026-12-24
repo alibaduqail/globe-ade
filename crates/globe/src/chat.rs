@@ -856,8 +856,8 @@ impl Chat {
 
     pub fn start_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_conversation();
-        let input =
-            cx.new(|cx| InputState::new(window, cx).default_value(self.record.title.clone()));
+        let name = self.record.heading().into_owned();
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(name));
         cx.subscribe_in(&input, window, |this, _, event: &InputEvent, w, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 this.finish_rename(true, w, cx);
@@ -875,7 +875,8 @@ impl Chat {
             && commit
         {
             let name = input.read(cx).value();
-            if !name.trim().is_empty() {
+            // Saved unchanged, a draft keeps going by its first words.
+            if !name.trim().is_empty() && name.trim() != self.record.heading().trim() {
                 self.record.title = name.trim().chars().take(120).collect();
                 self.save(cx);
                 cx.emit(Changed);

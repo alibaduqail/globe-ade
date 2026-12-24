@@ -72,7 +72,7 @@ impl Chat {
             .unwrap_or_default()
             .to_string_lossy()
             .to_string();
-        let title = self.record.title.clone();
+        let title = self.record.heading().into_owned();
         bar.on_mouse_down(MouseButton::Left, |e, w, _| {
             if e.click_count == 2 {
                 w.zoom_window()

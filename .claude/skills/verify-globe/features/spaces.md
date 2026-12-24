@@ -8,7 +8,7 @@ Open **Settings → Appearance** to change the two colors and dither. The graph 
 
 ## Import projects
 
-On the first launch, check the Claude Code and Codex sign-in rows. **Continue** also works without signing in. Choose **Open folder**, **Skip for now**, or select projects to migrate. Reopen the wizard from **globe → Welcome to Globe…**. It should preserve existing spaces.
+On the first launch, check the Claude Code and Codex sign-in rows. **Continue** also works without signing in. Choose **Open folder**, **Skip for now**, or select projects to migrate. Reopen the wizard from **globe → Welcome to Globe…**. It should preserve existing spaces. On the Projects step, Enter opens the folder picker while nothing is selected.
 
 Open **Settings → Import projects** or press **Command+Shift+I** in the workspace. The project list includes explicit T3 Code and Codex desktop projects and visited folders with project files. A single chat in a repository still counts. Switch source filters to check that selections persist. Import reads all supported local histories for the selected folders.
 

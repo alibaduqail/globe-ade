@@ -859,6 +859,11 @@ impl Render for Shell {
                         (welcome::Step::Accounts, "enter") => {
                             this.welcome_step(welcome::Step::Projects, w, cx)
                         }
+                        (welcome::Step::Projects, "enter")
+                            if this.picker.as_ref().is_none_or(|p| p.selected().is_empty()) =>
+                        {
+                            this.choose_folder(w, cx)
+                        }
                         (welcome::Step::Projects, "escape") => {
                             this.welcome_step(welcome::Step::Accounts, w, cx)
                         }

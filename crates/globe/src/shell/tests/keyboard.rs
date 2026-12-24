@@ -328,6 +328,22 @@ fn rename_starts_from_the_name_the_sidebar_shows(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn enter_opens_the_folder_picker_when_nothing_is_selected(cx: &mut TestAppContext) {
+    let (shell, w) = window(cx);
+    w.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            s.placeholder = true;
+            s.welcome_step(super::super::welcome::Step::Accounts, window, cx);
+        })
+    });
+    w.run_until_parked();
+    w.simulate_keystrokes("enter");
+    assert!(!w.did_prompt_for_paths());
+    w.simulate_keystrokes("enter");
+    assert!(w.did_prompt_for_paths());
+}
+
+#[gpui::test]
 fn another_space_keeps_its_own_thread(cx: &mut TestAppContext) {
     let (shell, w) = window(cx);
     w.simulate_input("first space");

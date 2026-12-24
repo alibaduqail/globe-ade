@@ -36,7 +36,7 @@ impl Startup {
                 .ok()
                 .filter(|p| p.parent().is_some() && Some(p) != dirs::home_dir().as_ref())
                 .or_else(|| {
-                    let scratch = preferences.as_ref()?.parent()?.join("Workspace");
+                    let scratch = scratch_folder(preferences.as_ref()?);
                     std::fs::create_dir_all(&scratch).ok()?;
                     Some(scratch)
                 })
@@ -67,6 +67,12 @@ impl Startup {
             threads,
         }
     }
+}
+
+/// Where the first chat works when the user has not chosen a project.
+pub(super) fn scratch_folder(preferences: &std::path::Path) -> PathBuf {
+    let folder = preferences.with_file_name("Workspace");
+    folder.canonicalize().unwrap_or(folder)
 }
 
 /// The archive reads one project at a time, so the space on screen goes first.

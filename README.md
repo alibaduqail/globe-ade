@@ -42,8 +42,8 @@ Run these commands from the project directory. The first build can take several 
 
 Use the account for the agent you want to run.
 
-1. Install [Claude Code](https://code.claude.com/docs/en/quickstart) or [Codex](https://developers.openai.com/codex/cli/). In Globe, open **Settings**, then **AI subscriptions**, and sign in if needed.
-2. Click the project name at the top of the sidebar, then **Add project…**, and choose your project folder.
+1. Install [Claude Code](https://code.claude.com/docs/en/quickstart) or [Codex](https://developers.openai.com/codex/cli/). In Globe, open **Settings**, then **AI subscriptions**, and sign in if needed. When you return to Globe, it checks again for a CLI that was missing or signed out.
+2. Click the project name at the top of the sidebar, then **Add project…**, and choose your project folder. If you skipped that on first launch, an empty chat also has **Open a project folder…**.
 3. Click **New thread**, choose a model beside **Send**, and ask, "What does this project do, and which file should I read first?"
 
 The strip at the right edge of a chat is a map of the conversation. Point at it to see which prompt a part belongs to, click to jump there, or drag to skim.

@@ -24,7 +24,7 @@ pub(super) enum Opening {
 
 #[derive(Default)]
 pub(super) struct Tools {
-    active: Option<Tool>,
+    pub active: Option<Tool>,
     pub docked: bool,
     github: Option<Entity<crate::github::GitHub>>,
     files: Option<Entity<crate::explorer::Explorer>>,
@@ -176,7 +176,7 @@ impl Chat {
         });
     }
 
-    fn hide_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn hide_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.tools.active = None;
         self.tools.docked = false;
         self.focus(window, cx);

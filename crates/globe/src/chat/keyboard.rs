@@ -1,0 +1,42 @@
+//! What the shell asks of a chat for the Escape key and the command bar.
+use super::{Chat, Page, Tool};
+use gpui::{Context, Focusable, Window};
+
+impl Chat {
+    /// Returns from a tool to the prompt, and says whether it did. A tool
+    /// beside the chat stays open. Escape in a terminal belongs to the program
+    /// that runs there.
+    ///
+    /// Hiding a tool keeps its view, so what was typed in it is still there.
+    pub(crate) fn escape_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let tool = self.tools.active;
+        if !self.can_open_tool() || tool.is_none() || tool == Some(Tool::Terminal) {
+            return false;
+        }
+        if self.tools.docked {
+            self.draft(window, cx).focus_handle(cx).focus(window, cx);
+        } else {
+            self.hide_tool(window, cx);
+        }
+        true
+    }
+
+    pub(crate) fn tool_open(&self) -> bool {
+        self.tools.active.is_some()
+    }
+
+    /// Whether the name field can open.
+    pub(crate) fn can_rename(&self) -> bool {
+        self.thread.preparing().is_none()
+            && matches!(self.page, Page::Chat)
+            && self.rename.is_none()
+    }
+
+    /// The name field and the model picker are part of the conversation, which
+    /// a tool that is not beside it covers.
+    pub(super) fn show_conversation(&mut self) {
+        if !self.tools.docked {
+            self.tools.active = None;
+        }
+    }
+}

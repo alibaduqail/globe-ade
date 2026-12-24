@@ -45,6 +45,7 @@ impl Chat {
             return bar
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
                     if event.keystroke.key == "escape" {
+                        cx.stop_propagation();
                         this.finish_rename(false, w, cx);
                     }
                 }))
@@ -69,7 +70,7 @@ impl Chat {
             let record = thread.record();
             let folder = record.project.file_name().unwrap_or_default();
             let project = folder.to_string_lossy().to_string();
-            (project, record.title.clone(), record.pinned)
+            (project, record.heading().into_owned(), record.pinned)
         });
         bar.on_mouse_down(MouseButton::Left, |e, w, _| {
             if e.click_count == 2 {

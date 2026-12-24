@@ -823,6 +823,7 @@ fn commands_persist_for_only_their_space(cx: &mut TestAppContext) {
 mod answer_keys;
 mod cost;
 mod first_run;
+mod keyboard;
 mod lifecycle;
 mod sidebar;
 mod split;

@@ -1,5 +1,7 @@
 # Agent threads
 
+Shift-Command-] and Shift-Command-[ (Ctrl+Shift on Linux) open the next and previous thread in sidebar order, through groups, skipping Settled and Archived, and wrap at the ends. The sidebar scrolls to show the row. The driver takes `key cmd-}` and `key cmd-{`, which is how a keyboard reports them. A draft's header shows the same name as its row, and Rename starts from it. Run `cargo test --locked -p globe --lib -- shell::tests::keyboard`.
+
 Open a project, choose **New thread** and check the project path. New Git threads use [separate worktrees](git.md). Sending a prompt uses the [selected provider and model](profiles.md). Use a temporary project for live checks.
 
 ## Sidebar list

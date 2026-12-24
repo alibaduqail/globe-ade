@@ -1,0 +1,424 @@
+//! `globe host` and its windows as real processes, with fake CLIs in temporary
+//! folders. The host and the window that gets killed are this test program,
+//! started again.
+
+#![allow(clippy::disallowed_methods, clippy::unwrap_used)]
+
+#[path = "../../globe-engine/tests/common/mod.rs"]
+mod common;
+
+use common::{HALF, talker};
+use globe_engine::{
+    archive::Worker,
+    engine::{Engine, Feed, Space, ThreadHandle},
+    history::{History, Record},
+    models::Model,
+    thread::{Action, State},
+};
+use std::{
+    env, fs,
+    os::unix::{fs::PermissionsExt, process::CommandExt},
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitCode, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+const BUILD: &str = "test";
+const DATA: &str = "GLOBE_TEST_HOST_DATA";
+const AGENT: &str = "GLOBE_TEST_HOST_AGENT";
+const IDLE: &str = "GLOBE_TEST_HOST_IDLE_MS";
+const WINDOW: &str = "GLOBE_TEST_WINDOW_DATA";
+
+/// The host process. Does nothing when run as a test.
+#[test]
+fn host_process() -> ExitCode {
+    let Some(data) = env::var_os(DATA) else {
+        return ExitCode::SUCCESS;
+    };
+    let idle = env::var(IDLE).map_or(600_000, |ms| ms.parse().unwrap());
+    globe_host::run(globe_host::Options {
+        data: data.into(),
+        build: BUILD.into(),
+        idle: Duration::from_millis(idle),
+        program: env::var_os(AGENT).map(PathBuf::from),
+    })
+}
+
+/// A window process: starts ten turns, says when each reply is half there, and
+/// waits to be killed.
+#[test]
+fn window_process() {
+    let Some(data) = env::var_os(WINDOW).map(PathBuf::from) else {
+        return;
+    };
+    let window = window(&data);
+    let threads = ten(&window, &data);
+    for thread in &threads {
+        until("half a reply", || said(thread).contains(HALF));
+    }
+    fs::write(data.join("window-ready"), "").unwrap();
+    loop {
+        thread::park();
+    }
+}
+
+#[track_caller]
+fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < deadline, "no {what} after 20 s");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn project(data: &Path) -> PathBuf {
+    data.join("project").canonicalize().unwrap()
+}
+
+/// A window linked to the host of `data`, once there is one.
+fn window(data: &Path) -> Engine {
+    let engine = Engine::linked(Some(Worker::start(data.to_owned())));
+    engine.set_spaces(vec![Space {
+        root: project(data),
+        name: "project".into(),
+        symbol: "P".into(),
+        colors: (0, 0),
+        model: Model::default(),
+    }]);
+    link(&engine, data);
+    engine
+}
+
+fn link(window: &Engine, data: &Path) {
+    until("host", || {
+        let stream = globe_host::connect(data);
+        stream.is_ok_and(|stream| window.connect(stream, BUILD).is_ok())
+    });
+}
+
+/// Ten new threads of the window's, each with a turn under way.
+fn ten(window: &Engine, data: &Path) -> Vec<ThreadHandle> {
+    let threads: Vec<_> = (0..10)
+        .map(|i| {
+            let thread = window.adopt(Record::new(project(data)), Model::default());
+            thread.desk(Action::Submit(format!("Prompt {i}"))).unwrap();
+            thread
+        })
+        .collect();
+    threads
+}
+
+fn said(thread: &ThreadHandle) -> String {
+    thread.read(|t| format!("{:?}", t.record().session.turns()))
+}
+
+fn done(thread: &ThreadHandle) -> bool {
+    thread.read(|t| !t.busy() && t.state() == State::Done)
+}
+
+fn saved(data: &Path) -> Vec<Record> {
+    History::new(data.to_owned()).load(&project(data)).unwrap()
+}
+
+/// Every process whose command line names `folder`, such as its fake agents.
+fn agents(folder: &Path) -> Vec<String> {
+    let mut ps = Command::new("ps");
+    ps.args(["-A", "-o", "pid=,args="])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped());
+    let out = globe_core::process::capture(
+        &mut ps,
+        Duration::from_secs(10),
+        globe_core::process::Limit::Complete(4 << 20),
+        globe_core::process::Leftovers::Stop,
+        || false,
+    )
+    .unwrap();
+    let script = folder.join("agent");
+    let script = script.to_str().unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| line.contains(script))
+        .map(|line| line.split_whitespace().next().unwrap().to_owned())
+        .collect()
+}
+
+/// A temporary data folder, and every process started over it. Dropping it ends
+/// them, also when a test fails.
+struct Fixture {
+    dir: tempfile::TempDir,
+    data: PathBuf,
+    started: Vec<Child>,
+}
+
+impl Fixture {
+    /// Over a CLI that runs `script`, or one that talks when there is none.
+    fn new(script: Option<&str>) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().canonicalize().unwrap();
+        fs::create_dir(data.join("project")).unwrap();
+        let talk = talker(&project(&data));
+        globe_testing::script(&data.join("agent"), script.unwrap_or(&talk));
+        let started = Vec::new();
+        Self { dir, data, started }
+    }
+
+    /// Lets every waiting agent go on.
+    fn release(&self) {
+        fs::write(project(&self.data).join("go"), "").unwrap();
+    }
+
+    fn process(&mut self, test: &str, envs: &[(&str, &std::ffi::OsStr)]) -> usize {
+        let child = Command::new(env::current_exe().unwrap())
+            .args(["--exact", test, "--quiet", "--test-threads=1"])
+            .envs(envs.iter().copied())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        self.started.push(child);
+        self.started.len() - 1
+    }
+
+    fn host(&mut self) -> usize {
+        self.host_with(600_000)
+    }
+
+    fn host_with(&mut self, idle_ms: u32) -> usize {
+        let (data, agent) = (self.data.clone(), self.data.join("agent"));
+        let idle = idle_ms.to_string();
+        self.process(
+            "host_process",
+            &[
+                (DATA, data.as_os_str()),
+                (AGENT, agent.as_os_str()),
+                (IDLE, idle.as_ref()),
+            ],
+        )
+    }
+
+    fn kill(&mut self, process: usize) {
+        self.started[process].kill().unwrap();
+        self.started[process].wait().unwrap();
+    }
+
+    /// Waits for a process to end by itself, and says whether it succeeded.
+    #[track_caller]
+    fn ended(&mut self, process: usize) -> bool {
+        let child = &mut self.started[process];
+        let mut status = None;
+        until("process to end", || {
+            status = child.try_wait().unwrap();
+            status.is_some()
+        });
+        status.unwrap().success()
+    }
+
+    fn running(&mut self, process: usize) -> bool {
+        self.started[process].try_wait().unwrap().is_none()
+    }
+
+    /// Asks the host to end, as a window of any build can.
+    fn end(&self, now: bool) {
+        until("host", || {
+            let stream = globe_host::connect(&self.data);
+            stream.is_ok_and(|stream| globe_engine::engine::end(stream, now).is_ok())
+        });
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        for child in &mut self.started {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        for pid in agents(self.dir.path()).iter().chain(&agents(&self.data)) {
+            let _ = Command::new("kill").args(["-9", pid]).status();
+        }
+        if let Ok(socket) = globe_host::socket_path(&self.data) {
+            let _ = fs::remove_file(socket);
+        }
+    }
+}
+
+#[test]
+fn one_host_has_a_folder_and_only_its_owner_reaches_it() {
+    let mut fixture = Fixture::new(None);
+    let host = fixture.host();
+    until("socket", || globe_host::connect(&fixture.data).is_ok());
+    let socket = globe_host::socket_path(&fixture.data).unwrap();
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&socket), 0o600);
+    assert_eq!(mode(socket.parent().unwrap()), 0o700);
+
+    let second = fixture.host();
+    assert!(!fixture.ended(second), "a second host took the folder");
+    assert!(fixture.running(host));
+
+    fixture.end(true);
+    assert!(fixture.ended(host));
+    assert!(!socket.exists());
+    let log = fs::read_to_string(fixture.data.join("host.log")).unwrap();
+    assert!(
+        log.contains("start, process") && log.contains("stopped"),
+        "{log}"
+    );
+}
+
+#[test]
+fn a_folder_too_deep_for_a_socket_still_gets_one() {
+    let mut fixture = Fixture::new(None);
+    let deep = fixture.data.join("d".repeat(90)).join("e".repeat(90));
+    fs::create_dir_all(deep.join("project")).unwrap();
+    fixture.data = deep;
+    let host = fixture.host();
+    let window = window(&fixture.data);
+    let socket = globe_host::socket_path(&fixture.data).unwrap();
+    assert!(socket.starts_with("/tmp"), "{}", socket.display());
+    let mode = fs::metadata(socket.parent().unwrap()).unwrap();
+    assert_eq!(mode.permissions().mode() & 0o777, 0o700);
+    window.shutdown();
+    fixture.end(true);
+    assert!(fixture.ended(host));
+}
+
+#[test]
+fn a_killed_window_costs_no_agent_and_no_event() {
+    let mut fixture = Fixture::new(None);
+    let host = fixture.host();
+    let data = fixture.data.clone();
+    let first = fixture.process("window_process", &[(WINDOW, data.as_os_str())]);
+    until("ten half replies", || data.join("window-ready").exists());
+    fixture.kill(first);
+    fixture.release();
+
+    // A new window reads the threads from disk, then links.
+    let again = Engine::linked(Some(Worker::start(data.clone())));
+    let mut records = Vec::new();
+    until("ten saved threads", || {
+        records = saved(&data);
+        records.len() == 10
+    });
+    let threads: Vec<_> = records
+        .into_iter()
+        .map(|record| again.adopt(record, Model::default()))
+        .collect();
+    link(&again, &data);
+    for thread in &threads {
+        until("a finished turn", || done(thread));
+    }
+    assert!(fixture.running(host));
+    // A window still linked hears how its threads ended before the host goes.
+    let feed = again.feed();
+    fixture.end(true);
+    while !matches!(feed.recv_blocking().unwrap(), Feed::Lost) {}
+    assert!(fixture.ended(host));
+    let records = saved(&data);
+    for thread in &threads {
+        let held = thread.record();
+        let kept = records.iter().find(|record| record.id == held.id).unwrap();
+        assert_eq!(held.session.turns(), kept.session.turns());
+        // Every agent was idle and running when the host stopped, and reading a
+        // file adds the end of such a process.
+        assert_eq!(held.session.event_count() + 1, kept.session.event_count());
+        let text = said(thread);
+        assert_eq!(text.matches(HALF).count(), 1, "{text}");
+        assert_eq!(text.matches("Prompt ").count(), 1, "{text}");
+    }
+}
+
+#[test]
+fn a_killed_host_leaves_no_agent_to_the_next_and_loses_under_two_seconds() {
+    let mut fixture = Fixture::new(None);
+    let host = fixture.host();
+    let first = window(&fixture.data);
+    let threads = ten(&first, &fixture.data);
+    for thread in &threads {
+        until("half a reply", || said(thread).contains(HALF));
+    }
+    // What the host had 2 s before it dies has to be on disk.
+    thread::sleep(Duration::from_secs(2));
+    fixture.kill(host);
+    first.shutdown();
+    assert!(
+        !agents(&fixture.data).is_empty(),
+        "the agents went by themselves"
+    );
+
+    let next = fixture.host();
+    let again = window(&fixture.data);
+    // The host answers only after it has ended what the last one left.
+    assert_eq!(agents(&fixture.data), [""; 0], "an old agent still runs");
+    let records = saved(&fixture.data);
+    assert_eq!(records.len(), 10);
+    for record in records {
+        let text = format!("{:?}", record.session.turns());
+        assert!(text.contains(HALF), "the reply was lost: {text}");
+    }
+    again.shutdown();
+    fixture.end(true);
+    assert!(fixture.ended(next));
+}
+
+#[test]
+fn one_adapter_that_panics_ends_its_own_agent_only() {
+    let mut fixture = Fixture::new(None);
+    let data = fixture.data.clone();
+    // The agent of the prompt that says so sends the line that panics.
+    let talk = talker(&project(&data));
+    let broken = talk.replacen(
+        "case \"$line\" in *'\"type\":\"user\"'*) ;; *) continue ;; esac\n",
+        "case \"$line\" in *'\"type\":\"user\"'*) ;; *) continue ;; esac\n\
+         case \"$line\" in *'Prompt 3\"'*) printf 'globe-test-panic\\n'; sleep 60 ;; esac\n",
+        1,
+    );
+    assert_ne!(broken, talk);
+    globe_testing::script(&data.join("agent"), &broken);
+    let host = fixture.host();
+    let window = window(&data);
+    let threads = ten(&window, &data);
+    let failed = &threads[3];
+    until("the broken agent to stop", || {
+        failed.read(|t| !t.busy() && t.error().is_some_and(|e| e.contains("bug")))
+    });
+    fixture.release();
+    for (i, thread) in threads.iter().enumerate() {
+        if i != 3 {
+            until("a finished turn", || done(thread));
+        }
+    }
+    assert!(fixture.running(host));
+    window.shutdown();
+    fixture.end(true);
+    assert!(fixture.ended(host));
+    let log = fs::read_to_string(data.join("host.log")).unwrap();
+    assert!(log.contains("panic at "), "{log}");
+    assert!(!log.contains("Prompt") && !log.contains(data.to_str().unwrap()));
+}
+
+#[test]
+fn a_record_whose_process_id_now_is_another_programs_kills_nothing() {
+    let mut fixture = Fixture::new(None);
+    let mut other = Command::new("sleep")
+        .arg("60")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let records = fixture.data.join("host").join("agents");
+    fs::create_dir_all(&records).unwrap();
+    let pid = other.id();
+    let record = records.join(pid.to_string());
+    fs::write(&record, format!("{pid}\n{pid}\nMon Jan 1 00:00:00 2001\n")).unwrap();
+    let host = fixture.host();
+    until("socket", || globe_host::connect(&fixture.data).is_ok());
+    let alive = other.try_wait().unwrap().is_none();
+    let _ = other.kill();
+    let _ = other.wait();
+    assert!(alive, "it killed another program");
+    assert!(!record.exists());
+    fixture.end(true);
+    assert!(fixture.ended(host));
+}

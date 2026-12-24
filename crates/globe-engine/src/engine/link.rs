@@ -50,9 +50,17 @@ impl From<io::Error> for LinkError {
 /// What the window says.
 #[derive(Serialize, Deserialize)]
 pub(super) enum Up {
-    /// The first line, and only then.
+    /// The first line of a link, and only then.
     Hello {
         build: String,
+    },
+    /// The window is closing. The engine decides whether it stays.
+    Bye,
+    /// Ends the engine. `now` stops the running turns. Otherwise they finish
+    /// first, and nothing new starts. A window of any build can send this as its
+    /// first line, so its shape never changes.
+    End {
+        now: bool,
     },
     Models(Catalog),
     Spaces(Vec<Space>),
@@ -271,10 +279,16 @@ impl<T: Line> Wire<T> {
     /// Waits for the writer, when more than `behind` lines are queued.
     pub fn catch_up(&self, behind: usize) {
         if self.lines.len() > behind {
-            let (_reached, wait) = async_channel::bounded::<()>(1);
-            if self.lines.send_blocking(Out::Mark { _reached }).is_ok() {
-                let _ = wait.recv_blocking();
-            }
+            self.drain();
+        }
+    }
+
+    /// Waits until the writer has sent all that is queued, so that a process
+    /// that ends next cuts nothing off.
+    pub fn drain(&self) {
+        let (_reached, wait) = async_channel::bounded::<()>(1);
+        if self.lines.send_blocking(Out::Mark { _reached }).is_ok() {
+            let _ = wait.recv_blocking();
         }
     }
 

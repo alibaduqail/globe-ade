@@ -1,0 +1,193 @@
+//! The host's life: take the data folder, end what an earlier host left, serve
+//! windows, and know when to stop.
+
+use crate::{
+    agents,
+    log::Log,
+    socket::{same_user, socket_path},
+};
+use globe_engine::{
+    archive::Worker,
+    engine::{Engine, Left},
+};
+use std::{
+    fs::{self, File, Permissions},
+    io,
+    os::unix::{
+        fs::{OpenOptionsExt, PermissionsExt},
+        net::UnixListener,
+    },
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::mpsc::{self, RecvTimeoutError},
+    thread,
+    time::{Duration, Instant},
+};
+
+/// How often the host looks whether it still has something to do.
+const LOOK: Duration = Duration::from_millis(250);
+/// How old unsaved text may get, so that a killed host loses at most 2 s of it.
+const UNSAVED: Duration = Duration::from_millis(1500);
+
+/// How long a host with no window waits after the last turn.
+const IDLE: Duration = Duration::from_secs(10 * 60);
+
+pub struct Options {
+    /// Where threads are saved.
+    pub data: PathBuf,
+    /// Only a window of the same build may link. See [`crate::build_id`].
+    pub build: String,
+    /// How long the host stays with no window and nothing to do.
+    pub idle: Duration,
+    /// Runs this program in place of the installed CLIs.
+    #[cfg(feature = "test-support")]
+    pub program: Option<PathBuf>,
+}
+
+/// `globe host <data>`: a host of this build over that data folder.
+pub fn main(data: PathBuf) -> ExitCode {
+    run(Options {
+        data,
+        build: crate::build_id(),
+        idle: IDLE,
+        #[cfg(feature = "test-support")]
+        program: None,
+    })
+}
+
+/// Runs a host until it has nothing left to do, or is told to end.
+pub fn run(options: Options) -> ExitCode {
+    // Its own session, so that no terminal's Ctrl-C or closing reaches it. It
+    // fails for a host that was started by hand in a shell, which may stay.
+    let _ = rustix::process::setsid();
+    match serve(options) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            // A window's host has no terminal. This is for one started by hand.
+            eprintln!("globe host: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The lock that says whose threads these are. It is held while the file is open.
+fn lock(data: &Path) -> io::Result<File> {
+    #[allow(clippy::disallowed_methods)] // Holds no data, and only the owner reads it.
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(data.join("lock"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => Err(io::Error::other(
+            "Another Globe host already has this data folder.",
+        )),
+        Err(fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
+fn serve(options: Options) -> io::Result<()> {
+    fs::create_dir_all(&options.data)?;
+    let data = options.data.canonicalize()?;
+    let _lock = lock(&data)?;
+    let log = Log(data.join("host.log"));
+    log.catch_panics();
+    log.line(&format!("start, process {}", std::process::id()));
+    // Before anything can resume a session that an old agent still has.
+    let records = data.join("host").join("agents");
+    agents::end_leftovers(&records, &log);
+    agents::watch(records);
+
+    let socket = socket_path(&data)?;
+    // Only the holder of the lock may remove a socket: it is nobody's now.
+    match fs::remove_file(&socket) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let listener = UnixListener::bind(&socket)?;
+    fs::set_permissions(&socket, Permissions::from_mode(0o600))?;
+
+    let engine = Engine::new(Some(Worker::start(data.clone())));
+    #[cfg(feature = "test-support")]
+    if let Some(program) = options.program {
+        engine.use_program(program);
+    }
+
+    let (left, gone) = mpsc::channel();
+    accept(listener, engine.clone(), options.build, left, log.clone())?;
+    let why = wait(&engine, &gone, options.idle);
+    // First, so that a new window starts its own host and doesn't link here.
+    let _ = fs::remove_file(&socket);
+    log.line(&format!("stop: {why}"));
+    engine.shutdown();
+    log.line("stopped");
+    Ok(())
+}
+
+/// Serves each window on a thread of its own, and says how each one left.
+fn accept(
+    listener: UnixListener,
+    engine: Engine,
+    build: String,
+    left: mpsc::Sender<Left>,
+    log: Log,
+) -> io::Result<()> {
+    let accept = thread::Builder::new().name("windows".into());
+    accept.spawn(move || {
+        for stream in listener.incoming() {
+            let stream = match stream.and_then(|s| same_user(&s).map(|()| s)) {
+                Ok(stream) => stream,
+                Err(error) => {
+                    log.line(&format!("refused a connection: {}", error.kind()));
+                    thread::sleep(LOOK);
+                    continue;
+                }
+            };
+            let (engine, build, left) = (engine.clone(), build.clone(), left.clone());
+            let served = thread::Builder::new().name("window".into()).spawn(move || {
+                // Another build, or a second window, is told and nothing else.
+                if let Ok(how) = engine.serve(stream, &build) {
+                    let _ = left.send(how);
+                }
+            });
+            if let Err(error) = served {
+                log.line(&format!("couldn't serve a window: {}", error.kind()));
+            }
+        }
+    })?;
+    Ok(())
+}
+
+/// Returns when the host is done, with the reason.
+fn wait(engine: &Engine, gone: &mpsc::Receiver<Left>, idle: Duration) -> &'static str {
+    let mut since = Instant::now();
+    let mut draining = false;
+    loop {
+        let how = gone.recv_timeout(LOOK);
+        let working = engine.working() > 0;
+        match how {
+            Ok(Left::End { now: true }) => return "asked to",
+            Ok(Left::End { now: false }) => {
+                draining = true;
+                engine.drain();
+            }
+            // The window closed. With nothing to carry on, so does the host.
+            Ok(Left::Bye) if !working && !engine.has_window() => return "the window closed",
+            // A window that crashed leaves the host to the idle time.
+            Ok(Left::Bye | Left::Lost) | Err(RecvTimeoutError::Timeout) => {}
+            // Nothing can reach it any more.
+            Err(RecvTimeoutError::Disconnected) => return "the socket failed",
+        }
+        engine.flush(UNSAVED);
+        if draining && !working {
+            return "replaced by another build";
+        }
+        if working || engine.has_window() {
+            since = Instant::now();
+        } else if since.elapsed() >= idle {
+            return "nothing to do";
+        }
+    }
+}

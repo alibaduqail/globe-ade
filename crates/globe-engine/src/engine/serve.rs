@@ -13,10 +13,17 @@ use super::{By, Engine, Heard, Inner, Notice, ThreadHandle, lock};
 use crate::{
     history::Record,
     models::Model,
-    thread::{Acted, Action, Done, Live, Refusal},
+    thread::{Acted, Action, Live, Refusal},
 };
 use globe_core::session::{Process, Status};
-use std::{io::BufReader, os::unix::net::UnixStream, path::Path, sync::Arc, time::Duration};
+use std::{
+    io::BufReader,
+    os::unix::net::UnixStream,
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 
 /// The lines a window may fall behind by before it is dropped, a few seconds of
 /// ten agents streaming.
@@ -28,6 +35,29 @@ const GREETING: Duration = Duration::from_secs(2);
 /// The longest one write may wait, so that a stopped window is let go even when
 /// nothing streams.
 const STOPPED: Duration = Duration::from_secs(30);
+
+/// How a connection ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Left {
+    /// Without a word, as a window that crashed does, or one that fell behind.
+    Lost,
+    /// The window closed.
+    Bye,
+    /// Asked to end the engine. `now` doesn't wait for the running turns.
+    End { now: bool },
+}
+
+/// Asks the engine at the other end of `stream` to end, without linking to it,
+/// so a window of any build can. See [`Left::End`].
+pub fn end(mut stream: UnixStream, now: bool) -> Result<(), LinkError> {
+    stream.set_write_timeout(Some(GREETING))?;
+    stream.set_read_timeout(Some(GREETING))?;
+    link::write(&mut stream, &Up::End { now })?;
+    // Stays until the other end closes, which can't tell who asks once the
+    // asker is gone.
+    let _ = std::io::Read::read(&mut stream, &mut [0]);
+    Ok(())
+}
 
 /// The engine's way to write to its window.
 pub(super) type Port = Wire<Down>;
@@ -56,12 +86,14 @@ impl Engine {
     /// Serves one window over `stream`, until it goes or falls behind. Blocks,
     /// so give each connection a thread. The threads must have been read
     /// before: see [`Engine::load`].
-    pub fn serve(&self, stream: UnixStream, build: &str) -> Result<(), LinkError> {
+    pub fn serve(&self, stream: UnixStream, build: &str) -> Result<Left, LinkError> {
         stream.set_read_timeout(Some(GREETING))?;
         stream.set_write_timeout(Some(STOPPED))?;
         let mut input = BufReader::new(stream.try_clone()?);
-        let Some(Up::Hello { build: theirs }) = link::read::<Up>(&mut input)? else {
-            return Err(LinkError::Broken("no greeting".into()));
+        let theirs = match link::read::<Up>(&mut input)? {
+            Some(Up::Hello { build }) => build,
+            Some(Up::End { now }) => return Ok(Left::End { now }),
+            _ => return Err(LinkError::Broken("no greeting".into())),
         };
         let (port, writer) = Wire::new(&stream, BACKLOG)?;
         let port = Arc::new(port);
@@ -87,21 +119,30 @@ impl Engine {
         port.push(Down::Welcome {
             run: self.0.run.clone(),
         });
-        let ended = stream
-            .set_read_timeout(None)
-            .map_err(LinkError::from)
-            .and_then(|()| self.listen(&mut input, &port));
+        // A bug in what a line leads to must still let go of the window, or no
+        // other one could link.
+        let ended = catch_unwind(AssertUnwindSafe(|| {
+            stream.set_read_timeout(None)?;
+            self.listen(&mut input, &port)
+        }))
+        .unwrap_or_else(|_| Err(LinkError::Broken("Globe hit a bug".into())));
         self.release(&port);
         port.end();
         let _ = writer.join();
         ended
     }
 
-    fn listen(&self, input: &mut BufReader<UnixStream>, port: &Arc<Port>) -> Result<(), LinkError> {
+    fn listen(
+        &self,
+        input: &mut BufReader<UnixStream>,
+        port: &Arc<Port>,
+    ) -> Result<Left, LinkError> {
         while let Some(line) = link::read::<Up>(input)? {
             port.catch_up(BEHIND);
             match line {
                 Up::Hello { .. } => return Err(LinkError::Broken("a second greeting".into())),
+                Up::Bye => return Ok(Left::Bye),
+                Up::End { now } => return Ok(Left::End { now }),
                 Up::Models(catalog) => self.set_models(catalog),
                 Up::Spaces(spaces) => {
                     self.set_spaces(spaces.clone());
@@ -136,12 +177,12 @@ impl Engine {
                 }
                 #[cfg(feature = "test-support")]
                 Up::Ping { ask } => {
-                    let acted = Some(Ok(Done::Yes));
+                    let acted = Some(Ok(crate::thread::Done::Yes));
                     port.push(Down::Acted { ask, acted });
                 }
             }
         }
-        Ok(())
+        Ok(Left::Lost)
     }
 
     /// Takes up a thread the window holds, and brings its copy up to date.

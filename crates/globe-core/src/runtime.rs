@@ -7,9 +7,10 @@ use std::env;
 use std::future::poll_fn;
 use std::io::{self, Error, ErrorKind};
 use std::os::unix::process::CommandExt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command as Process, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::Poll;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -34,6 +35,16 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const LINE_LIMIT: u64 = 16 * 1024 * 1024;
 
 pub const CLAUDE_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
+type Watcher = dyn Fn(u32) -> io::Result<Box<dyn Send>> + Send + Sync;
+static WATCHER: OnceLock<Box<Watcher>> = OnceLock::new();
+
+/// Tells `watcher` of each agent process, before it gets a prompt. What it
+/// hands back is dropped once the process is gone, and an error ends the
+/// process. A process that outlives its agents calls this once, at its start.
+pub fn watch_processes(watcher: impl Fn(u32) -> io::Result<Box<dyn Send>> + Send + Sync + 'static) {
+    let _ = WATCHER.set(Box::new(watcher));
+}
 
 #[derive(Debug)]
 pub enum Update {
@@ -165,17 +176,29 @@ fn spawn(executable: PathBuf, cwd: PathBuf, protocol: Protocol) -> (Runtime, Rec
     let worker_output = output.clone();
     let worker = thread::Builder::new().name(name.into()).spawn(move || {
         let output = worker_output;
-        let cancelled = shutdown.closed().or(output.closed());
-        let run = run(
-            &executable,
-            &cwd,
-            name,
-            protocol,
-            &input,
-            &output,
-            &deadline,
-        );
-        async_io::block_on(cancelled.or(run));
+        let ended = catch_unwind(AssertUnwindSafe(|| {
+            let cancelled = shutdown.closed().or(output.closed());
+            let run = run(
+                &executable,
+                &cwd,
+                name,
+                protocol,
+                &input,
+                &output,
+                &deadline,
+            );
+            async_io::block_on(cancelled.or(run));
+        }));
+        // A bug in an adapter ends its own agent only. The unwinding has ended
+        // the process, so say that it stopped.
+        if ended.is_err() {
+            let told = async {
+                let error = format!("{name} stopped. Globe hit a bug while reading it.");
+                let _ = output.send(Update::Error(error)).await;
+                let _ = emit(&output, Event::ProcessExited { code: None }).await;
+            };
+            async_io::block_on(shutdown.closed().or(told));
+        }
     });
     let worker = match worker {
         Ok(worker) => Some(worker),
@@ -207,7 +230,10 @@ async fn run(
     stop: &Mutex<Option<Instant>>,
 ) {
     let result = match launch(executable, cwd, &protocol) {
-        Ok(child) => drive(Agent(child), protocol, input, output, stop).await,
+        Ok(child) => match Agent::watched(child) {
+            Ok(agent) => drive(agent, protocol, input, output, stop).await,
+            Err(error) => Err(error),
+        },
         Err(error) => Err(Error::other(format!(
             "Cannot start in {}. Check the project folder and CLI installation. {error}",
             cwd.display()
@@ -336,9 +362,18 @@ fn launch(executable: &Path, cwd: &Path, protocol: &Protocol) -> io::Result<Chil
     process.spawn()
 }
 
-struct Agent(Child);
+/// The process, and the watcher's hold on it, which is let go after it ends.
+struct Agent(Child, Option<Box<dyn Send>>);
 
 impl Agent {
+    fn watched(child: Child) -> io::Result<Self> {
+        let mut agent = Self(child, None);
+        if let Some(watcher) = WATCHER.get() {
+            agent.1 = Some(watcher(agent.0.id())?);
+        }
+        Ok(agent)
+    }
+
     fn status(&self) -> io::Result<Option<WaitIdStatus>> {
         // Keep the PID reserved until Drop can stop any remaining tools.
         let id = WaitId::Pid(Pid::from_child(&self.0));
@@ -572,6 +607,10 @@ async fn exchange(
     emit(output, Event::ProcessStarted).await?;
 
     while let Some(incoming) = reader.next(Some(input), exited).await? {
+        #[cfg(feature = "test-support")]
+        if matches!(&incoming, Incoming::Line(line) if line == "globe-test-panic") {
+            panic!("a test asked this adapter to panic");
+        }
         let text = match incoming {
             Incoming::Command(command) => {
                 match &command {

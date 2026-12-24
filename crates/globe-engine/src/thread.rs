@@ -577,6 +577,11 @@ impl Thread {
         }
     }
 
+    /// Whether what changed has waited `age` since the last save.
+    pub(crate) fn unsaved_for(&self, age: Duration) -> bool {
+        self.dirty && self.last_save.elapsed() >= age
+    }
+
     /// The result of an [`Effect::Save`].
     pub fn saved(&mut self, succeeded: bool) {
         if self.save_error == succeeded {

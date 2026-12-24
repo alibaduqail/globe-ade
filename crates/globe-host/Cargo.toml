@@ -1,0 +1,31 @@
+[package]
+name = "globe-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Helpers that only tests may use. globe-core's tests/callers.rs keeps them out of the app.
+test-support = []
+
+[dependencies]
+globe-core = { path = "../globe-core" }
+globe-engine = { path = "../globe-engine" }
+rustix = { version = "1", features = ["process", "net"] }
+uuid = { version = "1", features = ["v5"] }
+
+# Who is at the other end of the socket. rustix has no call for it on macOS.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+nix = { version = "0.30", default-features = false, features = ["socket", "user"] }
+
+[dev-dependencies]
+globe-core = { path = "../globe-core", features = ["test-support"] }
+globe-engine = { path = "../globe-engine", features = ["test-support"] }
+globe-host = { path = ".", features = ["test-support"] }
+globe-testing = { path = "../globe-testing" }
+serde_json.workspace = true
+tempfile = "3"

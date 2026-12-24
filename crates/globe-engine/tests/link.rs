@@ -3,19 +3,17 @@
 
 #![allow(clippy::disallowed_methods, clippy::unwrap_used)]
 
-// Each test file uses a part of the helpers.
-#[allow(dead_code)]
 mod common;
 
 use async_channel::Receiver;
-use common::replay;
+use common::{HALF, replay, talker};
 use globe_core::{
     runtime::{Permissions, Update},
     session::Event,
 };
 use globe_engine::{
     archive::Worker,
-    engine::{Engine, Feed, LinkError, Settings, Space, Status, ThreadHandle},
+    engine::{Engine, Feed, Left, LinkError, Settings, Space, Status, ThreadHandle},
     history::{History, Record},
     models::Model,
     thread::{Action, Done, Reply, State, Thread},
@@ -31,35 +29,8 @@ use std::{
     time::Instant,
 };
 
-const TEXT: &str = include_str!("../../../fixtures/claude-code/text.jsonl");
 const ALLOW: &str = include_str!("../../../fixtures/claude-code/permission-allow.jsonl");
 const BUILD: &str = "test";
-
-/// The reply's first part ends here. A turn waits there for `go`.
-const HALF: &str = "check out a";
-
-/// A CLI that answers every prompt with the recorded reply, and waits in the
-/// middle of each until the file `go`, or `go` and the turn's number, is in the
-/// folder `gates`. A thread may run in a worktree of its own.
-fn talker(gates: &Path) -> String {
-    let outs: Vec<String> = TEXT
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-        .filter(|step| step["dir"] == "out")
-        .map(|step| step["msg"].to_string().replace('\'', "'\\''"))
-        .collect();
-    let half = outs.iter().position(|m| m.contains(" second (")).unwrap();
-    let print = |lines: &[String]| format!("printf '%s\\n' '{}'\n", lines.join("' '"));
-    let gates = gates.display();
-    format!(
-        "#!/bin/sh\nn=0\nwhile IFS= read -r line; do\n\
-         case \"$line\" in *'\"type\":\"user\"'*) ;; *) continue ;; esac\n\
-         {}while [ ! -f '{gates}/go'$n ] && [ ! -f '{gates}/go' ]; do sleep 0.01; done\n{}\
-         n=$((n+1))\ndone\n",
-        print(&outs[..half]),
-        print(&outs[half..]),
-    )
-}
 
 /// The engine's side: temporary folders and a fake CLI.
 struct Host {
@@ -123,7 +94,7 @@ impl Host {
     }
 
     /// Serves one window, over a socket of its own.
-    fn serve(&self) -> (UnixStream, JoinHandle<Result<(), LinkError>>) {
+    fn serve(&self) -> (UnixStream, JoinHandle<Result<Left, LinkError>>) {
         let (near, far) = UnixStream::pair().unwrap();
         let engine = self.engine.clone();
         (near, thread::spawn(move || engine.serve(far, BUILD)))
@@ -136,7 +107,7 @@ struct Window {
     feed: Receiver<Feed>,
     /// The window's end of the socket, to cut the link under it.
     socket: UnixStream,
-    serving: Option<JoinHandle<Result<(), LinkError>>>,
+    serving: Option<JoinHandle<Result<Left, LinkError>>>,
 }
 
 impl Window {

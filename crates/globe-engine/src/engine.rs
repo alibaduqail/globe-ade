@@ -16,6 +16,7 @@ mod window;
 
 pub use link::LinkError;
 pub use remote::{Accepted, Answer, Pending, Rejection, Settings, Verdict};
+pub use serve::{Left, end};
 pub use watch::{Cursor, ListChange, ListWatch, Push, Start, Status, ThreadWatch};
 
 use crate::{
@@ -479,6 +480,41 @@ impl Engine {
         }
     }
 
+    /// The threads with a turn that hasn't ended, or one on its way.
+    pub fn working(&self) -> usize {
+        let slots = self.slots();
+        let busy = slots.iter().filter(|slot| lock(&slot.inner).thread.busy());
+        busy.count()
+    }
+
+    /// Whether a window is linked to this engine.
+    pub fn has_window(&self) -> bool {
+        lock(&self.0.served).as_ref().is_some_and(|w| !w.ended())
+    }
+
+    /// Takes no new prompt and starts no queued one, so that the running turns
+    /// are the last. The engine is to be shut down after them.
+    pub fn drain(&self) {
+        lock(&self.0.lists).closed = true;
+        for slot in self.slots() {
+            self.handle(slot)
+                .act(By::Engine, |inner| inner.thread.set_held(true));
+        }
+    }
+
+    /// Saves what has waited `age` since its last save. An agent that says
+    /// something and goes quiet brings no update to save it with.
+    pub fn flush(&self, age: Duration) {
+        for slot in self.slots() {
+            let handle = self.handle(slot);
+            let mut inner = handle.lock();
+            if inner.thread.unsaved_for(age) {
+                inner.thread.save_if_dirty();
+                handle.carry_out(&mut inner, By::Engine);
+            }
+        }
+    }
+
     /// Stops every agent, keeps all they said and waits for the last save. A
     /// window's engine only ends its link: the agents go on.
     pub fn shutdown(&self) {
@@ -493,7 +529,9 @@ impl Engine {
             self.handle(slot).shutdown();
         }
         // A window hears how its threads ended, then that the engine is gone.
-        if let Some(window) = lock(&self.0.served).take() {
+        let window = lock(&self.0.served).take();
+        if let Some(window) = window {
+            window.drain();
             window.close();
         }
         lock(&self.0.lists).watchers.clear();

@@ -181,18 +181,18 @@ describe('limits', { concurrency: true }, () => {
 });
 
 test('a device that stops pinging counts as gone', async () => {
-  const quick = await startRelay({ GONE_SECONDS: '2' });
+  const quick = await startRelay({ GONE_SECONDS: '4' });
   try {
     const { phone, phoneSocket, computer, computerSocket } = await household(quick, { id: 1 });
-    await sleep(1200);
+    await sleep(2500);
     computerSocket.send('ping');
     assert.equal(await computerSocket.take(), 'pong');
-    await sleep(1200);
-    // The phone has been silent for 2.4 s, the computer for 1.2 s.
+    await sleep(2500);
+    // The phone has been silent for 5 s, the computer for 2.5 s.
     const stillThere = await accepted(phone.get(`/v1/open/${computer.keys.id}`));
     assert.equal((await phoneSocket.closed).code, 4408);
     await stillThere.close();
-    await sleep(2200);
+    await sleep(4200);
     const refusal = await refused(phone.get(`/v1/open/${computer.keys.id}`));
     assert.equal(refusal.code, 'offline');
     assert.equal((await computerSocket.closed).code, 4408);

@@ -191,7 +191,7 @@ export function joinText(state: Joining): { title: string; text: string } {
       return state.signedIn
         ? { title: 'You are signed in', text: 'One moment…' }
         : {
-            title: 'Sign in in the browser',
+            title: 'Sign in with the browser',
             text: 'Then come back here. This phone goes on by itself.',
           };
     case 'waiting': {

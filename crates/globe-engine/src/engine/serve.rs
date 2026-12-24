@@ -127,12 +127,10 @@ impl Engine {
                         port.push(Down::Acted { ask, acted });
                     }
                 }
-                Up::Close { thread, ask } => {
+                Up::Close { thread } => {
                     if let Some(handle) = self.thread(&thread) {
                         handle.close();
                     }
-                    let acted = Some(Ok(Done::Yes));
-                    port.push(Down::Acted { ask, acted });
                 }
                 #[cfg(feature = "test-support")]
                 Up::Ping { ask } => {

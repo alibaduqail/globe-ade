@@ -301,6 +301,27 @@ fn a_window_that_stops_reading_is_dropped_and_holds_nothing_up() {
 }
 
 #[test]
+fn closing_a_thread_waits_for_nothing() {
+    let host = Host::new(None);
+    let window = Window::new(&host);
+    let (copy, owner) = window.thread(&host);
+    copy.desk(Action::Submit("Prompt".into())).unwrap();
+    until(&copy, |t| text(t).contains(HALF));
+    // The engine can't close a thread while it is being read, as when it is
+    // busy with anything else.
+    owner.read(|_| copy.close());
+    while let Ok(heard) = window.feed.try_recv() {
+        assert!(
+            !matches!(heard, Feed::Lost),
+            "the close waited, and gave up"
+        );
+    }
+    copy.drain_saves();
+    assert!(host.engine.thread(copy.id()).is_none());
+    assert!(owner.read(|t| t.agent().is_none() && !t.busy()));
+}
+
+#[test]
 fn a_request_opened_with_no_window_is_there_to_answer() {
     let host = Host::new(Some(&replay(ALLOW, &[])));
     let record = Record::new(host.project());

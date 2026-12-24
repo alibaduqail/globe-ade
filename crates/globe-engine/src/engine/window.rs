@@ -363,16 +363,14 @@ impl ThreadHandle {
         Err(Refusal::Failed(LOST.into()))
     }
 
-    /// Takes the copy off every list, and has the engine close the thread.
+    /// Takes the copy off every list, and has the engine close the thread. Does
+    /// not wait: the window closes empty threads by itself, at launch too.
     pub(super) fn close_copy(&self) {
         self.lock().closed = true;
         lock(&self.engine.0.lists).threads.remove(&self.slot.id);
-        if let (Some(linked), Some(conn)) = (&self.engine.0.linked, self.engine.conn()) {
+        if let Some(conn) = self.engine.conn() {
             let thread = self.slot.id.clone();
-            let closed = linked.ask(&conn, |ask| Up::Close { thread, ask });
-            if closed.is_none() {
-                self.engine.lose(&conn);
-            }
+            conn.wire.push(Up::Close { thread });
         }
         self.engine.list(&self.slot.id, None, false);
     }

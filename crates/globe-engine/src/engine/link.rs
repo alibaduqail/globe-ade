@@ -68,9 +68,9 @@ pub(super) enum Up {
         heard: Option<u64>,
         action: Action,
     },
+    /// Nothing comes back: what follows is read after the thread is closed.
     Close {
         thread: String,
-        ask: u64,
     },
     /// Answered once everything before it is done.
     #[cfg(feature = "test-support")]
@@ -103,8 +103,8 @@ pub(super) enum Down {
     },
     Refused(LinkError),
     Thread(Box<Update>),
-    /// The answer to [`Up::Do`] or [`Up::Close`]. No `acted` means that the
-    /// window has notices to hear first.
+    /// The answer to [`Up::Do`]. No `acted` means that the window has notices
+    /// to hear first.
     Acted {
         ask: u64,
         acted: Option<Acted>,

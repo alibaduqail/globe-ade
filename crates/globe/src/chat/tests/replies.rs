@@ -7,9 +7,9 @@ use super::{
 use crate::{accounts::Provider, models::Model};
 use globe_core::{
     claude,
-    session::{Command, Decision, RequestId},
+    session::{BlockContent, BlockKind, Command, Decision, Event, RequestId},
 };
-use gpui::{Entity, TestAppContext, VisualTestContext, px, size};
+use gpui::{Entity, TestAppContext, VisualTestContext};
 use serde_json::Value;
 use std::{
     fs,
@@ -211,15 +211,34 @@ fn typing_over_a_request_declines_it_with_that_text(cx: &mut TestAppContext) {
     }
 }
 
+/// Adds a text to the running reply that is longer than any window.
+fn long_reply(chat: &Entity<Chat>, w: &mut VisualTestContext) {
+    // Far from the numbers that the agent's own blocks get.
+    let block = serde_json::from_value(9000.into()).unwrap();
+    let events = vec![
+        Event::BlockStarted {
+            block,
+            kind: BlockKind::Text,
+        },
+        Event::BlockCompleted {
+            block,
+            content: BlockContent::Text("an earlier line\n\n".repeat(200)),
+            aborted: false,
+        },
+    ];
+    w.update(|window, cx| chat.update(cx, |chat, cx| chat.feed(events, window, cx)));
+    w.run_until_parked();
+}
+
 #[gpui::test]
 fn a_reply_to_a_request_brings_the_transcript_to_its_end(cx: &mut TestAppContext) {
     for button in ["deny", "reply"] {
         let (run, chat, w) = Run::start(cx, Model::default(), |dir| {
             claude_agent(dir, PERMISSION, false)
         });
+        // Too long to fit once the request has gone, whatever the fonts and the window.
+        long_reply(&chat, w);
         run.ask(&chat, w);
-        // Short enough that the request leaves the transcript no room for its first row.
-        w.simulate_resize(size(px(740.), px(460.)));
         if button == "reply" {
             w.simulate_input("Use hello.md");
         }

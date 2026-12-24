@@ -3,8 +3,8 @@
 use super::*;
 use crate::{
     Stopped,
-    list::{Change, Kind, List, values},
-    testing::{Known, extend, household, known},
+    list::{Change, Kind, values},
+    testing::{Kept, extend, household, known},
 };
 use async_io::block_on;
 use futures_lite::future::zip;
@@ -25,21 +25,6 @@ async fn sockets() -> (Socket, Socket) {
     )
 }
 
-struct Kept {
-    members: Members,
-    _folder: tempfile::TempDir,
-}
-
-fn device(known: Known, list: List) -> Kept {
-    let folder = tempfile::tempdir().expect("folder");
-    let (account, who) = ("account".into(), "octocat".into());
-    let members = Members::join(folder.path(), known.keys, account, who, list);
-    Kept {
-        members: members.expect("saved"),
-        _folder: folder,
-    }
-}
-
 type Ends = (Result<Sealed, Broken>, Result<(Sealed, Device), Broken>);
 
 async fn meet(opener: &Members, computer: &Members) -> Ends {
@@ -50,8 +35,8 @@ async fn meet(opener: &Members, computer: &Members) -> Ends {
 
 fn both() -> (Kept, Kept) {
     (
-        device(known("phone"), household()),
-        device(known("computer"), household()),
+        Kept::new(known("phone"), household()),
+        Kept::new(known("computer"), household()),
     )
 }
 
@@ -118,18 +103,18 @@ fn each_side_learns_what_it_missed_and_keeps_it() {
     block_on(async {
         // The computer was off when the tablet joined.
         let (tablets, computer) = (
-            device(tablet, longer.clone()),
-            device(known("computer"), household()),
+            Kept::new(tablet, longer.clone()),
+            Kept::new(known("computer"), household()),
         );
         let (opened, let_in) = meet(&tablets.members, &computer.members).await;
         assert!(opened.is_ok());
         assert_eq!(let_in.expect("in").1.kind, Kind::Phone);
-        let folder = computer._folder.path();
+        let folder = computer.folder.path();
         let saved = Members::load(folder).expect("file").expect("joined");
         assert_eq!(saved.list().entries().len(), 4);
 
         // The phone was off.
-        let phones = device(phone, household());
+        let phones = Kept::new(phone, household());
         let (opened, _) = meet(&phones.members, &computer.members).await;
         assert!(opened.is_ok());
         assert_eq!(phones.members.list().entries().len(), 4);
@@ -156,15 +141,15 @@ fn a_stranger_cannot_stop_this_computer_and_a_second_list_does() {
     let mut other = known("stranger").device;
     extend(&mut two, &Change::Add(other.clone()), &phone);
     block_on(async {
-        let computer = device(known("computer"), one);
+        let computer = Kept::new(known("computer"), one);
         other.name = "Stranger".into();
-        let stranger = device(known("stranger"), two.clone());
+        let stranger = Kept::new(known("stranger"), two.clone());
         let (_, let_in) = meet(&stranger.members, &computer.members).await;
         assert!(let_in.is_err());
         assert_eq!(computer.members.stopped(), None);
 
         // The phone holds the second list. It sees that first, and goes.
-        let phones = device(known("phone"), two);
+        let phones = Kept::new(known("phone"), two);
         let (opened, let_in) = meet(&phones.members, &computer.members).await;
         assert_eq!(opened.err(), Some(Broken::Differs));
         assert_eq!(let_in.err(), Some(Broken::Lost));
@@ -176,13 +161,13 @@ fn a_stranger_cannot_stop_this_computer_and_a_second_list_does() {
         extend(&mut list, &longer, &phone);
         let news = values(list.entries());
         assert_eq!(computer.members.merge(&news), Ok(true));
-        let behind = device(known("phone"), household());
+        let behind = Kept::new(known("phone"), household());
         let (opened, _) = meet(&behind.members, &computer.members).await;
         assert!(opened.is_ok(), "one that is only behind is welcome");
 
         let mut forked = household();
         extend(&mut forked, &longer, &phone);
-        let phones = device(known("phone"), forked);
+        let phones = Kept::new(known("phone"), forked);
         let (opened, let_in) = meet(&phones.members, &computer.members).await;
         assert!(opened.is_err());
         assert_eq!(let_in.err(), Some(Broken::Differs));

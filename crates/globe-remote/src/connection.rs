@@ -3,7 +3,7 @@
 //! this thread ever waits for this phone.
 
 use crate::{
-    End, Shared, convert,
+    End, Pairing, Shared, Way, convert,
     http::{self, Answer},
 };
 use async_channel::Receiver;
@@ -15,7 +15,10 @@ use async_tungstenite::{
         protocol::{Role, WebSocketConfig},
     },
 };
-use futures_lite::{AsyncReadExt, AsyncWriteExt, FutureExt, Stream, StreamExt, future::poll_fn};
+use futures_lite::{
+    AsyncReadExt, AsyncWriteExt, FutureExt, Stream as _, StreamExt, future::poll_fn,
+};
+use globe_connect::{Broken, Sealed};
 use globe_core::session::RequestId;
 use globe_engine::engine::{self, ListChange, Push, Start, Verdict};
 use globe_protocol::{
@@ -29,7 +32,7 @@ use std::{
     convert::Infallible,
     net::{Shutdown, TcpStream},
     pin::Pin,
-    task::Poll,
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
 
@@ -49,13 +52,59 @@ enum Close {
     Now,
     /// After saying why.
     Say(ErrorCode),
+    /// Without waiting for the phone either: this computer stops serving it.
+    Stop,
 }
 
 impl From<Option<End>> for Close {
     fn from(end: Option<End>) -> Self {
         match end {
             Some(End::Removed) => Self::Say(ErrorCode::DeviceRemoved),
-            Some(End::Stopping) | None => Self::Now,
+            Some(End::Stopping) => Self::Stop,
+            None => Self::Now,
+        }
+    }
+}
+
+/// How a phone's messages come and go. After this everything is the same.
+pub(crate) enum Socket {
+    Plain(Box<WebSocketStream<Async<TcpStream>>>),
+    Sealed(Box<Sealed>),
+}
+
+impl Socket {
+    fn poll_frame(&mut self, cx: &mut Context<'_>) -> Poll<Result<Message, Close>> {
+        match self {
+            Self::Plain(socket) => Pin::new(&mut **socket).poll_next(cx).map(|frame| {
+                frame.ok_or(Close::Now)?.map_err(|error| match error {
+                    Error::Capacity(_) => Close::Say(ErrorCode::TooLarge),
+                    Error::Utf8(_) => Close::Say(ErrorCode::InvalidMessage),
+                    _ => Close::Now,
+                })
+            }),
+            Self::Sealed(sealed) => sealed.poll_text(cx).map(|text| match text {
+                Ok(Some(text)) => Ok(Message::text(text)),
+                Err(Broken::TooLarge) => Err(Close::Say(ErrorCode::TooLarge)),
+                Ok(None) | Err(_) => Err(Close::Now),
+            }),
+        }
+    }
+
+    async fn send(&mut self, text: String) -> Result<(), Close> {
+        match self {
+            Self::Plain(socket) => socket.send(Message::text(text)).await.ok(),
+            Self::Sealed(sealed) => sealed.send(text).await.ok(),
+        }
+        .ok_or(Close::Now)
+    }
+
+    async fn close(self) {
+        match self {
+            Self::Plain(mut socket) => {
+                let _ = socket.close(None).await;
+                linger(socket.get_mut()).await;
+            }
+            Self::Sealed(sealed) => sealed.close().await,
         }
     }
 }
@@ -64,7 +113,7 @@ impl From<Option<End>> for Close {
 #[allow(clippy::large_enum_variant)]
 enum Event {
     Ended(Option<End>),
-    Frame(Option<Result<Message, Error>>),
+    Frame(Result<Message, Close>),
     Answered(usize, Option<Verdict>),
     Listed(usize, Option<ListChange>),
     Pushed(usize, Option<Push>),
@@ -85,12 +134,12 @@ struct Waiting {
     result: Pin<Box<Receiver<Verdict>>>,
 }
 
-struct Connection<'a> {
+pub(crate) struct Connection<'a> {
     shared: &'a Shared,
     number: u64,
-    socket: WebSocketStream<Async<TcpStream>>,
+    socket: Socket,
     ended: Pin<Box<Receiver<End>>>,
-    /// The paired phone, once it has signed in.
+    /// The phone, once it has proved who it is.
     device: Option<String>,
     deadline: Instant,
     lists: Vec<Watch<ListChange>>,
@@ -110,9 +159,22 @@ async fn linger(stream: &mut Async<TcpStream>) {
         .await;
 }
 
-/// Reads the request and switches to the protocol, if it may.
-async fn upgrade(
+/// Reads the request and switches to the protocol, if it may and does so in time.
+pub(crate) async fn upgrade(
     shared: &Shared,
+    pairing: &Pairing,
+    stream: Async<TcpStream>,
+    deadline: Instant,
+) -> Option<WebSocketStream<Async<TcpStream>>> {
+    let upgraded = switch(pairing, stream).or(async {
+        shared.clock.until(deadline).await;
+        None
+    });
+    upgraded.await
+}
+
+async fn switch(
+    pairing: &Pairing,
     mut stream: Async<TcpStream>,
 ) -> Option<WebSocketStream<Async<TcpStream>>> {
     let mut received = Vec::new();
@@ -120,7 +182,7 @@ async fn upgrade(
         let mut part = [0; 1024];
         let length = stream.read(&mut part).await.ok().filter(|n| *n > 0)?;
         received.extend_from_slice(&part[..length]);
-        if let Some(answer) = http::answer(&received, shared.public_name().as_deref()) {
+        if let Some(answer) = http::answer(&received, pairing.public_name().as_deref()) {
             break answer;
         }
     };
@@ -143,43 +205,6 @@ async fn upgrade(
     }
 }
 
-pub(crate) async fn serve(
-    shared: &Shared,
-    number: u64,
-    stream: Async<TcpStream>,
-    ended: Receiver<End>,
-    crowded: bool,
-    deadline: Instant,
-) {
-    let socket = upgrade(shared, stream)
-        .or(async {
-            shared.clock.until(deadline).await;
-            None
-        })
-        .await;
-    let Some(socket) = socket else { return };
-    let mut connection = Connection {
-        shared,
-        number,
-        socket,
-        ended: Box::pin(ended),
-        device: None,
-        deadline,
-        lists: Vec::new(),
-        threads: Vec::new(),
-        waiting: Vec::new(),
-    };
-    let why = if crowded {
-        Close::Say(ErrorCode::TooManyConnections)
-    } else {
-        match connection.talk().await {
-            Ok(never) => match never {},
-            Err(why) => why,
-        }
-    };
-    connection.close(why).await;
-}
-
 fn refusal(id: MessageId, code: ErrorCode) -> Vec<HostMessage> {
     vec![HostMessage::refusal(id, code)]
 }
@@ -188,8 +213,54 @@ fn done(id: MessageId) -> Vec<HostMessage> {
     vec![HostMessage::reply(id, Response::Done)]
 }
 
-impl Connection<'_> {
+impl<'a> Connection<'a> {
+    /// `deadline` is when the phone has to have signed in.
+    pub fn new(
+        shared: &'a Shared,
+        number: u64,
+        socket: Socket,
+        ended: Receiver<End>,
+        deadline: Instant,
+    ) -> Self {
+        Self {
+            shared,
+            number,
+            socket,
+            ended: Box::pin(ended),
+            device: None,
+            deadline,
+            lists: Vec::new(),
+            threads: Vec::new(),
+            waiting: Vec::new(),
+        }
+    }
+
+    /// The phone is this device, which has proved it.
+    pub fn signed_in(&mut self, device: String) {
+        self.deadline = self.shared.clock.now() + SILENCE_LIMIT;
+        self.shared.signed_in(self.number, &device);
+        self.device = Some(device);
+    }
+
+    /// Serves the phone until one of them ends it. A crowded computer only says
+    /// that it is.
+    pub async fn serve(mut self, crowded: bool) {
+        let why = if crowded {
+            Close::Say(ErrorCode::TooManyConnections)
+        } else {
+            match self.talk().await {
+                Ok(never) => match never {},
+                Err(why) => why,
+            }
+        };
+        self.close(why).await;
+    }
+
     async fn talk(&mut self) -> Result<Infallible, Close> {
+        // It may have been removed while it proved who it is.
+        if self.device.is_some() {
+            self.still_allowed()?;
+        }
         self.send(&HostMessage::Hello(self.shared.hello())).await?;
         loop {
             match self.next().await {
@@ -251,7 +322,7 @@ impl Connection<'_> {
             if let Poll::Ready(end) = ended.as_mut().poll_next(context) {
                 return Poll::Ready(Event::Ended(end));
             }
-            if let Poll::Ready(frame) = Pin::new(&mut *socket).poll_next(context) {
+            if let Poll::Ready(frame) = socket.poll_frame(context) {
                 return Poll::Ready(Event::Frame(frame));
             }
             for (index, one) in waiting.iter_mut().enumerate() {
@@ -285,42 +356,32 @@ impl Connection<'_> {
         let clock = &self.shared.clock;
         let deadline = clock.now() + write_limit(text.len());
         let Self { socket, ended, .. } = self;
-        async {
-            socket
-                .send(Message::text(text))
-                .await
-                .map_err(|_| Close::Now)
-        }
-        .or(async { Err(ended.next().await.into()) })
-        .or(async {
-            clock.until(deadline).await;
-            Err(Close::Now)
-        })
-        .await
+        socket
+            .send(text)
+            .or(async { Err(ended.next().await.into()) })
+            .or(async {
+                clock.until(deadline).await;
+                Err(Close::Now)
+            })
+            .await
     }
 
     /// Sends what the phone did not just ask for, if it may still see it.
     async fn push(&mut self, message: HostMessage) -> Result<(), Close> {
-        self.still_paired()?;
+        self.still_allowed()?;
         self.send(&message).await
     }
 
-    fn still_paired(&self) -> Result<(), Close> {
-        let shared = self.shared;
-        let allows = |device: &String| shared.access.allows(device, &shared.clock);
+    fn still_allowed(&self) -> Result<(), Close> {
+        let allows = |device: &String| self.shared.allows(device);
         match self.device.as_ref().is_some_and(allows) {
             true => Ok(()),
-            false => Err(Close::Say(ErrorCode::DeviceRemoved)),
+            false => Err(Some(self.shared.end()).into()),
         }
     }
 
-    async fn frame(&mut self, frame: Option<Result<Message, Error>>) -> Result<(), Close> {
-        let message = match frame {
-            Some(Ok(message)) => message,
-            Some(Err(Error::Capacity(_))) => return Err(Close::Say(ErrorCode::TooLarge)),
-            Some(Err(Error::Utf8(_))) => return Err(Close::Say(ErrorCode::InvalidMessage)),
-            Some(Err(_)) | None => return Err(Close::Now),
-        };
+    async fn frame(&mut self, frame: Result<Message, Close>) -> Result<(), Close> {
+        let message = frame?;
         // Until it has signed in, nothing it says buys it more time.
         if self.device.is_some() {
             self.deadline = self.shared.clock.now() + SILENCE_LIMIT;
@@ -346,12 +407,15 @@ impl Connection<'_> {
                 return if unnamed { Err(Close::Now) } else { Ok(()) };
             }
         };
-        let replies = match self.device.clone() {
-            None => self.sign_in(message),
-            Some(device) if matches!(message.op, Op::Unpair) => {
-                return self.unpair(&device, message.id).await;
+        let shared = self.shared;
+        let replies = match (self.device.clone(), &shared.way) {
+            (None, Way::Paired(pairing)) => self.sign_in(pairing, message),
+            // Nobody comes here without having proved who they are.
+            (None, Way::Connect(_)) => return Err(Close::Now),
+            (Some(device), Way::Paired(pairing)) if matches!(message.op, Op::Unpair) => {
+                return self.unpair(pairing, &device, message.id).await;
             }
-            Some(device) => self.act(&device, message)?,
+            (Some(device), _) => self.act(&device, message)?,
         };
         for reply in &replies {
             self.send(reply).await?;
@@ -360,9 +424,9 @@ impl Connection<'_> {
     }
 
     /// The only two things a phone can do before it has proved who it is.
-    fn sign_in(&mut self, message: ClientMessage) -> Vec<HostMessage> {
+    fn sign_in(&mut self, pairing: &Pairing, message: ClientMessage) -> Vec<HostMessage> {
         let ClientMessage { id, op } = message;
-        let (access, clock) = (&self.shared.access, &self.shared.clock);
+        let (access, clock) = (&pairing.access, &self.shared.clock);
         let signed = match op {
             Op::Pair { code, name, .. } => {
                 access
@@ -384,18 +448,22 @@ impl Connection<'_> {
         };
         match signed {
             Ok((device, result)) => {
-                self.deadline = clock.now() + SILENCE_LIMIT;
-                self.shared.signed_in(self.number, &device);
-                self.device = Some(device);
+                self.signed_in(device);
                 vec![HostMessage::reply(id, result)]
             }
             Err(code) => refusal(id, code),
         }
     }
 
-    async fn unpair(&mut self, device: &str, id: MessageId) -> Result<(), Close> {
-        self.still_paired()?;
-        let reply = match self.shared.remove(device, Some(self.number)) {
+    async fn unpair(
+        &mut self,
+        pairing: &Pairing,
+        device: &str,
+        id: MessageId,
+    ) -> Result<(), Close> {
+        self.still_allowed()?;
+        let asking = Some(self.number);
+        let reply = match self.shared.remove(&pairing.access, device, asking) {
             Ok(()) => HostMessage::reply(id, Response::Done),
             Err(_) => HostMessage::Reply {
                 id,
@@ -415,8 +483,8 @@ impl Connection<'_> {
         let ClientMessage { id, op } = message;
         let shared = self.shared;
         // Held to the end, so that a removal waits for what is under way.
-        let admitted = shared.access.admit(device, &shared.clock);
-        let _admitted = admitted.ok_or(Close::Say(ErrorCode::DeviceRemoved))?;
+        let admitted = shared.admit(device);
+        let _admitted = admitted.ok_or_else(|| Close::from(Some(shared.end())))?;
         let engine = &shared.engine;
         Ok(match op {
             Op::Ping => done(id),
@@ -498,7 +566,8 @@ impl Connection<'_> {
                 engine.stop(change, thread.as_str(), position)
             }
             Op::MarkRead { thread } => engine.mark_read(change, thread.as_str()),
-            // Signing in again, on a connection that has.
+            // Signing in again on a connection that has, or unpairing a device of
+            // Globe Connect, which leaves by its list.
             _ => return refusal(id, ErrorCode::InvalidMessage),
         };
         self.wait(id, false, result)
@@ -663,13 +732,17 @@ impl Connection<'_> {
 
     async fn close(mut self, why: Close) {
         let farewell = async {
-            if let Close::Say(code) = why
-                && let Ok(text) = serde_json::to_string(&HostMessage::Error { error: code.into() })
-            {
-                let _ = self.socket.send(Message::text(text)).await;
+            match why {
+                Close::Stop => return,
+                Close::Now => {}
+                Close::Say(code) => {
+                    let message = HostMessage::Error { error: code.into() };
+                    if let Ok(text) = serde_json::to_string(&message) {
+                        let _ = self.socket.send(text).await;
+                    }
+                }
             }
-            let _ = self.socket.close(None).await;
-            linger(self.socket.get_mut()).await;
+            self.socket.close().await;
         };
         farewell
             .or(async {

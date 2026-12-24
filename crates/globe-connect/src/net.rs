@@ -448,9 +448,15 @@ impl Sealed {
         while !self.over {
             match Pin::new(&mut self.socket).poll_next(cx) {
                 Poll::Ready(Some(Ok(tungstenite::Message::Binary(bytes)))) => {
-                    self.channel.receive(&bytes)?;
+                    // Nothing after an error is read. One last word may go out.
+                    self.channel
+                        .receive(&bytes)
+                        .inspect_err(|_| self.over = true)?;
                 }
-                Poll::Ready(Some(Ok(tungstenite::Message::Text(_)))) => return Err(Broken::Rules),
+                Poll::Ready(Some(Ok(tungstenite::Message::Text(_)))) => {
+                    self.over = true;
+                    return Err(Broken::Rules);
+                }
                 Poll::Ready(Some(Ok(
                     tungstenite::Message::Ping(_) | tungstenite::Message::Pong(_),
                 ))) => {}

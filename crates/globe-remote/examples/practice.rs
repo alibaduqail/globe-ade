@@ -23,7 +23,7 @@ use globe_engine::{
     history::Record,
     models::{Catalog, Entry, Group, Model, State},
 };
-use globe_remote::{Listener, Options};
+use globe_remote::{Connections, Listener, Options};
 use serde_json::{Value, json};
 use std::{
     error::Error,
@@ -152,6 +152,7 @@ fn host(port: u16) -> Result<(), Box<dyn Error>> {
         folder: folder.path().join("remote"),
         name: "Practice computer".into(),
         port,
+        connections: Connections::default(),
     };
     let listener = Listener::start(engine, options)?;
     let changes = listener.changes();

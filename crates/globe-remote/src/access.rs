@@ -160,6 +160,9 @@ fn write(folder: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
 /// The id that tells a phone this is the computer it paired with. It is made
 /// once. It has its own file, so that a damaged device list does not change it.
 pub(crate) fn host_id(folder: &Path) -> io::Result<String> {
+    // The listener and Globe Connect may both start now, and need the same one.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
     if let Ok(saved) = fs::read_to_string(folder.join(HOST_ID))
         && let Ok(id) = Uuid::try_parse(saved.trim())
     {

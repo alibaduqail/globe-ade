@@ -56,11 +56,14 @@ struct Inner {
 }
 
 impl Inner {
+    /// Whether this computer lets anybody in now.
+    fn serves(&self) -> bool {
+        self.on && !self.left && self.stopped.is_none()
+    }
+
     /// Whether this device may use this computer now.
     fn allows(&self, id: &str) -> bool {
-        self.on
-            && !self.left
-            && self.stopped.is_none()
+        self.serves()
             && !self.removing.iter().any(|gone| gone == id)
             && self.list.device(id).is_some_and(|d| d.kind != Kind::Server)
     }
@@ -261,6 +264,12 @@ impl Members {
             inner.on = on;
             inner.stopped = None;
         });
+    }
+
+    /// Whether this computer lets anybody in: it is switched on, and nothing is
+    /// wrong with its list.
+    pub fn serves(&self) -> bool {
+        self.read().serves()
     }
 
     /// Whether this device may use this computer.

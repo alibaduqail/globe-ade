@@ -28,8 +28,8 @@ pub mod retry;
 
 pub use channel::Broken;
 pub use keys::Keys;
-pub use members::{Members, Stopped};
+pub use members::{Admitted, Members, Stopped};
 pub use net::{Control, Refused, Sealed, accept, connect, open, sign_in};
 
-#[cfg(test)]
-mod testing;
+#[cfg(any(test, feature = "test-support"))]
+pub mod testing;

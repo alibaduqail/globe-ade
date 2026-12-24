@@ -1,0 +1,401 @@
+// This phone as a device on the list: its connection to the relay, its copy of
+// the list, the requests of devices that want to join, and what it signs.
+
+import { createLink, type LinkDeps, type Refusal } from '../link.ts';
+import { REFUSALS, openChannel, type Pipe, type PipeEvents, type SignedList } from './channel.ts';
+import { createApprover, showCode } from './join.ts';
+import {
+  checkEntry,
+  mergeList,
+  signEntry,
+  type Body,
+  type Change,
+  type Device,
+  type Entry,
+  type Keys,
+  type Merged,
+} from './list.ts';
+import { RELAY_TIMINGS, readMessage, type Relay } from './relay.ts';
+import type { SocketEvents } from '../connection.ts';
+
+export type JoinedSaved = {
+  step: 'joined';
+  account: string;
+  who: string;
+  keys: Keys;
+  name: string;
+  list: SignedList;
+  /** Somebody signed two lists. Nothing is trusted until this phone joins again. */
+  forked: boolean;
+};
+
+/**
+ * Why nothing goes over Globe Connect until the person acts. `not_listed` and
+ * `gone` are only the relay's word, so nothing that can't be had again goes.
+ */
+export type CutOff = 'not_listed' | 'gone' | 'forked';
+
+export type DeviceRow = Device & {
+  self: boolean;
+  /** `null` for a phone, because the relay names only devices that can be opened. */
+  online: boolean | null;
+  /** The devices still listed that it approved, or that those did, and so on. */
+  approved: string[];
+};
+
+export type RequestRow = {
+  id: number;
+  name: string;
+  kind: Device['kind'];
+  /** Six digits, a moment after the request is opened. Before, there are none. */
+  code: string | null;
+};
+
+type Problem = Extract<Merged, { ok: false }>['problem'];
+
+const refusal = (code: string, message: string): Refusal => ({ code, message });
+export const NEWER: Refusal = {
+  code: 'newer',
+  message: 'Update the Globe app on your phone.',
+  update: 'app',
+};
+
+function notAppended(code: string): Refusal {
+  switch (code) {
+    case 'offline':
+      return refusal(code, 'This phone is not connected to Globe Connect.');
+    case 'lost':
+      return refusal(code, 'The connection was lost. Look at your devices before you try again.');
+    case 'remove_not_listed':
+      return refusal(code, 'That device is not on your list any more.');
+    case 'too_many_devices':
+      return refusal(code, 'There is no room for another device. Remove one first.');
+    case 'too_many_entries':
+      return refusal(code, 'The list of your devices is full. Sign in again and start it anew.');
+    default:
+      return refusal(code, "That didn't work. Try again.");
+  }
+}
+
+/** Who approved whom, of the devices that are still listed. */
+function approvals(entries: Entry[], devices: Device[]): Map<string, string[]> {
+  const added = new Map<string, string[]>();
+  for (const { body } of entries) {
+    const { by, add } = JSON.parse(body) as Body;
+    if (add && add.id !== by) added.set(by, [...(added.get(by) ?? []), add.id]);
+  }
+  const below = (id: string): string[] =>
+    (added.get(id) ?? []).flatMap((other) => [other, ...below(other)]);
+  const listed = new Set(devices.map((device) => device.id));
+  return new Map(devices.map(({ id }) => [id, below(id).filter((other) => listed.has(other))]));
+}
+
+export function createMembership(
+  deps: LinkDeps,
+  relay: Relay,
+  saved: JoinedSaved,
+  on: {
+    changed(): void;
+    save(saved: JoinedSaved): void;
+    /** A signed entry took this phone off the list. */
+    removed(): void;
+    cutOff(why: CutOff): void;
+    newer(): void;
+  },
+) {
+  const { keys, account } = saved;
+  const PATH = '/v1/device?serves=0';
+  let pipe: Pipe | null = null;
+  let answered: (() => void) | null = null;
+  let approver = newApprover();
+  let online: string[] | null = null;
+  let over = false;
+  let ids = 0;
+  const replies = new Map<number, (code: string) => void>();
+  /** One merge at a time, each on top of the one before. */
+  let merging: Promise<unknown> = Promise.resolve();
+  let rows: { list: SignedList; approved: Map<string, string[]> } | null = null;
+
+  function newApprover() {
+    return createApprover({ id: keys.id, first: saved.list.state.hashes[0]! }, relay.random);
+  }
+
+  const link = createLink<string | Uint8Array>(deps, {
+    timings: RELAY_TIMINGS,
+    open(events) {
+      let heard = false;
+      let closed = false;
+      const headers = relay.device(PATH, account, keys);
+      const opened = relay.open(PATH, headers, {
+        message(data) {
+          heard = true;
+          events.message(data);
+        },
+        close() {
+          if (heard) return events.close();
+          void relay.ask(PATH, relay.device(PATH, account, keys)).then((code) => {
+            if (closed) return;
+            if (code === 'not_listed') cut('not_listed');
+            else events.close();
+          });
+        },
+      });
+      pipe = opened;
+      return {
+        close() {
+          closed = true;
+          opened.close();
+        },
+      };
+    },
+    message: receive,
+    ping(done) {
+      answered = done;
+      send('ping');
+    },
+    ended() {
+      pipe = null;
+      answered = null;
+      approver = newApprover();
+      const waiting = [...replies.values()];
+      replies.clear();
+      return () => waiting.forEach((done) => done('lost'));
+    },
+    state: () => on.changed(),
+  });
+
+  function send(message: object | string) {
+    try {
+      pipe?.send(typeof message === 'string' ? message : JSON.stringify(message));
+    } catch {
+      link.lose();
+    }
+  }
+
+  /** The relay's reply: `done`, or the code of its refusal. */
+  function request(message: object): Promise<string> {
+    if (link.state().phase !== 'connected') return Promise.resolve('offline');
+    return new Promise((resolve) => {
+      const id = ++ids;
+      replies.set(id, resolve);
+      send({ ...message, id });
+    });
+  }
+
+  function stop() {
+    over = true;
+    link.disconnect();
+  }
+
+  function cut(why: CutOff) {
+    if (over) return;
+    stop();
+    on.cutOff(why);
+  }
+
+  function keep(next: JoinedSaved) {
+    saved = next;
+    try {
+      on.save(saved);
+    } catch {
+      // The relay and the computers have the same entries, and send them again.
+    }
+  }
+
+  /**
+   * Adds what is new, one entry at a time with a pause after each, and keeps
+   * what was good before a bad one. An entry that is here is not looked at.
+   */
+  function merge(entries: unknown[]): Promise<Problem | null> {
+    const merged = merging.then(async () => {
+      const known = new Set(saved.list.entries.map((entry) => entry.body));
+      let { list } = saved;
+      let problem: Problem | null = null;
+      for (const entry of entries) {
+        if (over) return null;
+        if (known.has((entry as Entry | null)?.body as string)) continue;
+        const next = mergeList(list.state, [entry]);
+        if (!next.ok) {
+          problem = next.problem;
+          break;
+        }
+        list = { entries: [...list.entries, ...next.added], state: next.state };
+        await relay.pause();
+      }
+      if (over) return null;
+      if (list !== saved.list) {
+        keep({ ...saved, list });
+        if (!list.state.devices.some((device) => device.id === keys.id)) {
+          stop();
+          on.removed();
+          return null;
+        }
+        on.changed();
+      }
+      return problem;
+    });
+    merging = merged;
+    return merged;
+  }
+
+  async function fromRelay(entries: unknown[]) {
+    const problem = await merge(entries);
+    if (over || !problem) return;
+    if (problem === 'forked') return fork();
+    if (problem === 'newer') {
+      stop();
+      return on.newer();
+    }
+    link.lose();
+  }
+
+  function fork() {
+    if (over) return;
+    keep({ ...saved, forked: true });
+    cut('forked');
+  }
+
+  /**
+   * One computer's word ends only the connection to it. Only a list that a
+   * phone or a computer of this account signed twice stops everything: a server
+   * may be in other hands.
+   */
+  async function fromComputer(computer: Device, entries: unknown[]): Promise<Refusal | null> {
+    const problem = await merge(entries);
+    if (!problem) return null;
+    if (problem === 'newer') return NEWER;
+    if (problem === 'forked' && computer.kind === 'computer') fork();
+    return REFUSALS.differs;
+  }
+
+  function receive(data: string | Uint8Array) {
+    link.heard();
+    if (data === 'pong') return answered?.();
+    const message = readMessage(data);
+    if (!message) return;
+    const { type, id, code } = message;
+    if (type === 'list') {
+      if (!Array.isArray(message.entries)) return link.lose();
+      readOnline(message.online);
+      link.ready();
+      void fromRelay(message.entries);
+    } else if (type === 'entry') {
+      void fromRelay([message.entry]);
+    } else if (type === 'online') {
+      readOnline(message.online);
+      on.changed();
+    } else if (type === 'gone') {
+      cut('gone');
+    } else if (type === 'done' || type === 'error') {
+      const done = replies.get(id as number);
+      replies.delete(id as number);
+      done?.(type === 'done' ? 'done' : String(code));
+    } else if (type === 'join' || type === 'reveal' || type === 'join_ended') {
+      approver.receive(message);
+      on.changed();
+    }
+  }
+
+  function readOnline(value: unknown) {
+    if (Array.isArray(value)) online = value.filter((id) => typeof id === 'string');
+  }
+
+  async function append(change: Change): Promise<Refusal | null> {
+    let code = 'conflict';
+    // Somebody else may be first, and then it is signed anew after theirs.
+    for (let tries = 0; code === 'conflict' && tries < 3; tries++) {
+      await merging;
+      if (over) return notAppended('offline');
+      const { state } = saved.list;
+      const entry = signEntry(state, change, keys, deps.clock.now());
+      const checked = checkEntry(state, entry);
+      if (!checked.ok) return notAppended(checked.problem);
+      code = await request({ type: 'append', entry });
+      if (code === 'done') await merge([entry]);
+    }
+    return code === 'done' ? null : notAppended(code);
+  }
+
+  function isOnline({ id, kind }: Device): boolean | null {
+    return kind === 'phone' ? null : (online?.includes(id) ?? false);
+  }
+
+  return {
+    get saved() {
+      return saved;
+    },
+    get devices(): DeviceRow[] {
+      const { list } = saved;
+      if (rows?.list !== list) {
+        rows = { list, approved: approvals(list.entries, list.state.devices) };
+      }
+      const { approved } = rows;
+      return list.state.devices.map((device) => ({
+        ...device,
+        self: device.id === keys.id,
+        online: device.id === keys.id ? null : isOnline(device),
+        approved: approved.get(device.id)!,
+      }));
+    },
+    get requests(): RequestRow[] {
+      return approver.requests.map(({ join, device, code }) => ({
+        id: join,
+        name: device.name,
+        kind: device.kind,
+        code: code && showCode(code),
+      }));
+    },
+    /** Whether to try a computer. Until the relay has said it, it may be there. */
+    reachable: (id: string) => online?.includes(id) ?? true,
+    connection: link.state,
+    start: link.connect,
+    stop,
+    setForeground: link.setForeground,
+    setOnline: link.setOnline,
+
+    openRequest(id: number) {
+      const answer = approver.open(id);
+      if (answer) send(answer);
+      on.changed();
+    },
+    closeRequest(id: number) {
+      approver.close(id);
+      on.changed();
+    },
+    async approve(id: number): Promise<Refusal | null> {
+      const device = approver.approve(id);
+      return device ? append({ add: device }) : notAppended('gone');
+    },
+    refuse(id: number) {
+      send(approver.refuse(id));
+      on.changed();
+    },
+    remove: (id: string) => append({ remove: id }),
+    async deleteAccount(): Promise<Refusal | null> {
+      const code = await request({ type: 'delete_account' });
+      return code === 'done' ? null : notAppended(code);
+    },
+
+    /** A sealed channel to a computer that is on the list. */
+    openComputer(id: string, events: SocketEvents) {
+      const computer = saved.list.state.devices.find((device) => device.id === id);
+      if (over || !computer) throw new Error('not on the list');
+      return openChannel(
+        {
+          list: () => saved.list,
+          keys,
+          computer,
+          random: relay.random,
+          merge: (entries) => fromComputer(computer, entries),
+        },
+        (pipeEvents: PipeEvents) => {
+          const path = `/v1/open/${id}`;
+          return relay.open(path, relay.device(path, account, keys), pipeEvents);
+        },
+        events,
+      );
+    },
+  };
+}
+
+export type Membership = ReturnType<typeof createMembership>;

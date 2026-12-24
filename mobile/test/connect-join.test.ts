@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { decode } from '../src/connect/bytes.ts';
+import { decode, encode } from '../src/connect/bytes.ts';
 import {
   codeOf,
   commitOf,
@@ -330,4 +330,26 @@ test('a refusal ends it, and junk from the relay does nothing', () => {
   a.a.receive({ ...join, join: 7 });
   a.a.receive({ type: 'join_ended', join: 7 });
   assert.deepEqual(a.a.requests, []);
+});
+
+test('a connection that breaks asks again: the same round until it is answered, 20 in all', () => {
+  const answer = (joiner: ReturnType<typeof createJoiner>) => {
+    const { round } = joiner.progress;
+    const nonce = encode(new Uint8Array(32).fill(round));
+    joiner.receive({ type: 'answer', round, nonce, first: phone.device.id, by: phone.device.id });
+    return round;
+  };
+  const joiner = createJoiner(tablet.device, fixedRandom('N'));
+  assert.deepEqual(joiner.start(), joiner.start(), 'nobody has seen its nonce');
+  joiner.confirm(answer(joiner));
+  assert.equal(joiner.status.step, 'confirmed');
+  assert.equal(joiner.start().length, 1);
+  assert.equal(joiner.status.step, 'waiting', 'the other device forgot the request');
+
+  // After a restart nobody knows the nonce, so that round is spent.
+  const later = createJoiner(tablet.device, fixedRandom('later'), joiner.progress);
+  assert.deepEqual(later.start().map((message) => (message as JoinMessage).round), [3]);
+  while (answer(later) < ROUNDS) assert.equal(later.start().length, 1);
+  assert.deepEqual(later.start(), []);
+  assert.deepEqual(later.status, { step: 'failed', reason: 'too_many_rounds' });
 });

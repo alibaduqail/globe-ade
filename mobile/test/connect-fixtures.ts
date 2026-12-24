@@ -57,6 +57,10 @@ export function list() {
     get state() {
       return state!;
     },
+    reset() {
+      state = null;
+      entries.length = 0;
+    },
     put(entry: Entry) {
       const checked = checkEntry(state, entry);
       if (!checked.ok) throw new Error(`fixture entry refused: ${checked.problem}`);

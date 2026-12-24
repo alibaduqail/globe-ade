@@ -7,6 +7,7 @@ import {
   checkList,
   readDevice,
   type Body,
+  type Checked,
   type Device,
   type Entry,
   type ListState,
@@ -77,47 +78,58 @@ export type JoinerStatus =
   /** Save the keys and the list now. */
   | { step: 'joined'; entries: Entry[]; list: ListState }
   /** Delete the keys. */
-  | { step: 'failed'; reason: 'codes_differ' | 'refused' | 'not_approved' | Problem };
+  | { step: 'failed'; reason: 'codes_differ' | 'refused' | 'not_approved' | 'too_many_rounds' | Problem };
 
 type Round = { round: number; by: string; first: string; code: string };
+/** What has to outlive the app, so that an approval it missed still counts. */
+export type JoinProgress = { round: number; rounds: Round[]; confirmed: number[] };
 type Failed = Extract<JoinerStatus, { step: 'failed' }>['reason'];
 type Message = Record<string, unknown>;
 
 /** The new device, N. Send what `start` and `receive` return. */
-export function createJoiner(device: Device, random: Random) {
-  let round = 0;
+export function createJoiner(device: Device, random: Random, before?: JoinProgress) {
+  let round = before?.round ?? 0;
   let nonce: Uint8Array;
-  const rounds: Round[] = [];
-  let confirmed: number | null = null;
+  const rounds: Round[] = [...(before?.rounds ?? [])];
+  /** The rounds whose code the person confirmed. */
+  const confirmed: number[] = [...(before?.confirmed ?? [])];
+  /** No more answers are taken. */
+  let closed = false;
+  /** Where the rounds of this connection start. No screen shows the older ones. */
+  let current = rounds.length;
   let failed: Failed | null = null;
   /** A list that adds this device, and the rounds of the device that signed. */
   let approval: { entries: Entry[]; list: ListState; rounds: Round[] } | null = null;
 
+  /** The last request, whose nonce nobody has seen until it is answered. */
+  let asked: JoinMessage | null = null;
+
   const next = (): JoinMessage => {
     round += 1;
     nonce = random(32);
-    return { type: 'join', round, device, commit: commitOf(nonce, device) };
+    asked = { type: 'join', round, device, commit: commitOf(nonce, device) };
+    return asked;
   };
 
   function status(): JoinerStatus {
     if (failed) return { step: 'failed', reason: failed };
     if (approval) {
       const { entries, list } = approval;
-      if (approval.rounds.some((one) => one.round === confirmed)) {
+      if (approval.rounds.some((one) => confirmed.includes(one.round))) {
         return { step: 'joined', entries, list };
       }
       const { round, code, by } = approval.rounds.at(-1)!;
       return { step: 'compare', round, code, by, approved: true };
     }
-    if (confirmed !== null) return { step: 'confirmed' };
-    const last = rounds.at(-1);
+    if (closed) return { step: 'confirmed' };
+    const last = rounds.slice(current).at(-1);
     if (!last) return { step: 'waiting' };
     return { step: 'compare', round: last.round, code: last.code, by: last.by, approved: false };
   }
 
   function answered(message: Message): (RevealMessage | JoinMessage)[] {
     // A confirmed code is the end of new codes, and a round is used once.
-    if (confirmed !== null || message.round !== round) return [];
+    if (closed || message.round !== round) return [];
     if (rounds.some((one) => one.round === round)) return [];
     const nonceA = decode(message.nonce, 32);
     const { first, by } = message;
@@ -129,8 +141,7 @@ export function createJoiner(device: Device, random: Random) {
     return round < ROUNDS ? [reveal, next()] : [reveal];
   }
 
-  function listed(entries: unknown) {
-    const checked = checkList(entries);
+  function listed(entries: unknown, checked: Checked) {
     if (!checked.ok) return void (failed = checked.problem);
     const list = checked.state;
     const mine = (entries as Entry[])
@@ -151,18 +162,35 @@ export function createJoiner(device: Device, random: Random) {
     get status() {
       return status();
     },
-    start: () => [next()],
-    receive(message: unknown): (RevealMessage | JoinMessage)[] {
+    get progress(): JoinProgress {
+      return { round, rounds: [...rounds], confirmed: [...confirmed] };
+    },
+    /**
+     * For each connection. The device that approves forgets a request whose
+     * connection ends, so a code that was confirmed has to be compared again.
+     */
+    start(): JoinMessage[] {
+      closed = false;
+      current = rounds.length;
+      if (asked && rounds.at(-1)?.round !== round) return [asked];
+      if (round < ROUNDS) return [next()];
+      failed ??= 'too_many_rounds';
+      return [];
+    },
+    /** `checked` is for a caller that has checked the entries of this message. */
+    receive(message: unknown, checked?: Checked): (RevealMessage | JoinMessage)[] {
       if (failed || approval || typeof message !== 'object' || message === null) return [];
       const { type, entries } = message as Message;
       if (type === 'answer') return answered(message as Message);
       if (type === 'refused') failed = 'refused';
-      if (type === 'entries') listed(entries);
+      if (type === 'entries') listed(entries, checked ?? checkList(entries));
       return [];
     },
     /** The person says that the code of `round`, which they saw, matches. */
     confirm(round: number) {
-      if (rounds.some((one) => one.round === round)) confirmed = round;
+      if (!rounds.some((one) => one.round === round)) return;
+      confirmed.push(round);
+      closed = true;
     },
     /** The person says that the codes differ. */
     differ() {

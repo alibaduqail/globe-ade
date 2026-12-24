@@ -73,6 +73,8 @@ pub(super) enum Says {
     Nothing,
     /// A host of another build finishes its turns before this one's starts.
     Updating,
+    /// This window is the old one: the program it starts is a newer build.
+    Outdated,
     /// No host stays up, and the window has stopped trying.
     Gone,
     /// Turns went on while no window was open.
@@ -88,12 +90,15 @@ pub(super) struct Host {
     reaching: Option<Task<()>>,
     /// Set by a quit that stops the agents too.
     stop: bool,
+    /// The question at Quit is open.
+    asking: bool,
     /// The hosts this window has linked to, one after another.
     links: usize,
 }
 
 enum Step {
     Updating,
+    Outdated,
     Greeted(Greeted),
     Failed,
 }
@@ -110,6 +115,12 @@ fn reach(at: At, spaces: Vec<Space>, tell: Sender<Step>) {
             Ok(stream) => match greet(stream, &at.build, spaces.clone()) {
                 Ok(greeted) => {
                     let _ = tell.try_send(Step::Greeted(greeted));
+                    return;
+                }
+                // No host answered before this program was started as one, so
+                // the program is what changed.
+                Err(LinkError::Build { .. }) if started.is_some() => {
+                    let _ = tell.try_send(Step::Outdated);
                     return;
                 }
                 Err(LinkError::Build { .. }) if !retiring => {
@@ -150,6 +161,7 @@ impl Host {
             deaths: Vec::new(),
             reaching: None,
             stop: false,
+            asking: false,
             links: 0,
         }
     }
@@ -199,6 +211,7 @@ impl Shell {
                 let told = this.update_in(cx, |shell, window, cx| {
                     shell.host.says = match step {
                         Step::Updating => Says::Updating,
+                        Step::Outdated => Says::Outdated,
                         Step::Failed => Says::Gone,
                         Step::Greeted(greeted) => shell.linked(greeted, window, cx),
                     };
@@ -220,6 +233,8 @@ impl Shell {
             return self.host.says;
         }
         self.phone.read(cx).report_again();
+        // Those read before there was a link couldn't be settled yet.
+        self.settle_every_idle(cx);
         match working {
             0 => Says::Nothing,
             working if first => Says::Kept(working),
@@ -267,9 +282,14 @@ impl Shell {
         let (text, action): (String, Option<(&'static str, &'static str)>) = match self.host.says {
             Says::Nothing => return None,
             Says::Updating => (
-                "Globe was updated. Running turns finish first, then it restarts its engine."
+                "Globe was updated. Running turns finish first, then it restarts its engine. \
+                 One that waits for your answer is stopped."
                     .into(),
                 Some(("stop-old-host", "Stop them now")),
+            ),
+            Says::Outdated => (
+                "Globe was updated. Quit and open it again to go on.".into(),
+                Some(("quit-old-window", "Quit")),
             ),
             Says::Gone => (
                 "Globe’s engine keeps stopping.".into(),
@@ -301,6 +321,7 @@ impl Shell {
                 button(name, Fixed, move |_, window, cx| {
                     let _ = shell.update(cx, |shell, cx| match says {
                         Says::Updating => shell.stop_old(cx),
+                        Says::Outdated => cx.quit(),
                         Says::Gone => shell.try_again(window, cx),
                         _ => {
                             shell.host.says = Says::Nothing;
@@ -317,6 +338,9 @@ impl Shell {
 
     /// Quit Globe. With agents at work or a phone able to reach it, asks first.
     pub(super) fn quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
+        if self.host.asking {
+            return;
+        }
         // An old host that still finishes its turns isn't linked, so they aren't counted.
         let working =
             self.host.says == Says::Updating || self.host.apart() && self.engine.working() > 0;
@@ -342,12 +366,16 @@ impl Shell {
             ],
             cx,
         );
+        self.host.asking = true;
         cx.spawn_in(window, async move |this, cx| {
             let answer = answer.await;
-            let _ = this.update_in(cx, |shell, window, cx| match answer {
-                Ok(0) => shell.stop_and_quit(&StopAndQuit, window, cx),
-                Ok(1) => cx.quit(),
-                _ => {}
+            let _ = this.update_in(cx, |shell, window, cx| {
+                shell.host.asking = false;
+                match answer {
+                    Ok(0) => shell.stop_and_quit(&StopAndQuit, window, cx),
+                    Ok(1) => cx.quit(),
+                    _ => {}
+                }
             });
         })
         .detach();
@@ -366,15 +394,18 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{At, Says};
+    use super::{At, Says, Step, reach};
     use crate::{
-        shell::{Quit, Shell, Startup},
+        chat::Chat,
+        shell::{Quit, Shell, Startup, StopAndQuit},
         spaces::{Project, Settings},
         theme::Theme,
     };
+    use globe_core::session::{Command, Event, Outcome};
     use globe_engine::{
         archive::Worker,
         engine::{Engine, Left},
+        history::{History, Record},
         thread::Action,
     };
     use gpui::{AppContext, Entity, TestAppContext, VisualTestContext};
@@ -451,7 +482,9 @@ mod tests {
             cx: &'a mut TestAppContext,
         ) -> (Entity<Shell>, &'a mut VisualTestContext) {
             let (shell, view) = self.launch(cx, "test");
-            until(view, |_| self.engine.has_window());
+            until(view, |cx| {
+                self.engine.has_window() && cx.read(|cx| shell.read(cx).host.links == 1)
+            });
             (shell, view)
         }
 
@@ -553,6 +586,73 @@ mod tests {
         assert_eq!(served.left(), Left::End { now: true });
     }
 
+    /// The menu works while the window is minimized, where no window is active.
+    #[gpui::test]
+    fn quitting_from_the_menu_reaches_a_window_that_is_not_in_front(cx: &mut TestAppContext) {
+        let served = Served::new();
+        let (shell, cx) = served.open(cx);
+        work(&served, &shell, cx);
+        cx.deactivate_window();
+        cx.update(|_, cx| cx.dispatch_action(&Quit));
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+
+        cx.deactivate_window();
+        cx.update(|_, cx| cx.dispatch_action(&StopAndQuit));
+        cx.run_until_parked();
+        close(&shell, cx);
+        assert_eq!(served.left(), Left::End { now: true });
+    }
+
+    #[gpui::test]
+    fn quitting_twice_asks_once(cx: &mut TestAppContext) {
+        let served = Served::new();
+        let (shell, cx) = served.open(cx);
+        work(&served, &shell, cx);
+        cx.dispatch_action(Quit);
+        cx.dispatch_action(Quit);
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        cx.dispatch_action(Quit);
+        assert!(cx.has_pending_prompt());
+    }
+
+    /// An update replaced the program under an open window, and then the host
+    /// died: starting the program again brings a host of the new build.
+    #[test]
+    fn a_window_whose_program_was_replaced_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().to_owned();
+        let program = data.join("globe");
+        let started = data.join("started");
+        let script = format!("#!/bin/sh\necho >> '{}'\n", started.display());
+        globe_testing::script(&program, &script);
+        let (tell, heard) = async_channel::unbounded();
+        let at = At {
+            data: data.clone(),
+            build: "old".into(),
+            program: Some(program),
+        };
+        let reaching = thread::spawn(move || reach(at, Vec::new(), tell));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !started.exists() {
+            assert!(Instant::now() < deadline, "not started after 20 s");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let listener = UnixListener::bind(globe_host::socket_path(&data).unwrap()).unwrap();
+        thread::spawn(move || {
+            let engine = Engine::new(None);
+            for stream in listener.incoming().flatten() {
+                let _ = engine.serve(stream, "new");
+            }
+        });
+        assert!(matches!(heard.recv_blocking(), Ok(Step::Outdated)));
+        reaching.join().unwrap();
+        assert!(heard.recv_blocking().is_err(), "it went on");
+    }
+
     #[gpui::test]
     fn closing_over_work_leaves_it_running(cx: &mut TestAppContext) {
         let served = Served::new();
@@ -571,6 +671,33 @@ mod tests {
             cx.read(|cx| again.read(cx).host.says == Says::Kept(1))
         });
         assert!(cx.debug_bounds("host-line").is_some());
+    }
+
+    /// The window reads them before it has a link, which refuses every change.
+    #[gpui::test]
+    fn threads_nobody_used_for_weeks_are_settled_at_launch(cx: &mut TestAppContext) {
+        let served = Served::new();
+        let root = served.dir.path().join("project").canonicalize().unwrap();
+        for title in ["One", "Two", "Three"] {
+            let mut record = Record::new(root.clone());
+            record.title = title.into();
+            let prompt = Command::Prompt("Go".into());
+            record.session.apply(Event::Sent(prompt));
+            let outcome = Outcome::Completed;
+            record.session.apply(Event::TurnFinished { outcome });
+            record.updated_ms = 1;
+            History::new(served.dir.path().into())
+                .save(&record)
+                .unwrap();
+        }
+        let (shell, cx) = served.open(cx);
+        until(cx, |cx| {
+            cx.read(|cx| {
+                let threads = &shell.read(cx).spaces[0].threads;
+                let settled = |chat: &&Entity<Chat>| chat.read(cx).summary().settled;
+                threads.len() == 3 && threads.iter().filter(settled).count() == 2
+            })
+        });
     }
 
     #[gpui::test]

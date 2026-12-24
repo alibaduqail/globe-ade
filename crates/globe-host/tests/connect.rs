@@ -14,9 +14,15 @@ mod common;
 
 use async_io::block_on;
 use common::{ALLOW, Computer, Phone, TEXT, prompt, replay};
-use globe_connect::{Broken, Members, list::Kind, relay::Relay};
+use globe_connect::{Broken, Members, list::Kind, relay::Relay, testing};
+use globe_core::session::{ItemContent, TurnState};
+use globe_engine::{
+    engine::{Auth, Engine, Feed, Reach},
+    history::Record,
+    thread::Action,
+};
 use globe_host::connect::{Ask, Connect, Device, Fix, Setup, State, Status};
-use globe_remote::Connections;
+use globe_remote::{Channels, Connections};
 use serde_json::{Value, json};
 use std::{
     env, fs,
@@ -622,6 +628,7 @@ struct Host(Child);
 
 impl Host {
     fn start(data: &Path, relay: &str, trusts: &Path) -> Self {
+        fs::create_dir_all(data).unwrap();
         let mut host = Command::new(env::current_exe().unwrap());
         host.args(["--exact", "host_process", "--test-threads=1"])
             .env(DATA, data)
@@ -743,4 +750,222 @@ fn the_phone_app_joins_prompts_and_is_removed() {
     computer.connect.ask(Ask::Remove(phone));
     assert_eq!(cloud.tell("phone-gone"), "removed");
     computer.until(|s| s.devices.len() == 1);
+}
+
+/// The window's engine for another computer, over the host of `data`.
+struct Far {
+    engine: Engine,
+    feed: async_channel::Receiver<Feed>,
+    _unsent: tempfile::TempDir,
+}
+
+impl Far {
+    fn open(data: &Path, build: &str, device: &str) -> Self {
+        let unsent = tempfile::tempdir().unwrap();
+        let engine = Engine::far(globe_engine::engine::Computer {
+            id: device.into(),
+            name: "Test computer".into(),
+            auth: Auth::Channel,
+            dial: Box::new(globe_host::dial(data.into(), build.into(), device.into())),
+            folder: unsent.path().into(),
+        });
+        let feed = engine.feed();
+        Self {
+            engine,
+            feed,
+            _unsent: unsent,
+        }
+    }
+
+    #[track_caller]
+    fn until(&self, what: &str, done: impl Fn(&Engine) -> bool) {
+        let came = within(async {
+            while !done(&self.engine) {
+                self.feed.recv().await.unwrap();
+            }
+        });
+        assert!(came.is_some(), "never {what}: {:?}", self.engine.reach());
+    }
+
+    /// Starts a thread there with a prompt, and reads the reply as it comes.
+    #[track_caller]
+    fn prompts(&self) {
+        self.until("connected", |engine| {
+            engine.reach() == Some(Reach::Connected) && !engine.spaces().is_empty()
+        });
+        let space = self.engine.spaces()[0].clone();
+        let thread = self.engine.adopt(Record::new(space.root), space.model);
+        let _look = thread.look();
+        let wake = thread.wake();
+        let prompt = Action::Submit("What is a git worktree?".into());
+        thread.desk(prompt).unwrap();
+        let finished = || {
+            thread.read(|t| {
+                let turns = t.record().session.turns();
+                turns.len() == 1 && matches!(turns[0].state, TurnState::Finished(_))
+            })
+        };
+        let answered = within(async {
+            while !finished() {
+                wake.recv().await.unwrap();
+            }
+        });
+        assert!(answered.is_some(), "no reply: {:?}", thread.error());
+        let said = thread.read(|t| {
+            let items = t.record().session.turns()[0].items.iter();
+            items
+                .filter_map(|item| match &item.content {
+                    ItemContent::Text(text) => Some(text.clone()),
+                    _ => None,
+                })
+                .collect::<String>()
+        });
+        assert!(said.starts_with("A git worktree is a feature"), "{said}");
+    }
+}
+
+impl Drop for Far {
+    fn drop(&mut self) {
+        self.engine.shutdown();
+    }
+}
+
+/// `None` if it takes too long.
+fn within<T>(work: impl Future<Output = T>) -> Option<T> {
+    use futures_lite::FutureExt;
+    block_on(async { Some(work.await) }.or(async {
+        async_io::Timer::after(PATIENCE).await;
+        None
+    }))
+}
+
+/// A window linked to the host of `data`.
+fn window(data: &Path) -> Engine {
+    let window = Engine::linked(None);
+    let deadline = Instant::now() + PATIENCE;
+    while !globe_host::connect(data).is_ok_and(|to| window.connect(to, "test").is_ok()) {
+        assert!(Instant::now() < deadline, "no host");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    window
+}
+
+fn ask(window: &Engine, ask: Ask) {
+    let ask = globe_host::connect::Message { connect: ask };
+    window.ask_host(serde_json::to_value(ask).unwrap());
+}
+
+/// The relay here only joins streams. The next test has the real one.
+#[test]
+fn a_window_works_with_a_thread_of_another_computer_through_its_host() {
+    let _turn = turn();
+    let streams = testing::Streams::default();
+    let there = Computer::new(&replay(TEXT, &[]));
+    let members = testing::Kept::new(testing::known("server"), testing::household()).members;
+    let device = members.id().to_owned();
+    let channels = Channels::new(
+        there.engine.clone(),
+        &there.folder(),
+        "Test server".into(),
+        Connections::default(),
+        Arc::new(streams.relay()),
+        members,
+    )
+    .unwrap();
+    let opened = streams.opened.clone();
+    std::thread::spawn(move || {
+        // It also gets the connection that the host keeps to the relay, which
+        // proves nothing here and is let go.
+        while let Ok(stream) = opened.recv_blocking() {
+            channels.answer(stream);
+        }
+    });
+
+    let here = tempfile::tempdir().unwrap();
+    let data = here.path().join("data");
+    let (account, who) = ("account".into(), "octocat".into());
+    let keys = testing::known("computer").keys;
+    let list = testing::household();
+    Members::join(&data.join("connect"), keys, account, who, list).unwrap();
+    let origin = streams.origin();
+    let host = Host::start(&data, &origin, Path::new("/dev/null"));
+
+    let first = window(&data);
+    let far = Far::open(&data, "test", &device);
+    far.prompts();
+    // Another build gets nothing.
+    let other = Far::open(&data, "other", &device);
+    other.until("refused", |engine| {
+        matches!(engine.reach(), Some(Reach::Waiting(_)))
+    });
+    drop(other);
+
+    // It is no window, so the window of the host can go and another one come.
+    first.leave(globe_engine::engine::Left::Bye);
+    let second = window(&data);
+    assert_eq!(far.engine.reach(), Some(Reach::Connected));
+
+    ask(&second, Ask::Switch(false));
+    far.until("cut off", |engine| engine.reach() != Some(Reach::Connected));
+    ask(&second, Ask::Switch(true));
+    far.engine.retry();
+    far.until("back", |engine| engine.reach() == Some(Reach::Connected));
+    drop(host);
+    far.until("alone", |engine| engine.reach() != Some(Reach::Connected));
+}
+
+#[test]
+fn a_host_that_knows_no_other_computers_closes_at_once() {
+    let data = tempfile::tempdir().unwrap();
+    let socket = globe_host::socket_path(data.path()).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+    std::thread::spawn(move || {
+        // As every host was served before there was another way in.
+        let engine = Engine::new(None);
+        for stream in listener.incoming().flatten() {
+            let _ = engine.serve(stream, "test");
+        }
+    });
+    let mut dial = globe_host::dial(data.path().into(), "test".into(), "device".into());
+    let asked = Instant::now();
+    let carrier = dial();
+    assert!(within(carrier.incoming.recv()).unwrap().is_err());
+    // It gives a window two seconds to say hello.
+    assert!(asked.elapsed() < Duration::from_secs(1));
+    // And with no host at all.
+    let mut dial = globe_host::dial("/no-such-folder".into(), "test".into(), "device".into());
+    assert!(within(dial().incoming.recv()).unwrap().is_err());
+}
+
+#[test]
+#[ignore = "needs Node and the relay's packages"]
+fn a_window_opens_a_computer_over_the_real_relay() {
+    let _turn = turn();
+    let cloud = Cloud::shared();
+    let (mut there, mut here, _) = {
+        let person = person();
+        let relay = Some(cloud.relay());
+        let script = replay(TEXT, &[]);
+        let mut there = Globe::new(relay, Kind::Computer, "Test computer", &script);
+        there.sign_in(cloud, person);
+        there.until(|s| s.state == State::On);
+        let mut here = globe(cloud, Kind::Computer, "Other computer");
+        there.lets_in(&mut here, cloud, person);
+        (there, here, person)
+    };
+    here.until(|s| s.devices.len() == 2);
+    let (device, this) = (there.id(), here.id());
+    here.connect.shutdown();
+    let host = Host::start(&here.folder, &cloud.origin, Path::new("/dev/null"));
+    let window = window(&here.folder);
+    let far = Far::open(&here.folder, "test", &device);
+    far.prompts();
+    let connected = |s: &Status| s.devices.iter().any(|d| d.id == this && d.connected);
+    there.until(connected);
+
+    // The other one cuts it off, and there it is gone at once.
+    there.connect.ask(Ask::Remove(this.clone()));
+    far.until("cut off", |engine| engine.reach() != Some(Reach::Connected));
+    there.until(|s| s.devices.len() == 1);
+    drop((window, host));
 }

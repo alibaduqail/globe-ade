@@ -12,11 +12,13 @@
 
 mod agents;
 pub mod connect;
+mod far;
 mod host;
 mod log;
 pub mod phone;
 mod socket;
 
+pub use far::dial;
 pub use host::{Options, main, run};
 pub use socket::{connect, socket_path};
 

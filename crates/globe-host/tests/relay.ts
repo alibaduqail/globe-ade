@@ -6,10 +6,13 @@ import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer, type AddressInfo } from 'node:net';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { createClient, type Client, type ClientState } from '../../../mobile/src/client.ts';
+import { memoryStore } from '../../../mobile/src/storage.ts';
 import { come, press, startRelay, type Relay } from '../../../relay/test/support.ts';
 
 const folder = fileURLToPath(new URL('../../../relay', import.meta.url));
@@ -72,10 +75,113 @@ async function signIn(link: string, person: number) {
   assert.equal(done.status, 200);
 }
 
+// The phone app without its screens.
+
+let phone: Client;
+
+function startPhone() {
+  phone = createClient({
+    open: () => assert.fail('nothing is paired'),
+    clock: {
+      now: () => Date.now(),
+      setTimeout(run, ms) {
+        const timer = setTimeout(run, ms);
+        return () => clearTimeout(timer);
+      },
+    },
+    random: Math.random,
+    newId: () => randomUUID(),
+    dev: true,
+    secrets: memoryStore(new Map()),
+    data: memoryStore(new Map()),
+    relay: {
+      address: origin,
+      open(url, headers, events) {
+        // Node's own takes headers too, which its types don't say.
+        const ws = new WebSocket(url, { headers } as never);
+        ws.binaryType = 'arraybuffer';
+        ws.onmessage = ({ data }) =>
+          events.message(typeof data === 'string' ? data : new Uint8Array(data));
+        ws.onclose = () => events.close();
+        return { send: (message) => ws.send(message as never), close: () => ws.close() };
+      },
+      ask: async (url, headers) => (await fetch(url, { headers })).json() as never,
+      random: (length) => new Uint8Array(randomBytes(length)),
+      pause: () => new Promise((resume) => setImmediate(resume)),
+    },
+  });
+  phone.start();
+}
+
+/** Waits until the phone shows what `look` finds. */
+function shown<T>(look: (state: ClientState) => T | null | undefined | false): Promise<T> {
+  return new Promise((done, fail) => {
+    const late = () => fail(new Error(JSON.stringify(phone.getState(), null, 1)));
+    const timer = setTimeout(late, 20_000);
+    const check = () => {
+      const found = look(phone.getState());
+      if (!found) return;
+      clearTimeout(timer);
+      stop();
+      done(found);
+    };
+    const stop = phone.subscribe(check);
+    check();
+  });
+}
+
+const joining = ({ connect }: ClientState) => (connect.phase === 'joining' ? connect : null);
+
+async function onPhone(command: string, thing: string): Promise<string> {
+  if (command === 'phone-join') {
+    startPhone();
+    phone.connect.signIn('Test phone');
+    const { url } = await shown((state) => {
+      const at = joining(state);
+      return at?.step === 'signing_in' && at;
+    });
+    await signIn(url, Number(thing));
+  }
+  if (command === 'phone-code') {
+    const { code, by, round } = await shown((state) => {
+      const at = joining(state);
+      return at?.step === 'compare' && at;
+    });
+    phone.connect.confirm(round);
+    return `${code.replace(' ', '')} ${by}`;
+  }
+  if (command === 'phone-joined') {
+    await shown((state) => state.connect.phase === 'joined');
+    phone.openList();
+  }
+  if (command === 'phone-prompt') {
+    // A thread without a prompt is on no list. Its id here names the computer too.
+    const { id: space } = await shown((state) => state.spaces[0]);
+    const id = `${space.slice(0, space.indexOf('/'))}/${thing}`;
+    phone.openThread(id);
+    await shown((state) => state.open[id]?.live);
+    const settings = { model: { provider: 'claude' }, permissions: 'manual' as const };
+    phone.sendPrompt(id, 'What is a git worktree?', settings, settings);
+    const [turn] = await shown((state) => {
+      const turns = state.open[id]?.turns;
+      return turns?.[0]?.state === 'completed' && turns;
+    });
+    return JSON.stringify(turn);
+  }
+  if (command === 'phone-gone') {
+    return await shown(({ connect }) => connect.phase === 'signed_out' && connect.notice?.code);
+  }
+  return 'done';
+}
+
 await start();
 console.log(origin);
 for await (const line of createInterface({ input: process.stdin })) {
   const [command, link, person] = line.split(' ');
+  if (command!.startsWith('phone-')) {
+    console.log(await onPhone(command!, link!));
+    continue;
+  }
   if (command === 'sign-in') await signIn(link!, Number(person));
   if (command === 'kill') await kill();
   if (command === 'start') await start();

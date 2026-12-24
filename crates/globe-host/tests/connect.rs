@@ -71,12 +71,14 @@ impl Cloud {
         CLOUD.get_or_init(Self::start)
     }
 
-    fn tell(&self, command: &str) {
+    /// The answer to a command, once it is carried out.
+    fn tell(&self, command: &str) -> String {
         let mut pipes = self.pipes.lock().unwrap();
         writeln!(pipes.0.as_mut().unwrap(), "{command}").unwrap();
         let mut answer = String::new();
         pipes.1.read_line(&mut answer).unwrap();
-        assert_eq!(answer.trim(), "done", "{command}");
+        assert!(!answer.is_empty(), "{command}");
+        answer.trim().into()
     }
 
     fn relay(&self) -> Arc<Relay> {
@@ -215,6 +217,15 @@ impl Globe {
         other.connect.ask(Ask::CodesMatch(round));
         self.connect.ask(Ask::Approve(join));
         other.until(|s| s.state == State::On);
+        self.let_go(join);
+    }
+
+    /// The code stays on this screen until the person is done with it.
+    #[track_caller]
+    fn let_go(&mut self, join: u64) {
+        let status = self.until(|s| s.requests.iter().any(|one| one.approved));
+        assert!(status.requests[0].code.is_some());
+        self.connect.ask(Ask::Close(join));
         self.until(|s| s.requests.is_empty());
     }
 
@@ -482,12 +493,18 @@ fn joining_ends_when_somebody_says_no() {
     let (round, ..) = other.compare();
     computer.connect.ask(Ask::Approve(join));
     other.until(|s| matches!(s.state, State::Compare { approved: true, .. }));
+    computer.until(|s| s.requests.iter().any(|one| one.approved));
     // An answer about another code is no answer.
     other.connect.ask(Ask::CodesMatch(round + 1));
     other.connect.ask(Ask::CodesDiffer);
     let status = other.until(|s| s.state == State::SignedOut);
     assert!(notice(&status, "remove it there"), "{status:?}");
     assert!(!other.connect.on() && !other.folder.join("connect").exists());
+
+    computer
+        .connect
+        .ask(Ask::Remove(computer.last.requests[0].device.clone()));
+    computer.until(|s| s.requests.is_empty() && s.devices.len() == 2);
 
     // Giving up takes the request away.
     other.sign_in(cloud, person);
@@ -555,4 +572,40 @@ fn leaving_deleting_and_starting_again_reach_every_device() {
     let status = computer.until(|s| s.state == State::SignedOut);
     assert_eq!(status.notice, None);
     phone.until(lost);
+}
+
+/// The phone app's own code, in Node.
+#[test]
+#[ignore = "needs Node and the relay's packages"]
+fn the_phone_app_joins_prompts_and_is_removed() {
+    let _turn = turn();
+    let cloud = Cloud::shared();
+    let script = replay(TEXT, &[]);
+    let relay = Some(cloud.relay());
+    let mut computer = Globe::new(relay, Kind::Computer, "Test computer", &script);
+    let person = person();
+    computer.sign_in(cloud, person);
+    computer.until(|s| s.state == State::On);
+
+    cloud.tell(&format!("phone-join {person}"));
+    let (join, code) = computer.open();
+    assert_eq!(cloud.tell("phone-code"), format!("{code} Test computer"));
+    computer.connect.ask(Ask::Approve(join));
+    cloud.tell("phone-joined");
+    computer.let_go(join);
+    let thread = computer.computer.thread().id().to_owned();
+    let reply = cloud.tell(&format!("phone-prompt {thread}"));
+    assert!(reply.contains("A git worktree is a feature"), "{reply}");
+
+    // It opens again after the computer was switched off.
+    computer.until(|s| s.devices[1].connected);
+    computer.connect.ask(Ask::Switch(false));
+    computer.until(|s| s.state == State::Off);
+    computer.connect.ask(Ask::Switch(true));
+    computer.until(|s| s.state == State::On && s.devices[1].connected);
+
+    let phone = computer.last.devices[1].id.clone();
+    computer.connect.ask(Ask::Remove(phone));
+    assert_eq!(cloud.tell("phone-gone"), "removed");
+    computer.until(|s| s.devices.len() == 1);
 }

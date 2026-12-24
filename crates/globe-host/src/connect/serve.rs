@@ -87,8 +87,9 @@ impl Line {
     fn requests(&self) -> Vec<Request> {
         let asking = self.approver.requests().into_iter();
         let show = |one: globe_connect::join::Asking| Request {
-            approved: self.approved.contains(&one.join),
+            approved: false,
             join: one.join,
+            device: one.device.id,
             name: one_line(&one.device.name),
             kind: one.device.kind,
             open: one.open,
@@ -271,7 +272,10 @@ impl Worker {
                     Some("A server can’t do that. Do it on your phone or your computer.".into());
             }
             // It has no access from here on. The relay hears of it when it can.
-            Ask::Remove(id) => members.remove(&id),
+            Ask::Remove(id) => {
+                self.let_in.retain(|one| one.device != id);
+                members.remove(&id);
+            }
             Ask::Open(join) => {
                 if let Some(line) = line {
                     match line.approver.open(join) {
@@ -284,6 +288,9 @@ impl Worker {
                         }
                     }
                 }
+            }
+            Ask::Close(join) if self.let_in.iter().any(|one| one.join == join) => {
+                self.let_in.retain(|one| one.join != join);
             }
             Ask::Close(join) => {
                 // What is approved can't be taken back this way.
@@ -382,6 +389,14 @@ impl Worker {
                 }
                 // The relay sends an entry to everybody but the one that made it.
                 if let Some(sent) = line.sent.take_if(|sent| sent.id == id) {
+                    if let Change::Add(device) = &sent.change {
+                        let requests = line.requests().into_iter();
+                        for mut request in requests.filter(|one| one.device == device.id) {
+                            line.approver.ended(request.join);
+                            request.approved = true;
+                            self.let_in.push(request);
+                        }
+                    }
                     return merge(members, &values(&[sent.entry]));
                 }
             }

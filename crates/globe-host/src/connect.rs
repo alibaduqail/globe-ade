@@ -56,7 +56,7 @@ pub enum Ask {
     StartAgain,
     /// Show the code for this request of [`Status::requests`].
     Open(u64),
-    /// Back from it without deciding.
+    /// Back from it without deciding, or done with one that is approved.
     Close(u64),
     /// The codes match, and the device may come in.
     Approve(u64),
@@ -148,12 +148,16 @@ pub struct Device {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Request {
     pub join: u64,
+    /// For [`Ask::Remove`], if the person sees too late that the codes differ.
+    pub device: String,
     pub name: String,
     pub kind: Kind,
     /// The person has opened it here.
     pub open: bool,
-    /// Comes soon after that. It stays until the request is gone.
+    /// Comes soon after that.
     pub code: Option<String>,
+    /// It is on the list now. The person may still have to compare the code on
+    /// the new device, so this stays until [`Ask::Close`].
     pub approved: bool,
 }
 
@@ -235,6 +239,7 @@ impl Connect {
             notice: None,
             online: HashSet::new(),
             requests: Vec::new(),
+            let_in: Vec::new(),
             reported: None,
             report: Box::new(report),
         };
@@ -324,6 +329,8 @@ struct Worker {
     notice: Option<String>,
     online: HashSet<String>,
     requests: Vec<Request>,
+    /// The ones that were approved, until the person closes them.
+    let_in: Vec<Request>,
     reported: Option<Status>,
     report: Box<Report>,
 }
@@ -450,6 +457,7 @@ impl Worker {
             }
             joined.channels.close();
         }
+        self.let_in.clear();
         self.state = State::SignedOut;
         self.who = None;
     }
@@ -471,7 +479,7 @@ impl Worker {
                 unsaved.then(|| UNSAVED.into())
             }),
             devices: joined.map_or_else(Vec::new, |joined| self.devices(&joined)),
-            requests: self.requests.clone(),
+            requests: [self.let_in.clone(), self.requests.clone()].concat(),
         };
         if self.reported.as_ref() != Some(&status) {
             (self.report)(&status);

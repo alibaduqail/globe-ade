@@ -16,6 +16,7 @@ pub(super) enum Panel {
     Spaces,
     Import,
     Subscriptions,
+    Phone,
 }
 
 impl Panel {
@@ -25,6 +26,7 @@ impl Panel {
             Self::Spaces => "Spaces",
             Self::Import => "Import projects",
             Self::Subscriptions => "AI subscriptions",
+            Self::Phone => "Phone access",
         }
     }
 }
@@ -81,6 +83,7 @@ impl Shell {
     }
 
     pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.phone.update(cx, |phone, cx| phone.cancel_pairing(cx));
         self.dial.cancel();
         self.scan = None;
         self.picker = None;
@@ -103,9 +106,14 @@ impl Shell {
         self.scan = None;
         self.picker = None;
         self.profile = None;
+        if self.panel == Some(Panel::Phone) {
+            self.phone.update(cx, |phone, cx| phone.cancel_pairing(cx));
+        }
         self.panel = Some(panel);
         self.focus_page(window, cx);
-        if panel == Panel::Subscriptions {
+        if panel == Panel::Phone {
+            self.phone.update(cx, |phone, cx| phone.check(cx));
+        } else if panel == Panel::Subscriptions {
             self.subscriptions.update(cx, |view, cx| view.refresh(cx));
         } else if panel == Panel::Import {
             self.refresh_projects(cx);
@@ -165,6 +173,7 @@ impl Shell {
                     (Panel::Spaces, "spaces", "❖"),
                     (Panel::Import, "import-projects", "↓"),
                     (Panel::Subscriptions, "subscriptions", "✦"),
+                    (Panel::Phone, "phone", "▮"),
                 ]
                 .into_iter()
                 .map(|(item, id, icon)| {
@@ -296,6 +305,7 @@ impl Shell {
                 );
                 div().w_full().child(self.subscriptions.clone())
             }
+            Panel::Phone => div().w_full().child(self.phone.clone()),
         };
         let content = div()
             .w_full()

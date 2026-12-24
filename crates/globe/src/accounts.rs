@@ -3,9 +3,9 @@
 //! Their output can hold an email address or part of a key. None of it leaves this file.
 
 use globe_core::process::{Leftovers, Limit, capture};
-use serde::{Deserialize, Serialize};
+pub(crate) use globe_engine::accounts::{Provider, command};
+use serde::Deserialize;
 use std::{
-    path::PathBuf,
     process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
@@ -14,14 +14,6 @@ use std::{
 const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const OUTPUT_LIMIT: usize = 64 * 1024;
-const CHILD_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub(crate) enum Provider {
-    #[default]
-    Claude,
-    Codex,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Status {
@@ -36,83 +28,48 @@ pub(crate) enum Status {
     Unavailable,
 }
 
-impl Provider {
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::Claude => "Claude Code",
-            Self::Codex => "Codex",
+/// Blocks for up to 10 seconds. Call it off the main thread.
+pub(crate) fn status(provider: Provider) -> Status {
+    let Some(program) = provider.program() else {
+        return Status::Missing;
+    };
+    let mut command = command(program);
+    let parse: fn(&str) -> Status = match provider {
+        Provider::Claude => {
+            command
+                .args(["auth", "status", "--json"])
+                .stdout(Stdio::piped());
+            claude_status
         }
-    }
-
-    /// Blocks for up to 10 seconds. Call it off the main thread.
-    pub(crate) fn status(self) -> Status {
-        let Some(program) = self.program() else {
-            return Status::Missing;
-        };
-        let mut command = command(program);
-        let parse: fn(&str) -> Status = match self {
-            Self::Claude => {
-                command
-                    .args(["auth", "status", "--json"])
-                    .stdout(Stdio::piped());
-                claude_status
-            }
-            Self::Codex => {
-                command.args(["login", "status"]).stderr(Stdio::piped());
-                codex_status
-            }
-        };
-        run(&mut command, STATUS_TIMEOUT, &AtomicBool::new(false))
-            .map_or(Status::Unavailable, |text| parse(&text))
-    }
-
-    /// Opens the browser sign-in and blocks until it ends, 10 minutes pass, or `cancelled` is set.
-    ///
-    /// Only offered for a signed-out tool. Cancelling never signs out an existing account.
-    pub(crate) fn login(self, cancelled: &AtomicBool) -> Status {
-        let Some(program) = self.program() else {
-            return Status::Missing;
-        };
-        let mut command = command(program);
-        match self {
-            Self::Claude => command.args(["auth", "login", "--claudeai"]),
-            Self::Codex => command.arg("login"),
-        };
-        // Claude Code can also read a pasted code. An open pipe never signals end of input to it.
-        command.stdin(Stdio::piped());
-        run(&mut command, LOGIN_TIMEOUT, cancelled);
-        if cancelled.load(Ordering::Relaxed) {
-            Status::SignedOut
-        } else {
-            self.status()
+        Provider::Codex => {
+            command.args(["login", "status"]).stderr(Stdio::piped());
+            codex_status
         }
-    }
-
-    pub(crate) fn program(self) -> Option<PathBuf> {
-        let name = match self {
-            Self::Claude => "claude",
-            Self::Codex => "codex",
-        };
-        ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
-            .into_iter()
-            .map(PathBuf::from)
-            .chain(dirs::home_dir().map(|home| home.join(".local/bin")))
-            .map(|folder| folder.join(name))
-            .find(|path| path.is_absolute() && path.is_file())
-    }
+    };
+    run(&mut command, STATUS_TIMEOUT, &AtomicBool::new(false))
+        .map_or(Status::Unavailable, |text| parse(&text))
 }
 
-/// Runs from `/` so the CLI cannot pick up a project's settings.
-pub(crate) fn command(program: PathBuf) -> Command {
-    let mut command = Command::new(program);
-    command
-        .current_dir("/")
-        .env("PWD", "/")
-        .env("PATH", CHILD_PATH)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    command
+/// Opens the browser sign-in and blocks until it ends, 10 minutes pass, or `cancelled` is set.
+///
+/// Only offered for a signed-out tool. Cancelling never signs out an existing account.
+pub(crate) fn login(provider: Provider, cancelled: &AtomicBool) -> Status {
+    let Some(program) = provider.program() else {
+        return Status::Missing;
+    };
+    let mut command = command(program);
+    match provider {
+        Provider::Claude => command.args(["auth", "login", "--claudeai"]),
+        Provider::Codex => command.arg("login"),
+    };
+    // Claude Code can also read a pasted code. An open pipe never signals end of input to it.
+    command.stdin(Stdio::piped());
+    run(&mut command, LOGIN_TIMEOUT, cancelled);
+    if cancelled.load(Ordering::Relaxed) {
+        Status::SignedOut
+    } else {
+        status(provider)
+    }
 }
 
 /// Returns what the command wrote to its piped stream, whatever its exit code.

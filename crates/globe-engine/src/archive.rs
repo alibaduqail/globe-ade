@@ -17,18 +17,18 @@ enum Job {
     },
 }
 
-pub(crate) struct Created {
+pub struct Created {
     pub tree: Worktree,
     pub save_error: Option<String>,
 }
 
 #[derive(Clone)]
-pub(crate) struct Archive {
+pub struct Archive {
     queue: Sender<Job>,
     worktrees: PathBuf,
 }
 
-pub(crate) struct Worker {
+pub struct Worker {
     pub archive: Archive,
     handle: Option<thread::JoinHandle<()>>,
 }

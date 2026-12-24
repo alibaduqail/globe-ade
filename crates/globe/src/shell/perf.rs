@@ -203,7 +203,7 @@ fn listed(shell: &Entity<Shell>, cx: &mut VisualTestContext, space: usize) -> us
         s.spaces[space]
             .threads
             .iter()
-            .filter(|t| t.read(cx).summary().title != "New thread")
+            .filter(|t| t.read(cx).with_summary(|s| s.title != "New thread"))
             .count()
     })
 }

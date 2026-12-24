@@ -1,11 +1,13 @@
 //! What the agent may do without asking. The thread keeps it, and a change applies from the next prompt.
-use super::{Changed, Chat, Picker, Provider};
+use super::{Chat, Picker};
 use crate::{
+    accounts::Provider,
     press::{Fixed, Press},
     shell::SpaceTip,
     theme::Accent,
 };
 use globe_core::runtime::Permissions;
+use globe_engine::thread::{Action, Thread};
 use gpui::{prelude::*, *};
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 
@@ -54,35 +56,12 @@ fn mark(permissions: Permissions) -> Svg {
 }
 
 impl Chat {
-    /// A prompt on its way through the worktree check keeps what it was sent with.
-    fn can_set_permissions(&self) -> bool {
-        !self.archived() && self.checkout.preparing.is_none()
-    }
-
-    /// An agent keeps the permissions it started with, and can start a turn by itself. So one
-    /// whose permissions aren't the button's ends as soon as it has no reply to finish.
-    pub(super) fn retire_agent(&mut self) {
-        let chosen = self.record.permissions;
-        if !self.agent_active()
-            && let Some(agent) = &self.agent
-            && agent.settings.permissions != chosen
-        {
-            self.agent = None;
-        }
-    }
-
-    /// The running reply's permissions, when the next prompt's are different.
-    fn still_running_on(&self) -> Option<Permissions> {
-        let agent = self.agent.as_ref().filter(|_| self.agent_active())?;
-        let running = agent.settings.permissions;
-        (running != self.record.permissions).then_some(running)
-    }
-
     fn open_permissions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_set_permissions() {
+        if !self.thread.read(Thread::can_change_permissions) {
             return;
         }
-        let (current, provider) = (self.record.permissions, self.choice().provider);
+        let current = self.thread.read(|thread| thread.record().permissions);
+        let provider = self.thread.choice().provider;
         let chat = cx.entity().downgrade();
         let draft = self.draft(window, cx).focus_handle(cx);
         let room = window.viewport_size().width - MARGIN * 2.;
@@ -118,17 +97,9 @@ impl Chat {
     }
 
     fn set_permissions(&mut self, permissions: Permissions, cx: &mut Context<Self>) {
-        if !self.can_set_permissions() || self.record.permissions == permissions {
-            return;
-        }
-        self.record.permissions = permissions;
-        // Queued prompts were written for the old ones.
-        self.queue.paused = true;
-        self.retire_agent();
-        self.error = None;
-        self.save(cx);
-        cx.emit(Changed);
-        cx.notify();
+        let action = Action::ChangePermissionsAtTheComputer(permissions);
+        let _ = self.thread.desk(action);
+        self.follow_quiet(cx);
     }
 
     /// The button beside the model, which names what the next prompt runs with. It takes
@@ -137,18 +108,21 @@ impl Chat {
         &self,
         cx: &mut Context<Self>,
     ) -> Option<impl Fn(bool, &mut Window) -> Stateful<Div> + use<>> {
-        if self.archived() {
+        if self.thread.read(Thread::archived) {
             return None;
         }
-        let permissions = self.record.permissions;
+        let permissions = self.thread.read(|thread| thread.record().permissions);
         let name = name(permissions);
-        let running = self.still_running_on();
+        let running = self.thread.read(Thread::still_running_on);
         let tip = SharedString::from(match running {
             Some(running) => format!(
                 "This reply keeps {}. Stop it to end that",
                 self::name(running)
             ),
-            None => format!("{name}: {}", detail(permissions, self.choice().provider)),
+            None => format!(
+                "{name}: {}",
+                detail(permissions, self.thread.choice().provider)
+            ),
         });
         let described = match running {
             Some(_) => format!("Permissions: {name}, from the next prompt"),
@@ -158,7 +132,7 @@ impl Chat {
             Some(Picker::Permissions(menu)) => Some(menu.clone()),
             _ => None,
         };
-        let enabled = self.can_set_permissions();
+        let enabled = self.thread.read(Thread::can_change_permissions);
         let chat = cx.entity();
         Some(move |labelled: bool, window: &mut Window| {
             let (tip, chat) = (tip.clone(), chat.clone());

@@ -9,6 +9,8 @@ struct Rule {
     instead: &'static str,
 }
 
+const LOGGER: &str = "Install no logger. The phone listener's socket library writes whole messages, keys and prompts included, at `trace`. A logger must first silence `tungstenite`.";
+
 const RULES: &[Rule] = &[
     Rule {
         text: "cmd-",
@@ -23,12 +25,15 @@ const RULES: &[Rule] = &[
     Rule {
         text: "stdout.take()",
         // These talk to a running agent line by line, and stop it by its process group.
-        owners: &["globe-core/src/runtime.rs", "globe/src/models.rs"],
+        owners: &["globe-core/src/runtime.rs", "globe-engine/src/models.rs"],
         instead: "Use `globe_core::process::capture`. A pipe can stay open after the command exits.",
     },
     Rule {
         text: "\"Default",
-        owners: &["globe-core/src/claude.rs", "globe/src/models/tests.rs"],
+        owners: &[
+            "globe-core/src/claude.rs",
+            "globe-engine/src/models/tests.rs",
+        ],
         instead: "Name the real value, such as `models::name`. The owner rejected \"Default\" labels twice.",
     },
     Rule {
@@ -40,6 +45,21 @@ const RULES: &[Rule] = &[
         text: "from_mode(0o7",
         owners: &[],
         instead: "Use `globe_testing::script`. Linux can refuse to run a script that a test wrote itself.",
+    },
+    Rule {
+        text: "set_logger(",
+        owners: &[],
+        instead: LOGGER,
+    },
+    Rule {
+        text: "set_boxed_logger(",
+        owners: &[],
+        instead: LOGGER,
+    },
+    Rule {
+        text: "env_logger",
+        owners: &[],
+        instead: LOGGER,
     },
 ];
 

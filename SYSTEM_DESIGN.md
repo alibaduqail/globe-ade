@@ -181,7 +181,7 @@ Globe has no usage data yet. When these numbers were taken, on 2026-12-21, there
 | Derived data | Project graph, sidebar list, transcript blocks | `index.rs` with a `notify` watcher on the active space, all in memory | Globe can rebuild each one from files and sessions at any time. |
 | Imports | Read other apps' history once, when the user asks | `/usr/bin/sqlite3` in read-only mode, and JSON lines, in `migration.rs` | A one-time read doesn't justify an SQLite dependency (D8). |
 | External services | Claude Code CLI, Codex CLI, their model APIs and their accounts | Child processes | Globe has no agent loop or account system of its own (D3, D4). |
-| **Target:** agent host | Runs the agents, writes every thread file and serves the message board. Has no UI. | The same `globe` binary, started as `globe host`, built on `globe-core` | A crash in the window can't reach it (§4.4). |
+| Agent host | Runs the agents, writes every thread file, and runs phone access. Has no UI. The message board will live here too. | The same `globe` binary, started as `globe host`, crate `globe-host` | A crash in the window can't reach it (§4.4). |
 | **Target:** message board | Channels, posts and replies for each project, shared by the user and the agents | An append-only log in the host, and two MCP tools for the agents | Works the same for Claude Code and Codex (§4.5). |
 
 ### 4.2 Key questions
@@ -194,7 +194,7 @@ Globe has no usage data yet. When these numbers were taken, on 2026-12-21, there
   The project graph, the transcript blocks in `Live` and the sidebar list are derived. A future search index would be derived too. Globe must be able to rebuild each of them from the systems of record.
 - **Operational vs analytical.** Operational only. Each `Session` counts its own diagnostics. Globe has no analytics or telemetry.
 - **Cloud services vs self-hosted.** Local only, by design. See the non-goals.
-- **Monolith vs services.** One binary. `globe-core`, `globe-engine` and `globe-remote` have no GPUI and no UI. `globe-engine` holds every thread, its rules and the engine that owns them. `globe-remote` lets a phone reach the engine. `globe` is the app. **Now**, everything except the CLIs runs in one process. **Target**, the binary runs as two processes, a window and an agent host. The reason for the split is crash isolation, not scale.
+- **Monolith vs services.** One binary. `globe-core`, `globe-engine` and `globe-remote` have no GPUI and no UI. `globe-engine` holds every thread, its rules and the engine that owns them. `globe-remote` lets a phone reach the engine. `globe` is the app. The binary runs as two processes, a window and an agent host. The reason for the split is crash isolation, not scale.
 
 ### 4.3 Target architecture for scale
 
@@ -262,25 +262,47 @@ So a crash today cuts off every running agent, and each one runs without supervi
 
 The socket is a file in the data dir with mode 0600.
 
-**The link is built, and the app doesn't use it yet.** `Engine::serve` serves one window over any Unix stream. `Engine::linked` makes a window's engine, whose threads are copies, and `Engine::connect` links it. The window's code uses the same `Engine` and `ThreadHandle` either way.
+**The host is built.** The app's window starts `globe host` (crate `globe-host`) and links to it. `Engine::serve` serves one window over any Unix stream. `Engine::linked` makes a window's engine, whose threads are copies, and `Engine::connect` links it. The window's code uses the same `Engine` and `ThreadHandle` either way.
 
 - **Down:** for each thread the window holds, the session events in order, then what else changed: the record's other fields, and the state that no file holds. A copy applies events through `Session::apply`, as the original does.
 - **Up:** each change as an `Action`. One whose result the caller reads waits for the answer, at most 2 s, and what it changed is in the copy by then. One the copy can answer itself, such as a draft, changes the copy at once and doesn't wait, and what the engine said before it read the change doesn't undo it. A round trip took 25 µs at the median in a debug build.
 - **One build.** The first lines compare a build id that the caller passes. A different one is refused by name, so the format needs no compatibility rules.
 - **Limits:** each line has a size limit for its kind, and the queue to the window holds 4,096 lines. A damaged line ends the link and nothing else.
 - **A lost link:** the engine lets go of what only a window holds, and agents, queues and open requests stay. The copies stay on screen, refuse changes and say why. After a restart of the engine, each thread that had events from the old one is replaced whole.
-- **Other clients talk to the engine that owns the threads.** A window's engine turns their changes away, so the phone listener has to move to the host with the agents.
+- **Other clients talk to the engine that owns the threads.** A window's engine turns their changes away, so the phone listener and all Tailscale work run in the host (`globe_host::phone`). One thread does that work in order, so taking the handler down comes last. The settings page shows what it reports.
+
+```
+globe (window)                  <data>/host/globe.sock              globe host <data>
+copies of threads  <---- events, state, phone status ----  Engine -> one thread per agent -> [claude] [codex]
+                   ----- actions, spaces, models ------->  archive -> thread files
+lock window.lock                                           lock <data>/lock, host.log, host/agents/<pid>
+                                                           phone listener on 127.0.0.1 <- tailscale serve <- phones
+```
+
+- **One host per data folder.** It holds an exclusive lock on `lock`. A window holds `window.lock`, so a second one says that Globe is already open.
+- **The socket** is `host/globe.sock` with mode 0600 in a folder of mode 0700. A path too long for a Unix socket gets one in `/tmp/globe-<uid>/`, which must be a folder of this user's. Both ends refuse a peer of another user.
+- **Detached.** The host makes a session of its own first thing, with no pipes to the window.
+- **Leftover agents.** Each agent's process id, group and start time are written to `host/agents/` before its first prompt and removed once it is gone. A new host ends those whose start time still matches, before it serves anyone.
+- **Saving.** The host saves text that has waited 1.5 s, also when the agent goes quiet.
+- **Life.** A window that closes takes an idle host with it, unless phone access is on. After a crash, or with no window, it ends 10 minutes after the last turn. With phone access on it stays until **Stop All Agents and Quit**.
+- **The window** shows its first frame without waiting. It starts a new host when one dies, and stops after three deaths in a minute. After a window that didn't close, it opens to the sidebar.
+- **Another build** asks the old host to end: no new prompts, running turns finish, then it exits.
+
+**Not built:** the event log and thread store v2, so a killed host still loses up to about 2 s of text. **Resume all**. The message board. Imports are still written by the window. A tool process whose agent leader has already exited is not found by the next host. The host does nothing special on `SIGTERM`, so a logout ends it like a crash.
 
 **Rules for code in the host**
 - Return an error instead of calling `unwrap`, `expect`, `panic!` or an unchecked index. Deny the matching Clippy lints in the host's modules.
 - Put a limit on every queue, line, file and wait that input controls.
 - Handle input from CLIs, files and agents as if it were damaged.
 
-**How to prove it.** These tests run in CI with fake agents:
+**How to prove it.** With fake agents:
+
 1. Kill the window with `SIGKILL` while 10 agents stream. Every agent finishes, and the reopened window shows every event exactly once.
 2. Kill the host with `SIGKILL` while 10 agents stream. After a restart, no old agent process remains when the first thread resumes, every thread loads, and each loses at most 2 s of the text the host received. This test does not claim that agents stop while the host is down.
 3. Make one adapter panic. The other nine agents continue.
 4. Before each release, run 10 agents for 8 hours. The window and the host stay up, and their memory stays flat.
+
+Tests 1 to 3 run in CI, from `crates/globe-host/tests/host.rs`, along with a phone that stays connected while the window is killed, quit and close, and a record whose process id now belongs to another program. Test 4 is `scripts/soak.sh 28800`, run by hand.
 
 ### 4.5 Message board
 
@@ -331,7 +353,7 @@ A post without a mention wakes nobody. It waits until an agent reads the channel
 
 ### 4.6 Build order
 
-Nothing here has started. The owner decides when building begins.
+Step 4 is built, apart from steps 1 to 3 that it was to stand on: see §4.4. The owner decides when the rest begins.
 
 Crash safety comes before the board, because a board that can wake agents unattended makes a crash cost more.
 
@@ -656,7 +678,7 @@ A paired phone can send prompts and approve commands, so it can do what the user
 - **Limits:** 10 s to sign in, 8 connections, 15 s of silence, and 10 s for each write plus 1 s for each 32 KiB. Connections that have not signed in count toward the 8.
 - **Disclosure:** the listener adds no folder path to what it sends, though tool text can contain paths. It logs no address, request or message. `/pair` answers with one fixed line.
 - **Tailscale:** Globe serves port 8790, which Funnel can't open to the internet. It reads what the port serves first. It makes a handler only when the port is free or its own, and believes only what a second reading shows. It never changes another port. With Funnel on for its port, it removes its own handler and refuses. Raw output of `tailscale` is never kept or shown.
-- **Its own handler:** a handler is Globe's when it sends `/` under this computer's name to a port that Globe noted in `phone-access.json` before it made the handler. Turning the switch off and quitting both remove it, because another program may take the port while Globe is closed. After a crash it stays, and the next start repairs it.
+- **Its own handler:** a handler is Globe's when it sends `/` under this computer's name to a port that Globe noted in `phone-access.json` before it made the handler. Turning the switch off and ending the host both remove it, because another program may take the port while no host runs. After a crash it stays, and the next start repairs it.
 - **The public name:** the listener takes a request from Tailscale only while the last reading showed Globe's handler. While Tailscale is not running, Globe looks again every 30 s.
 
 ---
@@ -694,6 +716,7 @@ Newest entries first. **Requested** marks a product direction that a contributor
 
 | # | Date | Decision | Alternatives considered | Why | Trade-off we accept |
 |---|---|---|---|---|---|
+| D27 | 2026-12-24 | **Requested:** the agents and phone access run in `globe host`, which outlives the window. Quit means stop, and closing only closes. | Keep one process. Keep phone access in the window. | A window crash or close costs no agent, and phones stay connected. | A process that can be running with nothing on screen. A host crash still interrupts every turn. |
 | D26 | 2026-12-24 | **Requested:** a window can link to an engine in another process. It holds copies of the threads, which take the same session events, and sends every change as a value. | A window that keeps no sessions and asks for what it draws. Send the events after the last `Seq` the window has. | Drawing code stays as it is and reads a thread without waiting. Sending a thread whole is simpler than proving that two processes agree about which events a number stands for after a crash. | Each process holds every thread. A thread that differs is sent whole. Both processes must be one build. |
 | D25 | 2026-12-23 | **Proposed**, for the owner to accept: **Phone access** changes D4. Globe stays without an account or a cloud of its own, and a paired phone is a second device that reaches it through the user's Tailscale network. It is off until turned on. | Keep D4 and ship no phone access. Reach over the local network. A relay of Globe's own. | The phone app needs a way in, and Tailscale gives an encrypted one that only the user's devices are on. | The user installs Tailscale on both devices and trusts it. A lost phone with a key can run commands until it is removed or idle for 30 days. |
 | D24 | 2026-12-23 | **Requested:** a phone reaches Globe through a listener on loopback, pairs with a one-time code and keeps a random key | Listen on the local network with a certificate of Globe's own. A relay server. A server library on an async runtime. | Tailscale can carry and encrypt the way, so Globe manages no certificate and runs nothing on the internet. A code and a key still guard the port from other programs. This gives up D4's limit of one device, without an account. | The user needs something in front of the listener. A phone that approves a command acts with the user's rights. |

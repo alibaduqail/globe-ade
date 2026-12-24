@@ -98,9 +98,22 @@ The round button sends a prompt. During a reply it stops the agent, or queues wh
 
 For GitHub.com projects, install and sign in to the GitHub CLI. Use **Changes** to commit and push the thread branch, then open **GitHub**. Review the base branch and message before creating a draft or ready PR. Globe shows checks for the published commit and recent review feedback. **Add to chat** copies feedback into an editable draft. **Review comment** lets you check a PR comment before posting it.
 
+## Closing and quitting
+
+Agents run in a process of their own, `globe host`, which the window starts. A closed or crashed window stops no agent.
+
+- **Closing the window** ends the window. While agents work or phone access is on, they go on. Otherwise everything ends.
+- **Quit** asks first while agents work or phone access is on: stop everything, close the window and keep going, or cancel. **Stop All Agents and Quit** in the menu doesn't ask.
+- With no window and phone access off, the host ends 10 minutes after the last turn ended.
+- The computer has to be awake. Agents don't run while it sleeps.
+- After an update, the old host finishes its turns and takes no new prompts. Then the new one starts. **Stop them now** ends the turns at once.
+- If the host itself crashes, the next one first ends the agents it left behind. Turns that were running are interrupted.
+
+Its short log is `host.log` in Globe's data folder. It holds starts, stops and crashes, and no conversation.
+
 ## Use Globe from your phone
 
-**Phone access** lets a phone read your threads, send prompts and answer the agent on this computer. It is off until you turn it on. It works while Globe is open and the computer is awake.
+**Phone access** lets a phone read your threads, send prompts and answer the agent on this computer. It is off until you turn it on. Phones stay connected when you close the window. The computer has to be awake.
 
 A paired phone can approve commands, and it can start threads on **Bypass permissions**, which never ask. Pair only phones that you control.
 
@@ -122,7 +135,7 @@ Good to know:
 
 - Globe uses port 8790 on your Tailscale network, through `tailscale serve`. It leaves your other ports alone and never replaces a handler that it didn't make. It won't use the port while Funnel is on for it.
 - Other devices on your Tailscale network can reach the port, but need a code or a key to get in.
-- Turning the switch off cuts off every phone and removes the handler. Quitting Globe does the same, and the phones connect again at the next start. After a crash the handler stays until then.
+- Turning the switch off cuts off every phone and removes the handler. **Stop All Agents and Quit** does the same, and the phones connect again at the next start. After a crash of the host the handler stays until then.
 - On Linux, Tailscale may need `sudo tailscale set --operator=$USER` once.
 - The phone app connects only to `ts.net` names.
 

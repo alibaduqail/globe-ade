@@ -24,6 +24,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 const TEXT: &str = include_str!("../../../fixtures/claude-code/text.jsonl");
@@ -668,7 +669,7 @@ fn only_takes(host: &Host, thread: &ThreadHandle, shown: Permissions) {
     assert_eq!(host.received(), received, "shown {shown:?}");
 }
 
-/// A thread whose first prompt a client sent under `mode`.
+/// A thread whose first prompt a client sent under `mode`, and the CLI has read.
 fn started_under(host: &Host, mode: Permissions) -> (ThreadHandle, Client) {
     let thread = host.thread();
     let client = Client::new(&thread);
@@ -676,6 +677,12 @@ fn started_under(host: &Host, mode: Permissions) -> (ThreadHandle, Client) {
     let engine = &host.engine;
     let pending = engine.send_prompt(&change, thread.id(), "Go", under(mode), &settings());
     assert_eq!(verdict(pending), Ok(Accepted::Started));
+    // Started means that the prompt is in the pipe. A slow CLI reads it later.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while host.received() == 0 {
+        assert!(Instant::now() < deadline, "the CLI never read the prompt");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     (thread, client)
 }
 

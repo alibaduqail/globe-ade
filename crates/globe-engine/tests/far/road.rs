@@ -108,7 +108,6 @@ struct Plan {
     cut: Option<Cut>,
     /// Ends the connection there is.
     live: Option<Sender<()>>,
-    dialed: usize,
 }
 
 /// A road to a real listener.
@@ -145,16 +144,11 @@ impl Road {
         self.0.lock().unwrap().closed = false;
     }
 
-    pub fn dialed(&self) -> usize {
-        self.0.lock().unwrap().dialed
-    }
-
     pub fn dial(&self) -> Carrier {
         let (outgoing, out) = bounded(1024);
         let (heard, incoming) = bounded(1024);
         let (live, ended) = bounded(1);
         let mut plan = self.0.lock().unwrap();
-        plan.dialed += 1;
         if !plan.closed {
             plan.live = Some(live);
             let (road, port) = (self.clone(), plan.port);
@@ -285,8 +279,9 @@ impl End {
         self.say(&json!({"type": "reply", "id": to["id"], "result": result}));
     }
 
-    /// Greets, and gives a list with these threads in one space.
-    pub fn greet(&self, threads: &[&str]) {
+    /// Greets, and gives a list with these threads in one space. Returns the
+    /// watch of the list.
+    pub fn greet(&self, threads: &[&str]) -> Value {
         self.say(&hello(1, 1));
         let watch = self.asked("watch_threads");
         let threads: Vec<Value> = threads.iter().map(|id| listed(id, "done")).collect();
@@ -296,6 +291,7 @@ impl End {
             &json!({"type": "list", "watch": watch["id"], "spaces": [space],
             "threads": threads}),
         );
+        watch["id"].clone()
     }
 
     /// Answers a watch with one turn whose reply streams, and a status.

@@ -14,7 +14,7 @@
 mod turns;
 mod unsent;
 
-use super::{By, Engine, Feed, Notice, Space, ThreadHandle, lock};
+use super::{By, Engine, Feed, News, Notice, Space, ThreadHandle, lock};
 use crate::{
     history::Record,
     models::{Catalog, Model},
@@ -766,9 +766,15 @@ impl Driver {
     }
 
     fn act(&self, copy: &str, change: impl FnOnce(&mut Thread)) {
+        self.act_with(copy, |thread, _| change(thread));
+    }
+
+    /// Changes a copy and says so in one step, so that nobody finds a thread
+    /// that is done sending and a composer that still has the text.
+    fn act_with(&self, copy: &str, change: impl FnOnce(&mut Thread, &mut News)) {
         if let Some(handle) = self.engine.thread(copy) {
             handle.act(By::Engine, |inner| {
-                change(&mut inner.thread);
+                change(&mut inner.thread, &mut inner.news);
                 inner.news.changed = true;
             });
         }
@@ -996,18 +1002,12 @@ impl Driver {
                 declined,
             }) => {
                 let declined = declined.filter(|_| why.is_none());
-                self.act(&copy, |thread| thread.answered_far(&request, why));
-                if let Some(message) = declined {
-                    self.notice(&copy, Notice::Declined(message));
-                }
+                self.act_with(&copy, |thread, news| {
+                    thread.answered_far(&request, why);
+                    news.notices.extend(declined.map(Notice::Declined));
+                });
             }
             Some(Awaited::Read) | None => {}
-        }
-    }
-
-    fn notice(&self, copy: &str, notice: Notice) {
-        if let Some(handle) = self.engine.thread(copy) {
-            handle.act(By::Engine, |inner| inner.news.notices.push(notice));
         }
     }
 
@@ -1023,15 +1023,10 @@ impl Driver {
             Outcome::ThreadStarted(there) => Some(there.clone()),
             _ => None,
         };
-        // Before anything else is shown, so that one thread never shows twice.
+        // Before the other threads are shown, so that none shows twice.
         let was_starting = self.starting.remove(&copy);
         if let Some(there) = started {
             copy = self.become_copy(copy, there, &text);
-        }
-        if was_starting {
-            for thread in std::mem::take(&mut self.unclear) {
-                self.told(Told::Thread(thread));
-            }
         }
         let awaited = |lost, told| Awaited::Prompt {
             copy: copy.clone(),
@@ -1064,19 +1059,25 @@ impl Driver {
             Outcome::Unknown | Outcome::Refused(_) | Outcome::NotSent | Outcome::Forgotten
         );
         if there {
-            self.act(&copy, |thread| {
+            self.act_with(&copy, |thread, news| {
                 thread.sent_far(id);
-                let draft = &mut thread.edit_far().draft;
-                if *draft == text {
-                    draft.clear();
+                // The window has heard of one that waited in the queue.
+                if !told {
+                    let draft = &mut thread.edit_far().draft;
+                    if *draft == text {
+                        draft.clear();
+                    }
+                    news.notices.push(Notice::Sent(text));
                 }
             });
             self.note(&copy);
-            if !told {
-                self.notice(&copy, Notice::Sent(text));
-            }
         } else if lost {
             self.give_back(&copy, &text);
+        }
+        if was_starting {
+            for thread in std::mem::take(&mut self.unclear) {
+                self.told(Told::Thread(thread));
+            }
         }
         self.save_results();
     }

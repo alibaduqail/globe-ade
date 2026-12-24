@@ -72,9 +72,9 @@ Switching providers keeps the transcript and working folder but starts a fresh p
 
 ## Work inside a thread
 
-The sidebar lists your drafts first, then threads that need you, then the ones that are running. A green check marks a reply you haven't opened yet. Right-click a thread to pin, rename, settle, archive or split it.
+The sidebar lists threads that need you first, then your drafts, then the ones that are running. A green check marks a reply you haven't opened yet. Right-click a thread to pin, rename, settle, archive or split it.
 
-A new thread joins the sidebar once you type in it. Until you send it, it stays at the top with an orange line under it, and Globe saves the text. An empty new thread is gone when you open another one, even if you changed its model. If it already has its own worktree, it moves to **Settled** instead, so you can still reach the folder.
+A new thread joins the sidebar once you type in it. Until you send it, it stays under **Drafts** near the top with an orange line under it, and Globe saves the text. An empty new thread is gone when you open another one, even if you changed its model. If it already has its own worktree, it moves to **Settled** instead, so you can still reach the folder.
 
 **Settle** a thread when you are done with it for now, or press **⇧⌘S**. It moves to **Settled** at the bottom of the list, and Globe opens the next thread. You can still open, search and read it, and your next message reopens it. Globe settles a thread by itself after a week without a message or a reply. It leaves pinned threads, thread groups and threads with an open terminal or run panel alone.
 

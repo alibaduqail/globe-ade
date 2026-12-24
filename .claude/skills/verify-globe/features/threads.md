@@ -4,7 +4,7 @@ Open a project, choose **New thread** and check the project path. New Git thread
 
 ## Sidebar list
 
-Drafts come first, then threads that wait on the user, then running, pinned and other threads. Settled and archived threads are folded at the bottom. Each state has its own icon: a question bubble, a turning orbit, a warning, a square for stopped and a pencil for a draft. A finished thread has none once its reply has been on screen. Until then it shows a green check. The orbit stands still with Reduce Motion.
+Threads that wait on the user come first, then drafts, then running, pinned and other threads. Settled and archived threads are folded at the bottom. Each state has its own icon: a question bubble, a turning orbit, a warning, a square for stopped and a pencil for a draft. A finished thread has none once its reply has been on screen. Until then it shows a green check. The orbit stands still with Reduce Motion.
 
 Right-click a thread to split, pin, rename, settle or archive it without opening it.
 

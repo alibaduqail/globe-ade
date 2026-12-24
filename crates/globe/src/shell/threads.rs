@@ -13,8 +13,8 @@ const ROW_GAP: Pixels = px(3.);
 /// The parts of the thread list, from top to bottom.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Section {
-    Drafts,
     Waiting,
+    Drafts,
     Running,
     Pinned,
     Threads,
@@ -24,8 +24,8 @@ enum Section {
 
 impl Section {
     const ALL: [Self; 7] = [
-        Self::Drafts,
         Self::Waiting,
+        Self::Drafts,
         Self::Running,
         Self::Pinned,
         Self::Threads,

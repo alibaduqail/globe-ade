@@ -32,6 +32,13 @@ pub(super) struct Tools {
 }
 
 impl Tools {
+    pub(super) fn terminal_focused(&self, window: &Window, cx: &App) -> bool {
+        let terminal = self.terminal.as_ref();
+        self.active == Some(Tool::Terminal)
+            && terminal
+                .is_some_and(|pane| pane.read(cx).focus_handle(cx).contains_focused(window, cx))
+    }
+
     /// Whether closing the tools could stop a process or lose an edit.
     pub fn in_use(&self) -> bool {
         self.terminal.is_some() || self.run.is_some()

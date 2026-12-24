@@ -36,9 +36,16 @@ actions!(
         PreviousSpace,
         NextSpace,
         EditSpace,
+        AllowRequest,
+        StopReply,
         Quit
     ]
 );
+
+/// The keys that allow a request, as its button shows them.
+pub(crate) fn allow_keys(cx: &App) -> String {
+    shortcuts::label(&AllowRequest, cx)
+}
 
 pub(crate) fn register_menu(cx: &mut App) {
     shortcuts::bind(cx);
@@ -150,6 +157,8 @@ pub struct Shell {
     focus: FocusHandle,
     subscriptions: Entity<Subscriptions>,
     swipe: Swipe,
+    /// The allow key has been pressed and not yet let go.
+    allow_down: bool,
     slide: Option<Slide>,
     error: Option<&'static str>,
     unread: unread::Unread,
@@ -207,6 +216,7 @@ impl Shell {
             focus: cx.focus_handle(),
             subscriptions: cx.new(Subscriptions::new),
             swipe: Swipe::default(),
+            allow_down: false,
             slide: None,
             error: None,
             unread: unread::Unread::new(damage),
@@ -935,6 +945,7 @@ impl Render for Shell {
                         cx.stop_propagation();
                     }
                 }));
+            root = Self::answer_keys(root, cx);
         }
         let listener = cx.listener(Self::on_swipe);
         root = root.child(
@@ -986,6 +997,7 @@ impl Render for Shell {
     }
 }
 
+mod answer_keys;
 mod commands;
 mod dial;
 mod finder;

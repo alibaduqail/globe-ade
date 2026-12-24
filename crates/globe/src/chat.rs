@@ -23,6 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod answer_keys;
 mod checkout;
 mod composer;
 mod mentions;
@@ -181,6 +182,7 @@ pub(crate) struct Chat {
     stopping: bool,
     error: Option<String>,
     choices: Vec<Vec<String>>,
+    keys: answer_keys::AnswerKeys,
     /// The request on screen when the draft was last blank.
     reply_to: Option<RequestId>,
     needs_sync: bool,
@@ -229,6 +231,7 @@ impl Chat {
             stopping: false,
             error: None,
             choices: Vec::new(),
+            keys: Default::default(),
             reply_to: None,
             needs_sync: true,
             unshown: None,
@@ -273,13 +276,18 @@ impl Chat {
         });
         let end = self.record.draft.len();
         draft.update(cx, |draft, cx| draft.set_selected_range(end..end, cx));
-        cx.subscribe_in(&draft, window, |this, _, event: &InputEvent, window, cx| {
-            if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
-                this.submit(window, cx);
-            } else if matches!(event, InputEvent::Change) {
-                this.draft_changed(cx);
-            }
-        })
+        cx.subscribe_in(
+            &draft,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter {
+                    shift: false,
+                    secondary,
+                } if !(*secondary && this.keys.press_taken) => this.submit(window, cx),
+                InputEvent::Change => this.draft_changed(cx),
+                _ => {}
+            },
+        )
         .detach();
         cx.observe_global::<Catalog>(|chat, cx| {
             if let Some(shown) = &chat.shown {
@@ -813,6 +821,9 @@ impl Chat {
             }
         }
         if old_request != self.request_id() {
+            if old_request.is_some() {
+                self.keys.request_left = Some(cx.background_executor().now());
+            }
             self.choices.clear();
             let hint = self.placeholder();
             if let Some(draft) = self.draft_field() {

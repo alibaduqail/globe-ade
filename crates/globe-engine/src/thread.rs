@@ -42,6 +42,7 @@ pub use log::{Change, TurnHeader};
 pub(crate) use mirror::Live;
 pub use queue::Queue;
 pub use requests::{Reply, denial};
+pub(crate) use submission::Submission;
 
 /// What the agent is doing, or how its last turn ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,10 +245,10 @@ impl Thread {
     pub fn new(record: Record, archive: Option<Archive>, default_model: Model) -> Self {
         Self {
             repository: record.worktree().is_some(),
+            queue: Queue::left(record.queued.clone()),
             record,
             default_model,
             archive,
-            queue: Queue::default(),
             agent: None,
             agents: 0,
             pending: None,
@@ -573,6 +574,7 @@ impl Thread {
     pub fn save(&mut self) {
         self.last_save = Instant::now();
         self.dirty = false;
+        self.record.queued = self.queue.messages().clone();
         if let Some(archive) = &self.archive {
             let reply = archive.save(&self.record);
             self.effects.push(Effect::Save(reply));
@@ -906,6 +908,7 @@ impl Thread {
                 self.record_event(Event::ProcessExited { code: None }, &agent.model);
             }
         }
+        self.record.queued = self.queue.messages().clone();
         if self.dirty
             && let Some(archive) = &self.archive
         {

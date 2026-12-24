@@ -16,6 +16,20 @@ pub struct Queue {
 }
 
 impl Queue {
+    /// What waited when the thread was last saved. Its reply is over, so
+    /// nothing goes out until the user says so.
+    pub(super) fn left(messages: VecDeque<Submission>) -> Self {
+        Self {
+            paused: !messages.is_empty(),
+            messages,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn messages(&self) -> &VecDeque<Submission> {
+        &self.messages
+    }
+
     pub fn is_empty(&self) -> bool {
         self.messages.is_empty()
     }
@@ -115,6 +129,7 @@ impl Thread {
         let mut next = Submission::new(self, catalog, text.to_owned());
         next.id = id;
         self.queue.messages.push_back(next);
+        self.save();
         self.effects.push(Effect::Taken { queued: true });
         Ok(())
     }
@@ -177,6 +192,7 @@ impl Thread {
         if self.queue.sending && self.queue.messages.front().is_some_and(|m| m.is(text)) {
             self.queue.pop();
             self.queue.sending = false;
+            self.dirty = true;
             return true;
         }
         false
@@ -189,6 +205,7 @@ impl Thread {
         }
         let next = self.queue.pop().ok_or(Refusal::NothingQueued)?;
         self.queue.paused = true;
+        self.save();
         Ok(next.into_draft())
     }
 
@@ -196,6 +213,8 @@ impl Thread {
         if self.queue.sending {
             return Err(Refusal::Sending);
         }
-        self.queue.pop().map(drop).ok_or(Refusal::NothingQueued)
+        self.queue.pop().ok_or(Refusal::NothingQueued)?;
+        self.save();
+        Ok(())
     }
 }

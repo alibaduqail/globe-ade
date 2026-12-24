@@ -1,4 +1,4 @@
-use crate::{accounts::Provider, models::Model, saved_file};
+use crate::{accounts::Provider, models::Model, saved_file, thread::Submission};
 use globe_core::{
     git::Worktree,
     runtime::Permissions,
@@ -7,7 +7,7 @@ use globe_core::{
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     fs, io,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -97,6 +97,10 @@ pub struct Record {
     /// The unsent text of a thread that has no turns yet.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub draft: String,
+    /// The prompts that wait for a reply to end. After a restart they wait for
+    /// the user.
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    pub(crate) queued: VecDeque<Submission>,
     pub session: Session,
     #[serde(default)]
     pub model: Option<Model>,
@@ -128,6 +132,7 @@ impl Record {
             settled: false,
             updated_ms: 0,
             draft: String::new(),
+            queued: VecDeque::new(),
             session: Session::new(),
             model: None,
             effort: None,
@@ -241,6 +246,7 @@ impl Record {
             settled,
             updated_ms,
             draft,
+            queued,
             session: _,
             model,
             effort,
@@ -259,6 +265,7 @@ impl Record {
             && *settled == other.settled
             && *updated_ms == other.updated_ms
             && *draft == other.draft
+            && *queued == other.queued
             && *model == other.model
             && *effort == other.effort
             && *permissions == other.permissions

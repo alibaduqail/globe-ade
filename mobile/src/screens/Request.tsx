@@ -17,8 +17,8 @@ import { Button } from '../ui/common.tsx';
 import { Icon } from '../ui/Icon.tsx';
 import { CHROME_SCALE, colors, type } from '../ui/theme.ts';
 
-/** A second tap meant for the last card must not answer the next one. */
-const ARM_MS = 500;
+/** A second tap meant for what was here before must not press what replaced it. */
+export const ARM_MS = 500;
 
 export function RequestCard({
   request,

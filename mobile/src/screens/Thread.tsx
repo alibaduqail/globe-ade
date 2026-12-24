@@ -66,7 +66,7 @@ import {
 } from '../ui/phone.ts';
 import { CHROME_SCALE, colors, type } from '../ui/theme.ts';
 import { PromptCard } from './Prompts.tsx';
-import { RequestCard } from './Request.tsx';
+import { ARM_MS, RequestCard } from './Request.tsx';
 import type { Routes } from './routes.ts';
 
 const NO_TURNS: Turn[] = [];
@@ -216,6 +216,7 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
   const stopping = running?.state === 'stopping' || status?.state === 'stopping';
   /** The turn that was on screen when the finger went down on Stop. */
   const stopTarget = useRef<string | null>(null);
+  const sentAt = useRef(0);
 
   function send() {
     const text = typed.current;
@@ -223,6 +224,7 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
     setNotice(null);
     try {
       client.sendPrompt(id, text, settings, status.settings);
+      sentAt.current = Date.now();
       setDraft('');
       // The reply and the prompt's state need the room.
       Keyboard.dismiss();
@@ -513,7 +515,13 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
                   back={colors.dangerBack}
                   disabled={stopping || !live}
                   onPressIn={() => (stopTarget.current = running.id)}
-                  onPress={() => stopTarget.current && void stop(stopTarget.current)}
+                  onPress={() => {
+                    // A screen reader presses without a finger going down.
+                    const turn = stopTarget.current ?? running.id;
+                    stopTarget.current = null;
+                    // Stop takes the place of Queue once the text is gone.
+                    if (Date.now() - sentAt.current >= ARM_MS) void stop(turn);
+                  }}
                 />
               ) : null}
             </Composer>

@@ -242,7 +242,7 @@ fn the_same_prompt_id_sends_once_even_after_a_restart() {
     assert_eq!(verdict(first), Ok(Accepted::Started));
     assert_eq!(verdict(again), Ok(Accepted::Started));
     client.until(|c| !c.text().is_empty());
-    // A prompt that waits in the queue has not gone anywhere yet.
+    // A prompt that waits in the queue is on record too.
     let queued = send(&host, "q", &thread, "And a branch?");
     assert_eq!(verdict(queued), Ok(Accepted::Queued));
     assert_eq!(
@@ -273,7 +273,10 @@ fn the_same_prompt_id_sends_once_even_after_a_restart() {
     );
     let known = host.engine.outcome("a").map(verdict);
     assert_eq!(known, Some(Ok(Accepted::Started)));
-    assert_eq!(host.engine.outcome("q").map(verdict), None);
+    let queued = Some(Ok(Accepted::Queued));
+    assert_eq!(host.engine.outcome("q").map(verdict), queued);
+    assert_eq!(thread.queue().len(), 1);
+    assert!(thread.queue().paused());
     let unknown = Some(Err(Rejection::OutcomeUnknown));
     assert_eq!(host.engine.outcome("u").map(verdict), unknown);
     assert_eq!(

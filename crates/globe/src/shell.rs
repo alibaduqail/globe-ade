@@ -45,9 +45,12 @@ actions!(
 
 pub(crate) fn register_menu(cx: &mut App) {
     shortcuts::bind(cx);
-    // The window answers both first, and asks. These are for when it can't.
-    cx.on_action(|_: &Quit, cx| cx.quit());
-    cx.on_action(|_: &StopAndQuit, cx| cx.quit());
+    // The window answers both first. These are for when it isn't in front, as
+    // when it is minimized.
+    cx.on_action(|_: &Quit, cx| ask_shell(cx, |shell, w, cx| shell.quit(&Quit, w, cx)));
+    cx.on_action(|_: &StopAndQuit, cx| {
+        ask_shell(cx, |shell, w, cx| shell.stop_and_quit(&StopAndQuit, w, cx));
+    });
     cx.set_menus([Menu::new("globe").items([
         MenuItem::action("Command bar…", OpenCommands),
         MenuItem::action("New thread", NewThread),
@@ -64,6 +67,33 @@ pub(crate) fn register_menu(cx: &mut App) {
         MenuItem::action("Stop All Agents and Quit", StopAndQuit),
         MenuItem::action("Quit globe", Quit),
     ])]);
+}
+
+/// The shell that decides what quitting does to the agents.
+struct Front(AnyWindowHandle, WeakEntity<Shell>);
+
+impl Global for Front {}
+
+/// Brings the window to the front and has its shell answer. Without one there
+/// is nothing to ask.
+fn ask_shell(
+    cx: &mut App,
+    answer: impl FnOnce(&mut Shell, &mut Window, &mut Context<Shell>) + 'static,
+) {
+    // The window may be the one that is passing the action on.
+    cx.defer(move |cx| {
+        let front = cx.try_global::<Front>().map(|f| (f.0, f.1.clone()));
+        let asked = front.is_some_and(|(window, shell)| {
+            let asked = window.update(cx, |_, window, cx| {
+                window.activate_window();
+                shell.update(cx, |shell, cx| answer(shell, window, cx))
+            });
+            matches!(asked, Ok(Ok(())))
+        });
+        if !asked {
+            cx.quit();
+        }
+    });
 }
 
 const SIDEBAR_TOP: Pixels = px(44.);
@@ -264,6 +294,7 @@ impl Shell {
             async {}
         })
         .detach();
+        cx.set_global(Front(window.window_handle(), cx.weak_entity()));
         Self::follow_return(window, cx);
         if let Some(preferences) = &this.preferences {
             let folder = startup::scratch_folder(preferences);

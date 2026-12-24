@@ -45,6 +45,16 @@ The practice computer's folder is new each time, so after you restart it the app
 
 It also has a thread with tables, a quote, links, raw HTML and shortened tool output, and a failed turn with an error.
 
+### Globe Connect
+
+The address of the relay is `RELAY_ADDRESS` in `src/platform.ts`. While it is empty, the app does not offer [Globe Connect](../docs/globe-connect.md). A development build can use another one, also over plain `http` on this computer:
+
+```sh
+EXPO_PUBLIC_GLOBE_RELAY=http://localhost:8787 pnpm start
+```
+
+`relay/test/phone.test.ts` runs the app without its screens against the real relay.
+
 ## Checks
 
 ```sh

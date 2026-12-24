@@ -169,7 +169,7 @@ impl Line for Up {
             "Hold" => 512 * MIB,
             "Do" => 32 * MIB,
             "Models" | "Spaces" => 8 * MIB,
-            "Loaded" | "Close" => 64 * KIB,
+            "Loaded" | "Close" | "Host" => 64 * KIB,
             _ => 4 * KIB,
         }
     }
@@ -180,6 +180,8 @@ impl Line for Down {
         match tag {
             "Thread" | "Created" => 512 * MIB,
             "Acted" => 32 * MIB,
+            // It lists every paired phone.
+            "Host" => MIB,
             _ => 4 * KIB,
         }
     }
@@ -196,6 +198,18 @@ fn tag(line: &[u8]) -> &str {
 /// The next line, or nothing once the other end has closed. It reads no more of
 /// a line than its kind may hold.
 pub(super) fn read<T: Line>(input: &mut impl BufRead) -> Result<Option<T>, LinkError> {
+    read_within(input, T::limit)
+}
+
+/// The first line. It is short, whatever kind it claims to be.
+pub(super) fn greeting<T: Line>(input: &mut impl BufRead) -> Result<Option<T>, LinkError> {
+    read_within(input, |_| 4 * KIB)
+}
+
+fn read_within<T: Line>(
+    input: &mut impl BufRead,
+    limit: impl Fn(&str) -> usize,
+) -> Result<Option<T>, LinkError> {
     let broken = |why: &str| LinkError::Broken(why.into());
     let mut line = Vec::new();
     loop {
@@ -210,7 +224,7 @@ pub(super) fn read<T: Line>(input: &mut impl BufRead) -> Result<Option<T>, LinkE
         let take = end.map_or(buffer.len(), |end| end + 1);
         line.extend_from_slice(buffer.get(..take).unwrap_or(buffer));
         input.consume(take);
-        if line.len() > T::limit(tag(&line)) {
+        if line.len() > limit(tag(&line)) {
             return Err(broken("a line was too long"));
         }
         if end.is_some() {

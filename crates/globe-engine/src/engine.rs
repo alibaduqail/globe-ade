@@ -33,7 +33,7 @@ use async_channel::{Receiver, Sender};
 use globe_core::{
     git::{Checked, Workspace},
     runtime::Update,
-    session::{BlockId, RequestId},
+    session::{self, BlockId, RequestId},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -541,6 +541,16 @@ impl Engine {
         let slots = self.slots();
         let busy = slots.iter().filter(|slot| lock(&slot.inner).thread.busy());
         busy.count()
+    }
+
+    /// Whether a turn under way can still end by itself. One that waits for the
+    /// user can't.
+    pub fn progressing(&self) -> bool {
+        self.slots().iter().any(|slot| {
+            let thread = &lock(&slot.inner).thread;
+            let waits = thread.record().session.status() == session::Status::WaitingOnUser;
+            thread.busy() && (!waits || thread.pending().is_some())
+        })
     }
 
     /// Whether a window is linked to this engine.

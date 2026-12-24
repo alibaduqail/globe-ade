@@ -524,19 +524,20 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(IDLE_CHECK).await;
-                let settled = this.update(cx, |shell, cx| {
-                    for (i, space) in shell.spaces.iter().enumerate() {
-                        if space.settle_idle(cx) && i == shell.active {
-                            cx.notify();
-                        }
-                    }
-                });
-                if settled.is_err() {
+                if this.update(cx, Self::settle_every_idle).is_err() {
                     break;
                 }
             }
         })
         .detach();
+    }
+
+    pub(super) fn settle_every_idle(&mut self, cx: &mut Context<Self>) {
+        for (i, space) in self.spaces.iter().enumerate() {
+            if space.settle_idle(cx) && i == self.active {
+                cx.notify();
+            }
+        }
     }
 
     /// An empty new thread has no row of its own, so the button stands for it.

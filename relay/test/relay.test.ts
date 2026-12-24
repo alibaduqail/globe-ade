@@ -392,12 +392,15 @@ describe('the relay', { concurrency: true }, () => {
 
   test('a joining device cannot write a list that has begun', async () => {
     const me = person();
-    const { phone } = await household(relay, me);
+    const { phone, computer } = await household(relay, me);
     const late = new Device(relay, 'computer');
     const socket = await accepted(join(relay, await signIn(relay, me)));
     const hello = await socket.next('hello');
     assert.equal(hello.entries.length, phone.entries.length);
     socket.send({ type: 'append', id: 1, entry: late.sign({ add: late.listed }) });
+    assert.equal((await socket.next('error')).code, 'conflict');
+    // Nor one that a listed device really signed, and that would follow the list.
+    socket.send({ type: 'append', id: 1, entry: phone.sign({ remove: computer.keys.id }) });
     assert.equal((await socket.next('error')).code, 'conflict');
     for (const type of ['delete_account', 'refuse', 'answer']) {
       socket.send({ type, id: 2, join: 1 });

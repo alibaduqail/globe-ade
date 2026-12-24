@@ -558,8 +558,11 @@ impl Chat {
             .draft_field()
             .is_some_and(|draft| !draft.read(cx).value().trim().is_empty());
         let in_use = composing || self.tools.in_use();
+        // Most don't, and asking the engine takes a moment for each.
         let settle = Action::SettleIfIdle { now_ms, in_use };
-        self.thread.desk(settle) == Ok(Done::Yes)
+        self.thread
+            .read(|thread| thread.would_settle(now_ms, in_use))
+            && self.thread.desk(settle) == Ok(Done::Yes)
     }
 }
 

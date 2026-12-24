@@ -286,7 +286,7 @@ lock window.lock                                           lock <data>/lock, hos
 - **Saving.** The host saves text that has waited 1.5 s, also when the agent goes quiet.
 - **Life.** A window that closes takes an idle host with it, unless phone access is on. After a crash, or with no window, it ends 10 minutes after the last turn. With phone access on it stays until **Stop All Agents and Quit**.
 - **The window** shows its first frame without waiting. It starts a new host when one dies, and stops after three deaths in a minute. After a window that didn't close, it opens to the sidebar.
-- **Another build** asks the old host to end: no new prompts, running turns finish, then it exits.
+- **Another build** asks the old host to end: no new prompts, running turns finish, then it exits. The new window can't answer a request there, so once only turns that wait for an answer are left, they are stopped. Queued prompts are saved and wait in a paused queue. An open window whose own program was replaced can't start a host of its build any more. It says so and asks to be opened again.
 
 **Not built:** the event log and thread store v2, so a killed host still loses up to about 2 s of text. **Resume all**. The message board. Imports are still written by the window. A tool process whose agent leader has already exited is not found by the next host. The host does nothing special on `SIGTERM`, so a logout ends it like a crash.
 
@@ -386,7 +386,7 @@ Project(root PK absolute path, theme, profile: Profile, last_thread -> Record.id
 Profile(name, symbol, model: Model)
 Model(provider: Claude | Codex, id?, backend?)
 Record(id PK canonical UUIDv4, project FK -> Project.root, title, archived, pinned,  file: threads/v1/<UUIDv5 of project path>/<id>.json
-       settled, updated_ms, draft?,
+       settled, updated_ms, draft?, queued?,
        model?, effort?, permissions: Manual | Auto | Bypass, worktree?: Worktree, origin?: Origin, sources: {turn index -> Source},
        session: Session, deliveries: [Delivery])
 Delivery(id, turn?, asked: Prompt | Queued | Thread)          a change from another client, saved before its prompt goes out
@@ -521,7 +521,7 @@ This section applies, because transcripts reach tens of megabytes per thread and
 | A panic while a phone is served | That phone reconnects | Each connection has its own thread, which leaves the list of connections however it ends. |
 | Tailscale is missing, signed out, stopped, without HTTPS, or refuses the handler | **Phone access** names it and gives one next step | No phone gets in until a reading shows the handler. Globe itself opens and works. |
 | A client loses the reply to a change | It asks again with the same id | The engine returns the first result and does nothing more. |
-| Globe crashes while it sends another client's prompt | The outcome is unknown | The id was saved first, so the same id can't send it again. A prompt that only waited in the queue is lost, as the desktop's queue is, and has no outcome. |
+| Globe crashes while it sends another client's prompt | The outcome is unknown | The id was saved first, so the same id can't send it again. A prompt that only waited in the queue is saved with the thread, and waits in a paused queue after the restart. |
 | Agents wake each other in a loop (target) | The board shows that wakes are paused | The step limit, the hourly limit and the **Automatic wakes** switch (§4.5). |
 | The board is unavailable (target) | The agent sees a tool error and continues | `globe board-bridge` returns an error instead of waiting. |
 | The disk is full or a save fails | The chat badge shows **Error** | The chat sets `save_error`. The previous snapshot stays intact. |

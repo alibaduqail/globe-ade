@@ -122,6 +122,13 @@ impl Outcomes {
                 waiting: Vec::new(),
             });
         }
+        // Still there, so asking again must not queue it twice.
+        for (id, asked) in record.queued.iter().filter_map(|next| next.id.as_ref()) {
+            self.0.entry(id.clone()).or_insert_with(|| Outcome {
+                verdict: Some(verdict(&record.id, Ok(*asked))),
+                waiting: Vec::new(),
+            });
+        }
     }
 }
 

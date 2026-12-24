@@ -134,6 +134,7 @@ export function createClient(deps: ClientDeps) {
       }
       changed();
     },
+    hello() {},
     connected() {
       finishPairing(null);
       // A listener may have opened a watch already, on hearing of the connection.

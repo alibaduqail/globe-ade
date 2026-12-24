@@ -1,0 +1,90 @@
+# Other computers in the window
+
+The window shows threads of another computer as if they ran here. It speaks the [remote protocol](remote-protocol.md), as the phone app does. The agents, the saved threads and the folders stay on the other computer.
+
+## Who owns what
+
+| Part | Owns | Never does |
+| --- | --- | --- |
+| `globe_client::Client` | One connection: `hello`, sign-in, pings, retries, watches with their cursors, and the result of each change | Reads a clock, opens a socket, keeps a chat |
+| `engine/far.rs`, on a thread of its own | The `Client`, the channel to it, the file of unsent text | Holds a thread's lock while it waits |
+| `ThreadHandle` of a far engine | The one copy of a thread, in the same `Record` and `Session` that the window draws | Starts an agent, saves a thread, touches a folder |
+| The window | What is on screen, and a `Look` at each thread it shows | Waits for the network |
+
+One far engine stands for one computer. The window holds one beside its own `Engine`.
+
+```rust
+let engine = Engine::far(Computer { id, name, auth, dial, folder });
+```
+
+- `id` names the computer here and stays the same. `folder` is where unsent text is saved.
+- `dial` opens one connection and returns at once with a `Carrier`: a channel of text out and one of text in. When either closes, the connection is over. A sealed channel of Globe Connect fits, and so does a WebSocket.
+- `auth` is `Channel` when the carrier has proved who is at both ends, and otherwise the key from pairing.
+
+## What a copy is
+
+- **Its id** is made here, from the computer's `id` and the thread's id there. So a computer can't name a thread of another one, and no text of its choice is used as an id.
+- **Its project** is a path below `/dev/null`, made the same way from the space. No system can open or create it. The protocol sends no folder, and `Thread::workspace` has none for a far thread, so there is nothing to make a `Checked` from.
+- **Its list entry** (title, branch, state, marks) comes from the thread list. It is there for every thread.
+- **Its turns** come from a watch. There is one only while somebody holds a `Look` from `ThreadHandle::look`. When the last one is dropped, the copy stays, with its cursor. The next look gets only what was missed.
+- **Its state** is what the computer says. Only "on its way" is known here first.
+- `ThreadHandle::current` says whether the copy is what the computer shows now. `Engine::reach` says whether the computer is there.
+
+A new thread exists only here until its first prompt goes out. The reply names the thread there, and the same `ThreadHandle` becomes its copy. While that reply is awaited, a thread that appears in the same space is held back, so that one thread never shows twice.
+
+## What becomes of each action
+
+`ThreadHandle::desk` answers at once from the copy. `ThreadHandle::allows` asks the same table, so that the window hides what would be refused.
+
+| `Action` | For a far thread |
+| --- | --- |
+| `Submit` | `start_thread` for a new thread, otherwise `send_prompt` |
+| `Enqueue` | `send_prompt`. The computer queues it while a turn runs |
+| `Stop` | `stop`, with the running turn of the copy |
+| `Answer` | `answer`, with the request of the copy |
+| `MarkRead` | On the copy at once, and `mark_read` |
+| `SetModel`, `SetEffort` | On the copy, for the next prompt. The computer hears of them with it |
+| `SetPermissions` | On a new thread only. The first prompt fixes them |
+| `KeepDraft`, `SaveIfDirty`, `Save` | Kept in the file of unsent text |
+| `Hold`, `ClearError`, `Report`, `FailFolder` | On the copy only |
+| `LookForRepository`, `SetDefault`, `Remember`, `SettleIfIdle` | Nothing. The answer is `Done::No` |
+| `TogglePin`, `Rename`, `ToggleArchive`, `ToggleSettled` | Refused with `Refusal::Elsewhere` |
+| `ResumeQueue`, `TakeQueued`, `RemoveQueued`, `StartFresh` | Refused with `Refusal::Elsewhere` |
+| `OpenFolder`, `CreateWorktree` | Refused with `Refusal::Elsewhere` |
+
+`OpenFolder` stands for the terminal, the files, the changes and the run commands, which all need a folder.
+
+`Submit` answers `Done::Yes`, which means "on its way". The thread then says "Sending…". What follows comes as news:
+
+| Result | The window sees |
+| --- | --- |
+| Started or queued | `Notice::Sent` with the text, so the composer clears if it still has the same words |
+| Refused | The reason in `Thread::error`. The composer still has the text |
+| Nobody can tell | An error that says so. Sending the same text again uses the same id, so that it can't run twice |
+| No connection | Refused at once. Nothing waits to be sent later |
+
+## A prompt is never sent twice
+
+1. The far engine saves the prompt with its id, then sends it. If the save fails, nothing goes out.
+2. A connection that ends before the reply leaves the result open. After the next sign-in the client asks `outcome`. It never repeats a prompt by itself.
+3. A queued prompt stays in the file until a turn has its id, or until it has left the queue there. If the computer restarted and forgot it, its text comes back as unsent.
+4. A window that closes in between reads the file at the next start and asks then.
+
+Text that comes back without a composer that has it is the thread's `draft`, and `News::returned` tells an open chat.
+
+## What it never trusts
+
+- One message is at most 16 MiB. A message that is larger, can't be read or doesn't follow what came before ends the connection, or starts the watch over. It never ends the window.
+- The client counts what each open thread was sent. Past 64 MiB it asks for a new snapshot, which replaces the copy. Past 256 MiB for all, it lets go of the copies that nobody looks at, oldest first.
+- At most 1,000 spaces and 20,000 threads.
+- Names, titles and branches lose control characters and marks that change the direction of text, and are cut at 200 characters. An error is cut at 2,000.
+- Request input stays exact, because the user decides on it.
+- A model from there is checked by the same rule as one typed here. It never reaches a program on this computer.
+
+## What is lost on the way
+
+- The input of a tool is a short text, not the input itself, so the window can't show an edit as a diff. Tool output is cut at 4 KiB.
+- Steps of a worktree have Globe's own words. A step that this version doesn't know shows as "Preparing…".
+- The agent's name for a session, the answering model of each turn and "declined" on a tool call are not sent.
+- Turns come in pages of 20. `ThreadHandle::load_earlier` puts the page before in front, so positions of turns change.
+- After a restart of the window, a thread that was started from it has the id that every other copy gets, not the one it began with.

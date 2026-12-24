@@ -38,7 +38,10 @@ export type JoiningSaved = {
 export type JoiningState =
   /** Open `url` in the browser. `signedIn` once the relay knows who it is. */
   | { step: 'signing_in'; url: string; signedIn: boolean }
-  /** Open Globe on one of `approvers` and look at the request there. */
+  /**
+   * Open Globe on one of `approvers` and look at the request there. Without
+   * any, only starting again helps.
+   */
   | { step: 'waiting'; who: string; approvers: string[] }
   /** Does `by` show `code` too? `approved` if it was approved there already. */
   | { step: 'compare'; who: string; round: number; code: string; by: string; approved: boolean }
@@ -118,7 +121,8 @@ export function createJoining(
   const joiner = createJoiner(device, relay.random, saved.progress ?? undefined);
   let pipe: Pipe | null = null;
   let answered: (() => void) | null = null;
-  let hello: { account: string; who: string; names: Map<string, Device> } | null = null;
+  let hello: { account: string; who: string; names: Map<string, Device>; begun: boolean } | null =
+    null;
   let signedIn = false;
   let over = false;
   /** The entry that starts a list, while the relay has not taken it. */
@@ -231,7 +235,7 @@ export function createJoining(
     if (!decode(account, 32) || !Array.isArray(entries)) return link.lose();
     const names = namesOf(entries);
     const shown = isName(who) ? who : 'your account';
-    hello = { account: account as string, who: shown, names };
+    hello = { account: account as string, who: shown, names, begun: entries.length > 0 };
     link.ready();
     if (entries.length === 0) return begin();
     if (names.has(device.id)) return void listed(entries);
@@ -266,14 +270,14 @@ export function createJoining(
   return {
     get state(): JoiningState {
       const status = joiner.status;
-      const { who, names } = hello ?? { who: '', names: new Map<string, Device>() };
+      const { who = '', names = new Map<string, Device>(), begun = false } = hello ?? {};
       if (hello && status.step === 'compare') {
         const { round, code, by, approved } = status;
         const name = names.get(by)?.name ?? 'the other device';
         return { step: 'compare', who, round, code: showCode(code), by: name, approved };
       }
       if (hello && status.step === 'confirmed') return { step: 'confirmed', who };
-      if (names.size > 0) {
+      if (begun) {
         const able = [...names.values()].filter((one) => one.kind !== 'server');
         return { step: 'waiting', who, approvers: able.map((one) => one.name) };
       }

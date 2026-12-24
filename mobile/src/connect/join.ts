@@ -202,7 +202,7 @@ export function createJoiner(device: Device, random: Random, before?: JoinProgre
 type Asked = { round: number; device: Device; commit: string };
 type Opened = Asked & { nonce: string; code: string | null };
 
-export type JoinRequest = { join: number; device: Device; code: string | null };
+export type JoinRequest = { join: number; device: Device; opened: boolean; code: string | null };
 
 /** What A keeps for one connection to the relay. `first` names A's own list. */
 export function createApprover(self: { id: string; first: string }, random: Random) {
@@ -239,6 +239,7 @@ export function createApprover(self: { id: string; first: string }, random: Rand
       return [...requests].map(([number, { latest, open }]) => ({
         join: number,
         device: (open ?? latest).device,
+        opened: open !== null,
         code: open?.code ?? null,
       }));
     },

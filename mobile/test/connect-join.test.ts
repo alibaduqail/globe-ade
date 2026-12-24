@@ -96,7 +96,7 @@ test('both screens show the same code, and the person says so on both', () => {
   const [join] = joiner.start() as [JoinMessage];
   assert.equal(step(joiner), 'waiting');
   a.a.receive({ ...join, join: 7 });
-  assert.deepEqual(a.a.requests, [{ join: 7, device: computer.device, code: null }]);
+  assert.deepEqual(a.a.requests, [{ join: 7, device: computer.device, opened: false, code: null }]);
   assert.equal(a.a.approve(7), null, 'nothing to approve before a code');
   round(joiner, a, join);
 

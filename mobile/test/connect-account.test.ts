@@ -292,6 +292,17 @@ test('joining: killed after the relay took the first entry', async () => {
   assert.equal(again.state('joined').devices.length, 1);
 });
 
+test('joining: an account that every device has left has nobody to approve', async () => {
+  const relay = fakeRelay();
+  relay.list.add(other, other).change({ remove: other.device.id }, other);
+  const r = rig({ relay });
+  await r.signIn();
+  assert.deepEqual(r.joining('waiting').approvers, []);
+  r.actions.startAgain();
+  await settle();
+  assert.deepEqual(r.state('joined').devices.map((one) => one.name), ['This phone']);
+});
+
 test('start again: this phone becomes the first device of a new list', async () => {
   const r = await asking();
   r.actions.startAgain();
@@ -320,6 +331,19 @@ async function requestOf(r: Awaited<ReturnType<typeof joined>>) {
   assert.ok(request);
   return { second, request };
 }
+
+test('approving: a request that was open has to be opened again after the connection was lost', async () => {
+  const r = await joined();
+  const { request } = await requestOf(r);
+  assert.equal(request.opened, false);
+  r.actions.openRequest(request.id);
+  await settle();
+  const [open] = r.state('joined').requests;
+  assert.deepEqual([open!.opened, open!.code === null], [true, false]);
+  await r.reconnect();
+  const [again] = r.state('joined').requests;
+  assert.deepEqual([again!.device, again!.opened, again!.code], [request.device, false, null]);
+});
 
 test('approving: the code comes when the request is opened, and both see the same', async () => {
   const r = await joined();

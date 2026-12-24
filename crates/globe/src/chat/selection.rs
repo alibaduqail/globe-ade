@@ -117,7 +117,7 @@ impl Chat {
     }
 
     /// Names the model and effort the next prompt goes to, and opens the panel that sets them.
-    /// A new thread's permissions are beside it.
+    /// The permissions are beside it.
     pub(super) fn selector(&self, cx: &mut Context<Self>) -> ContainerQuery {
         let model = self.model(cx);
         let mut title = models::name(&model, cx);

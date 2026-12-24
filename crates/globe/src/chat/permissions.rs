@@ -1,4 +1,4 @@
-//! What the agent may do without asking. A new thread's composer sets it, and the thread keeps it.
+//! What the agent may do without asking. The thread keeps it, and a change applies from the next prompt.
 use super::{Changed, Chat, Picker, Provider};
 use crate::{
     press::{Fixed, Press},
@@ -54,9 +54,28 @@ fn mark(permissions: Permissions) -> Svg {
 }
 
 impl Chat {
-    /// The first prompt settles it, so it can't change under a prompt that is on its way.
+    /// A prompt on its way through the worktree check keeps what it was sent with.
     fn can_set_permissions(&self) -> bool {
-        self.record.unsent() && !self.archived() && !self.busy()
+        !self.archived() && self.checkout.preparing.is_none()
+    }
+
+    /// An agent keeps the permissions it started with, and can start a turn by itself. So one
+    /// whose permissions aren't the button's ends as soon as it has no reply to finish.
+    pub(super) fn retire_agent(&mut self) {
+        let chosen = self.record.permissions;
+        if !self.agent_active()
+            && let Some(agent) = &self.agent
+            && agent.settings.permissions != chosen
+        {
+            self.agent = None;
+        }
+    }
+
+    /// The running reply's permissions, when the next prompt's are different.
+    fn still_running_on(&self) -> Option<Permissions> {
+        let agent = self.agent.as_ref().filter(|_| self.agent_active())?;
+        let running = agent.settings.permissions;
+        (running != self.record.permissions).then_some(running)
     }
 
     fn open_permissions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -103,26 +122,38 @@ impl Chat {
             return;
         }
         self.record.permissions = permissions;
+        // Queued prompts were written for the old ones.
+        self.queue.paused = true;
+        self.retire_agent();
         self.error = None;
         self.save(cx);
         cx.emit(Changed);
         cx.notify();
     }
 
-    /// The button beside the model in a new thread. It takes whether there is room for its label.
+    /// The button beside the model, which names what the next prompt runs with. It takes
+    /// whether there is room for its label.
     pub(super) fn permissions_button(
         &self,
         cx: &mut Context<Self>,
     ) -> Option<impl Fn(bool, &mut Window) -> Stateful<Div> + use<>> {
-        if !self.record.unsent() {
+        if self.archived() {
             return None;
         }
         let permissions = self.record.permissions;
         let name = name(permissions);
-        let tip = SharedString::from(format!(
-            "{name}: {}",
-            detail(permissions, self.choice().provider)
-        ));
+        let running = self.still_running_on();
+        let tip = SharedString::from(match running {
+            Some(running) => format!(
+                "This reply keeps {}. Stop it to end that",
+                self::name(running)
+            ),
+            None => format!("{name}: {}", detail(permissions, self.choice().provider)),
+        });
+        let described = match running {
+            Some(_) => format!("Permissions: {name}, from the next prompt"),
+            None => format!("Permissions: {name}"),
+        };
         let menu = match &self.picker {
             Some(Picker::Permissions(menu)) => Some(menu.clone()),
             _ => None,
@@ -131,11 +162,16 @@ impl Chat {
         let chat = cx.entity();
         Some(move |labelled: bool, window: &mut Window| {
             let (tip, chat) = (tip.clone(), chat.clone());
+            let next = running.map(|_| {
+                div()
+                    .debug_selector(|| "permissions-next".into())
+                    .child(if labelled { "Next ·" } else { "Next" })
+            });
             div()
                 .id("choose-permissions")
                 .debug_selector(|| "choose-permissions".into())
                 .role(Role::Button)
-                .aria_label(format!("Permissions: {name}"))
+                .aria_label(described.clone())
                 .tooltip(move |_, cx| cx.new(|_| SpaceTip(tip.clone())).into())
                 .relative()
                 .flex_shrink_0()
@@ -159,8 +195,12 @@ impl Chat {
                 }))
                 .children(menu.as_ref().map(|menu| above(menu, window)))
                 .child(mark(permissions))
+                .when(labelled || next.is_some(), |button| {
+                    button.pl(px(9.)).pr(px(11.))
+                })
+                .children(next)
                 .when(labelled, |button| {
-                    button.pl(px(9.)).pr(px(11.)).child(
+                    button.child(
                         div()
                             .debug_selector(|| "permissions-label".into())
                             .child(name),

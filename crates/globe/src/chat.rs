@@ -819,6 +819,7 @@ impl Chat {
             }
         }
         self.track_reply(cx);
+        self.retire_agent();
         if self.dirty && (checkpoint || self.last_save.elapsed() >= Duration::from_secs(2)) {
             self.save(cx)
         }

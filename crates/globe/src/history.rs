@@ -82,7 +82,7 @@ pub(crate) struct Record {
     /// The effort level chosen for this thread. Without one, the model's own level applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    /// Set in the composer before the first prompt, and kept from then on.
+    /// Chosen in the composer. It applies to the prompts sent after the choice.
     #[serde(default)]
     pub permissions: Permissions,
     #[serde(default)]

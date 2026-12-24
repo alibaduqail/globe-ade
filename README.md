@@ -62,7 +62,7 @@ The row at the bottom of the sidebar holds the spaces you used last, and any spa
 
 The button under each draft names the model and effort the next prompt will use. Click it to change them. Each model family that Claude Code and Codex offer your account has one row, with its versions beside it. You can also search, or type an exact model ID and choose its provider. The globe beside the list sets how hard the model works: click a band, or drag up and down. Changing either during a reply affects the next prompt.
 
-In a new thread, the button beside it sets what the agent may do without asking. The thread keeps that choice, and the button goes away once you send the first message. Every new thread starts on **Manual**.
+The button beside it sets what the agent may do without asking, and names what your next prompt runs with. The thread keeps your choice, and every new thread starts on **Manual**. A change applies from the next prompt. A reply that is running keeps the mode it started with, so the button reads **Next** until it ends, and queued messages pause. Press **Stop** to end that reply. For a new mode, Globe restarts the agent once it has no reply to finish, and the agent resumes its session. Anything it left running in the background stops with it.
 
 - **Manual** asks you. Claude Code asks before edits and most commands. Codex works freely in its folder and asks before it leaves its sandbox.
 - **Auto** lets the provider’s own reviewer answer in your place. It can refuse a step.
@@ -92,7 +92,7 @@ Press **⌘K** to find a space, thread, file or action. The command bar looks fo
 
 Click **Split** inside a tool to keep the conversation beside it. Narrow windows can scroll sideways across panes.
 
-The round button sends a prompt. During a reply it stops the agent, or queues what you have typed. The queue advances on success and pauses on Stop, failure or a change of model or effort. When an agent asks for permission or asks a question, type what to do instead, then press Enter or the round button to decline with that text. Codex can’t take a reason with a decline, so Globe queues the text as a follow-up. Queued messages, and unsent text in a thread that already has messages, are held in memory.
+The round button sends a prompt. During a reply it stops the agent, or queues what you have typed. The queue advances on success and pauses on Stop, failure or a change of model, effort or permissions. When an agent asks for permission or asks a question, type what to do instead, then press Enter or the round button to decline with that text. Codex can’t take a reason with a decline, so Globe queues the text as a follow-up. Queued messages, and unsent text in a thread that already has messages, are held in memory.
 
 ## Review on GitHub
 

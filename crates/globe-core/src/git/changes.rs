@@ -1,6 +1,6 @@
 use super::{
     Area, Change, Changes, Target,
-    command::{error, git, run, text},
+    command::{error, git, lines, run, tail, text},
     validate,
     worktree::{ancestor, head},
 };
@@ -10,6 +10,7 @@ use std::{
     io::ErrorKind,
     os::unix::ffi::OsStrExt,
     path::{Component, Path},
+    process::Output,
 };
 
 #[cfg(test)]
@@ -274,8 +275,19 @@ pub fn commit(target: &Target, message: &str) -> Result<(), String> {
     if message.trim().is_empty() {
         return Err("Enter a commit message.".into());
     }
-    git(&target.root, &["commit", "-m", message].map(OsStr::new))?;
-    Ok(())
+    // Git says this on stdout, among lines about everything unstaged. Look
+    // first, because a hook can change the index.
+    let nothing_staged = run(
+        &target.root,
+        &["diff", "--cached", "--quiet", "--no-ext-diff"].map(OsStr::new),
+    )?
+    .status
+    .success();
+    match git(&target.root, &["commit", "-m", message].map(OsStr::new)) {
+        Ok(_) => Ok(()),
+        Err(_) if nothing_staged => Err("Nothing is staged. Stage a file, then commit.".into()),
+        Err(reason) => Err(reason),
+    }
 }
 
 pub fn push(target: &Target, reviewed: &str) -> Result<(), String> {
@@ -291,6 +303,7 @@ pub fn push(target: &Target, reviewed: &str) -> Result<(), String> {
         &target.root,
         &[
             "push",
+            "--porcelain",
             "--no-force",
             "--no-follow-tags",
             "--recurse-submodules=no",
@@ -300,7 +313,85 @@ pub fn push(target: &Target, reviewed: &str) -> Result<(), String> {
         .map(OsStr::new),
     )?;
     if !result.status.success() {
-        return Err("Push to origin failed. Check branch history and credentials.".into());
+        return Err(refused_push(&result, &target.tree.branch));
     }
     Ok(())
+}
+
+/// Why a push failed and what to do about it, with what the remote or a hook said.
+fn refused_push(output: &Output, branch: &str) -> String {
+    let mut said = lines(&output.stderr);
+    // --porcelain writes a refused ref as "!<tab>refs<tab>[rejected] (reason)".
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if let Some(status) = stdout.lines().find_map(|line| line.strip_prefix("!\t")) {
+        if status.ends_with("(fetch first)") || status.ends_with("(non-fast-forward)") {
+            // The name goes into a command, and Git allows shell syntax in it.
+            let plain = |b: u8| b.is_ascii_alphanumeric() || b"._/-".contains(&b);
+            let word = if branch.bytes().all(plain) {
+                branch.to_owned()
+            } else {
+                format!("'{}'", branch.replace('\'', r"'\''"))
+            };
+            return format!(
+                "Push rejected: origin/{branch} has commits this branch doesn’t.\n\
+                 Open this thread’s Terminal, run git pull --rebase origin {word}, then push again."
+            );
+        }
+        let reason = status
+            .rsplit_once(" (")
+            .and_then(|(_, reason)| reason.strip_suffix(')'))
+            .unwrap_or("no reason given");
+        said.retain(|line| line.starts_with("remote:"));
+        said.extend(lines(
+            format!("The remote refused the push: {reason}.").as_bytes(),
+        ));
+        return tail(&said);
+    }
+    // No ref was refused. A pre-push hook writes to stdout as well as stderr.
+    let mut said = [lines(&output.stdout), said].concat();
+    said.retain(|line| !line.starts_with("error: failed to push some refs"));
+    let any = |starts: &[&str]| {
+        said.iter()
+            .any(|line| starts.iter().any(|start| line.starts_with(start)))
+    };
+    let refused = any(&[
+        "fatal: Authentication failed",
+        "fatal: could not read Username",
+        "fatal: could not read Password",
+    ]);
+    let unreached = any(&[
+        "fatal: Could not read from remote",
+        "fatal: unable to access",
+    ]);
+    if !refused && !unreached {
+        // A hook stopped the push.
+        return if said.is_empty() {
+            "Push to origin failed.".into()
+        } else {
+            tail(&said)
+        };
+    }
+    let signed_out = refused
+        || said.iter().any(|line| {
+            line.contains("Permission denied (publickey")
+                || line.contains("Host key verification failed")
+                || line.ends_with("returned error: 401")
+                || line.ends_with("returned error: 403")
+        });
+    let next = if signed_out {
+        "Git couldn’t sign in to origin. Check your credentials, then push again."
+    } else {
+        "Git couldn’t reach origin. Check its URL, your access and your network, then push again."
+    };
+    // Git's general advice after a failed connection points at neither problem.
+    said.retain(|line| {
+        !matches!(
+            line.as_str(),
+            "" | "fatal: Could not read from remote repository."
+                | "Please make sure you have the correct access rights"
+                | "and the repository exists."
+        )
+    });
+    said.push(next.into());
+    tail(&said)
 }

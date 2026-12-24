@@ -1,7 +1,7 @@
 use crate::{
     archive::{Archive, Worker},
-    history::Record,
-    spaces::{Project, Settings},
+    history::Listing,
+    spaces::{Damage, Opened, Project, Settings},
     theme::Theme,
 };
 use async_channel::Receiver;
@@ -12,20 +12,24 @@ use std::path::PathBuf;
 pub(crate) struct Startup {
     pub(super) preferences: Option<PathBuf>,
     pub(super) first_run: bool,
+    pub(super) damage: Option<Damage>,
     pub(super) settings: Settings,
     pub(super) worker: Option<Worker>,
     /// The threads of each space, by its index in the settings.
     pub(super) threads: Vec<(usize, Threads)>,
 }
 
-pub(super) type Threads = Receiver<Result<Vec<Record>, String>>;
+pub(super) type Threads = Receiver<Result<Listing, String>>;
 
 impl Startup {
     pub fn begin(preferences: Option<PathBuf>) -> Self {
-        let first_run = preferences.as_ref().is_some_and(|path| !path.exists());
-        let mut settings = preferences
+        let Opened {
+            mut settings,
+            first_run,
+            damage,
+        } = preferences
             .as_deref()
-            .and_then(|path| Settings::load(path).ok())
+            .map(Settings::open)
             .unwrap_or_default();
         if settings.projects.is_empty() {
             let root = std::env::current_dir()
@@ -57,6 +61,7 @@ impl Startup {
         Self {
             preferences,
             first_run,
+            damage,
             settings,
             worker,
             threads,
@@ -217,7 +222,7 @@ mod tests {
             let history = History::new(store.dir.path().into());
             let (reply, threads) = async_channel::bounded(1);
             reply
-                .try_send(history.load(&store.projects[space]))
+                .try_send(history.list(&store.projects[space]))
                 .unwrap();
             redraws.set(0);
             cx.update(|window, cx| {

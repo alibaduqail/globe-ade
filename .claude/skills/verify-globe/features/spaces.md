@@ -1,10 +1,18 @@
 # Project spaces
 
-Click the space name to open the list of every space. Type to filter it, press Enter to open the highlighted one, or choose **Add project…** or **Edit this space…**. With an empty search, Enter returns to the last space. Escape or a click on the page closes the list.
+Click the space name to open the list of every space. Type to filter it, press Enter to open the highlighted one, or choose **Add project…** or **Edit this space…**. The list opens with the space on screen highlighted. Below it come the spaces with an agent at work or a reply to read, then the most recently used. Escape or a click on the page closes the list.
 
 The row at the bottom shows as many spaces as fit, in their saved order: the active one, those with an agent at work or a reply to read, then the most recently used. **+N** opens the full list. Horizontal trackpad scrolling and **Control+Tab** move through that row. **Command+1** to **Command+9** follow the saved order of every space.
 
 Open **Settings → Appearance** to change the two colors and dither. The graph button in the title bar opens and closes the project graph. In the graph, two-finger scrolling rotates the globe, and a flick starts a coast. Repeated flicks in one direction build up speed. Click, or rest two fingers, to brake. Swipe in the sidebar to switch spaces.
+
+## Saved spaces that can't be read
+
+A missing `spaces.json` is a first launch. Anything else that can't be read is not: no welcome screens appear, and the sidebar says what happened, opening itself if it was hidden. **Show in Finder** (**Show folder** on Linux) reveals the file. At 720×500 the notes scroll, and **New thread** and the thread list stay in sight. The off-screen test window can't reveal files, so press the button only in the real app.
+
+Quit, then cut `spaces.json` in half in the data folder. After launch the sidebar says your saved spaces couldn't be read, and `spaces-unreadable-1.json` beside it holds the damaged file. Add a folder: its threads come back, and the copy stays. Next, restore the copy, give one project a value that doesn't exist (`"top": "Neon"`), and check that the others load and the note counts 1 project. Then `chmod 000 spaces.json`: the note says changes won't be saved, and the file is unchanged after adding a folder and quitting. Restore the mode afterwards.
+
+`cargo test --locked -p globe --lib -- unread spaces::` covers all of this. Selectors are `unread-spaces` and `show-unread-spaces`.
 
 ## Import projects
 

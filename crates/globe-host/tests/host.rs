@@ -7,6 +7,7 @@
 #[path = "../../globe-engine/tests/common/mod.rs"]
 mod common;
 
+use async_tungstenite::tungstenite::{self, Message, WebSocket};
 use common::{HALF, talker};
 use globe_engine::{
     archive::Worker,
@@ -15,8 +16,11 @@ use globe_engine::{
     models::Model,
     thread::{Action, State},
 };
+use globe_host::phone::{Ask, Link, Pairing, Status};
+use serde_json::Value;
 use std::{
     env, fs,
+    net::TcpStream,
     os::unix::{fs::PermissionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, ExitCode, Stdio},
@@ -28,6 +32,7 @@ const BUILD: &str = "test";
 const DATA: &str = "GLOBE_TEST_HOST_DATA";
 const AGENT: &str = "GLOBE_TEST_HOST_AGENT";
 const IDLE: &str = "GLOBE_TEST_HOST_IDLE_MS";
+const TAILSCALE: &str = "GLOBE_TEST_HOST_TAILSCALE";
 const WINDOW: &str = "GLOBE_TEST_WINDOW_DATA";
 
 /// The host process. Does nothing when run as a test.
@@ -42,6 +47,7 @@ fn host_process() -> ExitCode {
         build: BUILD.into(),
         idle: Duration::from_millis(idle),
         program: env::var_os(AGENT).map(PathBuf::from),
+        tailscale: env::var_os(TAILSCALE).map_or_else(|| "/no-tailscale".into(), PathBuf::from),
     })
 }
 
@@ -189,14 +195,16 @@ impl Fixture {
     fn host_with(&mut self, idle_ms: u32) -> usize {
         let (data, agent) = (self.data.clone(), self.data.join("agent"));
         let idle = idle_ms.to_string();
-        self.process(
-            "host_process",
-            &[
-                (DATA, data.as_os_str()),
-                (AGENT, agent.as_os_str()),
-                (IDLE, idle.as_ref()),
-            ],
-        )
+        let tailscale = data.join("tailscale");
+        let mut envs = vec![
+            (DATA, data.as_os_str()),
+            (AGENT, agent.as_os_str()),
+            (IDLE, idle.as_ref()),
+        ];
+        if tailscale.exists() {
+            envs.push((TAILSCALE, tailscale.as_os_str()));
+        }
+        self.process("host_process", &envs)
     }
 
     fn kill(&mut self, process: usize) {
@@ -482,4 +490,124 @@ fn a_replaced_host_finishes_its_turns_takes_no_new_prompt_and_goes() {
     let records = saved(&fixture.data);
     assert!(records.iter().all(|r| r.session.turns().len() == 1));
     window.shutdown();
+}
+
+/// The next status of phone access that `wanted` takes.
+#[track_caller]
+fn told(feed: &async_channel::Receiver<Feed>, wanted: impl Fn(&Status) -> bool) -> Status {
+    let mut found = None;
+    until("status of phone access", || {
+        while let Ok(heard) = feed.try_recv() {
+            if let Feed::Host(value) = heard {
+                let status: Status = serde_json::from_value(value).unwrap();
+                if wanted(&status) {
+                    found = Some(status);
+                }
+            }
+        }
+        found.is_some()
+    });
+    found.unwrap()
+}
+
+/// A phone, coming in as a request through `tailscale serve` does.
+struct Phone(WebSocket<TcpStream>);
+
+impl Phone {
+    fn connect(port: u16) -> Self {
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let url = "ws://studio.tail-net.ts.net:8790/ws";
+        let (socket, _) = tungstenite::client(url, stream).unwrap();
+        Self(socket)
+    }
+
+    fn send(&mut self, id: u8, mut message: Value) {
+        message["id"] = format!("00000000-0000-4000-8000-0000000000{id:02}").into();
+        self.0.send(Message::text(message.to_string())).unwrap();
+    }
+
+    /// Reads up to the next message that `wanted` takes.
+    #[track_caller]
+    fn until(&mut self, wanted: impl Fn(&Value) -> bool) -> Value {
+        loop {
+            if let Message::Text(text) = self.0.read().unwrap() {
+                let message: Value = serde_json::from_str(&text).unwrap();
+                if wanted(&message) {
+                    return message;
+                }
+            }
+        }
+    }
+}
+
+/// Turns phone access on from a window that then closes, with a fake Tailscale.
+/// Returns the listener's port and a code to pair with.
+fn phone_on(fixture: &mut Fixture) -> (usize, u16, String) {
+    let data = fixture.data.clone();
+    let fake = include_str!("../../globe-remote/tests/fake-tailscale.sh");
+    globe_testing::script(&data.join("tailscale"), fake);
+    let status = serde_json::json!({"BackendState": "Running", "Self": {
+        "DNSName": "studio.tail-net.ts.net.", "CapMap": {"https": null},
+    }});
+    fs::write(data.join("status.json"), status.to_string()).unwrap();
+    let host = fixture.host();
+    let first = window(&data);
+    let feed = first.feed();
+    let ask = |ask: Ask| first.ask_host(serde_json::to_value(ask).unwrap());
+    ask(Ask::Switch(true));
+    let ready = told(&feed, |s| matches!(s.link, Link::Ready(_)));
+    ask(Ask::Pair);
+    let paired = told(&feed, |s| matches!(s.pairing, Pairing::Code { .. }));
+    let Pairing::Code { code, .. } = paired.pairing else {
+        unreachable!();
+    };
+    first.leave(Left::Bye);
+    (host, ready.port.unwrap(), code)
+}
+
+#[test]
+fn a_phone_stays_connected_and_gets_its_reply_when_the_window_is_killed() {
+    let mut fixture = Fixture::new(None);
+    let (host, port, code) = phone_on(&mut fixture);
+    let data = fixture.data.clone();
+    let second = fixture.process("window_process", &[(WINDOW, data.as_os_str())]);
+    until("ten half replies", || data.join("window-ready").exists());
+
+    let mut phone = Phone::connect(port);
+    let pair = serde_json::json!({"op": "pair", "protocol": 1, "code": code, "name": "Test"});
+    phone.send(1, pair);
+    phone.until(|m| m["result"]["kind"] == "paired");
+    phone.send(2, serde_json::json!({"op": "watch_threads"}));
+    let list = phone.until(|m| m["type"] == "list");
+    let thread = list["threads"][0]["id"].clone();
+    phone.send(
+        3,
+        serde_json::json!({"op": "watch_thread", "thread": thread}),
+    );
+    let so_far = phone.until(|m| m["type"] == "snapshot");
+    assert!(so_far.to_string().contains(HALF), "{so_far}");
+
+    fixture.kill(second);
+    fixture.release();
+    phone.until(|m| m["status"]["state"] == "done");
+    assert!(fixture.running(host));
+    fixture.end(true);
+    assert!(fixture.ended(host));
+    assert_eq!(agents(&fixture.data), [""; 0]);
+    let left = fs::read_to_string(data.join("serve.json")).unwrap_or_default();
+    assert!(!left.contains("127.0.0.1"), "a handler was left: {left}");
+}
+
+#[test]
+fn with_phone_access_on_the_host_stays_when_nothing_else_keeps_it() {
+    let mut fixture = Fixture::new(None);
+    let (host, port, _) = phone_on(&mut fixture);
+    thread::sleep(Duration::from_millis(700));
+    assert!(fixture.running(host));
+    Phone::connect(port);
+    fixture.end(true);
+    assert!(fixture.ended(host));
 }

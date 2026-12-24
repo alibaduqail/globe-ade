@@ -88,6 +88,8 @@ pub enum Feed {
     Created(ThreadHandle),
     /// The link to the engine is gone. See [`Engine::connect`].
     Lost,
+    /// Something from the process that holds the engine.
+    Host(serde_json::Value),
 }
 
 /// What the desktop has to do on screen about its own thread.
@@ -186,6 +188,8 @@ impl Lists {
     }
 }
 
+type Asks = dyn Fn(serde_json::Value) + Send + Sync;
+
 struct Shared {
     /// New for each engine, so that an old cursor cannot name new events.
     run: String,
@@ -200,6 +204,8 @@ struct Shared {
     replies: Sender<(ThreadHandle, Reply)>,
     #[cfg(feature = "test-support")]
     gate: Mutex<Option<Receiver<()>>>,
+    /// What carries out a window's asks of this process.
+    asks: Mutex<Option<Arc<Asks>>>,
     /// The window this engine serves.
     served: Mutex<Option<Arc<serve::Port>>>,
     /// Present in a window's engine, whose threads are copies.
@@ -296,6 +302,7 @@ impl Engine {
             replies,
             #[cfg(feature = "test-support")]
             gate: Mutex::default(),
+            asks: Mutex::default(),
             served: Mutex::default(),
             linked,
             #[cfg(feature = "test-support")]

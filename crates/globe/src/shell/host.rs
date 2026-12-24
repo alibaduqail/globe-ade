@@ -218,6 +218,7 @@ impl Shell {
             self.lost(window, cx);
             return self.host.says;
         }
+        self.phone.read(cx).report_again();
         match working {
             0 => Says::Nothing,
             working if first => Says::Kept(working),

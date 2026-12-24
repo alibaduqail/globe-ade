@@ -1,4 +1,4 @@
-use super::{host, phone};
+use super::host;
 use crate::{
     archive::{Archive, Worker},
     history::Record,
@@ -6,7 +6,7 @@ use crate::{
     theme::Theme,
 };
 use async_channel::Receiver;
-use std::{path::PathBuf, sync::Arc};
+use std::path::PathBuf;
 
 /// What the shell needs from disk. None of it needs a window, so the app
 /// starts reading while macOS is still creating the first one.
@@ -17,8 +17,8 @@ pub(crate) struct Startup {
     pub(super) worker: Option<Worker>,
     /// The threads of each space, by its index in the settings.
     pub(super) threads: Vec<(usize, Threads)>,
-    /// The phone access setting, when there is somewhere to keep it.
-    pub(super) phone: Option<Arc<phone::Store>>,
+    /// Where the settings are, which phone access keeps its own beside.
+    pub(super) phone: Option<PathBuf>,
     /// Where the agents run, when it isn't this process.
     pub(crate) host: Option<host::At>,
     pub(crate) claim: Option<host::Claim>,
@@ -63,7 +63,7 @@ impl Startup {
         let phone = preferences
             .as_ref()
             .and_then(|p| p.parent())
-            .map(|folder| Arc::new(phone::Store::read(folder.to_owned())));
+            .map(std::path::Path::to_owned);
         Self {
             preferences,
             first_run,

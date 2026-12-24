@@ -4,6 +4,7 @@
 use crate::{
     agents,
     log::Log,
+    phone::{Ask, Phone, Setup},
     socket::{same_user, socket_path},
 };
 use globe_engine::{
@@ -19,7 +20,10 @@ use std::{
     },
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::mpsc::{self, RecvTimeoutError},
+    sync::{
+        Arc,
+        mpsc::{self, RecvTimeoutError},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -42,6 +46,10 @@ pub struct Options {
     /// Runs this program in place of the installed CLIs.
     #[cfg(feature = "test-support")]
     pub program: Option<PathBuf>,
+    /// Stands in for `tailscale`, and the listener takes any free port. A test
+    /// never reaches the real program.
+    #[cfg(feature = "test-support")]
+    pub tailscale: PathBuf,
 }
 
 /// `globe host <data>`: a host of this build over that data folder.
@@ -52,6 +60,8 @@ pub fn main(data: PathBuf) -> ExitCode {
         idle: IDLE,
         #[cfg(feature = "test-support")]
         program: None,
+        #[cfg(feature = "test-support")]
+        tailscale: "/no-tailscale".into(),
     })
 }
 
@@ -115,12 +125,34 @@ fn serve(options: Options) -> io::Result<()> {
         engine.use_program(program);
     }
 
+    let setup = Setup::new(data.clone());
+    #[cfg(feature = "test-support")]
+    let setup = Setup {
+        program: Some(options.tailscale),
+        port: 0,
+        ..setup
+    };
+    let window = engine.clone();
+    let phone = Arc::new(Phone::start(engine.clone(), setup, move |status| {
+        if let Ok(status) = serde_json::to_value(status) {
+            window.tell_window_of_host(status);
+        }
+    }));
+    let asked = phone.clone();
+    engine.on_window_ask(move |ask| {
+        if let Ok(ask) = serde_json::from_value::<Ask>(ask) {
+            asked.ask(ask);
+        }
+    });
+
     let (left, gone) = mpsc::channel();
     accept(listener, engine.clone(), options.build, left, log.clone())?;
-    let why = wait(&engine, &gone, options.idle);
+    let why = wait(&engine, &phone, &gone, options.idle);
     // First, so that a new window starts its own host and doesn't link here.
     let _ = fs::remove_file(&socket);
     log.line(&format!("stop: {why}"));
+    // Phones first, so that none asks a stopping engine for anything.
+    phone.shutdown();
     engine.shutdown();
     log.line("stopped");
     Ok(())
@@ -161,7 +193,12 @@ fn accept(
 }
 
 /// Returns when the host is done, with the reason.
-fn wait(engine: &Engine, gone: &mpsc::Receiver<Left>, idle: Duration) -> &'static str {
+fn wait(
+    engine: &Engine,
+    phone: &Phone,
+    gone: &mpsc::Receiver<Left>,
+    idle: Duration,
+) -> &'static str {
     let mut since = Instant::now();
     let mut draining = false;
     loop {
@@ -174,7 +211,9 @@ fn wait(engine: &Engine, gone: &mpsc::Receiver<Left>, idle: Duration) -> &'stati
                 engine.drain();
             }
             // The window closed. With nothing to carry on, so does the host.
-            Ok(Left::Bye) if !working && !engine.has_window() => return "the window closed",
+            Ok(Left::Bye) if !working && !phone.on() && !engine.has_window() => {
+                return "the window closed";
+            }
             // A window that crashed leaves the host to the idle time.
             Ok(Left::Bye | Left::Lost) | Err(RecvTimeoutError::Timeout) => {}
             // Nothing can reach it any more.
@@ -184,7 +223,8 @@ fn wait(engine: &Engine, gone: &mpsc::Receiver<Left>, idle: Duration) -> &'stati
         if draining && !working {
             return "replaced by another build";
         }
-        if working || engine.has_window() {
+        // With phone access on, it stays until the user stops it.
+        if working || phone.on() || engine.has_window() {
             since = Instant::now();
         } else if since.elapsed() >= idle {
             return "nothing to do";

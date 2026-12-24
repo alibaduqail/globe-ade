@@ -173,7 +173,7 @@ impl Shell {
                     (Panel::Spaces, "spaces", "❖"),
                     (Panel::Import, "import-projects", "↓"),
                     (Panel::Subscriptions, "subscriptions", "✦"),
-                    (Panel::Phone, "phone", "▮"),
+                    (Panel::Phone, "phone", "▣"),
                 ]
                 .into_iter()
                 .map(|(item, id, icon)| {

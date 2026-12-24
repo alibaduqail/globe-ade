@@ -2101,12 +2101,16 @@ dependencies = [
 name = "globe-host"
 version = "0.1.0"
 dependencies = [
+ "async-channel",
+ "async-tungstenite",
  "globe-core",
  "globe-engine",
  "globe-host",
+ "globe-remote",
  "globe-testing",
  "nix",
  "rustix",
+ "serde",
  "serde_json",
  "tempfile",
  "uuid",

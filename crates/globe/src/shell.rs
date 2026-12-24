@@ -206,7 +206,7 @@ impl Shell {
             finder: None,
             thread_menu: None,
             lifted: None,
-            phone: cx.new(|cx| PhoneAccess::new(engine.clone(), phone, cx)),
+            phone: cx.new(|cx| PhoneAccess::new(engine.clone(), phone, host.apart(), cx)),
             engine,
             host,
             preferences,
@@ -299,6 +299,11 @@ impl Shell {
                     }
                     Feed::Created(thread) => shell.show_created(&thread, window, cx),
                     Feed::Lost => shell.lost(window, cx),
+                    Feed::Host(said) => {
+                        if let Ok(status) = serde_json::from_value(said) {
+                            shell.phone.update(cx, |phone, cx| phone.report(status, cx));
+                        }
+                    }
                 });
                 if heard.is_err() {
                     break;

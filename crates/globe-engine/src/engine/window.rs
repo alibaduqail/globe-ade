@@ -193,6 +193,12 @@ impl Engine {
         Ok(())
     }
 
+    /// Asks something of the process that holds the engine. Answers, if there
+    /// are any, come as [`Feed::Host`].
+    pub fn ask_host(&self, value: serde_json::Value) {
+        self.tell_engine(|| Up::Host(value));
+    }
+
     /// Says how the window goes, then ends the link: it closes, or everything
     /// is to stop.
     pub fn leave(&self, how: Left) {
@@ -253,6 +259,7 @@ impl Engine {
                     }
                 }
                 Down::Created(record) => self.created(*record),
+                Down::Host(value) => self.tell_desk(Feed::Host(value)),
                 Down::Welcome { .. } | Down::Refused(_) => break,
             }
         }

@@ -142,6 +142,12 @@ impl Engine {
             port.catch_up(BEHIND);
             match line {
                 Up::Hello { .. } => return Err(LinkError::Broken("a second greeting".into())),
+                Up::Host(value) => {
+                    let asks = lock(&self.0.asks).clone();
+                    if let Some(asks) = asks {
+                        asks(value);
+                    }
+                }
                 Up::Bye => return Ok(Left::Bye),
                 Up::End { now } => return Ok(Left::End { now }),
                 Up::Models(catalog) => self.set_models(catalog),
@@ -227,6 +233,18 @@ impl Engine {
             if !held && !inner.closed && record.project == project && !inner.thread.vacant() {
                 port.push(Down::Created(Box::new(record.clone())));
             }
+        }
+    }
+
+    /// Carries out what a window asks of the process that holds this engine.
+    pub fn on_window_ask(&self, asks: impl Fn(serde_json::Value) + Send + Sync + 'static) {
+        *lock(&self.0.asks) = Some(Arc::new(asks));
+    }
+
+    /// Tells the window something of that process's, if one is linked.
+    pub fn tell_window_of_host(&self, value: serde_json::Value) {
+        if let Some(port) = lock(&self.0.served).clone() {
+            port.push(Down::Host(value));
         }
     }
 

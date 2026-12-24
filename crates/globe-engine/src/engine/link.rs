@@ -54,6 +54,8 @@ pub(super) enum Up {
     Hello {
         build: String,
     },
+    /// For the process that holds the engine, which the engine doesn't read.
+    Host(serde_json::Value),
     /// The window is closing. The engine decides whether it stays.
     Bye,
     /// Ends the engine. `now` stops the running turns. Otherwise they finish
@@ -120,6 +122,8 @@ pub(super) enum Down {
     },
     /// A thread the window holds no copy of.
     Created(Box<Record>),
+    /// From the process that holds the engine. See [`Up::Host`].
+    Host(serde_json::Value),
 }
 
 /// What happened to one thread. The window applies the parts in this order.

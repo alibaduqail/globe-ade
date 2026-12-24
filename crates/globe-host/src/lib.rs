@@ -13,6 +13,7 @@
 mod agents;
 mod host;
 mod log;
+pub mod phone;
 mod socket;
 
 pub use host::{Options, main, run};

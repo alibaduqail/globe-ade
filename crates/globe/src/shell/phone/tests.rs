@@ -1,7 +1,7 @@
 //! Phone access in the real app: the page, a phone on a real socket and a
 //! stand-in for `tailscale`.
 
-use super::{Fake, Link, Pairing, Problem, Squares, explain};
+use super::{Control, Fake, Link, Pairing, Problem, Running, Squares, explain};
 use crate::{
     shell::{Shell, Startup},
     spaces::{Project, Settings},
@@ -78,7 +78,7 @@ impl Computer {
             gpui_component::Root::new(made, window, cx)
         });
         view.simulate_resize(size(px(1100.), px(900.)));
-        view.run_until_parked();
+        settle(view);
         (shell.unwrap(), view)
     }
 }
@@ -89,7 +89,28 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
         .unwrap_or_else(|| panic!("missing {selector}"))
         .center();
     cx.simulate_click(at, Modifiers::default());
+    settle(cx);
+}
+
+/// Waits for phone access, which runs on a thread of its own, to do what was
+/// asked and for the page to hear of it.
+fn settle(cx: &mut VisualTestContext) {
     cx.run_until_parked();
+    let phone = cx.read(|cx| cx.try_global::<Running>().map(|phone| phone.0.clone()));
+    if let Some(phone) = phone {
+        phone.sync();
+    }
+    cx.run_until_parked();
+}
+
+/// Settles until `done`, for what phone access does by itself.
+fn settle_until(cx: &mut VisualTestContext, done: impl Fn(&mut VisualTestContext) -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !done(cx) {
+        assert!(std::time::Instant::now() < deadline, "not done after 20 s");
+        std::thread::sleep(Duration::from_millis(20));
+        settle(cx);
+    }
 }
 
 fn show_page(cx: &mut VisualTestContext) {
@@ -99,18 +120,17 @@ fn show_page(cx: &mut VisualTestContext) {
 
 /// The port the listener has, if there is one.
 fn port(shell: &Entity<Shell>, cx: &VisualTestContext) -> Option<u16> {
-    cx.read(|cx| {
-        let phone = shell.read(cx).phone.read(cx);
-        phone.listener.as_ref().map(|listener| listener.port())
-    })
+    cx.read(|cx| shell.read(cx).phone.read(cx).status.port)
 }
 
 fn ready(shell: &Entity<Shell>, cx: &VisualTestContext) -> bool {
-    cx.read(|cx| matches!(&shell.read(cx).phone.read(cx).link, Link::Ready(a) if a == ADDRESS))
+    cx.read(
+        |cx| matches!(&shell.read(cx).phone.read(cx).status.link, Link::Ready(a) if a == ADDRESS),
+    )
 }
 
 fn problem(shell: &Entity<Shell>, cx: &VisualTestContext) -> Option<Problem> {
-    cx.read(|cx| match shell.read(cx).phone.read(cx).link {
+    cx.read(|cx| match shell.read(cx).phone.read(cx).status.link {
         Link::Problem(problem) => Some(problem),
         _ => None,
     })
@@ -119,8 +139,10 @@ fn problem(shell: &Entity<Shell>, cx: &VisualTestContext) -> Option<Problem> {
 /// The code on screen, if the listener still takes it.
 fn live_code(shell: &Entity<Shell>, cx: &VisualTestContext) -> Option<String> {
     cx.read(|cx| {
-        let phone = shell.read(cx).phone.read(cx);
-        phone.listener.as_ref()?.code().map(|offer| offer.code)
+        let Control::Here(phone) = &shell.read(cx).phone.read(cx).control else {
+            return None;
+        };
+        phone.listener()?.code().map(|offer| offer.code)
     })
 }
 
@@ -191,9 +213,9 @@ fn a_phone_is_paired_and_removed_from_the_page(cx: &mut TestAppContext) {
 
     click(cx, "pair-phone");
     assert!(cx.debug_bounds("pair-qr").is_some());
-    let (code, scanned) = cx.read(|cx| match &shell.read(cx).phone.read(cx).pairing {
-        Pairing::Code { code, squares, .. } => (code.clone(), decode(squares)),
-        _ => panic!("no code on screen"),
+    let (code, scanned) = cx.read(|cx| {
+        let (code, squares) = shell.read(cx).phone.read(cx).squares.as_ref().unwrap();
+        (code.clone(), decode(squares))
     });
     assert_eq!(scanned, format!("https://{ADDRESS}/pair#code={code}"));
 
@@ -201,9 +223,9 @@ fn a_phone_is_paired_and_removed_from_the_page(cx: &mut TestAppContext) {
     let pair = json!({"op": "pair", "protocol": 1, "code": code, "name": "Test phone"});
     let paired = phone.ask(pair);
     assert_eq!(paired["result"]["kind"], "paired", "{paired}");
-    cx.run_until_parked();
+    settle(cx);
     cx.read(|cx| {
-        let pairing = &shell.read(cx).phone.read(cx).pairing;
+        let pairing = &shell.read(cx).phone.read(cx).status.pairing;
         assert!(matches!(pairing, Pairing::Paired(name) if name == "Test phone"));
     });
     assert!(cx.debug_bounds("pair-qr").is_none());
@@ -245,18 +267,13 @@ fn a_code_does_not_outlive_the_part_that_shows_it(cx: &mut TestAppContext) {
 
     click(cx, "pair-phone");
     cx.read(|cx| {
-        let phone = shell.read(cx).phone.read(cx);
-        phone
-            .listener
-            .as_ref()
-            .unwrap()
-            .advance(Duration::from_secs(301));
+        let Control::Here(phone) = &shell.read(cx).phone.read(cx).control else {
+            panic!("phone access isn't here");
+        };
+        phone.listener().unwrap().advance(Duration::from_secs(301));
     });
-    cx.executor().advance_clock(Duration::from_secs(1));
-    cx.run_until_parked();
-    cx.read(|cx| {
-        let phone = shell.read(cx).phone.read(cx);
-        assert!(matches!(phone.pairing, Pairing::Ended));
+    settle_until(cx, |cx| {
+        cx.read(|cx| matches!(shell.read(cx).phone.read(cx).status.pairing, Pairing::Ended))
     });
     assert!(cx.debug_bounds("pair-qr").is_none());
 }
@@ -330,9 +347,7 @@ fn it_connects_by_itself_once_tailscale_runs(cx: &mut TestAppContext) {
     let (shell, cx) = computer.open(cx);
     assert_eq!(problem(&shell, cx), Some(Problem::NotRunning));
     computer.status("Running", &json!({"https": null}));
-    cx.executor().advance_clock(Duration::from_secs(30));
-    cx.run_until_parked();
-    assert!(ready(&shell, cx));
+    settle_until(cx, |cx| ready(&shell, cx));
     let port = port(&shell, cx).unwrap();
     assert_eq!(computer.served(), Some(format!("http://127.0.0.1:{port}")));
     // The page was never opened, and a phone gets in.
@@ -397,7 +412,7 @@ fn a_handler_that_could_not_be_removed_goes_at_the_next_start(cx: &mut TestAppCo
     click(view, "phone-switch");
     // Phones are cut off whatever Tailscale does, and the page says what is left.
     assert!(TcpStream::connect(("127.0.0.1", port_before)).is_err());
-    view.read(|cx| assert!(first.read(cx).phone.read(cx).notice.is_some()));
+    view.read(|cx| assert!(first.read(cx).phone.read(cx).status.notice.is_some()));
     assert!(computer.served().is_some());
     view.update(|_, cx| first.update(cx, |shell, cx| shell.shutdown(cx)));
 
@@ -418,7 +433,7 @@ fn a_listener_that_cannot_start_does_not_stop_the_app(cx: &mut TestAppContext) {
     show_page(cx);
     cx.read(|cx| {
         let phone = shell.read(cx).phone.read(cx);
-        assert!(matches!(phone.link, Link::Broken(_)));
+        assert!(matches!(phone.status.link, Link::Broken(_)));
     });
     fs::remove_file(computer.file("phone")).unwrap();
     click(cx, "phone-retry");

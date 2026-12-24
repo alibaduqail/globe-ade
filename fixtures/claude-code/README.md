@@ -44,6 +44,8 @@ One JSON object per line:
 | `resume-1.jsonl`, `resume-2.jsonl` | Two processes. The second starts with `--resume <session id>` and remembers the first. |
 | `resume-missing.jsonl` | A process started with `--resume` and a session id that does not exist. |
 | `models.jsonl` | The host asks which models the account can use, switches to one and asks what it would run at. It sends no prompt, so no session starts. Recorded on 2026-12-22 from version 2.1.356. |
+| `session-rule-1.jsonl`, `session-rule-2.jsonl` | The host allows a command for the session with what the CLI suggests. The same command is not asked again, and a different one is. A redirect is asked again. The resumed process asks for the first command again. Recorded on 2026-12-24 from version 2.1.358. |
+| `session-edits-1.jsonl`, `session-edits-2.jsonl` | The host allows a `Write` for the session. The next `Write` and an `rm` are not asked. The resumed process asks for a `Write` again. Recorded on 2026-12-24 from version 2.1.358. |
 
 ## How the CLI was started
 
@@ -84,7 +86,7 @@ claude --print --model haiku --safe-mode --strict-mcp-config \
 | `rate_limit_event` | | The account's rate-limit state. |
 | `result` | `success`, `error_during_execution` | The end of a turn. |
 
-- `init` is emitted at the start of every turn, not once per process. The 19 turns that started have 19 `init` lines.
+- `init` is emitted at the start of every turn, not once per process. The 29 turns that started have 29 `init` lines.
 - `uuid` and `session_id` are on most lines but not all. Lines the host writes have neither, and neither do `control_request`, `control_response` and `control_cancel_request`. A control line is tied to its exchange by `request_id`.
 - No line carries a sequence number. `result_index` numbers results within one process and says nothing about the lines between them. globe must number events itself as it reads them.
 
@@ -95,7 +97,7 @@ claude --print --model haiku --safe-mode --strict-mcp-config \
 - A tool call's input streams as fragments of JSON text in `input_json_delta.partial_json`. A fragment can split a string anywhere, including in the middle of a file path.
 - One model message with several blocks produces several `assistant` lines with the same `message.id`, one per block.
 - In every case here, the `assistant` line for a block arrives just before that block's `content_block_stop`.
-- Joining a block's deltas reproduces its `assistant` snapshot. This held for all 26 blocks in these files. The one thinking block has empty visible thinking, so joining real thinking text is not tested.
+- Joining a block's deltas reproduces its `assistant` snapshot. This held for all 54 blocks in these files. The one thinking block has empty visible thinking, so joining real thinking text is not tested.
 - Pace in `text.jsonl`: 24 chunks in 0.47 seconds, about 51 chunks per second and 13.5 characters per chunk.
 
 ### Tools
@@ -108,7 +110,7 @@ claude --print --model haiku --safe-mode --strict-mcp-config \
 
 ### Requests to the host
 
-- The request is a `control_request` with `request.subtype: "can_use_tool"`. All four requests here have `tool_name`, `display_name`, `input` and `tool_use_id`. The `Bash` requests also have `description` and `permission_suggestions`, and two of the three have `blocked_path`. Treat every field beyond the first four as optional.
+- The request is a `control_request` with `request.subtype: "can_use_tool"`. All 11 requests here have `tool_name`, `display_name`, `input` and `tool_use_id`. All but the question also have `description` and `permission_suggestions`, and the four for a command that redirects output have `blocked_path`. Treat every field beyond the first four as optional.
 - The request arrives around the end of the tool call's block. The model's message then finishes at once: `message_delta` and `message_stop` follow within 2 milliseconds, before the host has answered.
 - While the host decides, the CLI emits nothing. In `permission-allow.jsonl` there is a silent gap of 1.5 seconds between the request and the answer.
 - `--permission-mode` decides what is asked. `init` reports the mode as `permissionMode`: `auto` and `bypassPermissions` by the same name, and `default` when the flag is `manual` or absent. `claude --help` lists `manual` and not `default`.
@@ -119,6 +121,16 @@ claude --print --model haiku --safe-mode --strict-mcp-config \
 - To deny, the inner response is `{"behavior": "deny", "message": "<reason>"}`. The agent receives a `tool_result` with `is_error: true` and the reason as its content. The turn still ends in `result` with `subtype: "success"`, and the denial is listed in `permission_denials`.
 - The tool result's `tool_result_meta` records the decision: `accept` after an allow, `reject` after a deny.
 - A question to the user uses the same request, with `tool_name: "AskUserQuestion"`, `requires_user_interaction: true`, and the questions and their options in `input`. The host answers with `allow` and an `updatedInput` that repeats the input and adds `answers`, a map from each question's text to the chosen option's label.
+
+### Allowing for the session
+
+- A request may carry `permission_suggestions`. To accept them, the host adds `updatedPermissions` to the allow answer, a list of the same objects.
+- Three kinds were seen. `addRules` has `rules`, each a `toolName` and a `ruleContent`, and a `behavior`. `addDirectories` has `directories`. `setMode` has a `mode`, here `acceptEdits`.
+- Each has a `destination`. The CLI suggests `localSettings` for a `Bash` rule, which writes a file into the project. The host sends `session` instead. With `session`, neither scenario left a `.claude` folder in the project.
+- The rule for `python3 -c "print(6 * 7)"` stopped the next request for that command and not one for `print(6 * 8)`.
+- `date > first.txt` came with `blocked_path`, a rule for the command and `addDirectories`. All of it was sent and the same command was asked again. The rule allows the command and nothing offered allows writing the file.
+- `setMode` `acceptEdits` changes the session's mode. The CLI says so in a `system` `status` line with `permissionMode`, and the next `init` reports `acceptEdits`. `rm second.txt` then ran unasked, although no `Write` was involved.
+- Neither a rule nor the mode outlived its process. `--resume` with `--permission-mode manual` asked again.
 
 ### Interrupt
 
@@ -167,7 +179,7 @@ Four things are separate and need separate state:
 - Failures after startup: an API error, a retry, a rate limit that blocks, a crash.
 - A request to the host that is never answered and never interrupted.
 - Several requests open at once, plan approval, and a late answer to a withdrawn request.
-- Changing the model or the permission mode in the middle of a session.
+- Changing the model in the middle of a session, or a mode other than `acceptEdits`.
 - A model with long visible thinking, or a reply longer than a few hundred characters.
 - Any model but `haiku`, and a session started with the user's normal settings.
 

@@ -404,6 +404,90 @@ def resume_second(session):
     session.wait_result()
 
 
+def allow_for_session(session, msg):
+    """Allows the call and everything the CLI suggests with it, for this session only."""
+    request = msg["request"]
+    suggested = request.get("permission_suggestions")
+    if not suggested:
+        answer(session, msg, {"behavior": "deny", "message": "Not the expected request."})
+        raise Failed("the request came with no suggestion")
+    answer(
+        session,
+        msg,
+        {
+            "behavior": "allow",
+            "updatedInput": request["input"],
+            "updatedPermissions": [{**rule, "destination": "session"} for rule in suggested],
+        },
+    )
+
+
+def run_unasked(session, text):
+    """The turn must end without asking the host."""
+    session.say(text)
+    msg = session.wait(
+        lambda m: is_permission_request(m) or m.get("type") == "result", "the turn's result"
+    )
+    if is_permission_request(msg):
+        answer(session, msg, {"behavior": "deny", "message": "Not the expected request."})
+        raise Failed("it asked again")
+
+
+def ask_and_deny(session, text, tools, must_mention):
+    session.say(text)
+    request = wait_permission(session, tools, must_mention)
+    answer(session, request, {"behavior": "deny", "message": "The user declined this change."})
+    session.wait_result()
+
+
+def run_exactly(command):
+    return f"Run exactly this with the Bash tool, then reply with only: done.\n\n{command}"
+
+
+def write_exactly(name):
+    return f"Use the Write tool to create {name} containing only the word hi. Then reply with only: done."
+
+
+def session_rule(session):
+    command = run_exactly('python3 -c "print(6 * 7)"')
+    session.say(command)
+    allow_for_session(session, wait_permission(session, ("Bash",), "6 * 7"))
+    session.wait_result()
+    run_unasked(session, command)
+    ask_and_deny(session, run_exactly('python3 -c "print(6 * 8)"'), ("Bash",), "6 * 8")
+    # What the CLI suggests for a redirect does not cover the file it writes, so it asks again.
+    redirect = run_exactly("date > first.txt")
+    session.say(redirect)
+    allow_for_session(session, wait_permission(session, ("Bash",), "first.txt"))
+    session.wait_result()
+    ask_and_deny(session, redirect, ("Bash",), "first.txt")
+    wrote_no_settings(session)
+
+
+def session_rule_resumed(session):
+    command = run_exactly('python3 -c "print(6 * 7)"')
+    ask_and_deny(session, command, ("Bash",), "6 * 7")
+
+
+def wrote_no_settings(session):
+    """A grant for the session must not reach the project's files."""
+    if os.path.exists(os.path.join(session.workdir, ".claude")):
+        raise Failed("it wrote settings into the project")
+
+
+def session_edits_resumed(session):
+    ask_and_deny(session, write_exactly("third.txt"), ("Write",), "third.txt")
+
+
+def session_edits(session):
+    session.say(write_exactly("first.txt"))
+    allow_for_session(session, wait_permission(session, ("Write",), "first.txt"))
+    session.wait_result()
+    run_unasked(session, write_exactly("second.txt"))
+    run_unasked(session, run_exactly("rm second.txt"))
+    wrote_no_settings(session)
+
+
 def models(session):
     for request_id, request in (
         ("models", {"subtype": "initialize"}),
@@ -437,6 +521,22 @@ SCENARIOS = {
         ("permission-bypass", permission_mode, (*ASK_HOST, "--permission-mode", "bypassPermissions")),
     ],
     "ask-question": [("ask-question", ask_question, ASK_HOST)],
+    "session-rule": [
+        ("session-rule-1", session_rule, (*ASK_HOST, "--permission-mode", "manual")),
+        (
+            "session-rule-2",
+            session_rule_resumed,
+            (*ASK_HOST, "--permission-mode", "manual", "--resume", "{session}"),
+        ),
+    ],
+    "session-edits": [
+        ("session-edits-1", session_edits, (*ASK_HOST, "--permission-mode", "manual")),
+        (
+            "session-edits-2",
+            session_edits_resumed,
+            (*ASK_HOST, "--permission-mode", "manual", "--resume", "{session}"),
+        ),
+    ],
     "interrupt": [("interrupt", interrupt, ())],
     "interrupt-then-continue": [("interrupt-then-continue", interrupt_then_continue, ())],
     "interrupt-tool": [("interrupt-tool", interrupt_tool, ())],

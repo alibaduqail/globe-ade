@@ -4,6 +4,7 @@ use crate::{
     history::{Listing, Record, millis},
     press::Press,
 };
+use globe_engine::engine::ThreadHandle;
 use gpui::{prelude::*, *};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -77,6 +78,31 @@ fn heading(section: Section, first: bool) -> Div {
         .child(title)
 }
 
+/// Scrolls the sidebar so that a row, which starts at `top`, shows from the next
+/// frame on.
+fn bring_into_view(
+    scroll: &ScrollHandle,
+    top: Pixels,
+    height: Pixels,
+    view: Bounds<Pixels>,
+    window: &mut Window,
+) {
+    let above = view.top() - top;
+    let below = view.bottom() - (top + height);
+    // A row taller than the view shows from its top.
+    let by = if above > px(0.) {
+        above
+    } else if below < px(0.) {
+        below.max(above)
+    } else {
+        return;
+    };
+    let mut offset = scroll.offset();
+    offset.y += by;
+    scroll.set_offset(offset);
+    window.request_animation_frame();
+}
+
 /// The heading of a section that starts folded.
 fn fold(
     section: Section,
@@ -123,23 +149,42 @@ impl Space {
                 // A group goes where its most urgent thread belongs.
                 Some(group) => {
                     let items = self.indices(group, cx);
-                    let place = items
-                        .iter()
-                        .map(|&i| Section::of(&self.threads[i].read(cx).summary()))
-                        .min();
+                    let of = |i: &usize| {
+                        let chat = self.threads[*i].read(cx);
+                        chat.with_summary(|chat| Section::of(&chat))
+                    };
+                    let place = items.iter().map(of).min();
                     (place.unwrap_or(Section::Threads), Row::Group(items))
                 }
                 None => {
-                    let chat = chat.summary();
-                    if chat.vacant {
+                    let place =
+                        chat.with_summary(|chat| (!chat.vacant).then(|| Section::of(&chat)));
+                    let Some(place) = place else {
                         continue;
-                    }
-                    (Section::of(&chat), Row::Thread(i))
+                    };
+                    (place, Row::Thread(i))
                 }
             };
             sections[place as usize].1.push(row);
         }
         sections
+    }
+
+    /// The threads of the sidebar from top to bottom, without the settled and
+    /// archived ones.
+    pub(super) fn listed(&self, cx: &App) -> Vec<usize> {
+        let mut listed = Vec::new();
+        for (section, rows) in self.sections(cx) {
+            if self.unfolded(section).is_none() {
+                for row in rows {
+                    match row {
+                        Row::Thread(i) => listed.push(i),
+                        Row::Group(items) => listed.extend(items),
+                    }
+                }
+            }
+        }
+        listed
     }
 
     /// Whether a section shows its rows, if it is one that folds.
@@ -213,11 +258,10 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<Chat> {
-        let archive = self.worker.as_ref().map(|w| w.archive.clone());
         // This runs for every saved thread. Listen here only to the chat itself.
         // What an open chat needs goes in `Shown`.
-        let chat =
-            cx.new(|_| Chat::with_default(record, archive, default.clone(), environment, graph));
+        let chat = cx
+            .new(|_| Chat::with_default(&self.engine, record, default.clone(), environment, graph));
         cx.subscribe(&chat, |shell, chat, _: &Focused, cx| {
             let space = &mut shell.spaces[shell.active];
             if space.page != Page::Chat || space.threads[space.selected] == chat {
@@ -267,9 +311,46 @@ impl Shell {
         chat
     }
 
+    /// Lists a thread that another client started, above the others and
+    /// without leaving what is on screen.
+    pub(super) fn show_created(
+        &mut self,
+        thread: &ThreadHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let record = thread.record();
+        let project = &record.project;
+        let Some(i) = self.spaces.iter().position(|s| s.project.root == *project) else {
+            return;
+        };
+        let space = &self.spaces[i];
+        if space
+            .threads
+            .iter()
+            .any(|chat| chat.read(cx).id() == record.id)
+        {
+            return;
+        }
+        // The engine has it already, so the chat takes it from there.
+        let chat = self.chat(
+            record,
+            &space.project.profile.model,
+            space.environment.clone(),
+            space.graph.clone(),
+            window,
+            cx,
+        );
+        self.spaces[i].threads.insert(0, chat);
+        self.spaces[i].selected += 1;
+        cx.notify();
+    }
+
     pub(super) fn load_threads(&self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(worker) = &self.worker else { return };
-        let reply = worker.archive.load(self.spaces[index].project.root.clone());
+        let Some(archive) = self.engine.archive() else {
+            return;
+        };
+        let reply = archive.load(self.spaces[index].project.root.clone());
         self.await_threads(index, reply, window, cx);
     }
 
@@ -344,6 +425,7 @@ impl Shell {
             })
             .collect();
         if records.is_empty() {
+            self.engine.loaded(&space.project.root);
             return;
         }
         // A space nobody has opened since this was recorded counts as used when
@@ -374,6 +456,7 @@ impl Shell {
                 self.chat(record, default, environment, graph, window, cx)
             })
             .collect::<Vec<_>>();
+        self.engine.loaded(&self.spaces[i].project.root);
         // The switcher shows what is going on in every space, but a thread read
         // from disk has no agent. The rest of a space only shows while it is
         // visible, unless its age brings it into the switcher.
@@ -386,7 +469,9 @@ impl Shell {
             && space.threads.len() == 1
             && space.threads[0].read(cx).untouched()
         {
-            space.threads = chats;
+            for placeholder in std::mem::replace(&mut space.threads, chats) {
+                placeholder.update(cx, |chat, _| chat.shutdown());
+            }
             space.selected = newest;
             space.restore_groups(cx);
             let active_chat = i == self.active && space.page == Page::Chat;
@@ -552,6 +637,9 @@ impl Shell {
     ) -> impl IntoElement + use<> {
         let shell = cx.entity();
         let total = rows.iter().fold(-ROW_GAP, |sum, row| sum + row.0 + ROW_GAP);
+        let space = &self.spaces[index];
+        let reveal = space.reveal.then_some(space.selected);
+        let scroll = space.list_scroll.clone();
         canvas(
             move |bounds, window, cx| {
                 let view = window.content_mask().bounds;
@@ -560,6 +648,10 @@ impl Shell {
                 for (height, row) in rows {
                     let origin = point(bounds.left(), top);
                     top += height + ROW_GAP;
+                    if reveal.is_some_and(|i| row.holds(i)) {
+                        shell.update(cx, |shell, _| shell.spaces[index].reveal = false);
+                        bring_into_view(&scroll, origin.y, height, view, window);
+                    }
                     if origin.y + height <= view.top() || origin.y >= view.bottom() {
                         continue;
                     }

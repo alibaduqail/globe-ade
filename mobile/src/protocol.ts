@@ -1,0 +1,315 @@
+// The messages of `docs/remote-protocol.md`. Everything the computer sends is
+// read by `parseHostMessage`. A check returns a copy with only the fields it
+// names, so unknown fields are dropped and types can't drift from the checks.
+
+export type Check<T> = (value: unknown) => T;
+export type Infer<C> = C extends Check<infer T> ? T : never;
+
+type Shape = Record<string, Check<unknown>>;
+type Simplify<T> = { [K in keyof T]: T[K] } & {};
+type Output<S extends Shape> = Simplify<
+  { [K in keyof S as undefined extends Infer<S[K]> ? never : K]: Infer<S[K]> } & {
+    [K in keyof S as undefined extends Infer<S[K]> ? K : never]?: Exclude<Infer<S[K]>, undefined>;
+  }
+>;
+
+/** Never says what the value was, which may be a key or a chat. */
+function fail(): never {
+  throw new Error('invalid message');
+}
+
+const string: Check<string> = (value) => (typeof value === 'string' ? value : fail());
+const boolean: Check<boolean> = (value) => (typeof value === 'boolean' ? value : fail());
+const count: Check<number> = (value) =>
+  Number.isSafeInteger(value) && (value as number) >= 0 ? (value as number) : fail();
+const anything: Check<unknown> = (value) => value;
+const record: Check<Record<string, unknown>> = (value) =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : fail();
+
+function oneOf<const T extends readonly string[]>(...values: T): Check<T[number]> {
+  return (value) => (values.includes(value as string) ? (value as T[number]) : fail());
+}
+
+function optional<T>(check: Check<T>): Check<T | undefined> {
+  return (value) => (value === undefined ? undefined : check(value));
+}
+
+function list<T>(check: Check<T>): Check<T[]> {
+  return (value) => (Array.isArray(value) ? value.map(check) : fail());
+}
+
+function object<S extends Shape>(shape: S): Check<Output<S>> {
+  return (value) => {
+    const source = record(value);
+    const out: Record<string, unknown> = {};
+    for (const [key, check] of Object.entries(shape)) {
+      const checked = check(source[key]);
+      if (checked !== undefined) out[key] = checked;
+    }
+    return out as Output<S>;
+  };
+}
+
+function both<A extends object, B extends object>(a: Check<A>, b: Check<B>): Check<A & B> {
+  return (value) => ({ ...a(value), ...b(value) });
+}
+
+/** The check that `value[tag]` selects. */
+function union<Tag extends string, C extends Record<string, Check<object>>>(
+  tag: Tag,
+  cases: C,
+): Check<{ [K in keyof C & string]: Simplify<Record<Tag, K> & Infer<C[K]>> }[keyof C & string]> {
+  return (value) => {
+    const name = string(record(value)[tag]);
+    const check = Object.hasOwn(cases, name) ? cases[name]! : fail();
+    return { ...check(value), [tag]: name } as never;
+  };
+}
+
+const nothing = object({});
+
+const cursor = object({ run: string, seq: count });
+const modelRef = object({ provider: string, id: optional(string), backend: optional(string) });
+const settings = object({
+  model: modelRef,
+  effort: optional(string),
+  permissions: oneOf('manual', 'auto', 'bypass'),
+});
+const threadState = oneOf(
+  'preparing',
+  'running',
+  'waiting',
+  'stopping',
+  'error',
+  'failed',
+  'stopped',
+  'done',
+  'draft',
+  'new',
+);
+const space = object({
+  id: string,
+  name: string,
+  symbol: string,
+  colors: list(string),
+  model: modelRef,
+});
+const thread = object({
+  id: string,
+  space: string,
+  title: string,
+  branch: optional(string),
+  state: threadState,
+  step: optional(string),
+  pinned: boolean,
+  settled: boolean,
+  archived: boolean,
+  unread: boolean,
+  needs_attention: boolean,
+  active_ms: count,
+});
+
+const written = object({ text: string, state: oneOf('streaming', 'done', 'aborted') });
+const finished = object({ output: string, shortened: boolean });
+const toolState = union('state', {
+  running: nothing,
+  done: finished,
+  failed: finished,
+  aborted: nothing,
+});
+const item = both(
+  object({ id: string }),
+  union('kind', {
+    text: written,
+    thinking: written,
+    tool: both(object({ name: string, input: string }), toolState),
+  }),
+);
+const turnHeader = both(
+  object({ id: string, prompt: optional(string), prompt_id: optional(string) }),
+  union('state', {
+    queued: nothing,
+    running: nothing,
+    stopping: nothing,
+    completed: nothing,
+    failed: object({ errors: list(string) }),
+    interrupted: nothing,
+    abandoned: nothing,
+  }),
+);
+const turn = both(turnHeader, object({ items: list(item) }));
+
+const changeCases = {
+  put_turn: object({ turn: turnHeader }),
+  put_item: object({ turn: string, item }),
+  append: object({ turn: string, item: string, text: string }),
+};
+const change = union('change', changeCases);
+/** A change kind from a newer computer is left out. */
+const changes: Check<Infer<typeof change>[]> = (value) =>
+  list(record)(value)
+    .filter((c) => typeof c.change !== 'string' || Object.hasOwn(changeCases, c.change))
+    .map(change);
+
+const question = object({
+  text: string,
+  header: optional(string),
+  options: list(object({ label: string, description: optional(string) })),
+  multi_select: boolean,
+});
+const request = both(
+  object({ id: string, deny_text: oneOf('sent', 'queued') }),
+  union('kind', {
+    permission: object({ tool: string, input: anything, description: optional(string) }),
+    question: object({ questions: list(question) }),
+  }),
+);
+const status = object({
+  state: threadState,
+  step: optional(string),
+  error: optional(string),
+  queue: object({
+    paused: boolean,
+    prompts: list(object({ id: optional(string), text: string })),
+  }),
+  requests: list(request),
+  settings,
+  running_permissions: optional(oneOf('manual', 'auto', 'bypass')),
+  unread: boolean,
+});
+
+const modelGroup = object({
+  name: string,
+  state: oneOf('loading', 'ready', 'failed'),
+  reason: optional(string),
+  models: list(
+    object({
+      model: modelRef,
+      name: string,
+      efforts: list(string),
+      effort_if_unset: optional(string),
+      older: boolean,
+    }),
+  ),
+});
+
+const hostError = object({
+  code: string,
+  message: string,
+  update: optional(oneOf('app', 'computer')),
+});
+
+const plainCases = {
+  done: nothing,
+  paired: object({ device: string, key: string }),
+  earlier_turns: object({ turns: list(turn), earlier: boolean }),
+  models: object({ groups: list(modelGroup) }),
+  thread_started: object({ thread: string }),
+  started: nothing,
+  queued: nothing,
+};
+const result = union('kind', {
+  ...plainCases,
+  // The first reply to a change, which is never itself an outcome.
+  outcome: object({ result: optional(union('kind', plainCases)), error: optional(hostError) }),
+});
+
+const answered = object({ id: string, result });
+const refused = object({ id: string, error: hostError });
+const reply: Check<
+  | (Infer<typeof answered> & { error?: undefined })
+  | (Infer<typeof refused> & { result?: undefined })
+> = (value) => ('result' in record(value) ? answered(value) : refused(value));
+
+const hostCases = {
+  hello: object({
+    protocol: object({ min: count, max: count }),
+    host: object({ id: string, name: string }),
+    globe: string,
+    features: list(string),
+  }),
+  reply,
+  error: object({ error: hostError }),
+  list: object({ watch: string, spaces: list(space), threads: list(thread) }),
+  put_space: object({ watch: string, space }),
+  remove_space: object({ watch: string, space: string }),
+  put_thread: object({ watch: string, thread }),
+  remove_thread: object({ watch: string, thread: string }),
+  snapshot: object({ watch: string, cursor, turns: list(turn), earlier: boolean }),
+  changes: object({ watch: string, cursor, changes }),
+  status: object({ watch: string, status }),
+};
+const hostMessage = union('type', hostCases);
+
+export type HostMessage = Infer<typeof hostMessage>;
+export type Hello = Extract<HostMessage, { type: 'hello' }>;
+export type Result = Infer<typeof result>;
+export type HostError = Infer<typeof hostError>;
+export type Cursor = Infer<typeof cursor>;
+export type ModelRef = Infer<typeof modelRef>;
+export type Settings = Infer<typeof settings>;
+export type Permissions = Settings['permissions'];
+export type ThreadState = Infer<typeof threadState>;
+export type Space = Infer<typeof space>;
+export type Thread = Infer<typeof thread>;
+export type Item = Infer<typeof item>;
+export type TurnHeader = Infer<typeof turnHeader>;
+export type Turn = Infer<typeof turn>;
+export type Change = Infer<typeof change>;
+export type Status = Infer<typeof status>;
+export type OpenRequest = Infer<typeof request>;
+export type Question = Infer<typeof question>;
+export type ModelGroup = Infer<typeof modelGroup>;
+
+export type Answer =
+  | { kind: 'allow' }
+  | { kind: 'deny'; message?: string }
+  | { kind: 'choices'; choices: string[][] };
+
+/** What the phone sends, without the id that every message also has. */
+export type Op =
+  | { op: 'pair'; protocol: number; code: string; name: string }
+  | { op: 'sign_in'; protocol: number; device: string; key: string }
+  | { op: 'unpair' }
+  | { op: 'watch_threads' }
+  | { op: 'watch_thread'; thread: string; after?: Cursor }
+  | { op: 'unwatch'; watch: string }
+  | { op: 'load_earlier'; thread: string; before: string }
+  | { op: 'list_models' }
+  | { op: 'start_thread'; space: string; text: string; settings: Settings }
+  | { op: 'send_prompt'; thread: string; text: string; settings: Settings; seen: Settings }
+  | { op: 'answer'; thread: string; request: string; answer: Answer }
+  | { op: 'stop'; thread: string; turn: string }
+  | { op: 'mark_read'; thread: string }
+  | { op: 'outcome'; of: string }
+  | { op: 'ping' };
+
+/** The protocol versions this app speaks. */
+export const PROTOCOL = { min: 1, max: 1 };
+
+export const LIMITS = {
+  messageBytes: 1024 * 1024,
+  /** A prompt, or the text that goes with a denial. */
+  textBytes: 200 * 1024,
+  deviceNameChars: 64,
+};
+
+export function byteLength(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
+
+/**
+ * One message from the computer. `unknown` is a kind of message from a newer
+ * computer, to be ignored. `null` is data that breaks the protocol.
+ */
+export function parseHostMessage(data: unknown): HostMessage | 'unknown' | null {
+  try {
+    const value = record(JSON.parse(string(data)));
+    if (typeof value.type === 'string' && !Object.hasOwn(hostCases, value.type)) return 'unknown';
+    return hostMessage(value);
+  } catch {
+    return null;
+  }
+}

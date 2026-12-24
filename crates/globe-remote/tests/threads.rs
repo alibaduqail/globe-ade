@@ -1,0 +1,580 @@
+//! What a signed-in phone watches and does, against the real engine.
+
+#![allow(clippy::disallowed_methods, clippy::unwrap_used)]
+
+mod common;
+
+use common::{
+    ALLOW, Computer, DENY, INTERRUPT, Phone, QUESTION, TEXT, Watched, finish, git, prompt, replay,
+    settings,
+};
+use globe_engine::history::Record;
+use serde_json::{Value, json};
+use std::time::Duration;
+
+/// A paired phone that watches a new thread of this computer.
+fn watching(computer: &Computer) -> (Phone, String, Watched) {
+    let (mut phone, _) = computer.pair();
+    let thread = computer.thread().id().to_owned();
+    let watched = phone.watch_thread(&thread, None);
+    (phone, thread, watched)
+}
+
+fn answer(thread: &str, request: &Value, answer: Value) -> Value {
+    json!({"thread": thread, "request": request["id"], "answer": answer})
+}
+
+#[test]
+fn a_prompt_runs_and_its_reply_reaches_the_phone() {
+    let computer = Computer::new(&replay(TEXT, &[]));
+    let (mut phone, thread, mut watched) = watching(&computer);
+    assert_eq!(watched.kinds, ["snapshot", "status"]);
+    assert!(watched.turns.is_empty());
+    let text = "In two sentences, say what a git worktree is.";
+    let id = phone.send("send_prompt", prompt(&thread, text));
+    assert_eq!(phone.reply(&id)["result"]["kind"], "started");
+    watched.until(&mut phone, |w| w.finished(1) && w.status["state"] == "done");
+    let turn = &watched.turns[0];
+    assert_eq!(turn["id"], "1");
+    assert_eq!(turn["prompt"], text);
+    assert_eq!(turn["prompt_id"], id.as_str());
+    assert_eq!(turn["state"], "completed");
+    assert!(watched.text().starts_with("A git worktree is a feature"));
+
+    // What the watch built up is what a new one is told.
+    let fresh = phone.watch_thread(&thread, None);
+    assert_eq!(fresh.turns, watched.turns);
+}
+
+#[test]
+fn the_list_follows_the_threads() {
+    let computer = Computer::new(&replay(ALLOW, &[]));
+    let (mut phone, _) = computer.pair();
+    let watch = phone.send("watch_threads", Value::Null);
+    phone.reply(&watch);
+    let list = phone.next();
+    assert_eq!(list["type"], "list", "{list}");
+    assert_eq!(list["threads"], json!([]));
+    let space = &list["spaces"][0];
+    assert_eq!(space["id"], computer.space().as_str());
+    assert_eq!(space["name"], "paper-planes");
+    assert_eq!(space["colors"], json!(["#ffaf8c", "#bba6ff"]));
+    // The phone never learns where anything is on the computer.
+    let folder = computer.project().display().to_string();
+    assert!(!list.to_string().contains(&folder), "{list}");
+
+    let text = "Create a file named hello.txt";
+    let fields = json!({"space": space["id"], "text": text, "settings": settings()});
+    let started = phone.result("start_thread", fields);
+    assert_eq!(started["kind"], "thread_started");
+    let thread = started["thread"].as_str().unwrap().to_owned();
+    let entry = |phone: &mut Phone, done: &dyn Fn(&Value) -> bool| {
+        phone.find(|m| m["type"] == "put_thread" && m["watch"] == watch.as_str() && done(m))["thread"]
+            .clone()
+    };
+    let waiting = entry(&mut phone, &|m| m["thread"]["state"] == "waiting");
+    assert_eq!(waiting["id"], thread.as_str());
+    assert_eq!(waiting["title"], text);
+    assert_eq!(waiting["needs_attention"], true);
+
+    let mut watched = phone.watch_thread(&thread, None);
+    let request = watched.request(&mut phone);
+    phone.result(
+        "answer",
+        answer(&thread, &request, json!({"kind": "allow"})),
+    );
+    let done = entry(&mut phone, &|m| m["thread"]["state"] == "done");
+    assert_eq!(done["unread"], true);
+    assert_eq!(done["needs_attention"], false);
+    phone.result("mark_read", json!({"thread": thread}));
+    entry(&mut phone, &|m| m["thread"]["unread"] == false);
+}
+
+#[test]
+fn a_permission_shows_its_exact_input_and_only_the_first_answer_counts() {
+    let computer = Computer::new(&replay(ALLOW, &[]));
+    let (mut phone, keys) = computer.pair();
+    let mut second = computer.sign_in(&keys);
+    let thread = computer.thread().id().to_owned();
+    let mut watched = phone.watch_thread(&thread, None);
+    let mut other = second.watch_thread(&thread, None);
+    phone.result("send_prompt", prompt(&thread, "Create a file"));
+    let request = watched.request(&mut phone);
+    assert_eq!(request["kind"], "permission");
+    assert_eq!(request["tool"], "Bash");
+    assert_eq!(request["deny_text"], "sent");
+    let command = request["input"]["command"].as_str().unwrap();
+    assert!(
+        command.starts_with("printf 'hi' > /private/tmp/"),
+        "{command}"
+    );
+    assert!(command.ends_with("hello.txt"), "{command}");
+    assert_eq!(other.request(&mut second)["id"], request["id"]);
+
+    let allow = answer(&thread, &request, json!({"kind": "allow"}));
+    assert_eq!(phone.result("answer", allow.clone())["kind"], "done");
+    assert_eq!(second.refused("answer", allow), "request_closed");
+    watched.until(&mut phone, |w| w.finished(1));
+    other.until(&mut second, |w| w.finished(1));
+    assert_eq!(other.turns, watched.turns);
+    let tool = watched.items().find(|item| item["kind"] == "tool").unwrap();
+    assert_eq!(tool["name"], "Bash");
+    assert_eq!(tool["state"], "done");
+    assert_eq!(tool["input"], command);
+    assert!(computer.received().contains(r#""behavior":"allow""#));
+}
+
+/// A CLI that asks to run the tests and offers to stop asking about them.
+fn offering() -> String {
+    let init =
+        json!({"type": "system", "subtype": "init", "session_id": "s", "model": "m", "cwd": "/"});
+    let asks = json!({"type": "control_request", "request_id": "request-1", "request": {
+        "subtype": "can_use_tool", "tool_name": "Bash", "tool_use_id": "call",
+        "input": {"command": "cargo test"},
+        "permission_suggestions": [{"type": "addRules", "behavior": "allow",
+            "destination": "localSettings",
+            "rules": [{"toolName": "Bash", "ruleContent": "cargo test"}]}]}});
+    let result = json!({"type": "result", "subtype": "success", "is_error": false});
+    format!(
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> received
+  case "$line" in
+    *'"type":"user"'*) printf '%s\n' '{init}' '{asks}' ;;
+    *control_response*) printf '%s\n' '{result}' ;;
+  esac
+done
+"#
+    )
+}
+
+/// Only the computer can allow something for a session.
+#[test]
+fn a_phones_allow_is_for_one_request_even_when_more_is_on_offer() {
+    let computer = Computer::new(&offering());
+    let (mut phone, thread, mut watched) = watching(&computer);
+    phone.result("send_prompt", prompt(&thread, "Run the tests"));
+    let request = watched.request(&mut phone);
+    assert!(request.get("grants").is_none(), "{request}");
+    let more = answer(&thread, &request, json!({"kind": "allow_for_session"}));
+    assert_eq!(phone.refused("answer", more), "invalid_message");
+    // Whatever else an allow carries is ignored.
+    let allow = json!({"kind": "allow", "for_session": true, "destination": "session"});
+    phone.result("answer", answer(&thread, &request, allow));
+    watched.until(&mut phone, |w| w.finished(1));
+    let received = computer.received();
+    assert!(received.contains(r#""behavior":"allow""#), "{received}");
+    assert!(!received.contains("updatedPermissions"), "{received}");
+    assert!(watched.status.get("allowed_for_session").is_none());
+}
+
+#[test]
+fn a_denial_carries_its_words_to_claude() {
+    let computer = Computer::new(&replay(DENY, &[]));
+    let (mut phone, thread, mut watched) = watching(&computer);
+    phone.result("send_prompt", prompt(&thread, "Create a file"));
+    let request = watched.request(&mut phone);
+    let deny = json!({"kind": "deny", "message": "Name it goodbye.txt instead."});
+    phone.result("answer", answer(&thread, &request, deny));
+    watched.until(&mut phone, |w| w.finished(1));
+    let received = computer.received();
+    assert!(received.contains(r#""behavior":"deny""#), "{received}");
+    assert!(
+        received.contains("Name it goodbye.txt instead."),
+        "{received}"
+    );
+}
+
+#[test]
+fn a_question_is_answered_with_its_options() {
+    let computer = Computer::new(&replay(QUESTION, &[]));
+    let (mut phone, thread, mut watched) = watching(&computer);
+    phone.result("send_prompt", prompt(&thread, "Tabs or spaces?"));
+    let request = watched.request(&mut phone);
+    assert_eq!(request["kind"], "question");
+    let question = &request["questions"][0];
+    assert_eq!(question["text"], "Do you prefer tabs or spaces?");
+    assert_eq!(question["multi_select"], false);
+    let chosen = question["options"][0]["label"].as_str().unwrap().to_owned();
+    let choices = json!({"kind": "choices", "choices": [[chosen]]});
+    phone.result("answer", answer(&thread, &request, choices));
+    watched.until(&mut phone, |w| w.finished(1));
+    let received = computer.received();
+    assert!(received.contains(r#""behavior":"allow""#), "{received}");
+    assert!(received.contains(&format!(r#":"{chosen}""#)), "{received}");
+}
+
+#[test]
+fn stop_ends_one_turn_once() {
+    let computer = Computer::new(&replay(INTERRUPT, &[]));
+    let (mut phone, thread, mut watched) = watching(&computer);
+    phone.result("send_prompt", prompt(&thread, "Create a file"));
+    watched.request(&mut phone);
+    let stop = |turn: &str| json!({"thread": thread, "turn": turn});
+    assert_eq!(phone.refused("stop", stop("2")), "turn_ended");
+    assert_eq!(phone.refused("stop", stop("first")), "turn_ended");
+    let first = phone.send("stop", stop("1"));
+    let second = phone.send("stop", stop("1"));
+    assert_eq!(phone.reply(&first)["result"]["kind"], "done");
+    let second = phone.reply(&second);
+    assert!(
+        second["result"]["kind"] == "done" || second["error"]["code"] == "turn_ended",
+        "{second}"
+    );
+    watched.until(&mut phone, |w| {
+        w.finished(1) && w.status["state"] == "stopped"
+    });
+    assert_eq!(watched.turns[0]["state"], "interrupted");
+    assert_eq!(phone.refused("stop", stop("1")), "turn_ended");
+}
+
+#[test]
+fn one_prompt_id_reaches_the_agent_once_even_after_a_restart() {
+    let mut computer = Computer::new(&replay(TEXT, &[]));
+    let (mut phone, keys) = computer.pair();
+    let thread = computer.thread().id().to_owned();
+    let id = "11111111-1111-4111-8111-111111111111";
+    let fields = prompt(&thread, "What is a git worktree?");
+    phone.send_as(id, "send_prompt", fields.clone());
+    let first = phone.reply(id);
+    assert_eq!(first["result"]["kind"], "started");
+    phone.send_as(id, "send_prompt", fields.clone());
+    assert_eq!(phone.reply(id), first);
+    let outcome = phone.result("outcome", json!({"of": id}));
+    assert_eq!(
+        outcome,
+        json!({"kind": "outcome", "result": first["result"]})
+    );
+    assert_eq!(
+        phone.refused(
+            "outcome",
+            json!({"of": "22222222-2222-4222-8222-222222222222"})
+        ),
+        "outcome_unknown"
+    );
+    finish(&computer.engine.thread(&thread).unwrap());
+    let sent = computer.received();
+
+    computer.restart();
+    let mut phone = computer.sign_in(&keys);
+    phone.send_as(id, "send_prompt", fields);
+    assert!(phone.reply(id)["error"].is_null());
+    let watched = phone.watch_thread(&thread, None);
+    assert_eq!(watched.turns.len(), 1);
+    assert_eq!(computer.received(), sent);
+}
+
+/// The text recording, with `extra` more pieces of reply before its third one.
+fn long_reply(extra: usize) -> String {
+    let third = TEXT
+        .lines()
+        .find(|line| line.contains(" second ("))
+        .unwrap();
+    // The agent numbers its messages, and a number it has used before is skipped.
+    let pieces: String = (0..=extra)
+        .map(|i| third.replace("000000000009", &format!("1{i:011}")) + "\n")
+        .collect();
+    TEXT.replacen(&format!("{third}\n"), &pieces, 1)
+}
+
+#[test]
+fn a_phone_that_comes_back_catches_up() {
+    let computer = Computer::new(&replay(TEXT, &[(" second (", "go")]));
+    let (mut phone, keys) = computer.pair();
+    let thread = computer.thread();
+    let mut watched = phone.watch_thread(thread.id(), None);
+    phone.result(
+        "send_prompt",
+        prompt(thread.id(), "What is a git worktree?"),
+    );
+    watched.until(&mut phone, |w| w.text().contains("lets you"));
+    drop(phone);
+    // Losing the phone stops nothing.
+    computer.release("go");
+    finish(&thread);
+
+    // Close enough behind, it gets only what it missed.
+    let mut phone = computer.sign_in(&keys);
+    let id = phone.send(
+        "watch_thread",
+        json!({"thread": thread.id(), "after": watched.cursor}),
+    );
+    phone.reply(&id);
+    watched.id = id.clone();
+    let missed = phone.find(|m| m["watch"] == id.as_str());
+    assert_eq!(missed["type"], "changes", "{missed}");
+    watched.apply(&missed);
+    let fresh = phone.watch_thread(thread.id(), None);
+    assert_eq!(watched.turns, fresh.turns);
+}
+
+#[test]
+fn a_phone_that_comes_back_too_late_gets_the_thread_again() {
+    let computer = Computer::new(&replay(&long_reply(2500), &[(" second (", "go")]));
+    let (mut phone, keys) = computer.pair();
+    let thread = computer.thread();
+    let mut watched = phone.watch_thread(thread.id(), None);
+    phone.result(
+        "send_prompt",
+        prompt(thread.id(), "What is a git worktree?"),
+    );
+    watched.until(&mut phone, |w| w.text().contains("lets you"));
+    drop(phone);
+    computer.release("go");
+    finish(&thread);
+    let mut phone = computer.sign_in(&keys);
+    let back = phone.watch_thread(thread.id(), Some(&watched.cursor));
+    // 2500 events passed meanwhile, more than the host keeps.
+    assert_eq!(back.kinds[0], "snapshot");
+    assert!(back.text().starts_with("A git worktree is a feature"));
+    assert!(back.finished(1), "{:?}", back.turns);
+}
+
+#[test]
+fn a_bookmark_from_before_a_restart_gets_the_thread_again() {
+    let mut computer = Computer::new(&replay(TEXT, &[]));
+    let (mut phone, keys) = computer.pair();
+    let thread = computer.thread().id().to_owned();
+    let mut watched = phone.watch_thread(&thread, None);
+    phone.result("send_prompt", prompt(&thread, "What is a git worktree?"));
+    watched.until(&mut phone, |w| w.finished(1));
+    computer.restart();
+    let mut phone = computer.sign_in(&keys);
+    let back = phone.watch_thread(&thread, Some(&watched.cursor));
+    assert_eq!(back.kinds[0], "snapshot");
+    assert_eq!(back.turns, watched.turns);
+}
+
+/// Streams 20 MB of reply, which no socket takes without being read.
+fn flood() -> String {
+    let lines: Vec<&str> = TEXT.lines().collect();
+    let first = lines.iter().position(|l| l.contains("text_delta")).unwrap();
+    let step: Value = serde_json::from_str(lines[first]).unwrap();
+    let mut delta = step["msg"].clone();
+    delta["event"]["delta"]["text"] = "BIG".into();
+    let delta = delta.to_string();
+    let (start, end) = delta.split_once("BIG").unwrap();
+    let before = replay(&lines[..first].join("\n"), &[]);
+    let after = replay(&lines[first..].join("\n"), &[]);
+    let after = after.strip_prefix("#!/bin/sh\nset -eu\n").unwrap();
+    format!(
+        "{before}big=$(printf '%010000d' 0)\ni=0\nwhile [ $i -lt 2000 ]; do\n\
+         printf '%s%s%s\\n' '{start}' \"$big\" '{end}'\ni=$((i+1))\ndone\n{after}"
+    )
+}
+
+#[test]
+fn a_phone_that_stops_reading_holds_nothing_up_and_is_dropped() {
+    let computer = Computer::new(&flood());
+    let (mut slow, keys) = computer.pair();
+    let thread = computer.thread();
+    slow.watch_thread(thread.id(), None);
+    let mut other = computer.sign_in(&keys);
+    let ended = computer.listener().ended();
+    other.result("send_prompt", prompt(thread.id(), "Say a lot"));
+    // The agent finishes, though one phone reads nothing.
+    finish(&thread);
+    other.result("ping", Value::Null);
+    // Longer than the largest message may take, which ends both: one is still
+    // being written to, and the other has been silent.
+    computer
+        .listener()
+        .advance(Duration::from_secs(10 + 21 * 1024 / 32));
+    ended.recv_blocking().unwrap();
+    ended.recv_blocking().unwrap();
+    assert_eq!(computer.listener().connections(), 0);
+}
+
+#[test]
+fn a_phone_starts_a_thread_in_its_own_worktree_with_its_permissions() {
+    let text = TEXT.replace(
+        r#""permissionMode": "default""#,
+        r#""permissionMode": "auto""#,
+    );
+    let record =
+        "#!/bin/sh\nset -eu\npwd >> '@DIR@/ran-in'\nprintf '%s\\n' \"$*\" >> '@DIR@/args'\n";
+    let script = replay(&text, &[]).replacen("#!/bin/sh\nset -eu\n", record, 1);
+    let computer = Computer::new(&script);
+    git(&computer.project(), &["init", "-b", "main"]);
+    git(
+        &computer.project(),
+        &["commit", "--allow-empty", "-m", "Base"],
+    );
+    let (mut phone, _) = computer.pair();
+    let auto = json!({"model": {"provider": "claude"}, "permissions": "auto"});
+    let space = computer.space();
+    let fields = json!({"space": space, "text": "What is a git worktree?", "settings": auto});
+    let started = phone.result("start_thread", fields);
+    let thread = started["thread"].as_str().unwrap().to_owned();
+    let mut watched = phone.watch_thread(&thread, None);
+    watched.until(&mut phone, |w| w.finished(1));
+    assert_eq!(watched.status["settings"]["permissions"], "auto");
+    assert!(computer.written("args").contains("--permission-mode auto"));
+    let ran_in = computer.written("ran-in");
+    assert!(!ran_in.trim().is_empty());
+    assert_ne!(ran_in.trim(), computer.project().display().to_string());
+    let handle = computer.engine.thread(&thread).unwrap();
+    let branch = handle.read(|t| t.record().worktree().map(|tree| tree.branch.clone()));
+    assert!(branch.is_some_and(|branch| branch != "main"));
+
+    // The phone last saw other permissions than the thread has now.
+    let stale = prompt(&thread, "And a submodule?");
+    assert_eq!(phone.refused("send_prompt", stale), "settings_changed");
+}
+
+#[test]
+fn a_long_thread_comes_in_pages() {
+    let computer = Computer::new(&replay(TEXT, &[]));
+    let mut record = Record::new(computer.project());
+    for i in 1..=45 {
+        record
+            .session
+            .import_exchange(format!("Question {i}"), format!("Answer {i}"));
+    }
+    let thread = computer.engine.adopt(record, Default::default());
+    let (mut phone, _) = computer.pair();
+    let watched = phone.watch_thread(thread.id(), None);
+    assert_eq!(ids(&watched.turns), ("26".into(), "45".into()));
+    assert!(watched.earlier);
+    let mut earlier = |before: &str| {
+        let fields = json!({"thread": thread.id(), "before": before});
+        phone.result("load_earlier", fields)
+    };
+    let second = earlier("26");
+    assert_eq!(second["kind"], "earlier_turns");
+    assert_eq!(second["earlier"], true);
+    let turns = second["turns"].as_array().unwrap();
+    assert_eq!(ids(turns), ("6".into(), "25".into()));
+    assert_eq!(turns[0]["prompt"], "Question 6");
+    let first = earlier("6");
+    assert_eq!(first["earlier"], false);
+    assert_eq!(
+        ids(first["turns"].as_array().unwrap()),
+        ("1".into(), "5".into())
+    );
+    let fields = json!({"thread": thread.id(), "before": "99"});
+    assert_eq!(phone.refused("load_earlier", fields), "not_found");
+    let fields = json!({"thread": "no-such-thread"});
+    assert_eq!(phone.refused("watch_thread", fields), "not_found");
+}
+
+#[test]
+fn a_page_ends_at_its_size_but_always_has_a_turn() {
+    let computer = Computer::new(&replay(TEXT, &[]));
+    let mut record = Record::new(computer.project());
+    // Two of the small ones fit in a page of 512 KiB. The last is over it alone.
+    for (i, kib) in [200, 200, 200, 200, 600].into_iter().enumerate() {
+        let question = format!("Question {}", i + 1);
+        record
+            .session
+            .import_exchange(question, "x".repeat(kib * 1024));
+    }
+    let thread = computer.engine.adopt(record, Default::default());
+    let (mut phone, _) = computer.pair();
+    let watched = phone.watch_thread(thread.id(), None);
+    assert_eq!(ids(&watched.turns), ("5".into(), "5".into()));
+    assert!(watched.earlier);
+    let mut earlier = |before: &str| {
+        let fields = json!({"thread": thread.id(), "before": before});
+        let page = phone.result("load_earlier", fields);
+        let turns = page["turns"].as_array().unwrap();
+        (ids(turns), page["earlier"] == true)
+    };
+    assert_eq!(earlier("5"), (("3".into(), "4".into()), true));
+    assert_eq!(earlier("3"), (("1".into(), "2".into()), false));
+}
+
+/// The first and last turn of a page.
+fn ids(turns: &[Value]) -> (String, String) {
+    let id = |turn: &Value| turn["id"].as_str().unwrap().to_owned();
+    (id(&turns[0]), id(&turns[turns.len() - 1]))
+}
+
+/// A fake `codex app-server` that asks a question and for a permission, takes
+/// the next prompt, and is stopped during it.
+fn codex() -> String {
+    r#"#!/bin/sh
+set -eu
+[ "$*" = 'app-server --listen stdio://' ]
+recv() { IFS= read -r msg; printf '%s\n' "$msg" >> received; }
+recv
+echo '{"id":0,"result":{"userAgent":"codex"}}'
+recv
+recv
+printf '{"id":1,"result":{"thread":{"id":"thread"},"model":"test-model","modelProvider":"openai","cwd":"%s","sandbox":{"type":"workspaceWrite"},"approvalPolicy":"on-request","approvalsReviewer":"user"}}\n' "$(pwd -P)"
+recv
+echo '{"id":2,"result":{"turn":{"id":"t","status":"inProgress"}}}'
+echo '{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"t","status":"inProgress"}}}'
+echo '{"id":9,"method":"item/tool/requestUserInput","params":{"threadId":"thread","turnId":"t","itemId":"q","questions":[{"id":"q1","question":"Color?","header":"Color","options":[{"label":"Blue","description":"Calm"},{"label":"Red","description":"Loud"}]}]}}'
+recv
+echo '{"method":"item/started","params":{"threadId":"thread","turnId":"t","item":{"type":"commandExecution","id":"cmd","command":"cargo test","cwd":"/tmp"}}}'
+echo '{"id":7,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread","turnId":"t","itemId":"cmd"}}'
+recv
+echo '{"method":"serverRequest/resolved","params":{"threadId":"thread","requestId":7}}'
+echo '{"method":"item/completed","params":{"threadId":"thread","turnId":"t","item":{"type":"commandExecution","id":"cmd","command":"cargo test","cwd":"/tmp","status":"declined","aggregatedOutput":""}}}'
+echo '{"method":"item/started","params":{"threadId":"thread","turnId":"t","item":{"type":"agentMessage","id":"a","text":""}}}'
+echo '{"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"t","itemId":"a","delta":"Understood."}}'
+echo '{"method":"item/completed","params":{"threadId":"thread","turnId":"t","item":{"type":"agentMessage","id":"a","text":"Understood."}}}'
+echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t","status":"completed"}}}'
+recv
+echo '{"id":3,"result":{"turn":{"id":"next","status":"inProgress"}}}'
+echo '{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"next","status":"inProgress"}}}'
+echo '{"method":"item/started","params":{"threadId":"thread","turnId":"next","item":{"type":"commandExecution","id":"slow","command":"sleep 60","cwd":"/tmp"}}}'
+recv
+echo '{"id":4,"result":{}}'
+echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"next","status":"interrupted"}}}'
+"#
+    .into()
+}
+
+#[test]
+fn a_phone_drives_codex() {
+    let computer = Computer::new(&codex());
+    let (mut phone, _) = computer.pair();
+    let settings = json!({
+        "model": {"provider": "codex", "id": "test-model"},
+        "permissions": "manual",
+    });
+    let space = computer.space();
+    let fields = json!({"space": space, "text": "Run the tests", "settings": settings});
+    let started = phone.result("start_thread", fields);
+    let thread = started["thread"].as_str().unwrap().to_owned();
+    let mut watched = phone.watch_thread(&thread, None);
+
+    let question = watched.request(&mut phone);
+    assert_eq!(question["kind"], "question");
+    assert_eq!(question["questions"][0]["options"][1]["label"], "Red");
+    let choices = json!({"kind": "choices", "choices": [["Blue"]]});
+    phone.result("answer", answer(&thread, &question, choices));
+
+    watched.until(&mut phone, |w| {
+        w.status["requests"][0]["kind"] == "permission"
+    });
+    let request = watched.status["requests"][0].clone();
+    assert_eq!(request["deny_text"], "queued");
+    assert_eq!(request["input"]["command"], "cargo test");
+    let deny = json!({"kind": "deny", "message": "Only the theme tests."});
+    phone.result("answer", answer(&thread, &request, deny));
+
+    // Codex takes no words with a no, so they run as the next prompt.
+    watched.until(&mut phone, |w| {
+        w.turns.len() == 2 && w.status["state"] == "running"
+    });
+    assert_eq!(watched.turns[1]["prompt"], "Only the theme tests.");
+    assert_eq!(watched.turns[0]["state"], "completed");
+    assert_eq!(watched.text(), "Understood.");
+    watched.until(&mut phone, |w| {
+        w.items().any(|item| item["input"] == "sleep 60")
+    });
+    phone.result("stop", json!({"thread": thread, "turn": "2"}));
+    watched.until(&mut phone, |w| w.finished(2));
+    assert_eq!(watched.turns[1]["state"], "interrupted");
+    // A call that never got its result says so, not that it still runs.
+    let cut = watched.items().find(|item| item["input"] == "sleep 60");
+    assert_eq!(cut.unwrap()["state"], "aborted");
+
+    let received = computer.received();
+    assert!(received.contains(r#""answers":["Blue"]"#), "{received}");
+    assert!(received.contains(r#""decision":"decline""#), "{received}");
+    assert!(received.contains("turn/interrupt"), "{received}");
+}

@@ -1,6 +1,6 @@
 # File explorer
 
-Click Files in a thread. Browse folders or search by path. Open a file, then choose Add to chat. The draft receives an editable relative path at the cursor. Nothing is sent automatically. File contents stay in the checkout.
+Click Files in a thread. Browse folders or search by path. Open a file, then choose Add to chat. The draft receives an editable relative path at the cursor. Nothing is sent automatically. File contents stay in the checkout. Escape closes a file's search, then the file, then the file list, and ends in the prompt.
 
 The list honors Git ignore rules, skips hidden entries, common build folders and symlinks, and stops at 20,000 files. Text previews show up to 128 KiB. Refresh after changing files outside Globe.
 

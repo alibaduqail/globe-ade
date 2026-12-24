@@ -80,13 +80,20 @@ fn separate_prompts_use_separate_checkouts_and_resume_in_place(cx: &mut TestAppC
     let mut paths = vec![];
     for text in ["first edit", "second edit"] {
         let (chat, w) = open(cx, Record::new(root.clone()), &worker);
-        chat.update(w, |chat, _| chat.executable = Some(mock.clone()));
+        chat.update(w, |chat, _| chat.thread.use_program(mock.clone()));
         w.simulate_input(text);
         click(w, "send");
-        wait(&chat, w, |chat| !chat.busy() && chat.agent.is_none());
+        wait(&chat, w, |chat| {
+            !chat.thread.busy() && chat.thread.agent().is_none()
+        });
         let path = chat.read_with(w, |chat, _| {
-            assert_eq!(chat.state().label(), "Done", "{:?}", chat.error);
-            assert!(chat.branch_name().unwrap().starts_with("globe/"));
+            assert_eq!(
+                chat.thread.state().label(),
+                "Done",
+                "{:?}",
+                chat.thread.error()
+            );
+            assert!(branch(chat).unwrap().starts_with("globe/"));
             chat.working_directory()
         });
         assert_ne!(path, root);
@@ -111,10 +118,10 @@ fn separate_prompts_use_separate_checkouts_and_resume_in_place(cx: &mut TestAppC
     );
     let worker = Worker::start(storage);
     let (chat, w) = open(cx, saved, &worker);
-    chat.update(w, |chat, _| chat.executable = Some(mock));
+    chat.update(w, |chat, _| chat.thread.use_program(mock));
     w.simulate_input("resumed edit");
     click(w, "send");
-    wait(&chat, w, |c| !c.busy() && c.agent.is_none());
+    wait(&chat, w, |c| !c.thread.busy() && c.thread.agent().is_none());
     assert!(
         fs::read_to_string(paths[0].join("module"))
             .unwrap()
@@ -129,9 +136,9 @@ fn separate_prompts_use_separate_checkouts_and_resume_in_place(cx: &mut TestAppC
     fs::rename(&paths[0], temp.path().join("moved")).unwrap();
     w.simulate_input("must not reach project");
     click(w, "send");
-    wait(&chat, w, |c| !c.busy());
+    wait(&chat, w, |c| !c.thread.busy());
     chat.read_with(w, |chat, cx| {
-        assert!(chat.error.is_some());
+        assert!(chat.thread.error().is_some());
         assert_eq!(
             chat.draft_field().unwrap().read(cx).value(),
             "must not reach project"
@@ -162,16 +169,16 @@ fn setup_selects_a_base_and_review_round_trips_to_the_draft(cx: &mut TestAppCont
     w.simulate_keystrokes("secondary-a");
     w.simulate_input("feature/small");
     click(w, "git-create");
-    wait(&chat, w, |chat| !chat.busy());
+    wait(&chat, w, |chat| !chat.thread.busy());
     chat.read_with(w, |chat, _| {
         assert_eq!(
-            chat.branch_name(),
+            branch(chat).as_deref(),
             Some("feature/small"),
             "{:?}",
-            chat.error
+            chat.thread.error()
         );
         assert_eq!(
-            chat.record.worktree().unwrap().base.as_deref(),
+            chat.thread.record().worktree().unwrap().base.as_deref(),
             Some("alternative")
         );
     });
@@ -202,7 +209,7 @@ fn invalid_branch_keeps_setup_open_and_the_original_draft_intact(cx: &mut TestAp
     w.run_until_parked();
     w.simulate_input("invalid branch");
     w.simulate_keystrokes("enter");
-    wait(&chat, w, |chat| !chat.busy());
+    wait(&chat, w, |chat| !chat.thread.busy());
     assert!(w.debug_bounds("git-setup-error").is_some());
     assert_eq!(
         git(&root, &["worktree", "list", "--porcelain"])
@@ -233,6 +240,7 @@ fn cancelling_a_queued_prompt_keeps_the_checkout_and_never_starts_the_agent(
     let mut worker = Worker::start(storage.clone());
     let (chat, w) = open(cx, Record::new(root.clone()), &worker);
     w.simulate_input("do not send");
+    let steps = chat.read_with(w, |c, _| c.thread.engine().hold_steps());
     w.update(|window, cx| {
         chat.update(cx, |chat, cx| {
             chat.submit_to(agent(temp.path()), window, cx);
@@ -240,11 +248,12 @@ fn cancelling_a_queued_prompt_keeps_the_checkout_and_never_starts_the_agent(
         });
     });
     assert!(w.debug_bounds("preparing").is_some());
-    wait(&chat, w, |chat| !chat.busy());
+    steps.close();
+    wait(&chat, w, |chat| !chat.thread.busy());
     assert!(w.debug_bounds("preparing").is_none());
     chat.read_with(w, |chat, cx| {
-        assert!(chat.agent.is_none());
-        assert!(chat.branch_name().is_some());
+        assert!(chat.thread.agent().is_none());
+        assert!(branch(chat).is_some());
         assert_eq!(chat.draft_field().unwrap().read(cx).value(), "do not send");
         assert_eq!(
             fs::read_to_string(chat.working_directory().join("module")).unwrap(),
@@ -307,11 +316,13 @@ fn provider_change_keeps_the_worktree_but_separates_histories(cx: &mut TestAppCo
         &replay.replace("set -eu", "set -eu\nprintf '%s\\n' \"$@\" > args"),
     );
     let (chat, w) = open(cx, Record::new(root.clone()), &worker);
-    chat.update(w, |chat, _| chat.executable = Some(claude.clone()));
+    chat.update(w, |chat, _| chat.thread.use_program(claude.clone()));
     w.simulate_input("first provider private context");
     use_model(w, "model-sonnet");
     click(w, "send");
-    wait(&chat, w, |chat| !chat.busy() && chat.agent.is_none());
+    wait(&chat, w, |chat| {
+        !chat.thread.busy() && chat.thread.agent().is_none()
+    });
     let cwd = chat.read_with(w, |chat, _| chat.working_directory());
     let args = fs::read_to_string(cwd.join("args")).unwrap();
     assert!(args.contains("--model\nsonnet\n"));
@@ -320,11 +331,13 @@ fn provider_change_keeps_the_worktree_but_separates_histories(cx: &mut TestAppCo
     use_model(w, "model-opus");
     w.simulate_input("second request");
     click(w, "send");
-    wait(&chat, w, |chat| !chat.busy() && chat.agent.is_none());
+    wait(&chat, w, |chat| {
+        !chat.thread.busy() && chat.thread.agent().is_none()
+    });
     let args = fs::read_to_string(cwd.join("args")).unwrap();
     assert!(args.contains("--model\nopus\n") && args.contains("--resume\n"));
     let program = codex(temp.path(), &cwd, "local-model");
-    chat.update(w, |chat, _| chat.executable = Some(program));
+    chat.update(w, |chat, _| chat.thread.use_program(program));
     w.simulate_input("use this draft");
     click(w, "choose-model");
     w.simulate_input("local-model");
@@ -338,13 +351,26 @@ fn provider_change_keeps_the_worktree_but_separates_histories(cx: &mut TestAppCo
         )
     });
     click(w, "send");
-    wait(&chat, w, |chat| !chat.busy() && chat.agent.is_none());
+    wait(&chat, w, |chat| {
+        !chat.thread.busy() && chat.thread.agent().is_none()
+    });
     chat.read_with(w, |chat, _| {
-        assert_eq!(chat.state().label(), "Done", "{:?}", chat.error);
+        assert_eq!(
+            chat.thread.state().label(),
+            "Done",
+            "{:?}",
+            chat.thread.error()
+        );
         assert_eq!(chat.working_directory(), cwd);
         assert_eq!(chat.turns().len(), 3);
-        assert_eq!(chat.record.sources[&0].model.provider, Provider::Claude);
-        assert_eq!(chat.record.sources[&2].model.provider, Provider::Codex);
+        assert_eq!(
+            chat.thread.record().sources[&0].model.provider,
+            Provider::Claude
+        );
+        assert_eq!(
+            chat.thread.record().sources[&2].model.provider,
+            Provider::Codex
+        );
     });
     let transmitted = fs::read_to_string(cwd.join("codex-input")).unwrap();
     let wire: Vec<Value> = transmitted
@@ -361,7 +387,7 @@ fn provider_change_keeps_the_worktree_but_separates_histories(cx: &mut TestAppCo
     assert_eq!(saved.model.as_ref().unwrap().provider, Provider::Codex);
     let worker = Worker::start(storage);
     let (chat, w) = open(cx, saved, &worker);
-    chat.update(w, |chat, _| chat.executable = Some(claude));
+    chat.update(w, |chat, _| chat.thread.use_program(claude));
     w.simulate_input("next request");
     use_model(w, "model-fable");
     click(w, "handoff");
@@ -372,7 +398,9 @@ fn provider_change_keeps_the_worktree_but_separates_histories(cx: &mut TestAppCo
         assert_eq!(chat.turns().len(), 3);
     });
     click(w, "send");
-    wait(&chat, w, |chat| !chat.busy() && chat.agent.is_none());
+    wait(&chat, w, |chat| {
+        !chat.thread.busy() && chat.thread.agent().is_none()
+    });
     let args = fs::read_to_string(cwd.join("args")).unwrap();
     assert!(!args.contains("--resume"), "{args}");
     assert!(args.contains("--model\nfable\n"));
@@ -397,7 +425,7 @@ fn terminal_opens_in_a_persistent_isolated_checkout(cx: &mut TestAppContext) {
     let (chat, w) = open(cx, Record::new(root.clone()), &worker);
     w.simulate_input("pending question");
     click(w, "terminal");
-    wait(&chat, w, |chat| !chat.busy());
+    wait(&chat, w, |chat| !chat.thread.busy());
     assert!(w.debug_bounds("terminal-pane").is_some());
     let cwd = chat.read_with(w, |chat, _| chat.working_directory());
     assert_ne!(cwd, root);
@@ -410,7 +438,7 @@ fn terminal_opens_in_a_persistent_isolated_checkout(cx: &mut TestAppContext) {
         )
     });
     click(w, "terminal");
-    wait(&chat, w, |chat| !chat.busy());
+    wait(&chat, w, |chat| !chat.thread.busy());
     click(w, "terminal-end");
     assert!(w.debug_bounds("tool-back").is_none());
     assert_eq!(chat.read_with(w, |chat, _| chat.working_directory()), cwd);
@@ -439,7 +467,7 @@ fn terminal_restart_rejects_a_switched_worktree(cx: &mut TestAppContext) {
     let worker = Worker::start(temp.path().join("support"));
     let (chat, w) = open(cx, Record::new(root), &worker);
     click(w, "terminal");
-    wait(&chat, w, |chat| !chat.busy());
+    wait(&chat, w, |chat| !chat.thread.busy());
     let cwd = chat.read_with(w, |chat, _| chat.working_directory());
     run_and_exit(w, "git branch --show-current > first");
     let branch = git(&cwd, &["branch", "--show-current"]);
@@ -450,7 +478,7 @@ fn terminal_restart_rejects_a_switched_worktree(cx: &mut TestAppContext) {
 
     git(&cwd, &["switch", "alternative"]);
     click(w, "terminal-restart");
-    wait(&chat, w, |chat| !chat.busy());
+    wait(&chat, w, |chat| !chat.thread.busy());
     if w.debug_bounds("terminal-pane").is_some() && w.debug_bounds("terminal-exited").is_none() {
         run_and_exit(w, "git branch --show-current > restarted");
         panic!(
@@ -458,14 +486,14 @@ fn terminal_restart_rejects_a_switched_worktree(cx: &mut TestAppContext) {
             fs::read_to_string(cwd.join("restarted")).unwrap().trim()
         );
     }
-    assert!(chat.read_with(w, |chat, _| chat.error.is_some()));
+    assert!(chat.read_with(w, |chat, _| chat.thread.error().is_some()));
 
     git(&cwd, &["switch", &branch]);
     click(w, "terminal");
-    wait(&chat, w, |chat| !chat.busy());
+    wait(&chat, w, |chat| !chat.thread.busy());
     run_and_exit(w, "true");
     click(w, "terminal-restart");
-    wait(&chat, w, |chat| !chat.busy());
+    wait(&chat, w, |chat| !chat.thread.busy());
     run_and_exit(w, "git branch --show-current > restored");
     assert_eq!(
         fs::read_to_string(cwd.join("restored")).unwrap().trim(),
@@ -546,11 +574,13 @@ fn imported_chat_resumes_in_a_verified_worktree_or_offers_an_editable_handoff(
         &replay.replace("set -eu", "set -eu\nprintf '%s\\n' \"$@\" > args"),
     );
     let (chat, w) = open(cx, record.clone(), &worker);
-    chat.update(w, |chat, _| chat.executable = Some(claude));
+    chat.update(w, |chat, _| chat.thread.use_program(claude));
     assert!(w.debug_bounds("fresh-session").is_some());
     w.simulate_input("Continue");
     click(w, "send");
-    wait(&chat, w, |chat| !chat.busy() && chat.agent.is_none());
+    wait(&chat, w, |chat| {
+        !chat.thread.busy() && chat.thread.agent().is_none()
+    });
     assert!(
         fs::read_to_string(linked.join("args"))
             .unwrap()
@@ -565,10 +595,10 @@ fn imported_chat_resumes_in_a_verified_worktree_or_offers_an_editable_handoff(
     click(w, "fresh-session");
     click(w, "handoff");
     other.read_with(w, |chat, cx| {
-        assert!(chat.record.resume(chat.choice()).is_none());
+        assert!(chat.thread.record().resume(&chat.thread.choice()).is_none());
         let draft = chat.draft_value(cx);
         assert!(draft.contains("Previous question") && draft.contains("Previous answer"));
-        assert!(!chat.busy());
+        assert!(!chat.thread.busy());
     });
 }
 
@@ -603,19 +633,19 @@ fn a_new_worktree_replaces_tools_opened_in_the_project_folder(cx: &mut TestAppCo
         },
     );
     let (chat, w) = open(cx, record, &worker);
-    chat.update(w, |c, _| c.executable = Some(agent(temp.path())));
+    chat.update(w, |c, _| c.thread.use_program(agent(temp.path())));
     click(w, "terminal");
-    wait(&chat, w, |c| !c.busy());
+    wait(&chat, w, |c| !c.thread.busy());
     click(w, "tool-back");
     click(w, "fresh-session");
     w.simulate_input("start over");
     click(w, "send");
-    wait(&chat, w, |c| !c.busy() && c.agent.is_none());
+    wait(&chat, w, |c| !c.thread.busy() && c.thread.agent().is_none());
     let checkout = chat.read_with(w, |c, _| c.working_directory());
     assert_ne!(checkout, root);
 
     click(w, "terminal");
-    wait(&chat, w, |c| !c.busy());
+    wait(&chat, w, |c| !c.thread.busy());
     w.simulate_input("touch opened-here");
     w.simulate_keystrokes("enter");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -642,7 +672,7 @@ fn terminal_is_a_login_shell_so_finder_launches_get_the_users_path(cx: &mut Test
     let worker = Worker::start(temp.path().join("support"));
     let (chat, w) = open(cx, Record::new(temp.path().into()), &worker);
     click(w, "terminal");
-    wait(&chat, w, |c| !c.busy());
+    wait(&chat, w, |c| !c.thread.busy());
     w.simulate_input("shopt login_shell > kind");
     w.simulate_keystrokes("enter");
     let file = temp.path().join("kind");
@@ -656,4 +686,9 @@ fn terminal_is_a_login_shell_so_finder_launches_get_the_users_path(cx: &mut Test
     let kind = fs::read_to_string(file).unwrap();
     assert_eq!(kind.split_whitespace().last(), Some("on"));
     chat.update(w, |c, _| c.shutdown());
+}
+
+fn branch(chat: &crate::chat::Chat) -> Option<String> {
+    let read = |t: &globe_engine::thread::Thread| t.branch_name().map(str::to_owned);
+    chat.thread.read(read)
 }

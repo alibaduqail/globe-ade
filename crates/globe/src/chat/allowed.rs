@@ -1,13 +1,14 @@
-//! What the user has let the agent do without asking until its process ends.
-//! It is kept with the running agent, so whatever ends that process forgets it,
-//! and none of it is saved.
+//! What the user has let the agent do without asking until its process ends,
+//! on screen. The engine keeps it with the running agent. This draws it and
+//! offers to give it.
 
 use super::{Chat, requests::Verdict, view::button};
 use crate::press::{Fixed, Press};
 use globe_core::{
     readable,
-    session::{Command, Decision, Event, Grant, RequestId},
+    session::{Grant, RequestId},
 };
+use globe_engine::thread::{Action, Thread};
 use gpui::{prelude::*, *};
 use gpui_component::tooltip::Tooltip;
 
@@ -40,27 +41,10 @@ fn lines(grants: &[Grant]) -> impl Iterator<Item = Div> {
 }
 
 impl Chat {
-    /// Notes what an answer that has reached the agent allows from now on.
-    pub(super) fn remember_grants(&mut self, event: &Event) {
-        let Event::Sent(Command::Answer {
-            decision: Decision::AllowForSession { grants, .. },
-            ..
-        }) = event
-        else {
-            return;
-        };
-        let Some(agent) = &mut self.agent else { return };
-        for grant in grants {
-            if !agent.allowed.contains(grant) {
-                agent.allowed.push(grant.clone());
-            }
-        }
-    }
-
     /// The part of a request's card that says what "Allow for session" would
     /// allow.
     pub(super) fn session_offer(&self, grants: &[Grant]) -> Div {
-        let provider = self.active_provider().name();
+        let provider = self.thread.read(Thread::active_provider).name();
         div()
             .debug_selector(|| "session-offer".into())
             .flex()
@@ -85,7 +69,7 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let provider = self.active_provider().name();
+        let provider = self.thread.read(Thread::active_provider).name();
         let key = super::answer_keys::scroll_key(request);
         let scroll = crate::readable::scroll_handle(key, window, cx);
         let unread = crate::readable::more_below(&scroll);
@@ -94,7 +78,7 @@ impl Chat {
         } else {
             format!(
                 "{provider} forgets this when it restarts, as when you settle or archive \
-                 the thread, change its model or effort, or quit Globe"
+                 the thread, change its model, effort or permissions, or quit Globe"
             )
         };
         button("allow-session", "Allow for session")
@@ -109,23 +93,24 @@ impl Chat {
     }
 
     /// Ends the agent, so that the next message starts one that asks again.
-    fn ask_again(&mut self, cx: &mut Context<Self>) {
-        if self.agent_active() {
-            return;
-        }
-        self.agent = None;
-        cx.notify();
+    fn ask_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // It refuses while a reply runs, which the dimmed button shows.
+        let _ = self.thread.desk(Action::AskAgain);
+        self.hear(window, cx);
     }
 
     /// A reminder that anything is allowed.
     pub(super) fn allowed_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
-        let grants = self.agent.as_ref()?.allowed.clone();
+        let (grants, asking) = self.thread.read(|thread| {
+            let asking = thread.request_id().is_some();
+            (thread.allowed().to_vec(), asking)
+        });
         // A request card needs the room more, so this waits until it is answered.
-        if grants.is_empty() || self.request_id().is_some() {
+        if grants.is_empty() || asking {
             return None;
         }
-        let provider = self.active_provider().name();
-        let working = self.agent_active();
+        let provider = self.thread.read(Thread::active_provider).name();
+        let working = self.thread.busy();
         let hint = if working {
             "Stop the reply or wait for it to end".to_owned()
         } else {
@@ -172,7 +157,7 @@ impl Chat {
                                     Tooltip::new(hint.clone()).build(window, cx)
                                 })
                                 .acts_on(Fixed)
-                                .on_click(cx.listener(|this, _, _, cx| this.ask_again(cx))),
+                                .on_click(cx.listener(|this, _, w, cx| this.ask_again(w, cx))),
                         ),
                 )
                 .child(crate::readable::with_more_below(

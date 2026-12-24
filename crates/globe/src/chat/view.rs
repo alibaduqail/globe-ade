@@ -1,9 +1,10 @@
 use super::{Chat, Page};
 use crate::{
     history::Source,
-    live::Update,
+    live::{Live, Update},
     press::{Fixed, Press},
 };
+use globe_engine::thread::Thread;
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, Textarea};
 
@@ -44,6 +45,7 @@ impl Chat {
             return bar
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
                     if event.keystroke.key == "escape" {
+                        cx.stop_propagation();
                         this.finish_rename(false, w, cx);
                     }
                 }))
@@ -64,14 +66,12 @@ impl Chat {
                         .on_click(cx.listener(|this, _, w, cx| this.finish_rename(true, w, cx))),
                 );
         }
-        let project = self
-            .record
-            .project
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        let title = self.record.title.clone();
+        let (project, title, pinned) = self.thread.read(|thread| {
+            let record = thread.record();
+            let folder = record.project.file_name().unwrap_or_default();
+            let project = folder.to_string_lossy().to_string();
+            (project, record.heading().into_owned(), record.pinned)
+        });
         bar.on_mouse_down(MouseButton::Left, |e, w, _| {
             if e.click_count == 2 {
                 w.zoom_window()
@@ -109,34 +109,41 @@ impl Chat {
             .w(px(0.))
             .h_full(),
         )
-        .when(self.open() && self.checkout.preparing.is_none(), |bar| {
-            let title = if self.pinned() { "Unpin" } else { "Pin" };
-            bar.child(
-                button("pin", title)
-                    .when(self.pinned(), |b| b.text_color(rgb(0xd5c0ff)))
-                    .acts_on(title)
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_pin(cx))),
-            )
-        })
+        .when(
+            self.thread.read(Thread::open) && self.thread.preparing().is_none(),
+            |bar| {
+                let title = if pinned { "Unpin" } else { "Pin" };
+                bar.child(
+                    button("pin", title)
+                        .when(pinned, |b| b.text_color(rgb(0xd5c0ff)))
+                        .acts_on(title)
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_pin(cx))),
+                )
+            },
+        )
         .child(
             button("rename", "Rename")
                 .acts_on(Fixed)
                 .on_click(cx.listener(|this, _, w, cx| {
-                    if this.checkout.preparing.is_none() {
+                    if this.thread.preparing().is_none() {
                         this.start_rename(w, cx);
                     }
                 })),
         )
-        .when(self.can_settle(), |s| {
-            let title = if self.settled() { "Reopen" } else { "Settle" };
+        .when(self.thread.read(Thread::can_settle), |s| {
+            let title = if self.thread.settled() {
+                "Reopen"
+            } else {
+                "Settle"
+            };
             s.child(
                 button("settle", title)
                     .acts_on(title)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_settled(cx))),
             )
         })
-        .when(!self.busy(), |s| {
-            let title = if self.archived() {
+        .when(!self.thread.busy(), |s| {
+            let title = if self.thread.archived() {
                 "Restore"
             } else {
                 "Archive"
@@ -163,7 +170,7 @@ impl Chat {
                     .text_color(rgb(0xb6abdf))
                     .text_size(px(13.))
                     .font_weight(FontWeight::MEDIUM)
-                    .child(self.choice().provider.name()),
+                    .child(self.thread.choice().provider.name()),
             )
             .child(
                 div()
@@ -174,9 +181,9 @@ impl Chat {
         let scratch = self.in_scratch(cx);
         heading
             .child(div().text_size(px(13.)).text_color(rgb(0xaaa7b7)).child(
-                if self.record.worktree().is_some() {
+                if self.thread.read(|thread| thread.record().worktree().is_some()) {
                     "The agent will work on this thread’s branch in its own folder."
-                } else if self.checkout.repository {
+                } else if self.thread.repository() {
                     "Sending or opening a tool creates an isolated branch from HEAD. Uncommitted edits stay here."
                 } else if scratch {
                     "This chat works in a scratch folder, not in one of your projects."
@@ -230,7 +237,7 @@ impl Render for Chat {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.forget_card();
         self.draft(window, cx);
-        match &self.checkout.page {
+        match &self.page {
             Page::Review(view) => return div().size_full().child(view.clone()),
             Page::Setup(form) => return self.setup_view(form, cx),
             Page::Loading(focus) => {
@@ -269,24 +276,37 @@ impl Render for Chat {
 }
 
 impl Chat {
+    /// Brings the end of the transcript into view. Only for what the user sends now: a queued
+    /// message shows above the composer, so queueing it or sending it later leaves them reading.
+    pub(super) fn show_end(&self, cx: &mut Context<Self>) {
+        if let Some(shown) = &self.shown {
+            shown.live.update(cx, Live::follow);
+        }
+    }
+
     fn conversation(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
         show_tools: bool,
     ) -> Div {
-        let empty = self.record.session.turns().is_empty();
+        let empty = self.unsent();
         if self.needs_sync && !empty {
             let live = self.live(window, cx);
+            let (model, session, sources) = self.thread.read(|thread| {
+                let record = thread.record();
+                let model = thread.active_choice().clone();
+                (model, record.session.clone(), record.sources.clone())
+            });
             let next = Source {
-                model: self.active_choice().clone(),
+                model,
                 session: None,
                 resolved: String::new(),
             };
             let folder = self.working_directory();
             let update = Update {
-                session: &self.record.session,
-                sources: &self.record.sources,
+                session: &session,
+                sources: &sources,
                 next: Some(&next),
                 folder: &folder,
                 arrived: self.unshown.take(),
@@ -313,7 +333,7 @@ impl Chat {
         if empty {
             body = body.child(self.welcome(cx));
         }
-        if let Some(error) = &self.error {
+        if let Some(error) = self.thread.error() {
             body = body.child(
                 div()
                     .id("error")
@@ -321,10 +341,10 @@ impl Chat {
                     .overflow_y_scroll()
                     .text_size(px(13.))
                     .text_color(rgb(0xffafa8))
-                    .child(error.clone()),
+                    .child(error),
             );
         }
-        if self.save_error {
+        if self.thread.read(Thread::save_error) {
             body = body.child(
                 div()
                     .flex()
@@ -340,7 +360,7 @@ impl Chat {
                     ),
             );
         }
-        if self.archived() {
+        if self.thread.archived() {
             body = body.child(
                 div()
                     .text_center()
@@ -353,7 +373,7 @@ impl Chat {
                 body = body.child(self.watch_card(request, window, cx));
             }
             body = body.children(self.allowed_bar(window, cx));
-            if self.settled() && !self.busy() {
+            if self.thread.settled() && !self.thread.busy() {
                 body = body.child(
                     div()
                         .debug_selector(|| "settled-note".into())
@@ -373,7 +393,7 @@ impl Chat {
             .flex_col()
             .relative()
             .child(self.header(cx))
-            .when(show_tools && !self.archived(), |root| {
+            .when(show_tools && !self.thread.archived(), |root| {
                 root.child(self.tool_bar(cx))
             })
             .children(self.checkout_bar(cx))

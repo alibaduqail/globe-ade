@@ -124,6 +124,9 @@ pub enum Event {
     TurnFinished {
         outcome: Outcome,
     },
+    /// The provider would not open the session it was asked to resume. Asking
+    /// again cannot work, so the host has to offer a new one.
+    ResumeFailed,
     /// A new process took over the session, as when it is resumed.
     ProcessStarted,
     ProcessExited {
@@ -550,6 +553,7 @@ impl Session {
                     None => self.diagnostics.unmatched += 1,
                 }
             }
+            Event::ResumeFailed => {}
             Event::ProcessStarted => self.process = Process::Running,
             Event::ProcessExited { code } => {
                 self.process = Process::Exited { code };
@@ -576,6 +580,11 @@ impl Session {
         self.apply(Event::TurnFinished {
             outcome: Outcome::Completed,
         });
+    }
+
+    /// How many events this session has taken in. It only grows.
+    pub fn event_count(&self) -> u64 {
+        self.next_seq
     }
 
     /// `None` until the first turn starts.

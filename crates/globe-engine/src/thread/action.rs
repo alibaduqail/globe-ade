@@ -1,0 +1,140 @@
+//! What the person at the computer does to a thread, as data, so that it can
+//! reach an engine in another process. [`Thread::perform`] is the one place
+//! that carries an action out.
+
+use super::{Refusal, Reply, Thread};
+use crate::models::{Catalog, Model};
+use globe_core::{runtime::Permissions, session::RequestId};
+use serde::{Deserialize, Serialize};
+
+/// One change the desktop makes. Each is the [`Thread`] method of its name.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Action {
+    LookForRepository,
+    TogglePin,
+    MarkRead,
+    Hold(bool),
+    SetDefault(Model),
+    Remember,
+    KeepDraft(String),
+    Save,
+    SaveIfDirty,
+    Rename(String),
+    ToggleArchive,
+    ToggleSettled,
+    SettleIfIdle {
+        now_ms: u64,
+        in_use: bool,
+    },
+    Submit(String),
+    Enqueue(String),
+    Stop,
+    Answer {
+        request: RequestId,
+        reply: Reply,
+    },
+    /// `first` is [`Queue::taken`](super::Queue::taken) as the button was drawn.
+    /// Once the queue has moved on, these three do nothing.
+    ResumeQueue {
+        first: usize,
+    },
+    TakeQueued {
+        first: usize,
+    },
+    RemoveQueued {
+        first: usize,
+    },
+    SetModel(Model),
+    SetEffort(String),
+    StartFresh(usize),
+    /// A client never does this: it changes a thread that has started.
+    ChangePermissionsAtTheComputer(Permissions),
+    /// A client never does this: its allow is for one request only. Allows the
+    /// request and what it offers, until the agent's process ends.
+    AllowForSessionAtTheComputer {
+        request: RequestId,
+    },
+    /// Ends the idle agent, so that nothing allowed for its session is left.
+    AskAgain,
+    OpenFolder,
+    CreateWorktree {
+        branch: String,
+        base: Option<String>,
+    },
+    ClearError,
+    Report(String),
+    FailFolder(String),
+}
+
+/// What an action did, when it did not refuse.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Done {
+    Yes,
+    /// There was nothing to do.
+    No,
+    /// The queued prompt that came back to be edited.
+    Text(String),
+}
+
+pub type Acted = Result<Done, Refusal>;
+
+impl Thread {
+    pub(crate) fn perform(&mut self, catalog: &Catalog, action: Action) -> Acted {
+        let did = |yes| Ok(if yes { Done::Yes } else { Done::No });
+        let done = |()| Done::Yes;
+        // The arms that fall through can't refuse.
+        match action {
+            Action::Hold(held) => self.set_held(held),
+            Action::Remember => self.remember(),
+            Action::Save => self.save(),
+            Action::SaveIfDirty => self.save_if_dirty(),
+            Action::SetModel(model) => self.set_model(catalog, model),
+            Action::SetEffort(level) => self.set_effort(level),
+            Action::ClearError => self.clear_error(),
+            Action::Report(error) => self.report(error),
+            Action::LookForRepository => return did(self.look_for_repository()),
+            Action::MarkRead => return did(self.mark_read()),
+            Action::SetDefault(model) => return did(self.set_default(model)),
+            Action::KeepDraft(text) => return did(self.keep_draft(&text)),
+            Action::SettleIfIdle { now_ms, in_use } => {
+                return did(self.settle_if_idle(now_ms, in_use));
+            }
+            Action::TogglePin => return self.toggle_pin().map(done),
+            Action::Rename(name) => return self.rename(&name).map(done),
+            Action::ToggleArchive => return self.toggle_archive().map(done),
+            Action::ToggleSettled => return self.toggle_settled().map(done),
+            Action::Submit(text) => return self.submit(catalog, &text).map(done),
+            Action::Enqueue(text) => return self.enqueue(catalog, &text).map(done),
+            Action::Stop => return self.stop().map(done),
+            Action::Answer { request, reply } => {
+                return self.answer(catalog, &request, reply).map(done);
+            }
+            Action::ResumeQueue { first }
+            | Action::TakeQueued { first }
+            | Action::RemoveQueued { first }
+                if first != self.queue().taken() =>
+            {
+                return Ok(Done::No);
+            }
+            Action::ResumeQueue { .. } => return self.resume_queue(catalog).map(done),
+            Action::TakeQueued { .. } => return self.take_queued().map(Done::Text),
+            Action::RemoveQueued { .. } => return self.remove_queued().map(done),
+            Action::StartFresh(turn) => return self.start_fresh(turn).map(done),
+            Action::ChangePermissionsAtTheComputer(permissions) => {
+                return self
+                    .change_permissions_at_the_computer(permissions)
+                    .map(done);
+            }
+            Action::AllowForSessionAtTheComputer { request } => {
+                return self.allow_for_session_at_the_computer(&request).map(done);
+            }
+            Action::AskAgain => return self.ask_again().map(done),
+            Action::OpenFolder => return self.open_folder().map(done),
+            Action::CreateWorktree { branch, base } => {
+                return self.create_worktree(branch, base).map(done);
+            }
+            Action::FailFolder(why) => return Err(self.fail_folder(why)),
+        }
+        Ok(Done::Yes)
+    }
+}

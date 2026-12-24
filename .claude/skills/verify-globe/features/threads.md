@@ -1,5 +1,7 @@
 # Agent threads
 
+Shift-Command-] and Shift-Command-[ (Ctrl+Shift on Linux) open the next and previous thread in sidebar order, through groups, skipping Settled and Archived, and wrap at the ends. The sidebar scrolls to show the row. The driver takes `key cmd-}` and `key cmd-{`, which is how a keyboard reports them. A draft's header shows the same name as its row, and Rename starts from it. Run `cargo test --locked -p globe --lib -- shell::tests::keyboard`.
+
 Open a project, choose **New thread** and check the project path. New Git threads use [separate worktrees](git.md). Sending a prompt uses the [selected provider and model](profiles.md). Use a temporary project for live checks.
 
 ## Sidebar list
@@ -38,16 +40,16 @@ The allow key answers only a request that has been in view for half a second, so
 
 ## Allow for session
 
-A request has **Allow for session** only when the agent offered something for it. The end of the card says what it allows. While the card says **More below**, the button is dimmed and does nothing. ⌘↩ still allows once. After the button is pressed the thread shows **Allowed until … restarts** above the composer, with the same list and **Ask again**. **Ask again** is dimmed during a reply. While a request card is open the reminder is hidden, so check the card at the smallest window, 720 by 500: the request shows first, and scrolling to the end brings the list and wakes the button. Settling, archiving, a change of model or effort, and quitting all forget the grant.
+A request has **Allow for session** only when the agent offered something for it. The end of the card says what it allows. While the card says **More below**, the button is dimmed and does nothing. ⌘↩ still allows once. After the button is pressed the thread shows **Allowed until … restarts** above the composer, with the same list and **Ask again**. **Ask again** is dimmed during a reply. While a request card is open the reminder is hidden, so check the card at the smallest window, 720 by 500: the request shows first, and scrolling to the end brings the list and wakes the button. Settling, archiving, a change of permissions, and quitting all forget the grant. A new model or effort forgets it with the next prompt, and a change of permissions during a reply forgets it when the reply ends, also when it is changed back. Only the computer can give one. A paired phone’s header says **Some steps run without asking** meanwhile, and its Allow answers one request.
 
-To check it live with Claude Code on Manual and Haiku, ask it to run `python3 -c "print(1)"`, choose **Allow for session**, and ask again: no request. A different command still asks. Press **Ask again** and repeat the first: it asks. A command such as `date > out.txt` must have no third button.
+To check it live with Claude Code on Manual and Haiku, ask it to run `python3 -c "print(1)"`, choose **Allow for session**, and ask again: no request. A different command still asks. Press **Ask again** and repeat the first: it asks. Allow it again, choose Auto and then Manual again from the permissions button, and repeat: it asks. A command such as `date > out.txt` must have no third button.
 
 ## Offline checks
 
 - `cargo test -p globe-core readable` checks what a request and a tool row say, and that no field is left out.
 - `cargo test -p globe-core --test runtime` checks the process and its input and output with local scripts.
 - `cargo test -p globe --lib chat::` checks the composer, permission decisions, questions and Stop.
-- `cargo test -p globe-core --test grants` checks which of Claude Code’s suggestions are offered, what is sent back and how each reads. `--test codex` covers Codex, and `cargo test -p globe --lib allowed` the card and the thread.
+- `cargo test -p globe-core --test grants` checks which of Claude Code’s suggestions are offered, what is sent back and how each reads. `--test codex` covers Codex, and `cargo test -p globe --lib allowed` the card and the thread. `cargo test -p globe-engine --test engine grant` checks what ends a grant and that a client’s allow stays once.
 - `cargo test -p globe --lib answer_keys` checks both keys against a scripted Claude Code, with the test clock in place of waiting.
 - `cargo test -p globe --lib live::` checks tool details, scrolling and streamed replies.
 - `cargo test -p globe --lib shell::` checks thread selection, drafts, renaming and archiving. `shell::tests::lifecycle` covers what adds a thread to the sidebar and what settles it.

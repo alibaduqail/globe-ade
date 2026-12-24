@@ -224,10 +224,13 @@ fn the_allow_key_allows_the_request_and_leaves_the_draft(cx: &mut TestAppContext
     // A second press right after was not meant for the composer either.
     allow(cx);
     assert_eq!(agent.draft(cx), "and then the tests");
-    // Later, it queues the draft as it always has.
-    pass(cx, SETTLED);
-    allow(cx);
-    assert_eq!(agent.draft(cx), "");
+    // Later, it queues the draft as it always has. The pause starts once the chat
+    // hears that the agent has the answer, which comes from a thread of the engine.
+    wait(cx, "the key to queue the draft", |cx| {
+        pass(cx, SETTLED);
+        allow(cx);
+        agent.draft(cx).is_empty()
+    });
     assert_eq!(agent.told(), ["r1 allow"]);
 }
 

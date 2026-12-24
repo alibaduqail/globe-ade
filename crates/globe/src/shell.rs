@@ -2,7 +2,6 @@
 //! foreground folder is watched. Returning to a space refreshes its graph.
 
 use crate::{
-    archive::Worker,
     chat::Chat,
     graph::Graph,
     history::Record,
@@ -14,8 +13,10 @@ use crate::{
     theme::{self, Accent, Theme},
     work::{self, Part},
 };
+use globe_engine::engine::{Engine, Feed};
 use gpui::{prelude::*, *};
 use pane::{Pane, reusable};
+use phone::PhoneAccess;
 use settings::Panel;
 pub(crate) use sidebar::SpaceTip;
 pub(crate) use startup::Startup;
@@ -35,6 +36,10 @@ actions!(
         SettleThread,
         PreviousSpace,
         NextSpace,
+        NextThread,
+        PreviousThread,
+        PaneLeft,
+        PaneRight,
         EditSpace,
         AllowRequest,
         StopReply,
@@ -53,6 +58,8 @@ pub(crate) fn register_menu(cx: &mut App) {
     cx.set_menus([Menu::new("globe").items([
         MenuItem::action("Command bar…", OpenCommands),
         MenuItem::action("New thread", NewThread),
+        MenuItem::action("Next thread", NextThread),
+        MenuItem::action("Previous thread", PreviousThread),
         MenuItem::action("Settle or reopen thread", SettleThread),
         MenuItem::action("Toggle terminal", ToggleTerminal),
         MenuItem::action("Import projects…", ImportProjects),
@@ -89,7 +96,10 @@ struct Space {
     threads: Vec<Entity<Chat>>,
     pane_scroll: ScrollHandle,
     column: Entity<Pane>,
+    list_scroll: ScrollHandle,
     selected: usize,
+    /// The sidebar has yet to scroll to the thread the keyboard moved to.
+    reveal: bool,
     restore_latest: bool,
     show_settled: bool,
     show_archived: bool,
@@ -142,7 +152,8 @@ pub struct Shell {
     /// The thread the user is dragging. It outlives the drag.
     lifted: Option<EntityId>,
     preferences: Option<PathBuf>,
-    worker: Option<Worker>,
+    /// Owns every thread and what saves them.
+    engine: Engine,
     watcher: Option<(PathBuf, Task<()>)>,
     grain: Arc<RenderImage>,
     welcome: Option<welcome::Step>,
@@ -156,6 +167,7 @@ pub struct Shell {
     dial: dial::Dial,
     focus: FocusHandle,
     subscriptions: Entity<Subscriptions>,
+    phone: Entity<PhoneAccess>,
     swipe: Swipe,
     /// The allow key has been pressed and not yet let go.
     allow_down: bool,
@@ -179,7 +191,9 @@ impl Shell {
             settings,
             worker,
             threads,
+            phone,
         } = startup;
+        let engine = Engine::new(worker);
         if !test {
             // Decoding the artwork for the Dock takes longer than building the
             // shell. The second callback runs once the first frame is on screen.
@@ -200,7 +214,8 @@ impl Shell {
             finder: None,
             thread_menu: None,
             lifted: None,
-            worker,
+            phone: cx.new(|cx| PhoneAccess::new(engine.clone(), phone, cx)),
+            engine,
             preferences,
             watcher: None,
             grain: theme::dither(),
@@ -224,6 +239,7 @@ impl Shell {
         for project in settings.projects {
             this.insert(project, window, cx);
         }
+        this.share_spaces();
         for (index, reply) in threads {
             this.receive_threads(index, reply, window, cx);
         }
@@ -231,7 +247,10 @@ impl Shell {
         let load_error = this.error;
         Self::settle_idle_threads(cx);
         // Outside the settings, only a chat shows model names, and it draws itself.
+        crate::models::share(&this.engine, cx);
+        this.follow_engine(window, cx);
         cx.observe_global::<Catalog>(|shell, cx| {
+            crate::models::share(&shell.engine, cx);
             if shell.panel.is_some() {
                 cx.notify();
             }
@@ -271,12 +290,43 @@ impl Shell {
         cx.new(|cx| Pane::new(&shell, draw, cx))
     }
 
+    /// Passes on what the engine says about threads no chat listens to, and
+    /// about those another client started.
+    fn follow_engine(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let feed = self.engine.feed();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(told) = feed.recv().await {
+                let heard = this.update_in(cx, |shell, window, cx| match told {
+                    Feed::Thread(id) => {
+                        let chats = shell.spaces.iter().flat_map(|space| &space.threads);
+                        let chat = chats.into_iter().find(|chat| chat.read(cx).id() == id);
+                        if let Some(chat) = chat.cloned() {
+                            chat.update(cx, |_, cx| cx.notify());
+                        }
+                    }
+                    Feed::Created(thread) => shell.show_created(&thread, window, cx),
+                });
+                if heard.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Gives a test shell somewhere to save.
+    #[cfg(test)]
+    fn use_storage(&mut self, root: PathBuf, cx: &App) {
+        self.engine = Engine::new(Some(crate::archive::Worker::start(root)));
+        crate::models::share(&self.engine, cx);
+    }
+
     fn shutdown(&mut self, cx: &mut App) {
+        // Phones first, so that none asks a stopping engine for anything.
+        self.phone.update(cx, |phone, _| phone.shutdown());
+        self.engine.shutdown();
         for space in &self.spaces {
             space.shutdown(cx);
-        }
-        if let Some(worker) = &mut self.worker {
-            worker.finish();
         }
     }
 
@@ -307,7 +357,9 @@ impl Shell {
             threads: vec![chat],
             pane_scroll: ScrollHandle::new(),
             column: Self::pane(Self::space_column, cx),
+            list_scroll: ScrollHandle::new(),
             selected: 0,
+            reveal: false,
             restore_latest: true,
             show_settled: false,
             show_archived: false,
@@ -324,7 +376,26 @@ impl Shell {
         cx.notify();
     }
 
+    /// Tells the engine what the spaces are, for its other clients.
+    fn share_spaces(&self) {
+        let spaces = self.spaces.iter().map(|space| {
+            let project = &space.project;
+            globe_engine::engine::Space {
+                root: project.root.clone(),
+                name: project.name(),
+                symbol: project.profile.symbol.clone(),
+                colors: (
+                    project.theme.top.colors().0,
+                    project.theme.bottom.colors().0,
+                ),
+                model: project.profile.model.clone(),
+            }
+        });
+        self.engine.set_spaces(spaces.collect());
+    }
+
     fn save(&mut self) {
+        self.share_spaces();
         if self.welcome.is_some() {
             return;
         }
@@ -869,6 +940,11 @@ impl Render for Shell {
                         (welcome::Step::Accounts, "enter") => {
                             this.welcome_step(welcome::Step::Projects, w, cx)
                         }
+                        (welcome::Step::Projects, "enter")
+                            if this.picker.as_ref().is_none_or(|p| p.selected().is_empty()) =>
+                        {
+                            this.choose_folder(w, cx)
+                        }
                         (welcome::Step::Projects, "escape") => {
                             this.welcome_step(welcome::Step::Accounts, w, cx)
                         }
@@ -945,6 +1021,7 @@ impl Render for Shell {
                         cx.stop_propagation();
                     }
                 }));
+            root = Self::keyboard(root, cx);
             root = Self::answer_keys(root, cx);
         }
         let listener = cx.listener(Self::on_swipe);
@@ -1002,8 +1079,10 @@ mod commands;
 mod dial;
 mod finder;
 mod imports;
+mod keyboard;
 mod pane;
 mod peek;
+mod phone;
 mod profile;
 mod settings;
 mod shortcuts;

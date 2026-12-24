@@ -1,7 +1,6 @@
 //! Allowing a request for the session, through a scripted CLI.
 
-use super::{Chat, click, open, wait};
-use crate::{archive::Worker, history::Record};
+use super::{Chat, Record, Worker, click, open, wait};
 use globe_core::claude;
 use globe_core::session::{Command, Decision, Grant};
 use gpui::{Entity, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px, size};
@@ -57,11 +56,11 @@ done
 fn ask(chat: &Entity<Chat>, cx: &mut VisualTestContext, prompt: &str) {
     cx.simulate_input(prompt);
     cx.simulate_keystrokes("enter");
-    wait(chat, cx, |chat| chat.request_id().is_some());
+    wait(chat, cx, |chat| chat.thread.request_id().is_some());
 }
 
 fn answered(chat: &Entity<Chat>, cx: &mut VisualTestContext) {
-    wait(chat, cx, |chat| !chat.busy());
+    wait(chat, cx, |chat| !chat.thread.busy());
 }
 
 fn last_answer(folder: &Path) -> Decision {
@@ -82,7 +81,7 @@ fn a_request_is_allowed_for_the_session_only_by_its_own_button(cx: &mut TestAppC
     let worker = Worker::start(folder.path().into());
     let (chat, cx) = open(cx, Record::new(folder.path().into()), &worker);
     cx.simulate_resize(size(px(740.), px(700.)));
-    chat.update(cx, |chat, _| chat.executable = Some(program));
+    chat.update(cx, |chat, _| chat.thread.use_program(program));
     let launches = || {
         let launches = fs::read_to_string(folder.path().join("launches")).unwrap();
         launches.lines().count()
@@ -141,10 +140,11 @@ fn a_request_is_allowed_for_the_session_only_by_its_own_button(cx: &mut TestAppC
     cx.simulate_input("hold");
     cx.simulate_keystrokes("enter");
     wait(&chat, cx, |chat| {
-        chat.pending.is_none() && chat.agent_active()
+        chat.thread.busy() && chat.thread.read(|thread| thread.pending().is_none())
     });
     click(cx, "ask-again");
-    assert!(chat.read_with(cx, |chat, _| chat.agent.is_some()));
+    cx.run_until_parked();
+    assert!(chat.read_with(cx, |chat, _| chat.thread.agent().is_some()));
     assert!(cx.debug_bounds("allowed").is_some());
     chat.update(cx, |chat, _| chat.shutdown());
 }
@@ -160,7 +160,7 @@ fn a_small_window_shows_the_request_first_and_the_grant_before_it_can_be_given(
     let worker = Worker::start(folder.path().into());
     let (chat, cx) = open(cx, Record::new(folder.path().into()), &worker);
     cx.simulate_resize(size(px(448.), px(484.)));
-    chat.update(cx, |chat, _| chat.executable = Some(program));
+    chat.update(cx, |chat, _| chat.thread.use_program(program));
     let settle = |cx: &mut VisualTestContext| {
         cx.update(|window, cx| window.simulate_next_frame(cx));
         cx.run_until_parked();
@@ -181,7 +181,9 @@ fn a_small_window_shows_the_request_first_and_the_grant_before_it_can_be_given(
     // What it covers is still out of view, so the button does nothing.
     click(cx, "allow-session");
     cx.run_until_parked();
-    assert!(chat.read_with(cx, |chat, _| chat.pending.is_none()));
+    assert!(chat.read_with(cx, |chat, _| {
+        chat.thread.read(|thread| thread.pending().is_none())
+    }));
     assert!(cx.debug_bounds("request").is_some());
 
     cx.simulate_event(ScrollEvent {

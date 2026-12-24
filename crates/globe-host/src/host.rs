@@ -6,6 +6,7 @@ use crate::{
     connect::{self, Connect},
     log::Log,
     phone::{Ask, Phone, Setup, computer_name},
+    server::Server,
     socket::{same_user, socket_path},
 };
 use globe_connect::{list::Kind, relay::Relay};
@@ -13,6 +14,7 @@ use globe_engine::{
     archive::Worker,
     engine::{Engine, Left},
 };
+use signal_hook::consts::{SIGINT, SIGTERM};
 use std::{
     fs::{self, File, Permissions},
     io,
@@ -24,6 +26,7 @@ use std::{
     process::ExitCode,
     sync::{
         Arc,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
     thread,
@@ -43,6 +46,9 @@ pub struct Options {
     pub data: PathBuf,
     /// Only a window of the same build may link. See [`crate::build_id`].
     pub build: String,
+    /// What this installation is. A server has no window to look after it, and
+    /// stays until it is told to end.
+    pub kind: Kind,
     /// How long the host stays with no window and nothing to do.
     pub idle: Duration,
     /// Runs this program in place of the installed CLIs.
@@ -56,9 +62,19 @@ pub struct Options {
 
 /// `globe host <data>`: a host of this build over that data folder.
 pub fn main(data: PathBuf) -> ExitCode {
+    start(data, Kind::Computer)
+}
+
+/// The host of a machine with no window, in the foreground.
+pub fn main_of_server(data: PathBuf) -> ExitCode {
+    start(data, Kind::Server)
+}
+
+fn start(data: PathBuf, kind: Kind) -> ExitCode {
     run(Options {
         data,
         build: crate::build_id(),
+        kind,
         idle: IDLE,
         #[cfg(feature = "test-support")]
         program: None,
@@ -70,20 +86,23 @@ pub fn main(data: PathBuf) -> ExitCode {
 /// Runs a host until it has nothing left to do, or is told to end.
 pub fn run(options: Options) -> ExitCode {
     // Its own session, so that no terminal's Ctrl-C or closing reaches it. It
-    // fails for a host that was started by hand in a shell, which may stay.
-    let _ = rustix::process::setsid();
+    // fails for a host that was started by hand in a shell, which may stay. A
+    // server stays with what started it: systemd, a container or a shell.
+    if options.kind != Kind::Server {
+        let _ = rustix::process::setsid();
+    }
     match serve(options) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             // A window's host has no terminal. This is for one started by hand.
-            eprintln!("globe host: {error}");
+            eprintln!("Globe couldn't start: {error}");
             ExitCode::FAILURE
         }
     }
 }
 
 /// The lock that says whose threads these are. It is held while the file is open.
-fn lock(data: &Path) -> io::Result<File> {
+pub(crate) fn lock(data: &Path) -> io::Result<File> {
     #[allow(clippy::disallowed_methods)] // Holds no data, and only the owner reads it.
     let file = fs::OpenOptions::new()
         .create(true)
@@ -101,6 +120,12 @@ fn lock(data: &Path) -> io::Result<File> {
 }
 
 fn serve(options: Options) -> io::Result<()> {
+    // A logout, a shutdown and `systemctl stop` send SIGTERM, and Ctrl-C SIGINT.
+    // From here on both end this host as "Stop everything" does.
+    let ended = Arc::new(AtomicBool::new(false));
+    for signal in [SIGTERM, SIGINT] {
+        signal_hook::flag::register(signal, ended.clone())?;
+    }
     fs::create_dir_all(&options.data)?;
     let data = options.data.canonicalize()?;
     let _lock = lock(&data)?;
@@ -127,6 +152,10 @@ fn serve(options: Options) -> io::Result<()> {
         engine.use_program(program);
     }
 
+    // Before anybody can come in and find threads missing.
+    let server = (options.kind == Kind::Server)
+        .then(|| Server::start(engine.clone(), data.clone(), computer_name(), log.clone()));
+
     let setup = Setup::new(data.clone());
     #[cfg(feature = "test-support")]
     let setup = Setup {
@@ -144,12 +173,16 @@ fn serve(options: Options) -> io::Result<()> {
     let window = engine.clone();
     let setup = connect::Setup {
         folder: data,
-        kind: Kind::Computer,
+        kind: options.kind,
         name: computer_name(),
         relay: Relay::of_this_build().map(Arc::new),
         connections,
     };
+    let tells = server.clone();
     let connect = Connect::start(engine.clone(), setup, move |status| {
+        if let Some(server) = &tells {
+            server.tell(status);
+        }
         if let Ok(status) = serde_json::to_value(connect::Message { connect: status }) {
             window.tell_window_of_host(status);
         }
@@ -164,10 +197,27 @@ fn serve(options: Options) -> io::Result<()> {
         }
     });
 
+    if let Some(server) = server.clone() {
+        let connect = connect.clone();
+        engine.on_command(move |ask, tell| {
+            if let Ok(ask) = serde_json::from_value(ask) {
+                server.answer(ask, &connect, &mut |answer| {
+                    serde_json::to_value(answer).is_ok_and(&mut *tell)
+                });
+            }
+        });
+    }
+
     let (left, gone) = mpsc::channel();
     accept(listener, engine.clone(), options.build, left, log.clone())?;
-    let stays = || phone.on() || connect.on();
-    let why = wait(&engine, stays, &gone, options.idle);
+    let stays = || server.is_some() || phone.on() || connect.on();
+    let look = || {
+        if let Some(server) = &server {
+            server.look();
+        }
+        ended.load(Ordering::Relaxed)
+    };
+    let why = wait(&engine, stays, look, &gone, options.idle);
     // First, so that a new window starts its own host and doesn't link here.
     let _ = fs::remove_file(&socket);
     log.line(&format!("stop: {why}"));
@@ -213,10 +263,12 @@ fn accept(
     Ok(())
 }
 
-/// Returns when the host is done, with the reason.
+/// Returns when the host is done, with the reason. `ended` says whether the
+/// system told it to end.
 fn wait(
     engine: &Engine,
     stays: impl Fn() -> bool,
+    ended: impl Fn() -> bool,
     gone: &mpsc::Receiver<Left>,
     idle: Duration,
 ) -> &'static str {
@@ -224,6 +276,9 @@ fn wait(
     let mut draining = false;
     loop {
         let how = gone.recv_timeout(LOOK);
+        if ended() {
+            return "a signal";
+        }
         let working = engine.working() > 0;
         match how {
             Ok(Left::End { now: true }) => return "asked to",

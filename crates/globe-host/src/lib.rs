@@ -15,10 +15,14 @@ pub mod connect;
 mod host;
 mod log;
 pub mod phone;
+pub mod server;
 mod socket;
+mod spaces;
 
-pub use host::{Options, main, run};
+use host::lock;
+pub use host::{Options, main, main_of_server, run};
 pub use socket::{connect, socket_path};
+pub use spaces::Spaces;
 
 use std::{
     io,

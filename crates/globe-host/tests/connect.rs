@@ -611,6 +611,7 @@ fn host_process() {
     let _ = globe_host::run(globe_host::Options {
         data: data.into(),
         build: "test".into(),
+        kind: Kind::Computer,
         idle: Duration::from_millis(500),
         program: None,
         tailscale: "/no-tailscale".into(),

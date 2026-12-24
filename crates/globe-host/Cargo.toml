@@ -23,6 +23,8 @@ globe-remote = { path = "../globe-remote" }
 rustix = { version = "1", features = ["process", "net", "system"] }
 serde.workspace = true
 serde_json.workspace = true
+# Hears that the system wants this process to end.
+signal-hook = { version = "0.4", default-features = false }
 uuid = { version = "1", features = ["v5"] }
 
 # Who is at the other end of the socket. rustix has no call for it on macOS.

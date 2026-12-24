@@ -7,6 +7,7 @@ use globe_connect::{
     list::{Change, Device as Listed, Entry, Kind, List, Problem, values},
     relay::{Message as ToRelay, Said, Ticket, now},
 };
+use globe_remote::one_line;
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
@@ -221,7 +222,9 @@ impl Worker {
         let mut dialing = dial(Duration::ZERO);
         let mut control: Option<Control> = None;
         loop {
-            if arrival.account.is_some() {
+            if let Some((_, who)) = &arrival.account {
+                // So that a person sees at once that it is somebody else's.
+                self.who = Some(one_line(who));
                 match arrival.state() {
                     Ok(state) => self.state = state,
                     Err(arrived) => return self.arrived(arrival, arrived),

@@ -1,0 +1,380 @@
+//! What a host does for itself on a machine that has no window: it keeps the
+//! list of its spaces, reads their threads and the models of both CLIs, and
+//! answers the command line of `globe-server`.
+
+use crate::{
+    connect::{self, Connect},
+    lock,
+    log::Log,
+    spaces::Spaces,
+};
+use globe_engine::{
+    accounts::{Account, Provider, account},
+    engine::{self, Engine, Space},
+    models::{self, Catalog, Model, State},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+/// How old the models may be when a client lists them.
+const MODELS_OLD: Duration = Duration::from_secs(10 * 60);
+/// The same for a CLI that gave none. The person may just have signed in to it.
+const MODELS_FAILED: Duration = Duration::from_secs(30);
+
+const PROVIDERS: [Provider; 2] = [Provider::Claude, Provider::Codex];
+const MISSING: &str = "Not installed on this server. `globe-server status` there says what to do.";
+
+/// What the command line asks for.
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Ask {
+    Status,
+    /// A folder as [`Path::canonicalize`] gives it.
+    Add(PathBuf),
+    Remove {
+        folder: PathBuf,
+        /// Also when agents work there, which stops them.
+        stop: bool,
+    },
+    /// Each [`connect::Status`] from now on, until the asker is gone.
+    Follow,
+    Connect(connect::Ask),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Answer {
+    Status(Status),
+    /// Whether that changed anything.
+    Done(bool),
+    /// So many agents work in the space, which stays.
+    Working(usize),
+    Failed(String),
+    Connect(connect::Status),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Status {
+    /// The version that runs, which an update may have replaced on disk.
+    pub version: String,
+    /// What other devices call this one.
+    pub name: String,
+    /// The turns under way.
+    pub working: usize,
+    pub accounts: Vec<(Provider, Account)>,
+    pub connect: connect::Status,
+}
+
+/// Asks the host of this data folder. An error of [`io::ErrorKind::NotFound`]
+/// or [`io::ErrorKind::ConnectionRefused`] means that none runs.
+pub fn ask(data: &Path, ask: &Ask) -> io::Result<impl Iterator<Item = Answer>> {
+    let stream = crate::connect(data)?;
+    let answers = engine::command(stream, serde_json::to_value(ask)?);
+    let answers = answers.map_err(|error| io::Error::other(format!("{error:?}")))?;
+    Ok(answers.map_while(|answer| serde_json::from_value(answer).ok()))
+}
+
+/// Both CLIs, each asked for up to 10 seconds, at the same time.
+pub fn accounts() -> Vec<(Provider, Account)> {
+    let asked = PROVIDERS.map(|provider| (provider, thread::spawn(move || account(provider))));
+    let told = asked.into_iter().map(|(provider, asked)| {
+        let account = asked.join().unwrap_or(Account::Unknown);
+        (provider, account)
+    });
+    told.collect()
+}
+
+fn hold<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The latest status of Globe Connect, and who hears the next one.
+#[derive(Default)]
+struct Told {
+    last: connect::Status,
+    followers: Vec<mpsc::Sender<connect::Status>>,
+}
+
+#[derive(Default)]
+struct Reading {
+    since: Option<Instant>,
+    thread: Option<JoinHandle<()>>,
+}
+
+pub(crate) struct Server {
+    engine: Engine,
+    data: PathBuf,
+    name: String,
+    log: Log,
+    /// Held while the list of spaces changes, on disk and in the engine.
+    spaces: Mutex<()>,
+    told: Mutex<Told>,
+    reading: Mutex<Reading>,
+    catalog: Arc<Mutex<Catalog>>,
+}
+
+impl Server {
+    /// Reads what an earlier host saved. Clients may come once it returns.
+    pub fn start(engine: Engine, data: PathBuf, name: String, log: Log) -> Arc<Self> {
+        let server = Self {
+            engine,
+            data,
+            name,
+            log,
+            spaces: Mutex::default(),
+            told: Mutex::default(),
+            reading: Mutex::default(),
+            catalog: Arc::new(Mutex::new(Catalog::loading())),
+        };
+        {
+            let _spaces = hold(&server.spaces);
+            match Spaces::open(&server.data) {
+                Ok(spaces) => server.show(&spaces),
+                Err(why) => server.log.line(&why),
+            }
+        }
+        server.read_models();
+        Arc::new(server)
+    }
+
+    /// Hands the engine the spaces, and reads the threads of new ones.
+    fn show(&self, spaces: &Spaces) {
+        let model = self.model();
+        let folders = spaces.folders();
+        let known = self.engine.spaces();
+        let shown = folders.iter().map(|root| space(root, model.clone()));
+        self.engine.set_spaces(shown.collect());
+        for root in folders {
+            if known.iter().any(|space| space.root == root) {
+                continue;
+            }
+            match self.engine.load(&root, model.clone()) {
+                Ok(0) => {}
+                Ok(count) => self.log.line(&format!("{count} threads can't be read")),
+                Err(_) => self.log.line("the threads of a space can't be read"),
+            }
+        }
+    }
+
+    /// What a new thread starts with: Claude Code, unless only Codex answers.
+    fn model(&self) -> Model {
+        let catalog = hold(&self.catalog);
+        let state = |provider| {
+            let mut groups = catalog.groups().iter();
+            groups.find(|g| g.provider == provider).map(|g| g.state)
+        };
+        let codex = matches!(state(Provider::Claude), Some(State::Failed(_)))
+            && state(Provider::Codex) == Some(State::Ready);
+        Model {
+            provider: if codex {
+                Provider::Codex
+            } else {
+                Provider::Claude
+            },
+            ..Model::default()
+        }
+    }
+
+    /// Called again and again by the host. Reads the models anew if a client
+    /// asked and they are old.
+    pub fn look(&self) {
+        if self.engine.models_read() {
+            self.refresh();
+        }
+        let answered = |thread: &mut JoinHandle<()>| thread.is_finished();
+        if hold(&self.reading).thread.take_if(answered).is_some() {
+            // It can be another CLI that answers now.
+            let _spaces = hold(&self.spaces);
+            let (model, mut spaces) = (self.model(), self.engine.spaces());
+            for space in &mut spaces {
+                space.model = model.clone();
+            }
+            self.engine.set_spaces(spaces);
+        }
+    }
+
+    fn refresh(&self) {
+        let failed = |group: &models::Group| matches!(group.state, State::Failed(_));
+        let failed = hold(&self.catalog).groups().iter().any(failed);
+        let old = if failed { MODELS_FAILED } else { MODELS_OLD };
+        let since = hold(&self.reading).since;
+        if since.is_none_or(|since| since.elapsed() >= old) {
+            self.read_models();
+        }
+    }
+
+    /// Asks both CLIs on threads of their own. The lists from before stay until
+    /// they answer.
+    fn read_models(&self) {
+        let mut reading = hold(&self.reading);
+        if reading.thread.is_some() {
+            return;
+        }
+        reading.since = Some(Instant::now());
+        let (engine, catalog) = (self.engine.clone(), self.catalog.clone());
+        let read = move || {
+            let (engine, catalog) = (&engine, &catalog);
+            thread::scope(|scope| {
+                for provider in PROVIDERS {
+                    scope.spawn(move || read_models(provider, engine, catalog));
+                }
+            });
+        };
+        let thread = thread::Builder::new().name("models".into()).spawn(read);
+        reading.thread = thread.ok();
+    }
+
+    /// Keeps the newest status, and passes it on.
+    pub fn tell(&self, status: &connect::Status) {
+        let mut told = hold(&self.told);
+        told.last = status.clone();
+        told.followers
+            .retain(|follower| follower.send(status.clone()).is_ok());
+    }
+
+    /// Carries out one ask. `tell` says whether the asker still listens.
+    pub fn answer(&self, ask: Ask, connect: &Connect, tell: &mut dyn FnMut(Answer) -> bool) {
+        let answer = match ask {
+            Ask::Status => {
+                self.refresh();
+                Answer::Status(Status {
+                    version: env!("CARGO_PKG_VERSION").into(),
+                    name: self.name.clone(),
+                    working: self.engine.working(),
+                    accounts: accounts(),
+                    connect: hold(&self.told).last.clone(),
+                })
+            }
+            Ask::Add(folder) => self.change(|spaces| spaces.add(&folder)),
+            Ask::Remove { folder, stop } => self.remove(&folder, stop),
+            Ask::Connect(ask) => {
+                connect.ask(ask);
+                Answer::Done(true)
+            }
+            Ask::Follow => return self.follow(tell),
+        };
+        tell(answer);
+    }
+
+    fn follow(&self, tell: &mut dyn FnMut(Answer) -> bool) {
+        let (sender, statuses) = mpsc::channel();
+        let now = {
+            let mut told = hold(&self.told);
+            told.followers.push(sender);
+            told.last.clone()
+        };
+        if tell(Answer::Connect(now)) {
+            for status in statuses {
+                if !tell(Answer::Connect(status)) {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn change(&self, change: impl FnOnce(&mut Spaces) -> Result<bool, String>) -> Answer {
+        let _spaces = hold(&self.spaces);
+        let changed = Spaces::open(&self.data).and_then(|mut spaces| {
+            let changed = change(&mut spaces)?;
+            self.show(&spaces);
+            Ok(changed)
+        });
+        changed.map_or_else(Answer::Failed, Answer::Done)
+    }
+
+    /// Takes a space off the list and closes its threads, which stay saved.
+    fn remove(&self, folder: &Path, stop: bool) -> Answer {
+        let of_space = || {
+            let threads = self.engine.watch_threads().threads;
+            let threads = threads
+                .into_iter()
+                .filter_map(|t| self.engine.thread(&t.id));
+            threads.filter(|thread| thread.read(|t| t.record().project == folder))
+        };
+        let working = of_space().filter(|thread| thread.busy()).count();
+        if working > 0 && !stop {
+            return Answer::Working(working);
+        }
+        // Off the list first, so that nobody starts a thread there meanwhile.
+        let answer = self.change(|spaces| spaces.remove(folder));
+        if matches!(answer, Answer::Done(true)) {
+            for thread in of_space() {
+                thread.close();
+            }
+        }
+        answer
+    }
+}
+
+/// Puts what one CLI offers into the catalog, as it says it.
+fn read_models(provider: Provider, engine: &Engine, catalog: &Mutex<Catalog>) {
+    let accept = |loaded| {
+        // Held while the engine takes it, so that the two CLIs keep their order.
+        let mut catalog = hold(catalog);
+        catalog.accept(provider, loaded);
+        engine.set_models(catalog.clone());
+    };
+    let known = {
+        let catalog = hold(catalog);
+        let groups = catalog.groups().iter();
+        let groups = groups.filter(|group| group.provider == provider);
+        groups.flat_map(|group| group.entries.clone()).collect()
+    };
+    let (publish, lists) = async_channel::unbounded();
+    let asked = thread::spawn(move || models::load(provider, known, &publish));
+    while let Ok(groups) = lists.recv_blocking() {
+        accept(Ok(groups));
+    }
+    if let Ok(Err(reason)) = asked.join() {
+        // The engine's own words name a page of the window's settings.
+        let missing = provider.program().is_none();
+        accept(Err(if missing { MISSING } else { reason }));
+    }
+}
+
+/// A space as other devices show it. Its look comes from its folder, so that it
+/// is the same after each start.
+fn space(root: &Path, model: Model) -> Space {
+    /// The darker tones of the pairs that a new space in the window gets.
+    const COLORS: [(u32, u32); 6] = [
+        (0x99_53_49, 0x54_44_95),
+        (0x23_67_61, 0x2a_50_86),
+        (0x8c_40_5f, 0x35_37_46),
+        (0x45_69_47, 0x23_67_61),
+        (0x54_44_95, 0x8c_40_5f),
+        (0x89_61_36, 0x99_53_49),
+    ];
+    let name = root.file_name().unwrap_or(root.as_os_str());
+    let name = name.to_string_lossy().replace(char::is_control, " ");
+    let words = name.split(|c: char| !c.is_alphanumeric());
+    let letters = words.filter_map(|word| word.chars().next());
+    let symbol: String = letters.flat_map(char::to_uppercase).take(2).collect();
+    let bytes = root.as_os_str().as_encoded_bytes();
+    let sum = bytes.iter().fold(0_usize, |sum, byte| {
+        sum.wrapping_mul(31).wrapping_add(usize::from(*byte))
+    });
+    Space {
+        root: root.to_owned(),
+        symbol: if symbol.is_empty() {
+            "✦".into()
+        } else {
+            symbol
+        },
+        colors: COLORS.get(sum % COLORS.len()).copied().unwrap_or_default(),
+        name,
+        model,
+    }
+}
+
+/// Changes the list of spaces while no host runs. Fails if one does.
+pub fn change_spaces(
+    data: &Path,
+    change: impl FnOnce(&mut Spaces) -> Result<bool, String>,
+) -> io::Result<Result<bool, String>> {
+    let _lock = lock(data)?;
+    Ok(Spaces::open(data).and_then(|mut spaces| change(&mut spaces)))
+}

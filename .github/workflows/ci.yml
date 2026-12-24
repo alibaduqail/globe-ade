@@ -70,7 +70,7 @@ jobs:
         run: corepack enable && pnpm install --frozen-lockfile && pnpm check
         working-directory: mobile
 
-  # The relay. It takes the list's code from the phone app, so it also runs when that changed.
+  # The relay. It takes the list's code from the phone app and tests the app against itself, so it also runs when that changed.
   relay:
     runs-on: ubuntu-latest
     steps:
@@ -80,7 +80,7 @@ jobs:
       - id: changes
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: git diff --quiet "$BASE...HEAD" -- relay mobile/src/connect || echo "relay=true" >> "$GITHUB_OUTPUT"
+        run: git diff --quiet "$BASE...HEAD" -- relay mobile/src mobile/test || echo "relay=true" >> "$GITHUB_OUTPUT"
       - if: steps.changes.outputs.relay
         uses: actions/setup-node@v4
         with:

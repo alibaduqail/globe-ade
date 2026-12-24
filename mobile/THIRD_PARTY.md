@@ -4,9 +4,9 @@ The phone app holds no code copied from [T3 Code](https://github.com/pingdotgg/t
 
 | Here | T3 Code source | What was taken |
 |---|---|---|
-| `src/connection.ts` | `packages/client-runtime/src/connection/supervisor.ts` | One owner of every retry, the backoff and its reset, the limits to open and to answer a probe |
-| `src/connection.ts` | `apps/mobile/src/connection/app-state-wakeups.ts` | What a return from the background does |
-| `src/connection.ts`, `src/client.ts`, `src/storage.ts` | `docs/internals/09_connection-runtime.md` | No reliance on timers in the background, probing before replacing, saving a thread and its cursor together |
+| `src/link.ts` | `packages/client-runtime/src/connection/supervisor.ts` | One owner of every retry, the backoff and its reset, the limits to open and to answer a probe |
+| `src/link.ts` | `apps/mobile/src/connection/app-state-wakeups.ts` | What a return from the background does |
+| `src/link.ts`, `src/client.ts`, `src/storage.ts` | `docs/internals/09_connection-runtime.md` | No reliance on timers in the background, probing before replacing, saving a thread and its cursor together |
 
 ## T3 Code's license
 

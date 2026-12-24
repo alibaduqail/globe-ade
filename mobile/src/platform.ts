@@ -7,8 +7,43 @@ import * as SecureStore from 'expo-secure-store';
 import Database from 'expo-sqlite/kv-store';
 import { AppState } from 'react-native';
 import { createClient, type Client } from './client.ts';
+import type { RelayDeps } from './connect/relay.ts';
 import type { OpenSocket } from './connection.ts';
 import type { Store } from './storage.ts';
+
+/**
+ * The relay of Globe Connect, as `https://` and a host. While it is empty,
+ * Globe Connect is not offered. A development build takes the one in
+ * `EXPO_PUBLIC_GLOBE_RELAY`, such as `http://localhost:8787`.
+ */
+const RELAY_ADDRESS = '';
+
+/** React Native takes headers for a WebSocket, which the types leave out. */
+const HeaderSocket = WebSocket as unknown as new (
+  url: string,
+  protocols: null,
+  options: { headers: Record<string, string> },
+) => WebSocket;
+
+const relay: RelayDeps = {
+  address: (__DEV__ && process.env.EXPO_PUBLIC_GLOBE_RELAY) || RELAY_ADDRESS,
+  open(url, headers, events) {
+    const socket = new HeaderSocket(url, null, { headers });
+    socket.binaryType = 'arraybuffer';
+    socket.onmessage = ({ data }) =>
+      events.message(typeof data === 'string' ? data : new Uint8Array(data));
+    // It follows every error too.
+    socket.onclose = () => events.close();
+    return { send: (data) => socket.send(data), close: () => socket.close() };
+  },
+  async ask(url, headers) {
+    const response = await fetch(url, { headers, cache: 'no-store', credentials: 'omit' });
+    return response.json();
+  },
+  // Not `getRandomBytes`, which may use `Math.random` in a development build.
+  random: (length) => Crypto.getRandomValues(new Uint8Array(length)),
+  pause: () => new Promise((resume) => setTimeout(resume, 0)),
+};
 
 const open: OpenSocket = (url, events) => {
   const socket = new WebSocket(url);
@@ -53,6 +88,7 @@ export function createPhoneClient(): Client {
     dev: __DEV__,
     secrets,
     data,
+    relay,
   });
   AppState.addEventListener('change', (state) => {
     // `inactive` is a passing cover, such as Control Center on iPhone.

@@ -139,6 +139,7 @@ impl Chat {
         let mut offered = Vec::new();
         let mut content = div()
             .id("content")
+            .debug_selector(|| "request-text".into())
             .min_h_0()
             .overflow_y_scroll()
             .flex()
@@ -249,8 +250,9 @@ impl Chat {
                 .debug_selector(|| "request".into())
                 .flex()
                 .flex_col()
-                .flex_shrink_0()
-                .max_h(window.viewport_size().height * 0.4)
+                .min_h_0()
+                // What is offered for the session needs room of its own.
+                .max_h(window.viewport_size().height * if offered.is_empty() { 0.4 } else { 0.55 })
                 .gap(px(10.))
                 .p(px(13.))
                 .rounded(px(12.))

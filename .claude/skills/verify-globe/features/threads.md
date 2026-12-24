@@ -36,11 +36,18 @@ A closed tool row has the tool and one line of what it did: the command's first 
 
 The allow key answers only a request that has been in view for half a second, so check that a press right after it appears, or right after another takes its place, does nothing. Holding the key answers one request. While a request says **More below**, each press scrolls less than a screen, and half a second after the end comes into view the next one allows. With nothing waiting, the key still sends or queues the composer's text.
 
+## Allow for session
+
+A request has **Allow for session** only when the agent offered something for it. Above the buttons the card says what it allows, in a list that scrolls and says **More below** when it is long. ⌘↩ still allows once. After the button is pressed the thread shows **Allowed until … restarts** above the composer, with the same list and **Ask again**. **Ask again** is dimmed during a reply. While a request card is open the reminder folds to its title, and the card shrinks before the composer leaves a small pane. Settling, archiving, a change of model or effort, and quitting all forget the grant.
+
+To check it live with Claude Code on Manual and Haiku, ask it to run `python3 -c "print(1)"`, choose **Allow for session**, and ask again: no request. A different command still asks. Press **Ask again** and repeat the first: it asks. A command such as `date > out.txt` must have no third button.
+
 ## Offline checks
 
 - `cargo test -p globe-core readable` checks what a request and a tool row say, and that no field is left out.
 - `cargo test -p globe-core --test runtime` checks the process and its input and output with local scripts.
 - `cargo test -p globe --lib chat::` checks the composer, permission decisions, questions and Stop.
+- `cargo test -p globe-core --test grants` checks which of Claude Code’s suggestions are offered, what is sent back and how each reads. `--test codex` covers Codex, and `cargo test -p globe --lib allowed` the card and the thread.
 - `cargo test -p globe --lib answer_keys` checks both keys against a scripted Claude Code, with the test clock in place of waiting.
 - `cargo test -p globe --lib live::` checks tool details, scrolling and streamed replies.
 - `cargo test -p globe --lib shell::` checks thread selection, drafts, renaming and archiving. `shell::tests::lifecycle` covers what adds a thread to the sidebar and what settles it.
@@ -56,7 +63,7 @@ The allow key answers only a request that has been in view for half a second, so
 |---|---|
 | Sidebar | `new-thread`, `thread-0`, `thread-status-0`, `thread-menu`, `waiting-threads`, `running-threads`, `draft-threads`, `draft-line-0`, `pinned-threads`, `other-threads`, `settled`, `archived` |
 | Thread | `rename`, `rename-save`, `rename-cancel`, `settle`, `settled-note`, `archive`, `composer`, `send`, `stop` |
-| Request | `request`, `choice-0-0`, `allow`, `deny`, `readable-file`, `readable-removed`, `readable-added`, `more-below` |
+| Request | `request`, `choice-0-0`, `allow`, `deny`, `allow-session`, `session-offer`, `allowed`, `ask-again`, `readable-file`, `readable-removed`, `readable-added`, `more-below` |
 | Reply | `live-transcript`, `live-answer`, `live-disclosure-2`, `live-summary`, `live-done`, `live-failed`, `live-declined`, `live-detail`, `latest` |
 
 Thread, choice and disclosure indices depend on the conversation. Restore uses the same selector as Archive, and Reopen the same as Settle. Answer uses the same selector as Allow once.

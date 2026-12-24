@@ -9,18 +9,23 @@ use serde_json::{Value, json};
 use std::{fs, path::Path, time::Duration};
 
 /// A CLI that asks to run a command for each prompt. It offers a rule for every
-/// prompt but those saying `plain`, and records its launches and the answers.
+/// prompt but those saying `plain`, a long one for those saying `long`, and
+/// records its launches and the answers.
 fn program(folder: &Path) -> std::path::PathBuf {
-    let request = |suggestions: Value| {
+    let request = |command: &str, suggestions: Value| {
         json!({"type":"control_request","request_id":"REQUEST","request":{
             "subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"call",
-            "input":{"command":"git commit -m one"},
+            "input":{"command":command},
             "permission_suggestions":suggestions}})
         .to_string()
     };
-    let offered = request(json!([{"type":"addRules","behavior":"allow",
-        "destination":"localSettings",
-        "rules":[{"toolName":"Bash","ruleContent":"git commit *"}]}]));
+    let rule = |rule: &str| {
+        json!([{"type":"addRules","behavior":"allow","destination":"localSettings",
+            "rules":[{"toolName":"Bash","ruleContent":rule}]}])
+    };
+    let offered = request("git commit -m one", rule("git commit *"));
+    let words = "make every part of the whole project again ".repeat(30);
+    let long = request(&words, rule(&words));
     let init = json!({"type":"system","subtype":"init","session_id":"s","model":"m","cwd":"/"});
     let result = json!({"type":"result","subtype":"success","is_error":false,"session_id":"s",
         "result":"ok","result_index":0});
@@ -37,11 +42,12 @@ while IFS= read -r line; do
   case "$line" in
     *control_response*) printf '%s\n' "$line" >> answers; printf '%s\n' '{result}' ;;
     *plain*) printf '%s\n' '{init}'; printf '%s\n' '{plain}' | sed "s/REQUEST/$$-$n/" ;;
+    *long*) printf '%s\n' '{init}'; printf '%s\n' '{long}' | sed "s/REQUEST/$$-$n/" ;;
     *) printf '%s\n' '{init}'; printf '%s\n' '{offered}' | sed "s/REQUEST/$$-$n/" ;;
   esac
 done
 "#,
-            plain = request(json!([])),
+            plain = request("git commit -m one", json!([])),
         ),
     );
     program
@@ -125,6 +131,62 @@ fn a_request_is_allowed_for_the_session_only_by_its_own_button(cx: &mut TestAppC
     ask(&chat, cx, "third");
     assert_eq!(launches(), 2);
     assert!(cx.debug_bounds("allowed").is_none());
+    click(cx, "deny");
+    answered(&chat, cx);
+    chat.update(cx, |chat, _| chat.shutdown());
+}
+
+#[gpui::test]
+fn a_long_offer_in_a_small_window_keeps_every_button(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let folder = tempfile::tempdir().unwrap();
+    let program = program(folder.path());
+    let worker = Worker::start(folder.path().into());
+    let (chat, cx) = open(cx, Record::new(folder.path().into()), &worker);
+    cx.simulate_resize(size(px(448.), px(484.)));
+    chat.update(cx, |chat, _| chat.executable = Some(program));
+    ask(&chat, cx, "long");
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    cx.run_until_parked();
+    let card = cx.debug_bounds("request").unwrap();
+    for button in ["allow-session", "deny", "allow"] {
+        let bounds = cx.debug_bounds(button).unwrap();
+        assert!(
+            bounds.bottom() <= card.bottom(),
+            "{button} {bounds:?} {card:?}"
+        );
+    }
+    let composer = cx.debug_bounds("composer").unwrap();
+    assert!(card.bottom() <= composer.top());
+    assert!(composer.bottom() <= px(484.), "{composer:?}");
+    // Neither the request nor what is offered is squeezed to less than two lines.
+    for part in ["request-text", "session-offer"] {
+        let height = cx.debug_bounds(part).unwrap().size.height;
+        assert!(height >= px(40.), "{part} {height:?}");
+    }
+    click(cx, "allow-session");
+    answered(&chat, cx);
+    let answer = last_answer(folder.path());
+    assert!(matches!(answer, Decision::AllowForSession { .. }));
+
+    // With something already allowed, a second long request still fits.
+    let folded = |cx: &mut VisualTestContext| cx.debug_bounds("allowed").unwrap().size.height;
+    let listed = folded(cx);
+    ask(&chat, cx, "long");
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    cx.run_until_parked();
+    assert!(folded(cx) < listed);
+    let card = cx.debug_bounds("request").unwrap();
+    for button in ["allow-session", "deny", "allow"] {
+        let bounds = cx.debug_bounds(button).unwrap();
+        assert!(
+            bounds.bottom() <= card.bottom(),
+            "{button} {bounds:?} {card:?}"
+        );
+    }
+    let composer = cx.debug_bounds("composer").unwrap();
+    assert!(composer.bottom() <= px(484.), "{composer:?}");
     click(cx, "deny");
     answered(&chat, cx);
     chat.update(cx, |chat, _| chat.shutdown());

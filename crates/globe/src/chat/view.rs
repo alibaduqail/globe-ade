@@ -304,7 +304,9 @@ impl Chat {
         let mut body = div()
             .flex()
             .flex_col()
-            .when(empty, |body| body.flex_1().min_h_0())
+            // A request card gives up height rather than push the composer out.
+            .min_h_0()
+            .when(empty, |body| body.flex_1())
             .w_full()
             .max_w(px(900.))
             .px(inset)

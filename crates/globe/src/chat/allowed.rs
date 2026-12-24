@@ -12,9 +12,10 @@ use gpui::{prelude::*, *};
 use gpui_component::tooltip::Tooltip;
 
 /// Each grant in words, with the command, path or host under it. A long list
-/// scrolls inside `max_height` and says that there is more.
+/// scrolls inside `max_height`, its heading with it, and says that there is more.
 fn list(
     key: SharedString,
+    heading: Option<String>,
     grants: &[Grant],
     max_height: Pixels,
     window: &mut Window,
@@ -44,6 +45,12 @@ fn list(
         .flex()
         .flex_col()
         .gap(px(4.))
+        .children(heading.map(|heading| {
+            div()
+                .flex_shrink_0()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(heading)
+        }))
         .children(lines);
     crate::readable::with_more_below(key, content, window, cx)
 }
@@ -77,20 +84,18 @@ impl Chat {
     ) -> Div {
         let provider = self.active_provider().name();
         let key = SharedString::from(format!("offer-{}", request.as_str()));
+        let heading = format!("“Allow for session” covers, while {provider} runs:");
         let height = window.viewport_size().height * 0.12;
         div()
             .debug_selector(|| "session-offer".into())
             .flex()
             .flex_col()
+            // The request above gives up height first, so this stays in view.
             .flex_shrink_0()
-            .gap(px(4.))
             .pt(px(8.))
             .border_t_1()
             .border_color(rgb(0x4a4558))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(format!(
-                "“Allow for session” lets {provider} do this without asking until it restarts:"
-            )))
-            .child(list(key, grants, height, window, cx))
+            .child(list(key, Some(heading), grants, height, window, cx))
     }
 
     pub(super) fn session_button(
@@ -132,6 +137,9 @@ impl Chat {
             format!("Restarts {provider} for your next message. Anything it left running stops")
         };
         let height = window.viewport_size().height * 0.12;
+        // A request card needs the room more, so the list waits until it is answered.
+        let grants = self.request_id().is_none().then_some(grants);
+        let entries = grants.map(|g| list("allowed-list".into(), None, &g, height, window, cx));
         Some(
             div()
                 .debug_selector(|| "allowed".into())
@@ -167,7 +175,7 @@ impl Chat {
                                 .on_click(cx.listener(|this, _, _, cx| this.ask_again(cx))),
                         ),
                 )
-                .child(list("allowed-list".into(), &grants, height, window, cx)),
+                .children(entries),
         )
     }
 }

@@ -166,6 +166,7 @@ impl Chat {
                 )
             }
         };
+        let label = format!("{label}  {}", crate::shell::allow_keys(cx));
         let deny = match self.replying_to(cx) {
             Some(_) => format!("{}  ↵", self.decline_name()),
             None => "Deny".into(),
@@ -186,7 +187,7 @@ impl Chat {
                 .border_color(rgb(0x645b79))
                 .text_size(px(13.))
                 .child(crate::readable::with_more_below(
-                    format!("request-scroll-{}", request.id.as_str()).into(),
+                    super::answer_keys::scroll_key(&request.id),
                     content,
                     window,
                     cx,

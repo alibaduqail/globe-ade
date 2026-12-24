@@ -17,6 +17,7 @@ use gpui_component::{
 };
 use std::time::{Duration, Instant};
 
+mod answer_keys;
 mod checkout;
 mod composer;
 mod mentions;
@@ -101,6 +102,7 @@ pub(crate) struct Chat {
     shown: Option<Shown>,
     draft_save: Option<Task<()>>,
     rename: Option<Entity<InputState>>,
+    keys: answer_keys::AnswerKeys,
 }
 
 impl Chat {
@@ -140,6 +142,7 @@ impl Chat {
             shown: None,
             draft_save: None,
             rename: None,
+            keys: Default::default(),
         }
     }
 
@@ -179,13 +182,18 @@ impl Chat {
                 .default_value(text)
         });
         draft.update(cx, |draft, cx| draft.set_selected_range(end..end, cx));
-        cx.subscribe_in(&draft, window, |this, _, event: &InputEvent, window, cx| {
-            if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
-                this.submit(window, cx);
-            } else if matches!(event, InputEvent::Change) {
-                this.draft_changed(cx);
-            }
-        })
+        cx.subscribe_in(
+            &draft,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter {
+                    shift: false,
+                    secondary,
+                } if !(*secondary && this.keys.press_taken) => this.submit(window, cx),
+                InputEvent::Change => this.draft_changed(cx),
+                _ => {}
+            },
+        )
         .detach();
         cx.observe_global::<Catalog>(|chat, cx| {
             crate::models::share(chat.thread.engine(), cx);
@@ -467,6 +475,9 @@ impl Chat {
         }
         let request = self.thread.request_id();
         if self.asked != request {
+            if self.asked.is_some() {
+                self.keys.request_left = Some(cx.background_executor().now());
+            }
             self.asked = request;
             self.choices.clear();
             let hint = self.placeholder();

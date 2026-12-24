@@ -133,7 +133,7 @@ Check which folder the agent will work in.
 - **With Git**, sending the first message or opening a tool in a new chat creates a separate worktree from the selected base. Newer edits stay in your original folder. When the agent finishes, click **Changes** to review its work.
 - **Without Git**, agents edit files directly in the folder you opened. All chats for that project share those files.
 
-Agents can take some actions without asking, and on **Bypass permissions** they never ask first. When an agent asks for permission, the request shows the command, or the file and the lines it changes, and every other setting of the call. Choose **Allow once** or **Deny**. Clicking **Stop** interrupts the agent. It doesn't undo earlier edits.
+Agents can take some actions without asking, and on **Bypass permissions** they never ask first. When an agent asks for permission, the request shows the command, or the file and the lines it changes, and every other setting of the call. Choose **Allow once** or **Deny**, or press **⌘↩** to allow. The key answers the request on screen in the focused thread, once every part of a question has a choice. A request that has only just appeared doesn’t take it, and while it says **More below** the key scrolls instead. It also does nothing while you type in a field other than the composer. Clicking **Stop** or pressing **⌘.** interrupts the agent. It doesn't undo earlier edits.
 
 Globe saves your chats on your computer without encrypting them. Each provider can send your messages and relevant project content to its online service.
 

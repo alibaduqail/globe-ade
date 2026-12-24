@@ -1,6 +1,12 @@
-use crate::history::{History, Listing, Record};
+use crate::{
+    history::{History, Listing, Record},
+    roster::{self, Roster},
+};
 use async_channel::{Receiver, Sender};
-use globe_core::git::{self, Worktree};
+use globe_core::{
+    git::{self, Worktree},
+    runtime::Started,
+};
 use std::{path::PathBuf, thread};
 
 type Reply<T> = Sender<Result<T, String>>;
@@ -26,15 +32,25 @@ pub struct Created {
 pub struct Archive {
     queue: Sender<Job>,
     worktrees: PathBuf,
+    /// Missing when its file couldn't be made. Agents then run unlisted.
+    roster: Option<Roster>,
 }
 
 pub struct Worker {
     pub archive: Archive,
+    /// The last Globe to use this folder ended without quitting.
+    pub crashed: bool,
     handle: Option<thread::JoinHandle<()>>,
 }
 
 impl Worker {
+    /// Takes charge of a data folder. Agents that a crash left running have ended
+    /// when this returns, so that no thread can resume a session they still use.
     pub fn start(root: PathBuf) -> Self {
+        let crashed = roster::end_leftovers(&root);
+        let roster = Roster::open(&root)
+            .inspect_err(|error| eprintln!("Couldn’t list agents in {}: {error}", root.display()))
+            .ok();
         let (tx, rx) = async_channel::unbounded();
         let worktrees = root.join("worktrees");
         let handle = thread::spawn(move || {
@@ -69,7 +85,9 @@ impl Worker {
             archive: Archive {
                 queue: tx,
                 worktrees,
+                roster,
             },
+            crashed,
             handle: Some(handle),
         }
     }
@@ -78,6 +96,12 @@ impl Worker {
         self.archive.queue.close();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
+        }
+        // Unwinding from a panic also comes through here, and that is a crash.
+        if let Some(roster) = &self.archive.roster
+            && !thread::panicking()
+        {
+            roster.close();
         }
     }
 }
@@ -89,6 +113,11 @@ impl Drop for Worker {
 }
 
 impl Archive {
+    /// Lists an agent that starts, until Globe quits.
+    pub(crate) fn note_agent(&self) -> Started {
+        roster::note(self.roster.clone())
+    }
+
     pub fn worktree_root(&self, record: &Record) -> PathBuf {
         record
             .origin

@@ -108,6 +108,10 @@ impl Thread {
                 return Err(self.missing_provider());
             };
             let resume = self.record.resume(&model);
+            let started = match &self.archive {
+                Some(archive) => archive.note_agent(),
+                None => Box::new(|_| ()),
+            };
             let (runtime, updates) = match model.provider {
                 Provider::Claude => runtime::start_claude(
                     program,
@@ -115,6 +119,7 @@ impl Thread {
                     &self.record.session,
                     resume,
                     settings.clone(),
+                    started,
                 ),
                 Provider::Codex => runtime::start_codex(
                     program,
@@ -123,6 +128,7 @@ impl Thread {
                     resume,
                     model.backend.clone(),
                     settings.clone(),
+                    started,
                 ),
             };
             self.agents += 1;

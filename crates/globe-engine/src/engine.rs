@@ -21,13 +21,16 @@ use crate::{
     thread::{Acted, Action, Effect, Queue, State, Summary, Thread},
 };
 use async_channel::{Receiver, Sender};
+use async_io::{Timer, block_on};
+use futures_lite::future::FutureExt;
 use globe_core::{
     git::{Checked, Workspace},
     runtime::Update,
-    session::{BlockId, RequestId},
+    session::{BlockId, Event, RequestId},
 };
 use std::{
     collections::{HashMap, HashSet},
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard},
     thread::{self, JoinHandle},
@@ -201,6 +204,8 @@ struct Inner {
     /// told of it, so that its composer keeps the same words.
     theirs: Option<String>,
     watched: Option<watch::Watched>,
+    #[cfg(feature = "test-support")]
+    trip: bool,
 }
 
 struct Slot {
@@ -349,6 +354,8 @@ impl Engine {
                 closed: false,
                 theirs: None,
                 watched: None,
+                #[cfg(feature = "test-support")]
+                trip: false,
             }),
         });
         lists.threads.insert(id, slot.clone());
@@ -557,7 +564,7 @@ impl ThreadHandle {
                 Effect::Ready(cwd) => Notice::Ready(cwd),
                 Effect::Agent(agent, updates) => {
                     let handle = self.clone();
-                    inner.pump = Some(thread::spawn(move || handle.pump(agent, updates)));
+                    inner.pump = Some(thread::spawn(move || handle.follow(agent, updates)));
                     continue;
                 }
                 Effect::Check(workspace) => {
@@ -638,9 +645,22 @@ impl ThreadHandle {
         });
     }
 
+    /// [`ThreadHandle::pump`], which ends the reply if it panics. Nobody else
+    /// reads the agent, so the thread would wait for it until Globe restarts.
+    fn follow(&self, agent: u64, updates: Receiver<Update>) {
+        if catch_unwind(AssertUnwindSafe(|| self.pump(agent, updates))).is_err() {
+            let error = "Globe lost track of the agent, so the reply was cut off.";
+            let end = Event::ProcessExited { code: None };
+            self.receive(
+                agent,
+                [Update::Error(error.into()), Update::Event(end)].into_iter(),
+            );
+        }
+    }
+
     /// Reads the agent a frame's worth at a time, while the thread still runs it.
     fn pump(&self, agent: u64, updates: Receiver<Update>) {
-        while let Ok(first) = updates.recv_blocking() {
+        while let Some(first) = self.next(&updates) {
             let rest = std::iter::from_fn(|| updates.try_recv().ok());
             let batch = std::iter::once(first).chain(rest).take(BATCH);
             if !self.receive(agent, batch) {
@@ -652,16 +672,40 @@ impl ThreadHandle {
         }
     }
 
+    /// Waits for the agent. When it goes quiet with text unsaved, saves that first.
+    fn next(&self, updates: &Receiver<Update>) -> Option<Update> {
+        let due = self.lock().thread.save_due();
+        if let Some(due) = due {
+            let timer = async {
+                Timer::at(due).await;
+                None
+            };
+            if let Some(update) = block_on(async { Some(updates.recv().await) }.or(timer)) {
+                return update.ok();
+            }
+            self.act(By::Engine, |inner| inner.thread.save_if_dirty());
+        }
+        updates.recv_blocking().ok()
+    }
+
     /// Applies what an agent said. Returns whether the thread still runs it.
     fn receive(&self, agent: u64, updates: impl Iterator<Item = Update>) -> bool {
         self.act(By::Engine, |inner| {
             if inner.thread.agent() != Some(agent) {
                 return false;
             }
+            #[cfg(feature = "test-support")]
+            assert!(!std::mem::take(&mut inner.trip), "a test asked for this");
             let streamed = inner.thread.receive(&self.engine.catalog(), updates);
             inner.news.heard.add(streamed);
             true
         })
+    }
+
+    /// Makes the agent's reader panic at the next thing the agent says.
+    #[cfg(feature = "test-support")]
+    pub fn trip_reader(&self) {
+        self.lock().trip = true;
     }
 
     /// Applies updates as the running agent's would be.

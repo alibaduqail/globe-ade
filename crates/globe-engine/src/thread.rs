@@ -43,6 +43,9 @@ pub use log::{Change, TurnHeader};
 pub use queue::Queue;
 pub use requests::{Reply, denial};
 
+/// The longest that text an agent sent stays only in memory.
+const SAVE_EVERY: Duration = Duration::from_secs(2);
+
 /// What the agent is doing, or how its last turn ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -547,6 +550,11 @@ impl Thread {
         }
     }
 
+    /// When what isn't saved yet has to be.
+    pub(crate) fn save_due(&self) -> Option<Instant> {
+        self.dirty.then(|| self.last_save + SAVE_EVERY)
+    }
+
     pub fn save_if_dirty(&mut self) {
         if self.dirty {
             self.save();
@@ -831,7 +839,8 @@ impl Thread {
             }
         }
         self.retire_agent();
-        if self.dirty && (checkpoint || self.last_save.elapsed() >= Duration::from_secs(2)) {
+        // The owner calls [`Thread::save_if_dirty`] when it is due and the agent pauses.
+        if self.dirty && (checkpoint || self.last_save.elapsed() >= SAVE_EVERY) {
             self.save()
         }
         if completed {

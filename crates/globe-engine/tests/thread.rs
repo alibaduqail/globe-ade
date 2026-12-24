@@ -1,0 +1,262 @@
+//! A thread runs with no window: this owner carries out its effects on the test's
+//! own thread, with the recorded Claude Code exchanges as its CLI.
+
+#![allow(clippy::disallowed_methods, clippy::unwrap_used)]
+
+mod common;
+
+use async_channel::Receiver;
+use common::{RESULT, replay};
+use globe_core::{
+    claude,
+    runtime::Update,
+    session::{Command, Decision, ItemContent, Outcome, TurnState},
+};
+use globe_engine::{
+    archive::Worker,
+    history::{History, Record},
+    models::{Catalog, Model},
+    thread::{Effect, Refusal, Reply, State, Thread},
+};
+use std::fs;
+
+const TEXT: &str = include_str!("../../../fixtures/claude-code/text.jsonl");
+
+struct Owner {
+    thread: Thread,
+    catalog: Catalog,
+    agent: Option<(u64, Receiver<Update>)>,
+    /// The prompts the thread said the agent has.
+    sent: Vec<String>,
+    worker: Worker,
+    dir: tempfile::TempDir,
+}
+
+impl Owner {
+    /// A new thread whose CLI is this script.
+    fn new(script: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("replay");
+        globe_testing::script(&program, script);
+        let worker = Worker::start(dir.path().join("support"));
+        let record = Record::new(dir.path().to_owned());
+        let mut thread = Thread::new(record, Some(worker.archive.clone()), Model::default());
+        thread.use_program(program);
+        Self {
+            thread,
+            catalog: Catalog::loading(),
+            agent: None,
+            sent: Vec::new(),
+            worker,
+            dir,
+        }
+    }
+
+    /// Does what the thread asks, as its owner must.
+    fn carry_out(&mut self) {
+        loop {
+            let effects = self.thread.take_effects();
+            if effects.is_empty() {
+                return;
+            }
+            for effect in effects {
+                match effect {
+                    Effect::Agent(id, updates) => self.agent = Some((id, updates)),
+                    Effect::Save(reply) => {
+                        let saved = matches!(reply.recv_blocking(), Ok(Ok(())));
+                        self.thread.saved(saved);
+                    }
+                    Effect::Sent(text) => self.sent.push(text),
+                    Effect::Record(_) => panic!("no remote client asked"),
+                    Effect::Changed | Effect::Taken { .. } | Effect::Declined(_) => {}
+                    Effect::Check(_) | Effect::Create(_) | Effect::Moved | Effect::Ready(_) => {
+                        panic!("a folder outside Git needs no step")
+                    }
+                }
+            }
+        }
+    }
+
+    fn submit(&mut self, text: &str) {
+        self.thread.submit(&self.catalog, text).unwrap();
+        self.carry_out();
+    }
+
+    /// Feeds the thread what its agent says until `done`.
+    fn run_until(&mut self, done: impl Fn(&Thread) -> bool) {
+        while !done(&self.thread) {
+            let (id, updates) = self.agent.clone().expect("an agent has started");
+            let update = updates.recv_blocking().expect("the agent still talks");
+            if self.thread.agent() == Some(id) {
+                let _ = self.thread.receive(&self.catalog, [update]);
+                self.carry_out();
+            }
+        }
+    }
+
+    /// The lines the CLI was sent.
+    fn received(&self) -> Vec<Command> {
+        fs::read_to_string(self.dir.path().join("received"))
+            .unwrap()
+            .lines()
+            .map(|line| claude::parse_host_line(line).unwrap().command)
+            .collect()
+    }
+
+    fn reply(&self) -> String {
+        reply(self.thread.record())
+    }
+}
+
+fn reply(record: &Record) -> String {
+    let turn = record.session.turns().last().unwrap();
+    turn.items
+        .iter()
+        .filter_map(|item| match &item.content {
+            ItemContent::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_prompt_gets_a_finished_reply_and_is_saved() {
+    let mut owner = Owner::new(&replay(TEXT, &[]));
+    owner.submit("What is a git worktree?");
+    assert!(owner.thread.busy());
+    owner.run_until(|thread| !thread.busy());
+    assert_eq!(owner.thread.state(), State::Done);
+    assert_eq!(owner.sent, ["What is a git worktree?"]);
+    let reply = owner.reply();
+    assert!(!reply.is_empty());
+    owner.thread.shutdown();
+    owner.worker.finish();
+    let saved = History::new(owner.dir.path().join("support"))
+        .load(owner.dir.path())
+        .unwrap();
+    assert_eq!(self::reply(&saved[0]), reply);
+}
+
+#[test]
+fn a_queued_prompt_goes_out_when_the_reply_ends() {
+    let two = include_str!("../../../fixtures/claude-code/two-turns.jsonl");
+    let mut owner = Owner::new(&replay(two, &[RESULT]));
+    owner.submit("Reply with only the word: one.");
+    owner.run_until(Thread::can_queue);
+    owner.submit("Reply with only the word: two.");
+    assert_eq!(owner.thread.queue().len(), 1);
+    fs::write(owner.dir.path().join("release"), "").unwrap();
+    owner.run_until(|thread| thread.record().session.turns().len() == 2 && !thread.busy());
+    assert!(owner.thread.queue().is_empty());
+    assert_eq!(owner.received().len(), 2);
+    // Only a prompt that never waited is reported as sent.
+    assert_eq!(owner.sent, ["Reply with only the word: one."]);
+    assert_eq!(owner.thread.state(), State::Done);
+}
+
+#[test]
+fn a_request_is_allowed_or_denied() {
+    for (fixture, allow) in [
+        (
+            include_str!("../../../fixtures/claude-code/permission-allow.jsonl"),
+            true,
+        ),
+        (
+            include_str!("../../../fixtures/claude-code/permission-deny.jsonl"),
+            false,
+        ),
+    ] {
+        let mut owner = Owner::new(&replay(fixture, &[]));
+        owner.submit("Create hello.txt");
+        owner.run_until(|thread| thread.request_id().is_some());
+        assert_eq!(owner.thread.state(), State::Waiting);
+        let request = owner.thread.request_id().unwrap();
+        let answer = if allow {
+            Reply::Allow {
+                choices: Vec::new(),
+            }
+        } else {
+            Reply::Deny { reason: None }
+        };
+        owner
+            .thread
+            .answer(&owner.catalog, &request, answer)
+            .unwrap();
+        owner.carry_out();
+        // Another answer can't follow the first.
+        let again = owner
+            .thread
+            .answer(&owner.catalog, &request, Reply::Deny { reason: None });
+        assert_eq!(again, Err(Refusal::Answering));
+        owner.run_until(|thread| !thread.busy());
+        let Some(Command::Answer { decision, .. }) = owner.received().pop() else {
+            panic!("no answer was sent");
+        };
+        assert_eq!(matches!(decision, Decision::Allow { .. }), allow);
+        assert_eq!(owner.thread.state(), State::Done);
+    }
+}
+
+#[test]
+fn stop_interrupts_the_reply() {
+    let interrupt = include_str!("../../../fixtures/claude-code/permission-interrupt.jsonl");
+    let mut owner = Owner::new(&replay(interrupt, &[]));
+    assert_eq!(owner.thread.stop(), Err(Refusal::Idle));
+    owner.submit("Create hello.txt");
+    owner.run_until(|thread| thread.request_id().is_some());
+    owner.thread.stop().unwrap();
+    owner.carry_out();
+    assert_eq!(owner.thread.stop(), Err(Refusal::Stopping));
+    owner.run_until(|thread| !thread.busy());
+    assert_eq!(owner.received().pop(), Some(Command::Interrupt));
+    assert_eq!(owner.thread.state(), State::Stopped);
+}
+
+#[test]
+fn shutdown_during_a_reply_keeps_what_the_agent_said() {
+    // The CLI says all but the result, then exits. The owner reads only the start.
+    let lines: Vec<_> = TEXT
+        .lines()
+        .filter(|line| !line.contains(r#""type": "result""#))
+        .collect();
+    let mut owner = Owner::new(&replay(&lines.join("\n"), &[]));
+    owner.submit("What is a git worktree?");
+    owner.run_until(|thread| !thread.record().session.turns().is_empty());
+    assert_eq!(owner.reply(), "");
+    let (_, updates) = owner.agent.clone().unwrap();
+    // Closed once everything the CLI said is queued.
+    while !updates.is_closed() {
+        std::thread::yield_now();
+    }
+    owner.thread.shutdown();
+    let said = owner.reply();
+    assert!(said.contains("worktree"), "{said:?}");
+    owner.worker.finish();
+    let saved = History::new(owner.dir.path().join("support"))
+        .load(owner.dir.path())
+        .unwrap();
+    assert_eq!(reply(&saved[0]), said);
+    assert!(!matches!(
+        saved[0].session.turns()[0].state,
+        TurnState::Finished(Outcome::Completed)
+    ));
+}
+
+#[test]
+fn a_session_that_cannot_be_resumed_asks_for_a_fresh_start() {
+    let mut owner = Owner::new(&replay(TEXT, &[]));
+    owner.submit("first");
+    owner.run_until(|thread| !thread.busy() && thread.agent().is_none());
+    let gone = include_str!("../../../fixtures/claude-code/resume-missing.jsonl");
+    let program = owner.dir.path().join("gone");
+    globe_testing::script(&program, &(replay(gone, &[]) + "exit 1\n"));
+    owner.thread.use_program(program);
+    owner.submit("again");
+    owner.run_until(|thread| !thread.busy() && thread.agent().is_none());
+    assert!(owner.thread.session_lost());
+    assert!(owner.thread.error().unwrap().contains("can't resume"));
+    let index = *owner.thread.record().sources.last_key_value().unwrap().0;
+    owner.thread.start_fresh(index).unwrap();
+    assert!(!owner.thread.session_lost() && owner.thread.error().is_none());
+    assert_eq!(owner.thread.record().resume(&Model::default()), None);
+}

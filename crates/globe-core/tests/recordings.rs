@@ -154,6 +154,7 @@ fn a_tool_call_without_files_names_none() {
         name: "Tool".into(),
         input: ToolInput::Complete(input),
         result: None,
+        declined: false,
     };
     for input in [
         json!({ "command": "ls" }),
@@ -378,4 +379,19 @@ fn a_model_named_without_its_version_gets_it_from_the_description() {
     assert_eq!(named("Opus 5.6", "For complex work"), "Opus 5.6");
     assert_eq!(named("Opus", "Opus for 2 kinds of work"), "Opus");
     assert_eq!(named("Opus", "For complex work"), "Opus");
+}
+
+#[test]
+fn a_call_the_user_declined_is_marked_and_an_allowed_one_is_not() {
+    for (name, declined) in [("permission-deny", true), ("permission-allow", false)] {
+        let replay = replay(recording(name));
+        let items = replay.session.turns().iter().flat_map(|turn| &turn.items);
+        let marked: Vec<_> = items
+            .filter_map(|item| match &item.content {
+                ItemContent::ToolCall(call) => Some(call.declined),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(marked, [declined], "{name}");
+    }
 }

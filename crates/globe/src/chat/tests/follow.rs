@@ -40,7 +40,7 @@ fn a_sent_prompt_brings_the_transcript_to_its_end(cx: &mut TestAppContext) {
     let tmp = tempfile::tempdir().unwrap();
     let worker = Worker::start(tmp.path().join("support"));
     let (chat, w) = open(cx, Record::new(tmp.path().into()), &worker);
-    chat.update(w, |c, _| c.executable = Some(program(tmp.path())));
+    chat.update(w, |c, _| c.thread.use_program(program(tmp.path())));
     fs::write(tmp.path().join("release"), "").unwrap();
     long_history(&chat, w);
 
@@ -53,7 +53,7 @@ fn a_sent_prompt_brings_the_transcript_to_its_end(cx: &mut TestAppContext) {
             _ => click(w, "send"),
         }
         assert!(at_end(w), "{send}");
-        wait(&chat, w, |c| c.turns().len() > turns && !c.busy());
+        wait(&chat, w, |c| c.turns().len() > turns && !c.thread.busy());
         assert!(at_end(w), "the reply to {send} is out of view");
     }
     chat.update(w, |c, _| c.shutdown());
@@ -66,12 +66,12 @@ fn only_what_the_user_sends_now_moves_the_transcript(cx: &mut TestAppContext) {
     let tmp = tempfile::tempdir().unwrap();
     let worker = Worker::start(tmp.path().join("support"));
     let (chat, w) = open(cx, Record::new(tmp.path().into()), &worker);
-    chat.update(w, |c, _| c.executable = Some(program(tmp.path())));
+    chat.update(w, |c, _| c.thread.use_program(program(tmp.path())));
     let release = tmp.path().join("release");
     long_history(&chat, w);
     w.simulate_input("first");
     w.simulate_keystrokes("enter");
-    wait(&chat, w, |c| c.can_queue());
+    wait(&chat, w, |c| c.thread.can_queue());
 
     // A queued follow-up shows above the composer, so the reader stays put, also when it is sent.
     scroll_up(w);
@@ -80,22 +80,24 @@ fn only_what_the_user_sends_now_moves_the_transcript(cx: &mut TestAppContext) {
     assert!(w.debug_bounds("queue-bar").is_some());
     assert!(!at_end(w), "queueing moved the transcript");
     fs::write(&release, "").unwrap();
-    wait(&chat, w, |c| c.turns().len() == 3 && !c.busy());
+    wait(&chat, w, |c| c.turns().len() == 3 && !c.thread.busy());
     assert!(!at_end(w), "the queue moved the transcript");
 
     // Resume is the user sending it now.
     fs::remove_file(&release).unwrap();
     w.simulate_input("third");
     w.simulate_keystrokes("enter");
-    wait(&chat, w, |c| c.can_queue());
+    wait(&chat, w, |c| c.thread.can_queue());
     w.simulate_input("fourth");
     w.simulate_keystrokes("enter");
-    chat.update(w, |c, _| c.queue.paused = true);
+    // The queue waits while the model picker is open, and stays paused after it.
+    click(w, "choose-model");
     fs::write(&release, "").unwrap();
-    wait(&chat, w, |c| !c.busy());
+    wait(&chat, w, |c| !c.thread.busy());
+    w.simulate_keystrokes("escape");
     scroll_up(w);
     click(w, "queue-resume");
     assert!(at_end(w), "resume");
-    wait(&chat, w, |c| c.turns().len() == 5 && !c.busy());
+    wait(&chat, w, |c| c.turns().len() == 5 && !c.thread.busy());
     chat.update(w, |c, _| c.shutdown());
 }

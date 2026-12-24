@@ -179,12 +179,31 @@ impl RunPanel {
         });
     }
 
+    /// Saves the commands, so that one worth running is still there tomorrow.
+    /// Overrides can hold a key, so only Save writes them to disk. What another
+    /// thread saved meanwhile stays, and Reload or Overwrite decides.
+    fn keep_commands(&mut self, cx: &mut Context<Self>) {
+        let saved = self.settings.read(cx).clone();
+        let kept = Environment {
+            variables: saved.variables.clone(),
+            ..self.draft(cx)
+        };
+        if self.base == saved && kept != saved {
+            self.base = kept.clone();
+            self.settings.update(cx, |settings, cx| {
+                *settings = kept;
+                cx.notify();
+            });
+        }
+    }
+
     fn run(&mut self, index: usize, cx: &mut Context<Self>) {
         let command = self.commands[index].read(cx).value();
         if command.trim().is_empty() || self.runner.read(cx).busy() {
             return;
         }
         if let Ok(variables) = self.draft(cx).variables() {
+            self.keep_commands(cx);
             self.runner.update(cx, |runner, cx| {
                 runner.run(self.workspace.clone(), command.to_string(), variables, cx);
             });
@@ -474,7 +493,46 @@ mod tests {
     }
 
     #[gpui::test]
-    fn only_save_shares_a_draft_and_only_run_starts_the_command(cx: &mut TestAppContext) {
+    fn running_a_command_saves_it_but_not_the_overrides(cx: &mut TestAppContext) {
+        let (_dir, settings, cx) = open(cx);
+        cx.simulate_input("sleep 10");
+        click(cx, "run-variables");
+        cx.simulate_input("API_KEY=secret");
+        click(cx, "run-setup");
+        assert!(cx.debug_bounds("run-stop").is_some());
+        let commands = Environment {
+            setup: "sleep 10".into(),
+            ..Environment::default()
+        };
+        assert_eq!(settings.read_with(cx, |s, _| s.clone()), commands);
+        click(cx, "run-stop");
+        // The overrides are still in the form, and Save keeps them.
+        click(cx, "run-save");
+        assert_eq!(
+            settings.read_with(cx, |s, _| s.variables.clone()),
+            "API_KEY=secret"
+        );
+    }
+
+    #[gpui::test]
+    fn running_a_command_leaves_what_another_thread_saved(cx: &mut TestAppContext) {
+        let (_dir, settings, cx) = open(cx);
+        cx.simulate_input("sleep 1");
+        settings.update(cx, |s, cx| {
+            s.setup = "echo theirs".into();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        click(cx, "run-setup");
+        assert_eq!(
+            settings.read_with(cx, |s, _| s.setup.clone()),
+            "echo theirs"
+        );
+        assert!(cx.debug_bounds("run-reload").is_some());
+    }
+
+    #[gpui::test]
+    fn saving_starts_nothing_and_a_conflict_waits_for_a_choice(cx: &mut TestAppContext) {
         let (dir, settings, cx) = open(cx);
         cx.simulate_input("echo setup");
         click(cx, "run-build-input");

@@ -20,6 +20,16 @@ With the agent idle, open **Changes**. Select a file to preview its working, sta
 - **Merge…** requires a clean thread and a clean original checkout on the selected base branch. Exercise both fast-forward and divergent histories. A conflict should leave the original checkout intact.
 - **Push…** sends the reviewed commit to the thread branch on `origin` after confirmation. Test cancellation and rejection of a non-fast-forward update.
 
+## When Git refuses
+
+The reason appears in red above the commit box. It keeps line breaks, opens at its end, and holds at most the last 40 lines. A URL is shown as `(URL hidden)`.
+
+- A `pre-commit` hook that prints several lines and exits 1 shows what it printed, not just the first line.
+- A branch name that already exists in **Set up…** shows `fatal: a branch named '…' already exists`.
+- Unstage everything outside Globe with `git reset`, then **Commit staged**: it says that nothing is staged.
+- Push to the thread branch from a second clone, commit in Globe, then **Push…**: it says that origin has commits the branch doesn’t, and names the `git pull --rebase` command to run in **Terminal**.
+- A `pre-receive` hook on the bare remote shows its `remote:` lines. It isn't reported as missing commits.
+
 ## Offline checks
 
 | Command | Coverage |

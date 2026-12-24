@@ -2,7 +2,6 @@
 //! foreground folder is watched. Returning to a space refreshes its graph.
 
 use crate::{
-    archive::Worker,
     chat::Chat,
     graph::Graph,
     history::Record,
@@ -14,8 +13,10 @@ use crate::{
     theme::{self, Accent, Theme},
     work::{self, Part},
 };
+use globe_engine::engine::{Engine, Feed};
 use gpui::{prelude::*, *};
 use pane::{Pane, reusable};
+use phone::PhoneAccess;
 use settings::Panel;
 pub(crate) use sidebar::SpaceTip;
 pub(crate) use startup::Startup;
@@ -135,7 +136,8 @@ pub struct Shell {
     /// The thread the user is dragging. It outlives the drag.
     lifted: Option<EntityId>,
     preferences: Option<PathBuf>,
-    worker: Option<Worker>,
+    /// Owns every thread and what saves them.
+    engine: Engine,
     watcher: Option<(PathBuf, Task<()>)>,
     grain: Arc<RenderImage>,
     welcome: Option<welcome::Step>,
@@ -149,9 +151,11 @@ pub struct Shell {
     dial: dial::Dial,
     focus: FocusHandle,
     subscriptions: Entity<Subscriptions>,
+    phone: Entity<PhoneAccess>,
     swipe: Swipe,
     slide: Option<Slide>,
     error: Option<&'static str>,
+    unread: unread::Unread,
 }
 
 impl Shell {
@@ -165,10 +169,13 @@ impl Shell {
         let Startup {
             preferences,
             first_run,
+            damage,
             settings,
             worker,
             threads,
+            phone,
         } = startup;
+        let engine = Engine::new(worker);
         if !test {
             // Decoding the artwork for the Dock takes longer than building the
             // shell. The second callback runs once the first frame is on screen.
@@ -182,13 +189,15 @@ impl Shell {
             switcher: Self::pane(Self::switcher, cx),
             icon: settings.icon,
             sidebar_width: settings.sidebar_width,
-            sidebar_collapsed: settings.sidebar_collapsed,
+            // A collapsed sidebar would hide what couldn't be read.
+            sidebar_collapsed: settings.sidebar_collapsed && damage.is_none(),
             sidebar_drag_offset: None,
             peek: None,
             finder: None,
             thread_menu: None,
             lifted: None,
-            worker,
+            phone: cx.new(|cx| PhoneAccess::new(engine.clone(), phone, cx)),
+            engine,
             preferences,
             watcher: None,
             grain: theme::dither(),
@@ -206,10 +215,12 @@ impl Shell {
             swipe: Swipe::default(),
             slide: None,
             error: None,
+            unread: unread::Unread::new(damage),
         };
         for project in settings.projects {
             this.insert(project, window, cx);
         }
+        this.share_spaces();
         for (index, reply) in threads {
             this.receive_threads(index, reply, window, cx);
         }
@@ -217,7 +228,10 @@ impl Shell {
         let load_error = this.error;
         Self::settle_idle_threads(cx);
         // Outside the settings, only a chat shows model names, and it draws itself.
+        crate::models::share(&this.engine, cx);
+        this.follow_engine(window, cx);
         cx.observe_global::<Catalog>(|shell, cx| {
+            crate::models::share(&shell.engine, cx);
             if shell.panel.is_some() {
                 cx.notify();
             }
@@ -229,6 +243,11 @@ impl Shell {
             async {}
         })
         .detach();
+        Self::follow_return(window, cx);
+        if let Some(preferences) = &this.preferences {
+            let folder = startup::scratch_folder(preferences);
+            cx.set_global(crate::chat::scratch::Scratch(folder));
+        }
         let paths: Vec<_> = std::env::args_os()
             .skip(1)
             .map(PathBuf::from)
@@ -252,12 +271,43 @@ impl Shell {
         cx.new(|cx| Pane::new(&shell, draw, cx))
     }
 
+    /// Passes on what the engine says about threads no chat listens to, and
+    /// about those another client started.
+    fn follow_engine(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let feed = self.engine.feed();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(told) = feed.recv().await {
+                let heard = this.update_in(cx, |shell, window, cx| match told {
+                    Feed::Thread(id) => {
+                        let chats = shell.spaces.iter().flat_map(|space| &space.threads);
+                        let chat = chats.into_iter().find(|chat| chat.read(cx).id() == id);
+                        if let Some(chat) = chat.cloned() {
+                            chat.update(cx, |_, cx| cx.notify());
+                        }
+                    }
+                    Feed::Created(thread) => shell.show_created(&thread, window, cx),
+                });
+                if heard.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Gives a test shell somewhere to save.
+    #[cfg(test)]
+    fn use_storage(&mut self, root: PathBuf, cx: &App) {
+        self.engine = Engine::new(Some(crate::archive::Worker::start(root)));
+        crate::models::share(&self.engine, cx);
+    }
+
     fn shutdown(&mut self, cx: &mut App) {
+        // Phones first, so that none asks a stopping engine for anything.
+        self.phone.update(cx, |phone, _| phone.shutdown());
+        self.engine.shutdown();
         for space in &self.spaces {
             space.shutdown(cx);
-        }
-        if let Some(worker) = &mut self.worker {
-            worker.finish();
         }
     }
 
@@ -305,11 +355,32 @@ impl Shell {
         cx.notify();
     }
 
+    /// Tells the engine what the spaces are, for its other clients.
+    fn share_spaces(&self) {
+        let spaces = self.spaces.iter().map(|space| {
+            let project = &space.project;
+            globe_engine::engine::Space {
+                root: project.root.clone(),
+                name: project.name(),
+                symbol: project.profile.symbol.clone(),
+                colors: (
+                    project.theme.top.colors().0,
+                    project.theme.bottom.colors().0,
+                ),
+                model: project.profile.model.clone(),
+            }
+        });
+        self.engine.set_spaces(spaces.collect());
+    }
+
     fn save(&mut self) {
+        self.share_spaces();
         if self.welcome.is_some() {
             return;
         }
-        if let Some(file) = &self.preferences {
+        if let Some(file) = &self.preferences
+            && !self.unread.holds_the_only_copy()
+        {
             let snapshot = Settings {
                 active: self.active,
                 icon: self.icon,
@@ -981,6 +1052,7 @@ mod finder;
 mod imports;
 mod pane;
 mod peek;
+mod phone;
 mod profile;
 mod settings;
 mod shortcuts;
@@ -992,6 +1064,7 @@ mod switcher;
 mod thread_groups;
 mod thread_menu;
 mod threads;
+mod unread;
 mod welcome;
 
 #[cfg(test)]

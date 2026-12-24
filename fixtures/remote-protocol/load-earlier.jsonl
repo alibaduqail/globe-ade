@@ -1,0 +1,9 @@
+{"from":"host","message":{"type":"hello","protocol":{"min":1,"max":1},"host":{"id":"host-7f3a9c","name":"Studio computer"},"globe":"0.1.0","features":[]}}
+{"from":"app","message":{"id":"00000000-0000-4000-8000-000000000001","op":"sign_in","protocol":1,"device":"device-1","key":"example-device-key-not-real"}}
+{"from":"host","message":{"type":"reply","id":"00000000-0000-4000-8000-000000000001","result":{"kind":"done"}}}
+{"from":"app","message":{"id":"00000000-0000-4000-8000-000000000002","op":"watch_thread","thread":"thread-1"}}
+{"from":"host","message":{"type":"reply","id":"00000000-0000-4000-8000-000000000002","result":{"kind":"done"}}}
+{"from":"host","message":{"type":"snapshot","watch":"00000000-0000-4000-8000-000000000002","cursor":{"run":"run-b41e","seq":30},"turns":[{"id":"2","prompt":"Add a toggle for it.","state":"completed","items":[{"id":"3","kind":"text","text":"Done.","state":"done"}]}],"earlier":true}}
+{"from":"host","message":{"type":"status","watch":"00000000-0000-4000-8000-000000000002","status":{"state":"done","queue":{"paused":false,"prompts":[]},"requests":[],"settings":{"model":{"provider":"claude","id":"opus"},"effort":"high","permissions":"manual"},"unread":false}}}
+{"from":"app","message":{"id":"00000000-0000-4000-8000-000000000003","op":"load_earlier","thread":"thread-1","before":"2"}}
+{"from":"host","message":{"type":"reply","id":"00000000-0000-4000-8000-000000000003","result":{"kind":"earlier_turns","turns":[{"id":"1","prompt":"Where is the theme set?","state":"completed","items":[{"id":"1","kind":"text","text":"The theme is set in `theme.rs`.","state":"done"}]}],"earlier":false}}}

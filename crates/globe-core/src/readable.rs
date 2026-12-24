@@ -1,0 +1,484 @@
+//! A tool call's input as a person reads it: text with its real line breaks,
+//! and invisible characters written out.
+//!
+//! The user approves what this shows, so every field of the input is in it,
+//! also the ones globe doesn't know. A field gets a place of its own only when
+//! that place shows all of it, and every other one is listed by name, in the
+//! order the input has them.
+
+use std::borrow::Cow;
+use std::fmt::Write;
+use std::path::{Component, Path};
+
+use serde_json::Value;
+
+use crate::{claude, runtime::codex};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    /// The file a call works on. `name` says what happens to it, if it says.
+    File,
+    /// A field, under `name`.
+    Field,
+    /// A line that an edit leaves as it was.
+    Same,
+    Removed,
+    Added,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Block {
+    pub tone: Tone,
+    pub name: Option<String>,
+    pub text: String,
+}
+
+/// The blocks that show `input`. A file inside one of `folders` is named from
+/// there.
+pub fn blocks(input: &Value, folders: &[&Path]) -> Vec<Block> {
+    let mut out = Vec::new();
+    let Value::Object(input) = input else {
+        flatten(&mut out, "input".into(), input);
+        return out;
+    };
+    // The fields that have a place of their own. The rest are listed by name.
+    let mut taken = Vec::new();
+    let text = |name: &str| input.get(name).and_then(Value::as_str);
+
+    let named = claude::FILES
+        .into_iter()
+        .filter(|name| text(name).is_some());
+    let files = named.count();
+    for name in claude::FILES {
+        if let Some(path) = text(name) {
+            let label = (files > 1).then_some(name);
+            push(&mut out, Tone::File, label, within(path, folders));
+            taken.push(name);
+        }
+    }
+
+    let command = text("command");
+    if command.is_some() {
+        taken.push("command");
+    }
+    let [old, new] = claude::EDIT;
+    let edit = match (text(old), text(new)) {
+        (Some(a), Some(b)) if !(a.is_empty() && b.is_empty()) => {
+            taken.extend(claude::EDIT);
+            Some((a, b))
+        }
+        _ => None,
+    };
+    let changes = input.get("changes").and_then(codex::items::changes);
+    if changes.is_some() {
+        taken.push("changes");
+    }
+    let fields = || {
+        input
+            .iter()
+            .filter(|(name, _)| !taken.contains(&name.as_str()))
+    };
+
+    // Short fields come first, so that a flag such as one that turns the
+    // sandbox off can't sit below a long command.
+    let long = |value: &Value| match value {
+        Value::Object(map) => !map.is_empty(),
+        Value::Array(list) => !list.is_empty(),
+        Value::String(text) => text.trim_end_matches('\n').contains('\n'),
+        _ => false,
+    };
+    for (name, value) in fields().filter(|(_, value)| !long(value)) {
+        flatten(&mut out, name.clone(), value);
+    }
+    if let Some(command) = command {
+        push(&mut out, Tone::Field, Some("command"), command);
+    }
+    if let Some((old, new)) = edit {
+        difference(&mut out, old, new);
+    }
+    for change in changes.into_iter().flatten() {
+        changed(&mut out, change, folders);
+    }
+    for (name, value) in fields().filter(|(_, value)| long(value)) {
+        flatten(&mut out, name.clone(), value);
+    }
+    out
+}
+
+/// One short line that says what a call did.
+pub fn summary(input: &Value, folders: &[&Path]) -> String {
+    if let Some(command) = input["command"].as_str() {
+        return line(command);
+    }
+    let files: Vec<_> = claude::files(input)
+        .chain(codex::items::files(input))
+        .map(|path| within(path, folders))
+        .collect();
+    if !files.is_empty() {
+        return line(&files.join(", "));
+    }
+    let known = claude::SUMMARY
+        .iter()
+        .find_map(|name| input[*name].as_str());
+    let any = || input.as_object()?.values().find_map(Value::as_str);
+    known.or_else(any).map(line).unwrap_or_default()
+}
+
+/// The first line of `text` that says something, with its spaces collapsed so
+/// that they can't push anything to another part of the row.
+fn line(text: &str) -> String {
+    const LONGEST: usize = 200;
+    let mut lines = text.lines().filter(|line| !line.trim().is_empty());
+    let Some(first) = lines.next() else {
+        return String::new();
+    };
+    let end = first.floor_char_boundary(LONGEST);
+    let more = end < first.len() || lines.next().is_some();
+    let shown = visible(&first[..end]);
+    let mut shown: Vec<&str> = shown.split([' ', '\t']).filter(|w| !w.is_empty()).collect();
+    if more {
+        shown.push("…");
+    }
+    shown.join(" ")
+}
+
+/// Writes out the characters that don't show, or that change which way the
+/// text around them runs. Newlines and tabs stay.
+pub fn visible(text: &str) -> Cow<'_, str> {
+    if !text.chars().any(hidden) {
+        return text.into();
+    }
+    let mut shown = String::with_capacity(text.len() + 16);
+    for c in text.chars() {
+        match c {
+            '\r' => shown.push_str("\\r"),
+            c if hidden(c) => {
+                let _ = write!(shown, "\\u{{{:x}}}", u32::from(c));
+            }
+            c => shown.push(c),
+        }
+    }
+    shown.into()
+}
+
+fn hidden(c: char) -> bool {
+    match c {
+        '\n' | '\t' => false,
+        // Soft hyphen, fillers and joiners that take no room.
+        '\u{ad}' | '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{3164}'
+        | '\u{ffa0}' => true,
+        // Marks of direction, zero widths and line separators.
+        '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' => true,
+        '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' => true,
+        // Tags and supplementary selectors can carry a whole hidden sentence.
+        '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}' => true,
+        c => c.is_control(),
+    }
+}
+
+/// `path` from the folder that holds it. Anywhere else it stays whole.
+fn within<'a>(path: &'a str, folders: &[&Path]) -> &'a str {
+    let inside = |folder: &&Path| {
+        let rest = Path::new(path).strip_prefix(folder).ok()?;
+        let plain = rest
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)));
+        rest.to_str().filter(|rest| plain && !rest.is_empty())
+    };
+    folders.iter().find_map(inside).unwrap_or(path)
+}
+
+fn push(out: &mut Vec<Block>, tone: Tone, name: Option<&str>, text: &str) {
+    out.push(Block {
+        tone,
+        // A name stays on one line, so it can't pass for another field.
+        name: name.map(|name| visible(name).replace('\n', "\\n")),
+        text: visible(text.strip_suffix('\n').unwrap_or(text)).into_owned(),
+    });
+}
+
+/// One block for each value in `value`, named by the way to it.
+fn flatten(out: &mut Vec<Block>, name: String, value: &Value) {
+    match value {
+        Value::Object(map) if !map.is_empty() => {
+            for (key, value) in map {
+                flatten(out, format!("{name}.{key}"), value);
+            }
+        }
+        Value::Array(list) if !list.is_empty() => {
+            for (i, value) in list.iter().enumerate() {
+                flatten(out, format!("{name}[{i}]"), value);
+            }
+        }
+        Value::String(text) if text.is_empty() => push(out, Tone::Field, Some(&name), "\"\""),
+        Value::String(text) => push(out, Tone::Field, Some(&name), text),
+        other => push(out, Tone::Field, Some(&name), &other.to_string()),
+    }
+}
+
+/// Lines of one tone, each behind the mark that says which it is.
+fn marked(out: &mut Vec<Block>, tone: Tone, mark: &str, lines: &[&str]) {
+    if lines.is_empty() {
+        return;
+    }
+    let text: Vec<_> = lines.iter().map(|line| format!("{mark}{line}")).collect();
+    out.push(Block {
+        tone,
+        name: None,
+        text: visible(&text.join("\n")).into_owned(),
+    });
+}
+
+fn lines(text: &str) -> Vec<&str> {
+    if text.is_empty() {
+        Vec::new()
+    } else {
+        text.split('\n').collect()
+    }
+}
+
+/// What an edit takes out and puts in, between the lines it leaves alone at
+/// its two ends.
+fn difference(out: &mut Vec<Block>, old: &str, new: &str) {
+    // A newline that ends both is not a line. One that ends only one is a change.
+    let (old, new) = match (old.strip_suffix('\n'), new.strip_suffix('\n')) {
+        (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => (a, b),
+        _ => (old, new),
+    };
+    let (old, new) = (lines(old), lines(new));
+    let start = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let end = old[start..]
+        .iter()
+        .rev()
+        .zip(new[start..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    marked(out, Tone::Same, "  ", &old[..start]);
+    marked(out, Tone::Removed, "- ", &old[start..old.len() - end]);
+    marked(out, Tone::Added, "+ ", &new[start..new.len() - end]);
+    marked(out, Tone::Same, "  ", &old[old.len() - end..]);
+}
+
+/// One file of a Codex change.
+fn changed(out: &mut Vec<Block>, change: codex::items::Change, folders: &[&Path]) {
+    use codex::items::How;
+    let (label, tone) = match change.how {
+        How::Added => (Some("new file"), Some((Tone::Added, "+ "))),
+        How::Deleted => (Some("deleted"), Some((Tone::Removed, "- "))),
+        How::Updated | How::Unsaid => (None, None),
+    };
+    push(out, Tone::File, label, within(&change.path, folders));
+    if let Some(to) = &change.moved_to {
+        push(out, Tone::Field, Some("moves to"), within(to, folders));
+    }
+    for (name, value) in &change.rest {
+        flatten(out, name.clone(), value);
+    }
+    let diff = change.diff.strip_suffix('\n').unwrap_or(&change.diff);
+    let diff = lines(diff);
+    if let Some((tone, mark)) = tone {
+        marked(out, tone, mark, &diff);
+        return;
+    }
+    // An update comes as a unified diff, which has its own marks.
+    let of = |line: &&str| match line.as_bytes().first() {
+        Some(b'+') => Tone::Added,
+        Some(b'-') => Tone::Removed,
+        _ => Tone::Same,
+    };
+    for run in diff.chunk_by(|a, b| of(a) == of(b)) {
+        marked(out, of(&run[0]), "", run);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Block, Tone, blocks, summary, visible};
+    use serde_json::{Value, json};
+    use std::path::Path;
+
+    const FOLDER: &str = "/work/tree";
+
+    /// Each block as one string, such as `timeout: 5` or `removed| - old`.
+    fn shown(input: Value) -> Vec<String> {
+        let text = |block: Block| {
+            let tone = match block.tone {
+                Tone::File => "file| ",
+                Tone::Field => "",
+                Tone::Same => "same| ",
+                Tone::Removed => "removed| ",
+                Tone::Added => "added| ",
+            };
+            let name = block.name.map_or(String::new(), |name| name + ": ");
+            format!("{tone}{name}{}", block.text)
+        };
+        let folders = [Path::new(FOLDER)];
+        blocks(&input, &folders).into_iter().map(text).collect()
+    }
+
+    fn line(input: Value) -> String {
+        summary(&input, &[Path::new(FOLDER)])
+    }
+
+    #[test]
+    fn a_command_keeps_its_line_breaks_and_every_other_field_is_listed_first() {
+        let input = json!({
+            "command": "set -e\nfor f in *; do\n\techo \"$f\"\ndone",
+            "dangerouslyDisableSandbox": true,
+            "description": "List files",
+            "timeout": 5000,
+        });
+        assert_eq!(
+            shown(input.clone()),
+            [
+                "dangerouslyDisableSandbox: true",
+                "description: List files",
+                "timeout: 5000",
+                "command: set -e\nfor f in *; do\n\techo \"$f\"\ndone",
+            ]
+        );
+        assert_eq!(line(input), "set -e …");
+    }
+
+    #[test]
+    fn an_edit_shows_its_file_from_the_folder_and_only_the_lines_that_change() {
+        let input = json!({
+            "file_path": "/work/tree/src/retry.py",
+            "new_string": "def wait():\n    return 2\n    # twice\n# end\n",
+            "old_string": "def wait():\n    return 1\n# end\n",
+            "replace_all": false,
+        });
+        assert_eq!(
+            shown(input.clone()),
+            [
+                "file| src/retry.py",
+                "replace_all: false",
+                "same|   def wait():",
+                "removed| -     return 1",
+                "added| +     return 2\n+     # twice",
+                "same|   # end",
+            ]
+        );
+        assert_eq!(line(input), "src/retry.py");
+    }
+
+    #[test]
+    fn a_new_file_shows_its_path_and_content() {
+        let input = json!({ "file_path": "/work/tree/a.txt", "content": "one\ntwo\n" });
+        assert_eq!(shown(input), ["file| a.txt", "content: one\ntwo"]);
+    }
+
+    #[test]
+    fn a_path_is_shortened_only_when_it_stays_inside_the_folder() {
+        for path in [
+            "/etc/passwd",
+            "/work/tree/../secret",
+            "/work/tree-2/a",
+            "/work/tree",
+            "src/a.rs",
+        ] {
+            assert_eq!(line(json!({ "file_path": path })), path);
+        }
+    }
+
+    #[test]
+    fn nothing_is_left_out_when_a_field_is_not_what_was_expected() {
+        let input = json!({
+            "changes": [],
+            "command": ["rm", "-rf"],
+            "empty": "",
+            "file_path": 3,
+            "nested": { "list": [{ "text": "a\nb" }], "none": {} },
+            "nothing": null,
+            "old_string": "kept",
+        });
+        assert_eq!(
+            shown(input),
+            [
+                "changes: []",
+                "empty: \"\"",
+                "file_path: 3",
+                "nothing: null",
+                "old_string: kept",
+                "command[0]: rm",
+                "command[1]: -rf",
+                "nested.list[0].text: a\nb",
+                "nested.none: {}",
+            ]
+        );
+        assert_eq!(shown(json!(["a"])), ["input[0]: a"]);
+    }
+
+    #[test]
+    fn invisible_and_direction_characters_are_written_out() {
+        let text = "a\u{202e}b\u{2066}c\u{200b}d\u{1b}[2Ke\rf\u{7f}\u{85}\u{e0041}\n\tg é 🙂 عربي";
+        assert_eq!(
+            visible(text),
+            "a\\u{202e}b\\u{2066}c\\u{200b}d\\u{1b}[2Ke\\rf\\u{7f}\\u{85}\\u{e0041}\n\tg é 🙂 عربي"
+        );
+        let input = json!({
+            "command": "ls \u{202e}",
+            "fi\u{200f}eld\nname": "x\u{0}",
+            "file_path": "/work/tree/\u{202e}txt.exe",
+            "new_string": "a\u{feff}",
+            "old_string": "a",
+        });
+        assert_eq!(
+            shown(input.clone()),
+            [
+                "file| \\u{202e}txt.exe",
+                "fi\\u{200f}eld\\nname: x\\u{0}",
+                "command: ls \\u{202e}",
+                "removed| - a",
+                "added| + a\\u{feff}",
+            ]
+        );
+        assert_eq!(line(input), "ls \\u{202e}");
+    }
+
+    #[test]
+    fn codex_changes_show_each_file_and_its_lines() {
+        let input = json!({ "changes": [
+            { "path": "/work/tree/new.rs", "kind": { "type": "add" }, "diff": "-x\ny\n" },
+            { "path": "/work/tree/old.rs", "kind": { "type": "delete" }, "diff": "z\n" },
+            {
+                "path": "/work/tree/a.rs",
+                "kind": { "type": "update", "move_path": "/work/tree/b.rs" },
+                "diff": "@@ -1 +1 @@\n-one\n+two\n",
+                "mode": "755",
+            },
+            { "path": "c.rs", "kind": { "type": "chmod" }, "diff": "" },
+        ]});
+        assert_eq!(
+            shown(input.clone()),
+            [
+                "file| new file: new.rs",
+                "added| + -x\n+ y",
+                "file| deleted: old.rs",
+                "removed| - z",
+                "file| a.rs",
+                "moves to: b.rs",
+                "mode: 755",
+                "same| @@ -1 +1 @@",
+                "removed| -one",
+                "added| +two",
+                "file| c.rs",
+                "kind.type: chmod",
+            ]
+        );
+        assert_eq!(line(input), "new.rs, old.rs, a.rs, c.rs");
+    }
+
+    #[test]
+    fn a_summary_is_one_short_line() {
+        assert_eq!(
+            line(json!({ "pattern": "fn main", "path": "src" })),
+            "fn main"
+        );
+        assert_eq!(line(json!({ "path": "src/a" })), "src/a");
+        assert_eq!(line(json!({ "command": "\n\necho   a\t\tb" })), "echo a b");
+        let long = line(json!({ "query": "é".repeat(500) }));
+        assert_eq!(long, format!("{} …", "é".repeat(100)));
+        assert_eq!(line(json!({ "count": 3 })), "");
+    }
+}

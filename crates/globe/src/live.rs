@@ -11,12 +11,16 @@ use crate::{
     models::Catalog,
     motion::reduce_motion,
     press::{Fixed, Press, Serial},
+    readable::Piece,
     work::{self, Part},
 };
 use chunks::{Body, Rows};
 use drift::{Drift, Drifting, Frame, OVERSCAN, Page};
-use globe_core::session::{
-    BlockId, BlockState, Item, ItemContent, Outcome, Session, Status, ToolInput, TurnState,
+use globe_core::{
+    readable::{blocks, summary, visible},
+    session::{
+        BlockId, BlockState, Item, ItemContent, Outcome, Session, Status, ToolInput, TurnState,
+    },
 };
 use gpui::{prelude::*, *};
 use gpui_base::TextSelection;
@@ -26,7 +30,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
     ops::Range,
-    path::Path,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
     time::Instant,
@@ -46,6 +50,8 @@ pub(crate) struct Live {
     scrub: Option<f32>,
     selection: Option<Selection>,
     sections: Vec<Section>,
+    /// Where the agent works, to name the files of its calls from.
+    folders: Vec<PathBuf>,
     finished_turns: usize,
     finished_sections: usize,
     /// The text of the last row, when the last frame showed one.
@@ -110,12 +116,18 @@ struct Section {
 
 struct Details {
     title: SharedString,
+    /// What a tool call did, for the closed row.
+    summary: SharedString,
+    /// The rows of a complete tool input. Thinking, and input that is still
+    /// arriving, are in the section's body.
+    input: Vec<Piece>,
     expanded: bool,
     /// The settled block, until someone expands it and its rows are needed.
     unopened: Option<Arc<Item>>,
     output: Option<Body>,
     finished: bool,
     error: bool,
+    declined: bool,
 }
 
 impl Section {
@@ -136,7 +148,7 @@ impl Section {
             if !d.expanded {
                 return 1;
             }
-            return 1 + self.body.len() + d.output.as_ref().map_or(0, Body::len);
+            return 1 + d.input.len() + self.body.len() + d.output.as_ref().map_or(0, Body::len);
         }
         if matches!(self.key, Key::Author(_) | Key::Wait) {
             return 1;
@@ -175,16 +187,29 @@ impl Section {
             (Key::Notice(_), _) => (text(&self.body, part, 24.), 0xffbf9f, 0.6),
             (Key::Wait, _) => (ROOM, 0, 0.),
             (Key::Item(_), Some(details)) if part == 0 => {
-                let color = if details.error { 0xffafbc } else { 0x87dcbd };
+                let color = match (details.error, details.declined) {
+                    (_, true) => 0xffbf9f,
+                    (true, _) => 0xffafbc,
+                    _ => 0x87dcbd,
+                };
                 (35., color, 0.45)
             }
-            (Key::Item(_), Some(details)) => {
-                let (body, part) = match (part - 1).checked_sub(self.body.len()) {
-                    Some(part) => (details.output.as_ref().expect("output row"), part),
-                    None => (&self.body, part - 1),
-                };
-                (text(body, part, 20.) + 12., 0x9aaeff, weight(body, part))
-            }
+            (Key::Item(_), Some(details)) => match details.input.get(part - 1) {
+                Some(piece) => {
+                    let wrapped = (piece.text.len() as f32 * 7.2 / width).ceil();
+                    let height = wrapped.max(piece.text.lines().count() as f32) * 20.;
+                    let weight = (piece.text.len() as f32 / 180.).min(0.9);
+                    (height + 6., 0x9aaeff, weight)
+                }
+                None => {
+                    let part = part - 1 - details.input.len();
+                    let (body, part) = match part.checked_sub(self.body.len()) {
+                        Some(part) => (details.output.as_ref().expect("output row"), part),
+                        None => (&self.body, part),
+                    };
+                    (text(body, part, 20.) + 12., 0x9aaeff, weight(body, part))
+                }
+            },
             (Key::Item(_), None) => {
                 let color = if self.body.row(part).code {
                     0x9aaeff
@@ -204,7 +229,7 @@ impl Section {
         }
     }
 
-    fn update_item(&mut self, item: &Arc<Item>) -> Option<usize> {
+    fn update_item(&mut self, item: &Arc<Item>, folders: &[&Path]) -> Option<usize> {
         let result = match &item.content {
             ItemContent::ToolCall(tool) => tool.result.as_ref(),
             _ => None,
@@ -233,8 +258,15 @@ impl Section {
                 return Some(first_changed_row);
             }
             ItemContent::Thinking(_) => "Thinking".into(),
-            ItemContent::ToolCall(tool) => tool.name.clone().into(),
+            ItemContent::ToolCall(tool) => visible(&tool.name).into_owned().into(),
         };
+        let (mut did, mut declined) = (String::new(), false);
+        if let ItemContent::ToolCall(tool) = &item.content {
+            if let ToolInput::Complete(input) = &tool.input {
+                did = summary(input, folders);
+            }
+            declined = tool.declined && result.is_some_and(|r| r.is_error);
+        }
         let expanded = self.details.as_ref().is_some_and(|d| d.expanded);
         // Keep settled blocks only. Holding a streaming one would make the
         // session copy its text for the next delta.
@@ -242,36 +274,64 @@ impl Section {
         let fill = unopened.is_none();
         self.details = Some(Details {
             title,
+            summary: did.into(),
+            input: Vec::new(),
             expanded,
             unopened,
             output: None,
             finished: result.is_some(),
-            error: result.is_some_and(|r| r.is_error),
+            error: result.is_some_and(|r| r.is_error) && !declined,
+            declined,
         });
         if fill {
-            self.fill_details(item);
+            self.fill_details(item, folders);
         }
         Some(first_changed_row)
     }
 
-    fn fill_details(&mut self, item: &Item) {
+    fn fill_details(&mut self, item: &Item, folders: &[&Path]) {
         match &item.content {
             ItemContent::Text(_) => {}
             ItemContent::Thinking(text) => self.body.extend(text, false),
             ItemContent::ToolCall(tool) => {
-                match &tool.input {
-                    ToolInput::Partial(text) => self.body.extend(text, false),
-                    ToolInput::Complete(input) => {
-                        self.body =
-                            Body::plain(&serde_json::to_string_pretty(input).unwrap_or_default());
-                    }
+                if let ToolInput::Partial(text) = &tool.input {
+                    self.body.extend(text, false);
                 }
                 if let Some(details) = &mut self.details {
+                    if let ToolInput::Complete(input) = &tool.input {
+                        details.input = pieces(input, folders);
+                    }
                     details.output = tool.result.as_ref().map(|r| Body::plain(&r.output));
                 }
             }
         }
     }
+}
+
+/// A complete tool input, cut into pieces that are each short enough to draw alone.
+fn pieces(input: &serde_json::Value, folders: &[&Path]) -> Vec<Piece> {
+    let cut = blocks(input, folders).into_iter().flat_map(|block| {
+        let body = Body::plain(&block.text);
+        let mut name = block.name.map(SharedString::from);
+        // An empty text still gets a piece, for its name.
+        (0..body.len().max(1)).map(move |i| {
+            let text = if body.len() == 0 {
+                SharedString::default()
+            } else {
+                body.part(i)
+            };
+            let text = match text.strip_suffix('\n') {
+                Some(line) => line.to_owned().into(),
+                None => text,
+            };
+            Piece {
+                tone: block.tone,
+                name: name.take(),
+                text,
+            }
+        })
+    });
+    cut.collect()
 }
 
 impl Live {
@@ -284,6 +344,7 @@ impl Live {
             scrub: None,
             selection: None,
             sections: Vec::new(),
+            folders: Vec::new(),
             finished_turns: 0,
             finished_sections: 0,
             tail: None,
@@ -347,6 +408,7 @@ impl Live {
         let now = cx.background_executor().now();
         let folders = session.info().map(|info| Path::new(&info.cwd));
         let folders: Vec<_> = [folder].into_iter().chain(folders).collect();
+        self.folders = folders.iter().map(|folder| folder.to_path_buf()).collect();
         let old = self.list.item_count();
         let mut first_changed_row = self.waiting_row().unwrap_or(old);
         let mut next = self.finished_sections;
@@ -373,7 +435,7 @@ impl Live {
                 let streamed = section
                     .version
                     .is_none_or(|(state, _)| state == BlockState::Streaming);
-                let Some(row) = section.update_item(item) else {
+                let Some(row) = section.update_item(item, &folders) else {
                     continue;
                 };
                 first_changed_row = first_changed_row.min(row);
@@ -585,7 +647,8 @@ impl Live {
         };
         details.expanded = !details.expanded;
         if let Some(item) = details.unopened.take() {
-            section.fill_details(&item);
+            let folders: Vec<_> = self.folders.iter().map(PathBuf::as_path).collect();
+            section.fill_details(&item, &folders);
         }
         let after = section.len() - 1;
         self.list.pause_following_tail();
@@ -658,19 +721,35 @@ impl Live {
                 Some(details) if part == 0 => row.child(details.header(section_ix, cx.entity())),
                 Some(details) => {
                     let offset = part - 1;
-                    let inputs = section.body.len();
-                    let (label, text, error) = if offset < inputs {
-                        ("Input", section.body.part(offset), false)
+                    let inputs = details.input.len() + section.body.len();
+                    let mono = |text: SharedString, error: bool| {
+                        div()
+                            .font_family("Menlo")
+                            .text_size(px(13.))
+                            .line_height(px(20.))
+                            .when(error, |el| el.text_color(rgb(0xffafbc)))
+                            .child(text)
+                    };
+                    let (label, content, padding) = if let Some(piece) = details.input.get(offset) {
+                        ("Input", piece.view().line_height(px(20.)), 3.)
+                    } else if offset < inputs {
+                        let text = section.body.part(offset - details.input.len());
+                        let text = visible(&text).into_owned().into();
+                        ("Input", mono(text, false), 6.)
                     } else {
                         let output = details.output.as_ref().expect("output row");
-                        ("Output", output.part(offset - inputs), details.error)
+                        (
+                            "Output",
+                            mono(output.part(offset - inputs), details.error),
+                            6.,
+                        )
                     };
                     row.child(
                         div()
                             .debug_selector(|| "live-detail".into())
                             .bg(rgb(0x141419))
                             .px(px(14.))
-                            .py(px(6.))
+                            .py(px(padding))
                             .when(
                                 details.output.is_some() && (offset == 0 || offset == inputs),
                                 |el| {
@@ -682,14 +761,7 @@ impl Live {
                                     )
                                 },
                             )
-                            .child(
-                                div()
-                                    .font_family("Menlo")
-                                    .text_size(px(13.))
-                                    .line_height(px(20.))
-                                    .when(error, |el| el.text_color(rgb(0xffafbc)))
-                                    .child(text),
-                            ),
+                            .child(content),
                     )
                 }
                 None => {
@@ -984,16 +1056,39 @@ impl Details {
             )
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
+                    .flex_shrink_0()
+                    .max_w(relative(0.5))
                     .truncate()
                     .child(self.title.clone()),
             )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .when(!self.summary.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .debug_selector(|| "live-summary".into())
+                                .truncate()
+                                .font_family("Menlo")
+                                .text_size(px(12.))
+                                .text_color(rgb(0x9996a8))
+                                .child(self.summary.clone()),
+                        )
+                    }),
+            )
             .when(self.finished, |el| {
-                el.child(if self.error {
-                    div().text_color(rgb(0xffafbc)).child("Failed")
-                } else {
-                    div().text_color(rgb(0x87dcbd)).child("✓")
+                let status = |name: &'static str, color: u32, label: &'static str| {
+                    div()
+                        .debug_selector(move || name.into())
+                        .flex_shrink_0()
+                        .text_color(rgb(color))
+                        .child(label)
+                };
+                el.child(match (self.declined, self.error) {
+                    (true, _) => status("live-declined", 0xffbf9f, "Declined"),
+                    (false, true) => status("live-failed", 0xffafbc, "Failed"),
+                    (false, false) => status("live-done", 0x87dcbd, "✓"),
                 })
             })
             .acts_on(Serial(index))

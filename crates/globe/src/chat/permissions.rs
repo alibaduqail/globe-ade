@@ -1,11 +1,13 @@
 //! What the agent may do without asking. A new thread's composer sets it, and the thread keeps it.
-use super::{Changed, Chat, Picker, Provider};
+use super::{Chat, Picker};
 use crate::{
+    accounts::Provider,
     press::{Fixed, Press},
     shell::SpaceTip,
     theme::Accent,
 };
 use globe_core::runtime::Permissions;
+use globe_engine::thread::{Action, Thread};
 use gpui::{prelude::*, *};
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 
@@ -54,16 +56,12 @@ fn mark(permissions: Permissions) -> Svg {
 }
 
 impl Chat {
-    /// The first prompt settles it, so it can't change under a prompt that is on its way.
-    fn can_set_permissions(&self) -> bool {
-        self.record.unsent() && !self.archived() && !self.busy()
-    }
-
     fn open_permissions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_set_permissions() {
+        if !self.thread.read(Thread::can_set_permissions) {
             return;
         }
-        let (current, provider) = (self.record.permissions, self.choice().provider);
+        let current = self.thread.read(|thread| thread.record().permissions);
+        let provider = self.thread.choice().provider;
         let chat = cx.entity().downgrade();
         let draft = self.draft(window, cx).focus_handle(cx);
         let room = window.viewport_size().width - MARGIN * 2.;
@@ -99,14 +97,8 @@ impl Chat {
     }
 
     fn set_permissions(&mut self, permissions: Permissions, cx: &mut Context<Self>) {
-        if !self.can_set_permissions() || self.record.permissions == permissions {
-            return;
-        }
-        self.record.permissions = permissions;
-        self.error = None;
-        self.save(cx);
-        cx.emit(Changed);
-        cx.notify();
+        let _ = self.thread.desk(Action::SetPermissions(permissions));
+        self.follow_quiet(cx);
     }
 
     /// The button beside the model in a new thread. It takes whether there is room for its label.
@@ -114,20 +106,20 @@ impl Chat {
         &self,
         cx: &mut Context<Self>,
     ) -> Option<impl Fn(bool, &mut Window) -> Stateful<Div> + use<>> {
-        if !self.record.unsent() {
+        if !self.thread.read(|thread| thread.record().unsent()) {
             return None;
         }
-        let permissions = self.record.permissions;
+        let permissions = self.thread.read(|thread| thread.record().permissions);
         let name = name(permissions);
         let tip = SharedString::from(format!(
             "{name}: {}",
-            detail(permissions, self.choice().provider)
+            detail(permissions, self.thread.choice().provider)
         ));
         let menu = match &self.picker {
             Some(Picker::Permissions(menu)) => Some(menu.clone()),
             _ => None,
         };
-        let enabled = self.can_set_permissions();
+        let enabled = self.thread.read(Thread::can_set_permissions);
         let chat = cx.entity();
         Some(move |labelled: bool, window: &mut Window| {
             let (tip, chat) = (tip.clone(), chat.clone());

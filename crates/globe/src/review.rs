@@ -19,6 +19,7 @@ pub(crate) struct Review {
     phase: Phase,
     revision: usize,
     notice: Option<Result<&'static str, String>>,
+    notice_scroll: ScrollHandle,
 }
 
 enum Phase {
@@ -177,6 +178,7 @@ impl Review {
             phase: Phase::Ready,
             revision: 0,
             notice: None,
+            notice_scroll: ScrollHandle::new(),
         };
         review.start(Job::Refresh, window, cx);
         review
@@ -244,6 +246,8 @@ impl Review {
                             None
                         }
                     };
+                    // A hook or remote ends what it prints with the reason.
+                    review.notice_scroll.scroll_to_bottom();
                     review.set_phase(Phase::Ready, cx);
                 })
             });

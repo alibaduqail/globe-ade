@@ -1,0 +1,251 @@
+// One block of a reply. Agent text is untrusted: HTML shows as its own source,
+// images are never loaded, and a link shows its address before it opens.
+
+import type { Token, Tokens } from 'marked';
+import * as Clipboard from 'expo-clipboard';
+import { memo, useState, type ReactNode } from 'react';
+import { Alert, Linking, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { decodeEntities, lex, linkTarget } from '../markdown.ts';
+import { Button } from './common.tsx';
+import { colors, mono, type } from './theme.ts';
+
+export function confirmLink(href: string) {
+  const { address, openable } = linkTarget(href);
+  Alert.alert(openable ? 'Open this link?' : 'This link can’t be opened here', address, [
+    { text: 'Cancel', style: 'cancel' },
+    { text: 'Copy address', onPress: () => void Clipboard.setStringAsync(address) },
+    ...(openable
+      ? [{ text: 'Open', onPress: () => void Linking.openURL(decodeEntities(href)) }]
+      : []),
+  ]);
+}
+
+function inline(tokens: Token[] | undefined, accent: string): ReactNode[] {
+  return (tokens ?? []).map((token, index) => {
+    const nested = () => inline((token as Tokens.Generic).tokens, accent);
+    switch (token.type) {
+      case 'strong':
+        return (
+          <Text key={index} style={styles.strong}>
+            {nested()}
+          </Text>
+        );
+      case 'em':
+        return (
+          <Text key={index} style={styles.em}>
+            {nested()}
+          </Text>
+        );
+      case 'del':
+        return (
+          <Text key={index} style={styles.del}>
+            {nested()}
+          </Text>
+        );
+      case 'codespan':
+        return (
+          <Text key={index} style={styles.codespan}>
+            {token.text}
+          </Text>
+        );
+      case 'br':
+        return '\n';
+      case 'link':
+      case 'image':
+        return (
+          <Text
+            key={index}
+            accessibilityRole="link"
+            onPress={() => confirmLink(token.href)}
+            style={[styles.link, { color: accent }]}
+          >
+            {token.type === 'image'
+              ? `Image: ${decodeEntities(token.text || 'no description')}`
+              : nested()}
+          </Text>
+        );
+      case 'checkbox':
+        return null;
+      case 'html':
+        return token.raw;
+      default:
+        return (token as Tokens.Generic).tokens
+          ? nested()
+          : decodeEntities((token as Tokens.Text).text ?? token.raw);
+    }
+  });
+}
+
+export function CodeBlock({ code, label }: { code: string; label: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <View style={styles.code}>
+      <View style={styles.codeBar}>
+        <Text style={type.small}>{label}</Text>
+        <Button
+          label={copied ? 'Copied' : 'Copy'}
+          tone="quiet"
+          onPress={() => {
+            void Clipboard.setStringAsync(code);
+            setCopied(true);
+          }}
+        />
+      </View>
+      <ScrollView horizontal contentContainerStyle={styles.codeBody}>
+        <Text selectable style={type.code}>
+          {code}
+        </Text>
+      </ScrollView>
+    </View>
+  );
+}
+
+function Table({ table, accent }: { table: Tokens.Table; accent: string }) {
+  // A column is as wide as its longest cell, within limits.
+  const widths = table.header.map((head, column) => {
+    const longest = Math.max(
+      head.text.length,
+      ...table.rows.map((row) => row[column]?.text.length ?? 0),
+    );
+    return Math.min(260, Math.max(72, longest * 9 + 20));
+  });
+  return (
+    <ScrollView horizontal style={styles.block}>
+      <View style={styles.table}>
+        {[table.header, ...table.rows].map((row, line) => (
+          <View key={line} style={[styles.tableRow, line === 0 && styles.tableHead]}>
+            {row.map((cell, column) => (
+              <Text
+                key={column}
+                selectable
+                style={[
+                  type.body,
+                  styles.cell,
+                  line === 0 && styles.strong,
+                  { width: widths[column], textAlign: table.align[column] ?? 'left' },
+                ]}
+              >
+                {inline(cell.tokens, accent)}
+              </Text>
+            ))}
+          </View>
+        ))}
+      </View>
+    </ScrollView>
+  );
+}
+
+function block(token: Token, index: number, accent: string): ReactNode {
+  switch (token.type) {
+    case 'space':
+    case 'def':
+      return null;
+    case 'heading':
+      return (
+        <Text
+          key={index}
+          accessibilityRole="header"
+          selectable
+          style={[type.title, styles.block, { fontSize: token.depth < 3 ? 19 : 17 }]}
+        >
+          {inline(token.tokens, accent)}
+        </Text>
+      );
+    case 'code':
+      return <CodeBlock key={index} code={token.text} label={token.lang || 'Code'} />;
+    case 'table':
+      return <Table key={index} table={token as Tokens.Table} accent={accent} />;
+    case 'hr':
+      return <View key={index} style={styles.rule} />;
+    case 'blockquote':
+      return (
+        <View key={index} style={styles.quote}>
+          {(token as Tokens.Blockquote).tokens.map((child, i) => block(child, i, accent))}
+        </View>
+      );
+    case 'list': {
+      const list = token as Tokens.List;
+      return (
+        <View key={index} style={styles.block}>
+          {list.items.map((item, i) => (
+            <View key={i} style={styles.listItem}>
+              <Text style={[type.body, styles.marker]}>
+                {item.task
+                  ? item.checked
+                    ? '☑'
+                    : '☐'
+                  : list.ordered
+                    ? `${Number(list.start || 1) + i}.`
+                    : '•'}
+              </Text>
+              <View style={styles.listBody}>
+                {item.tokens.map((child, n) => block(child, n, accent))}
+              </View>
+            </View>
+          ))}
+        </View>
+      );
+    }
+    case 'html':
+      return (
+        <Text key={index} selectable style={[type.code, styles.block]}>
+          {token.raw.trimEnd()}
+        </Text>
+      );
+    case 'checkbox':
+      return null;
+    default: {
+      const { tokens, text, raw } = token as Tokens.Generic;
+      return (
+        <Text key={index} selectable style={[type.body, styles.block]}>
+          {tokens ? inline(tokens, accent) : decodeEntities(text ?? raw)}
+        </Text>
+      );
+    }
+  }
+}
+
+export const MarkdownBlock = memo(function MarkdownBlock({
+  raw,
+  accent,
+}: {
+  raw: string;
+  accent: string;
+}) {
+  return <>{lex(raw).map((token, index) => block(token, index, accent))}</>;
+});
+
+const styles = StyleSheet.create({
+  block: { marginVertical: 4 },
+  strong: { fontWeight: '700' },
+  em: { fontStyle: 'italic' },
+  del: { textDecorationLine: 'line-through' },
+  codespan: { fontFamily: mono, fontSize: 14, backgroundColor: colors.chip },
+  link: { textDecorationLine: 'underline' },
+  code: { marginVertical: 6, backgroundColor: colors.code, borderRadius: 10 },
+  codeBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingLeft: 12,
+  },
+  codeBody: { paddingHorizontal: 12, paddingBottom: 12 },
+  table: {
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+    borderRadius: 8,
+    overflow: 'hidden',
+  },
+  tableRow: {
+    flexDirection: 'row',
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+  },
+  tableHead: { borderTopWidth: 0, backgroundColor: colors.chip },
+  cell: { paddingHorizontal: 10, paddingVertical: 6 },
+  rule: { height: StyleSheet.hairlineWidth, backgroundColor: colors.line, marginVertical: 10 },
+  quote: { borderLeftWidth: 3, borderColor: colors.requestLine, paddingLeft: 12, marginVertical: 4 },
+  listItem: { flexDirection: 'row', gap: 8 },
+  marker: { marginVertical: 4, minWidth: 18, color: colors.muted },
+  listBody: { flex: 1 },
+});

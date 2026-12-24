@@ -14,6 +14,10 @@ A new thread has no row until it holds unsent text. **New thread** is highlighte
 
 The text is saved a second after typing pauses, and when the space closes. Reopen the space and check that the composer has it, with the cursor at the end.
 
+### Thread files that can't be read
+
+Quit, cut one file under `threads/v1/<project key>/` in half, and launch again. The sidebar of that space says how many threads couldn't be read and in which folder, with a button that shows it. The file stays where it is, and other spaces say nothing. Selectors are `unread-threads` and `show-unread-threads`.
+
 ### Settled threads
 
 Settle a thread with the header button, the right-click menu, the command bar or ⇧⌘S. The next thread opens, or an empty one when none is left. A settled thread keeps its composer, and a sent prompt or **Reopen** brings it back. Settling ends the idle agent process, takes the thread out of its group and leaves its terminal running.

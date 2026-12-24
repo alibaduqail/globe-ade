@@ -132,6 +132,8 @@ export function createMembership(
           events.message(data);
         },
         close() {
+          // React Native also reports a close that came from here.
+          if (closed) return;
           if (heard) return events.close();
           void relay.ask(PATH, relay.device(PATH, account, keys)).then((code) => {
             if (closed) return;

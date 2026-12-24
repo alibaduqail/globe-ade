@@ -478,6 +478,17 @@ test('a removed computer goes with its data, and the others hear of it', async (
   assert.equal(served.list.entries.length, 4);
 });
 
+test('a removal also reaches a computer that has the list and has not said hello', async () => {
+  const r = await home();
+  const served = r.relay.serve(server);
+  await settle();
+  assert.deepEqual([served.open.length, served.list.entries.length], [1, 3]);
+  assert.equal(row(r, server).connection.phase, 'connecting');
+  assert.equal(await r.client.connect.remove(computer.device.id), null);
+  await settle();
+  assert.equal(served.list.entries.length, 4);
+});
+
 test('a phone that is cut off keeps what was written and drops the chats', async () => {
   const r = await home();
   switchOn(r.relay, computer, MAC);

@@ -206,9 +206,11 @@ export function fakeRelay() {
         if (!ends.has(end)) throw new Error('closed');
         take(data);
       },
+      /** React Native reports this close too, a little later. */
       close() {
+        if (!ends.delete(end)) return;
         end.closed = true;
-        ends.delete(end);
+        queueMicrotask(() => end.events.close());
       },
     };
   }

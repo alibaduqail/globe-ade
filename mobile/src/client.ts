@@ -451,8 +451,10 @@ export function createClient(deps: ClientDeps) {
   const account = createAccount(deps, {
     changed: follow,
     reopen() {
+      // One that is opening may have sent the list as it was before.
       for (const member of members.values()) {
-        if (member.computer.connection.phase === 'connected') openChannel(member);
+        const { phase } = member.computer.connection;
+        if (phase === 'connected' || phase === 'connecting') openChannel(member);
       }
     },
   });

@@ -449,6 +449,31 @@ test('an account that is gone can be joined again, and giving up goes back', asy
   assert.notEqual(r.self().id, r.me.device.id, 'new keys');
 });
 
+test('killed while it joins again, it can still give up and go back', async () => {
+  const r = await household();
+  r.relay.wipe();
+  await settle();
+  r.actions.signIn('This phone');
+  await settle();
+  const again = rig({ relay: r.relay, secrets: r.secrets, clock: r.clock, random: 'later' });
+  await settle();
+  again.joining('signing_in');
+  again.actions.cancel();
+  const { reason, who } = again.state('cut_off');
+  assert.deepEqual([reason, who], ['gone', 'octocat']);
+  assert.equal(again.account.computers().length, 2);
+});
+
+test('a connection that the app itself gave up is not asked about', async () => {
+  const r = await joined();
+  const before = r.relay.log.length;
+  const again = rig({ relay: r.relay, secrets: r.secrets, clock: r.clock });
+  again.actions.retry();
+  await settle();
+  again.state('joined');
+  assert.deepEqual(r.relay.log.slice(before), Array(2).fill('open /v1/device?serves=0'));
+});
+
 test('two signed lists stop everything, also after a restart', async () => {
   const r = await household();
   const fork = newList();

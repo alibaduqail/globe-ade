@@ -133,6 +133,14 @@ fn a_network_that_is_not_ready_is_named_and_not_touched() {
 }
 
 #[test]
+fn a_program_that_never_answers_counts_as_not_running() {
+    let (dir, tailscale) = computer();
+    fs::write(dir.path().join("hangs"), "").unwrap();
+    let refused = tailscale.publish(8790, 50_000, &[], || panic!("nothing is served"));
+    assert_eq!(refused, Err(Problem::NotRunning));
+}
+
+#[test]
 fn success_is_believed_only_when_the_handler_is_there() {
     let (dir, tailscale) = computer();
     fs::write(dir.path().join("serve-ignored"), "").unwrap();

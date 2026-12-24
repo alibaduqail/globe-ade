@@ -158,6 +158,8 @@ impl Tailscale {
             |error| match error.kind() {
                 io::ErrorKind::NotFound => Problem::NotInstalled,
                 io::ErrorKind::PermissionDenied => Problem::PermissionDenied,
+                // Until its extension is allowed on a Mac, it never answers.
+                io::ErrorKind::TimedOut if args.first() == Some(&"status") => Problem::NotRunning,
                 _ => Problem::Failed,
             },
         )?;

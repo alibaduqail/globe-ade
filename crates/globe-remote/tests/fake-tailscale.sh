@@ -2,12 +2,14 @@
 # Stands in for `tailscale` in tests. It keeps its serve config beside itself,
 # as the real one keeps its own, and files there change what it does:
 #   status.json    what `status --json` prints
+#   hangs          no command ever answers
 #   fail           every command fails with this on stderr
 #   serve-fails    `serve` fails with this on stderr, and changes nothing
 #   serve-ignored  `serve` changes nothing and reports success
 set -eu
 dir=$(dirname "$0")
 echo "$*" >> "$dir/calls"
+[ ! -f "$dir/hangs" ] || exec sleep 60
 if [ -f "$dir/fail" ]; then
     cat "$dir/fail" >&2
     exit 1

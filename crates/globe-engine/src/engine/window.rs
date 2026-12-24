@@ -9,7 +9,7 @@
 )]
 
 use super::link::{self, Down, Hold, LinkError, Noted, Up, Update, Wire};
-use super::{By, Engine, Feed, Notice, ThreadHandle, lock};
+use super::{By, Engine, Feed, Left, Notice, Space, ThreadHandle, lock};
 use crate::{
     archive::Worker,
     history::Record,
@@ -37,6 +37,60 @@ const BACKLOG: usize = 1 << 16;
 /// The longest one write may wait.
 const STUCK: Duration = Duration::from_secs(5);
 const LOST: &str = "Globe lost its connection to its engine. Nothing was changed.";
+/// The longest the engine may take to read every space before a link counts.
+const LOADING: Duration = Duration::from_secs(60);
+/// The number of the question that says the engine has read them. No action of a
+/// window's gets as far.
+const READY: u64 = u64::MAX;
+
+/// A link that the engine has answered, for [`Engine::link`]. See [`greet`].
+pub struct Greeted {
+    stream: UnixStream,
+    input: BufReader<UnixStream>,
+    run: String,
+    working: usize,
+}
+
+impl Greeted {
+    /// The turns the engine had under way when it answered.
+    pub fn working(&self) -> usize {
+        self.working
+    }
+}
+
+/// The first half of linking, which waits for the engine, so give it a thread
+/// of its own. `build` must be the engine's. The engine has read the threads of
+/// `spaces` once this returns.
+pub fn greet(stream: UnixStream, build: &str, spaces: Vec<Space>) -> Result<Greeted, LinkError> {
+    let broken = || LinkError::Broken("no greeting".into());
+    stream.set_read_timeout(Some(LOADING))?;
+    stream.set_write_timeout(Some(STUCK))?;
+    let build = build.into();
+    link::write(&mut &stream, &Up::Hello { build })?;
+    let mut input = BufReader::new(stream.try_clone()?);
+    let (run, working) = match link::read::<Down>(&mut input)? {
+        Some(Down::Welcome { run, working }) => (run, working),
+        Some(Down::Refused(why)) => return Err(why),
+        _ => return Err(broken()),
+    };
+    link::write(&mut &stream, &Up::Spaces(spaces))?;
+    link::write(&mut &stream, &Up::Ping { ask: READY })?;
+    // A thread that another client starts meanwhile is offered again once the
+    // window says which ones it holds.
+    loop {
+        match link::read::<Down>(&mut input)? {
+            Some(Down::Acted { ask: READY, .. }) => break,
+            Some(_) => {}
+            None => return Err(broken()),
+        }
+    }
+    Ok(Greeted {
+        stream,
+        input,
+        run,
+        working,
+    })
+}
 
 /// What only a window's engine has.
 #[derive(Default)]
@@ -93,25 +147,25 @@ impl Engine {
 
     /// Links to the engine at the other end of `stream`, or links again after
     /// the link was lost. The copies stay, and catch up. `build` must be the
-    /// engine's. Blocks for the greeting, at most two seconds.
+    /// engine's. Blocks until the engine has answered: [`greet`] and
+    /// [`Engine::link`] keep that wait off the window's thread.
+    pub fn connect(&self, stream: UnixStream, build: &str) -> Result<(), LinkError> {
+        self.link(greet(stream, build, self.spaces())?)
+    }
+
+    /// The second half of [`Engine::connect`], on the thread that makes the
+    /// window's actions.
     ///
     /// [`Feed::Lost`] says when this link is gone. Until the next one, the
     /// copies refuse changes.
-    pub fn connect(&self, stream: UnixStream, build: &str) -> Result<(), LinkError> {
+    pub fn link(&self, greeted: Greeted) -> Result<(), LinkError> {
         let Some(linked) = &self.0.linked else {
             return Err(LinkError::Broken("this engine owns its threads".into()));
         };
         self.unlink();
-        stream.set_read_timeout(Some(WAIT))?;
-        stream.set_write_timeout(Some(STUCK))?;
-        let build = build.into();
-        link::write(&mut &stream, &Up::Hello { build })?;
-        let mut input = BufReader::new(stream.try_clone()?);
-        let run = match link::read::<Down>(&mut input)? {
-            Some(Down::Welcome { run }) => run,
-            Some(Down::Refused(why)) => return Err(why),
-            _ => return Err(LinkError::Broken("no greeting".into())),
-        };
+        let Greeted {
+            stream, input, run, ..
+        } = greeted;
         stream.set_read_timeout(None)?;
         let (wire, writer) = Wire::new(&stream, BACKLOG)?;
         let conn = Arc::new(Conn {
@@ -137,6 +191,16 @@ impl Engine {
             conn.wire.push(Up::Loaded(project));
         }
         Ok(())
+    }
+
+    /// Says how the window goes, then ends the link: it closes, or everything
+    /// is to stop.
+    pub fn leave(&self, how: Left) {
+        self.tell_engine(|| match how {
+            Left::End { now } => Up::End { now },
+            Left::Bye | Left::Lost => Up::Bye,
+        });
+        self.shutdown();
     }
 
     fn conn(&self) -> Option<Arc<Conn>> {
@@ -477,7 +541,9 @@ mod tests {
     fn greeted(window: &Engine) -> UnixStream {
         let (near, far) = UnixStream::pair().unwrap();
         let run = "one".into();
-        link::write(&mut &far, &Down::Welcome { run }).unwrap();
+        link::write(&mut &far, &Down::Welcome { run, working: 0 }).unwrap();
+        let (ask, acted) = (super::READY, None);
+        link::write(&mut &far, &Down::Acted { ask, acted }).unwrap();
         window.connect(near, "test").unwrap();
         far
     }

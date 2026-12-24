@@ -240,7 +240,8 @@ impl Shell {
             .flex()
             .flex_col()
             .child(self.space_header(index, finder.is_some(), cx))
-            .when_some(self.error, |s, message| s.child(label(message)));
+            .when_some(self.error, |s, message| s.child(label(message)))
+            .when_some(self.host_line(cx), ParentElement::child);
         let Some(finder) = finder else {
             return column
                 .child(new_thread_row(self.on_new_thread(index, cx), cx))

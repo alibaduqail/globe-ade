@@ -22,7 +22,7 @@ impl Thread {
         text: &str,
         id: Option<(String, Delivered)>,
     ) -> Result<(), Refusal> {
-        if self.can_queue() && !self.archived() && !self.held {
+        if self.can_queue() && !self.archived() && !self.held() {
             let id = id.map(|(id, _)| (id, Delivered::Queued));
             return self.enqueue_as(catalog, text, id);
         }
@@ -32,7 +32,7 @@ impl Thread {
         if self.busy() {
             return Err(Refusal::Busy);
         }
-        if self.held {
+        if self.held() {
             return Err(Refusal::Held);
         }
         if text.trim().is_empty() {

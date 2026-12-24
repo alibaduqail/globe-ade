@@ -52,6 +52,7 @@ impl Thread {
             save_error,
             dirty: _,
             last_save: _,
+            retiring: _,
             executable: _,
             effects: _,
             lost,

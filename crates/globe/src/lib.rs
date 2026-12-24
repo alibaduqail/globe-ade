@@ -78,10 +78,36 @@ fn report_launch(started: std::time::Instant, window: &Window) {
     });
 }
 
+/// Claims the data folder for this window and says where its agents run.
+/// Returns true instead when a window of the folder is open already.
+fn begin() -> (Startup, bool) {
+    let preferences = spaces::Settings::path();
+    let data = preferences.as_deref().and_then(std::path::Path::parent);
+    let claim = match data.map(shell::Claim::take) {
+        // A second window reads and saves nothing.
+        Some(Ok(None)) => return (Startup::begin(None), true),
+        Some(Ok(claim)) => claim,
+        // A folder that can't be locked can't be saved to either.
+        Some(Err(_)) | None => None,
+    };
+    let data = data.map(std::path::Path::to_owned);
+    let program = std::env::current_exe().ok();
+    let build = globe_host::build_id();
+    let host = data.zip(program).map(|(data, program)| shell::At {
+        data,
+        build,
+        program: Some(program),
+    });
+    let mut startup = Startup::begin(preferences);
+    startup.host = host.filter(|_| claim.is_some());
+    startup.claim = claim;
+    (startup, false)
+}
+
 /// Starts the app and blocks until it quits.
 pub fn run() {
     let started = std::time::Instant::now();
-    let startup = Startup::begin(spaces::Settings::path());
+    let (startup, already_open) = begin();
     gpui_platform::application().run(move |cx: &mut App| {
         initialize(cx);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
@@ -101,6 +127,20 @@ pub fn run() {
             move |window, cx| {
                 report_launch(started, window);
                 let shell = cx.new(|cx| Shell::new(startup, window, cx));
+                if already_open {
+                    let told = window.prompt(
+                        PromptLevel::Info,
+                        "Globe is already open",
+                        Some("Use the window that is open. This one closes."),
+                        &["OK"],
+                        cx,
+                    );
+                    cx.spawn(async move |cx| {
+                        let _ = told.await;
+                        cx.update(|cx| cx.quit());
+                    })
+                    .detach();
+                }
                 cx.new(|cx| gpui_component::Root::new(shell, window, cx))
             },
         )

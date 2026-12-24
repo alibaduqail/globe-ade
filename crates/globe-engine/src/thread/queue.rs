@@ -100,6 +100,9 @@ impl Thread {
         text: &str,
         id: Option<(String, Delivered)>,
     ) -> Result<(), Refusal> {
+        if self.retiring {
+            return Err(Refusal::Held);
+        }
         if let Some(refusal) = self.queue_refusal() {
             return Err(refusal);
         }
@@ -141,7 +144,7 @@ impl Thread {
             Some(Refusal::Busy)
         } else if self.archived() {
             Some(Refusal::Archived)
-        } else if self.held {
+        } else if self.held() {
             Some(Refusal::Held)
         } else if let Some(error) = &self.error {
             Some(Refusal::Failed(error.clone()))

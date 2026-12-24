@@ -10,7 +10,7 @@ mod common;
 use common::{HALF, talker};
 use globe_engine::{
     archive::Worker,
-    engine::{Engine, Feed, Space, ThreadHandle},
+    engine::{Engine, Feed, Left, Space, ThreadHandle},
     history::{History, Record},
     models::Model,
     thread::{Action, State},
@@ -421,4 +421,65 @@ fn a_record_whose_process_id_now_is_another_programs_kills_nothing() {
     assert!(!record.exists());
     fixture.end(true);
     assert!(fixture.ended(host));
+}
+
+#[test]
+fn a_window_that_closes_takes_an_idle_host_with_it() {
+    let mut fixture = Fixture::new(None);
+    let host = fixture.host();
+    let window = window(&fixture.data);
+    window.leave(Left::Bye);
+    assert!(fixture.ended(host));
+}
+
+#[test]
+fn a_window_that_closes_over_working_agents_leaves_them_until_they_are_stopped() {
+    let mut fixture = Fixture::new(None);
+    let host = fixture.host();
+    let first = window(&fixture.data);
+    let threads = ten(&first, &fixture.data);
+    for thread in &threads {
+        until("half a reply", || said(thread).contains(HALF));
+    }
+    first.leave(Left::Bye);
+    // A second window finds them all still at work.
+    let again = window(&fixture.data);
+    assert!(fixture.running(host));
+    assert_eq!(agents(&fixture.data).len(), 10);
+    again.leave(Left::End { now: true });
+    assert!(fixture.ended(host));
+    assert_eq!(agents(&fixture.data), [""; 0]);
+}
+
+#[test]
+fn a_crashed_window_leaves_the_host_until_it_has_had_nothing_to_do() {
+    let mut fixture = Fixture::new(None);
+    let host = fixture.host_with(1500);
+    let window = window(&fixture.data);
+    // The link just ends, without a word.
+    window.shutdown();
+    thread::sleep(Duration::from_millis(500));
+    assert!(fixture.running(host));
+    assert!(fixture.ended(host));
+}
+
+#[test]
+fn a_replaced_host_finishes_its_turns_takes_no_new_prompt_and_goes() {
+    let mut fixture = Fixture::new(None);
+    let host = fixture.host();
+    let window = window(&fixture.data);
+    let threads = ten(&window, &fixture.data);
+    for thread in &threads {
+        until("half a reply", || said(thread).contains(HALF));
+    }
+    fixture.end(false);
+    until("prompts to be refused", || {
+        threads[0].desk(Action::Enqueue("More".into())).is_err()
+    });
+    assert!(fixture.running(host));
+    fixture.release();
+    assert!(fixture.ended(host));
+    let records = saved(&fixture.data);
+    assert!(records.iter().all(|r| r.session.turns().len() == 1));
+    window.shutdown();
 }

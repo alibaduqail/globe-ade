@@ -217,6 +217,8 @@ pub struct Thread {
     /// Whether the project was found in a Git repository.
     repository: bool,
     held: bool,
+    /// Its engine is being replaced, so it takes no new prompt.
+    retiring: bool,
     /// A turn ended since [`Thread::mark_read`].
     unread: bool,
     error: Option<String>,
@@ -252,6 +254,7 @@ impl Thread {
             stopping: false,
             preparing: None,
             held: false,
+            retiring: false,
             unread: false,
             error: None,
             save_error: false,
@@ -343,7 +346,12 @@ impl Thread {
     }
 
     pub(crate) fn held(&self) -> bool {
-        self.held
+        self.held || self.retiring
+    }
+
+    /// Refuses new prompts from now on, queued ones too.
+    pub(crate) fn retire(&mut self) {
+        self.retiring = true;
     }
 
     pub fn archived(&self) -> bool {

@@ -15,6 +15,7 @@ use crate::{
 };
 use globe_engine::engine::{Engine, Feed};
 use gpui::{prelude::*, *};
+pub(crate) use host::{At, Claim};
 use pane::{Pane, reusable};
 use phone::PhoneAccess;
 use settings::Panel;
@@ -37,13 +38,16 @@ actions!(
         PreviousSpace,
         NextSpace,
         EditSpace,
-        Quit
+        Quit,
+        StopAndQuit
     ]
 );
 
 pub(crate) fn register_menu(cx: &mut App) {
     shortcuts::bind(cx);
+    // The window answers both first, and asks. These are for when it can't.
     cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &StopAndQuit, cx| cx.quit());
     cx.set_menus([Menu::new("globe").items([
         MenuItem::action("Command bar…", OpenCommands),
         MenuItem::action("New thread", NewThread),
@@ -57,6 +61,7 @@ pub(crate) fn register_menu(cx: &mut App) {
         MenuItem::action("Space profile…", EditSpace),
         MenuItem::action("Settings…", OpenSettings),
         MenuItem::separator(),
+        MenuItem::action("Stop All Agents and Quit", StopAndQuit),
         MenuItem::action("Quit globe", Quit),
     ])]);
 }
@@ -136,8 +141,9 @@ pub struct Shell {
     /// The thread the user is dragging. It outlives the drag.
     lifted: Option<EntityId>,
     preferences: Option<PathBuf>,
-    /// Owns every thread and what saves them.
+    /// Owns every thread and what saves them, or holds copies of the host's.
     engine: Engine,
+    host: host::Host,
     watcher: Option<(PathBuf, Task<()>)>,
     grain: Arc<RenderImage>,
     welcome: Option<welcome::Step>,
@@ -172,8 +178,15 @@ impl Shell {
             worker,
             threads,
             phone,
+            host,
+            claim,
         } = startup;
-        let engine = Engine::new(worker);
+        let engine = match host {
+            Some(_) => Engine::linked(worker),
+            None => Engine::new(worker),
+        };
+        let unclean = claim.as_ref().is_some_and(|claim| claim.unclean);
+        let host = host::Host::new(host, claim);
         if !test {
             // Decoding the artwork for the Dock takes longer than building the
             // shell. The second callback runs once the first frame is on screen.
@@ -195,6 +208,7 @@ impl Shell {
             lifted: None,
             phone: cx.new(|cx| PhoneAccess::new(engine.clone(), phone, cx)),
             engine,
+            host,
             preferences,
             watcher: None,
             grain: theme::dither(),
@@ -217,6 +231,12 @@ impl Shell {
             this.insert(project, window, cx);
         }
         this.share_spaces();
+        // A window that didn't close may have died drawing its last thread.
+        if unclean {
+            for space in &mut this.spaces {
+                space.restore_latest = false;
+            }
+        }
         for (index, reply) in threads {
             this.receive_threads(index, reply, window, cx);
         }
@@ -226,6 +246,7 @@ impl Shell {
         // Outside the settings, only a chat shows model names, and it draws itself.
         crate::models::share(&this.engine, cx);
         this.follow_engine(window, cx);
+        this.link(window, cx);
         cx.observe_global::<Catalog>(|shell, cx| {
             crate::models::share(&shell.engine, cx);
             if shell.panel.is_some() {
@@ -277,10 +298,7 @@ impl Shell {
                         }
                     }
                     Feed::Created(thread) => shell.show_created(&thread, window, cx),
-                    Feed::Lost => {
-                        shell.error = Some("Lost the connection to Globe’s engine");
-                        cx.notify();
-                    }
+                    Feed::Lost => shell.lost(window, cx),
                 });
                 if heard.is_err() {
                     break;
@@ -300,7 +318,13 @@ impl Shell {
     fn shutdown(&mut self, cx: &mut App) {
         // Phones first, so that none asks a stopping engine for anything.
         self.phone.update(cx, |phone, _| phone.shutdown());
-        self.engine.shutdown();
+        // A copy that is closed while it is linked closes the host's thread too,
+        // so the link goes first.
+        if self.host.apart() {
+            self.host.leave(&self.engine);
+        } else {
+            self.engine.shutdown();
+        }
         for space in &self.spaces {
             space.shutdown(cx);
         }
@@ -839,6 +863,8 @@ impl Render for Shell {
             .font_family(".SystemUIFont")
             .text_color(rgb(0xf2f2f4))
             .track_focus(&self.focus)
+            .on_action(cx.listener(Self::quit))
+            .on_action(cx.listener(Self::stop_and_quit))
             .when(
                 cfg!(target_os = "linux")
                     && matches!(window.window_decorations(), Decorations::Client { .. })
@@ -1042,6 +1068,7 @@ impl Render for Shell {
 mod commands;
 mod dial;
 mod finder;
+mod host;
 mod imports;
 mod pane;
 mod peek;

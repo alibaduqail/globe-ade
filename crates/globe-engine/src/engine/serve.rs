@@ -118,6 +118,7 @@ impl Engine {
         }
         port.push(Down::Welcome {
             run: self.0.run.clone(),
+            working: self.working(),
         });
         // A bug in what a line leads to must still let go of the window, or no
         // other one could link.
@@ -175,7 +176,6 @@ impl Engine {
                         handle.close();
                     }
                 }
-                #[cfg(feature = "test-support")]
                 Up::Ping { ask } => {
                     let acted = Some(Ok(crate::thread::Done::Yes));
                     port.push(Down::Acted { ask, acted });

@@ -1,0 +1,361 @@
+//! The window's side of `globe host`: it starts one when none answers, links to
+//! it, comes back when it dies, and asks what to do at Quit.
+
+use super::{Quit, Shell, StopAndQuit};
+use crate::press::{Fixed, button};
+use async_channel::Sender;
+use globe_engine::engine::{Engine, Greeted, Left, LinkError, Space, greet};
+use gpui::{prelude::*, *};
+use gpui_component::{Sizable, button::ButtonVariants};
+use std::{
+    fs,
+    io::{self, Write},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
+};
+
+/// The host's deaths in [`RECENT`] after which the window stops starting one.
+const DEATHS: usize = 3;
+const RECENT: Duration = Duration::from_secs(60);
+/// The longest the window tries to reach a host before it says it can't.
+const REACH: Duration = Duration::from_secs(30);
+
+/// Where the host of this window is.
+pub(crate) struct At {
+    pub data: PathBuf,
+    /// Only a host of the same build is linked to.
+    pub build: String,
+    /// This program, which is started as the host when none answers.
+    pub program: Option<PathBuf>,
+}
+
+/// This window's claim on its data folder, held while it runs.
+pub(crate) struct Claim {
+    file: fs::File,
+    /// The last window of this folder ended without closing.
+    pub unclean: bool,
+}
+
+impl Claim {
+    /// `None` when a window of this folder is open already.
+    pub fn take(data: &Path) -> io::Result<Option<Self>> {
+        fs::create_dir_all(data)?;
+        #[allow(clippy::disallowed_methods)] // Holds one word, and only the owner reads it.
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .append(true)
+            .mode(0o600)
+            .open(data.join("window.lock"))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(fs::TryLockError::Error(error)) => return Err(error),
+        }
+        let unclean = file.metadata()?.len() > 0;
+        file.set_len(0)?;
+        file.write_all(b"open")?;
+        Ok(Some(Self { file, unclean }))
+    }
+
+    /// The window is closing as it should.
+    pub fn closed(&self) {
+        let _ = self.file.set_len(0);
+    }
+}
+
+/// What the window says about its host.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Says {
+    Nothing,
+    /// A host of another build finishes its turns before this one's starts.
+    Updating,
+    /// No host stays up, and the window has stopped trying.
+    Gone,
+    /// Turns went on while no window was open.
+    Kept(usize),
+}
+
+pub(super) struct Host {
+    at: Option<At>,
+    pub claim: Option<Claim>,
+    pub says: Says,
+    deaths: Vec<Instant>,
+    /// Waits for the thread that reaches the host.
+    reaching: Option<Task<()>>,
+    /// Set by a quit that stops the agents too.
+    stop: bool,
+    linked_before: bool,
+}
+
+enum Step {
+    Updating,
+    Greeted(Greeted),
+    Failed,
+}
+
+/// Starts a host if none answers, and greets it. Runs on a thread of its own,
+/// since a host can take seconds to read every space.
+fn reach(at: At, spaces: Vec<Space>, tell: Sender<Step>) {
+    let _ = fs::create_dir_all(&at.data);
+    let mut started: Option<Instant> = None;
+    let mut retiring = false;
+    let deadline = Instant::now() + REACH;
+    while !tell.is_closed() {
+        match globe_host::connect(&at.data) {
+            Ok(stream) => match greet(stream, &at.build, spaces.clone()) {
+                Ok(greeted) => {
+                    let _ = tell.try_send(Step::Greeted(greeted));
+                    return;
+                }
+                Err(LinkError::Build { .. }) if !retiring => {
+                    retiring = true;
+                    let _ = tell.try_send(Step::Updating);
+                    if let Ok(stream) = globe_host::connect(&at.data) {
+                        let _ = globe_engine::engine::end(stream, false);
+                    }
+                }
+                // A window that just crashed may still be held. The claim on
+                // the folder says that no other window is open.
+                Err(_) => {}
+            },
+            Err(_) => {
+                if let Some(program) = &at.program
+                    && started.is_none_or(|at| at.elapsed() > Duration::from_secs(1))
+                {
+                    let _ = globe_host::spawn(program, &at.data);
+                    started = Some(Instant::now());
+                }
+            }
+        }
+        // An old host's turns can take as long as they like.
+        if !retiring && Instant::now() > deadline {
+            let _ = tell.try_send(Step::Failed);
+            return;
+        }
+        thread::sleep(Duration::from_millis(if retiring { 250 } else { 20 }));
+    }
+}
+
+impl Host {
+    pub fn new(at: Option<At>, claim: Option<Claim>) -> Self {
+        Self {
+            at,
+            claim,
+            says: Says::Nothing,
+            deaths: Vec::new(),
+            reaching: None,
+            stop: false,
+            linked_before: false,
+        }
+    }
+
+    /// Whether the agents run in another process.
+    pub fn apart(&self) -> bool {
+        self.at.is_some()
+    }
+
+    /// Ends the link as the window goes.
+    pub fn leave(&mut self, engine: &Engine) {
+        self.reaching = None;
+        let how = match self.stop {
+            true => Left::End { now: true },
+            false => Left::Bye,
+        };
+        // With no link, say it on a connection of its own.
+        if self.stop
+            && let Some(at) = &self.at
+            && self.says != Says::Nothing
+            && let Ok(stream) = globe_host::connect(&at.data)
+        {
+            let _ = globe_engine::engine::end(stream, true);
+        }
+        engine.leave(how);
+        if let Some(claim) = &self.claim {
+            claim.closed();
+        }
+    }
+}
+
+impl Shell {
+    /// Reaches the host in the background, and links to it once it answers.
+    pub(super) fn link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(at) = &self.host.at else {
+            return;
+        };
+        let at = At {
+            data: at.data.clone(),
+            build: at.build.clone(),
+            program: at.program.clone(),
+        };
+        let spaces = self.engine.spaces();
+        let (tell, heard) = async_channel::unbounded();
+        thread::spawn(move || reach(at, spaces, tell));
+        self.host.reaching = Some(cx.spawn_in(window, async move |this, cx| {
+            while let Ok(step) = heard.recv().await {
+                let told = this.update_in(cx, |shell, window, cx| {
+                    shell.host.says = match step {
+                        Step::Updating => Says::Updating,
+                        Step::Failed => Says::Gone,
+                        Step::Greeted(greeted) => shell.linked(greeted, window, cx),
+                    };
+                    cx.notify();
+                });
+                if told.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn linked(&mut self, greeted: Greeted, window: &mut Window, cx: &mut Context<Self>) -> Says {
+        let working = greeted.working();
+        let first = !std::mem::replace(&mut self.host.linked_before, true);
+        if self.engine.link(greeted).is_err() {
+            self.lost(window, cx);
+            return self.host.says;
+        }
+        match working {
+            0 => Says::Nothing,
+            working if first => Says::Kept(working),
+            _ => Says::Nothing,
+        }
+    }
+
+    /// The link is gone. Starts a new host at once, unless they keep dying.
+    pub(super) fn lost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        self.host.deaths.retain(|at| now - *at < RECENT);
+        self.host.deaths.push(now);
+        if self.host.deaths.len() >= DEATHS {
+            self.host.says = Says::Gone;
+        } else {
+            self.host.says = Says::Nothing;
+            self.link(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn try_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.host.deaths.clear();
+        self.host.says = Says::Nothing;
+        self.link(window, cx);
+        cx.notify();
+    }
+
+    /// Ends the turns of the host that this build replaces.
+    fn stop_old(&mut self, _: &mut Context<Self>) {
+        let Some(at) = &self.host.at else {
+            return;
+        };
+        let data = at.data.clone();
+        thread::spawn(move || {
+            if let Ok(stream) = globe_host::connect(&data) {
+                let _ = globe_engine::engine::end(stream, true);
+            }
+        });
+    }
+
+    /// The line in the sidebar, and what can be done about it.
+    pub(super) fn host_line(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let shell = cx.entity().downgrade();
+        let (text, action): (String, Option<(&'static str, &'static str)>) = match self.host.says {
+            Says::Nothing => return None,
+            Says::Updating => (
+                "Globe was updated. Running turns finish first, then it restarts its engine."
+                    .into(),
+                Some(("stop-old-host", "Stop them now")),
+            ),
+            Says::Gone => (
+                "Globe’s engine keeps stopping.".into(),
+                Some(("try-host", "Try again")),
+            ),
+            Says::Kept(1) => (
+                "1 agent kept working while Globe was closed.".into(),
+                Some(("seen-kept", "OK")),
+            ),
+            Says::Kept(count) => (
+                format!("{count} agents kept working while Globe was closed."),
+                Some(("seen-kept", "OK")),
+            ),
+        };
+        let says = self.host.says;
+        let line = div()
+            .px(px(10.))
+            .pb(px(6.))
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(4.))
+            .text_size(px(12.))
+            .text_color(rgba(0xffffffc8))
+            .debug_selector(|| "host-line".into())
+            .child(text);
+        Some(line.when_some(action, |line, (name, label)| {
+            line.child(
+                button(name, Fixed, move |_, window, cx| {
+                    let _ = shell.update(cx, |shell, cx| match says {
+                        Says::Updating => shell.stop_old(cx),
+                        Says::Gone => shell.try_again(window, cx),
+                        _ => {
+                            shell.host.says = Says::Nothing;
+                            cx.notify();
+                        }
+                    });
+                })
+                .label(label)
+                .xsmall()
+                .ghost(),
+            )
+        }))
+    }
+
+    /// Quit Globe. With agents at work or a phone able to reach it, asks first.
+    pub(super) fn quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
+        let working = self.host.apart() && self.engine.working() > 0;
+        let phone = self.host.apart() && self.phone.read(cx).is_on();
+        if !working && !phone {
+            return self.stop_and_quit(&StopAndQuit, window, cx);
+        }
+        let title = match working {
+            true => "Agents are still working",
+            false => "Phone access is on",
+        };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            title,
+            Some(
+                "Stopping ends every agent and phone access. Otherwise only this window closes, \
+                 and the work goes on while this computer is awake.",
+            ),
+            &[
+                "Stop Everything and Quit",
+                "Close Window and Keep Going",
+                "Cancel",
+            ],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = answer.await;
+            let _ = this.update_in(cx, |shell, window, cx| match answer {
+                Ok(0) => shell.stop_and_quit(&StopAndQuit, window, cx),
+                Ok(1) => cx.quit(),
+                _ => {}
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn stop_and_quit(
+        &mut self,
+        _: &StopAndQuit,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.host.stop = true;
+        cx.quit();
+    }
+}

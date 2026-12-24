@@ -363,6 +363,10 @@ impl PhoneAccess {
         }
     }
 
+    pub fn is_on(&self) -> bool {
+        self.store.as_ref().is_some_and(|store| store.on())
+    }
+
     /// Call it before the engine shuts down.
     pub fn shutdown(&mut self) {
         self.close();

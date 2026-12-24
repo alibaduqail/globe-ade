@@ -18,6 +18,7 @@ pub use link::LinkError;
 pub use remote::{Accepted, Answer, Pending, Rejection, Settings, Verdict};
 pub use serve::{Left, end};
 pub use watch::{Cursor, ListChange, ListWatch, Push, Start, Status, ThreadWatch};
+pub use window::{Greeted, greet};
 
 use crate::{
     archive::{Archive, Created, Worker},
@@ -354,6 +355,11 @@ impl Engine {
         }
     }
 
+    /// The spaces, as last set.
+    pub fn spaces(&self) -> Vec<Space> {
+        lock(&self.0.lists).spaces.clone()
+    }
+
     /// Every saved thread of this project has been adopted.
     pub fn loaded(&self, project: &Path) {
         lock(&self.0.lists).loaded.insert(project.to_owned());
@@ -498,7 +504,7 @@ impl Engine {
         lock(&self.0.lists).closed = true;
         for slot in self.slots() {
             self.handle(slot)
-                .act(By::Engine, |inner| inner.thread.set_held(true));
+                .act(By::Engine, |inner| inner.thread.retire());
         }
     }
 

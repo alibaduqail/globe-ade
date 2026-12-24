@@ -81,7 +81,6 @@ pub(super) enum Up {
         thread: String,
     },
     /// Answered once everything before it is done.
-    #[cfg(feature = "test-support")]
     Ping {
         ask: u64,
     },
@@ -108,6 +107,8 @@ pub(super) struct Hold {
 pub(super) enum Down {
     Welcome {
         run: String,
+        /// The turns under way.
+        working: usize,
     },
     Refused(LinkError),
     Thread(Box<Update>),
@@ -328,7 +329,7 @@ mod tests {
         // More than the socket holds, so the writer blocks on the first line.
         for _ in 0..3 {
             let run = "x".repeat(1 << 20);
-            wire.push(Down::Welcome { run });
+            wire.push(Down::Welcome { run, working: 0 });
         }
         while wire.lines.len() > 2 {
             thread::yield_now();

@@ -1,4 +1,4 @@
-use super::phone;
+use super::{host, phone};
 use crate::{
     archive::{Archive, Worker},
     history::Record,
@@ -19,6 +19,9 @@ pub(crate) struct Startup {
     pub(super) threads: Vec<(usize, Threads)>,
     /// The phone access setting, when there is somewhere to keep it.
     pub(super) phone: Option<Arc<phone::Store>>,
+    /// Where the agents run, when it isn't this process.
+    pub(crate) host: Option<host::At>,
+    pub(crate) claim: Option<host::Claim>,
 }
 
 pub(super) type Threads = Receiver<Result<Vec<Record>, String>>;
@@ -68,6 +71,8 @@ impl Startup {
             worker,
             threads,
             phone,
+            host: None,
+            claim: None,
         }
     }
 }

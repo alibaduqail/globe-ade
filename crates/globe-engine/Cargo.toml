@@ -14,8 +14,13 @@ test-support = []
 
 [dependencies]
 async-channel = "2"
+# Waits for another computer, the window and a time at once. No runtime.
+async-io = "2"
 dirs = "6"
+futures-lite = "2"
+globe-client = { path = "../globe-client" }
 globe-core = { path = "../globe-core" }
+globe-protocol = { path = "../globe-protocol" }
 serde.workspace = true
 serde_json.workspace = true
 tempfile = "3"
@@ -24,4 +29,6 @@ uuid = { version = "1", features = ["v4", "v5"] }
 [dev-dependencies]
 globe-core = { path = "../globe-core", features = ["test-support"] }
 globe-engine = { path = ".", features = ["test-support"] }
+globe-remote = { path = "../globe-remote", features = ["test-support"] }
 globe-testing = { path = "../globe-testing" }
+async-tungstenite = { version = "0.35", default-features = false, features = ["handshake"] }

@@ -26,6 +26,7 @@ use std::{
 
 mod action;
 mod checkout;
+pub(crate) mod far;
 mod log;
 mod mirror;
 mod prompts;
@@ -38,6 +39,7 @@ pub use action::{Acted, Action, Done};
 use checkout::Preparation;
 #[cfg(feature = "test-support")]
 pub use checkout::disk_lookups;
+use far::Far;
 pub use log::{Change, TurnHeader};
 pub(crate) use mirror::Live;
 pub use queue::Queue;
@@ -151,6 +153,8 @@ pub enum Refusal {
     Unsaved,
     /// A remote client's prompt may or may not have reached the agent.
     Unknown,
+    /// The thread is on another computer, and only that one can do this.
+    Elsewhere,
 }
 
 /// What the owner of a thread has to do after calling it, in this order.
@@ -232,6 +236,8 @@ pub struct Thread {
     lost: bool,
     /// The events applied since a linked window last heard, while one does.
     tap: Option<Vec<Event>>,
+    /// Present in a copy of a thread on another computer.
+    far: Option<Box<Far>>,
 }
 
 // An owner on any OS thread can hold one.
@@ -268,6 +274,7 @@ impl Thread {
             delivered: None,
             log: None,
             tap: None,
+            far: None,
         }
     }
 
@@ -368,14 +375,17 @@ impl Thread {
     }
 
     pub fn vacant(&self) -> bool {
-        self.record.vacant() && !self.busy()
+        self.record.vacant() && !self.busy() && !self.exists_elsewhere()
     }
 
     fn needs_attention(&self) -> bool {
         !self.archived()
             && !self.stopping
             && self.pending.is_none()
-            && self.record.session.status() == Status::WaitingOnUser
+            && match &self.far {
+                Some(far) => far.attention,
+                None => self.record.session.status() == Status::WaitingOnUser,
+            }
     }
 
     pub fn busy(&self) -> bool {
@@ -383,6 +393,9 @@ impl Thread {
     }
 
     fn agent_active(&self) -> bool {
+        if let Some(far) = &self.far {
+            return self.pending.is_some() || far.active();
+        }
         self.pending.is_some()
             || matches!(
                 self.record.session.status(),
@@ -398,7 +411,10 @@ impl Thread {
             pinned: self.record.pinned,
             archived: self.archived(),
             settled: self.settled(),
-            drafted: self.record.drafted() && self.open() && !self.busy(),
+            drafted: self.record.drafted()
+                && self.open()
+                && !self.busy()
+                && !self.exists_elsewhere(),
             vacant: self.vacant(),
             unread: self.unread,
             needs_attention: self.needs_attention(),
@@ -416,6 +432,9 @@ impl Thread {
         }
         if self.pending.is_some() {
             return State::Running;
+        }
+        if let Some(far) = &self.far {
+            return self.far_state(far);
         }
         match self.record.session.status() {
             Status::WaitingOnUser => State::Waiting,
@@ -481,7 +500,7 @@ impl Thread {
     }
 
     pub fn can_settle(&self) -> bool {
-        !self.record.unsent() && !self.archived() && !self.busy()
+        !self.record.unsent() && !self.archived() && !self.busy() && self.far.is_none()
     }
 
     /// Settles the thread, or reopens it.
@@ -534,7 +553,7 @@ impl Thread {
 
     /// The first prompt settles it, so it can't change under a prompt that is on its way.
     pub fn can_set_permissions(&self) -> bool {
-        self.record.unsent() && !self.archived() && !self.busy()
+        self.record.unsent() && !self.archived() && !self.busy() && !self.exists_elsewhere()
     }
 
     pub fn set_permissions(&mut self, permissions: Permissions) -> Result<(), Refusal> {

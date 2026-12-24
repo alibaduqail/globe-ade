@@ -1,6 +1,6 @@
 //! Prompts written during a reply. They go out one at a time, while each reply ends well.
 
-use super::{Effect, Refusal, Thread, submission::Submission};
+use super::{Effect, Refusal, State, Thread, submission::Submission};
 use crate::{history::Delivered, models::Catalog};
 use globe_core::session::{Command, Decision, Status};
 use serde::{Deserialize, Serialize};
@@ -82,7 +82,7 @@ impl Thread {
         self.queue_refusal().is_none()
     }
 
-    fn queue_refusal(&self) -> Option<Refusal> {
+    pub(super) fn queue_refusal(&self) -> Option<Refusal> {
         if self.preparing.is_some() {
             Some(Refusal::Busy)
         } else if self.stopping {
@@ -98,14 +98,31 @@ impl Thread {
             })
         ) {
             Some(Refusal::Answering)
-        } else if !matches!(
-            self.record.session.status(),
-            Status::Working | Status::WaitingOnUser
-        ) {
+        } else if !self.replying() {
             Some(Refusal::Idle)
         } else {
             None
         }
+    }
+
+    fn replying(&self) -> bool {
+        match &self.far {
+            Some(far) => matches!(far.state, State::Running | State::Waiting),
+            None => matches!(
+                self.record.session.status(),
+                Status::Working | Status::WaitingOnUser
+            ),
+        }
+    }
+
+    /// Shows the queue of a thread on another computer.
+    pub(super) fn show_queue(&mut self, catalog: &Catalog, paused: bool, prompts: Vec<String>) {
+        let shown = |text| Submission::new(self, catalog, text);
+        self.queue = Queue {
+            messages: prompts.into_iter().map(shown).collect(),
+            paused,
+            ..Queue::default()
+        };
     }
 
     /// Adds a follow-up to the running reply.

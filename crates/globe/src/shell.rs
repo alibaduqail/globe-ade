@@ -339,6 +339,8 @@ impl Shell {
                     }
                     Feed::Created(thread) => shell.show_created(&thread, window, cx),
                     Feed::Lost => shell.lost(window, cx),
+                    // These threads are on this computer.
+                    Feed::Far(_) => {}
                     Feed::Host(said) => {
                         if let Ok(status) = serde_json::from_value(said) {
                             shell.phone.update(cx, |phone, cx| phone.report(status, cx));

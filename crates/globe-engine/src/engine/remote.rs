@@ -143,7 +143,7 @@ impl Engine {
     fn once(&self, change: &str, run: impl FnOnce() -> Option<Verdict>) -> Pending {
         // Other clients talk to the engine that owns the threads. A window's
         // copies start no agent, so an answer would never come.
-        if self.0.linked.is_some() {
+        if self.copies() {
             return answered(Err(Rejection::Busy));
         }
         let (sender, pending) = async_channel::bounded(1);

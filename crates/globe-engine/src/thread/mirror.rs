@@ -57,6 +57,7 @@ impl Thread {
             effects: _,
             lost,
             tap: _,
+            far: _,
         } = self;
         Live {
             queue: queue.clone(),

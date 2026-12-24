@@ -2274,6 +2274,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "globe-client"
+version = "0.1.0"
+dependencies = [
+ "async-tungstenite",
+ "globe-core",
+ "globe-engine",
+ "globe-protocol",
+ "globe-remote",
+ "globe-testing",
+ "serde_json",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
 name = "globe-connect"
 version = "0.1.0"
 dependencies = [
@@ -2316,9 +2331,15 @@ name = "globe-engine"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "async-io",
+ "async-tungstenite",
  "dirs",
+ "futures-lite",
+ "globe-client",
  "globe-core",
  "globe-engine",
+ "globe-protocol",
+ "globe-remote",
  "globe-testing",
  "serde",
  "serde_json",

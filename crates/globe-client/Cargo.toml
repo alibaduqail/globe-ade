@@ -1,0 +1,23 @@
+[package]
+name = "globe-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+globe-protocol = { path = "../globe-protocol" }
+serde_json.workspace = true
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+# The real other side, in the same process.
+async-tungstenite = { version = "0.35", default-features = false, features = ["handshake"] }
+globe-core = { path = "../globe-core" }
+globe-engine = { path = "../globe-engine", features = ["test-support"] }
+globe-remote = { path = "../globe-remote", features = ["test-support"] }
+globe-testing = { path = "../globe-testing" }
+tempfile = "3"

@@ -117,6 +117,11 @@ pub type Acted = Result<Done, Refusal>;
 
 impl Thread {
     pub(crate) fn perform(&mut self, catalog: &Catalog, action: Action) -> Acted {
+        // Whatever way it came: a copy of a thread on another computer never
+        // reaches the operations below.
+        if self.far.is_some() {
+            return Err(Refusal::Elsewhere);
+        }
         let did = |yes| Ok(if yes { Done::Yes } else { Done::No });
         let done = |()| Done::Yes;
         // The arms that fall through can't refuse.

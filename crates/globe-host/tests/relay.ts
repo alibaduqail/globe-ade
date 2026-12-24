@@ -30,6 +30,11 @@ const port = await new Promise<number>((done) => {
 });
 const origin = `http://127.0.0.1:${port}`;
 let running: ChildProcess | null = null;
+// Also when a command failed.
+process.on('exit', () => {
+  if (running) process.kill(-running.pid!, 'SIGKILL');
+  rmSync(data, { recursive: true, force: true });
+});
 
 async function start() {
   const vars = {
@@ -205,6 +210,4 @@ for await (const line of createInterface({ input: process.stdin })) {
   if (command === 'start') await start();
   console.log('done');
 }
-if (running) await kill();
-rmSync(data, { recursive: true, force: true });
 process.exit(0);

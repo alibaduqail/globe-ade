@@ -297,8 +297,12 @@ impl Worker {
             // A handler that could not be removed before.
             self.unpublish();
         }
+        self.tell();
         loop {
-            match queued.recv_timeout(LOOK) {
+            // Switched off, it sleeps until it is asked something.
+            let quiet = self.listener().is_none() && self.again.is_none();
+            let look = if quiet { Duration::MAX } else { LOOK };
+            match queued.recv_timeout(look) {
                 Ok(Job::Ask(ask)) => self.carry_out(ask),
                 #[cfg(feature = "test-support")]
                 Ok(Job::Sync(done)) => {

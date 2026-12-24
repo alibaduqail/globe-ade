@@ -25,7 +25,7 @@ use std::{
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc::{self, Receiver},
     },
     time::{Duration, Instant},
@@ -33,6 +33,9 @@ use std::{
 
 /// How long a status may take. A lost connection is tried again within seconds.
 const PATIENCE: Duration = Duration::from_secs(30);
+
+/// Where the host of a test keeps its data.
+const DATA: &str = "GLOBE_TEST_CONNECT_DATA";
 
 /// The real relay, as its own process.
 struct Cloud {
@@ -336,6 +339,31 @@ fn without_a_way_to_the_relay_it_goes_on_trying_and_leaving_still_deletes_the_ke
 }
 
 #[test]
+fn after_a_bug_it_starts_again_by_itself() {
+    let computer = Computer::new("#!/bin/sh\n");
+    let folder = computer.folder().join("data");
+    let relay = Arc::new(Relay::at("http://127.0.0.1:9").unwrap());
+    let setup = Setup {
+        folder,
+        kind: Kind::Computer,
+        name: "Test computer".into(),
+        relay: Some(relay),
+        connections: Connections::default(),
+    };
+    let (tell, told) = mpsc::channel();
+    let bug = AtomicBool::new(true);
+    let connect = Connect::start(computer.engine.clone(), setup, move |status| {
+        let _ = tell.send(status.state.clone());
+        assert!(!bug.swap(false, Ordering::Relaxed), "a bug");
+    });
+    let next = || told.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(next(), State::SignedOut);
+    assert!(matches!(next(), State::Trouble { fix: Fix::Wait, .. }));
+    assert_eq!(next(), State::SignedOut);
+    connect.shutdown();
+}
+
+#[test]
 fn a_file_that_cannot_be_read_is_said_and_kept() {
     let nobody = Arc::new(Relay::at("http://127.0.0.1:9").unwrap());
     let mut globe = Globe::new(None, Kind::Computer, "Test computer", "#!/bin/sh\n");
@@ -572,6 +600,113 @@ fn leaving_deleting_and_starting_again_reach_every_device() {
     let status = computer.until(|s| s.state == State::SignedOut);
     assert_eq!(status.notice, None);
     phone.until(lost);
+}
+
+/// The host process of the test below. Does nothing when run as a test.
+#[test]
+fn host_process() {
+    let Some(data) = env::var_os(DATA) else {
+        return;
+    };
+    let _ = globe_host::run(globe_host::Options {
+        data: data.into(),
+        build: "test".into(),
+        idle: Duration::from_millis(500),
+        program: None,
+        tailscale: "/no-tailscale".into(),
+    });
+}
+
+/// Ends with the test, whatever happens.
+struct Host(Child);
+
+impl Host {
+    fn start(data: &Path, relay: &str, trusts: &Path) -> Self {
+        let mut host = Command::new(env::current_exe().unwrap());
+        host.args(["--exact", "host_process", "--test-threads=1"])
+            .env(DATA, data)
+            .env("GLOBE_RELAY", relay)
+            .env("SSL_CERT_FILE", trusts)
+            .stdout(Stdio::null());
+        Self(host.spawn().unwrap())
+    }
+
+    /// The memory in KiB and the processor time that it has used.
+    fn cost(&self) -> (u64, String) {
+        let pid = self.0.id().to_string();
+        let ps = Command::new("ps")
+            .args(["-o", "rss=,time=", "-p", &pid])
+            .output();
+        let said = String::from_utf8(ps.unwrap().stdout).unwrap();
+        let (memory, time) = said.trim().split_once(' ').unwrap();
+        (memory.parse().unwrap(), time.trim().into())
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// `globe host` with no window, over TLS as with the relay that people use. With
+/// `--nocapture` it prints what the host costs while nothing happens, for
+/// `GLOBE_TEST_IDLE_SECONDS`.
+#[test]
+#[ignore = "needs Node, openssl and the relay's packages"]
+fn a_host_without_a_window_stays_and_is_reached_over_tls() {
+    let _turn = turn();
+    let cloud = Cloud::shared();
+    let (computer, mut phone, _) = pair(cloud, "#!/bin/sh\n");
+    computer.connect.shutdown();
+    let id = computer.id();
+    let reached = |s: &Status| s.devices.iter().any(|d| d.id == id && d.online);
+    phone.until(|s| !reached(s));
+
+    let pem = computer.computer.folder().join("relay.pem");
+    let pem = pem.to_str().unwrap();
+    let made = Command::new("openssl")
+        .args([
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+        ])
+        .args(["-subj", "/CN=localhost", "-config", "/dev/stdin"])
+        .args(["-extensions", "x", "-keyout", pem, "-out"])
+        .arg(format!("{pem}.crt"))
+        .stdin(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .and_then(|mut openssl| {
+            let config = "[req]\ndistinguished_name=n\n[n]\n[x]\nsubjectAltName=DNS:localhost\n";
+            openssl.stdin.take().unwrap().write_all(config.as_bytes())?;
+            openssl.wait()
+        });
+    assert!(made.unwrap().success());
+    let certificate = fs::read(format!("{pem}.crt")).unwrap();
+    let key = fs::read(pem).unwrap();
+    fs::write(pem, [key, certificate].concat()).unwrap();
+    let relay = cloud.tell(&format!("tls {pem}"));
+
+    // Nobody else's certificate will do.
+    let empty = computer.computer.folder().join("none.crt");
+    fs::write(&empty, "").unwrap();
+    let host = Host::start(&computer.folder, &relay, &empty);
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(phone.told.try_iter().all(|s| !reached(&s)));
+    drop(host);
+
+    let mut host = Host::start(&computer.folder, &relay, Path::new(&format!("{pem}.crt")));
+    phone.until(reached);
+    assert!(phone.opens(&id, cloud).is_ok());
+
+    let seconds = env::var("GLOBE_TEST_IDLE_SECONDS").map_or(3, |s| s.parse().unwrap());
+    let before = host.cost();
+    std::thread::sleep(Duration::from_secs(seconds));
+    println!(
+        "IDLE seconds={seconds} before={before:?} after={:?}",
+        host.cost()
+    );
+    assert!(host.0.try_wait().unwrap().is_none(), "the host ended");
 }
 
 /// The phone app's own code, in Node.

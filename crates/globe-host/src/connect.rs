@@ -29,7 +29,11 @@ use std::{
 /// The longest that quitting waits for the thread.
 const QUIT: Duration = Duration::from_secs(3);
 /// How long it stays quiet after a bug ended it.
-const AFTER_PANIC: Duration = Duration::from_secs(30);
+const AFTER_PANIC: Duration = Duration::from_secs(if cfg!(feature = "test-support") {
+    1
+} else {
+    30
+});
 
 /// How a message of Globe Connect is told from one of phone access, both ways
 /// between a window and its host.
@@ -393,7 +397,10 @@ impl Worker {
         async_io::block_on(async {
             let mut next = match (&self.setup.relay, self.kept.get()) {
                 (Some(_), Some(_)) => Next::Serve,
-                _ => Next::Rest,
+                _ => {
+                    self.state = State::SignedOut;
+                    Next::Rest
+                }
             };
             loop {
                 next = match next {

@@ -4,12 +4,13 @@
 
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { createServer, type AddressInfo } from 'node:net';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { connect, createServer, type AddressInfo } from 'node:net';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { createServer as createTlsServer } from 'node:tls';
 import { fileURLToPath } from 'node:url';
 import { createClient, type Client, type ClientState } from '../../../mobile/src/client.ts';
 import { memoryStore } from '../../../mobile/src/storage.ts';
@@ -65,6 +66,19 @@ async function kill() {
   process.kill(-running!.pid!, 'SIGKILL');
   await ended;
   running = null;
+}
+
+/** The relay over TLS too, with the certificate and key in this file. */
+async function overTls(file: string) {
+  const pem = readFileSync(file);
+  const server = createTlsServer({ cert: pem, key: pem }, (socket) => {
+    const relay = connect(port, '127.0.0.1');
+    socket.pipe(relay).pipe(socket);
+    socket.on('error', () => relay.destroy());
+    relay.on('error', () => socket.destroy());
+  });
+  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+  return `https://localhost:${(server.address() as AddressInfo).port}`;
 }
 
 /** The person opens the link of a device and signs in there. */
@@ -180,6 +194,10 @@ for await (const line of createInterface({ input: process.stdin })) {
   const [command, link, person] = line.split(' ');
   if (command!.startsWith('phone-')) {
     console.log(await onPhone(command!, link!));
+    continue;
+  }
+  if (command === 'tls') {
+    console.log(await overTls(link!));
     continue;
   }
   if (command === 'sign-in') await signIn(link!, Number(person));

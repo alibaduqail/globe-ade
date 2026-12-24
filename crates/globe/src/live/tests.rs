@@ -140,7 +140,7 @@ fn a_collapsed_tool_shows_the_result_that_arrived_after_its_input(cx: &mut TestA
         let section = &live.sections[2];
         let details = section.details.as_ref().unwrap();
         let output = details.output.as_ref().map(|o| o.part(0).to_string());
-        (details.finished, section.body.len(), output)
+        (details.finished, details.input.len(), output)
     };
     session.apply(Event::Sent(Command::Prompt("Look".into())));
     session.apply(Event::BlockCompleted {
@@ -424,6 +424,77 @@ fn a_short_conversation_has_no_map(cx: &mut TestAppContext) {
     sync(&view, &session, cx);
     cx.run_until_parked();
     assert!(cx.debug_bounds("map").is_none());
+}
+
+/// Replays a recording, answering its requests as it did.
+fn replay(view: &Entity<Live>, recording: &str, cx: &mut VisualTestContext) -> Session {
+    let mut session = Session::new();
+    let mut decoder = Decoder::new();
+    for line in recording.lines() {
+        let record: serde_json::Value = serde_json::from_str(line).unwrap();
+        let msg = record["msg"].to_string();
+        match record["dir"].as_str() {
+            Some("in") => {
+                session.apply(Event::Sent(claude::parse_host_line(&msg).unwrap().command));
+            }
+            Some("out") => {
+                for event in decoder.decode(claude::parse(&msg).unwrap()) {
+                    session.apply(event);
+                }
+            }
+            _ => {}
+        }
+        sync(view, &session, cx);
+    }
+    session
+}
+
+#[gpui::test]
+fn a_call_the_user_declined_says_so(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let recording = include_str!("../../../../fixtures/claude-code/permission-deny.jsonl");
+    replay(&view, recording, cx);
+    assert!(cx.debug_bounds("live-declined").is_some());
+    assert!(cx.debug_bounds("live-failed").is_none());
+}
+
+#[gpui::test]
+fn a_closed_row_says_what_the_call_did(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let recording = include_str!("../../../../fixtures/claude-code/tool.jsonl");
+    replay(&view, recording, cx);
+    assert!(cx.debug_bounds("live-summary").is_some());
+}
+
+#[gpui::test]
+fn an_open_row_cuts_a_long_input_into_pieces_that_keep_its_lines(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let mut session = Session::new();
+    let command: String = (0..200).map(|i| format!("echo {i}\n")).collect();
+    session.apply(Event::Sent(Command::Prompt("Count".into())));
+    session.apply(Event::BlockCompleted {
+        block: serde_json::from_str("5").unwrap(),
+        content: BlockContent::ToolCall {
+            call: ToolCallId::new("call"),
+            name: "Bash".into(),
+            input: serde_json::json!({ "command": command, "timeout": 5 }),
+        },
+        aborted: false,
+    });
+    sync(&view, &session, cx);
+    view.update(cx, |live, cx| live.toggle(2, cx));
+    view.read_with(cx, |live, _| {
+        let details = live.sections[2].details.as_ref().unwrap();
+        assert_eq!(details.summary.as_str(), "echo 0 …");
+        let names: Vec<_> = details.input.iter().map(|p| p.name.as_deref()).collect();
+        assert_eq!(names, [Some("timeout"), Some("command"), None, None, None]);
+        let text: Vec<_> = details.input[1..]
+            .iter()
+            .map(|p| p.text.to_string())
+            .collect();
+        assert_eq!(text.join("\n"), command.trim_end());
+        assert_eq!(live.list.item_count(), 2 + 1 + 5);
+    });
 }
 
 /// A thread in a real window root, which owns the text selection.

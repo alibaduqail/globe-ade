@@ -465,12 +465,17 @@ impl Render for Review {
                     .id(id)
                     .debug_selector(move || id.into())
                     .flex_shrink_0()
-                    .max_h(px(66.))
+                    .max_h(relative(0.35))
                     .overflow_y_scroll()
+                    .track_scroll(&self.notice_scroll)
                     .px(px(14.))
                     .py(px(8.))
                     .text_color(rgb(color))
-                    .child(message.to_owned()),
+                    .child(
+                        div()
+                            .debug_selector(move || format!("{id}-text"))
+                            .child(message.to_owned()),
+                    ),
             );
         }
         if let Some(snapshot) = &self.snapshot {

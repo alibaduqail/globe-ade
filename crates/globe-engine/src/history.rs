@@ -273,18 +273,25 @@ impl History {
     }
 
     pub fn load(&self, project: &Path) -> Result<Vec<Record>, String> {
+        self.list(project).map(|listing| listing.records)
+    }
+
+    /// Like `load`, and also counts what it left out.
+    pub fn list(&self, project: &Path) -> Result<Listing, String> {
         let directory = self.directory(project);
         let entries = match fs::read_dir(&directory) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Listing::default()),
             Err(error) => return Err(format!("Couldn’t open {}: {error}", directory.display())),
         };
         let mut records = Vec::new();
+        let mut unreadable = 0;
         for entry in entries {
             let path = match entry {
                 Ok(entry) => entry.path(),
                 Err(error) => {
                     eprintln!("Couldn’t read entry in {}: {error}", directory.display());
+                    unreadable += 1;
                     continue;
                 }
             };
@@ -293,14 +300,30 @@ impl History {
             }
             match read_snapshot(&path, project) {
                 Ok(saved) => records.push(saved),
-                Err(error) => eprintln!("Couldn’t load thread at {}: {error}", path.display()),
+                Err(error) => {
+                    eprintln!("Couldn’t load thread at {}: {error}", path.display());
+                    unreadable += 1;
+                }
             }
         }
         records.sort_unstable_by(|(a, left), (b, right)| {
             b.cmp(a).then_with(|| left.id.cmp(&right.id))
         });
-        Ok(records.into_iter().map(|(_, record)| record).collect())
+        Ok(Listing {
+            records: records.into_iter().map(|(_, record)| record).collect(),
+            unreadable,
+            folder: directory,
+        })
     }
+}
+
+/// A project's threads, and how many of its files couldn't be read into one.
+#[derive(Default)]
+pub struct Listing {
+    pub records: Vec<Record>,
+    /// Those files stay where they are, in `folder`.
+    pub unreadable: usize,
+    pub folder: PathBuf,
 }
 
 fn write_snapshot(directory: &Path, path: &Path, record: &Record) -> io::Result<()> {

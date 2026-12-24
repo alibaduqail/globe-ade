@@ -1,8 +1,8 @@
 use super::phone;
 use crate::{
     archive::{Archive, Worker},
-    history::Record,
-    spaces::{Project, Settings},
+    history::Listing,
+    spaces::{Damage, Opened, Project, Settings},
     theme::Theme,
 };
 use async_channel::Receiver;
@@ -13,6 +13,7 @@ use std::{path::PathBuf, sync::Arc};
 pub(crate) struct Startup {
     pub(super) preferences: Option<PathBuf>,
     pub(super) first_run: bool,
+    pub(super) damage: Option<Damage>,
     pub(super) settings: Settings,
     pub(super) worker: Option<Worker>,
     /// The threads of each space, by its index in the settings.
@@ -21,21 +22,24 @@ pub(crate) struct Startup {
     pub(super) phone: Option<Arc<phone::Store>>,
 }
 
-pub(super) type Threads = Receiver<Result<Vec<Record>, String>>;
+pub(super) type Threads = Receiver<Result<Listing, String>>;
 
 impl Startup {
     pub fn begin(preferences: Option<PathBuf>) -> Self {
-        let first_run = preferences.as_ref().is_some_and(|path| !path.exists());
-        let mut settings = preferences
+        let Opened {
+            mut settings,
+            first_run,
+            damage,
+        } = preferences
             .as_deref()
-            .and_then(|path| Settings::load(path).ok())
+            .map(Settings::open)
             .unwrap_or_default();
         if settings.projects.is_empty() {
             let root = std::env::current_dir()
                 .ok()
                 .filter(|p| p.parent().is_some() && Some(p) != dirs::home_dir().as_ref())
                 .or_else(|| {
-                    let scratch = preferences.as_ref()?.parent()?.join("Workspace");
+                    let scratch = scratch_folder(preferences.as_ref()?);
                     std::fs::create_dir_all(&scratch).ok()?;
                     Some(scratch)
                 })
@@ -64,12 +68,19 @@ impl Startup {
         Self {
             preferences,
             first_run,
+            damage,
             settings,
             worker,
             threads,
             phone,
         }
     }
+}
+
+/// Where the first chat works when the user has not chosen a project.
+pub(super) fn scratch_folder(preferences: &std::path::Path) -> PathBuf {
+    let folder = preferences.with_file_name("Workspace");
+    folder.canonicalize().unwrap_or(folder)
 }
 
 /// The archive reads one project at a time, so the space on screen goes first.
@@ -219,7 +230,7 @@ mod tests {
             let history = History::new(store.dir.path().into());
             let (reply, threads) = async_channel::bounded(1);
             reply
-                .try_send(history.load(&store.projects[space]))
+                .try_send(history.list(&store.projects[space]))
                 .unwrap();
             redraws.set(0);
             cx.update(|window, cx| {

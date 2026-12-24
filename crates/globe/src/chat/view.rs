@@ -155,8 +155,8 @@ impl Chat {
         })
     }
 
-    fn welcome(&self) -> Div {
-        div()
+    fn welcome(&self, cx: &mut Context<Self>) -> Div {
+        let heading = div()
             .flex_1()
             .min_h_0()
             .overflow_hidden()
@@ -176,23 +176,32 @@ impl Chat {
                     .text_size(px(28.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("What are we working on?"),
-            )
+            );
+        let scratch = self.in_scratch(cx);
+        heading
             .child(div().text_size(px(13.)).text_color(rgb(0xaaa7b7)).child(
                 if self.thread.read(|thread| thread.record().worktree().is_some()) {
                     "The agent will work on this thread’s branch in its own folder."
                 } else if self.thread.repository() {
                     "Sending or opening a tool creates an isolated branch from HEAD. Uncommitted edits stay here."
+                } else if scratch {
+                    "This chat works in a scratch folder, not in one of your projects."
                 } else {
                     "The agent can read and change files directly in this folder."
                 },
             ))
-            .child(
-                div()
-                    .truncate()
-                    .text_size(px(12.))
-                    .text_color(rgb(0xaaa7b7))
-                    .child(self.working_directory().display().to_string()),
-            )
+            .map(|column| {
+                if scratch {
+                    return column.child(self.open_project_button(cx));
+                }
+                column.child(
+                    div()
+                        .truncate()
+                        .text_size(px(12.))
+                        .text_color(rgb(0xaaa7b7))
+                        .child(self.working_directory().display().to_string()),
+                )
+            })
     }
 
     fn composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -312,7 +321,7 @@ impl Chat {
             .pb(inset)
             .gap(px(10.));
         if empty {
-            body = body.child(self.welcome());
+            body = body.child(self.welcome(cx));
         }
         if let Some(error) = self.thread.error() {
             body = body.child(

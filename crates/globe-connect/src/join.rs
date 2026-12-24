@@ -9,7 +9,10 @@ use crate::{
     relay::Message,
 };
 use serde_json::Value;
-use std::{collections::BTreeMap, io};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+};
 
 /// How many codes a new device shows before it gives up.
 const ROUNDS: u64 = 20;
@@ -71,8 +74,8 @@ pub enum Joining {
         by: String,
         approved: bool,
     },
-    /// The person said that the codes match. The other device approves next.
-    Confirmed,
+    /// The person said that this code matches. The other device approves next.
+    Confirmed { code: String, by: String },
     /// Save the keys and the list now.
     Joined(List),
     /// Delete the keys.
@@ -148,8 +151,12 @@ impl Joiner {
             }
             return Self::compare(rounds.last(), true);
         }
-        if self.confirmed.is_some() {
-            return Joining::Confirmed;
+        let confirmed = |one: &&Round| Some(one.number) == self.confirmed;
+        if let Some(round) = self.rounds.iter().find(confirmed) {
+            return Joining::Confirmed {
+                code: round.code.clone(),
+                by: round.by.clone(),
+            };
         }
         Self::compare(self.rounds.last(), false)
     }
@@ -261,7 +268,9 @@ struct Request {
 pub struct Asking {
     pub join: u64,
     pub device: Device,
-    /// Once the person has opened the request.
+    /// The person has opened the request.
+    pub open: bool,
+    /// Comes soon after that.
     pub code: Option<String>,
 }
 
@@ -271,6 +280,8 @@ pub struct Approver {
     /// The name of A's own list.
     first: String,
     requests: BTreeMap<u64, Request>,
+    /// The person said no. A round that was on its way brings nothing back.
+    refused: BTreeSet<u64>,
 }
 
 impl Approver {
@@ -279,6 +290,7 @@ impl Approver {
             id: id.to_owned(),
             first: first.to_owned(),
             requests: BTreeMap::new(),
+            refused: BTreeSet::new(),
         }
     }
 
@@ -289,6 +301,7 @@ impl Approver {
                 Some(open) => open.asked.device.clone(),
                 None => request.latest.device.clone(),
             },
+            open: request.open.is_some(),
             code: request.open.as_ref().and_then(|open| open.code.clone()),
         };
         self.requests.iter().map(asking).collect()
@@ -299,7 +312,8 @@ impl Approver {
         let Ok(device) = read_device(device) else {
             return;
         };
-        if decode::<32>(commit).is_none() || !(1..=ROUNDS).contains(&round) {
+        let refused = self.refused.contains(&join);
+        if refused || decode::<32>(commit).is_none() || !(1..=ROUNDS).contains(&round) {
             return;
         }
         let latest = Asked {
@@ -375,6 +389,7 @@ impl Approver {
 
     pub fn refuse(&mut self, join: u64) -> Message {
         self.requests.remove(&join);
+        self.refused.insert(join);
         Message::Refuse { join }
     }
 }

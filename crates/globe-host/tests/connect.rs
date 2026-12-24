@@ -1,0 +1,558 @@
+//! Globe Connect of a host. The tests that are ignored run against the real
+//! relay on this computer, with a stand-in for GitHub. They need Node and the
+//! relay's packages:
+//!
+//! ```sh
+//! (cd relay && corepack enable && pnpm install --frozen-lockfile)
+//! cargo test -p globe-host --test connect -- --include-ignored
+//! ```
+
+#![allow(clippy::disallowed_methods, clippy::unwrap_used)]
+
+#[path = "../../globe-remote/tests/common/mod.rs"]
+mod common;
+
+use async_io::block_on;
+use common::{ALLOW, Computer, Phone, TEXT, prompt, replay};
+use globe_connect::{Broken, Members, list::Kind, relay::Relay};
+use globe_host::connect::{Ask, Connect, Device, Fix, Setup, State, Status};
+use globe_remote::Connections;
+use serde_json::{Value, json};
+use std::{
+    env, fs,
+    io::{BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock,
+        atomic::{AtomicU32, Ordering},
+        mpsc::{self, Receiver},
+    },
+    time::{Duration, Instant},
+};
+
+/// How long a status may take. A lost connection is tried again within seconds.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+/// The real relay, as its own process.
+struct Cloud {
+    child: Child,
+    pipes: Mutex<(Option<ChildStdin>, BufReader<ChildStdout>)>,
+    origin: String,
+}
+
+impl Cloud {
+    fn start() -> Self {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let node = env::var_os("NODE").unwrap_or_else(|| "node".into());
+        let mut child = Command::new(node)
+            .current_dir(root.join("relay"))
+            .args(["--import", "./test/resolve.ts"])
+            .arg(root.join("crates/globe-host/tests/relay.ts"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("Node");
+        let input = child.stdin.take();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let mut origin = String::new();
+        output.read_line(&mut origin).unwrap();
+        assert!(origin.starts_with("http"), "the relay did not start");
+        Self {
+            child,
+            pipes: Mutex::new((input, output)),
+            origin: origin.trim().into(),
+        }
+    }
+
+    /// One relay for all tests that don't stop it. It ends with this process.
+    fn shared() -> &'static Self {
+        static CLOUD: OnceLock<Cloud> = OnceLock::new();
+        CLOUD.get_or_init(Self::start)
+    }
+
+    fn tell(&self, command: &str) {
+        let mut pipes = self.pipes.lock().unwrap();
+        writeln!(pipes.0.as_mut().unwrap(), "{command}").unwrap();
+        let mut answer = String::new();
+        pipes.1.read_line(&mut answer).unwrap();
+        assert_eq!(answer.trim(), "done", "{command}");
+    }
+
+    fn relay(&self) -> Arc<Relay> {
+        Arc::new(Relay::at(&self.origin).unwrap())
+    }
+}
+
+impl Drop for Cloud {
+    fn drop(&mut self) {
+        // It ends by itself once nobody can tell it anything.
+        self.pipes.get_mut().unwrap().0 = None;
+        let _ = self.child.wait();
+    }
+}
+
+/// Somebody with an account of their own, so that tests don't meet.
+fn person() -> u32 {
+    static PEOPLE: AtomicU32 = AtomicU32::new(1);
+    PEOPLE.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Globe on one device.
+struct Globe {
+    connect: Connect,
+    told: Receiver<Status>,
+    last: Status,
+    folder: PathBuf,
+    computer: Computer,
+}
+
+impl Globe {
+    fn new(relay: Option<Arc<Relay>>, kind: Kind, name: &str, script: &str) -> Self {
+        let computer = Computer::new(script);
+        let folder = computer.folder().join("data");
+        let (connect, told) = Self::begin(&computer, &folder, relay, kind, name);
+        Self {
+            connect,
+            told,
+            last: Status::default(),
+            folder,
+            computer,
+        }
+    }
+
+    fn begin(
+        computer: &Computer,
+        folder: &Path,
+        relay: Option<Arc<Relay>>,
+        kind: Kind,
+        name: &str,
+    ) -> (Connect, Receiver<Status>) {
+        let setup = Setup {
+            folder: folder.into(),
+            kind,
+            name: name.into(),
+            relay,
+            connections: Connections::default(),
+        };
+        let (tell, told) = mpsc::channel();
+        let connect = Connect::start(computer.engine.clone(), setup, move |status| {
+            let _ = tell.send(status.clone());
+        });
+        (connect, told)
+    }
+
+    /// Quits, and starts again later.
+    fn again(&mut self, relay: Arc<Relay>, kind: Kind) {
+        self.connect.shutdown();
+        let folder = self.folder.clone();
+        let (connect, told) = Self::begin(&self.computer, &folder, Some(relay), kind, "Again");
+        (self.connect, self.told) = (connect, told);
+        self.last = Status::default();
+    }
+
+    /// Reads on until a status is as wanted. Looks at the last one first.
+    #[track_caller]
+    fn until(&mut self, wanted: impl Fn(&Status) -> bool) -> Status {
+        while !wanted(&self.last) {
+            match self.told.recv_timeout(PATIENCE) {
+                Ok(status) => {
+                    if env::var_os("GLOBE_TEST_SHOW").is_some() {
+                        println!(
+                            "{:?} {:?} {:?}",
+                            Instant::now(),
+                            status.state,
+                            status.notice
+                        );
+                    }
+                    self.last = status;
+                }
+                Err(_) => panic!("still {:#?}", self.last),
+            }
+        }
+        self.last.clone()
+    }
+
+    #[track_caller]
+    fn sign_in(&mut self, cloud: &Cloud, person: u32) {
+        self.connect.ask(Ask::SignIn);
+        let status = self.until(|s| matches!(s.state, State::SigningIn { .. }));
+        let State::SigningIn { link } = status.state else {
+            unreachable!()
+        };
+        cloud.tell(&format!("sign-in {link} {person}"));
+    }
+
+    /// The round and the code that this new device shows.
+    #[track_caller]
+    fn compare(&mut self) -> (u64, String, Option<String>) {
+        let status = self.until(|s| matches!(s.state, State::Compare { .. }));
+        match status.state {
+            State::Compare {
+                round, code, by, ..
+            } => (round, code, by),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Opens the one request to join. Returns its number and its code.
+    #[track_caller]
+    fn open(&mut self) -> (u64, String) {
+        let status = self.until(|s| !s.requests.is_empty());
+        let join = status.requests[0].join;
+        self.connect.ask(Ask::Open(join));
+        let status = self.until(|s| s.requests.iter().any(|one| one.code.is_some()));
+        (join, status.requests[0].code.clone().unwrap())
+    }
+
+    /// Lets `other` in, as the person does with both screens in sight.
+    #[track_caller]
+    fn lets_in(&mut self, other: &mut Self, cloud: &Cloud, person: u32) {
+        other.sign_in(cloud, person);
+        let (join, code) = self.open();
+        let (round, shown, _) = other.compare();
+        assert_eq!(shown, code);
+        other.connect.ask(Ask::CodesMatch(round));
+        self.connect.ask(Ask::Approve(join));
+        other.until(|s| s.state == State::On);
+        self.until(|s| s.requests.is_empty());
+    }
+
+    fn id(&self) -> String {
+        let this = |device: &&Device| device.this;
+        self.last.devices.iter().find(this).unwrap().id.clone()
+    }
+
+    /// What this device keeps, to open another one with.
+    fn members(&self) -> Members {
+        let folder = self.folder.join("connect");
+        Members::load(&folder).unwrap().expect("joined")
+    }
+
+    fn opens(&self, other: &str, cloud: &Cloud) -> Result<Phone, Broken> {
+        let relay = cloud.relay();
+        let members = self.members();
+        block_on(globe_connect::open(&relay, &members, other)).map(Phone::sealed)
+    }
+}
+
+impl Drop for Globe {
+    fn drop(&mut self) {
+        self.connect.shutdown();
+    }
+}
+
+fn globe(cloud: &Cloud, kind: Kind, name: &str) -> Globe {
+    Globe::new(Some(cloud.relay()), kind, name, &replay(TEXT, &[]))
+}
+
+fn names(status: &Status) -> Vec<&str> {
+    status.devices.iter().map(|d| d.name.as_str()).collect()
+}
+
+fn notice(status: &Status, words: &str) -> bool {
+    status.notice.as_ref().is_some_and(|n| n.contains(words))
+}
+
+/// A computer that is the first device, and a phone that it let in.
+fn pair(cloud: &Cloud, script: &str) -> (Globe, Globe, u32) {
+    let person = person();
+    let relay = Some(cloud.relay());
+    let mut computer = Globe::new(relay, Kind::Computer, "Test computer", script);
+    computer.sign_in(cloud, person);
+    computer.until(|s| s.state == State::On);
+    let mut phone = globe(cloud, Kind::Phone, "Test phone");
+    computer.lets_in(&mut phone, cloud, person);
+    computer.until(|s| s.devices.len() == 2);
+    (computer, phone, person)
+}
+
+/// One test after the other, since each one runs several agents and devices.
+fn turn() -> MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(|failed| failed.into_inner())
+}
+
+#[test]
+fn without_a_relay_it_says_so_and_does_nothing() {
+    let mut globe = Globe::new(None, Kind::Computer, "Test computer", "#!/bin/sh\n");
+    globe.until(|s| s.state == State::NotSetUp);
+    for ask in [Ask::SignIn, Ask::Switch(true), Ask::Leave, Ask::Report] {
+        globe.connect.ask(ask);
+    }
+    let status = globe.told.recv_timeout(PATIENCE).unwrap();
+    assert_eq!(status, Status::default());
+    assert!(!globe.connect.on());
+}
+
+#[test]
+fn without_a_way_to_the_relay_it_goes_on_trying_and_leaving_still_deletes_the_keys() {
+    use globe_connect::testing::{household, known};
+    let nobody = Arc::new(Relay::at("http://127.0.0.1:9").unwrap());
+    let mut globe = Globe::new(None, Kind::Computer, "Test computer", "#!/bin/sh\n");
+    let folder = globe.folder.join("connect");
+    let (account, who) = ("account".into(), "octocat".into());
+    Members::join(&folder, known("computer").keys, account, who, household()).unwrap();
+    globe.again(nobody.clone(), Kind::Computer);
+    let away = |s: &Status| matches!(&s.state, State::Trouble { fix: Fix::Wait, .. });
+    let status = globe.until(away);
+    assert!(globe.connect.on());
+    assert_eq!(status.who.as_deref(), Some("octocat"));
+    assert_eq!(
+        names(&status),
+        ["Test phone", "Test computer", "Test server"]
+    );
+
+    globe.connect.ask(Ask::Switch(false));
+    assert!(!globe.connect.on());
+    globe.until(|s| s.state == State::Off);
+    globe
+        .connect
+        .ask(Ask::Remove(known("phone").keys.id().into()));
+    globe.until(|s| s.devices.iter().any(|d| d.removing));
+    // Both hold after a restart.
+    globe.again(nobody, Kind::Computer);
+    let status = globe.until(|s| s.state == State::Off);
+    assert!(status.devices[0].removing);
+    globe.connect.ask(Ask::Switch(true));
+    globe.until(away);
+
+    globe.connect.ask(Ask::Leave);
+    let status = globe.until(|s| s.state == State::SignedOut);
+    assert!(notice(&status, "Remove it on one of them"), "{status:?}");
+    assert!(status.devices.is_empty());
+    assert!(!globe.connect.on() && !folder.join("device.json").exists());
+}
+
+#[test]
+fn a_file_that_cannot_be_read_is_said_and_kept() {
+    let nobody = Arc::new(Relay::at("http://127.0.0.1:9").unwrap());
+    let mut globe = Globe::new(None, Kind::Computer, "Test computer", "#!/bin/sh\n");
+    let folder = globe.folder.join("connect");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("device.json"), "half").unwrap();
+    globe.again(nobody, Kind::Computer);
+    let status = globe.until(|s| s.state == State::SignedOut);
+    assert!(notice(&status, "Sign in again"), "{status:?}");
+    assert_eq!(
+        fs::read_to_string(folder.join("device.json")).unwrap(),
+        "half"
+    );
+}
+
+#[test]
+#[ignore = "needs Node and the relay's packages"]
+fn a_second_device_joins_and_works_with_a_thread() {
+    let _turn = turn();
+    let cloud = Cloud::shared();
+    let (mut computer, mut phone, _) = pair(cloud, &replay(TEXT, &[]));
+    assert_eq!(names(&computer.last), ["Test computer", "Test phone"]);
+    let status = phone.until(|s| s.devices.len() == 2 && s.devices[0].online);
+    let this = status.devices.iter().find(|d| d.this).unwrap();
+    assert_eq!(this.added_by.as_deref(), Some("Test computer"));
+    assert!(status.who.is_some());
+
+    let mut app = phone.opens(&computer.id(), cloud).unwrap();
+    assert_eq!(app.hello["host"]["name"], "Test computer");
+    computer.until(|s| s.devices[1].connected);
+    let thread = computer.computer.thread().id().to_owned();
+    let mut watched = app.watch_thread(&thread, None);
+    app.result("send_prompt", prompt(&thread, "What is a git worktree?"));
+    watched.until(&mut app, |w| w.finished(1) && w.status["state"] == "done");
+    assert!(watched.text().starts_with("A git worktree is a feature"));
+
+    // Off closes everything before it returns, and on brings it back.
+    computer.connect.ask(Ask::Switch(false));
+    assert_eq!(app.farewell(), None);
+    computer.until(|s| s.state == State::Off);
+    phone.until(|s| !s.devices[0].online);
+    assert_eq!(phone.opens(&computer.id(), cloud).err(), Some(Broken::Lost));
+    computer.connect.ask(Ask::Switch(true));
+    phone.until(|s| s.devices[0].online);
+    let mut app = phone.opens(&computer.id(), cloud).unwrap();
+    assert_eq!(app.result("ping", Value::Null)["kind"], "done");
+}
+
+#[test]
+#[ignore = "needs Node and the relay's packages"]
+fn a_removal_cuts_the_device_off_in_the_middle_of_a_turn() {
+    let _turn = turn();
+    let cloud = Cloud::shared();
+    let (mut computer, mut phone, _) = pair(cloud, &replay(ALLOW, &[]));
+    let mut app = phone.opens(&computer.id(), cloud).unwrap();
+    let thread = computer.computer.thread().id().to_owned();
+    let mut watched = app.watch_thread(&thread, None);
+    app.result("send_prompt", prompt(&thread, "Create a file"));
+    let request = watched.request(&mut app);
+    let kept = phone.members();
+
+    computer.connect.ask(Ask::Remove(phone.id()));
+    app.farewell();
+    let allow = json!({"thread": thread, "request": request["id"], "answer": {"kind": "allow"}});
+    app.send("answer", allow);
+    computer.until(|s| s.devices.len() == 1);
+    // The phone hears it, and forgets its keys.
+    let status = phone.until(|s| s.state == State::SignedOut);
+    assert!(notice(&status, "removed"), "{status:?}");
+    assert!(!phone.folder.join("connect/device.json").exists());
+    // With a copy of them it gets nowhere.
+    let relay = cloud.relay();
+    let refused = block_on(globe_connect::open(&relay, &kept, &computer.id())).err();
+    assert_eq!(refused, Some(Broken::Lost));
+    // The question still waits for an answer.
+    let status = computer.computer.engine.thread(&thread).unwrap();
+    assert!(status.read(|t| t.busy()));
+}
+
+#[test]
+#[ignore = "needs Node and the relay's packages"]
+fn it_comes_back_when_the_relay_does() {
+    let _turn = turn();
+    let cloud = Cloud::start();
+    let (mut computer, mut phone, _) = pair(&cloud, &replay(TEXT, &[]));
+    let mut app = phone.opens(&computer.id(), &cloud).unwrap();
+    cloud.tell("kill");
+    assert_eq!(app.farewell(), None);
+    let away = |s: &Status| matches!(&s.state, State::Trouble { fix: Fix::Wait, .. });
+    computer.until(away);
+    computer.until(|s| s.devices.iter().all(|d| !d.connected && !d.online));
+    // A removal made meanwhile holds here at once and reaches the relay later.
+    computer.connect.ask(Ask::Remove(phone.id()));
+    computer.until(|s| s.devices[1].removing);
+    cloud.tell("start");
+    computer.connect.ask(Ask::Retry);
+    computer.until(|s| s.state == State::On && s.devices.len() == 1);
+    phone.connect.ask(Ask::Retry);
+    // The relay lets it in no more, so it can't hear why.
+    phone.until(|s| {
+        s.state == State::SignedOut
+            || matches!(
+                &s.state,
+                State::Trouble {
+                    fix: Fix::JoinAgain,
+                    ..
+                }
+            )
+    });
+}
+
+#[test]
+#[ignore = "needs Node and the relay's packages"]
+fn a_computer_that_was_off_hears_of_a_removal() {
+    let _turn = turn();
+    let cloud = Cloud::shared();
+    let (mut computer, mut phone, person) = pair(cloud, &replay(TEXT, &[]));
+    let mut tablet = globe(cloud, Kind::Phone, "Test tablet");
+    phone.lets_in(&mut tablet, cloud, person);
+    computer.until(|s| s.devices.len() == 3);
+    let (kept, id) = (tablet.members(), computer.id());
+    computer.connect.shutdown();
+    phone.until(|s| !s.devices[0].online);
+    phone.connect.ask(Ask::Remove(tablet.id()));
+    phone.until(|s| s.devices.len() == 2);
+
+    computer.again(cloud.relay(), Kind::Computer);
+    computer.until(|s| s.state == State::On && s.devices.len() == 2);
+    let relay = cloud.relay();
+    assert!(block_on(globe_connect::open(&relay, &kept, &id)).is_err());
+    assert!(phone.opens(&id, cloud).is_ok());
+}
+
+#[test]
+#[ignore = "needs Node and the relay's packages"]
+fn joining_ends_when_somebody_says_no() {
+    let _turn = turn();
+    let cloud = Cloud::shared();
+    let (mut computer, _phone, person) = pair(cloud, &replay(TEXT, &[]));
+
+    let mut other = globe(cloud, Kind::Computer, "Other computer");
+    other.sign_in(cloud, person);
+    other.until(|s| s.state == State::Waiting);
+    let (join, code) = computer.open();
+    let (_, shown, by) = other.compare();
+    assert_eq!((shown, by.as_deref()), (code, Some("Test computer")));
+    computer.connect.ask(Ask::Refuse(join));
+    let status = other.until(|s| s.state == State::SignedOut);
+    assert!(notice(&status, "refused"), "{status:?}");
+    computer.until(|s| s.requests.is_empty());
+
+    // The codes differ, although the other side has approved.
+    other.sign_in(cloud, person);
+    let (join, _) = computer.open();
+    let (round, ..) = other.compare();
+    computer.connect.ask(Ask::Approve(join));
+    other.until(|s| matches!(s.state, State::Compare { approved: true, .. }));
+    // An answer about another code is no answer.
+    other.connect.ask(Ask::CodesMatch(round + 1));
+    other.connect.ask(Ask::CodesDiffer);
+    let status = other.until(|s| s.state == State::SignedOut);
+    assert!(notice(&status, "remove it there"), "{status:?}");
+    assert!(!other.connect.on() && !other.folder.join("connect").exists());
+
+    // Giving up takes the request away.
+    other.sign_in(cloud, person);
+    computer.until(|s| !s.requests.is_empty());
+    other.connect.ask(Ask::Cancel);
+    other.until(|s| s.state == State::SignedOut && s.notice.is_none());
+    computer.until(|s| s.requests.is_empty());
+}
+
+#[test]
+#[ignore = "needs Node and the relay's packages"]
+fn a_server_joins_but_starts_nothing_and_approves_nobody() {
+    let _turn = turn();
+    let cloud = Cloud::shared();
+    let mut server = globe(cloud, Kind::Server, "Test server");
+    server.sign_in(cloud, person());
+    let status = server.until(|s| s.state == State::SignedOut);
+    assert!(
+        notice(&status, "phone or your computer first"),
+        "{status:?}"
+    );
+
+    let (mut computer, phone, person) = pair(cloud, &replay(TEXT, &[]));
+    computer.lets_in(&mut server, cloud, person);
+    server.until(|s| s.devices.len() == 3);
+    server.connect.ask(Ask::Remove(phone.id()));
+    let status = server.until(|s| s.notice.is_some());
+    assert!(!status.devices.iter().any(|d| d.removing));
+    phone.opens(&server.id(), cloud).unwrap();
+}
+
+#[test]
+#[ignore = "needs Node and the relay's packages"]
+fn leaving_deleting_and_starting_again_reach_every_device() {
+    let _turn = turn();
+    let cloud = Cloud::shared();
+    let (mut computer, mut phone, person) = pair(cloud, &replay(TEXT, &[]));
+    phone.connect.ask(Ask::Leave);
+    let status = phone.until(|s| s.state == State::SignedOut);
+    assert_eq!(status.notice, None);
+    computer.until(|s| s.devices.len() == 1);
+
+    // Nobody is there to approve, so the phone starts again.
+    phone.sign_in(cloud, person);
+    phone.until(|s| s.state == State::Waiting);
+    phone.connect.ask(Ask::StartAgain);
+    phone.until(|s| s.state == State::On && s.devices.len() == 1);
+    let lost = |s: &Status| {
+        matches!(
+            &s.state,
+            State::Trouble {
+                fix: Fix::JoinAgain,
+                ..
+            }
+        )
+    };
+    computer.until(lost);
+
+    // The computer joins again, with new keys.
+    let old = computer.id();
+    phone.lets_in(&mut computer, cloud, person);
+    assert_ne!(computer.id(), old);
+
+    computer.connect.ask(Ask::DeleteAccount);
+    let status = computer.until(|s| s.state == State::SignedOut);
+    assert_eq!(status.notice, None);
+    phone.until(lost);
+}

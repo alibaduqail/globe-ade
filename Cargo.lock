@@ -2331,7 +2331,10 @@ name = "globe-host"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "async-io",
  "async-tungstenite",
+ "futures-lite",
+ "globe-connect",
  "globe-core",
  "globe-engine",
  "globe-host",

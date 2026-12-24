@@ -36,7 +36,7 @@ use std::{
     net::{SocketAddr, TcpStream, ToSocketAddrs},
     pin::Pin,
     sync::{Arc, OnceLock},
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
     thread,
     time::{Duration, Instant},
 };
@@ -127,6 +127,14 @@ impl AsyncWrite for Stream {
 }
 
 type Socket = WebSocketStream<Stream>;
+
+/// Tells the relay that this end goes, without waiting. Otherwise it could take
+/// the relay a while to notice, and others would still see this device.
+fn say_goodbye(socket: &mut Socket) {
+    let mut cx = Context::from_waker(Waker::noop());
+    let _ = Pin::new(&mut *socket).start_send(tungstenite::Message::Close(None));
+    let _ = Pin::new(socket).poll_flush(&mut cx);
+}
 
 async fn within<T>(limit: Duration, work: impl Future<Output = Option<T>>) -> Option<T> {
     work.or(async {
@@ -402,6 +410,12 @@ impl Control {
     }
 }
 
+impl Drop for Control {
+    fn drop(&mut self) {
+        say_goodbye(&mut self.socket);
+    }
+}
+
 /// An open channel over a stream of the relay.
 pub struct Sealed {
     socket: Socket,
@@ -538,6 +552,12 @@ impl Sealed {
     pub async fn close(mut self) {
         let _ = self.socket.close(None).await;
         while let Some(Ok(_)) = poll_fn(|cx| Pin::new(&mut self.socket).poll_next(cx)).await {}
+    }
+}
+
+impl Drop for Sealed {
+    fn drop(&mut self) {
+        say_goodbye(&mut self.socket);
     }
 }
 

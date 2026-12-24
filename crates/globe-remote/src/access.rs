@@ -134,17 +134,22 @@ fn same(a: &[u8], b: &[u8]) -> bool {
 /// protocol already refuses control characters. This also takes out the other
 /// line breaks and the marks that change which way text runs.
 fn clean(name: &str) -> String {
-    let hidden = |c: char| {
-        c.is_control()
-            || matches!(c, '\u{2028}' | '\u{2029}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{061c}' | '\u{feff}')
-    };
-    let line: String = name.chars().filter(|c| !hidden(*c)).collect();
-    let name: String = line.trim().chars().take(DEVICE_NAME_CHARS).collect();
+    let name = one_line(name);
     if name.is_empty() {
         "Phone".into()
     } else {
         name
     }
+}
+
+/// Untrusted text as one plain line, which may be empty.
+pub fn one_line(name: &str) -> String {
+    let hidden = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{2028}' | '\u{2029}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{061c}' | '\u{feff}')
+    };
+    let line: String = name.chars().filter(|c| !hidden(*c)).collect();
+    line.trim().chars().take(DEVICE_NAME_CHARS).collect()
 }
 
 /// Replaces `folder/name`, and returns only once it is on disk.

@@ -437,7 +437,7 @@ impl List {
 }
 
 /// Entries as they go out, read the way that they come in.
-pub(crate) fn values(entries: &[Entry]) -> Vec<Value> {
+pub fn values(entries: &[Entry]) -> Vec<Value> {
     let value = |entry: &Entry| serde_json::json!({ "body": entry.body, "sig": entry.sig });
     entries.iter().map(value).collect()
 }

@@ -1,0 +1,86 @@
+// Runs the real relay for `connect.rs`, with the stand-in for GitHub from the
+// relay's own tests. Each line on standard input is a command, and each answer
+// is a line. It ends, and the relay with it, when the input does.
+
+import assert from 'node:assert/strict';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer, type AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
+import { come, press, startRelay, type Relay } from '../../../relay/test/support.ts';
+
+const folder = fileURLToPath(new URL('../../../relay', import.meta.url));
+const data = mkdtempSync(join(tmpdir(), 'globe-relay-'));
+// Its own Worker is not used. That one keeps nothing when it stops.
+const { providers, harness } = await startRelay();
+await harness.close();
+
+const port = await new Promise<number>((done) => {
+  const server = createServer().listen(0, '127.0.0.1', () => {
+    const { port } = server.address() as AddressInfo;
+    server.close(() => done(port));
+  });
+});
+const origin = `http://127.0.0.1:${port}`;
+let running: ChildProcess | null = null;
+
+async function start() {
+  const vars = {
+    ACCOUNT_KEY: 'an account key that only these tests use',
+    GITHUB_CLIENT_ID: 'github-client',
+    GITHUB_CLIENT_SECRET: 'github-secret',
+    GITHUB_URL: providers.url,
+    GITHUB_API_URL: providers.url,
+  };
+  const wrangler = join(folder, 'node_modules/wrangler/bin/wrangler.js');
+  const options = ['--ip=127.0.0.1', `--port=${port}`, '--inspector-port=0', `--persist-to=${data}`];
+  const given = Object.entries(vars).flatMap(([name, value]) => ['--var', `${name}:${value}`]);
+  running = spawn(
+    process.execPath,
+    [wrangler, 'dev', ...options, '--show-interactive-dev-session=false', ...given],
+    {
+      cwd: folder,
+      // A group of its own, so that the runtime below it ends with it.
+      detached: true,
+      stdio: ['ignore', 'ignore', process.env.GLOBE_TEST_RELAY_LOG ? 'inherit' : 'ignore'],
+      env: { ...process.env, CI: '1', WRANGLER_SEND_METRICS: 'false', WRANGLER_HIDE_BANNER: 'true' },
+    },
+  );
+  for (const until = Date.now() + 40_000; ; ) {
+    const answer = await fetch(`${origin}/v1/join`).catch(() => null);
+    if (answer?.status === 401) return;
+    assert.ok(Date.now() < until, 'the relay did not start');
+    await new Promise((wake) => setTimeout(wake, 50));
+  }
+}
+
+async function kill() {
+  const ended = new Promise((done) => running!.once('exit', done));
+  process.kill(-running!.pid!, 'SIGKILL');
+  await ended;
+  running = null;
+}
+
+/** The person opens the link of a device and signs in there. */
+async function signIn(link: string, person: number) {
+  const relay = { origin, providers } as unknown as Relay;
+  const { location, cookie } = await press(relay, new URL(link).searchParams.get('c')!);
+  const done = await come(providers.approve(location, { id: person }), cookie);
+  assert.equal(done.status, 200);
+}
+
+await start();
+console.log(origin);
+for await (const line of createInterface({ input: process.stdin })) {
+  const [command, link, person] = line.split(' ');
+  if (command === 'sign-in') await signIn(link!, Number(person));
+  if (command === 'kill') await kill();
+  if (command === 'start') await start();
+  console.log('done');
+}
+if (running) await kill();
+rmSync(data, { recursive: true, force: true });
+process.exit(0);

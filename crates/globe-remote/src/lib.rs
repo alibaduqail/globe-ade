@@ -27,7 +27,7 @@ mod convert;
 mod http;
 mod tailscale;
 
-pub use access::{Device, PairingOffer};
+pub use access::{Device, PairingOffer, one_line};
 pub use channels::Channels;
 pub use tailscale::{Problem, Tailscale};
 

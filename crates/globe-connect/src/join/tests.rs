@@ -107,7 +107,7 @@ fn a_confirmed_code_ends_the_guessing() {
     let (mut n, mut a, list) = started();
     compare(&mut n, &mut a, "phone");
     n.confirm(shown(&n).0);
-    assert!(matches!(n.status(), Joining::Confirmed));
+    assert!(matches!(n.status(), Joining::Confirmed { .. }));
     let mut other = approver("computer", &list);
     let first = list.first().expect("first").to_owned();
     let id = known("computer").keys.id().to_owned();
@@ -134,6 +134,16 @@ fn a_confirmed_code_ends_the_guessing() {
         (2, true),
         "it asks about that code again"
     );
+}
+
+#[test]
+fn a_refused_request_stays_away() {
+    let (mut n, mut a, _) = started();
+    let next = n.next().expect("random");
+    assert!(matches!(a.refuse(7), Message::Refuse { join: 7 }));
+    // A round that was on its way when the person refused.
+    pass(&next, &mut a);
+    assert!(a.requests().is_empty());
 }
 
 #[test]

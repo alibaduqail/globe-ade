@@ -52,6 +52,7 @@ impl Project {
 #[derive(Serialize, Deserialize)]
 pub struct Settings {
     pub projects: Vec<Project>,
+    #[serde(default)]
     pub active: usize,
     #[serde(default)]
     pub icon: Icon,
@@ -90,7 +91,8 @@ pub struct Opened {
 /// A saved file that couldn’t be read in full.
 pub struct Damage {
     pub file: PathBuf,
-    /// How many projects were left out. `None` when nothing in the file could be read.
+    /// How many projects were left out. `None` when nothing in the file could be read, and none
+    /// when only another setting couldn’t.
     pub left_out: Option<usize>,
     /// The file as it was found. Without this copy, nothing may be saved over it.
     pub copy: Option<PathBuf>,
@@ -123,13 +125,13 @@ impl Settings {
             }
         };
         let (settings, left_out) = match Self::parse(&bytes) {
-            Ok((settings, 0)) => {
+            Ok((settings, 0, true)) => {
                 return Opened {
                     settings,
                     ..Default::default()
                 };
             }
-            Ok((settings, count)) => (settings, Some(count)),
+            Ok((settings, count, _)) => (settings, Some(count)),
             Err(error) => {
                 eprintln!("Couldn’t load {}: {error}", file.display());
                 (Self::default(), None)
@@ -141,16 +143,28 @@ impl Settings {
         damaged(settings, left_out, copy)
     }
 
-    /// Reads each project on its own, so that one this build can’t read doesn’t
-    /// take the others with it. Also counts those left out.
-    fn parse(bytes: &[u8]) -> serde_json::Result<(Self, usize)> {
-        let mut saved: serde_json::Value = serde_json::from_slice(bytes)?;
+    /// Reads each project and each setting on its own, so that one this build
+    /// can’t read doesn’t take the others with it. Also counts the projects left
+    /// out, and says whether every other setting was read.
+    fn parse(bytes: &[u8]) -> serde_json::Result<(Self, usize, bool)> {
+        let mut saved: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(bytes)?;
         let projects = saved
             .get_mut("projects")
             .and_then(serde_json::Value::as_array_mut)
             .map(std::mem::take)
             .unwrap_or_default();
-        let mut settings: Self = serde_json::from_value(saved)?;
+        let fields = saved.len();
+        saved.retain(|name, value| {
+            let alone = serde_json::json!({"projects": [], (name.as_str()): value});
+            let read = serde_json::from_value::<Self>(alone);
+            if let Err(error) = &read {
+                eprintln!("Couldn’t load the setting {name}: {error}");
+            }
+            // Without a list of projects there is nothing to keep apart.
+            name == "projects" || read.is_ok()
+        });
+        let rest = saved.len() == fields;
+        let mut settings: Self = serde_json::from_value(saved.into())?;
         let active = settings.active;
         let mut left_out = 0;
         for (index, project) in projects.into_iter().enumerate() {
@@ -173,7 +187,7 @@ impl Settings {
         settings.active = settings
             .active
             .min(settings.projects.len().saturating_sub(1));
-        Ok((settings, left_out))
+        Ok((settings, left_out, rest))
     }
 
     pub fn path() -> Option<PathBuf> {
@@ -190,8 +204,10 @@ impl Settings {
         let temp = saved_file::prepare(directory, |file| {
             Ok(serde_json::to_writer_pretty(file, self)?)
         })?;
-        // On disk before it replaces the old file, so that a power loss can't leave neither.
-        temp.as_file().sync_all()?;
+        // Written before it replaces the old file, so that a system crash can't leave neither.
+        // `sync_all` also waits until a Mac's drive has emptied its cache. That took 5 ms, and
+        // up to 27 ms, for this file, which is too long for the thread that draws.
+        rustix::fs::fsync(temp.as_file())?;
         temp.persist(file)?;
         Ok(())
     }
@@ -394,6 +410,25 @@ mod tests {
         let opened = Settings::open(&file);
         assert!(!opened.first_run);
         assert!(opened.damage.unwrap().copy.is_none());
+    }
+
+    #[test]
+    fn a_setting_this_build_cannot_read_leaves_every_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("spaces.json");
+        let theme = serde_json::to_value(Theme::for_space(0)).unwrap();
+        let saved = serde_json::json!({
+            "projects": [{"root": "/a", "theme": theme}, {"root": "/b", "theme": theme}],
+            "active": 1,
+            "sidebar_width": {"from": "a newer build"},
+        });
+        std::fs::write(&file, saved.to_string()).unwrap();
+        let opened = Settings::open(&file);
+        assert_eq!(opened.settings.projects.len(), 2);
+        assert_eq!(opened.settings.active, 1);
+        let damage = opened.damage.unwrap();
+        assert_eq!(damage.left_out, Some(0));
+        assert!(damage.copy.is_some());
     }
 
     #[test]

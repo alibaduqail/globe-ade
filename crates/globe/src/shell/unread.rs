@@ -52,6 +52,7 @@ fn shown(path: &Path) -> String {
 fn spaces_message(damage: &Damage) -> String {
     let what = match damage.left_out {
         None => "your saved spaces".to_owned(),
+        Some(0) => "some settings".to_owned(),
         Some(1) => "1 project".to_owned(),
         Some(count) => format!("{count} projects"),
     };
@@ -63,12 +64,13 @@ fn spaces_message(damage: &Damage) -> String {
         );
     };
     let again = match damage.left_out {
-        None => "your folders again to get their threads back",
-        Some(1) => "its folder again to get its threads back",
-        Some(_) => "their folders again to get their threads back",
+        None => " Add your folders again to get their threads back.",
+        Some(0) => "",
+        Some(1) => " Add its folder again to get its threads back.",
+        Some(_) => " Add their folders again to get their threads back.",
     };
     format!(
-        "Couldn’t read {what}. Add {again}. The earlier file is kept at {}",
+        "Couldn’t read {what}.{again} The earlier file is kept at {}",
         shown(copy)
     )
 }

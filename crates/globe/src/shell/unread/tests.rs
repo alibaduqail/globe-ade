@@ -207,6 +207,10 @@ fn each_message_says_how_much_is_missing_and_where_it_is() {
     );
     assert!(spaces_message(&damage(Some(3), kept)).starts_with("Couldn’t read 3 projects."));
     assert_eq!(
+        spaces_message(&damage(Some(0), kept)),
+        "Couldn’t read some settings. The earlier file is kept at /data/spaces-unreadable-1.json"
+    );
+    assert_eq!(
         spaces_message(&damage(None, None)),
         "Couldn’t read your saved spaces or copy the file, so changes to spaces won’t be saved. \
          Check /data/spaces.json, then restart Globe."

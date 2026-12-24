@@ -665,7 +665,10 @@ fn a_thread_can_change_its_permissions_after_the_first_prompt(cx: &mut TestAppCo
         ("bypassPermissions", true),
         ("manual", true),
     ];
-    assert_eq!(launches(tmp.path()), expected.map(|(m, r)| (m.to_owned(), r)));
+    assert_eq!(
+        launches(tmp.path()),
+        expected.map(|(m, r)| (m.to_owned(), r))
+    );
     chat.update(w, |c, _| c.shutdown());
 }
 
@@ -714,7 +717,10 @@ fn a_new_mode_leaves_the_running_reply_alone_and_pauses_the_queue(cx: &mut TestA
     click(w, "send");
     wait(&chat, w, |c| !c.busy());
     let expected = [("bypassPermissions", false), ("manual", true)];
-    assert_eq!(launches(tmp.path()), expected.map(|(m, r)| (m.to_owned(), r)));
+    assert_eq!(
+        launches(tmp.path()),
+        expected.map(|(m, r)| (m.to_owned(), r))
+    );
     chat.update(w, |c, _| c.shutdown());
 }
 

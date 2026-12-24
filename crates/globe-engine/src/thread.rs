@@ -215,7 +215,6 @@ pub struct Thread {
     log: Option<log::Log>,
     default_model: Model,
     archive: Option<Archive>,
-    queue: Queue,
     agent: Option<Agent>,
     /// Numbers the agents, so that what an old one still says can be told apart.
     agents: u64,
@@ -251,7 +250,6 @@ impl Thread {
             record,
             default_model,
             archive,
-            queue: Queue::default(),
             agent: None,
             agents: 0,
             pending: None,
@@ -462,7 +460,7 @@ impl Thread {
             return Err(Refusal::Busy);
         }
         self.agent = None;
-        self.queue.paused = true;
+        self.record.queue.paused = true;
         self.record.archived = !self.record.archived;
         if !self.archived() {
             self.record.touch();
@@ -506,7 +504,7 @@ impl Thread {
             && !self.unread
             && !in_use
             && self.record.draft.trim().is_empty()
-            && self.queue.is_empty();
+            && self.record.queue.is_empty();
         if idle {
             self.settle();
         }
@@ -822,7 +820,7 @@ impl Thread {
                 }
                 Event::ProcessExited { .. } => {
                     // A follow-up still waiting on its worktree check starts a new process.
-                    let unsent = self.queue.sending && self.pending.is_none();
+                    let unsent = self.record.queue.sending && self.pending.is_none();
                     if !completed && !unsent {
                         self.pause_queue();
                     }
@@ -869,6 +867,9 @@ impl Thread {
             drop(agent.runtime);
             while let Ok(update) = agent.updates.try_recv() {
                 if let Update::Event(event) = update {
+                    if let Event::Sent(Command::Prompt(text)) = &event {
+                        self.acknowledge_queued(text);
+                    }
                     self.record_event(event, &agent.model);
                 }
             }

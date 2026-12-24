@@ -192,7 +192,7 @@ impl Thread {
     /// Stops the running reply and holds the queue. A prompt that still waits for
     /// its folder is dropped, and its text stays where it was.
     pub fn stop(&mut self) -> Result<(), Refusal> {
-        self.queue.paused = true;
+        self.record.queue.paused = true;
         let mut cancelled = false;
         if let Some(pending) = &mut self.preparing {
             pending.cancel_prompt();

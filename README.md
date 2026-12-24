@@ -119,7 +119,7 @@ The commands, edits and other steps of a reply fold into one line. While the age
 
 Press **Escape** to go from Files, Run, GitHub or the project graph back to the prompt. An open file closes first, then the file list. A tool beside the chat stays open. What you typed in Run or GitHub is still there when you return. Terminal keeps Escape for the program running in it.
 
-The round button sends a prompt. During a reply it stops the agent, or queues what you have typed. If you have scrolled up, sending jumps to the end and follows the reply. Queueing leaves you where you are reading. The queue advances on success and pauses on Stop, failure or a change of model, effort or permissions. When an agent asks for permission or asks a question, type what to do instead, then press Enter or the round button to decline with that text. Codex can’t take a reason with a decline, so Globe queues the text as a follow-up. Globe saves what you have typed and not sent. Queued messages are held in memory, and quitting loses them.
+The round button sends a prompt. During a reply it stops the agent, or queues what you have typed. If you have scrolled up, sending jumps to the end and follows the reply. Queueing leaves you where you are reading. The queue advances on success and pauses on Stop, failure or a change of model, effort or permissions. When an agent asks for permission or asks a question, type what to do instead, then press Enter or the round button to decline with that text. Codex can’t take a reason with a decline, so Globe queues the text as a follow-up. Globe saves what you have typed and not sent, and your queued messages. After a restart the queue is paused, so nothing goes out until you click **Resume**.
 
 ## Review on GitHub
 

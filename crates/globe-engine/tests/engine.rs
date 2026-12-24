@@ -274,7 +274,15 @@ fn the_same_prompt_id_sends_once_even_after_a_restart() {
     );
     let known = host.engine.outcome("a").map(verdict);
     assert_eq!(known, Some(Ok(Accepted::Started)));
-    assert_eq!(host.engine.outcome("q").map(verdict), None);
+    // The queue came back, and the same id still waits in it once.
+    let waiting = host.engine.outcome("q").map(verdict);
+    assert_eq!(waiting, Some(Ok(Accepted::Queued)));
+    assert_eq!(
+        verdict(send(&host, "q", &thread, "And a branch?")),
+        Ok(Accepted::Queued)
+    );
+    assert_eq!(thread.queue().len(), 1);
+    assert!(thread.queue().paused());
     let unknown = Some(Err(Rejection::OutcomeUnknown));
     assert_eq!(host.engine.outcome("u").map(verdict), unknown);
     assert_eq!(

@@ -44,8 +44,8 @@ impl Thread {
             });
         }
         // Queued prompts were written for the old one.
-        if self.record.permissions != permissions && !self.queue.is_empty() {
-            self.queue.paused = true;
+        if self.record.permissions != permissions && !self.record.queue.is_empty() {
+            self.record.queue.paused = true;
         }
         self.put_permissions(permissions);
         Ok(())

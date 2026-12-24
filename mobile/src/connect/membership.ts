@@ -51,6 +51,8 @@ export type RequestRow = {
   device: string;
   name: string;
   kind: Device['kind'];
+  /** The person looks at it. False again once the connection was lost. */
+  opened: boolean;
   /** Six digits, a moment after the request is opened. Before, there are none. */
   code: string | null;
   /**
@@ -349,11 +351,12 @@ export function createMembership(
 
   /** The requests as the relay has them. */
   function live(): RequestRow[] {
-    return approver.requests.map(({ join: id, device, code }) => ({
+    return approver.requests.map(({ join: id, device, opened, code }) => ({
       id,
       device: device.id,
       name: device.name,
       kind: device.kind,
+      opened,
       code: code && showCode(code),
       approved: false,
     }));

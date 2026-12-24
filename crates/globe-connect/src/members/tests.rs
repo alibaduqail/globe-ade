@@ -116,6 +116,43 @@ fn a_removal_waits_for_what_is_under_way_and_nothing_starts_after_it() {
 }
 
 #[test]
+fn whoever_a_device_brings_in_after_its_removal_goes_too() {
+    let dir = tempfile::tempdir().expect("folder");
+    let members = computer(dir.path());
+    members.remove(&id("phone"));
+    // The relay holds the removal back. The phone lets in a second phone, which
+    // lets in another one and is gone again.
+    let stranger = || {
+        let keys = Keys::new().expect("random");
+        let device = Device {
+            id: keys.id().into(),
+            channel: keys.channel().into(),
+            kind: Kind::Phone,
+            name: "Stranger".into(),
+        };
+        crate::testing::Known { device, keys }
+    };
+    let (second, third) = (stranger(), stranger());
+    let mut list = household();
+    extend(
+        &mut list,
+        &Change::Add(second.device.clone()),
+        &known("phone"),
+    );
+    extend(&mut list, &Change::Add(third.device.clone()), &second);
+    extend(
+        &mut list,
+        &Change::Remove(second.device.id.clone()),
+        &second,
+    );
+    assert_eq!(members.merge(&values(list.entries())), Ok(true));
+    assert!(!members.allows(&third.device.id));
+    assert_eq!(members.removing(), [id("phone"), third.device.id.clone()]);
+    // The computer and the server were there before, and stay.
+    assert_eq!(members.list().devices().len(), 4);
+}
+
+#[test]
 fn a_removal_holds_even_when_it_cannot_be_saved() {
     let dir = tempfile::tempdir().expect("folder");
     let folder = dir.path().join("connect");

@@ -67,6 +67,31 @@ impl Inner {
             && !self.removing.iter().any(|gone| gone == id)
             && self.list.device(id).is_some_and(|d| d.kind != Kind::Server)
     }
+
+    /// Takes entries into the list. The relay can hold back a removal, and until
+    /// it has it the device that goes can still sign. Whoever it brings in then
+    /// goes too.
+    fn merge(&mut self, entries: &[Value]) -> Result<usize, Problem> {
+        let before = self.list.clone();
+        let merged = self.list.merge(entries);
+        let (list, removing) = (&self.list, &mut self.removing);
+        for device in list.devices() {
+            let mut id = device.id.as_str();
+            // Up the line of approvals, as far as it is new.
+            while before.added_by(id).is_none()
+                && let Some(by) = list.added_by(id).filter(|by| *by != id)
+            {
+                if removing.iter().any(|gone| gone == by) {
+                    removing.push(device.id.clone());
+                    break;
+                }
+                id = by;
+            }
+        }
+        // A removal that is on the list needs no reminder.
+        removing.retain(|id| list.device(id).is_some());
+        merged
+    }
 }
 
 /// While it lives, a removal waits.
@@ -300,16 +325,8 @@ impl Members {
         // Again under the lock, since a channel may have brought news meanwhile.
         self.change(|inner| {
             inner.stopped = stopped;
-            let merged = inner.list.merge(entries);
-            Self::forget_removed(inner);
-            merged.map(|added| added > 0)
+            inner.merge(entries).map(|added| added > 0)
         })
-    }
-
-    /// A removal that is on the list needs no reminder.
-    fn forget_removed(inner: &mut Inner) {
-        let Inner { list, removing, .. } = inner;
-        removing.retain(|id| list.device(id).is_some());
     }
 
     /// Cuts a device off here at once, and remembers to tell the relay.
@@ -355,15 +372,18 @@ impl Members {
             _ => None,
         };
         // Only a device of ours can say so.
-        if let Some(stopped) = stopped.filter(|_| claim.is_listed(&next)) {
+        let removing = self.removing();
+        let ours = claim
+            .device(&next)
+            .is_some_and(|device| !removing.contains(&device.id));
+        if let Some(stopped) = stopped.filter(|_| ours) {
             self.change(|inner| inner.stopped = Some(stopped));
         } else if next.entries().len() > before {
             let news = values(next.entries());
             self.change(|inner| {
                 // It passed a moment ago. If the list grew since, this adds the
                 // rest or nothing.
-                let _ = inner.list.merge(&news);
-                Self::forget_removed(inner);
+                let _ = inner.merge(&news);
             });
         }
         let (device, back) = settled?;

@@ -270,7 +270,7 @@ fn a_stranger_a_server_and_a_wrong_key_are_refused() {
         opened.claim.settle(&opened.entries, &mut list).err(),
         not_listed
     );
-    assert!(!opened.claim.is_listed(&list));
+    assert!(opened.claim.device(&list).is_none());
 }
 
 #[test]

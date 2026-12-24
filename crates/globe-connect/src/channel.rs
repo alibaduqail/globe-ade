@@ -257,16 +257,12 @@ pub struct Claim {
 }
 
 impl Claim {
-    /// The device on the list whose key this is, if it may open channels.
-    fn device<'a>(&self, list: &'a List) -> Option<&'a Device> {
+    /// The device on the list whose key this is, if it may open channels. Only
+    /// then does what it says about the list count: that there is a second one,
+    /// or that it needs a newer Globe.
+    pub fn device<'a>(&self, list: &'a List) -> Option<&'a Device> {
         list.device(&self.hello.id)
             .filter(|device| device.channel == self.channel && device.kind != Kind::Server)
-    }
-
-    /// Whether what this opener says about the list counts: only then does a
-    /// second list, or a newer Globe, concern this computer.
-    pub fn is_listed(&self, list: &List) -> bool {
-        self.device(list).is_some()
     }
 
     /// Takes the opener's first text into the list, which may grow also when the

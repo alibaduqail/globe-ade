@@ -172,6 +172,13 @@ fn a_stranger_cannot_stop_this_computer_and_a_second_list_does() {
         assert!(opened.is_err());
         assert_eq!(let_in.err(), Some(Broken::Differs));
         assert_eq!(computer.members.stopped(), Some(Stopped::Forked));
+
+        // Nor can a phone that was removed here, whatever the relay knows.
+        computer.members.switch(true);
+        computer.members.remove(phones.members.id());
+        let (_, let_in) = meet(&phones.members, &computer.members).await;
+        assert_eq!(let_in.err(), Some(Broken::Differs));
+        assert_eq!(computer.members.stopped(), None);
     });
 }
 

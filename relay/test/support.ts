@@ -303,7 +303,10 @@ export function connect(
 ): Promise<Socket | Refusal> {
   const ws = new WebSocket(`${relay.origin.replace('http', 'ws')}${path}`, {
     headers: { authorization, 'cf-connecting-ip': ip },
-  });
+    // The local runtime ends the TCP connection seconds after a close that the
+    // relay starts. The code is in the close frame, which is here at once.
+    closeTimeout: 100,
+  } as object);
   // The socket listens at once: the relay may speak before the caller does.
   const socket = new Socket(ws);
   return new Promise((done, fail) => {
@@ -358,10 +361,17 @@ export class Device {
   }
 
   take(entries: Entry[]) {
-    const merged = this.list ? mergeList(this.list, entries) : checkList(entries);
-    assert.ok(merged.ok, JSON.stringify(merged));
-    this.entries = 'added' in merged ? [...this.entries, ...merged.added] : entries;
-    this.list = merged.state;
+    if (this.list) {
+      const merged = mergeList(this.list, entries);
+      assert.ok(merged.ok, JSON.stringify(merged));
+      this.entries = [...this.entries, ...merged.added];
+      this.list = merged.state;
+    } else {
+      const checked = checkList(entries);
+      assert.ok(checked.ok, JSON.stringify(checked));
+      this.entries = entries;
+      this.list = checked.state;
+    }
   }
 
   /** The control socket, with the first message read. */
@@ -412,7 +422,9 @@ export class Device {
       { id: approver.keys.id, first: approver.list.hashes[0]! },
       random,
     );
-    const request = await socket.until('join');
+    // Another device may be waiting at the same time.
+    let request = await socket.until('join');
+    while (request.device.id !== this.listed.id) request = await socket.until('join');
     side.receive(request);
     socket.send(side.open(request.join)!);
     for (const message of asking.joiner.receive(await asking.socket.next('answer'))) {
@@ -444,5 +456,5 @@ export async function household(relay: Relay, person: Person, withServer = false
   if (withServer) await server.joins(person, phone, phoneSocket);
   const computerSocket = await computer.online();
   await phoneSocket.settle();
-  return { phone, phoneSocket, computer, computerSocket, server };
+  return { person, phone, phoneSocket, computer, computerSocket, server };
 }

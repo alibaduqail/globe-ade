@@ -90,6 +90,8 @@ Press **Option-Command-Left** or **Option-Command-Right** to move between panes.
 
 Press **⌘K** to find a space, thread, file or action. The command bar looks for files in the focused thread. It can also choose its model and pin, rename, archive or settle it.
 
+One line above a thread holds what you need most: **Changes** once the thread has its own branch, and icons for Files and Terminal. Click the thread’s name for the rest: pin, rename, Run, GitHub, its folder, settle and archive. The branch is under the composer.
+
 - **Terminal** opens a shell in the thread’s working folder. Return to chat or switch spaces to leave it running. **End** closes it. You can also toggle Terminal with Control and backtick.
 - **Run** saves setup, build and launch commands for the space. Each thread runs its own copy when you click **Run**, and Globe keeps the commands. Environment overrides apply to those commands. Globe keeps them only when you click **Save**, and stores them locally in plain text. Keep credentials out of these fields.
 - **Files** previews text and adds an editable path to your draft. You can also type **@** and part of a filename.

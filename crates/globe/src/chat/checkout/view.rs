@@ -7,11 +7,12 @@ use globe_engine::thread::{Action, Thread};
 use gpui::{prelude::*, *};
 use gpui_component::input::Input;
 
-fn branch_icon() -> impl IntoElement {
+fn branch_icon(size: f32) -> impl IntoElement {
     canvas(
         |_, _, _| (),
-        |bounds, _, window, _| {
-            let at = |x, y| bounds.origin + point(px(x), px(y));
+        move |bounds, _, window, _| {
+            let scale = size / 18.;
+            let at = |x: f32, y: f32| bounds.origin + point(px(x * scale), px(y * scale));
             let mut path = PathBuilder::stroke(px(1.5));
             path.move_to(at(4., 5.));
             path.line_to(at(4., 13.));
@@ -32,68 +33,45 @@ fn branch_icon() -> impl IntoElement {
             }
         },
     )
-    .w(px(18.))
-    .h(px(18.))
+    .size(px(size))
     .flex_shrink_0()
 }
 
 impl Chat {
-    pub(in crate::chat) fn checkout_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+    /// Where the thread works, in one quiet line under the composer.
+    pub(in crate::chat) fn checkout_line(&self, cx: &mut Context<Self>) -> Option<Div> {
         if !self.thread.repository() {
             return None;
         }
-        let bar = div()
+        let line = div()
             .debug_selector(|| "git-bar".into())
             .flex()
             .items_center()
             .flex_shrink_0()
-            .px(px(20.))
-            .gap(px(8.))
-            .h(px(44.))
-            .bg(rgb(0x212127))
+            .px(px(6.))
+            .gap(px(6.))
+            .h(px(18.))
             .text_size(px(12.))
-            .text_color(rgb(0xb3aebf))
-            .child(branch_icon());
-        let title = div()
-            .flex_1()
-            .min_w_0()
-            .truncate()
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(0xe0daee));
+            .text_color(rgb(0xaaa7b7))
+            .child(branch_icon(14.));
+        let name = |name: String| div().min_w_0().truncate().child(name);
         let can_edit = !self.thread.busy() && !self.thread.archived() && self.rename.is_none();
-        let tree = self
+        let branch = self
             .thread
-            .read(|thread| thread.record().worktree().cloned());
-        let bar = if let Some(tree) = &tree {
-            let path = self.working_directory();
-            bar.child(title.child(tree.branch.clone()))
-                .child(
-                    button(
-                        "show-worktree",
-                        if cfg!(target_os = "linux") {
-                            "Show folder"
-                        } else {
-                            "Finder"
-                        },
-                    )
-                    .acts_on(path)
-                    .on_click(|path, _, cx| cx.reveal_path(path)),
-                )
-                .when(can_edit, |bar| {
-                    bar.child(
-                        button("git-changes", "Changes")
-                            .bg(rgb(0x433b5d))
-                            .text_color(rgb(0xf0ecff))
-                            .acts_on(Fixed)
-                            .on_click(cx.listener(|this, _, w, cx| this.open_review(w, cx))),
-                    )
-                })
+            .read(|thread| thread.record().worktree().map(|tree| tree.branch.clone()));
+        let line = if let Some(branch) = branch {
+            line.child(name(branch))
         } else if self.thread.read(Thread::can_branch) {
-            bar.child("New worktree")
-                .child(title.child(self.thread.read(Thread::default_branch)))
-                .when(can_edit, |bar| {
-                    bar.child(
+            let base = self.thread.read(Thread::default_branch);
+            line.child(name(format!("New worktree from {base}")))
+                .when(can_edit, |line| {
+                    line.child(
                         button("git-setup", "Set up…")
+                            .h(px(18.))
+                            .px(px(4.))
+                            .text_size(px(12.))
+                            .text_color(rgb(0xc6bafa))
+                            .bg(rgba(0x00000000))
                             .acts_on(Fixed)
                             .on_click(cx.listener(|this, _, w, cx| this.open_setup(w, cx))),
                     )
@@ -103,15 +81,15 @@ impl Chat {
                 let origin = thread.record().origin.as_ref();
                 origin.and_then(|origin| origin.branch.clone())
             });
-            bar.child(title.child("Original folder · Shared files"))
-                .child(branch.map_or_else(
-                    || "New threads are isolated".to_owned(),
-                    |name| format!("Imported from {name}"),
-                ))
+            line.child(name("Original folder, shared files".into()))
+                .child(name(branch.map_or_else(
+                    || "· New threads are isolated".to_owned(),
+                    |name| format!("· Imported from {name}"),
+                )))
         };
         let step = self.thread.preparing();
-        Some(bar.when_some(step, |bar, step| {
-            bar.child(div().debug_selector(|| "preparing".into()).child(step))
+        Some(line.when_some(step, |line, step| {
+            line.child(div().debug_selector(|| "preparing".into()).child(step))
         }))
     }
 
@@ -154,7 +132,7 @@ impl Chat {
                     .flex()
                     .items_center()
                     .gap(px(10.))
-                    .child(branch_icon())
+                    .child(branch_icon(18.))
                     .child(
                         div()
                             .text_size(px(22.))

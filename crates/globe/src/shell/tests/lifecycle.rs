@@ -1,5 +1,5 @@
 //! What puts a thread in the sidebar, and what takes it out again.
-use super::{click, drag, finish_slide, setup};
+use super::{click, drag, finish_slide, pick, setup};
 use crate::{
     chat::{Chat, State, Summary},
     history::{History, Record, millis},
@@ -198,10 +198,10 @@ fn a_new_thread_with_real_state_stays_when_the_user_leaves(cx: &mut TestAppConte
     let (shell, w) = window(cx);
     conversations(&shell, w, 1);
     click(w, "new-thread");
-    click(w, "pin");
+    pick(w, "pin");
     click(w, "thread-1");
     click(w, "new-thread");
-    click(w, "rename");
+    pick(w, "rename");
     w.simulate_input("Named");
     click(w, "rename-save");
     click(w, "thread-2");
@@ -215,7 +215,7 @@ fn a_new_thread_with_real_state_stays_when_the_user_leaves(cx: &mut TestAppConte
 fn a_draft_leads_the_list_with_a_highlight_until_it_is_cleared(cx: &mut TestAppContext) {
     let (shell, w) = window(cx);
     conversations(&shell, w, 2);
-    click(w, "pin");
+    pick(w, "pin");
     click(w, "new-thread");
     assert!(w.debug_bounds("thread-0").is_none());
     w.simulate_input("Fix the login redirect");
@@ -344,7 +344,7 @@ fn settling_opens_the_next_thread_and_a_message_reopens_it(cx: &mut TestAppConte
     click(w, "thread-1");
     assert!(w.debug_bounds("settled").is_none());
 
-    click(w, "settle");
+    pick(w, "settle");
     assert!(middle.read_with(w, |chat, _| chat.summary().settled));
     assert_eq!(selected(&shell, w), oldest);
     assert!(w.debug_bounds("settled").is_some());
@@ -357,7 +357,7 @@ fn settling_opens_the_next_thread_and_a_message_reopens_it(cx: &mut TestAppConte
     click(w, "settled");
     assert!(w.debug_bounds("thread-1").is_some());
     assert!(w.debug_bounds("settled-note").is_some());
-    assert!(w.debug_bounds("pin").is_none());
+    assert!(!middle.read_with(w, |chat, cx| chat.offers("pin", cx)));
     assert!(w.debug_bounds("composer").is_some());
 
     converse(&middle, w);
@@ -376,7 +376,7 @@ fn settling_the_last_thread_leaves_an_empty_one(cx: &mut TestAppContext) {
     assert_eq!(titles(&shell, w, |chat| chat.settled), ["Go"]);
     // Nothing to settle in an empty thread.
     w.simulate_keystrokes(SETTLE);
-    assert!(w.debug_bounds("settle").is_none());
+    assert!(!selected(&shell, w).read_with(w, |chat, cx| chat.offers("settle", cx)));
     assert_eq!(thread_count(&shell, w), 2);
 
     w.simulate_keystrokes(COMMANDS);
@@ -515,7 +515,7 @@ fn an_unused_thread_with_a_worktree_is_set_aside(cx: &mut TestAppContext) {
     // Its folder is still in reach, and writing in it makes it a draft.
     click(w, "settled");
     click(w, "thread-0");
-    assert!(w.debug_bounds("settle").is_none());
+    assert!(!selected(&shell, w).read_with(w, |chat, cx| chat.offers("settle", cx)));
     w.simulate_input("Use it");
     w.run_until_parked();
     assert_eq!(titles(&shell, w, |chat| chat.drafted), ["Use it"]);
@@ -553,6 +553,23 @@ fn a_reopened_thread_stays_open_after_a_restart(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_name_opens_a_menu_and_escape_returns_to_the_draft(cx: &mut TestAppContext) {
+    let (shell, w) = window(cx);
+    conversations(&shell, w, 1);
+    click(w, "thread-name");
+    w.run_until_parked();
+    for line in ["pin", "rename", "run", "settle", "archive"] {
+        assert!(w.debug_bounds(line).is_some(), "{line}");
+    }
+    w.simulate_keystrokes("escape");
+    w.run_until_parked();
+    assert!(w.debug_bounds("name-menu").is_none());
+    w.simulate_input("Next");
+    let draft = selected(&shell, w).read_with(w, |chat, cx| chat.draft_text(cx));
+    assert_eq!(draft.as_deref(), Some("Next"));
+}
+
+#[gpui::test]
 fn the_title_keeps_its_room_in_a_narrow_pane(cx: &mut TestAppContext) {
     let (shell, w) = window(cx);
     conversations(&shell, w, 3);
@@ -586,10 +603,10 @@ fn an_archived_draft_loses_its_highlight(cx: &mut TestAppContext) {
     w.simulate_input("Later");
     w.run_until_parked();
     assert!(w.debug_bounds("draft-line-0").is_some());
-    click(w, "archive");
+    pick(w, "archive");
     assert!(w.debug_bounds("thread-0").is_some());
     assert!(w.debug_bounds("draft-line-0").is_none());
-    click(w, "archive");
+    pick(w, "archive");
     assert!(w.debug_bounds("draft-line-0").is_some());
     assert_eq!(titles(&shell, w, |chat| chat.drafted), ["Later"]);
 }

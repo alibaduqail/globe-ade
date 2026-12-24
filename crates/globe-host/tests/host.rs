@@ -611,3 +611,71 @@ fn with_phone_access_on_the_host_stays_when_nothing_else_keeps_it() {
     fixture.end(true);
     assert!(fixture.ended(host));
 }
+
+/// The long run before a release: ten agents take turn after turn for
+/// `GLOBE_SOAK_SECONDS`, and the memory of both processes is printed. The window
+/// here is this test, so its figure has no GPUI in it. See `scripts/soak.sh`.
+#[test]
+#[ignore = "runs for as long as scripts/soak.sh says"]
+fn ten_agents_for_a_long_time() {
+    let seconds = env::var("GLOBE_SOAK_SECONDS").map_or(60, |s| s.parse().unwrap());
+    let mut fixture = Fixture::new(None);
+    fixture.release();
+    let host = fixture.host();
+    let window = window(&fixture.data);
+    let pid = fixture.started[host].id();
+    // A thread is left for a new one after a while, so that what is held stays
+    // bounded and a leak shows as growth.
+    let mut threads: Vec<(ThreadHandle, usize)> = ten(&window, &fixture.data)
+        .into_iter()
+        .map(|thread| (thread, 1))
+        .collect();
+    let start = Instant::now();
+    let (mut turns, mut next_sample) = (10, 0);
+    while start.elapsed() < Duration::from_secs(seconds) {
+        for (thread, held) in &mut threads {
+            if !done(thread) {
+                continue;
+            }
+            if *held == 10 {
+                thread.close();
+                *thread = window.adopt(Record::new(project(&fixture.data)), Model::default());
+                *held = 0;
+            }
+            if thread.desk(Action::Submit("Again".into())).is_ok() {
+                *held += 1;
+                turns += 1;
+            }
+        }
+        if start.elapsed().as_secs() >= next_sample {
+            println!(
+                "SOAK at_s={next_sample} turns={turns} host_rss_kib={} window_rss_kib={}",
+                memory(pid),
+                memory(std::process::id())
+            );
+            next_sample += (seconds / 10).max(1);
+        }
+        thread::sleep(Duration::from_millis(200));
+        assert!(fixture.running(host), "the host ended");
+    }
+    window.shutdown();
+    fixture.end(true);
+    assert!(fixture.ended(host));
+}
+
+/// The resident memory of a process, in KiB.
+fn memory(pid: u32) -> u64 {
+    let mut ps = Command::new("ps");
+    ps.args(["-o", "rss=", "-p", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped());
+    let out = globe_core::process::capture(
+        &mut ps,
+        Duration::from_secs(10),
+        globe_core::process::Limit::Complete(4096),
+        globe_core::process::Leftovers::Stop,
+        || false,
+    )
+    .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+}

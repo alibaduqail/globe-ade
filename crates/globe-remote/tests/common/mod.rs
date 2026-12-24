@@ -206,6 +206,14 @@ impl Computer {
     }
 }
 
+impl Drop for Computer {
+    /// Ends the fake agents. A test's process doesn't, and they would stay.
+    fn drop(&mut self) {
+        self.listener = None;
+        self.engine.shutdown();
+    }
+}
+
 pub fn sign_in(keys: &Keys) -> Value {
     json!({"protocol": 1, "device": keys.device, "key": keys.key})
 }

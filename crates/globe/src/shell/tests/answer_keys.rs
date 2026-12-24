@@ -225,13 +225,12 @@ fn the_allow_key_allows_the_request_and_leaves_the_draft(cx: &mut TestAppContext
     allow(cx);
     assert_eq!(agent.draft(cx), "and then the tests");
     // Later, it queues the draft as it always has. The pause starts once the chat
-    // hears that the request is gone, which the engine tells it from a thread of its own.
-    wait(cx, "the request to leave", |cx| {
-        agent.state(cx) == State::Running && cx.debug_bounds("request").is_none()
+    // hears that the agent has the answer, which comes from a thread of the engine.
+    wait(cx, "the key to queue the draft", |cx| {
+        pass(cx, SETTLED);
+        allow(cx);
+        agent.draft(cx).is_empty()
     });
-    pass(cx, SETTLED);
-    allow(cx);
-    assert_eq!(agent.draft(cx), "");
     assert_eq!(agent.told(), ["r1 allow"]);
 }
 

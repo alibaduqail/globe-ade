@@ -189,6 +189,25 @@ describe('signing in', { concurrency: true }, () => {
     assert.equal(link.status, 404);
   });
 
+  test('the button takes a short form and no more, however it is sent', async () => {
+    const form = `c=${ticketChallenge(ticket())}&more=${'x'.repeat(2000)}`;
+    // A stream has no `content-length`.
+    for (const body of [form, new Blob([form]).stream()]) {
+      const response = await fetch(`${relay.origin}/sign-in/github`, {
+        method: 'POST',
+        redirect: 'manual',
+        headers: {
+          origin: relay.origin,
+          'cf-connecting-ip': someAddress(),
+          'content-type': 'application/x-www-form-urlencoded',
+        },
+        body,
+        duplex: 'half',
+      } as RequestInit);
+      assert.equal(response.status, 400);
+    }
+  });
+
   test('a way back works only in the browser that started', async () => {
     const held = ticket();
     const mine = await press(relay, ticketChallenge(held));
@@ -234,11 +253,13 @@ describe('signing in', { concurrency: true }, () => {
     assert.equal((await come(late.back, late.cookie)).status, 400, 'too slow');
 
     const held = ticket();
-    const soon = started(held, 2500);
+    // Long enough for a busy computer to get this far.
+    const ends = Date.now() + 5000;
+    const soon = started(held, ends - Date.now());
     assert.equal((await come(soon.back, soon.cookie)).status, 200);
     const open = await accepted(join(relay, held));
     await open.next('hello');
-    await sleep(2600);
+    await sleep(ends - Date.now() + 100);
     await notSignedIn(held);
     const device = new Device(relay, 'computer');
     open.send({ type: 'append', id: 1, entry: device.sign({ add: device.listed }) });

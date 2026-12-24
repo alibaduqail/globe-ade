@@ -192,8 +192,11 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
   // ----- the composer -----
 
   const [draft, setDraftText] = useState(() => client.draft(id));
+  /** The field's text now. A press handler can be older than what the field shows. */
+  const typed = useRef(draft);
   const setDraft = useCallback(
     (text: string) => {
+      typed.current = text;
       setDraftText(text);
       client.setDraft(id, text);
     },
@@ -221,10 +224,11 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
   const stopTarget = useRef<string | null>(null);
 
   function send() {
-    if (!status || !settings || !draft.trim()) return;
+    const text = typed.current;
+    if (!status || !settings || !text.trim()) return;
     setNotice(null);
     try {
-      client.sendPrompt(id, draft, settings, status.settings);
+      client.sendPrompt(id, text, settings, status.settings);
       setDraft('');
       // The reply and the prompt's state need the room.
       Keyboard.dismiss();
@@ -241,6 +245,9 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
       return;
     }
     setNotice(null);
+    if (value.kind === 'deny' && value.message !== undefined) {
+      value = { kind: 'deny', message: typed.current };
+    }
     if (value.kind !== 'choices') {
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
     }
@@ -261,7 +268,7 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
       if (!status || !settings) return;
       return void client.sendAgain(row.id, { settings, seen: status.settings });
     }
-    setDraft([draft, row.text].filter(Boolean).join('\n'));
+    setDraft([typed.current, row.text].filter(Boolean).join('\n'));
     client.discard(row.id);
   }
 

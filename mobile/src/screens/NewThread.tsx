@@ -3,7 +3,7 @@
 
 import { useHeaderHeight } from '@react-navigation/elements';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Alert,
   KeyboardAvoidingView,
@@ -43,6 +43,8 @@ export function NewThreadScreen({
   const [spaceId, setSpace] = useState(route.params?.space ?? null);
   const space = state.spaces.find((s) => s.id === spaceId) ?? state.spaces[0];
   const [text, setText] = useState(() => client.draft('new'));
+  /** The field's text now. A press handler can be older than what the field shows. */
+  const typed = useRef(text);
   const [chosen, setChosen] = useState<Settings | null>(null);
   const [permissions, setPermissions] = useState<Permissions>('manual');
   const [sheet, setSheet] = useState(false);
@@ -67,6 +69,7 @@ export function NewThreadScreen({
   }, [item?.thread]);
 
   function write(next: string) {
+    typed.current = next;
     setText(next);
     client.setDraft('new', next);
   }
@@ -76,7 +79,7 @@ export function NewThreadScreen({
     const send = () => {
       setProblem(null);
       try {
-        setSent(client.startThread(space.id, text, settings));
+        setSent(client.startThread(space.id, typed.current, settings));
         write('');
       } catch {
         setProblem('This phone couldn’t save the prompt, so it wasn’t sent.');
@@ -95,7 +98,7 @@ export function NewThreadScreen({
 
   function act(action: PromptAction, row: PromptRow) {
     if (action === 'again') return void setSent(client.sendAgain(row.id));
-    if (action === 'edit') write([text, row.text].filter(Boolean).join('\n'));
+    if (action === 'edit') write([typed.current, row.text].filter(Boolean).join('\n'));
     client.discard(row.id);
     setSent(null);
   }

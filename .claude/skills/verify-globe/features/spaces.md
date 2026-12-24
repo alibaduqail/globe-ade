@@ -10,6 +10,8 @@ Open **Settings → Appearance** to change the two colors and dither. The graph 
 
 On the first launch, check the Claude Code and Codex sign-in rows. **Continue** also works without signing in. Choose **Open folder**, **Skip for now**, or select projects to migrate. Reopen the wizard from **globe → Welcome to Globe…**. It should preserve existing spaces.
 
+With neither CLI installed, the accounts page says that one of them has to be installed first, and each row keeps its **Setup guide** link. Returning to the Globe window checks the missing and signed-out rows again, both there and in **Settings → AI subscriptions**.
+
 Open **Settings → Import projects** or press **Command+Shift+I** in the workspace. The project list includes explicit T3 Code and Codex desktop projects and visited folders with project files. A single chat in a repository still counts. Switch source filters to check that selections persist. Import reads all supported local histories for the selected folders.
 
 **Select all** only selects projects in the current filter. Check **Other folders** for scratch sessions, generated worktrees, dated Codex chat folders, extra clones, and folders without recognizable project files. Select these individually. A folder you explicitly select stays selected when you switch filters.
@@ -20,6 +22,7 @@ Open a migrated chat. A resume notice means that sending a message will try the 
 
 ## Verification
 
+- `cargo test --locked -p globe --lib first_run` covers the install-first text, and the checks on return to the window. The off-screen driver can't switch windows, so only this test proves the return.
 - `cargo test --locked -p globe --lib -- welcome_ import_projects imported_chat migration::` covers first launch, replay, temporary histories, deduplication, a linked worktree, and continuation with a scripted CLI.
 - `cargo test --locked -p globe --lib installed_import_metadata -- --ignored --nocapture` reads local registries and transcripts and prints counts. It does not save chats or contact an agent.
 

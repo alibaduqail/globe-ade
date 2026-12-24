@@ -229,6 +229,7 @@ impl Shell {
             async {}
         })
         .detach();
+        Self::follow_return(window, cx);
         let paths: Vec<_> = std::env::args_os()
             .skip(1)
             .map(PathBuf::from)

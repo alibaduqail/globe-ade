@@ -8,6 +8,13 @@ The phone app holds no code copied from [T3 Code](https://github.com/pingdotgg/t
 | `src/link.ts` | `apps/mobile/src/connection/app-state-wakeups.ts` | What a return from the background does |
 | `src/link.ts`, `src/client.ts`, `src/storage.ts` | `docs/internals/09_connection-runtime.md` | No reliance on timers in the background, probing before replacing, saving a thread and its cursor together |
 
+The arrangement of the screens follows T3 Code's phone app: the tab bar with a separate button for a new thread, the groups in the list, the one-line composer, and the sheet with agents beside their models. The code for it was written here.
+
+## Icons and logos
+
+- The icons are Ionicons, from `@expo/vector-icons`, under the MIT license. The three in `assets/tabs/` are pictures of them for Android's tab bar.
+- `assets/providers/claude.png` and `assets/providers/chatgpt.png` are pictures of the files in [`assets/providers/`](../assets/providers/README.md), in the colors the desktop app draws them. The same trademark note applies to them.
+
 ## T3 Code's license
 
 ```text

@@ -23,9 +23,9 @@ import {
   Pressable,
   ScrollView,
   type ScrollViewInstance,
+  Platform,
   StyleSheet,
   Text,
-  TextInput,
   View,
   useWindowDimensions,
   type NativeScrollEvent,
@@ -36,16 +36,13 @@ import {
   PERMISSIONS,
   STATE_COLORS,
   denyText,
-  effortName,
   isAtEnd,
-  modelName,
   otherQueued,
   promptRows,
   providerName,
   replyNotice,
   runningTurn,
   sawEnd,
-  spaceColors,
   stillFollowing,
   visible,
   type PromptAction,
@@ -54,18 +51,20 @@ import {
 import type { Answer, Item, Settings, Turn } from '../protocol.ts';
 import { createRows, replyText, type Row } from '../rows.ts';
 import { stateLabel } from '../threads.ts';
-import { Button, ConnectionStrip, Notice } from '../ui/common.tsx';
+import { Button, ConnectionStrip, IconButton, Notice } from '../ui/common.tsx';
+import { Composer } from '../ui/Composer.tsx';
+import { headerActions } from '../ui/header.tsx';
+import { Icon, type IconName } from '../ui/Icon.tsx';
 import { MarkdownBlock } from '../ui/Markdown.tsx';
 import {
   client,
   useAppActive,
   useClient,
-  useKeyboardShown,
+  useKeyboardHeight,
   useModels,
   useReduceMotion,
 } from '../ui/phone.ts';
 import { CHROME_SCALE, colors, type } from '../ui/theme.ts';
-import { ModelSheet } from './ModelSheet.tsx';
 import { PromptCard } from './Prompts.tsx';
 import { RequestCard } from './Request.tsx';
 import type { Routes } from './routes.ts';
@@ -82,12 +81,8 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
   const status = view?.status ?? null;
   const turns = view?.turns ?? NO_TURNS;
   const live = view?.live ?? false;
-  const { accent } = spaceColors(space?.colors);
 
   useEffect(() => client.openThread(id), [id]);
-  useLayoutEffect(() => {
-    navigation.setOptions({ title: visible(thread?.title ?? 'Thread') });
-  }, [navigation, thread?.title]);
 
   // ----- the list -----
 
@@ -202,8 +197,7 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
     },
     [id],
   );
-  const [chosen, setChosen] = useState<Settings | null>(null);
-  const [sheet, setSheet] = useState(false);
+  const { chosen } = route.params;
   const [notice, setNotice] = useState<string | null>(null);
   const { groups, refresh } = useModels();
   // Model and effort are the user's choice. Permissions are the thread's.
@@ -276,49 +270,77 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
 
   const header = useHeaderHeight();
   const insets = useSafeAreaInsets();
-  const keyboard = useKeyboardShown();
+  const keyboard = useKeyboardHeight() > 0;
   const { fontScale } = useWindowDimensions();
   const pending = promptRows(state.outbox, id, view, connected);
   const queued = otherQueued(state.outbox, view);
   const gone = view?.error ?? null;
   const archived = thread?.archived || gone?.code === 'archived';
   const permissions = status?.settings.permissions;
-  const where = [space?.name, thread?.title].filter(Boolean).map((s) => visible(s!)).join(' · ');
+  const title = visible(thread?.title ?? 'Thread');
+  const spaceName = visible(space?.name ?? '');
+  const branch = visible(thread?.branch ?? '');
+  const where = [spaceName, thread && title].filter(Boolean).join(' · ');
+  /** On its way to being up to date, which the heading says. */
+  const coming =
+    !live &&
+    !gone &&
+    (state.connection.phase === 'connected' || state.connection.phase === 'connecting');
+  const word = thread ? stateLabel(status ?? thread) : '';
+  const color = coming ? colors.link : thread && STATE_COLORS[status?.state ?? thread.state];
+  const asks = permissions && PERMISSIONS[permissions].label;
+
+  useLayoutEffect(() => {
+    const heading = (
+      <Heading title={title} space={spaceName} word={coming ? 'Catching up…' : word} color={color} />
+    );
+    navigation.setOptions({
+      title: Platform.OS === 'ios' ? '' : title,
+      headerTitle: Platform.OS === 'ios' ? undefined : () => heading,
+      headerBackVisible: true,
+      unstable_headerLeftItems: () => [
+        { type: 'custom', hidesSharedBackground: true, element: heading },
+      ],
+      ...headerActions([
+        {
+          label: 'About this thread',
+          icon: ['ellipsis', 'ellipsis-horizontal'],
+          menu: [
+            ...(branch
+              ? [
+                  {
+                    label: 'Copy the branch name',
+                    detail: branch,
+                    onPress: () => void Clipboard.setStringAsync(branch),
+                  },
+                ]
+              : []),
+            { label: 'State', detail: word },
+            ...(asks ? [{ label: 'Permissions', detail: asks }] : []),
+            ...(spaceName ? [{ label: 'Space', detail: spaceName }] : []),
+          ],
+        },
+        {
+          label: 'New thread',
+          icon: ['square.and.pencil', 'create-outline'],
+          onPress: () => navigation.push('NewThread', { space: space?.id }),
+        },
+      ]),
+    });
+  }, [navigation, title, spaceName, branch, word, color, asks, coming, space?.id]);
 
   return (
     <KeyboardAvoidingView behavior="padding" keyboardVerticalOffset={header} style={styles.screen}>
-      <ConnectionStrip state={state} live={live || !!gone} retry={client.retry} />
-      <View style={styles.meta}>
-        {thread ? (
-          <Text
-            maxFontSizeMultiplier={CHROME_SCALE}
-            numberOfLines={2}
-            style={[type.small, styles.metaText]}
-          >
-            <Text style={{ color: STATE_COLORS[status?.state ?? thread.state], fontWeight: '600' }}>
-              {stateLabel(status ?? thread)}
-            </Text>
-            {` · ${visible(space?.name ?? '')}`}
-            {thread.branch ? ` · ${visible(thread.branch)}` : ''}
-          </Text>
-        ) : null}
-        {permissions && permissions !== 'manual' ? (
-          <Text
-            maxFontSizeMultiplier={CHROME_SCALE}
-            style={[styles.permission, permissions === 'bypass' && styles.bypass]}
-          >
-            {permissions === 'bypass' ? '⚠︎ ' : ''}
-            {PERMISSIONS[permissions].label}
-          </Text>
+      <View style={styles.notices}>
+        <ConnectionStrip state={state} live={live || !!gone || coming} retry={client.retry} />
+        {status?.error ? <Notice text={visible(status.error)} tone="warning" /> : null}
+        {gone && !archived ? (
+          <Notice
+            text={gone.code === 'not_found' ? 'This thread is gone.' : visible(gone.message)}
+            tone="warning"
+          />
         ) : null}
       </View>
-      {status?.error ? <Notice text={visible(status.error)} tone="warning" /> : null}
-      {gone && !archived ? (
-        <Notice
-          text={gone.code === 'not_found' ? 'This thread is gone.' : visible(gone.message)}
-          tone="warning"
-        />
-      ) : null}
 
       {/* An open request and the keyboard leave no room worth keeping for the list. */}
       <View style={[styles.list, keyboard && request && styles.squeezed]}>
@@ -333,7 +355,6 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
               <RowView
                 row={item}
                 open={opened.has(item.key)}
-                accent={accent}
                 waiting={item.type === 'end' && status?.state === 'waiting'}
                 toggle={toggle}
                 copy={copy}
@@ -394,16 +415,14 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
             onPress={follow}
             style={styles.jump}
           >
-            <Text allowFontScaling={false} style={styles.jumpText}>
-              ↓
-            </Text>
+            <Icon name="chevron-down" size={20} color={colors.text} />
           </Pressable>
         )}
       </View>
 
       <View style={[styles.bottom, { paddingBottom: keyboard ? 8 : insets.bottom + 4 }]}>
         {notice ? (
-          <Notice text={notice} tone="warning" inset>
+          <Notice text={notice} tone="warning">
             <Button label="OK" tone="quiet" onPress={() => setNotice(null)} />
           </Notice>
         ) : null}
@@ -416,7 +435,6 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
             count={status!.requests.length}
             live={live}
             reason={reason}
-            accent={accent}
             answer={(value) => void answer(request.id, value)}
           />
         ) : null}
@@ -447,76 +465,94 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
         ) : null}
 
         {archived ? (
-          <Notice text="This thread is archived. Restore it on your computer to continue." inset />
+          <Notice text="This thread is archived. Restore it on your computer to continue." />
         ) : (
-          <View style={styles.composer}>
-            <TextInput
-              accessibilityLabel="Prompt"
-              maxFontSizeMultiplier={CHROME_SCALE}
-              placeholder={running ? 'Queue a prompt' : 'Ask the agent'}
-              placeholderTextColor={colors.muted}
-              value={draft}
-              onChangeText={setDraft}
-              multiline
-              keyboardAppearance="dark"
-              selectionColor={accent}
-              style={styles.input}
-            />
-            <View style={styles.controls}>
-              {settings ? (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={`Model ${modelName(groups, settings.model)}, effort ${effortName(groups, settings) ?? 'none'}. Change.`}
-                  onPress={() => {
-                    refresh();
-                    setSheet(true);
-                  }}
-                  style={styles.model}
+          <>
+            {permissions && permissions !== 'manual' ? (
+              <View style={styles.permission}>
+                <Icon
+                  name={permissions === 'bypass' ? 'warning-outline' : 'shield-checkmark-outline'}
+                  size={14}
+                  color={permissions === 'bypass' ? colors.warning : colors.muted}
+                />
+                <Text
+                  maxFontSizeMultiplier={CHROME_SCALE}
+                  style={[
+                    type.small,
+                    styles.bold,
+                    permissions === 'bypass' && { color: colors.warning },
+                  ]}
                 >
-                  <Text maxFontSizeMultiplier={CHROME_SCALE} numberOfLines={1} style={type.small}>
-                    {[modelName(groups, settings.model), effortName(groups, settings)]
-                      .filter(Boolean)
-                      .join(' · ')}
-                  </Text>
-                </Pressable>
-              ) : null}
-              <View style={styles.spacer} />
+                  {PERMISSIONS[permissions].label}
+                </Text>
+              </View>
+            ) : null}
+            <Composer
+              text={draft}
+              write={setDraft}
+              placeholder={running ? 'Queue a prompt' : 'Ask the agent'}
+              groups={groups}
+              settings={settings}
+              changeModel={() => {
+                if (!settings) return;
+                refresh();
+                navigation.navigate('Model', { from: route.key, settings });
+              }}
+              send={{
+                label: running ? 'Queue' : 'Send',
+                disabled: !connected || !settings || !draft.trim(),
+                press: send,
+              }}
+            >
               {running ? (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={stopping ? 'Stopping' : 'Stop the turn'}
-                  accessibilityState={{ disabled: stopping || !live }}
+                <IconButton
+                  label={stopping ? 'Stopping' : 'Stop the turn'}
+                  icon="stop"
+                  size={16}
+                  color={colors.danger}
+                  back={colors.dangerBack}
                   disabled={stopping || !live}
                   onPressIn={() => (stopTarget.current = running.id)}
                   onPress={() => stopTarget.current && void stop(stopTarget.current)}
-                  style={[styles.stop, (stopping || !live) && styles.off]}
-                >
-                  <Text maxFontSizeMultiplier={CHROME_SCALE} style={styles.stopText}>
-                    {stopping ? 'Stopping…' : '■ Stop'}
-                  </Text>
-                </Pressable>
+                />
               ) : null}
-              <Button
-                label={running ? 'Queue' : 'Send'}
-                tone="primary"
-                accent={accent}
-                disabled={!connected || !settings || !draft.trim()}
-                onPress={send}
-              />
-            </View>
-          </View>
+            </Composer>
+          </>
         )}
       </View>
-      {settings ? (
-        <ModelSheet
-          open={sheet}
-          groups={groups}
-          settings={settings}
-          change={setChosen}
-          close={() => setSheet(false)}
-        />
-      ) : null}
     </KeyboardAvoidingView>
+  );
+}
+
+/** The thread's name beside the back button, and below it how it is and where. */
+function Heading({
+  title,
+  space,
+  word,
+  color,
+}: {
+  title: string;
+  space: string;
+  word: string;
+  color: string | undefined;
+}) {
+  const { width } = useWindowDimensions();
+  return (
+    <View
+      accessible
+      accessibilityRole="header"
+      accessibilityLabel={[title, word, space].filter(Boolean).join(', ')}
+      // The bar gives this what it asks for, so leave room for the buttons.
+      style={{ width: width - 224 }}
+    >
+      <Text maxFontSizeMultiplier={1.2} numberOfLines={1} style={styles.title}>
+        {title}
+      </Text>
+      <Text maxFontSizeMultiplier={1.2} numberOfLines={1} style={styles.subtitle}>
+        <Text style={{ color, fontWeight: '600' }}>{word}</Text>
+        {space ? ` · ${space}` : ''}
+      </Text>
+    </View>
   );
 }
 
@@ -534,14 +570,12 @@ const ENDS = {
 const RowView = memo(function RowView({
   row,
   open,
-  accent,
   waiting,
   toggle,
   copy,
 }: {
   row: Row;
   open: boolean;
-  accent: string;
   /** The running turn has stopped to ask. */
   waiting: boolean;
   toggle: (key: string) => void;
@@ -558,13 +592,13 @@ const RowView = memo(function RowView({
           onLongPress={() => copy(row.turn, 'prompt')}
           style={styles.prompt}
         >
-          <Text style={[type.body, { color: colors.bubbleText }]}>{row.text}</Text>
+          <Text style={type.body}>{row.text}</Text>
         </Pressable>
       );
     case 'block':
       return (
         <View style={styles.row}>
-          <MarkdownBlock raw={row.raw} accent={accent} />
+          <MarkdownBlock raw={row.raw} />
         </View>
       );
     case 'fold':
@@ -577,11 +611,19 @@ const RowView = memo(function RowView({
       const busy = row.state === 'running' || row.state === 'stopping';
       return (
         <View style={styles.row}>
-          <View style={styles.end}>
-            {busy ? <ActivityIndicator size="small" color={color} /> : null}
-            <Text style={[type.small, styles.endText, { color }]}>{label}</Text>
+          <View style={[styles.end, row.state === 'completed' && styles.iconOnly]}>
+            {busy ? <ActivityIndicator size="small" color={color} style={styles.busy} /> : null}
+            {/* A reply that ended well needs no word. */}
+            {row.state === 'completed' ? null : (
+              <Text style={[type.small, styles.bold, { color }]}>{label}</Text>
+            )}
             {busy || row.state === 'queued' ? null : (
-              <Button label="Copy reply" tone="quiet" onPress={() => copy(row.turn, 'reply')} />
+              <IconButton
+                label="Copy the reply"
+                icon="copy-outline"
+                size={16}
+                onPress={() => copy(row.turn, 'reply')}
+              />
             )}
           </View>
           {row.errors ? (
@@ -598,7 +640,14 @@ const RowView = memo(function RowView({
 function Fold({ item, open, toggle }: { item: Item; open: boolean; toggle: () => void }) {
   if (item.kind === 'text') return null;
   const title = item.kind === 'thinking' ? 'Thinking' : visible(item.name);
-  const summary = item.kind === 'tool' ? visible(item.input) : '';
+  const summary = visible(item.kind === 'thinking' ? item.text : item.input);
+  const busy = item.state === 'running' || item.state === 'streaming';
+  const icon: IconName =
+    item.state === 'failed'
+      ? 'alert-circle-outline'
+      : item.kind === 'thinking'
+        ? 'sparkles-outline'
+        : 'terminal-outline';
   const result = {
     running: 'Running',
     done: item.kind === 'tool' ? 'Done' : '',
@@ -606,24 +655,30 @@ function Fold({ item, open, toggle }: { item: Item; open: boolean; toggle: () =>
     aborted: 'Cut off',
     streaming: '…',
   }[item.state];
-  const color =
-    item.state === 'failed' ? colors.danger : item.state === 'done' ? colors.ok : colors.muted;
+  const color = item.state === 'failed' ? colors.danger : colors.muted;
   return (
     <View style={styles.row}>
-      <View style={styles.fold}>
+      <View>
         <Pressable
           accessibilityRole="button"
           accessibilityState={{ expanded: open }}
-          accessibilityLabel={`${title} ${summary} ${result}`}
+          accessibilityLabel={`${title} ${item.kind === 'tool' ? summary : ''} ${result}`}
           onPress={toggle}
-          style={styles.foldHead}
+          style={({ pressed }) => [styles.foldHead, pressed && { opacity: 0.6 }]}
         >
-          <Text style={type.small}>{open ? '▾' : '▸'}</Text>
-          <Text numberOfLines={1} style={[type.small, styles.foldTitle]}>
+          {busy ? (
+            <ActivityIndicator size="small" color={colors.muted} style={styles.busy} />
+          ) : (
+            <Icon name={icon} size={15} color={color} />
+          )}
+          <Text numberOfLines={1} style={[styles.foldTitle, { color }]}>
             <Text style={styles.foldName}>{title}</Text>
             {summary ? `  ${summary}` : ''}
           </Text>
-          <Text style={[type.small, { color }]}>{result}</Text>
+          {item.state === 'failed' || item.state === 'aborted' ? (
+            <Text style={[type.small, { color }]}>{result}</Text>
+          ) : null}
+          <Icon name={open ? 'chevron-down' : 'chevron-forward'} size={14} />
         </Pressable>
         {open ? (
           <View style={styles.foldBody}>
@@ -668,26 +723,9 @@ function Output({ label, text }: { label: string; text: string }) {
 
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: colors.background },
-  meta: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    paddingHorizontal: 16,
-    paddingVertical: 6,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.line,
-  },
-  metaText: { flex: 1 },
-  permission: {
-    ...type.small,
-    fontWeight: '600',
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 8,
-    overflow: 'hidden',
-    backgroundColor: colors.chip,
-  },
-  bypass: { color: colors.warning, backgroundColor: colors.warningBack },
+  title: { fontSize: 17, lineHeight: 21, fontWeight: '700', color: colors.text },
+  subtitle: { fontSize: 12, lineHeight: 16, color: colors.muted },
+  notices: { gap: 8, paddingHorizontal: 12 },
   list: { flex: 1, flexShrink: 1, minHeight: 60 },
   squeezed: { minHeight: 0 },
   listContent: { paddingVertical: 8 },
@@ -696,87 +734,48 @@ const styles = StyleSheet.create({
   center: { textAlign: 'center' },
   jump: {
     position: 'absolute',
-    right: 14,
+    alignSelf: 'center',
     bottom: 10,
     width: 44,
     height: 44,
     borderRadius: 22,
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: colors.raised,
-    borderWidth: 1,
-    borderColor: colors.line,
+    backgroundColor: colors.floating,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: '#ffffff2e',
   },
-  jumpText: { color: colors.text, fontSize: 20 },
-  row: { paddingHorizontal: 16 },
+  row: { paddingHorizontal: 18 },
   prompt: {
     alignSelf: 'flex-end',
-    maxWidth: '88%',
-    marginHorizontal: 16,
+    maxWidth: '82%',
+    marginHorizontal: 14,
     marginTop: 18,
-    marginBottom: 8,
+    marginBottom: 10,
     paddingHorizontal: 16,
-    paddingVertical: 11,
-    borderRadius: 18,
-    borderBottomRightRadius: 6,
-    backgroundColor: colors.bubble,
+    paddingVertical: 12,
+    borderRadius: 24,
+    backgroundColor: colors.raised,
   },
-  end: { flexDirection: 'row', alignItems: 'center', gap: 8, minHeight: 44 },
-  endText: { flex: 1 },
-  fold: { marginVertical: 3, borderRadius: 10, backgroundColor: colors.raised },
-  foldHead: {
-    minHeight: 44,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    paddingHorizontal: 12,
-  },
-  foldTitle: { flex: 1 },
-  foldName: { fontWeight: '600', color: colors.text },
+  /** Its icon, not its edge, lines up with the text. */
+  iconOnly: { marginLeft: -9 },
+  end: { flexDirection: 'row', alignItems: 'center', gap: 6, minHeight: 40 },
+  busy: { width: 16, height: 16, transform: [{ scale: 0.7 }] },
+  foldHead: { minHeight: 40, flexDirection: 'row', alignItems: 'center', gap: 8 },
+  foldTitle: { flex: 1, fontSize: 14, lineHeight: 20 },
+  foldName: { fontWeight: '600' },
   foldBody: {
     gap: 8,
-    padding: 12,
-    backgroundColor: colors.code,
-    borderBottomLeftRadius: 10,
-    borderBottomRightRadius: 10,
-  },
-  bottom: { flexShrink: 1, gap: 8, paddingHorizontal: 10, paddingTop: 6 },
-  pending: { gap: 8 },
-  queued: { borderRadius: 14, padding: 12, gap: 4, backgroundColor: colors.raised },
-  bold: { fontWeight: '600' },
-  composer: {
-    borderRadius: 20,
-    padding: 6,
-    backgroundColor: colors.raised,
-    borderWidth: 1,
+    padding: 14,
+    marginBottom: 6,
+    borderRadius: 14,
+    borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.line,
+    backgroundColor: colors.code,
   },
-  input: {
-    minHeight: 44,
-    maxHeight: 130,
-    paddingHorizontal: 10,
-    paddingTop: 11,
-    paddingBottom: 11,
-    fontSize: 16,
-    color: colors.text,
-  },
-  controls: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-  model: {
-    minHeight: 44,
-    flexShrink: 1,
-    justifyContent: 'center',
-    paddingHorizontal: 12,
-    borderRadius: 12,
-    backgroundColor: colors.chip,
-  },
-  spacer: { flex: 1 },
-  stop: {
-    minHeight: 44,
-    justifyContent: 'center',
-    paddingHorizontal: 14,
-    borderRadius: 12,
-    backgroundColor: colors.chip,
-  },
-  stopText: { color: colors.danger, fontSize: 16, fontWeight: '600' },
-  off: { opacity: 0.4 },
+  bottom: { flexShrink: 1, gap: 8, paddingHorizontal: 12, paddingTop: 6 },
+  pending: { gap: 8 },
+  queued: { borderRadius: 18, padding: 14, gap: 4, backgroundColor: colors.raised },
+  bold: { fontWeight: '600' },
+  permission: { flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 14 },
 });

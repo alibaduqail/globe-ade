@@ -2277,7 +2277,10 @@ dependencies = [
 name = "globe-client"
 version = "0.1.0"
 dependencies = [
+ "async-io",
  "async-tungstenite",
+ "futures-lite",
+ "globe-connect",
  "globe-core",
  "globe-engine",
  "globe-protocol",
@@ -2336,6 +2339,7 @@ dependencies = [
  "dirs",
  "futures-lite",
  "globe-client",
+ "globe-connect",
  "globe-core",
  "globe-engine",
  "globe-protocol",

@@ -15,7 +15,10 @@ uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 # The real other side, in the same process.
+async-io = "2"
 async-tungstenite = { version = "0.35", default-features = false, features = ["handshake"] }
+futures-lite = "2"
+globe-connect = { path = "../globe-connect" }
 globe-core = { path = "../globe-core" }
 globe-engine = { path = "../globe-engine", features = ["test-support"] }
 globe-remote = { path = "../globe-remote", features = ["test-support"] }

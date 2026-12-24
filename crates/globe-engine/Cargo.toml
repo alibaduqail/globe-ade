@@ -27,6 +27,7 @@ tempfile = "3"
 uuid = { version = "1", features = ["v4", "v5"] }
 
 [dev-dependencies]
+globe-connect = { path = "../globe-connect" }
 globe-core = { path = "../globe-core", features = ["test-support"] }
 globe-engine = { path = ".", features = ["test-support"] }
 globe-remote = { path = "../globe-remote", features = ["test-support"] }

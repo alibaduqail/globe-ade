@@ -5,7 +5,7 @@ use super::{
     welcome::Step,
 };
 use crate::{
-    accounts::{Provider, Status},
+    accounts::{self, Provider, Status},
     logo,
     press::{Fixed, Press},
 };
@@ -44,22 +44,20 @@ struct Login {
     finished: async_channel::Receiver<()>,
 }
 
-impl Provider {
-    fn guide(self, install: bool) -> &'static str {
-        match (self, install) {
-            (Self::Claude, true) => "https://code.claude.com/docs/en/quickstart",
-            (Self::Claude, false) => "https://code.claude.com/docs/en/authentication",
-            (Self::Codex, true) => "https://developers.openai.com/codex/cli/",
-            (Self::Codex, false) => "https://developers.openai.com/codex/auth/",
-        }
+fn guide(provider: Provider, install: bool) -> &'static str {
+    match (provider, install) {
+        (Provider::Claude, true) => "https://code.claude.com/docs/en/quickstart",
+        (Provider::Claude, false) => "https://code.claude.com/docs/en/authentication",
+        (Provider::Codex, true) => "https://developers.openai.com/codex/cli/",
+        (Provider::Codex, false) => "https://developers.openai.com/codex/auth/",
     }
+}
 
-    fn account(self, plan: Option<&str>) -> String {
-        match (self, plan) {
-            (Self::Claude, Some(plan)) => format!("Claude {plan}"),
-            (Self::Claude, None) => "Claude account".to_owned(),
-            (Self::Codex, _) => "ChatGPT account".to_owned(),
-        }
+fn account(provider: Provider, plan: Option<&str>) -> String {
+    match (provider, plan) {
+        (Provider::Claude, Some(plan)) => format!("Claude {plan}"),
+        (Provider::Claude, None) => "Claude account".to_owned(),
+        (Provider::Codex, _) => "ChatGPT account".to_owned(),
     }
 }
 
@@ -134,7 +132,9 @@ impl Subscriptions {
             self.asked.push(provider);
             if !cx.background_executor().is_test() {
                 cx.spawn(async move |this, cx| {
-                    let status = cx.background_spawn(async move { provider.status() }).await;
+                    let status = cx
+                        .background_spawn(async move { accounts::status(provider) })
+                        .await;
                     let _ = this.update(cx, |view, cx| {
                         view.checked(provider, status, cx);
                     });
@@ -185,7 +185,7 @@ impl Subscriptions {
             let flag = cancelled.clone();
             let result = cx
                 .background_spawn(async move {
-                    let status = provider.login(&flag);
+                    let status = accounts::login(provider, &flag);
                     drop(done);
                     status
                 })
@@ -216,7 +216,7 @@ impl Subscriptions {
             .child(logo::tile(provider));
         let detail = match state {
             State::Idle | State::Checking => "Checking sign-in…".to_owned(),
-            State::Ready(Status::SignedIn(plan)) => provider.account(*plan),
+            State::Ready(Status::SignedIn(plan)) => account(provider, *plan),
             State::Ready(Status::ApiKey) => "Using an API key".to_owned(),
             State::Ready(Status::Missing) => "CLI not found".to_owned(),
             State::Ready(Status::Unavailable) => "Couldn’t verify sign-in".to_owned(),
@@ -287,7 +287,7 @@ impl Subscriptions {
                             "Sign-in help ↗"
                         },
                     )
-                    .acts_on(provider.guide(missing))
+                    .acts_on(guide(provider, missing))
                     .on_click(|url, _, cx| cx.open_url(url)),
                 )
             }

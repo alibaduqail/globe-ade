@@ -122,6 +122,27 @@ fn invalid_project_or_occupied_destination_cannot_create_a_branch() {
 }
 
 #[test]
+fn a_failed_worktree_says_why_and_can_be_tried_again() {
+    let temp = tempdir().expect("temp");
+    let original = project(&temp);
+    git(&original, &["branch", "kept"]);
+    let blocker = original.join(".git/worktrees");
+    fs::write(&blocker, "").expect("a file where Git needs a folder");
+    let root = original.with_file_name("threads").join("task");
+    for name in ["task", "kept"] {
+        let error = create(&original, &root, name, None).expect_err("no worktree");
+        assert!(error.starts_with("fatal: "), "{error}");
+    }
+    // What Git began is gone, and a branch that was there before is not.
+    assert_eq!(
+        git(&original, &["for-each-ref", "--format=%(refname:short)"]),
+        "kept\nmain"
+    );
+    fs::remove_file(&blocker).expect("repair");
+    start(&original, "task");
+}
+
+#[test]
 fn exact_local_base_and_project_subfolder_survive_reopen() {
     let temp = tempdir().expect("temp");
     let original = project(&temp);

@@ -1,18 +1,20 @@
 //! What puts a thread in the sidebar, and what takes it out again.
 use super::{click, drag, finish_slide, setup};
 use crate::{
-    archive::Worker,
     chat::{Chat, State, Summary},
     history::{History, Record, millis},
-    shell::Shell,
+    shell::{Shell, startup::Startup},
+    spaces::{Project, Settings},
+    theme::Theme,
 };
 use globe_core::session::{Command, Event, Outcome};
+use globe_engine::engine as remote;
 use gpui::{
     Entity, Modifiers, MouseButton, Pixels, TestAppContext, VisualTestContext, px, rgb, size,
 };
 use std::{
     path::PathBuf,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 const DAY: u64 = 24 * 60 * 60 * 1000;
@@ -107,8 +109,9 @@ impl Saved {
     fn open(&self, shell: &Entity<Shell>, w: &mut VisualTestContext) {
         w.update(|window, cx| {
             shell.update(cx, |s, cx| {
-                s.worker
-                    .get_or_insert_with(|| Worker::start(self.storage.path().into()));
+                if s.engine.archive().is_none() {
+                    s.use_storage(self.storage.path().into(), cx);
+                }
                 s.open_folders(vec![self.root()], window, cx);
             })
         });
@@ -118,9 +121,7 @@ impl Saved {
 
     /// Waits until the worker has done everything asked of it so far.
     fn sync(&self, shell: &Entity<Shell>, w: &mut VisualTestContext) {
-        let last = shell.read_with(w, |s, _| {
-            s.worker.as_ref().unwrap().archive.load("/none".into())
-        });
+        let last = shell.read_with(w, |s, _| s.engine.archive().unwrap().load("/none".into()));
         last.recv_blocking().unwrap().unwrap();
         w.run_until_parked();
     }
@@ -227,7 +228,7 @@ fn a_draft_leads_the_list_with_a_highlight_until_it_is_cleared(cx: &mut TestAppC
     let row = w.debug_bounds("thread-0").unwrap();
     let line = w.debug_bounds("draft-line-0").unwrap();
     assert_eq!(line.bottom(), row.bottom());
-    let orange = rgb(State::Draft.color());
+    let orange = rgb(crate::chat::color(State::Draft));
     let painted = w.update(|window, _| {
         let line = line.scale(window.scale_factor());
         window
@@ -609,4 +610,63 @@ fn an_empty_thread_in_a_group_has_a_row(cx: &mut TestAppContext) {
     // Leaving the group empties the list of it again.
     click(w, "detach-thread-1");
     assert_eq!(thread_count(&shell, w), 1);
+}
+
+#[gpui::test]
+fn a_thread_another_client_starts_appears_in_the_sidebar(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("project")).unwrap();
+    let root = dir.path().join("project").canonicalize().unwrap();
+    let preferences = dir.path().join("spaces.json");
+    Settings {
+        projects: vec![Project {
+            root,
+            theme: Theme::for_space(0),
+            profile: Default::default(),
+            last_thread: None,
+            groups: Default::default(),
+            used_ms: 0,
+        }],
+        ..Default::default()
+    }
+    .save(&preferences)
+    .unwrap();
+    let program = dir.path().join("replay");
+    globe_testing::script(&program, "#!/bin/sh\nread -r line\nread -r line\n");
+    let (shell, w) =
+        cx.add_window_view(|w, cx| Shell::new(Startup::begin(Some(preferences)), w, cx));
+    w.run_until_parked();
+    assert!(w.debug_bounds("thread-0").is_none());
+
+    let engine = shell.read_with(w, |s, _| s.engine.clone());
+    engine.use_program(program);
+    let space = engine.watch_threads().spaces[0].id();
+    let settings = remote::Settings {
+        model: Default::default(),
+        effort: None,
+        permissions: Default::default(),
+    };
+    // Busy until the saved threads of the space are read.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let started = loop {
+        let pending = engine.start_thread("phone", &space, "From a phone", settings.clone());
+        match pending.recv_blocking().unwrap() {
+            Ok(remote::Accepted::ThreadStarted(id)) => break id,
+            answer => assert_eq!(answer, Err(remote::Rejection::Busy)),
+        }
+        assert!(Instant::now() < deadline, "the space never loaded");
+        std::thread::sleep(Duration::from_millis(10));
+        w.run_until_parked();
+    };
+    w.run_until_parked();
+    assert!(w.debug_bounds("thread-0").is_some());
+    shell.read_with(w, |s, cx| {
+        let space = &s.spaces[0];
+        assert_eq!(space.threads[0].read(cx).id(), started);
+        assert_eq!(space.threads[0].read(cx).summary().title, "From a phone");
+        // What was on screen stays there, with its composer untouched.
+        assert_eq!(space.selected, 1);
+    });
 }

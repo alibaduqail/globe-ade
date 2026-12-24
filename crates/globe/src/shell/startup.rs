@@ -1,3 +1,4 @@
+use super::phone;
 use crate::{
     archive::{Archive, Worker},
     history::Listing,
@@ -5,7 +6,7 @@ use crate::{
     theme::Theme,
 };
 use async_channel::Receiver;
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 /// What the shell needs from disk. None of it needs a window, so the app
 /// starts reading while macOS is still creating the first one.
@@ -17,6 +18,8 @@ pub(crate) struct Startup {
     pub(super) worker: Option<Worker>,
     /// The threads of each space, by its index in the settings.
     pub(super) threads: Vec<(usize, Threads)>,
+    /// The phone access setting, when there is somewhere to keep it.
+    pub(super) phone: Option<Arc<phone::Store>>,
 }
 
 pub(super) type Threads = Receiver<Result<Listing, String>>;
@@ -58,6 +61,10 @@ impl Startup {
             .as_ref()
             .map(|worker| load(&worker.archive, &settings))
             .unwrap_or_default();
+        let phone = preferences
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(|folder| Arc::new(phone::Store::read(folder.to_owned())));
         Self {
             preferences,
             first_run,
@@ -65,6 +72,7 @@ impl Startup {
             settings,
             worker,
             threads,
+            phone,
         }
     }
 }

@@ -180,9 +180,17 @@ impl Decoder {
                 request: RequestId::new(request_id),
             }],
             Wire::ControlResponse | Wire::RateLimitEvent => Vec::new(),
-            Wire::Result(result) => vec![Event::TurnFinished {
-                outcome: result.outcome(),
-            }],
+            Wire::Result(result) => {
+                let lost =
+                    result.startup_failure_reason.as_deref() == Some("resume_target_not_found");
+                let finished = Event::TurnFinished {
+                    outcome: result.outcome(),
+                };
+                lost.then_some(Event::ResumeFailed)
+                    .into_iter()
+                    .chain([finished])
+                    .collect()
+            }
         }
     }
 
@@ -772,6 +780,7 @@ struct TurnResult {
     is_error: bool,
     terminal_reason: Option<String>,
     errors: Option<Vec<String>>,
+    startup_failure_reason: Option<String>,
 }
 
 impl TurnResult {

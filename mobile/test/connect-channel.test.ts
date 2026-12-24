@@ -351,6 +351,7 @@ test('what breaks a rule inside the seal ends the channel', async () => {
   const cases: [string, number, Uint8Array][] = [
     ['room for more than was sent', 2, count(1024 * 1024 + 1)],
     ['a report of three bytes', 2, new Uint8Array(3)],
+    ['a report of nothing', 2, new Uint8Array(4)],
     ['a first byte that nobody knows', 3, new Uint8Array(1)],
     ['an empty piece', 0, new Uint8Array(0)],
     ['an empty last piece', 1, new Uint8Array(0)],

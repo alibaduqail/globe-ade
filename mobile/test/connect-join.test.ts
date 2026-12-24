@@ -362,3 +362,17 @@ test('a connection that breaks asks again: the same round until it is answered, 
   assert.deepEqual(later.start(), []);
   assert.deepEqual(later.status, { step: 'failed', reason: 'too_many_rounds' });
 });
+
+test('a refused request does not come back with a round that was on its way', () => {
+  const { joiner, approver } = room();
+  const { a } = approver(phone);
+  const [asked] = joiner.start();
+  a.receive({ ...asked, join: 7 });
+  assert.deepEqual(a.refuse(7), { type: 'refuse', join: 7 });
+  a.receive({ ...asked, join: 7, round: 2 });
+  assert.equal(a.requests.length, 0);
+  // The relay may give the number to somebody else after that.
+  a.receive({ type: 'join_ended', join: 7 });
+  a.receive({ ...asked, join: 7 });
+  assert.equal(a.requests.length, 1);
+});

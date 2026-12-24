@@ -207,6 +207,8 @@ export type JoinRequest = { join: number; device: Device; opened: boolean; code:
 /** What A keeps for one connection to the relay. `first` names A's own list. */
 export function createApprover(self: { id: string; first: string }, random: Random) {
   const requests = new Map<number, { latest: Asked; open: Opened | null }>();
+  /** Refused here, until the relay says that they ended. A round may still be on its way. */
+  const refused = new Set<number>();
   // The relay allows 3 at once. More than this is the relay's own doing.
   const most = 8;
 
@@ -214,6 +216,7 @@ export function createApprover(self: { id: string; first: string }, random: Rand
     const { join: number, round, commit } = message;
     const device = readDevice(message.device);
     if (!Number.isSafeInteger(number) || !device.ok || !decode(commit, 32)) return;
+    if (refused.has(number as number)) return;
     if (!Number.isSafeInteger(round) || (round as number) < 1 || (round as number) > ROUNDS) return;
     const latest = { round: round as number, device: device.value, commit: commit as string };
     const request = requests.get(number as number);
@@ -248,7 +251,10 @@ export function createApprover(self: { id: string; first: string }, random: Rand
       const { type, join: number } = message as Message;
       if (type === 'join') asked(message as Message);
       if (type === 'reveal') revealed(message as Message);
-      if (type === 'join_ended') requests.delete(number as number);
+      if (type === 'join_ended') {
+        requests.delete(number as number);
+        refused.delete(number as number);
+      }
     },
     /** The person opens a request: one answer each time, never on the relay's say. */
     open(number: number): AnswerMessage | null {
@@ -270,6 +276,7 @@ export function createApprover(self: { id: string; first: string }, random: Rand
     },
     refuse(number: number): RefuseMessage {
       requests.delete(number);
+      refused.add(number);
       return { type: 'refuse', join: number };
     },
   };

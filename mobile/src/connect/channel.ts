@@ -199,8 +199,8 @@ export function openChannel(
     if (first === MORE || first === LAST) return piece(first, rest);
     if (first !== TAKEN || rest.length !== 4) throw rules();
     const count = new DataView(rest.buffer, rest.byteOffset).getUint32(0);
-    // Nobody can take more than was sent.
-    if (count > WINDOW - room) throw rules();
+    // Nobody takes nothing, or more than was sent.
+    if (count === 0 || count > WINDOW - room) throw rules();
     room += count;
     flush();
   }

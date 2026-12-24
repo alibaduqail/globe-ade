@@ -138,7 +138,7 @@ code   = the first 8 bytes of digest as a number, big end first, modulo 1000000,
 They show it as `123 456`.
 
 - On **N** the person confirms that the codes match. Without that N accepts no list, so the relay can't put it into a stranger's account.
-- On **A** the person approves. A signs an `add` entry with exactly the device it saw, and appends it. **Refuse** sends `{"type":"refuse","join":7}`.
+- On **A** the person approves. A signs an `add` entry with exactly the device it saw, and appends it. `join_ended` comes as soon as N is on the list, while the person may still have to compare the code on N, so A keeps showing it until they close it. **Refuse** sends `{"type":"refuse","join":7}`. A round that was already on its way does not bring the request back.
 
 N accepts the list when all of this is true:
 
@@ -264,7 +264,7 @@ After the handshake each sealed message starts with one byte:
 | `1` | The last piece of a text message |
 | `2` | 4 bytes, big end first: how many bytes of pieces the reader has taken since it last said so |
 
-A sender has at most 1 MiB of pieces on the way that the reader has not taken. The reader reports at the latest after 256 KiB. So a slow phone makes the computer wait, and nothing piles up in the relay. A computer accepts text messages up to 1 MiB, an opener up to 16 MiB.
+A piece has at least 1 byte. A sender has at most 1 MiB of pieces on the way that the reader has not taken. Only the bytes of the text count, not the first byte or the seal. The reader says what it has taken before one more full piece would make it more than 256 KiB, and never says 0. So a slow phone makes the computer wait, and nothing piles up in the relay. Each end goes on reading while it waits to send, or both could wait for each other. A computer accepts text messages up to 1 MiB, an opener up to 16 MiB.
 
 The first text message each way brings the other up to date:
 
@@ -283,3 +283,9 @@ A computer ends every channel of a device as soon as its list says that the devi
 Any phone or computer can remove any device. It signs a `remove` entry and appends it. Then it opens its channels again, so that every computer it reaches hears of it even if the relay keeps quiet. A computer that is off hears of it from the first device or relay that reaches it.
 
 If the device that goes had approved others, Globe names them and offers to remove them too.
+
+A computer cuts the device off by itself at once, before the relay has the entry, and remembers to send it. Whoever the device brings in meanwhile is cut off with it. A phone has nobody to cut off. If the relay doesn't take its entry, the phone says so, and the device stays on its list and keeps its access until the entry is there or a computer removes it.
+
+## Being taken off
+
+The relay's `not_listed` and `gone` are only its word. A device then stops using Globe Connect, says so, and keeps its keys and its list. A computer tries again every 5 minutes, and a phone when the person asks. Both offer to join again. Only a signed entry that removes the device makes it delete its keys.

@@ -233,6 +233,8 @@ impl Shell {
             return self.host.says;
         }
         self.phone.read(cx).report_again();
+        // Those read before there was a link couldn't be settled yet.
+        self.settle_every_idle(cx);
         match working {
             0 => Says::Nothing,
             working if first => Says::Kept(working),
@@ -394,13 +396,16 @@ impl Shell {
 mod tests {
     use super::{At, Says, Step, reach};
     use crate::{
+        chat::Chat,
         shell::{Quit, Shell, Startup, StopAndQuit},
         spaces::{Project, Settings},
         theme::Theme,
     };
+    use globe_core::session::{Command, Event, Outcome};
     use globe_engine::{
         archive::Worker,
         engine::{Engine, Left},
+        history::{History, Record},
         thread::Action,
     };
     use gpui::{AppContext, Entity, TestAppContext, VisualTestContext};
@@ -477,7 +482,9 @@ mod tests {
             cx: &'a mut TestAppContext,
         ) -> (Entity<Shell>, &'a mut VisualTestContext) {
             let (shell, view) = self.launch(cx, "test");
-            until(view, |_| self.engine.has_window());
+            until(view, |cx| {
+                self.engine.has_window() && cx.read(|cx| shell.read(cx).host.links == 1)
+            });
             (shell, view)
         }
 
@@ -664,6 +671,33 @@ mod tests {
             cx.read(|cx| again.read(cx).host.says == Says::Kept(1))
         });
         assert!(cx.debug_bounds("host-line").is_some());
+    }
+
+    /// The window reads them before it has a link, which refuses every change.
+    #[gpui::test]
+    fn threads_nobody_used_for_weeks_are_settled_at_launch(cx: &mut TestAppContext) {
+        let served = Served::new();
+        let root = served.dir.path().join("project").canonicalize().unwrap();
+        for title in ["One", "Two", "Three"] {
+            let mut record = Record::new(root.clone());
+            record.title = title.into();
+            let prompt = Command::Prompt("Go".into());
+            record.session.apply(Event::Sent(prompt));
+            let outcome = Outcome::Completed;
+            record.session.apply(Event::TurnFinished { outcome });
+            record.updated_ms = 1;
+            History::new(served.dir.path().into())
+                .save(&record)
+                .unwrap();
+        }
+        let (shell, cx) = served.open(cx);
+        until(cx, |cx| {
+            cx.read(|cx| {
+                let threads = &shell.read(cx).spaces[0].threads;
+                let settled = |chat: &&Entity<Chat>| chat.read(cx).summary().settled;
+                threads.len() == 3 && threads.iter().filter(settled).count() == 2
+            })
+        });
     }
 
     #[gpui::test]

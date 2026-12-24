@@ -12,6 +12,10 @@ use serde::{Deserialize, Serialize};
 /// to get the prompt out for sending.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Submission {
+    /// It was on its way when this was saved. Read back, that means nobody
+    /// knows whether the agent got it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leaving: bool,
     /// The change id of a remote client's prompt, until it is on record.
     pub id: Option<(String, Delivered)>,
     /// The level the user picked, if any. `effort` is the one that runs.
@@ -32,6 +36,7 @@ pub(super) struct Confirmed {
 impl Submission {
     pub fn new(thread: &Thread, catalog: &Catalog, text: String) -> Self {
         Self {
+            leaving: false,
             id: None,
             text,
             model: thread.model(catalog),

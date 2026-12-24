@@ -134,6 +134,8 @@ impl Saved {
             shell.update(cx, |s, cx| s.remove(window, cx));
         });
         w.run_until_parked();
+        // Nobody can open it again before the engine has let go of it.
+        self.sync(shell, w);
         self.open(shell, w);
     }
 

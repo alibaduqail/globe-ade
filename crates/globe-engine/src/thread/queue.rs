@@ -51,6 +51,11 @@ impl Queue {
         self.paused
     }
 
+    /// Globe stopped as the next prompt went out, so the agent may have it.
+    pub fn may_have_gone(&self) -> bool {
+        !self.sending && self.messages.front().is_some_and(|next| next.leaving)
+    }
+
     /// The first line of the next prompt.
     pub fn preview(&self) -> Option<&str> {
         self.messages.front().map(Submission::preview)
@@ -176,6 +181,9 @@ impl Thread {
         }
         let next = next.clone();
         self.queue.sending = true;
+        if let Some(next) = self.queue.messages.front_mut() {
+            next.leaving = true;
+        }
         let sent = self.send_prompt(catalog, next);
         if !self.busy() {
             self.pause_queue();
@@ -185,7 +193,13 @@ impl Thread {
 
     pub(super) fn pause_queue(&mut self) {
         self.queue.paused = true;
-        self.queue.sending = false;
+        // The agent's writer says when it has a prompt, so this one didn't go.
+        if std::mem::take(&mut self.queue.sending)
+            && let Some(next) = self.queue.messages.front_mut()
+        {
+            next.leaving = false;
+            self.dirty = true;
+        }
     }
 
     pub(super) fn acknowledge_queued(&mut self, text: &str) -> bool {

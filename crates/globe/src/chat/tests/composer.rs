@@ -308,6 +308,33 @@ fn queue_behind_a_running_turn<'a>(
     (chat, w)
 }
 
+/// Resume would send it a second time, so the user has to know.
+#[gpui::test]
+fn a_prompt_that_was_going_out_in_a_crash_says_that_it_may_have_gone(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let tmp = tempfile::tempdir().unwrap();
+    let support = tmp.path().join("support");
+    let worker = Worker::start(support.clone());
+    let (chat, w) = queue_behind_a_running_turn(cx, tmp.path(), &worker);
+    let note = "queue-may-have-gone";
+    assert!(w.debug_bounds("queue-bar").is_some() && w.debug_bounds(note).is_none());
+    let cwd = chat.read_with(w, |c, _| c.working_directory());
+    let steps = chat.read_with(w, |c, _| c.thread.engine().hold_steps());
+    fs::write(cwd.join("release"), "").unwrap();
+    wait(&chat, w, |c| c.thread.queue().sending());
+    assert!(w.debug_bounds(note).is_none());
+    let project = chat.read_with(w, |c, _| c.thread.record().project);
+    chat.read_with(w, |c, _| c.thread.drain_saves());
+
+    // What the next Globe reads if this one dies now.
+    let left = History::new(support).load(&project).unwrap().remove(0);
+    let (again, v) = open(w, left, &worker);
+    assert!(again.read_with(v, |c, _| c.thread.queue().paused()));
+    assert!(v.debug_bounds("queue-bar").is_some() && v.debug_bounds(note).is_some());
+    steps.close();
+}
+
 #[gpui::test]
 fn a_cli_exit_during_the_worktree_check_sends_the_followup_once(cx: &mut TestAppContext) {
     cx.update(crate::initialize);

@@ -12,6 +12,7 @@ import type {
 import type { OutboxItem } from '../src/outbox.ts';
 import {
   accountTrouble,
+  canRetry,
   computerNames,
   computerStatus,
   connectionLine,
@@ -147,6 +148,10 @@ test('a screen about one computer goes by that one', () => {
   assert.equal(connectionLine(undefined, joined(), NOW).text, 'Not connected.');
   assert.equal(computerStatus(computer('A', off), joined()), 'Globe isn’t running there');
   assert.equal(computerStatus(computer('A', refused), joined()), 'Update Globe there.');
+  assert.deepEqual(
+    [{}, waiting, off, refused].map((how) => canRetry(computer('A', how), joined())),
+    [false, true, false, true],
+  );
 });
 
 const space = (id: string) => ({ id, name: id, symbol: '', colors: [], model: SETTINGS.model });

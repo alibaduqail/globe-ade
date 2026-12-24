@@ -69,6 +69,11 @@ export function computerStatus(computer: ComputerState, connect: ConnectState): 
   }[how];
 }
 
+/** Whether trying at once could help. */
+export function canRetry(computer: ComputerState, connect: ConnectState): boolean {
+  return ['waiting', 'offline', 'stopped', 'refused'].includes(standing(computer, connect));
+}
+
 /** What a screen says above threads that may be old, and what can be done. */
 export type Line = {
   text: string;

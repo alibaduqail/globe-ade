@@ -58,6 +58,8 @@ struct Conn {
 pub(super) struct Mirror {
     /// The notices this link has brought.
     got: u64,
+    /// The actions this link has been sent.
+    actions: u64,
     /// The engine run whose events the copy holds.
     run: Option<String>,
     /// The unsent text this window typed.
@@ -204,10 +206,14 @@ impl Engine {
         if differs || update.head.is_some() {
             handle.act(By::Engine, |inner| {
                 inner.mirror.run = Some(conn.run.clone());
+                // What the engine said before it read the window's latest
+                // action would undo it. A newer update is on its way.
+                let stale = update.actions < inner.mirror.actions;
+                let mine = stale.then(|| Box::new(inner.thread.record().head()));
                 if let Some(record) = update.whole {
                     inner.thread.mirror_whole(*record);
                 }
-                if let Some(head) = update.head {
+                if let Some(head) = mine.or(update.head) {
                     differs |= !inner.thread.record().same_head(&head);
                     inner.thread.mirror_head(*head);
                 }
@@ -229,7 +235,9 @@ impl Engine {
                 differs |= inner.thread.record().session.requests() != requests;
                 inner.thread.mirror_requests(requests);
             }
-            if let Some(live) = update.live {
+            if let Some(live) = update.live
+                && update.actions >= inner.mirror.actions
+            {
                 differs |= inner.thread.live() != *live;
                 inner.thread.set_live(*live);
             }
@@ -283,6 +291,7 @@ impl ThreadHandle {
         };
         let mut inner = self.lock();
         inner.mirror.got = 0;
+        inner.mirror.actions = 0;
         let other_run = inner.mirror.run.as_ref().is_some_and(|r| *r != conn.run);
         let record = inner.thread.record();
         let session = &record.session;
@@ -319,6 +328,7 @@ impl ThreadHandle {
         let thread = self.id().to_owned();
         if action.quiet() {
             let acted = self.act(By::Desk, |inner| {
+                inner.mirror.actions = inner.mirror.actions.saturating_add(1);
                 if let Action::KeepDraft(text) = &action {
                     inner.mirror.draft = Some(text.clone());
                 }
@@ -331,6 +341,10 @@ impl ThreadHandle {
                 action,
             });
             return Some(acted);
+        }
+        {
+            let mut inner = self.lock();
+            inner.mirror.actions = inner.mirror.actions.saturating_add(1);
         }
         let answer = linked.ask(&conn, |ask| Up::Do {
             thread,

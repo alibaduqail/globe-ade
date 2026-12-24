@@ -39,6 +39,8 @@ pub(super) struct Told {
     live: Live,
     /// The notices sent over this link.
     notices: u64,
+    /// The window's actions read over this link.
+    actions: u64,
     /// The window changed something, so its copy may differ.
     again: bool,
     /// The session was changed by hand.
@@ -248,6 +250,7 @@ impl ThreadHandle {
             head: record.head(),
             live: inner.thread.live(),
             notices: 0,
+            actions: 0,
             again: false,
             #[cfg(feature = "test-support")]
             whole: false,
@@ -262,6 +265,7 @@ impl ThreadHandle {
             changed: true,
             notices: Vec::new(),
             heard: Heard::More,
+            actions: 0,
         })));
         inner.link = Some(Box::new(told));
         self.carry_out(&mut inner, By::Engine);
@@ -274,13 +278,12 @@ impl ThreadHandle {
         let Some(told) = &mut inner.link else {
             return Some(Err(gone()));
         };
-        if heard.is_some_and(|heard| heard < told.notices) {
-            return None;
-        }
+        told.actions = told.actions.saturating_add(1);
         told.again = true;
-        let acted = inner.thread.perform(&self.engine.catalog(), action);
+        let wait = heard.is_some_and(|heard| heard < told.notices);
+        let acted = (!wait).then(|| inner.thread.perform(&self.engine.catalog(), action));
         self.carry_out(&mut inner, By::Desk);
-        Some(acted)
+        acted
     }
 
     /// Sends the window what is new, if it holds this thread. Runs under its
@@ -330,9 +333,11 @@ impl ThreadHandle {
             events,
             requests,
             live,
-            changed: news.changed,
+            // A copy that differs after the window's own action has to be drawn.
+            changed: news.changed || again,
             notices,
             heard: news.heard,
+            actions: told.actions,
         })));
     }
 }

@@ -128,6 +128,8 @@ pub(super) struct Update {
     pub changed: bool,
     pub notices: Vec<Noted>,
     pub heard: Heard,
+    /// How many of the window's actions on this thread the engine had read.
+    pub actions: u64,
 }
 
 /// A [`Notice`](super::Notice) on its way. A checked folder is proof of a

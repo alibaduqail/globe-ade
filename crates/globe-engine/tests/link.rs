@@ -9,7 +9,10 @@ mod common;
 
 use async_channel::Receiver;
 use common::replay;
-use globe_core::runtime::{Permissions, Update};
+use globe_core::{
+    runtime::{Permissions, Update},
+    session::Event,
+};
 use globe_engine::{
     archive::Worker,
     engine::{Engine, Feed, LinkError, Settings, Space, Status, ThreadHandle},
@@ -319,6 +322,28 @@ fn closing_a_thread_waits_for_nothing() {
     copy.drain_saves();
     assert!(host.engine.thread(copy.id()).is_none());
     assert!(owner.read(|t| t.agent().is_none() && !t.busy()));
+}
+
+#[test]
+fn news_from_before_a_change_does_not_undo_it() {
+    let host = Host::new(None);
+    let window = Window::new(&host);
+    let (copy, owner) = window.thread(&host);
+    let (other, busy) = window.thread(&host);
+    let effort = |thread: &Thread| thread.record().effort.clone();
+    // The engine stops at the busy thread, so it has not read what follows.
+    busy.read(|_| {
+        other.desk(Action::ClearError).unwrap();
+        copy.desk(Action::SetEffort("high".into())).unwrap();
+        // News from before that change, and then some that shows when the
+        // window has taken it in.
+        owner.desk(Action::Rename("Renamed".into())).unwrap();
+        owner.feed([Update::Event(Event::ProcessStarted)]);
+        until(&copy, |t| t.record().session.event_count() > 0);
+        assert_eq!(copy.read(effort).as_deref(), Some("high"));
+    });
+    same(&copy, &owner);
+    assert_eq!(copy.read(|t| t.record().title.clone()), "Renamed");
 }
 
 #[test]

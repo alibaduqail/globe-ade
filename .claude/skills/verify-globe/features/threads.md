@@ -38,7 +38,7 @@ The allow key answers only a request that has been in view for half a second, so
 
 ## Allow for session
 
-A request has **Allow for session** only when the agent offered something for it. Above the buttons the card says what it allows, in a list that scrolls and says **More below** when it is long. ⌘↩ still allows once. After the button is pressed the thread shows **Allowed until … restarts** above the composer, with the same list and **Ask again**. **Ask again** is dimmed during a reply. While a request card is open the reminder is hidden, so check the card at the smallest window, 720 by 500: the command and all three buttons must show. Settling, archiving, a change of model or effort, and quitting all forget the grant.
+A request has **Allow for session** only when the agent offered something for it. The end of the card says what it allows. While the card says **More below**, the button is dimmed and does nothing. ⌘↩ still allows once. After the button is pressed the thread shows **Allowed until … restarts** above the composer, with the same list and **Ask again**. **Ask again** is dimmed during a reply. While a request card is open the reminder is hidden, so check the card at the smallest window, 720 by 500: the request shows first, and scrolling to the end brings the list and wakes the button. Settling, archiving, a change of model or effort, and quitting all forget the grant.
 
 To check it live with Claude Code on Manual and Haiku, ask it to run `python3 -c "print(1)"`, choose **Allow for session**, and ask again: no request. A different command still asks. Press **Ask again** and repeat the first: it asks. A command such as `date > out.txt` must have no third button.
 

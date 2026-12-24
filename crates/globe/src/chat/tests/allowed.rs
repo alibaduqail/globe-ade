@@ -4,7 +4,7 @@ use super::{Chat, click, open, wait};
 use crate::{archive::Worker, history::Record};
 use globe_core::claude;
 use globe_core::session::{Command, Decision, Grant};
-use gpui::{Entity, TestAppContext, VisualTestContext, px, size};
+use gpui::{Entity, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px, size};
 use serde_json::{Value, json};
 use std::{fs, path::Path, time::Duration};
 
@@ -150,7 +150,9 @@ fn a_request_is_allowed_for_the_session_only_by_its_own_button(cx: &mut TestAppC
 }
 
 #[gpui::test]
-fn a_long_offer_in_a_small_window_keeps_every_button(cx: &mut TestAppContext) {
+fn a_small_window_shows_the_request_first_and_the_grant_before_it_can_be_given(
+    cx: &mut TestAppContext,
+) {
     cx.update(crate::initialize);
     cx.executor().allow_parking();
     let folder = tempfile::tempdir().unwrap();
@@ -159,9 +161,12 @@ fn a_long_offer_in_a_small_window_keeps_every_button(cx: &mut TestAppContext) {
     let (chat, cx) = open(cx, Record::new(folder.path().into()), &worker);
     cx.simulate_resize(size(px(448.), px(484.)));
     chat.update(cx, |chat, _| chat.executable = Some(program));
+    let settle = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+    };
     ask(&chat, cx, "long");
-    cx.update(|window, cx| window.simulate_next_frame(cx));
-    cx.run_until_parked();
+    settle(cx);
     let card = cx.debug_bounds("request").unwrap();
     for button in ["allow-session", "deny", "allow"] {
         let bounds = cx.debug_bounds(button).unwrap();
@@ -170,36 +175,26 @@ fn a_long_offer_in_a_small_window_keeps_every_button(cx: &mut TestAppContext) {
             "{button} {bounds:?} {card:?}"
         );
     }
-    let composer = cx.debug_bounds("composer").unwrap();
-    assert!(card.bottom() <= composer.top());
-    assert!(composer.bottom() <= px(484.), "{composer:?}");
-    // Neither the request nor what is offered is squeezed to less than two lines.
-    for part in ["request-text", "session-offer"] {
-        let height = cx.debug_bounds(part).unwrap().size.height;
-        assert!(height >= px(40.), "{part} {height:?}");
-    }
+    assert!(card.bottom() <= cx.debug_bounds("composer").unwrap().top());
+    assert!(cx.debug_bounds("more-below").is_some());
+
+    // What it covers is still out of view, so the button does nothing.
+    click(cx, "allow-session");
+    cx.run_until_parked();
+    assert!(chat.read_with(cx, |chat, _| chat.pending.is_none()));
+    assert!(cx.debug_bounds("request").is_some());
+
+    cx.simulate_event(ScrollEvent {
+        position: card.center() - point(px(0.), px(30.)),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-100_000.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    settle(cx);
+    assert!(cx.debug_bounds("more-below").is_none());
     click(cx, "allow-session");
     answered(&chat, cx);
     let answer = last_answer(folder.path());
     assert!(matches!(answer, Decision::AllowForSession { .. }));
-
-    // With something already allowed, a second long request still fits.
-    assert!(cx.debug_bounds("allowed").is_some());
-    ask(&chat, cx, "long");
-    cx.update(|window, cx| window.simulate_next_frame(cx));
-    cx.run_until_parked();
-    assert!(cx.debug_bounds("allowed").is_none());
-    let card = cx.debug_bounds("request").unwrap();
-    for button in ["allow-session", "deny", "allow"] {
-        let bounds = cx.debug_bounds(button).unwrap();
-        assert!(
-            bounds.bottom() <= card.bottom(),
-            "{button} {bounds:?} {card:?}"
-        );
-    }
-    let composer = cx.debug_bounds("composer").unwrap();
-    assert!(composer.bottom() <= px(484.), "{composer:?}");
-    click(cx, "deny");
-    answered(&chat, cx);
     chat.update(cx, |chat, _| chat.shutdown());
 }

@@ -237,9 +237,11 @@ impl Chat {
             }
         };
         let label = format!("{label}  {}", crate::shell::allow_keys(cx));
-        let offer =
-            (!offered.is_empty()).then(|| self.session_offer(&request.id, &offered, window, cx));
-        let session = (!offered.is_empty()).then(|| self.session_button(&request.id, cx));
+        // Under the request itself, so that a small window shows that first.
+        if !offered.is_empty() {
+            content = content.child(self.session_offer(&offered));
+        }
+        let session = (!offered.is_empty()).then(|| self.session_button(&request.id, window, cx));
         let deny = match self.replying_to(cx) {
             Some(_) => format!("{}  ↵", self.decline_name()),
             None => "Deny".into(),
@@ -250,9 +252,8 @@ impl Chat {
                 .debug_selector(|| "request".into())
                 .flex()
                 .flex_col()
-                .min_h_0()
-                // What is offered for the session needs room of its own.
-                .max_h(window.viewport_size().height * if offered.is_empty() { 0.4 } else { 0.55 })
+                .flex_shrink_0()
+                .max_h(window.viewport_size().height * 0.4)
                 .gap(px(10.))
                 .p(px(13.))
                 .rounded(px(12.))
@@ -266,7 +267,6 @@ impl Chat {
                     window,
                     cx,
                 ))
-                .children(offer)
                 .child(
                     div()
                         .flex()

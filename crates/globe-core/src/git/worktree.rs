@@ -408,7 +408,7 @@ pub fn merge(target: &Target, reviewed: &str) -> Result<(), String> {
         ],
     )
     .map_err(|e| {
-        format!("{e} Check git status in the original project. Finish or abort any pending merge.")
+        format!("{e}\nCheck git status in the original project. Finish or abort any pending merge.")
     })?;
     Ok(())
 }

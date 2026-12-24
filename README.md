@@ -87,7 +87,7 @@ Click a member to return to the group and focus that pane. Drag one member onto 
 Press **⌘K** to find a space, thread, file or action. The command bar looks for files in the focused thread.
 
 - **Terminal** opens a shell in the thread’s working folder. Return to chat or switch spaces to leave it running. **End** closes it. You can also toggle Terminal with Control and backtick.
-- **Run** saves setup, build and launch commands for the space. Each thread runs its own copy when you click **Run**. Environment overrides apply to those commands and are stored locally in plain text. Keep credentials out of these fields.
+- **Run** saves setup, build and launch commands for the space. Each thread runs its own copy when you click **Run**, and Globe keeps the commands. Environment overrides apply to those commands. Globe keeps them only when you click **Save**, and stores them locally in plain text. Keep credentials out of these fields.
 - **Files** previews text and adds an editable path to your draft. You can also type **@** and part of a filename.
 
 Click **Split** inside a tool to keep the conversation beside it. Narrow windows can scroll sideways across panes.

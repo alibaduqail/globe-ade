@@ -62,8 +62,8 @@ impl Chat {
         let line = if let Some(branch) = branch {
             line.child(name(branch))
         } else if self.thread.read(Thread::can_branch) {
-            let base = self.thread.read(Thread::default_branch);
-            line.child(name(format!("New worktree from {base}")))
+            let branch = self.thread.read(Thread::default_branch);
+            line.child(name(format!("New branch {branch}")))
                 .when(can_edit, |line| {
                     line.child(
                         button("git-setup", "Set up…")

@@ -43,11 +43,11 @@ A new thread exists only here until its first prompt goes out. The reply names t
 | `Stop` | `stop`, with the running turn of the copy |
 | `Answer` | `answer`, with the request of the copy |
 | `MarkRead` | On the copy at once, and `mark_read` |
-| `SetModel`, `SetEffort` | On the copy, for the next prompt. The computer hears of them with it |
+| `SetModel`, `SetEffort`, `SetDefault` | On the copy, for the next prompt. The computer hears of them with it |
 | `SetPermissions` | On a new thread only. The first prompt fixes them |
 | `KeepDraft`, `SaveIfDirty`, `Save` | Kept in the file of unsent text |
 | `Hold`, `ClearError`, `Report`, `FailFolder` | On the copy only |
-| `LookForRepository`, `SetDefault`, `Remember`, `SettleIfIdle` | Nothing. The answer is `Done::No` |
+| `LookForRepository`, `Remember`, `SettleIfIdle` | Nothing. The answer is `Done::No` |
 | `TogglePin`, `Rename`, `ToggleArchive`, `ToggleSettled` | Refused with `Refusal::Elsewhere` |
 | `ResumeQueue`, `TakeQueued`, `RemoveQueued`, `StartFresh` | Refused with `Refusal::Elsewhere` |
 | `OpenFolder`, `CreateWorktree` | Refused with `Refusal::Elsewhere` |
@@ -67,7 +67,7 @@ A new thread exists only here until its first prompt goes out. The reply names t
 
 1. The far engine saves the prompt with its id, then sends it. If the save fails, nothing goes out.
 2. A connection that ends before the reply leaves the result open. After the next sign-in the client asks `outcome`. It never repeats a prompt by itself.
-3. A queued prompt stays in the file until a turn has its id, or until it has left the queue there. If the computer restarted and forgot it, its text comes back as unsent.
+3. A queued prompt stays in the file until a turn has its id, or until it has left the queue there. A restart there keeps the queue, but it waits until somebody resumes it at that computer. If the computer has no record of the prompt, nobody can tell, and its text comes back.
 4. A window that closes in between reads the file at the next start and asks then.
 
 Text that comes back without a composer that has it is the thread's `draft`, and `News::returned` tells an open chat.

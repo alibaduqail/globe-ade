@@ -175,7 +175,7 @@ fn a_queued_prompt_has_run_once_it_left_the_queue() {
 }
 
 #[test]
-fn a_queue_that_was_lost_with_the_computer_comes_back() {
+fn a_queued_prompt_without_a_record_may_have_run() {
     let mut tested = Tested::connected();
     let id = new_id();
     tested.client.change(id.clone(), prompt("Go on."));
@@ -185,7 +185,7 @@ fn a_queue_that_was_lost_with_the_computer_comes_back() {
     tested.reconnect();
     let ask = tested.next_sent("outcome");
     tested.error(&ask, "outcome_unknown");
-    assert_eq!(tested.outcome(&id), Some(&Outcome::Forgotten));
+    assert_eq!(tested.outcome(&id), Some(&Outcome::Unknown));
 }
 
 #[test]

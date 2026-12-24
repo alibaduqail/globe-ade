@@ -495,10 +495,9 @@ fn without_a_connection_the_copies_stay_and_say_so() {
     assert!(!pair.computer.received().contains("Are you there?"));
 }
 
-#[test]
-fn a_restarted_computer_gives_back_what_was_queued() {
-    let mut pair = Pair::new(&replay(TEXT, &[(" second (", "go")]));
-    let (thread, _look) = pair.started("First.");
+/// A thread with one prompt that runs and one that waits.
+fn queued(pair: &Pair) -> (ThreadHandle, Look) {
+    let (thread, look) = pair.started("First.");
     until(&thread, "running", |t| text(t).contains("lets you"));
     thread.take_news();
     thread.desk(Action::Enqueue("Next.".into())).unwrap();
@@ -506,16 +505,70 @@ fn a_restarted_computer_gives_back_what_was_queued() {
         t.can_queue() && !t.queue().is_empty()
     });
     assert_eq!(sent(&thread), ["Next."]);
+    (thread, look)
+}
+
+#[test]
+fn a_queued_prompt_outlives_a_restart_of_the_computer() {
+    let mut pair = Pair::new(&replay(TEXT, &[(" second (", "go")]));
+    let (thread, _look) = queued(&pair);
+    let file = pair.here.path().join("unsent.json");
+    let kept = || fs::read_to_string(&file).unwrap();
+    assert!(kept().contains("Next."));
     pair.restart_computer();
-    let mut returned = Vec::new();
-    until(&thread, "given back", |t| {
-        t.read(|t| t.record().draft == "Next." && t.current() && !t.busy())
+    until(&thread, "paused", |t| {
+        t.queue().paused() && !t.busy() && t.read(|t| t.current())
     });
-    returned.append(&mut thread.take_news().returned);
-    assert_eq!(returned, ["Next."]);
-    assert!(thread.error().unwrap().contains("restarted"));
+    assert_eq!(thread.queue().len(), 1);
     assert_eq!(shown(&thread), shown(&pair.there()));
     assert_eq!(shown(&thread)[0].1, TurnState::Finished(Outcome::Abandoned));
+    pair.computer.release("go");
+    let there = pair.there();
+    there.desk(Action::ResumeQueue { first: 0 }).unwrap();
+    until(&thread, "finished", |t| finished(t, 2));
+    pair.window.until("known", |_| !kept().contains("Next."));
+    assert!(thread.take_news().returned.is_empty());
+    assert_eq!(thread.read(|t| t.record().draft.clone()), "");
+    assert_eq!(pair.computer.received().matches("Next.").count(), 1);
+}
+
+#[test]
+fn a_queued_prompt_that_the_computer_does_not_know_comes_back_once() {
+    let mut pair = Pair::new(&replay(TEXT, &[(" second (", "go")]));
+    let (thread, _look) = queued(&pair);
+    pair.road.close();
+    let there = pair.there();
+    there.desk(Action::RemoveQueued { first: 0 }).unwrap();
+    drop(there);
+    pair.restart_computer();
+    pair.road.open();
+    pair.window.engine.retry();
+    until(&thread, "given back", |t| {
+        t.read(|t| t.record().draft == "Next.")
+    });
+    assert_eq!(thread.take_news().returned, ["Next."]);
+    assert!(thread.error().unwrap().contains("can’t tell"));
+    // The next start asks again and doesn't add the words a second time.
+    pair.reopen();
+    pair.window.connected();
+    let thread = pair.window.only_thread();
+    until(&thread, "asked again", |t| t.error().is_some());
+    assert_eq!(thread.read(|t| t.record().draft.clone()), "Next.");
+    // The same words are still the same prompt.
+    let file = fs::read_to_string(pair.here.path().join("unsent.json")).unwrap();
+    let file: Value = serde_json::from_str(&file).unwrap();
+    let ids = file.pointer("/threads").unwrap().as_object().unwrap();
+    let id = ids.values().next().unwrap()["sent"][0]["id"].clone();
+    let _look = thread.look();
+    until(&thread, "current", |t| t.read(|t| t.current()));
+    pair.computer.release("go");
+    thread.desk(Action::Submit("Next.".into())).unwrap();
+    until(&thread, "finished", |t| finished(t, 2));
+    let there = pair.there();
+    finish(&there);
+    let delivered = there.read(|t| serde_json::to_value(&t.record().deliveries).unwrap());
+    assert_eq!(delivered[1]["id"], id);
+    assert_eq!(pair.computer.received().matches("Next.").count(), 1);
 }
 
 #[test]

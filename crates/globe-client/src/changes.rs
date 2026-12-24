@@ -18,8 +18,8 @@ pub enum Outcome {
     Done,
     /// The agent has the prompt.
     Started,
-    /// The prompt waits behind the running turn. [`Outcome::Ran`] or
-    /// [`Outcome::Forgotten`] follows once more is known.
+    /// The prompt waits behind the running turn. [`Outcome::Ran`] follows once
+    /// it has left the queue.
     Queued,
     ThreadStarted(ThreadId),
     /// The prompt has a turn, or has left the queue.
@@ -30,8 +30,6 @@ pub enum Outcome {
     NotSent,
     /// Nobody can tell. Send it again only under the same id.
     Unknown,
-    /// The computer restarted before the prompt had its turn. It did not run.
-    Forgotten,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -205,18 +203,10 @@ impl Client {
         };
         match body {
             Body::Result(Response::Outcome { body }) => self.settle(id, *body, left),
-            // No record of it.
-            Body::Error(error) if error.code == ErrorCode::OutcomeUnknown => {
-                match matches!(change.state, State::Queued { .. }) {
-                    // It was only in memory there.
-                    true => self.unknown(id, Outcome::Forgotten),
-                    false => self.unknown(id, Outcome::Unknown),
-                }
-            }
             Body::Error(error) if error.code == ErrorCode::Busy => {
                 self.settle(id, Body::Error(error), left);
             }
-            _ => self.unknown(id, Outcome::Unknown),
+            _ => self.unknown(id),
         }
     }
 
@@ -239,7 +229,7 @@ impl Client {
             Body::Error(error) if error.code != ErrorCode::OutcomeUnknown => {
                 Outcome::Refused(error)
             }
-            _ => return self.unknown(id, Outcome::Unknown),
+            _ => return self.unknown(id),
         };
         self.finish(id, outcome);
     }
@@ -267,16 +257,17 @@ impl Client {
     }
 
     /// A prompt is kept, because a turn may still show it.
-    fn unknown(&mut self, id: &MessageId, outcome: Outcome) {
+    fn unknown(&mut self, id: &MessageId) {
         let Some(change) = self.changes.get_mut(id) else {
             return;
         };
         if !change.prompt {
-            return self.finish(id, outcome);
+            return self.finish(id, Outcome::Unknown);
         }
         if change.state != State::Unknown {
             change.state = State::Unknown;
             let id = id.clone();
+            let outcome = Outcome::Unknown;
             self.tell(Told::Result { id, outcome });
         }
     }

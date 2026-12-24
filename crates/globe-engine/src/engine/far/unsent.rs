@@ -46,7 +46,7 @@ pub(super) struct Kept {
 pub(super) struct Sent {
     pub id: MessageId,
     pub text: String,
-    /// It waits in the queue there, which a restart of that computer empties.
+    /// It waits in the queue there.
     #[serde(default)]
     pub queued: bool,
 }

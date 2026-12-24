@@ -128,10 +128,13 @@ fn project(computer: &str, space: &SpaceId) -> PathBuf {
 }
 
 /// Unsent text with more of it below.
+/// The draft with `text` below it, unless it has that paragraph already.
 fn joined(draft: &str, text: &str) -> String {
+    let whole = |text: &str| format!("\n\n{}\n\n", text.trim());
     match (draft.trim(), text.trim()) {
         ("", _) => text.into(),
         (_, "") => draft.into(),
+        _ if whole(draft).contains(&whole(text)) => draft.into(),
         _ => format!("{draft}\n\n{text}"),
     }
 }
@@ -331,6 +334,8 @@ enum Awaited {
         lost: bool,
         /// The window has heard that it is there.
         told: bool,
+        /// What the thread says since nobody can tell whether it went.
+        unsure: Option<String>,
     },
     Stop(String),
     Answer {
@@ -487,6 +492,7 @@ impl Driver {
                     text: sent.text,
                     lost: true,
                     told: false,
+                    unsure: None,
                 };
                 self.awaited.insert(sent.id.clone(), awaited);
                 self.client
@@ -570,6 +576,7 @@ impl Driver {
                     text,
                     lost: false,
                     told: false,
+                    unsure: None,
                 }
             }
             Asks::Stop => Awaited::Stop(copy),
@@ -897,8 +904,25 @@ impl Driver {
         let space = spaces.iter().find(|space| space.root == record.project);
         let model = space.map(|space| space.model.clone()).unwrap_or_default();
         self.copy(&id, listed.space.clone(), Some(listed.id.clone()));
-        self.engine
-            .take_in(record, model, by, |thread| thread.listed_far(&listed));
+        // The results can come before the list.
+        let unsure = self
+            .awaited
+            .iter()
+            .find_map(|(sent, awaited)| match awaited {
+                Awaited::Prompt {
+                    copy,
+                    text,
+                    unsure: Some(why),
+                    ..
+                } if *copy == id => Some((sent, text.clone(), why.clone())),
+                _ => None,
+            });
+        self.engine.take_in(record, model, by, |thread| {
+            thread.listed_far(&listed);
+            if let Some((sent, text, why)) = unsure {
+                thread.unsure_far(sent, text, why);
+            }
+        });
         if let Some(copy) = self.copies.get_mut(&id) {
             copy.listed = Some(listed);
         }
@@ -974,9 +998,6 @@ impl Driver {
                 _ => error.message.clone(),
             }),
             Outcome::NotSent => Some(format!("{name} can’t be reached. Nothing was sent.")),
-            Outcome::Forgotten => Some(format!(
-                "{name} restarted before this message had its turn."
-            )),
             Outcome::Unknown => Some(format!(
                 "Globe can’t tell whether {name} got this. Look at the thread before you send it again."
             )),
@@ -988,6 +1009,7 @@ impl Driver {
                 text,
                 lost,
                 told,
+                ..
             }) => self.prompt_result(id, (copy, text, lost, told), outcome, why),
             // Whatever it was, the thread shows what it does now.
             Some(Awaited::Stop(copy)) => {
@@ -1028,15 +1050,16 @@ impl Driver {
         if let Some(there) = started {
             copy = self.become_copy(copy, there, &text);
         }
-        let awaited = |lost, told| Awaited::Prompt {
+        let awaited = |lost, told, unsure| Awaited::Prompt {
             copy: copy.clone(),
             text: text.clone(),
             lost,
             told,
+            unsure,
         };
         match (&outcome, why) {
             (Outcome::Queued, _) => {
-                self.awaited.insert(id.clone(), awaited(true, true));
+                self.awaited.insert(id.clone(), awaited(true, true, None));
                 for kept in self.unsent.threads.values_mut() {
                     for sent in kept.sent.iter_mut().filter(|sent| sent.id == *id) {
                         sent.queued = true;
@@ -1044,7 +1067,9 @@ impl Driver {
                 }
             }
             (Outcome::Unknown, Some(why)) => {
-                self.awaited.insert(id.clone(), awaited(false, told));
+                // One that was queued is unsent text again from here on.
+                let unsure = awaited(false, told && !lost, Some(why.clone()));
+                self.awaited.insert(id.clone(), unsure);
                 let words = text.clone();
                 self.act(&copy, |thread| thread.unsure_far(id, words, why));
             }
@@ -1056,7 +1081,7 @@ impl Driver {
         }
         let there = !matches!(
             outcome,
-            Outcome::Unknown | Outcome::Refused(_) | Outcome::NotSent | Outcome::Forgotten
+            Outcome::Unknown | Outcome::Refused(_) | Outcome::NotSent
         );
         if there {
             self.act_with(&copy, |thread, news| {
@@ -1087,8 +1112,11 @@ impl Driver {
         if let Some(handle) = self.engine.thread(copy) {
             handle.act(By::Engine, |inner| {
                 let draft = &mut inner.thread.edit_far().draft;
-                *draft = joined(draft, text);
-                inner.news.returned.push(text.into());
+                let whole = joined(draft, text);
+                if *draft != whole {
+                    *draft = whole;
+                    inner.news.returned.push(text.into());
+                }
             });
             self.note(copy);
         } else if let Some(kept) = self.unsent.threads.get_mut(copy) {

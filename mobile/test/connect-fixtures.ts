@@ -7,6 +7,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { ed25519 } from '@noble/curves/ed25519.js';
+import { sha512 } from '@noble/hashes/sha2.js';
 import { decode, encode, hash, join, type Random } from '../src/connect/bytes.ts';
 import { codeOf, commitOf, showCode } from '../src/connect/join.ts';
 import {
@@ -99,6 +100,35 @@ function malleable(sig: string): string {
   s += order;
   for (let at = 32; at < 64; at++, s >>= 8n) bytes[at] = Number(s & 255n);
   return encode(bytes);
+}
+
+/**
+ * A signature with a point of order 8 in the key or in its first half. Some
+ * libraries take it and some don't. `at` moves until the strictest check that
+ * leaves the group open takes it too, so that only a check of the group refuses.
+ */
+function outsideGroup(part: 'key' | 'signature', body: (by: string, at: number) => string, by: Member) {
+  const { Point, utils } = ed25519;
+  const order = Point.Fn.ORDER;
+  const odd = Point.fromHex('c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a');
+  const number = (bytes: Uint8Array) => bytes.reduceRight((sum, byte) => sum * 256n + BigInt(byte), 0n);
+  const { scalar, point } = utils.getExtendedPublicKey(by.keys.signSecret);
+  const key = (part === 'key' ? point.add(odd) : point).toBytes();
+  const once = number(hash(part, by.keys.signSecret)) % order;
+  const plain = Point.BASE.multiply(once);
+  const first = (part === 'signature' ? plain.add(odd) : plain).toBytes();
+  for (let at = AT; ; at++) {
+    const text = body(encode(key), at);
+    const challenge = number(sha512(join(first, key, 'globe-connect list v1\n', text))) % order;
+    if (part === 'key' && challenge % 8n !== 0n) continue;
+    let s = (once + challenge * scalar) % order;
+    const last = new Uint8Array(32).map(() => {
+      const byte = Number(s & 255n);
+      s >>= 8n;
+      return byte;
+    });
+    return { body: text, sig: encode(join(first, last)) };
+  }
 }
 
 type Bad = { name: string; problem: Problem; entries: unknown[] };
@@ -194,6 +224,17 @@ function lists() {
   spoil('removes a stranger', 'remove_not_listed', { add: undefined, remove: stranger.device.id });
   spoil('signed by another key than `by`', 'bad_signature', {}, computer);
   last('a signature with s not reduced', 'bad_signature', { ...sound, sig: malleable(sound.sig) });
+  last(
+    'a signature outside the group',
+    'bad_signature',
+    outsideGroup('signature', (by, at) => JSON.stringify({ ...fields, by, at }), phone),
+  );
+  const crooked = outsideGroup(
+    'key',
+    (by, at) => JSON.stringify({ ...fields, n: 0, prev: null, at, by, add: { ...phone.device, id: by } }),
+    phone,
+  );
+  bad.push({ name: 'a key outside the group', problem: 'bad_key', entries: [crooked] });
 
   const left = base().remove(computer, phone);
   bad.push({

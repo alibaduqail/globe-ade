@@ -21,6 +21,7 @@
   },
   "devDependencies": {
     "@cloudflare/workers-types": "5.20261217.1",
+    "@noble/ciphers": "2.5.0",
     "@types/node": "~24.12.0",
     "@types/ws": "^8.18.2",
     "miniflare": "5.20261217.1",

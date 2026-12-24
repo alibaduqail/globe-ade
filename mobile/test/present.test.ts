@@ -330,6 +330,14 @@ test('a thread never hides or renames what a reply runs on', () => {
     }).map((note) => [note.text, note.bypass]);
 
   assert.deepEqual(permissionNotes(null), []);
+  assert.deepEqual(
+    permissionNotes({ settings: { ...SETTINGS, permissions: 'manual' }, allowed_for_session: true }),
+    // Manual is named too, so that the exception has something to be one to.
+    [
+      { text: 'Manual', bypass: false },
+      { text: 'Some steps run without asking', bypass: false },
+    ],
+  );
   assert.deepEqual(notes('manual'), []);
   assert.deepEqual(notes('auto'), [['Auto', false]]);
   assert.deepEqual(notes('bypass'), [['Bypass permissions', true]]);

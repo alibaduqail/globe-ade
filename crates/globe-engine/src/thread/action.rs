@@ -49,6 +49,13 @@ pub enum Action {
     StartFresh(usize),
     /// A client never does this: it changes a thread that has started.
     ChangePermissionsAtTheComputer(Permissions),
+    /// A client never does this: its allow is for one request only. Allows the
+    /// request and what it offers, until the agent's process ends.
+    AllowForSessionAtTheComputer {
+        request: RequestId,
+    },
+    /// Ends the idle agent, so that nothing allowed for its session is left.
+    AskAgain,
     OpenFolder,
     CreateWorktree {
         branch: String,
@@ -118,6 +125,10 @@ impl Thread {
                     .change_permissions_at_the_computer(permissions)
                     .map(done);
             }
+            Action::AllowForSessionAtTheComputer { request } => {
+                return self.allow_for_session_at_the_computer(&request).map(done);
+            }
+            Action::AskAgain => return self.ask_again().map(done),
             Action::OpenFolder => return self.open_folder().map(done),
             Action::CreateWorktree { branch, base } => {
                 return self.create_worktree(branch, base).map(done);

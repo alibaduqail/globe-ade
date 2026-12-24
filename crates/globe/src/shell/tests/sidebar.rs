@@ -55,6 +55,7 @@ fn question() -> Event {
             tool: "Bash".into(),
             input: serde_json::json!({}),
             description: None,
+            grants: Vec::new(),
         },
     }
 }

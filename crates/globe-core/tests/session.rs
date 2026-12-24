@@ -59,6 +59,7 @@ fn finishing_a_turn_closes_requests_even_without_a_withdrawal() {
             tool: "Write".into(),
             input: serde_json::json!({}),
             description: None,
+            grants: Vec::new(),
         },
     });
     assert_eq!(session.status(), Status::WaitingOnUser);

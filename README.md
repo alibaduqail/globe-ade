@@ -108,7 +108,7 @@ For GitHub.com projects, install and sign in to the GitHub CLI. Use **Changes** 
 
 **Phone access** lets a phone read your threads, send prompts and answer the agent on this computer. It is off until you turn it on. It works while Globe is open and the computer is awake.
 
-A paired phone can approve commands, and it can start threads on **Bypass permissions**, which never ask. It can’t change the permissions of a thread that has started. When you change them on the computer during a reply, the phone names both what the reply runs with and what comes next. Pair only phones that you control.
+A paired phone can approve commands, and it can start threads on **Bypass permissions**, which never ask. It can’t change the permissions of a thread that has started, and its **Allow** is always for one request. While something is allowed for the session, the phone says that some steps run without asking. When you change them on the computer during a reply, the phone names both what the reply runs with and what comes next. Pair only phones that you control.
 
 You need:
 
@@ -140,6 +140,8 @@ Check which folder the agent will work in.
 - **Without Git**, agents edit files directly in the folder you opened. All chats for that project share those files.
 
 Agents can take some actions without asking, and on **Bypass permissions** they never ask first. When an agent asks for permission, the request shows the command, or the file and the lines it changes, and every other setting of the call. Choose **Allow once** or **Deny**, or press **⌘↩** to allow. The key answers the request on screen in the focused thread, once every part of a question has a choice. A request that has only just appeared doesn’t take it, and while it says **More below** the key scrolls instead. It also does nothing while you type in a field other than the composer. Clicking **Stop** or pressing **⌘.** interrupts the agent. It doesn't undo earlier edits.
+
+Some requests also have **Allow for session**, and the card says what that button allows: a command or a pattern of commands, a folder to read, all edits and file commands such as `rm` in the thread’s folder, later changes and deletions of named files, or a network host. It comes from what Claude Code or Codex offers for that request. No key presses it. The grant lasts as long as the agent’s process. It is gone after you settle or archive the thread, change its permissions, or quit Globe, and then the agent asks again. A new model or effort ends it with your next message, and a change of permissions during a reply ends it when the reply does. Globe saves none of it, and nothing is added to the project. While something is allowed, the thread lists it above the composer, where **Ask again** ends the idle agent. Many requests have no third button. Claude Code asks every time about a command that writes a file with `>`, and Codex offers it for file changes and network hosts but not for ordinary commands.
 
 Globe saves your chats on your computer without encrypting them. Each provider can send your messages and relevant project content to its online service.
 

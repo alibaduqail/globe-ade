@@ -10,11 +10,11 @@ use std::fmt;
 use std::io::{self, BufRead, Read, Write};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::session::{
-    Ask, BlockContent, BlockId, BlockKind, Choice, Command, Decision, Event, Outcome, Question,
-    RequestId, Session, SessionId, ToolCallId,
+    Ask, BlockContent, BlockId, BlockKind, Choice, Command, Decision, Event, Grant, Outcome,
+    Question, RequestId, Session, SessionId, ToolCallId,
 };
 
 /// One stdout line, parsed. A line of a type this module does not know still
@@ -170,12 +170,18 @@ impl Decoder {
                         input,
                         tool_use_id,
                         description,
+                        permission_suggestions,
+                        blocked_path,
                     },
-            } => vec![Event::RequestOpened {
-                request: RequestId::new(request_id),
-                call: ToolCallId::new(tool_use_id),
-                ask: ask(tool_name, input, description),
-            }],
+            } => {
+                let stopped_at_path = blocked_path.is_some();
+                let grants = offered(&tool_name, &permission_suggestions, stopped_at_path);
+                vec![Event::RequestOpened {
+                    request: RequestId::new(request_id),
+                    call: ToolCallId::new(tool_use_id),
+                    ask: ask(tool_name, input, description, grants),
+                }]
+            }
             Wire::ControlCancelRequest { request_id } => vec![Event::RequestWithdrawn {
                 request: RequestId::new(request_id),
             }],
@@ -279,7 +285,101 @@ const INTERRUPTION_NOTES: [&str; 2] = [
     "[Request interrupted by user for tool use]",
 ];
 
-fn ask(tool: String, input: Value, description: Option<String>) -> Ask {
+/// What the CLI's `permission_suggestions` would grant. A suggestion with a
+/// kind, value or field not listed here is left out whole, so nothing is sent
+/// back that the user wasn't shown.
+fn suggested(suggestion: &Value) -> Option<Vec<Grant>> {
+    let fields = suggestion.as_object()?;
+    let only = |known: &[&str]| {
+        let mut others = fields
+            .keys()
+            .filter(|k| *k != "type" && *k != "destination");
+        others.all(|k| known.contains(&k.as_str()))
+    };
+    let text = |value: &Value| value.as_str().filter(|t| !t.is_empty()).map(str::to_owned);
+    let grants: Vec<Grant> = match fields.get("type")?.as_str()? {
+        "addRules" if only(&["rules", "behavior"]) && suggestion["behavior"] == "allow" => {
+            let rules = suggestion["rules"].as_array()?.iter().map(|rule| {
+                let fields = rule.as_object()?;
+                let known = fields.keys().all(|k| k == "toolName" || k == "ruleContent");
+                let tool = text(&rule["toolName"]).filter(|_| known)?;
+                let rule = match fields.get("ruleContent") {
+                    Some(content) => Some(text(content)?),
+                    None => None,
+                };
+                Some(Grant::Tool { tool, rule })
+            });
+            rules.collect::<Option<_>>()?
+        }
+        "addDirectories" if only(&["directories"]) => {
+            let folders = suggestion["directories"].as_array()?.iter();
+            let folders = folders.map(|folder| Some(Grant::Folder(text(folder)?)));
+            folders.collect::<Option<_>>()?
+        }
+        "setMode" if only(&["mode"]) && suggestion["mode"] == "acceptEdits" => vec![Grant::Edits],
+        _ => return None,
+    };
+    Some(grants)
+}
+
+/// What to offer for a request. A `Bash` command is stopped at a path when it
+/// writes or reads outside what the session may. A rule for the command allows
+/// the command and not the path, so without something that covers the path the
+/// same command would be asked again.
+fn offered(tool: &str, suggestions: &[Value], stopped_at_path: bool) -> Vec<Grant> {
+    let grants: Vec<Grant> = suggestions.iter().filter_map(suggested).flatten().collect();
+    let covers_path = grants.iter().any(|grant| match grant {
+        Grant::Edits => true,
+        Grant::Tool { tool, .. } => ["Read", "Edit", "Write"].contains(&tool.as_str()),
+        _ => false,
+    });
+    if tool == "Bash" && stopped_at_path && !covers_path {
+        return Vec::new();
+    }
+    grants
+}
+
+/// The grants as the CLI's permission updates, for this session and no longer.
+fn permission_updates(grants: &[Grant]) -> Vec<Value> {
+    let mut updates = Vec::<Value>::new();
+    for grant in grants {
+        let (kind, list, item) = match grant {
+            Grant::Tool { tool, rule } => {
+                let mut item = json!({ "toolName": tool });
+                if let Some(rule) = rule {
+                    item["ruleContent"] = json!(rule);
+                }
+                ("addRules", "rules", item)
+            }
+            Grant::Folder(folder) => ("addDirectories", "directories", json!(folder)),
+            Grant::Edits => {
+                updates.push(json!({
+                    "type": "setMode", "mode": "acceptEdits", "destination": "session"
+                }));
+                continue;
+            }
+            // Codex's own, which Claude Code never offers.
+            Grant::Files(_) | Grant::Command { .. } | Grant::Host { .. } => continue,
+        };
+        match updates.last_mut() {
+            Some(update) if update["type"] == kind => {
+                let items = update[list].as_array_mut().expect("written below");
+                items.push(item);
+            }
+            _ => {
+                let mut update = json!({ "type": kind, "destination": "session" });
+                update[list] = json!([item]);
+                if kind == "addRules" {
+                    update["behavior"] = json!("allow");
+                }
+                updates.push(update);
+            }
+        }
+    }
+    updates
+}
+
+fn ask(tool: String, input: Value, description: Option<String>, grants: Vec<Grant>) -> Ask {
     if tool == "AskUserQuestion"
         && let Ok(parsed) = QuestionsInput::deserialize(&input)
     {
@@ -292,6 +392,7 @@ fn ask(tool: String, input: Value, description: Option<String>) -> Ask {
         tool,
         input,
         description,
+        grants,
     }
 }
 
@@ -312,6 +413,11 @@ pub fn encode(command: &Command, interrupt_id: &str) -> String {
                 response: match decision {
                     Decision::Allow { input } => Behavior::Allow {
                         updated_input: input.clone(),
+                        updated_permissions: None,
+                    },
+                    Decision::AllowForSession { input, grants } => Behavior::Allow {
+                        updated_input: input.clone(),
+                        updated_permissions: Some(permission_updates(grants)),
                     },
                     Decision::Deny { message } => Behavior::Deny {
                         message: message.clone(),
@@ -366,9 +472,21 @@ pub fn parse_host_line(line: &str) -> Option<HostLine> {
             Command::Answer {
                 request: RequestId::new(request_id),
                 decision: match response {
-                    Behavior::Allow { updated_input } => Decision::Allow {
-                        input: updated_input,
-                    },
+                    Behavior::Allow {
+                        updated_input: input,
+                        updated_permissions: None,
+                    } => Decision::Allow { input },
+                    Behavior::Allow {
+                        updated_input: input,
+                        updated_permissions: Some(updates),
+                    } => {
+                        if updates.iter().any(|u| u["destination"] != "session") {
+                            return None;
+                        }
+                        let grants = updates.iter().map(suggested).collect::<Option<Vec<_>>>()?;
+                        let grants = grants.concat();
+                        Decision::AllowForSession { input, grants }
+                    }
                     Behavior::Deny { message } => Decision::Deny { message },
                 },
             },
@@ -732,6 +850,10 @@ enum ControlRequest {
         input: Value,
         tool_use_id: String,
         description: Option<String>,
+        #[serde(default)]
+        permission_suggestions: Vec<Value>,
+        /// Present when a path, not only the tool, is what needs approval.
+        blocked_path: Option<String>,
     },
 }
 
@@ -839,6 +961,8 @@ enum Behavior {
     Allow {
         #[serde(rename = "updatedInput")]
         updated_input: Value,
+        #[serde(rename = "updatedPermissions", skip_serializing_if = "Option::is_none")]
+        updated_permissions: Option<Vec<Value>>,
     },
     Deny {
         message: String,

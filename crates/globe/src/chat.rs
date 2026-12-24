@@ -17,6 +17,7 @@ use gpui_component::{
 };
 use std::time::{Duration, Instant};
 
+mod allowed;
 mod answer_keys;
 mod checkout;
 mod composer;
@@ -373,7 +374,7 @@ impl Chat {
             && !self.thread.archived()
             && let Some(request) = self.replying_to(cx)
         {
-            return self.answer(&request, false, window, cx);
+            return self.answer(&request, requests::Verdict::Deny, window, cx);
         }
         let sent = self.send_draft(window, cx, Action::Submit);
         // Some refusals leave words for the user, which have to be drawn.

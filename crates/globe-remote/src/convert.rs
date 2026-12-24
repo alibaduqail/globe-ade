@@ -311,6 +311,8 @@ fn request(
             tool,
             input,
             description,
+            // A phone can't give one, so it isn't offered any.
+            grants: _,
         } => protocol::Ask::Permission {
             tool: tool.clone(),
             input: input.clone(),
@@ -380,6 +382,7 @@ pub(crate) fn status(status: &engine::Status) -> Option<protocol::Status> {
             permissions: permissions(status.permissions),
         },
         running_permissions: status.running_permissions.map(permissions),
+        allowed_for_session: status.allowed_for_session,
         unread: status.unread,
     })
 }

@@ -124,6 +124,50 @@ fn a_permission_shows_its_exact_input_and_only_the_first_answer_counts() {
     assert!(computer.received().contains(r#""behavior":"allow""#));
 }
 
+/// A CLI that asks to run the tests and offers to stop asking about them.
+fn offering() -> String {
+    let init =
+        json!({"type": "system", "subtype": "init", "session_id": "s", "model": "m", "cwd": "/"});
+    let asks = json!({"type": "control_request", "request_id": "request-1", "request": {
+        "subtype": "can_use_tool", "tool_name": "Bash", "tool_use_id": "call",
+        "input": {"command": "cargo test"},
+        "permission_suggestions": [{"type": "addRules", "behavior": "allow",
+            "destination": "localSettings",
+            "rules": [{"toolName": "Bash", "ruleContent": "cargo test"}]}]}});
+    let result = json!({"type": "result", "subtype": "success", "is_error": false});
+    format!(
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> received
+  case "$line" in
+    *'"type":"user"'*) printf '%s\n' '{init}' '{asks}' ;;
+    *control_response*) printf '%s\n' '{result}' ;;
+  esac
+done
+"#
+    )
+}
+
+/// Only the computer can allow something for a session.
+#[test]
+fn a_phones_allow_is_for_one_request_even_when_more_is_on_offer() {
+    let computer = Computer::new(&offering());
+    let (mut phone, thread, mut watched) = watching(&computer);
+    phone.result("send_prompt", prompt(&thread, "Run the tests"));
+    let request = watched.request(&mut phone);
+    assert!(request.get("grants").is_none(), "{request}");
+    let more = answer(&thread, &request, json!({"kind": "allow_for_session"}));
+    assert_eq!(phone.refused("answer", more), "invalid_message");
+    // Whatever else an allow carries is ignored.
+    let allow = json!({"kind": "allow", "for_session": true, "destination": "session"});
+    phone.result("answer", answer(&thread, &request, allow));
+    watched.until(&mut phone, |w| w.finished(1));
+    let received = computer.received();
+    assert!(received.contains(r#""behavior":"allow""#), "{received}");
+    assert!(!received.contains("updatedPermissions"), "{received}");
+    assert!(watched.status.get("allowed_for_session").is_none());
+}
+
 #[test]
 fn a_denial_carries_its_words_to_claude() {
     let computer = Computer::new(&replay(DENY, &[]));

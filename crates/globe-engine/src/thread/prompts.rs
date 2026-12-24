@@ -133,6 +133,8 @@ impl Thread {
                 model,
                 settings,
                 runtime: Some(runtime),
+                allowed: Vec::new(),
+                forget: false,
                 updates,
             });
         }

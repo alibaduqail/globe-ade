@@ -177,6 +177,7 @@ const status = object({
   requests: list(request),
   settings,
   running_permissions: optional(oneOf('manual', 'auto', 'bypass')),
+  allowed_for_session: optional(boolean),
   unread: boolean,
 });
 

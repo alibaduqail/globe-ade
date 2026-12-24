@@ -1,7 +1,7 @@
 //! Allowing a request and stopping a reply from the keyboard. The shell hears
 //! the keys and asks the focused chat.
 
-use super::Chat;
+use super::{Chat, requests::Verdict};
 use globe_core::session::RequestId;
 use gpui::{prelude::*, *};
 use std::{
@@ -128,7 +128,7 @@ impl Chat {
             return;
         }
         let request = card.request.clone();
-        self.answer(&request, true, window, cx);
+        self.answer(&request, Verdict::Once, window, cx);
     }
 
     /// Does what the round button does while it shows Stop. Returns whether

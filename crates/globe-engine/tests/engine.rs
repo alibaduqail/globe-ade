@@ -756,6 +756,233 @@ fn after_the_desktop_switches_a_thread_a_client_gets_only_the_new_mode() {
     }
 }
 
+/// A CLI that asks to run a command for each prompt and offers a rule with it,
+/// except for a prompt that says `plain`. It finishes a reply once `release` is
+/// there, and exits after one that says `leave`.
+fn offering() -> String {
+    let asks = |suggestions: serde_json::Value| {
+        serde_json::json!({"type":"control_request","request_id":"REQUEST","request":{
+            "subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"call",
+            "input":{"command":"git commit -m one"},
+            "permission_suggestions":suggestions}})
+    };
+    let offered = asks(serde_json::json!([{"type":"addRules","behavior":"allow",
+        "destination":"localSettings","rules":[{"toolName":"Bash","ruleContent":"git commit *"}]}]));
+    let plain = asks(serde_json::json!([]));
+    let init = serde_json::json!({"type":"system","subtype":"init","session_id":"s","model":"m","cwd":"/"});
+    let result = serde_json::json!({"type":"result","subtype":"success","is_error":false,
+        "session_id":"s","result":"ok","result_index":0});
+    format!(
+        r#"#!/bin/sh
+echo launch >> launches
+n=0
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> received
+  n=$((n+1))
+  case "$line" in
+    *control_response*) while ! test -f release; do sleep 0.01; done; printf '%s\n' '{result}' ;;
+    *leave*) printf '%s\n' '{init}' '{result}'; exit 0 ;;
+    *plain*) printf '%s\n' '{init}'; printf '%s\n' '{plain}' | sed "s/REQUEST/$$-$n/" ;;
+    *) printf '%s\n' '{init}'; printf '%s\n' '{offered}' | sed "s/REQUEST/$$-$n/" ;;
+  esac
+done
+"#
+    )
+}
+
+fn launches(host: &Host) -> usize {
+    let launches = fs::read_to_string(host.project().join("launches"));
+    launches.map_or(0, |launches| launches.lines().count())
+}
+
+fn holds_a_grant(thread: &ThreadHandle) -> bool {
+    thread.read(|t| !t.allowed().is_empty())
+}
+
+/// The person at the computer allows the open request for the session.
+fn grant(thread: &ThreadHandle, client: &mut Client) {
+    let request = request(client);
+    let allow = Action::AllowForSessionAtTheComputer { request };
+    thread.desk(allow).unwrap();
+    client.until(|c| c.status.allowed_for_session);
+    assert!(holds_a_grant(thread));
+}
+
+/// A thread whose agent holds a grant and has no reply to finish.
+fn granted(host: &Host) -> (ThreadHandle, Client) {
+    host.release("release");
+    let (thread, mut client) = started_under(host, Permissions::Manual);
+    grant(&thread, &mut client);
+    client.until(answered(1));
+    assert!(holds_a_grant(&thread));
+    (thread, client)
+}
+
+fn submit(thread: &ThreadHandle, text: &str) {
+    thread.desk(Action::Submit(text.into())).unwrap();
+}
+
+#[test]
+fn a_clients_allow_is_for_one_request_even_when_a_grant_is_offered() {
+    let host = Host::new(&offering());
+    host.release("release");
+    let (thread, mut client) = started_under(&host, Permissions::Manual);
+    let id = request(&mut client);
+    let engine = &host.engine;
+    let pending = engine.answer("yes", thread.id(), &id, Answer::Allow);
+    assert_eq!(verdict(pending), Ok(Accepted::Done));
+    client.until(answered(1));
+    let received = fs::read_to_string(host.project().join("received")).unwrap();
+    let sent = received.lines().last().unwrap();
+    assert!(sent.contains(r#""behavior":"allow""#), "{sent}");
+    assert!(!sent.contains("updatedPermissions"), "{sent}");
+    assert!(!holds_a_grant(&thread));
+    assert!(!client.status.allowed_for_session);
+    // The same request again is asked again, of the same process.
+    submit(&thread, "Once more");
+    client.until(|c| c.status.request.is_some());
+    assert_eq!(launches(&host), 1);
+
+    // With nothing offered there is nothing to grant, and the request stays.
+    let allow = Action::Answer {
+        request: request(&mut client),
+        reply: Reply::Allow {
+            choices: Vec::new(),
+        },
+    };
+    thread.desk(allow).unwrap();
+    client.until(answered(2));
+    submit(&thread, "plain");
+    client.until(|c| c.status.request.is_some());
+    let id = request(&mut client);
+    let allow = Action::AllowForSessionAtTheComputer {
+        request: id.clone(),
+    };
+    assert_eq!(thread.desk(allow), Err(Refusal::NotOpen));
+    assert_eq!(thread.read(|t| t.request_id()), Some(id));
+    assert!(!holds_a_grant(&thread));
+}
+
+#[test]
+fn a_grant_ends_with_the_agents_process() {
+    type End = fn(&Host, &ThreadHandle);
+    let ends: [(&str, End); 7] = [
+        ("ask again", |_, thread| {
+            thread.desk(Action::AskAgain).unwrap();
+        }),
+        ("settle", |_, thread| {
+            thread.desk(Action::ToggleSettled).unwrap();
+        }),
+        ("archive", |_, thread| {
+            thread.desk(Action::ToggleArchive).unwrap();
+            assert!(!holds_a_grant(thread));
+            thread.desk(Action::ToggleArchive).unwrap();
+        }),
+        ("start fresh", |_, thread| {
+            thread.desk(Action::StartFresh(0)).unwrap();
+        }),
+        ("permissions", |_, thread| {
+            let auto = Action::ChangePermissionsAtTheComputer(Permissions::Auto);
+            thread.desk(auto).unwrap();
+        }),
+        // These two end it with the next prompt, or after it.
+        ("another model", |_, thread| {
+            let model = Model {
+                id: Some("haiku".into()),
+                ..Model::default()
+            };
+            thread.desk(Action::SetModel(model)).unwrap();
+            // The agent that has it still runs.
+            assert!(holds_a_grant(thread));
+            submit(thread, "again");
+        }),
+        ("exit", |_, thread| {
+            submit(thread, "leave");
+        }),
+    ];
+    for (name, end) in ends {
+        let host = Host::new(&offering());
+        let (thread, mut client) = granted(&host);
+        end(&host, &thread);
+        // With a deadline, so that a grant that stays fails here and by name.
+        let asked = Instant::now();
+        while holds_a_grant(&thread) {
+            assert!(asked.elapsed() < Duration::from_secs(30), "{name}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        client.until(|c| !c.status.allowed_for_session);
+        if matches!(name, "another model" | "exit") {
+            continue;
+        }
+        submit(&thread, "again");
+        client.until(|c| c.status.request.is_some());
+        assert_eq!(launches(&host), 2, "{name}");
+        assert!(!holds_a_grant(&thread), "{name}");
+    }
+}
+
+#[test]
+fn quitting_leaves_no_grant() {
+    let host = Host::new(&offering());
+    let (thread, _client) = granted(&host);
+    host.engine.shutdown();
+    assert!(!holds_a_grant(&thread));
+    let saved = files(&host.dir.path().join("support"));
+    // The thread is among them, with its prompt.
+    assert!(
+        saved.iter().any(|text| text.contains(r#""Go""#)),
+        "{saved:?}"
+    );
+    assert!(!saved.iter().any(|text| text.contains("git commit *")));
+}
+
+/// The text of every file under `folder`.
+fn files(folder: &Path) -> Vec<String> {
+    fs::read_dir(folder)
+        .unwrap()
+        .flat_map(|entry| {
+            let path = entry.unwrap().path();
+            match path.is_dir() {
+                true => files(&path),
+                false => vec![String::from_utf8_lossy(&fs::read(path).unwrap()).into_owned()],
+            }
+        })
+        .collect()
+}
+
+/// The reply that runs keeps what it was given, and the next one does not.
+#[test]
+fn a_change_of_permissions_during_a_reply_forgets_grants_even_when_changed_back() {
+    for changes_first in [false, true] {
+        for back in [false, true] {
+            let host = Host::new(&offering());
+            let (thread, mut client) = started_under(&host, Permissions::Manual);
+            client.until(|c| c.status.request.is_some());
+            let change = |mode| {
+                let action = Action::ChangePermissionsAtTheComputer(mode);
+                thread.desk(action).unwrap();
+            };
+            if changes_first {
+                change(Permissions::Auto);
+            }
+            grant(&thread, &mut client);
+            if !changes_first {
+                change(Permissions::Auto);
+            }
+            if back {
+                change(Permissions::Manual);
+            }
+            assert!(holds_a_grant(&thread));
+            host.release("release");
+            client.until(answered(1));
+            // Changed once before the grant and never since, the grant is newer
+            // than the change, and ends because the mode is not the thread's.
+            let held = holds_a_grant(&thread) || client.status.allowed_for_session;
+            assert!(!held, "changes first {changes_first}, back {back}");
+        }
+    }
+}
+
 fn git(path: &Path, args: &[&str]) {
     let status = Command::new("/usr/bin/git")
         .current_dir(path)

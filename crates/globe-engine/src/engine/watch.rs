@@ -74,6 +74,9 @@ pub struct Status {
     pub permissions: Permissions,
     /// The running reply's, when they differ from `permissions`.
     pub running_permissions: Option<Permissions>,
+    /// The running agent holds something the person at the computer allowed for
+    /// the session.
+    pub allowed_for_session: bool,
     pub unread: bool,
 }
 
@@ -99,6 +102,7 @@ impl Status {
             effort: thread.level(catalog),
             permissions: record.permissions,
             running_permissions: thread.still_running_on(),
+            allowed_for_session: !thread.allowed().is_empty(),
             unread: summary.unread,
         }
     }

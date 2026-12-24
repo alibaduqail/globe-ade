@@ -12,7 +12,7 @@ use std::path::{Component, Path};
 
 use serde_json::Value;
 
-use crate::{claude, runtime::codex};
+use crate::{claude, runtime::codex, session::Grant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
@@ -140,6 +140,60 @@ fn line(text: &str) -> String {
         shown.push("…");
     }
     shown.join(" ")
+}
+
+/// What a grant covers, in words: what may be done, then the command, path or
+/// host it may be done to. It must not read as narrower than it is.
+pub fn grant(grant: &Grant) -> (String, Option<String>) {
+    let whole = |text: &str| Some(visible(text).into_owned());
+    // A name or a path stays on one line, so it can't pass for two.
+    let name = |text: &str| visible(text).replace('\n', "\\n");
+    match grant {
+        Grant::Tool { tool, rule } => {
+            let rule = rule.as_deref();
+            // Claude Code reads `*` as any text, and `//` as the root folder.
+            let path = rule.map(|r| {
+                r.strip_prefix('/')
+                    .filter(|p| p.starts_with('/'))
+                    .unwrap_or(r)
+            });
+            match (tool.as_str(), rule) {
+                ("Bash", None) => ("Run any command".into(), None),
+                ("Bash", Some(r)) if r.contains('*') || r.ends_with(":*") => {
+                    ("Run commands matching".into(), whole(r))
+                }
+                ("Bash", Some(r)) => ("Run".into(), whole(r)),
+                ("Read", None) => ("Read any file".into(), None),
+                ("Read", Some(_)) => ("Read files matching".into(), path.and_then(whole)),
+                ("Edit" | "Write", None) => ("Change any file".into(), None),
+                ("Edit" | "Write", Some(_)) => {
+                    ("Change files matching".into(), path.and_then(whole))
+                }
+                (tool, None) => (format!("Use {} with any input", name(tool)), None),
+                (tool, Some(r)) => (format!("Use {} for", name(tool)), whole(r)),
+            }
+        }
+        Grant::Folder(folder) => ("Read files in".into(), Some(name(folder))),
+        // The commands are the ones Claude Code's permission modes page lists.
+        Grant::Edits => (
+            "Edit files, and run mkdir, touch, rm, rmdir, mv, cp and sed, in this thread’s \
+             folder and any folder listed here"
+                .into(),
+            None,
+        ),
+        Grant::Files(files) => {
+            let files: Vec<String> = files.iter().map(|file| name(file)).collect();
+            ("Change or delete".into(), Some(files.join("\n")))
+        }
+        Grant::Command { command, folder } => (
+            format!("Run this again in {}", name(folder)),
+            whole(command),
+        ),
+        Grant::Host { host, protocol } => (
+            "Connect to".into(),
+            Some(format!("{} ({})", name(host), name(protocol))),
+        ),
+    }
 }
 
 /// Writes out the characters that don't show, or that change which way the

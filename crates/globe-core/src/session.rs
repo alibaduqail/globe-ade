@@ -75,6 +75,12 @@ pub enum Decision {
     Allow {
         input: Value,
     },
+    /// Run it, and stop asking about what `grants` covers until the agent's
+    /// process ends.
+    AllowForSession {
+        input: Value,
+        grants: Vec<Grant>,
+    },
     Deny {
         message: String,
     },
@@ -174,6 +180,9 @@ pub enum Ask {
         tool: String,
         input: Value,
         description: Option<String>,
+        /// What allowing for the session would cover. Empty when the agent
+        /// offers no such thing.
+        grants: Vec<Grant>,
     },
     /// The agent's questions, and the tool input they came in, which an answer
     /// builds on.
@@ -181,6 +190,23 @@ pub enum Ask {
         questions: Vec<Question>,
         input: Value,
     },
+}
+
+/// Something an agent offers to stop asking about until its process ends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Grant {
+    /// Use a tool when its input matches the rule. Without a rule, any input.
+    Tool { tool: String, rule: Option<String> },
+    /// Treat the folder as one of the thread's own.
+    Folder(String),
+    /// Edit files in those folders, and run file commands there.
+    Edits,
+    /// Change or delete these files.
+    Files(Vec<String>),
+    /// Run this command again in this folder.
+    Command { command: String, folder: String },
+    /// Connect to this host.
+    Host { host: String, protocol: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

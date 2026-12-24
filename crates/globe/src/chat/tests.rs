@@ -390,6 +390,7 @@ fn release_over_replacement(
     assert!(view.debug_bounds("request").is_some());
 }
 
+mod allowed;
 mod composer;
 mod follow;
 mod readable;

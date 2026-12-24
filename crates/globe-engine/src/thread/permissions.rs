@@ -54,6 +54,10 @@ impl Thread {
     fn put_permissions(&mut self, permissions: Permissions) {
         if self.record.permissions != permissions {
             self.record.permissions = permissions;
+            // Also when it changes back before the agent has ended.
+            if let Some(agent) = &mut self.agent {
+                agent.forget |= !agent.allowed.is_empty();
+            }
             self.retire_agent();
             self.error = None;
             self.save();
@@ -61,8 +65,9 @@ impl Thread {
         }
     }
 
-    /// An agent keeps the permissions it started with, and can start a turn by
-    /// itself. So one whose permissions aren't the thread's ends as soon as it
+    /// An agent keeps the permissions it started with, and what it was allowed
+    /// since, and can start a turn by itself. So one whose permissions aren't
+    /// the thread's, or whose grants a change of them ends, ends as soon as it
     /// has no reply to finish.
     pub(super) fn retire_agent(&mut self) {
         let chosen = self.record.permissions;
@@ -70,7 +75,7 @@ impl Thread {
             && self
                 .agent
                 .as_ref()
-                .is_some_and(|agent| agent.settings.permissions != chosen)
+                .is_some_and(|agent| agent.settings.permissions != chosen || agent.forget)
         {
             self.agent = None;
         }

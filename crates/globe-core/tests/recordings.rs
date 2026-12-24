@@ -76,7 +76,7 @@ fn answering_a_withdrawn_request_changes_nothing_but_is_counted() {
 #[test]
 fn every_recording_replays_with_nothing_unexplained() {
     let names = recording_names();
-    assert_eq!(names.len(), 17, "the README lists 17 recorded sessions");
+    assert_eq!(names.len(), 21, "the README lists 21 recorded sessions");
     for name in &names {
         let replay = replay(recording(name));
         assert!(!replay.steps.is_empty(), "{name}");
@@ -170,6 +170,7 @@ fn a_tool_call_without_files_names_none() {
 #[test]
 fn encoding_reproduces_every_recorded_stdin_line() {
     let (mut prompts, mut allows, mut denies, mut interrupts) = (0, 0, 0, 0);
+    let mut for_session = 0;
     for name in recording_names() {
         for record in records(&name).into_iter().filter(|r| r.dir == "in") {
             let sent = claude::parse_host_line(&record.msg.to_string())
@@ -180,6 +181,10 @@ fn encoding_reproduces_every_recorded_stdin_line() {
                     decision: Decision::Allow { .. },
                     ..
                 } => allows += 1,
+                Command::Answer {
+                    decision: Decision::AllowForSession { .. },
+                    ..
+                } => for_session += 1,
                 Command::Answer {
                     decision: Decision::Deny { .. },
                     ..
@@ -193,7 +198,7 @@ fn encoding_reproduces_every_recorded_stdin_line() {
         }
     }
     assert!(
-        prompts > 0 && allows > 0 && denies > 0 && interrupts > 0,
+        prompts > 0 && allows > 0 && for_session > 0 && denies > 0 && interrupts > 0,
         "every kind of command was checked"
     );
 }

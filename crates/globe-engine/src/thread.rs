@@ -15,7 +15,7 @@ use checkout::Purpose;
 use globe_core::{
     git::{Checked, Workspace},
     runtime::{Runtime, Settings, Update},
-    session::{BlockId, Command, Decision, Event, Outcome, Status, TurnState},
+    session::{BlockId, Command, Decision, Event, Grant, Outcome, Status, TurnState},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -26,6 +26,7 @@ use std::{
 
 mod action;
 mod checkout;
+mod grants;
 mod log;
 mod permissions;
 mod prompts;
@@ -186,6 +187,11 @@ struct Agent {
     settings: Settings,
     /// Gone once [`Thread::halt`] ended the process.
     runtime: Option<Runtime>,
+    /// What it no longer asks about. See [`Thread::allowed`].
+    allowed: Vec<Grant>,
+    /// The thread's permissions changed while it held a grant, so it ends as
+    /// soon as it has no reply to finish.
+    forget: bool,
     updates: async_channel::Receiver<Update>,
 }
 
@@ -782,6 +788,10 @@ impl Thread {
                     decision: Decision::Deny { message },
                     ..
                 }) => self.effects.push(Effect::Declined(message.clone())),
+                Event::Sent(Command::Answer {
+                    decision: Decision::AllowForSession { grants, .. },
+                    ..
+                }) => self.remember_grants(grants),
                 Event::ResumeFailed => {
                     self.lost = true;
                     self.error = Some(self.lost_message(&model));

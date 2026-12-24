@@ -18,7 +18,7 @@ use uuid::Uuid;
 const UNTITLED: &str = "New thread";
 const SETTLE_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-pub(crate) fn millis(time: SystemTime) -> u64 {
+pub fn millis(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
         .map_or(0, |age| age.as_millis() as u64)
 }
@@ -36,14 +36,35 @@ fn summary(prompt: &str) -> String {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct Source {
+pub struct Source {
     pub model: Model,
     pub session: Option<SessionId>,
     pub resolved: String,
 }
 
+/// A change that a remote client asked for, kept so that asking again does not
+/// send it again. It is written before the prompt goes to the agent.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct Origin {
+pub struct Delivery {
+    pub id: String,
+    /// The turn the prompt started. Without one, nobody knows whether it went.
+    #[serde(default)]
+    pub turn: Option<usize>,
+    pub asked: Delivered,
+}
+
+/// What the client was told it did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Delivered {
+    Prompt,
+    /// A prompt that waited in the queue first.
+    Queued,
+    /// A new thread with its first prompt.
+    Thread,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Origin {
     #[serde(default)]
     pub t3: bool,
     #[serde(default)]
@@ -55,7 +76,7 @@ pub(crate) struct Origin {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct Record {
+pub struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<Origin>,
     pub id: String,
@@ -87,6 +108,8 @@ pub(crate) struct Record {
     pub permissions: Permissions,
     #[serde(default)]
     pub sources: BTreeMap<usize, Source>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deliveries: Vec<Delivery>,
     /// When the file this came from was last written.
     #[serde(skip)]
     pub saved: Option<SystemTime>,
@@ -110,6 +133,7 @@ impl Record {
             effort: None,
             permissions: Permissions::default(),
             sources: BTreeMap::new(),
+            deliveries: Vec::new(),
             saved: None,
         }
     }
@@ -131,6 +155,12 @@ impl Record {
     pub fn in_worktree(mut self, tree: Worktree) -> Self {
         self.worktree = Some(tree);
         self
+    }
+
+    /// The change id of the remote message that started this turn.
+    pub fn prompt_id(&self, turn: usize) -> Option<&str> {
+        let found = self.deliveries.iter().find(|d| d.turn == Some(turn))?;
+        Some(&found.id)
     }
 
     pub fn unsent(&self) -> bool {
@@ -194,7 +224,7 @@ impl Record {
     }
 }
 
-pub(crate) struct History {
+pub struct History {
     root: PathBuf,
 }
 
@@ -243,18 +273,25 @@ impl History {
     }
 
     pub fn load(&self, project: &Path) -> Result<Vec<Record>, String> {
+        self.list(project).map(|listing| listing.records)
+    }
+
+    /// Like `load`, and also counts what it left out.
+    pub fn list(&self, project: &Path) -> Result<Listing, String> {
         let directory = self.directory(project);
         let entries = match fs::read_dir(&directory) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Listing::default()),
             Err(error) => return Err(format!("Couldn’t open {}: {error}", directory.display())),
         };
         let mut records = Vec::new();
+        let mut unreadable = 0;
         for entry in entries {
             let path = match entry {
                 Ok(entry) => entry.path(),
                 Err(error) => {
                     eprintln!("Couldn’t read entry in {}: {error}", directory.display());
+                    unreadable += 1;
                     continue;
                 }
             };
@@ -263,14 +300,30 @@ impl History {
             }
             match read_snapshot(&path, project) {
                 Ok(saved) => records.push(saved),
-                Err(error) => eprintln!("Couldn’t load thread at {}: {error}", path.display()),
+                Err(error) => {
+                    eprintln!("Couldn’t load thread at {}: {error}", path.display());
+                    unreadable += 1;
+                }
             }
         }
         records.sort_unstable_by(|(a, left), (b, right)| {
             b.cmp(a).then_with(|| left.id.cmp(&right.id))
         });
-        Ok(records.into_iter().map(|(_, record)| record).collect())
+        Ok(Listing {
+            records: records.into_iter().map(|(_, record)| record).collect(),
+            unreadable,
+            folder: directory,
+        })
     }
+}
+
+/// A project's threads, and how many of its files couldn't be read into one.
+#[derive(Default)]
+pub struct Listing {
+    pub records: Vec<Record>,
+    /// Those files stay where they are, in `folder`.
+    pub unreadable: usize,
+    pub folder: PathBuf,
 }
 
 fn write_snapshot(directory: &Path, path: &Path, record: &Record) -> io::Result<()> {

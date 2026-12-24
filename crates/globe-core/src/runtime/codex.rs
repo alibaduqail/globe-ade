@@ -69,7 +69,7 @@ pub(super) async fn exchange(
         exited,
     };
     let rules = Rules::new(launch.settings.permissions);
-    let thread = server.connect(&launch, &rules).await?;
+    let thread = server.connect(&launch, &rules, output).await?;
     let mut items = Items::new(launch.next_block);
     let mut active: Option<Turn> = None;
     let mut serial = 2;
@@ -226,7 +226,12 @@ struct Server<'a> {
 }
 
 impl Server<'_> {
-    async fn connect(&mut self, launch: &CodexLaunch, rules: &Rules) -> io::Result<SessionInfo> {
+    async fn connect(
+        &mut self,
+        launch: &CodexLaunch,
+        rules: &Rules,
+        output: &Sender<Update>,
+    ) -> io::Result<SessionInfo> {
         self.write(json!({"method":"initialize","id":0,"params":{
             "clientInfo":{"name":"globe","title":"Globe","version":env!("CARGO_PKG_VERSION")}
         }}))
@@ -262,6 +267,9 @@ impl Server<'_> {
             .await?;
         let reply = self.reply(1).await?;
         if reply.get("error").is_some() {
+            if launch.resume.is_some() {
+                emit(output, Event::ResumeFailed).await?;
+            }
             return Err(Error::other(
                 "Codex could not open the thread. Check the selected model, provider and sign-in.",
             ));

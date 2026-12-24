@@ -1,0 +1,228 @@
+// An agent's permission request or question. The caller keys this by the whole
+// request, so a changed request is a new card: a finger already down on the old
+// buttons does nothing.
+
+import { useRef, useState } from 'react';
+import {
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+  useWindowDimensions,
+} from 'react-native';
+import { denyLabel, inputFields, visible } from '../present.ts';
+import type { Answer, OpenRequest } from '../protocol.ts';
+import { Button } from '../ui/common.tsx';
+import { CHROME_SCALE, colors, type } from '../ui/theme.ts';
+
+/** A second tap meant for the last card must not answer the next one. */
+const ARM_MS = 500;
+
+export function RequestCard({
+  request,
+  agent,
+  where,
+  count,
+  live,
+  reason,
+  accent,
+  answer,
+}: {
+  request: OpenRequest;
+  agent: string;
+  /** Project and thread. */
+  where: string;
+  count: number;
+  live: boolean;
+  /** Text that goes with a denial, if the user typed one. */
+  reason: string | undefined;
+  accent: string;
+  answer: (answer: Answer) => void;
+}) {
+  const shownAt = useRef(Date.now());
+  const [choices, setChoices] = useState<string[][]>([]);
+  const { height, fontScale } = useWindowDimensions();
+  const [more, setMore] = useState(false);
+  const size = useRef({ box: 0, content: 0 });
+  const questions = request.kind === 'question' ? request.questions : [];
+  const fields = request.kind === 'permission' ? inputFields(request.input) : [];
+  // Claude repeats the input's own description. Say it once.
+  const description =
+    request.kind === 'permission' && request.description ? visible(request.description) : null;
+  const extra = fields.some((field) => field.value === description) ? null : description;
+  const ready = questions.every((_, i) => choices[i]?.length);
+
+  const send = (value: Answer) => {
+    if (Date.now() - shownAt.current >= ARM_MS) answer(value);
+  };
+
+  function choose(question: number, label: string, many: boolean) {
+    setChoices((old) => {
+      const next = questions.map((_, i) => old[i] ?? []);
+      const held = next[question]!;
+      next[question] = held.includes(label)
+        ? held.filter((other) => other !== label)
+        : many
+          ? [...held, label]
+          : [label];
+      return next;
+    });
+  }
+
+  const overflows = (scrolled: number) =>
+    setMore(size.current.content - size.current.box - scrolled > 8);
+
+  return (
+    <View style={[styles.card, { maxHeight: height * 0.6 }]}>
+      <ScrollView
+        style={styles.scroll}
+        contentContainerStyle={styles.content}
+        persistentScrollbar
+        indicatorStyle="white"
+        scrollEventThrottle={32}
+        onLayout={(event) => {
+          size.current.box = event.nativeEvent.layout.height;
+          overflows(0);
+        }}
+        onContentSizeChange={(_, content) => {
+          size.current.content = content;
+          overflows(0);
+        }}
+        onScroll={(event) => overflows(event.nativeEvent.contentOffset.y)}
+      >
+        {/* Inside the scroll, so that large text leaves the buttons on screen. */}
+        {/* The heading is capped, so that large text leaves room for what gets allowed. */}
+        <View>
+          <Text accessibilityRole="header" maxFontSizeMultiplier={CHROME_SCALE} style={type.title}>
+            {request.kind === 'permission'
+              ? `Allow ${agent} to use ${visible(request.tool)}?`
+              : `${agent} asks`}
+          </Text>
+          <Text maxFontSizeMultiplier={CHROME_SCALE} style={type.small}>
+            {where}
+            {count > 1 ? ` · 1 of ${count}` : ''}
+          </Text>
+        </View>
+        {request.kind === 'permission' ? (
+          <>
+            {/* The input before its description: the input is what gets allowed. */}
+            <View style={styles.input}>
+              {fields.map((field, i) => (
+                <View key={i}>
+                  {field.name ? <Text style={type.small}>{field.name}</Text> : null}
+                  <Text selectable style={type.code}>
+                    {field.value}
+                  </Text>
+                </View>
+              ))}
+            </View>
+            {extra ? <Text style={type.body}>{extra}</Text> : null}
+          </>
+        ) : (
+          questions.map((question, i) => (
+            <View key={i} style={styles.question}>
+              {question.header ? <Text style={type.small}>{visible(question.header)}</Text> : null}
+              <Text style={type.body}>{visible(question.text)}</Text>
+              <Text style={type.small}>
+                {question.multi_select ? 'Choose one or more' : 'Choose one'}
+              </Text>
+              {question.options.map((option) => {
+                const on = choices[i]?.includes(option.label) ?? false;
+                return (
+                  <Pressable
+                    key={option.label}
+                    accessibilityRole={question.multi_select ? 'checkbox' : 'radio'}
+                    accessibilityState={{ checked: on, disabled: !live }}
+                    // Without this VoiceOver reads the drawn circle or box aloud.
+                    accessibilityLabel={visible(
+                      [option.label, option.description].filter(Boolean).join(', '),
+                    )}
+                    disabled={!live}
+                    onPress={() => choose(i, option.label, question.multi_select)}
+                    style={[styles.option, on && styles.on]}
+                  >
+                    <Text maxFontSizeMultiplier={CHROME_SCALE} style={type.body}>
+                      {question.multi_select ? (on ? '☑' : '☐') : on ? '◉' : '○'}
+                    </Text>
+                    <View style={styles.optionText}>
+                      <Text style={type.body}>{visible(option.label)}</Text>
+                      {option.description ? (
+                        <Text style={type.small}>{visible(option.description)}</Text>
+                      ) : null}
+                    </View>
+                  </Pressable>
+                );
+              })}
+            </View>
+          ))
+        )}
+      </ScrollView>
+      {more ? (
+        <Text maxFontSizeMultiplier={CHROME_SCALE} style={[type.small, styles.more]}>
+          Scroll to read all of it ↓
+        </Text>
+      ) : null}
+      {live ? null : (
+        <Text
+          maxFontSizeMultiplier={CHROME_SCALE}
+          style={[type.small, { color: colors.warning }]}
+        >
+          Answers wait until this thread is up to date.
+        </Text>
+      )}
+      {/* Large text needs the whole width for each button. */}
+      <View style={[styles.buttons, fontScale > 1.3 && styles.stacked]}>
+        <Button
+          label={denyLabel(request.deny_text, reason)}
+          tone="danger"
+          disabled={!live}
+          style={fontScale > 1.3 ? null : styles.grow}
+          onPress={() => send({ kind: 'deny', ...(reason ? { message: reason } : {}) })}
+        />
+        <Button
+          label={request.kind === 'permission' ? 'Allow once' : 'Answer'}
+          tone="primary"
+          accent={accent}
+          disabled={!live || !ready}
+          style={fontScale > 1.3 ? null : styles.grow}
+          onPress={() =>
+            send(request.kind === 'permission' ? { kind: 'allow' } : { kind: 'choices', choices })
+          }
+        />
+      </View>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  card: {
+    flexShrink: 1,
+    gap: 8,
+    padding: 12,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: colors.requestLine,
+    backgroundColor: colors.request,
+  },
+  scroll: { flexGrow: 0, flexShrink: 1 },
+  content: { gap: 10 },
+  input: { gap: 8, padding: 10, borderRadius: 10, backgroundColor: colors.code },
+  question: { gap: 6 },
+  option: {
+    minHeight: 44,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 10,
+    backgroundColor: colors.chip,
+  },
+  optionText: { flex: 1 },
+  on: { backgroundColor: colors.primary },
+  more: { textAlign: 'center' },
+  buttons: { flexDirection: 'row', gap: 8 },
+  stacked: { flexDirection: 'column-reverse' },
+  grow: { flex: 1 },
+});

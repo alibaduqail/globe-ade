@@ -184,11 +184,19 @@ pub fn create(
     }
     let parent = root.parent().ok_or("Missing worktree parent folder.")?;
     fs::create_dir_all(parent).map_err(|e| format!("Cannot create {}. {e}", parent.display()))?;
+    let reference = format!("refs/heads/{branch_name}");
+    let taken = git(
+        project,
+        &["show-ref", "--verify", &reference].map(OsStr::new),
+    )
+    .is_ok();
     git(
         project,
         &[
             "worktree".as_ref(),
             "add".as_ref(),
+            // Its progress would be taken for the reason of a failure.
+            "--quiet".as_ref(),
             "--no-track".as_ref(),
             "-b".as_ref(),
             branch_name.as_ref(),
@@ -196,7 +204,17 @@ pub fn create(
             root.as_os_str(),
             start.as_ref(),
         ],
-    )?;
+    )
+    .inspect_err(|_| {
+        // Git makes the branch before the folder, and a branch left behind
+        // would fail every later try. This removes it only as Git made it.
+        if !taken {
+            let _ = git(
+                project,
+                &["update-ref", "-d", &reference, &start].map(OsStr::new),
+            );
+        }
+    })?;
     let target = Target {
         project: project.to_owned(),
         root: root.to_owned(),
@@ -408,7 +426,7 @@ pub fn merge(target: &Target, reviewed: &str) -> Result<(), String> {
         ],
     )
     .map_err(|e| {
-        format!("{e} Check git status in the original project. Finish or abort any pending merge.")
+        format!("{e}\nCheck git status in the original project. Finish or abort any pending merge.")
     })?;
     Ok(())
 }

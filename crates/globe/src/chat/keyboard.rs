@@ -27,8 +27,8 @@ impl Chat {
 
     /// Whether the name field can open.
     pub(crate) fn can_rename(&self) -> bool {
-        self.checkout.preparing.is_none()
-            && matches!(self.checkout.page, Page::Chat)
+        self.thread.preparing().is_none()
+            && matches!(self.page, Page::Chat)
             && self.rename.is_none()
     }
 

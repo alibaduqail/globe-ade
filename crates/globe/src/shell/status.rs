@@ -1,7 +1,7 @@
 //! The marks that say what a thread or a space is doing.
 use super::{Shell, Space};
 use crate::{
-    chat::{State, Summary},
+    chat::{State, Summary, color},
     motion::reduce_motion,
 };
 use gpui::{prelude::*, *};
@@ -48,27 +48,27 @@ impl Mark {
         let (art, color): (&[u8], _) = match self {
             Self::Waiting => (
                 include_bytes!("../../../../assets/status/waiting.svg"),
-                State::Waiting.color(),
+                color(State::Waiting),
             ),
             Self::Running => (
                 include_bytes!("../../../../assets/status/running.svg"),
-                State::Running.color(),
+                color(State::Running),
             ),
             Self::Failed => (
                 include_bytes!("../../../../assets/status/failed.svg"),
-                State::Failed.color(),
+                color(State::Failed),
             ),
             Self::Done => (
                 include_bytes!("../../../../assets/status/done.svg"),
-                State::Done.color(),
+                color(State::Done),
             ),
             Self::Stopped => (
                 include_bytes!("../../../../assets/status/stopped.svg"),
-                State::Stopped.color(),
+                color(State::Stopped),
             ),
             Self::Draft => (
                 include_bytes!("../../../../assets/status/draft.svg"),
-                State::Draft.color(),
+                color(State::Draft),
             ),
         };
         let icon = svg()
@@ -99,11 +99,13 @@ impl Shell {
 impl Space {
     /// The most urgent thing going on in the space, if anything is.
     pub(super) fn mark(&self, cx: &App) -> Option<Mark> {
+        let mark = |chat: Summary| {
+            let shown = !chat.archived && (chat.busy || chat.unread);
+            shown.then(|| Mark::of(&chat)).flatten()
+        };
         self.threads
             .iter()
-            .map(|thread| thread.read(cx).summary())
-            .filter(|chat| !chat.archived && (chat.busy || chat.unread))
-            .filter_map(|chat| Mark::of(&chat))
+            .filter_map(|thread| thread.read(cx).with_summary(mark))
             .min()
     }
 }

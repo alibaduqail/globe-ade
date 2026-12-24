@@ -1,5 +1,5 @@
 //! The compiler reports unused code only when it is private. This test covers
-//! what `globe-core` exports, where a function nobody calls looks supported.
+//! what the library crates export, where a function nobody calls looks supported.
 
 use std::collections::HashMap;
 use std::fs;
@@ -47,11 +47,14 @@ fn exported<'a>(line: &'a str, attributes: &[&str]) -> Option<&'a str> {
 }
 
 #[test]
-fn everything_globe_core_exports_is_used_outside_tests() {
-    let core = Path::new(env!("CARGO_MANIFEST_DIR"));
+fn everything_the_libraries_export_is_used_outside_tests() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let (mut exports, mut all) = (String::new(), String::new());
-    shipped(&core.join("src"), &mut exports);
-    shipped(&core.join("../globe/src"), &mut all);
+    shipped(&crates.join("globe-core/src"), &mut exports);
+    shipped(&crates.join("globe-engine/src"), &mut exports);
+    shipped(&crates.join("globe/src"), &mut all);
+    // The listener for the phone app calls the engine as the app does.
+    shipped(&crates.join("globe-remote/src"), &mut all);
     all.push_str(&exports);
 
     let mut uses = HashMap::<&str, usize>::new();
@@ -64,14 +67,15 @@ fn everything_globe_core_exports_is_used_outside_tests() {
             attributes.push(line);
             continue;
         }
-        unused.extend(exported(line, &attributes).filter(|name| uses[name] == 1));
+        let lonely = |name: &&str| uses[name] == 1;
+        unused.extend(exported(line, &attributes).filter(lonely));
         if !line.is_empty() {
             attributes.clear();
         }
     }
     assert!(
         unused.is_empty(),
-        "globe-core exports {unused:?}, but neither crate uses them outside tests. \
+        "globe-core or globe-engine exports {unused:?}, but no crate uses them outside tests. \
          Delete each one or call it from the app. To add a parameter, change the \
          function instead of adding a second one. Put a helper that only tests need \
          behind the `test-support` feature."

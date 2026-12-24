@@ -240,6 +240,7 @@ impl Shell {
             .flex()
             .flex_col()
             .child(self.space_header(index, finder.is_some(), cx))
+            .children(self.unread_notes(index))
             .when_some(self.error, |s, message| s.child(label(message)));
         let Some(finder) = finder else {
             return column

@@ -152,7 +152,7 @@ fn dropping_threads_groups_moves_and_detaches_without_closing_drafts(cx: &mut Te
 fn restoring_a_group_resolves_persisted_ids_and_archiving_detaches_one_member(
     cx: &mut TestAppContext,
 ) {
-    use crate::{archive::Worker, spaces::Settings};
+    use crate::spaces::Settings;
     cx.executor().allow_parking();
     let (shell, w) = setup(cx);
     let storage = tempfile::tempdir().unwrap();
@@ -162,7 +162,7 @@ fn restoring_a_group_resolves_persisted_ids_and_archiving_detaches_one_member(
     w.simulate_resize(size(px(1320.), px(840.)));
     w.update(|window, cx| {
         shell.update(cx, |s, cx| {
-            s.worker = Some(Worker::start(storage.path().into()));
+            s.use_storage(storage.path().into(), cx);
             s.preferences = Some(file.clone());
             s.open_folders(vec![path], window, cx);
         })
@@ -185,7 +185,7 @@ fn restoring_a_group_resolves_persisted_ids_and_archiving_detaches_one_member(
             s.insert(saved, window, cx);
             s.load_threads(1, window, cx);
             s.switch(1, window, cx);
-            s.worker.as_mut().unwrap().finish();
+            s.engine.finish_saving();
         })
     });
     finish_slide(w);
@@ -305,10 +305,7 @@ const COMMANDS: &str = "secondary-k";
 
 #[gpui::test]
 fn command_search_keeps_the_keyboard_while_saved_threads_load(cx: &mut TestAppContext) {
-    use crate::{
-        archive::Worker,
-        history::{History, Record},
-    };
+    use crate::history::{History, Record};
     cx.executor().allow_parking();
     let (shell, w) = setup(cx);
     let storage = tempfile::tempdir().unwrap();
@@ -322,9 +319,9 @@ fn command_search_keeps_the_keyboard_while_saved_threads_load(cx: &mut TestAppCo
     w.simulate_input("New ");
     w.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            s.worker = Some(Worker::start(storage.path().into()));
+            s.use_storage(storage.path().into(), cx);
             s.load_threads(0, w, cx);
-            s.worker.as_mut().unwrap().finish();
+            s.engine.finish_saving();
         })
     });
     w.run_until_parked();

@@ -1,6 +1,6 @@
 //! Moving between threads, tools and projects without the pointer.
 use super::{Shell, add_project, click, drag, finish_slide, setup};
-use crate::history::Record;
+use crate::history::{Listing, Record};
 use gpui::{Entity, TestAppContext, VisualTestContext, px, size};
 
 /// A title, and what else is true of its saved thread.
@@ -20,7 +20,11 @@ fn list(shell: &Entity<Shell>, w: &mut VisualTestContext, records: &[Saved]) {
                     record
                 })
                 .collect();
-            s.list_threads(0, Ok(records), window, cx);
+            let listing = Listing {
+                records,
+                ..Default::default()
+            };
+            s.list_threads(0, Ok(listing), window, cx);
         })
     });
     w.run_until_parked();

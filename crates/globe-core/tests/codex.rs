@@ -15,7 +15,7 @@ use globe_core::claude;
 use globe_core::git::{Checked, Workspace};
 use globe_core::runtime::{Permissions, Runtime, Settings, Update, start_codex};
 use globe_core::session::{
-    Ask, BlockState, Command, Decision, Diagnostics, Event, ItemContent, Outcome, Session,
+    Ask, BlockState, Command, Decision, Diagnostics, Event, Grant, ItemContent, Outcome, Session,
     ToolInput, TurnState,
 };
 use serde_json::{Value, json};
@@ -249,6 +249,87 @@ JSON
         assert_eq!(turn.items[0].content, ItemContent::Text("Hi".into()));
         assert_eq!(turn.items[0].state, BlockState::Completed);
     }
+}
+
+#[test]
+fn allowing_for_the_session_is_sent_only_where_codex_offers_it() {
+    let dir = tempdir().expect("worktree");
+    let mut session = Session::new();
+    let (runtime, updates) = start(
+        dir.path(),
+        &session,
+        "test",
+        r#"
+cat <<'JSON'
+{"method":"item/commandExecution/requestApproval","id":1,"params":{"threadId":"thread","turnId":"t","itemId":"offered","command":"make","cwd":"/work","availableDecisions":["accept","acceptForSession","cancel"]}}
+JSON
+recv
+cat <<'JSON'
+{"method":"item/commandExecution/requestApproval","id":2,"params":{"threadId":"thread","turnId":"t","itemId":"usual","command":"make","cwd":"/work","proposedExecpolicyAmendment":["make"],"availableDecisions":["accept",{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["make"]}},"cancel"]}}
+JSON
+recv
+cat <<'JSON'
+{"method":"item/commandExecution/requestApproval","id":3,"params":{"threadId":"thread","turnId":"t","itemId":"host","command":"curl example.com","cwd":"/work","networkApprovalContext":{"host":"example.com","protocol":"https"},"availableDecisions":["accept","acceptForSession","cancel"]}}
+JSON
+recv
+cat <<'JSON'
+{"method":"item/started","params":{"threadId":"thread","turnId":"t","item":{"type":"fileChange","id":"file","changes":[{"path":"old","diff":"+a","kind":{"type":"update","move_path":"new"}}]}}}
+{"method":"item/fileChange/requestApproval","id":4,"params":{"threadId":"thread","turnId":"t","itemId":"file"}}
+JSON
+recv
+echo '{"id":5,"method":"item/permissions/requestApproval","params":{"threadId":"thread","turnId":"t","itemId":"p","permissions":{"network":{"enabled":true}}}}'
+recv
+echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t","status":"completed"}}}'
+"#,
+    );
+    let mut offered = Vec::new();
+    drain(&updates, &mut session, |event| {
+        if let Event::RequestOpened {
+            request,
+            ask: Ask::Permission { input, grants, .. },
+            ..
+        } = event
+        {
+            offered.push(grants.clone());
+            // Ask for the session every time, offered or not.
+            let decision = Decision::AllowForSession {
+                input: input.clone(),
+                grants: grants.clone(),
+            };
+            let request = request.clone();
+            runtime
+                .send(Command::Answer { request, decision })
+                .expect("answer");
+        }
+    });
+    let command = Grant::Command {
+        command: "make".into(),
+        folder: "/work".into(),
+    };
+    let host = Grant::Host {
+        host: "example.com".into(),
+        protocol: "https".into(),
+    };
+    let files = Grant::Files(vec!["old".into(), "new".into()]);
+    assert_eq!(
+        offered,
+        [vec![command], vec![], vec![host], vec![files], vec![]]
+    );
+    let lines = received(dir.path());
+    let decisions: Vec<_> = lines[4..8]
+        .iter()
+        .map(|line| line["result"]["decision"].as_str())
+        .collect();
+    assert_eq!(
+        decisions,
+        [
+            Some("acceptForSession"),
+            Some("accept"),
+            Some("acceptForSession"),
+            Some("acceptForSession"),
+        ]
+    );
+    assert_eq!(lines[8]["result"]["scope"], "turn");
 }
 
 #[test]

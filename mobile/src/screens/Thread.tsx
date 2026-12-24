@@ -48,6 +48,7 @@ import {
   type PromptAction,
   type PromptRow,
 } from '../present.ts';
+import { computerFor, computerNames, connectionLine, isConnected } from '../present-connect.ts';
 import type { Answer, Item, Settings, Turn } from '../protocol.ts';
 import { createRows, replyText, type Row } from '../rows.ts';
 import { stateLabel } from '../threads.ts';
@@ -74,7 +75,8 @@ const NO_TURNS: Turn[] = [];
 export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Routes, 'Thread'>) {
   const { id } = route.params;
   const state = useClient();
-  const connected = state.connection.phase === 'connected';
+  const computer = computerFor(state, id);
+  const connected = isConnected(computer);
   const view = state.open[id];
   const thread = state.threads.find((t) => t.id === id);
   const space = state.spaces.find((s) => s.id === thread?.space);
@@ -199,7 +201,7 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
   );
   const { chosen } = route.params;
   const [notice, setNotice] = useState<string | null>(null);
-  const { groups, refresh } = useModels();
+  const { groups, refresh } = useModels(computer?.key);
   // Model and effort are the user's choice. Permissions are the thread's.
   const settings: Settings | null =
     status && chosen
@@ -280,19 +282,22 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
   const title = visible(thread?.title ?? 'Thread');
   const spaceName = visible(space?.name ?? '');
   const branch = visible(thread?.branch ?? '');
-  const where = [spaceName, thread && title].filter(Boolean).join(' · ');
+  /** Which computer, once there are several. */
+  const on = computerNames(state.computers).get(computer?.key ?? '') ?? '';
+  const home = [on, spaceName].filter(Boolean).join(' · ');
+  const where = [home, thread && title].filter(Boolean).join(' · ');
   /** On its way to being up to date, which the heading says. */
   const coming =
     !live &&
     !gone &&
-    (state.connection.phase === 'connected' || state.connection.phase === 'connecting');
+    (connected || computer?.connection.phase === 'connecting');
   const word = thread ? stateLabel(status ?? thread) : '';
   const color = coming ? colors.link : thread && STATE_COLORS[status?.state ?? thread.state];
   const asks = permissions && PERMISSIONS[permissions].label;
 
   useLayoutEffect(() => {
     const heading = (
-      <Heading title={title} space={spaceName} word={coming ? 'Catching up…' : word} color={color} />
+      <Heading title={title} space={home} word={coming ? 'Catching up…' : word} color={color} />
     );
     navigation.setOptions({
       title: Platform.OS === 'ios' ? '' : title,
@@ -318,6 +323,7 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
             { label: 'State', detail: word },
             ...(asks ? [{ label: 'Permissions', detail: asks }] : []),
             ...(spaceName ? [{ label: 'Space', detail: spaceName }] : []),
+            ...(on ? [{ label: 'Computer', detail: on }] : []),
           ],
         },
         {
@@ -327,12 +333,16 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
         },
       ]),
     });
-  }, [navigation, title, spaceName, branch, word, color, asks, coming, space?.id]);
+  }, [navigation, title, spaceName, on, branch, word, color, asks, coming, space?.id]);
 
   return (
     <KeyboardAvoidingView behavior="padding" keyboardVerticalOffset={header} style={styles.screen}>
       <View style={styles.notices}>
-        <ConnectionStrip state={state} live={live || !!gone || coming} retry={client.retry} />
+        <ConnectionStrip
+          line={live || gone || coming ? null : connectionLine(computer, state.connect, Date.now())}
+          retry={() => client.retry(computer?.key)}
+          account={() => navigation.navigate('Account')}
+        />
         {status?.error ? <Notice text={visible(status.error)} tone="warning" /> : null}
         {gone && !archived ? (
           <Notice
@@ -494,9 +504,9 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
               groups={groups}
               settings={settings}
               changeModel={() => {
-                if (!settings) return;
+                if (!settings || !computer) return;
                 refresh();
-                navigation.navigate('Model', { from: route.key, settings });
+                navigation.navigate('Model', { from: route.key, settings, computer: computer.key });
               }}
               send={{
                 label: running ? 'Queue' : 'Send',

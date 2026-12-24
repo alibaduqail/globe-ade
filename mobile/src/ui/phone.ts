@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import { AccessibilityInfo, AppState, Keyboard, Platform } from 'react-native';
 import type { ClientState } from '../client.ts';
 import { createPhoneClient } from '../platform.ts';
+import { isConnected } from '../present-connect.ts';
 import type { ModelGroup } from '../protocol.ts';
 
 export const client = createPhoneClient();
@@ -25,23 +26,26 @@ function subscribe(changed: () => void) {
 
 export const useClient = (): ClientState => useSyncExternalStore(subscribe, client.getState);
 
-let groups: ModelGroup[] = [];
+const NO_MODELS: ModelGroup[] = [];
+const models = new Map<string, ModelGroup[]>();
 
-/** The models the computer's accounts offer. `refresh` asks again. */
-export function useModels(): { groups: ModelGroup[]; refresh: () => void } {
+/** The models that the accounts of one computer offer. `refresh` asks again. */
+export function useModels(computer: string | undefined): {
+  groups: ModelGroup[];
+  refresh: () => void;
+} {
   const [, redraw] = useState(0);
-  const connected = useClient().connection.phase === 'connected';
+  const connected = isConnected(useClient().computers.find((one) => one.key === computer));
   const refresh = useCallback(() => {
-    void client.listModels().then((reply) => {
+    if (computer === undefined || !connected) return;
+    void client.listModels(computer).then((reply) => {
       if (reply.kind !== 'result' || reply.result.kind !== 'models') return;
-      groups = reply.result.groups;
+      models.set(computer, reply.result.groups);
       redraw((n) => n + 1);
     });
-  }, []);
-  useEffect(() => {
-    if (connected) refresh();
-  }, [connected, refresh]);
-  return { groups, refresh };
+  }, [computer, connected]);
+  useEffect(refresh, [refresh]);
+  return { groups: models.get(computer ?? '') ?? NO_MODELS, refresh };
 }
 
 export function useReduceMotion(): boolean {

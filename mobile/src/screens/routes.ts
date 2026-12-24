@@ -13,10 +13,16 @@ export type HomeTabs = {
 type Chosen = { chosen?: Settings };
 
 export type Routes = {
+  /** What there is before there is a computer. */
+  Start: undefined;
   Pair: undefined;
+  /** Signing in to Globe Connect, up to being on the list. */
+  Join: undefined;
+  /** Globe Connect: the devices, and leaving. */
+  Account: undefined;
   Home: NavigatorScreenParams<HomeTabs> | undefined;
   Thread: { id: string } & Chosen;
   NewThread: ({ space?: string } & Chosen) | undefined;
-  /** `from` is the key of the route that gets `chosen`. */
-  Model: { from: string; settings: Settings };
+  /** `from` is the key of the route that gets `chosen`, `computer` has the models. */
+  Model: { from: string; settings: Settings; computer: string };
 };

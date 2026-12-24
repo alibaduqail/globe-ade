@@ -568,6 +568,7 @@ impl Chat {
             self.record.model = Some(model);
         }
         self.mentions = Default::default();
+        self.show_end(cx);
         self.in_workspace(
             Intent::Prompt(Submission::new(self, text.to_string(), cx)),
             window,

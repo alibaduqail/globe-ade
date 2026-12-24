@@ -294,6 +294,12 @@ impl Live {
         }
     }
 
+    /// Returns to the end of the transcript and follows what arrives there.
+    pub(crate) fn follow(&mut self, cx: &mut Context<Self>) {
+        self.list.set_follow_mode(FollowMode::Tail);
+        cx.notify();
+    }
+
     fn section(&mut self, next: &mut usize, key: Key) -> &mut Section {
         let index = *next;
         *next += 1;
@@ -1084,10 +1090,7 @@ impl Render for Live {
                                 .cursor_pointer()
                                 .child("↓  Latest")
                                 .acts_on(Fixed)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.list.set_follow_mode(FollowMode::Tail);
-                                    cx.notify();
-                                })),
+                                .on_click(cx.listener(|this, _, _, cx| this.follow(cx))),
                         ),
                 )
             })

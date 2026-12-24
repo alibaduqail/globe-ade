@@ -132,6 +132,7 @@ impl Chat {
                     cx.listener(|this, _, w, cx| {
                         this.queue.paused = false;
                         this.error = None;
+                        this.show_end(cx);
                         this.advance(w, cx);
                         cx.notify();
                     }),

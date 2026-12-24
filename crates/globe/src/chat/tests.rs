@@ -370,6 +370,7 @@ fn release_over_replacement(
 }
 
 mod composer;
+mod follow;
 mod replies;
 mod worktrees;
 

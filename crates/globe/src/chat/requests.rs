@@ -71,6 +71,7 @@ impl Chat {
             if self.replying_to(cx).is_some() {
                 if self.decline_carries_reply() {
                     message = denial(&self.draft_value(cx));
+                    self.show_end(cx);
                 } else {
                     self.enqueue(window, cx);
                 }

@@ -20,6 +20,7 @@ import {
   sawEnd,
   sections,
   spaceColors,
+  stillFollowing,
   visible,
   withModel,
 } from '../src/present.ts';
@@ -200,6 +201,24 @@ test('Stop names the turn that runs', () => {
   assert.equal(runningTurn([turn('1', 'completed'), turn('2', 'running')])?.id, '2');
   assert.equal(runningTurn([turn('1', 'stopping'), turn('2', 'queued')])?.id, '1');
   assert.equal(runningTurn([turn('1', 'completed')]), null);
+});
+
+test('a followed list is let go by the user, not by rows that grow', () => {
+  const end = { y: 500, content: 1000, height: 500 };
+  // The reply grows, the keyboard comes up, the phone's own scroll catches up.
+  assert.equal(stillFollowing(true, end, { ...end, content: 1300 }), true);
+  assert.equal(stillFollowing(true, end, { ...end, height: 200 }), true);
+  assert.equal(stillFollowing(true, { ...end, y: 100 }, { ...end, y: 300 }), true);
+  // VoiceOver or the status bar moves it up.
+  assert.equal(stillFollowing(true, end, { ...end, y: 100 }), false);
+});
+
+test('a list that was let go follows again only from its end', () => {
+  const up = { y: 100, content: 1000, height: 500 };
+  assert.equal(stillFollowing(false, up, { ...up, y: 300 }), false);
+  assert.equal(stillFollowing(false, up, { ...up, y: 500 }), true);
+  // Flung up from the end, and still within reach of it.
+  assert.equal(stillFollowing(false, { ...up, y: 500 }, { ...up, y: 480 }), false);
 });
 
 test('the end counts as seen only when someone can be looking', () => {

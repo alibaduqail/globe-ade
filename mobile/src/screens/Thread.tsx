@@ -37,6 +37,7 @@ import {
   STATE_COLORS,
   denyText,
   effortName,
+  isAtEnd,
   modelName,
   otherQueued,
   promptRows,
@@ -45,6 +46,7 @@ import {
   runningTurn,
   sawEnd,
   spaceColors,
+  stillFollowing,
   visible,
   type PromptAction,
   type PromptRow,
@@ -67,9 +69,6 @@ import { ModelSheet } from './ModelSheet.tsx';
 import { PromptCard } from './Prompts.tsx';
 import { RequestCard } from './Request.tsx';
 import type { Routes } from './routes.ts';
-
-/** How close to the last line counts as being at the end. */
-const END = 40;
 
 const NO_TURNS: Turn[] = [];
 
@@ -102,10 +101,39 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
   const [loading, setLoading] = useState(false);
   const reduceMotion = useReduceMotion();
 
+  /** Whether the list stays at its end as the thread grows. */
+  const following = useRef(true);
+  const dragging = useRef(false);
+  const place = useRef({ y: 0, content: 0, height: 0 });
+
+  // The scroll view's own end. FlashList's jumps about on the way there.
+  const scrollToEnd = (animated: boolean) => {
+    // FlashList types this as the component, and it is the instance.
+    const view = list.current?.getNativeScrollRef() as ScrollViewInstance | null | undefined;
+    view?.scrollToEnd({ animated });
+  };
+
+  /** For the user's own wish to be at the end: they sent, or asked for it. */
+  function follow() {
+    following.current = true;
+    scrollToEnd(!reduceMotion);
+  }
+
+  /** New rows, a taller reply, or less room for the list. */
+  function resized(size: { content: number } | { height: number }) {
+    Object.assign(place.current, size);
+    if (following.current) scrollToEnd(false);
+    else setAtEnd(isAtEnd(place.current));
+  }
+
   const toggle = useCallback((key: string) => {
     setOpened((old) => {
       const next = new Set(old);
-      if (!next.delete(key)) next.add(key);
+      if (!next.delete(key)) {
+        next.add(key);
+        // What they opened to read must stay where it is.
+        following.current = false;
+      }
       return next;
     });
   }, []);
@@ -128,9 +156,25 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
     void client.loadEarlier(id).finally(() => setLoading(false));
   }
 
+  const placeOf = (event: NativeScrollEvent, y = event.contentOffset.y) => ({
+    y,
+    content: event.contentSize.height,
+    height: event.layoutMeasurement.height,
+  });
+
   function scrolled({ nativeEvent }: NativeSyntheticEvent<NativeScrollEvent>) {
-    const { contentOffset, contentSize, layoutMeasurement } = nativeEvent;
-    setAtEnd(contentSize.height - contentOffset.y - layoutMeasurement.height < END);
+    const now = placeOf(nativeEvent);
+    if (!dragging.current) {
+      following.current = stillFollowing(following.current, place.current, now);
+    }
+    place.current = now;
+    setAtEnd(isAtEnd(now));
+  }
+
+  function released({ nativeEvent }: NativeSyntheticEvent<NativeScrollEvent>) {
+    dragging.current = false;
+    // Where a flick will come to rest, which only iOS says.
+    following.current = isAtEnd(placeOf(nativeEvent, nativeEvent.targetContentOffset?.y));
   }
 
   // The computer counts the thread as read once its end has been on screen.
@@ -184,7 +228,7 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
       setDraft('');
       // The reply and the prompt's state need the room.
       Keyboard.dismiss();
-      list.current?.scrollToEnd({ animated: !reduceMotion });
+      follow();
     } catch {
       setNotice('This phone couldn’t save the prompt, so it wasn’t sent. Your text is still here.');
     }
@@ -288,14 +332,19 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
                 copy={copy}
               />
             )}
-            maintainVisibleContentPosition={{
-              startRenderingFromBottom: true,
-              autoscrollToBottomThreshold: 0.1,
-              animateAutoScrollToBottom: false,
-            }}
+            // Following the end is this screen's job. FlashList's own looks
+            // after the new rows are in, and then finds itself too far up.
+            maintainVisibleContentPosition={{ startRenderingFromBottom: true }}
             onLoad={() => setAtEnd(true)}
             onScroll={scrolled}
             scrollEventThrottle={32}
+            onScrollBeginDrag={() => {
+              dragging.current = true;
+              following.current = false;
+            }}
+            onScrollEndDrag={released}
+            onContentSizeChange={(_, content) => resized({ content })}
+            onLayout={({ nativeEvent }) => resized({ height: nativeEvent.layout.height })}
             onStartReached={loadEarlier}
             onStartReachedThreshold={0.5}
             // A tap on the status bar animates to the top. If earlier turns
@@ -335,7 +384,7 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="Jump to the end"
-            onPress={() => list.current?.scrollToEnd({ animated: !reduceMotion })}
+            onPress={follow}
             style={styles.jump}
           >
             <Text allowFontScaling={false} style={styles.jumpText}>

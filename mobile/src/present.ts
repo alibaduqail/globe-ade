@@ -221,6 +221,26 @@ export function nextStep({ code, update }: Refusal): string {
   }
 }
 
+/** Where a list stands: how far down, how tall its rows are, how tall it is. */
+export type Place = { y: number; content: number; height: number };
+
+/** How close to the last line counts as being at the end. */
+const END = 40;
+
+export const isAtEnd = ({ y, content, height }: Place) => content - y - height < END;
+
+/**
+ * Whether a list goes on following its end after a scroll that no finger is
+ * holding. Rows that grow don't scroll, so they never change the answer. A
+ * scroll up while nothing changed size is the user's: VoiceOver, or a tap on
+ * the status bar.
+ */
+export function stillFollowing(following: boolean, before: Place, now: Place): boolean {
+  if (isAtEnd(now)) return following || now.y > before.y;
+  const resized = now.content !== before.content || now.height !== before.height;
+  return following && (resized || now.y >= before.y);
+}
+
 /** The end of the thread counts as seen only while someone can be looking. */
 export function sawEnd(at: {
   focused: boolean;

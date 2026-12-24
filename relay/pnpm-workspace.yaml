@@ -1,0 +1,5 @@
+# pnpm runs no install script unless it is named here.
+allowBuilds:
+  esbuild: true
+  sharp: false
+  workerd: true

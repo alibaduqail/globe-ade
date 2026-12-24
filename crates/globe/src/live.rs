@@ -1,6 +1,7 @@
 mod chunks;
 mod drift;
 mod reveal;
+mod steps;
 
 use crate::{
     accounts::Provider,
@@ -10,14 +11,14 @@ use crate::{
     logo,
     models::Catalog,
     motion::reduce_motion,
-    press::{Fixed, Press, Serial},
+    press::{Fixed, Press},
     readable::Piece,
     work::{self, Part},
 };
 use chunks::{Body, Rows};
 use drift::{Drift, Drifting, Frame, OVERSCAN, Page};
 use globe_core::{
-    readable::{blocks, summary, visible},
+    readable::{Work, blocks, summary, visible},
     session::{
         BlockId, BlockState, Item, ItemContent, Outcome, Session, Status, ToolInput, TurnState,
     },
@@ -35,6 +36,7 @@ use std::{
     sync::Arc,
     time::Instant,
 };
+use steps::{Steps, is_step, speaks};
 
 /// The widest column of text.
 const COLUMN: f32 = 740.;
@@ -96,6 +98,8 @@ impl Selection {
 enum Key {
     Prompt(usize),
     Author(usize),
+    /// The steps from this one on, up to the next text.
+    Steps(BlockId),
     Item(BlockId),
     Notice(usize),
     /// The room for the globe while the agent works.
@@ -107,6 +111,11 @@ struct Section {
     start: usize,
     body: Body,
     details: Option<Details>,
+    steps: Option<Steps>,
+    /// Its rows are left out, because the steps it belongs to are closed.
+    folded: bool,
+    /// It is under the line of several steps.
+    nested: bool,
     author: Option<Source>,
     /// Who will write the reply, until the agent says who does.
     next: Option<Source>,
@@ -118,6 +127,9 @@ struct Details {
     title: SharedString,
     /// What a tool call did, for the closed row.
     summary: SharedString,
+    /// Nothing for thinking.
+    work: Option<Work>,
+    files: Vec<String>,
     /// The rows of a complete tool input. Thinking, and input that is still
     /// arriving, are in the section's body.
     input: Vec<Piece>,
@@ -126,6 +138,8 @@ struct Details {
     unopened: Option<Arc<Item>>,
     output: Option<Body>,
     finished: bool,
+    /// The agent has moved on, also when the step never finished.
+    over: bool,
     error: bool,
     declined: bool,
 }
@@ -137,6 +151,9 @@ impl Section {
             start: 0,
             body: Body::default(),
             details: None,
+            steps: None,
+            folded: false,
+            nested: false,
             author: None,
             next: None,
             version: None,
@@ -144,6 +161,12 @@ impl Section {
     }
 
     fn len(&self) -> usize {
+        if self.folded {
+            return 0;
+        }
+        if let Some(steps) = &self.steps {
+            return steps.shown().into();
+        }
         if let Some(d) = &self.details {
             if !d.expanded {
                 return 1;
@@ -169,7 +192,9 @@ impl Section {
             Key::Notice(_) => 12.,
             Key::Wait => 0.,
             Key::Item(_) if self.details.is_none() => self.body.row(part).gap.into(),
-            Key::Item(_) if part == 0 => 9.,
+            Key::Steps(_) => 6.,
+            Key::Item(_) if part == 0 && self.nested => 1.,
+            Key::Item(_) if part == 0 => 6.,
             Key::Item(_) => 0.,
         }
     }
@@ -186,13 +211,17 @@ impl Section {
             (Key::Author(_), _) => (24., 0xffab80, 0.3),
             (Key::Notice(_), _) => (text(&self.body, part, 24.), 0xffbf9f, 0.6),
             (Key::Wait, _) => (ROOM, 0, 0.),
+            (Key::Steps(_), _) => {
+                let color = self.steps.as_ref().map_or(0, Steps::color);
+                (26., color, 0.45)
+            }
             (Key::Item(_), Some(details)) if part == 0 => {
                 let color = match (details.error, details.declined) {
                     (_, true) => 0xffbf9f,
                     (true, _) => 0xffafbc,
                     _ => 0x87dcbd,
                 };
-                (35., color, 0.45)
+                (26., color, 0.45)
             }
             (Key::Item(_), Some(details)) => match details.input.get(part - 1) {
                 Some(piece) => {
@@ -261,7 +290,10 @@ impl Section {
             ItemContent::ToolCall(tool) => visible(&tool.name).into_owned().into(),
         };
         let (mut did, mut declined) = (String::new(), false);
+        let (mut work, mut files) = (None, Vec::new());
         if let ItemContent::ToolCall(tool) = &item.content {
+            work = Some(Work::of(&tool.name));
+            files = tool.files().into_iter().map(str::to_owned).collect();
             if let ToolInput::Complete(input) = &tool.input {
                 did = summary(input, folders);
             }
@@ -275,11 +307,14 @@ impl Section {
         self.details = Some(Details {
             title,
             summary: did.into(),
+            work,
+            files,
             input: Vec::new(),
             expanded,
             unopened,
             output: None,
             finished: result.is_some(),
+            over: false,
             error: result.is_some_and(|r| r.is_error) && !declined,
             declined,
         });
@@ -430,8 +465,38 @@ impl Live {
                 }
             }
             let last = i + 1 == session.turns().len();
-            for item in &turn.items {
+            // Where the steps at hand start, and whether one of them changed.
+            let mut steps = None;
+            for (n, item) in turn.items.iter().enumerate() {
+                if speaks(item) {
+                    if let Some((at, touched)) = steps.take()
+                        && self.sum_up(at, next, false, touched)
+                    {
+                        first_changed_row = first_changed_row.min(self.sections[at].start);
+                    }
+                } else if steps.is_none() && is_step(item) {
+                    let run = turn.items[n..].iter().take_while(|item| !speaks(item));
+                    let count = run.filter(|item| is_step(item)).count();
+                    let at = next;
+                    let first = self.sections.get(at + 1);
+                    let first = first.and_then(|section| section.details.as_ref());
+                    let first_is_open = first.is_some_and(|step| step.expanded);
+                    let section = self.section(&mut next, Key::Steps(item.block));
+                    let head = section.steps.get_or_insert_default();
+                    let grew = head.grow(count, first_is_open);
+                    if grew {
+                        first_changed_row = first_changed_row.min(section.start);
+                    }
+                    steps = Some((at, grew));
+                }
+                let head = steps.and_then(|(at, _)| self.sections[at].steps.as_ref());
+                let folded = head.is_some_and(Steps::folds);
+                let nested = head.is_some_and(Steps::shown);
                 let section = self.section(&mut next, Key::Item(item.block));
+                if (section.folded, section.nested) != (folded, nested) {
+                    (section.folded, section.nested) = (folded, nested);
+                    first_changed_row = first_changed_row.min(section.start);
+                }
                 let streamed = section
                     .version
                     .is_none_or(|(state, _)| state == BlockState::Streaming);
@@ -439,6 +504,9 @@ impl Live {
                     continue;
                 };
                 first_changed_row = first_changed_row.min(row);
+                if let Some((_, touched)) = &mut steps {
+                    *touched = true;
+                }
                 if !last {
                     continue;
                 }
@@ -452,6 +520,11 @@ impl Live {
                     }
                     _ => {}
                 }
+            }
+            if let Some((at, touched)) = steps
+                && self.sum_up(at, next, running, touched)
+            {
+                first_changed_row = first_changed_row.min(self.sections[at].start);
             }
             if let TurnState::Finished(outcome) = &turn.state {
                 let notice = match outcome {
@@ -639,26 +712,34 @@ impl Live {
     }
 
     fn toggle(&mut self, index: usize, cx: &mut Context<Self>) {
-        let section = &mut self.sections[index];
-        let start = section.start + 1;
-        let before = section.len() - 1;
-        let Some(details) = &mut section.details else {
-            return;
+        let start = self.sections[index].start + 1;
+        let last = match &self.sections[index].steps {
+            Some(steps) => index + steps.span(),
+            None => index,
         };
-        details.expanded = !details.expanded;
-        if let Some(item) = details.unopened.take() {
-            let folders: Vec<_> = self.folders.iter().map(PathBuf::as_path).collect();
-            section.fill_details(&item, &folders);
+        let old = self.sections[last].end();
+        if last > index {
+            self.fold(index);
+        } else {
+            let section = &mut self.sections[index];
+            let Some(details) = &mut section.details else {
+                return;
+            };
+            details.expanded = !details.expanded;
+            if let Some(item) = details.unopened.take() {
+                let folders: Vec<_> = self.folders.iter().map(PathBuf::as_path).collect();
+                section.fill_details(&item, &folders);
+            }
         }
-        let after = section.len() - 1;
-        self.list.pause_following_tail();
-        self.list.splice(start..start + before, after);
-        let mut offset = start + after;
+        let mut offset = self.sections[index].end();
         for section in &mut self.sections[index + 1..] {
             section.start = offset;
             offset = section.end();
         }
-        self.map_rows(start..start + before, start + after);
+        let end = self.sections[last].end();
+        self.list.pause_following_tail();
+        self.list.splice(start..old, end - start);
+        self.map_rows(start..old, end);
         self.selection = None;
         cx.notify();
     }
@@ -676,6 +757,7 @@ impl Live {
             .pt(px(section.gap(part)))
             .text_size(px(15.))
             .line_height(px(24.))
+            .when(section.nested, |row| row.pl(px(23.)))
             .text_color(rgb(0xe8e6f0));
         let content = match section.key {
             Key::Prompt(_) => row.items_end().child(
@@ -717,6 +799,7 @@ impl Live {
                     canvas(|_, _, _| (), move |bounds, _, _, _| room.set(Some(bounds))).size_full(),
                 )
             }
+            Key::Steps(_) => row.child(section.steps_row(section_ix, cx.entity())),
             Key::Item(_) => match &section.details {
                 Some(details) if part == 0 => row.child(details.header(section_ix, cx.entity())),
                 Some(details) => {
@@ -1028,73 +1111,6 @@ impl Live {
         )
         .absolute()
         .size_full()
-    }
-}
-
-impl Details {
-    fn header(&self, index: usize, view: Entity<Live>) -> impl IntoElement {
-        div()
-            .id(("live-disclosure", index))
-            .debug_selector(move || format!("live-disclosure-{index}"))
-            .flex()
-            .items_center()
-            .gap(px(9.))
-            .h(px(35.))
-            .w_full()
-            .px(px(12.))
-            .rounded(px(8.))
-            .bg(rgb(0x28282f))
-            .hover(|s| s.bg(rgb(0x32323c)))
-            .cursor_pointer()
-            .text_size(px(13.))
-            .text_color(rgb(0xc3c1cf))
-            .child(
-                div()
-                    .w(px(10.))
-                    .text_color(rgb(0xbaaef2))
-                    .child(if self.expanded { "⌄" } else { "›" }),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .max_w(relative(0.5))
-                    .truncate()
-                    .child(self.title.clone()),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .when(!self.summary.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .debug_selector(|| "live-summary".into())
-                                .truncate()
-                                .font_family("Menlo")
-                                .text_size(px(12.))
-                                .text_color(rgb(0x9996a8))
-                                .child(self.summary.clone()),
-                        )
-                    }),
-            )
-            .when(self.finished, |el| {
-                let status = |name: &'static str, color: u32, label: &'static str| {
-                    div()
-                        .debug_selector(move || name.into())
-                        .flex_shrink_0()
-                        .text_color(rgb(color))
-                        .child(label)
-                };
-                el.child(match (self.declined, self.error) {
-                    (true, _) => status("live-declined", 0xffbf9f, "Declined"),
-                    (false, true) => status("live-failed", 0xffafbc, "Failed"),
-                    (false, false) => status("live-done", 0x87dcbd, "✓"),
-                })
-            })
-            .acts_on(Serial(index))
-            .on_click(move |&Serial(index), _, cx| {
-                view.update(cx, |live, cx| live.toggle(index, cx))
-            })
     }
 }
 

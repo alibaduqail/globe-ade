@@ -1,4 +1,4 @@
-use super::{Key, Live, Update};
+use super::{Key, Live, Section, Update};
 use crate::{graph::Graph, theme::Theme};
 use globe_core::claude::{self, Decoder};
 use globe_core::session::{
@@ -8,6 +8,7 @@ use gpui::{
     App, AppContext, Entity, Modifiers, MouseButton, Pixels, Point, ScrollDelta, ScrollEvent,
     TestAppContext, VisualTestContext, point, px, size,
 };
+use serde_json::json;
 use std::{path::Path, time::Duration};
 
 impl Live {
@@ -29,6 +30,13 @@ fn open(cx: &mut TestAppContext) -> (Entity<Live>, &mut VisualTestContext) {
     cx.simulate_resize(size(px(820.), px(620.)));
     cx.run_until_parked();
     (live, cx)
+}
+
+fn press(cx: &mut VisualTestContext, name: &'static str) {
+    let place = cx
+        .debug_bounds(name)
+        .unwrap_or_else(|| panic!("missing {name}"));
+    cx.simulate_click(place.center(), Modifiers::default());
 }
 
 pub(super) fn sync(view: &Entity<Live>, session: &Session, cx: &mut VisualTestContext) {
@@ -66,17 +74,20 @@ fn recorded_tools_expand_and_collapse_independently(cx: &mut TestAppContext) {
         sync(&view, &session, cx);
     }
     assert!(cx.debug_bounds("live-detail").is_none());
-    let first = cx.debug_bounds("live-disclosure-2").unwrap().center();
+    // Both calls are behind one line.
+    assert!(cx.debug_bounds("live-disclosure-3").is_none());
+    press(cx, "live-steps-2");
+    let first = cx.debug_bounds("live-disclosure-3").unwrap().center();
     cx.simulate_click(first, Modifiers::default());
     assert!(cx.debug_bounds("live-detail").is_some());
     view.read_with(cx, |live, _| {
         assert_eq!(live.finished_turns, 1);
-        let tool = live.sections[2].details.as_ref().unwrap();
+        let tool = live.sections[3].details.as_ref().unwrap();
         assert!(tool.expanded);
         assert!(tool.output.as_ref().unwrap().len() > 0);
-        assert!(!live.sections[3].details.as_ref().unwrap().expanded);
+        assert!(!live.sections[4].details.as_ref().unwrap().expanded);
     });
-    let first = cx.debug_bounds("live-disclosure-2").unwrap().center();
+    let first = cx.debug_bounds("live-disclosure-3").unwrap().center();
     cx.simulate_click(first, Modifiers::default());
     assert!(cx.debug_bounds("live-detail").is_none());
     assert!(cx.debug_bounds("live-answer").is_some());
@@ -137,7 +148,7 @@ fn a_collapsed_tool_shows_the_result_that_arrived_after_its_input(cx: &mut TestA
     let block: BlockId = serde_json::from_str("5").unwrap();
     let call = ToolCallId::new("call");
     let tool = |live: &Live| {
-        let section = &live.sections[2];
+        let section = &live.sections[3];
         let details = section.details.as_ref().unwrap();
         let output = details.output.as_ref().map(|o| o.part(0).to_string());
         (details.finished, details.input.len(), output)
@@ -166,7 +177,7 @@ fn a_collapsed_tool_shows_the_result_that_arrived_after_its_input(cx: &mut TestA
         assert_eq!(tool(live), (true, 0, None));
         assert_eq!(live.list.item_count(), 3);
     });
-    view.update(cx, |live, cx| live.toggle(2, cx));
+    view.update(cx, |live, cx| live.toggle(3, cx));
     view.read_with(cx, |live, _| {
         assert_eq!(tool(live), (true, 1, Some("src".to_owned())));
         assert_eq!(live.list.item_count(), 5);
@@ -463,6 +474,8 @@ fn a_closed_row_says_what_the_call_did(cx: &mut TestAppContext) {
     let (view, cx) = open(cx);
     let recording = include_str!("../../../../fixtures/claude-code/tool.jsonl");
     replay(&view, recording, cx);
+    assert!(cx.debug_bounds("live-summary").is_none());
+    press(cx, "live-steps-2");
     assert!(cx.debug_bounds("live-summary").is_some());
 }
 
@@ -482,9 +495,9 @@ fn an_open_row_cuts_a_long_input_into_pieces_that_keep_its_lines(cx: &mut TestAp
         aborted: false,
     });
     sync(&view, &session, cx);
-    view.update(cx, |live, cx| live.toggle(2, cx));
+    view.update(cx, |live, cx| live.toggle(3, cx));
     view.read_with(cx, |live, _| {
-        let details = live.sections[2].details.as_ref().unwrap();
+        let details = live.sections[3].details.as_ref().unwrap();
         assert_eq!(details.summary.as_str(), "echo 0 …");
         let names: Vec<_> = details.input.iter().map(|p| p.name.as_deref()).collect();
         assert_eq!(names, [Some("timeout"), Some("command"), None, None, None]);
@@ -595,4 +608,156 @@ fn a_release_outside_the_window_ends_the_drag(cx: &mut TestAppContext) {
     cx.simulate_mouse_move(at(500.), MouseButton::Left, Modifiers::default());
     cx.run_until_parked();
     assert_eq!(place(cx), held);
+}
+
+/// A turn whose steps come one at a time.
+struct Working<'a> {
+    view: Entity<Live>,
+    cx: &'a mut VisualTestContext,
+    session: Session,
+    next: u64,
+}
+
+impl<'a> Working<'a> {
+    fn new(cx: &'a mut TestAppContext) -> Self {
+        let (view, cx) = open(cx);
+        let mut session = Session::new();
+        session.apply(Event::Sent(Command::Prompt("Go".into())));
+        Self {
+            view,
+            cx,
+            session,
+            next: 1,
+        }
+    }
+
+    fn block(&mut self, content: BlockContent) {
+        let block = serde_json::from_value(self.next.into()).unwrap();
+        self.next += 1;
+        self.session.apply(Event::BlockCompleted {
+            block,
+            content,
+            aborted: false,
+        });
+        self.sync();
+    }
+
+    fn call(&mut self, name: &str, input: serde_json::Value) -> ToolCallId {
+        let call = ToolCallId::new(format!("call-{}", self.next));
+        self.block(BlockContent::ToolCall {
+            call: call.clone(),
+            name: name.into(),
+            input,
+        });
+        call
+    }
+
+    fn result(&mut self, call: ToolCallId, is_error: bool) {
+        self.session.apply(Event::ToolFinished {
+            call,
+            output: "out".into(),
+            is_error,
+        });
+        self.sync();
+    }
+
+    fn done(&mut self, name: &str, input: serde_json::Value) {
+        let call = self.call(name, input);
+        self.result(call, false);
+    }
+
+    fn finish(&mut self, outcome: Outcome) {
+        self.session.apply(Event::TurnFinished { outcome });
+        self.sync();
+    }
+
+    fn sync(&mut self) {
+        sync(&self.view, &self.session, self.cx);
+    }
+
+    /// Each row of steps on screen, as VoiceOver would read it.
+    fn lines(&self) -> Vec<String> {
+        self.view.read_with(self.cx, |live, _| {
+            let shown = live.sections.iter().filter(|section| section.len() > 0);
+            shown.filter_map(Section::spoken).collect()
+        })
+    }
+
+    fn rows(&self) -> usize {
+        self.view
+            .read_with(self.cx, |live, _| live.list.item_count())
+    }
+}
+
+#[gpui::test]
+fn steps_share_one_line_that_names_the_one_at_hand_and_then_counts_them(cx: &mut TestAppContext) {
+    let mut turn = Working::new(cx);
+    turn.done("Bash", json!({ "command": "ls" }));
+    // One step needs no line above it.
+    assert_eq!(turn.lines(), ["Ran ls"]);
+    let rows = turn.rows();
+    turn.done("Read", json!({ "file_path": "/project/a.rs" }));
+    turn.done("Read", json!({ "file_path": "/project/a.rs" }));
+    let call = turn.call("Bash", json!({ "command": "cargo test" }));
+    assert_eq!(turn.lines(), ["Running cargo test"]);
+    assert!(turn.cx.debug_bounds("live-count").is_some());
+    turn.result(call, false);
+    assert_eq!(turn.lines(), ["Ran cargo test"]);
+    assert_eq!(turn.rows(), rows);
+
+    turn.block(BlockContent::Text("Both pass.".into()));
+    assert_eq!(turn.lines(), ["Ran 2 commands, read 1 file"]);
+    assert!(turn.cx.debug_bounds("live-count").is_none());
+    // Steps after the text are a run of their own.
+    turn.block(BlockContent::Thinking("Now the edit".into()));
+    turn.done(
+        "Edit",
+        json!({ "file_path": "/project/b.rs", "old_string": "a", "new_string": "b" }),
+    );
+    turn.finish(Outcome::Completed);
+    assert_eq!(
+        turn.lines(),
+        ["Ran 2 commands, read 1 file", "Edited 1 file"]
+    );
+
+    press(turn.cx, "live-steps-2");
+    let open = [
+        "Ran 2 commands, read 1 file",
+        "Ran ls",
+        "Read a.rs",
+        "Read a.rs",
+        "Ran cargo test",
+    ];
+    assert_eq!(turn.lines()[..5], open);
+    press(turn.cx, "live-steps-2");
+    assert_eq!(
+        turn.lines(),
+        ["Ran 2 commands, read 1 file", "Edited 1 file"]
+    );
+}
+
+#[gpui::test]
+fn a_step_the_user_opened_stays_open_when_more_follow(cx: &mut TestAppContext) {
+    let mut turn = Working::new(cx);
+    turn.done("Bash", json!({ "command": "ls" }));
+    press(turn.cx, "live-disclosure-3");
+    assert!(turn.cx.debug_bounds("live-detail").is_some());
+    turn.done("Bash", json!({ "command": "pwd" }));
+    assert!(turn.cx.debug_bounds("live-detail").is_some());
+    assert_eq!(turn.lines(), ["Ran pwd", "Ran ls", "Ran pwd"]);
+}
+
+#[gpui::test]
+fn a_closed_line_says_what_failed_and_that_a_stopped_step_is_over(cx: &mut TestAppContext) {
+    let mut turn = Working::new(cx);
+    let call = turn.call("Bash", json!({ "command": "false" }));
+    turn.result(call, true);
+    turn.call("Bash", json!({ "command": "sleep 100" }));
+    assert_eq!(turn.lines(), ["Running sleep 100"]);
+    assert!(turn.cx.debug_bounds("live-failed").is_some());
+    turn.finish(Outcome::Interrupted);
+    assert_eq!(turn.lines(), ["Ran 2 commands"]);
+    assert!(turn.cx.debug_bounds("live-failed").is_some());
+    press(turn.cx, "live-steps-2");
+    assert_eq!(turn.lines()[1..], ["Ran false", "Ran sleep 100"]);
 }

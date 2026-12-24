@@ -30,7 +30,7 @@ Globe settles a thread a week after its last prompt or finished turn. It checks 
 
 A request shows the tool's input as text, never as JSON. A file inside the thread's folder is named from there. An edit shows removed lines in red and added lines in green, a command keeps its line breaks, and every other field is listed by name, also ones Globe doesn't know. One-line fields come before long ones. Characters that don't show or that change the direction of text are written out, such as `\u{202e}`. A request with more out of view says **More below** until it is scrolled to the end.
 
-A closed tool row has the tool and one line of what it did: the command's first line, the file or the search. An open row shows the input as the request did. A call the user refused says **Declined**, also after a restart, and any other error says **Failed**.
+The steps between two pieces of a reply, which are its tool calls and thinking, share one line. While the agent is at them, the line names the step at hand, such as **Running** `cargo test`, with how many there are. Afterwards it counts them, such as **Ran 6 commands, read 2 files**, and a file counts once. It also says how many failed or were declined. Click it to see each step, and click a step to see its input and output. One step alone shows itself, without a line above it. A step that was opened while it was alone stays in view when more follow. An open step shows the input as the request did. A call the user refused says **Declined**, also after a restart, and any other error says **Failed**.
 
 ## Allow and Stop from the keyboard
 
@@ -66,6 +66,6 @@ To check it live with Claude Code on Manual and Haiku, ask it to run `python3 -c
 | Sidebar | `new-thread`, `thread-0`, `thread-status-0`, `thread-menu`, `waiting-threads`, `running-threads`, `draft-threads`, `draft-line-0`, `pinned-threads`, `other-threads`, `settled`, `archived` |
 | Thread | `rename`, `rename-save`, `rename-cancel`, `settle`, `settled-note`, `archive`, `composer`, `send`, `stop` |
 | Request | `request`, `choice-0-0`, `allow`, `deny`, `allow-session`, `session-offer`, `allowed`, `ask-again`, `readable-file`, `readable-removed`, `readable-added`, `more-below` |
-| Reply | `live-transcript`, `live-answer`, `live-disclosure-2`, `live-summary`, `live-done`, `live-failed`, `live-declined`, `live-detail`, `latest` |
+| Reply | `live-transcript`, `live-answer`, `live-steps-2`, `live-count`, `live-disclosure-3`, `live-summary`, `live-failed`, `live-declined`, `live-detail`, `latest` |
 
 Thread, choice and disclosure indices depend on the conversation. Restore uses the same selector as Archive, and Reopen the same as Settle. Answer uses the same selector as Allow once.

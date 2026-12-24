@@ -41,14 +41,23 @@ export type DeviceRow = Device & {
   online: boolean | null;
   /** The devices still listed that it approved, or that those did, and so on. */
   approved: string[];
+  /** The name of the device that signed it in. `null` for the first one. */
+  approvedBy: string | null;
 };
 
 export type RequestRow = {
   id: number;
+  /** For `remove`, if the person sees too late that the codes differ. */
+  device: string;
   name: string;
   kind: Device['kind'];
   /** Six digits, a moment after the request is opened. Before, there are none. */
   code: string | null;
+  /**
+   * It is on the list now. The person may still have to compare the code on
+   * the new device, so this stays until they close it.
+   */
+  approved: boolean;
 };
 
 type Problem = Extract<Merged, { ok: false }>['problem'];
@@ -77,17 +86,27 @@ function notAppended(code: string): Refusal {
   }
 }
 
-/** Who approved whom, of the devices that are still listed. */
-function approvals(entries: Entry[], devices: Device[]): Map<string, string[]> {
-  const added = new Map<string, string[]>();
+type Approvals = Pick<DeviceRow, 'approved' | 'approvedBy'>;
+
+/** Who approved whom, for each device that is still listed. */
+function approvals({ entries, state }: SignedList): Map<string, Approvals> {
+  const names = new Map<string, string>();
+  const signers = new Map<string, string>();
   for (const { body } of entries) {
     const { by, add } = JSON.parse(body) as Body;
-    if (add && add.id !== by) added.set(by, [...(added.get(by) ?? []), add.id]);
+    if (!add) continue;
+    names.set(add.id, add.name);
+    if (add.id !== by) signers.set(add.id, by);
   }
   const below = (id: string): string[] =>
-    (added.get(id) ?? []).flatMap((other) => [other, ...below(other)]);
-  const listed = new Set(devices.map((device) => device.id));
-  return new Map(devices.map(({ id }) => [id, below(id).filter((other) => listed.has(other))]));
+    [...signers].flatMap(([other, by]) => (by === id ? [other, ...below(other)] : []));
+  const isListed = (id: string) => state.devices.some((device) => device.id === id);
+  return new Map(
+    state.devices.map(({ id }) => {
+      const approvedBy = names.get(signers.get(id) ?? '') ?? null;
+      return [id, { approved: below(id).filter(isListed), approvedBy }];
+    }),
+  );
 }
 
 export function createMembership(
@@ -100,7 +119,6 @@ export function createMembership(
     /** A signed entry took this phone off the list. */
     removed(): void;
     cutOff(why: CutOff): void;
-    newer(): void;
   },
 ) {
   const { keys, account } = saved;
@@ -110,11 +128,18 @@ export function createMembership(
   let approver = newApprover();
   let online: string[] | null = null;
   let over = false;
+  /**
+   * The relay sent an entry of a newer Globe. Anybody can write one, so this
+   * is not saved, and is forgotten when the connection ends.
+   */
+  let newer = false;
+  /** What was approved here, until the person has seen enough of it. */
+  let approved: RequestRow[] = [];
   let ids = 0;
   const replies = new Map<number, (code: string) => void>();
   /** One merge at a time, each on top of the one before. */
   let merging: Promise<unknown> = Promise.resolve();
-  let rows: { list: SignedList; approved: Map<string, string[]> } | null = null;
+  let rows: { list: SignedList; approvals: Map<string, Approvals> } | null = null;
 
   function newApprover() {
     return createApprover({ id: keys.id, first: saved.list.state.hashes[0]! }, relay.random);
@@ -158,6 +183,7 @@ export function createMembership(
     ended() {
       pipe = null;
       answered = null;
+      newer = false;
       approver = newApprover();
       const waiting = [...replies.values()];
       replies.clear();
@@ -244,11 +270,10 @@ export function createMembership(
     const problem = await merge(entries);
     if (over || !problem) return;
     if (problem === 'forked') return fork();
-    if (problem === 'newer') {
-      stop();
-      return on.newer();
-    }
-    link.lose();
+    // What follows an entry that can't be read can't be read either.
+    if (problem !== 'newer' && !newer) return link.lose();
+    newer = true;
+    on.changed();
   }
 
   function fork() {
@@ -322,30 +347,39 @@ export function createMembership(
     return kind === 'phone' ? null : (online?.includes(id) ?? false);
   }
 
+  /** The requests as the relay has them. */
+  function live(): RequestRow[] {
+    return approver.requests.map(({ join: id, device, code }) => ({
+      id,
+      device: device.id,
+      name: device.name,
+      kind: device.kind,
+      code: code && showCode(code),
+      approved: false,
+    }));
+  }
+
   return {
+    get newer() {
+      return newer;
+    },
     get saved() {
       return saved;
     },
     get devices(): DeviceRow[] {
       const { list } = saved;
-      if (rows?.list !== list) {
-        rows = { list, approved: approvals(list.entries, list.state.devices) };
-      }
-      const { approved } = rows;
+      if (rows?.list !== list) rows = { list, approvals: approvals(list) };
+      const { approvals: found } = rows;
       return list.state.devices.map((device) => ({
         ...device,
         self: device.id === keys.id,
         online: device.id === keys.id ? null : isOnline(device),
-        approved: approved.get(device.id)!,
+        ...found.get(device.id)!,
       }));
     },
     get requests(): RequestRow[] {
-      return approver.requests.map(({ join, device, code }) => ({
-        id: join,
-        name: device.name,
-        kind: device.kind,
-        code: code && showCode(code),
-      }));
+      const isNew = ({ id }: RequestRow) => !approved.some((one) => one.id === id);
+      return [...approved, ...live().filter(isNew)];
     },
     /** Whether to try a computer. Until the relay has said it, it may be there. */
     reachable: (id: string) => online?.includes(id) ?? true,
@@ -362,11 +396,18 @@ export function createMembership(
     },
     closeRequest(id: number) {
       approver.close(id);
+      approved = approved.filter((one) => one.id !== id);
       on.changed();
     },
     async approve(id: number): Promise<Refusal | null> {
       const device = approver.approve(id);
-      return device ? append({ add: device }) : notAppended('gone');
+      const row = live().find((one) => one.id === id);
+      if (!device || !row) return notAppended('gone');
+      const refused = await append({ add: device });
+      if (refused) return refused;
+      approved = [...approved, { ...row, approved: true }];
+      on.changed();
+      return null;
     },
     refuse(id: number) {
       send(approver.refuse(id));

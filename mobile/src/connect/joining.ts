@@ -216,6 +216,8 @@ export function createJoining(
     const checked = await checkSlowly(entries, relay.pause);
     if (over) return;
     if (checked.ok) {
+      // From here on the names are what was signed, and not the relay's word.
+      if (hello) hello.names = new Map(checked.state.devices.map((one) => [one.id, one]));
       const { by } = JSON.parse((entries[0] as Entry).body) as Body;
       const isListed = checked.state.devices.some((one) => one.id === device.id);
       // It started this list itself, and stopped before it could write that down.

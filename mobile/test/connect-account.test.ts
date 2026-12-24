@@ -335,8 +335,31 @@ test('approving: the code comes when the request is opened, and both see the sam
   assert.equal(await r.actions.approve(request.id), null);
   await settle();
   second.state('joined');
+  assert.deepEqual(
+    r.state('joined').devices.map((one) => [one.name, one.approvedBy]),
+    [
+      ['This phone', null],
+      ['Second phone', 'This phone'],
+    ],
+  );
+});
+
+test('approving: the code stays to be compared until the person closes it', async () => {
+  const r = await joined();
+  const { second, request } = await requestOf(r);
+  r.actions.openRequest(request.id);
+  await settle();
+  const { code } = r.state('joined').requests[0]!;
+  assert.equal(await r.actions.approve(request.id), null);
+  await settle();
+  const shown = second.joining('compare');
+  assert.deepEqual([shown.approved, shown.by, shown.code], [true, 'This phone', code]);
+  await r.reconnect();
+  const { requests } = r.state('joined');
+  assert.deepEqual(requests.map((one) => [one.code, one.approved]), [[code, true]]);
+  assert.equal(await r.actions.remove(requests[0]!.device), null, 'the codes were not the same');
+  r.actions.closeRequest(request.id);
   assert.deepEqual(r.state('joined').requests, []);
-  assert.deepEqual(r.state('joined').devices.map((one) => one.name), ['This phone', 'Second phone']);
 });
 
 test('approving: a request can be refused', async () => {
@@ -511,8 +534,11 @@ test('an entry of a newer Globe asks for an update and keeps everything', async 
   await settle();
   assert.equal(r.state('update_needed').notice.update, 'app');
   assert.equal(r.account.reachable(computer.device.id), null);
-  assert.equal(r.clock.pending(), 0);
-  assert.ok(r.secrets.get(CONNECT_KEY));
+  assert.doesNotMatch(r.secrets.get(CONNECT_KEY)!, /\\"v\\":2/);
+  // Nobody signed that. It may have been the relay's own.
+  await r.reconnect();
+  assert.equal(r.state('joined').devices.length, 3);
+  assert.equal(r.account.reachable(computer.device.id), false);
 });
 
 test('an old list from the relay takes nothing back', async () => {

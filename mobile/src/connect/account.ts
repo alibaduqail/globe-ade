@@ -39,8 +39,11 @@ export type ConnectState =
     }
   /** Nothing goes over Globe Connect until the person tries again, joins again or leaves. */
   | { phase: 'cut_off'; who: string; reason: CutOff; notice: Refusal }
-  /** Only a newer app can go on. Nothing is lost. */
-  | { phase: 'update_needed'; notice: Refusal };
+  /**
+   * An entry on the list is of a newer Globe. Nothing is lost, and nothing goes
+   * over Globe Connect. It ends with a newer app, or if the relay takes it back.
+   */
+  | { phase: 'update_needed'; who: string; notice: Refusal };
 
 export const CONNECT_KEY = 'globe.connect';
 
@@ -104,7 +107,7 @@ export function createAccount(
   const relay = deps.relay && address ? createRelay(deps.relay, address, deps.clock) : null;
   let saved = relay ? read(deps.secrets) : null;
   let notice: Refusal | null = null;
-  let stopped: CutOff | 'newer' | null = null;
+  let stopped: CutOff | null = null;
   let joining: ReturnType<typeof createJoining> | null = null;
   let membership: ReturnType<typeof createMembership> | null = null;
   let foreground = true;
@@ -203,10 +206,6 @@ export function createAccount(
         notice = null;
         on.changed();
       },
-      newer() {
-        stopped = 'newer';
-        on.changed();
-      },
     });
     follow(membership);
     membership.start();
@@ -218,11 +217,11 @@ export function createAccount(
     if (joining) {
       return { phase: 'joining', connection: joining.connection(), ...joining.state };
     }
-    if (stopped === 'newer') return { phase: 'update_needed', notice: NEWER };
     const { who } = saved as JoinedSaved;
     if (stopped) {
       return { phase: 'cut_off', who, reason: stopped, notice: notice ?? CUT_OFF[stopped] };
     }
+    if (membership?.newer) return { phase: 'update_needed', who, notice: NEWER };
     const { devices, requests } = membership ?? { devices: [], requests: [] };
     const connection = membership?.connection() ?? { phase: 'stopped' };
     return { phase: 'joined', who, connection, devices, requests };
@@ -240,7 +239,7 @@ export function createAccount(
     },
     /** `null` while no computer can be opened. */
     reachable: (id: string): boolean | null =>
-      membership && !stopped ? membership.reachable(id) : null,
+      membership && !stopped && !membership.newer ? membership.reachable(id) : null,
     openComputer(id: string, events: SocketEvents) {
       if (!membership || stopped) throw new Error('not joined');
       return membership.openComputer(id, events);
@@ -268,9 +267,9 @@ export function createAccount(
     actions: {
       /** Starts to join, or to join again. Then open `url` of the new state. */
       signIn(name: string) {
-        if (!relay || joining || (saved && (!stopped || stopped === 'newer'))) return;
+        if (!relay || joining || (saved && !stopped)) return;
         const before =
-          saved?.step === 'joined' ? { joined: saved, reason: stopped as CutOff } : null;
+          saved?.step === 'joined' && stopped ? { joined: saved, reason: stopped } : null;
         const next: Saved = {
           step: 'joining',
           ticket: encode(relay.random(32)),
@@ -341,8 +340,8 @@ export function createAccount(
       /** Tries again at once. */
       retry() {
         if (joining) return joining.start();
-        if (!saved || stopped === 'forked' || stopped === 'newer') return;
-        if (membership?.connection().phase === 'connected') return;
+        if (!saved || stopped === 'forked') return;
+        if (membership?.connection().phase === 'connected' && !membership.newer) return;
         end();
         notice = null;
         begin();

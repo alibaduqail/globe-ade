@@ -88,7 +88,8 @@ pub(super) struct Host {
     reaching: Option<Task<()>>,
     /// Set by a quit that stops the agents too.
     stop: bool,
-    linked_before: bool,
+    /// The hosts this window has linked to, one after another.
+    links: usize,
 }
 
 enum Step {
@@ -149,7 +150,7 @@ impl Host {
             deaths: Vec::new(),
             reaching: None,
             stop: false,
-            linked_before: false,
+            links: 0,
         }
     }
 
@@ -213,7 +214,8 @@ impl Shell {
 
     fn linked(&mut self, greeted: Greeted, window: &mut Window, cx: &mut Context<Self>) -> Says {
         let working = greeted.working();
-        let first = !std::mem::replace(&mut self.host.linked_before, true);
+        let first = self.host.links == 0;
+        self.host.links += 1;
         if self.engine.link(greeted).is_err() {
             self.lost(window, cx);
             return self.host.says;
@@ -358,5 +360,242 @@ impl Shell {
     ) {
         self.host.stop = true;
         cx.quit();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{At, Says};
+    use crate::{
+        shell::{Quit, Shell, Startup},
+        spaces::{Project, Settings},
+        theme::Theme,
+    };
+    use globe_engine::{
+        archive::Worker,
+        engine::{Engine, Left},
+        thread::Action,
+    };
+    use gpui::{AppContext, Entity, TestAppContext, VisualTestContext};
+    use std::{
+        net::Shutdown,
+        os::unix::net::{UnixListener, UnixStream},
+        sync::{Arc, Mutex, mpsc},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    /// A host in this process, on a real socket, with a fake CLI that never
+    /// finishes a turn.
+    struct Served {
+        dir: tempfile::TempDir,
+        engine: Engine,
+        /// How each link ended.
+        left: mpsc::Receiver<Left>,
+        links: Arc<Mutex<Vec<UnixStream>>>,
+    }
+
+    impl Served {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("project");
+            std::fs::create_dir(&root).unwrap();
+            let project = Project {
+                root: root.canonicalize().unwrap(),
+                theme: Theme::for_space(0),
+                profile: Default::default(),
+                last_thread: None,
+                groups: Default::default(),
+                used_ms: 0,
+            };
+            Settings {
+                projects: vec![project],
+                ..Default::default()
+            }
+            .save(&dir.path().join("spaces.json"))
+            .unwrap();
+            let agent = dir.path().join("agent");
+            globe_testing::script(&agent, "#!/bin/sh\nexec cat >/dev/null\n");
+            let engine = Engine::new(Some(Worker::start(dir.path().to_owned())));
+            engine.use_program(agent);
+            let listener =
+                UnixListener::bind(globe_host::socket_path(dir.path()).unwrap()).unwrap();
+            let (tell, left) = mpsc::channel();
+            let links = Arc::new(Mutex::new(Vec::new()));
+            let (serving, held) = (engine.clone(), links.clone());
+            thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    held.lock().unwrap().push(stream.try_clone().unwrap());
+                    let (engine, tell) = (serving.clone(), tell.clone());
+                    thread::spawn(move || {
+                        if let Ok(how) = engine.serve(stream, "test") {
+                            let _ = tell.send(how);
+                        }
+                    });
+                }
+            });
+            Self {
+                dir,
+                engine,
+                left,
+                links,
+            }
+        }
+
+        fn open<'a>(
+            &self,
+            cx: &'a mut TestAppContext,
+        ) -> (Entity<Shell>, &'a mut VisualTestContext) {
+            let (shell, view) = self.launch(cx, "test");
+            until(view, |_| self.engine.has_window());
+            (shell, view)
+        }
+
+        /// Opens a window of the build named, whether or not it can link.
+        fn launch<'a>(
+            &self,
+            cx: &'a mut TestAppContext,
+            build: &str,
+        ) -> (Entity<Shell>, &'a mut VisualTestContext) {
+            cx.executor().allow_parking();
+            cx.update(crate::initialize);
+            let mut startup = Startup::begin(Some(self.dir.path().join("spaces.json")));
+            startup.host = Some(At {
+                data: self.dir.path().to_owned(),
+                build: build.into(),
+                program: None,
+            });
+            let mut shell = None;
+            let (_, view) = cx.add_window_view(|window, cx| {
+                let made = cx.new(|cx| Shell::new(startup, window, cx));
+                shell = Some(made.clone());
+                gpui_component::Root::new(made, window, cx)
+            });
+            (shell.unwrap(), view)
+        }
+
+        /// Cuts the link, as a host that dies does.
+        fn cut(&self) {
+            for link in self.links.lock().unwrap().drain(..) {
+                let _ = link.shutdown(Shutdown::Both);
+            }
+        }
+
+        fn left(&self) -> Left {
+            self.left.recv_timeout(Duration::from_secs(20)).unwrap()
+        }
+    }
+
+    impl Drop for Served {
+        fn drop(&mut self) {
+            self.engine.shutdown();
+        }
+    }
+
+    #[track_caller]
+    fn until(cx: &mut VisualTestContext, mut done: impl FnMut(&mut VisualTestContext) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            cx.run_until_parked();
+            if done(cx) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "not done after 20 s");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Sends a prompt from the window, and waits until both sides see the turn.
+    fn work(served: &Served, shell: &Entity<Shell>, cx: &mut VisualTestContext) {
+        let thread = cx.read(|cx| {
+            let shell = shell.read(cx);
+            let space = &shell.spaces[0];
+            let id = space.threads[space.selected].read(cx).id().to_owned();
+            shell.engine.thread(&id).unwrap()
+        });
+        thread.desk(Action::Submit("Go".into())).unwrap();
+        until(cx, |cx| {
+            let seen = cx.read(|cx| shell.read(cx).engine.working());
+            seen == 1 && served.engine.working() == 1
+        });
+    }
+
+    fn close(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
+        cx.update(|_, cx| shell.update(cx, |shell, cx| shell.shutdown(cx)));
+    }
+
+    #[gpui::test]
+    fn quitting_with_nothing_running_asks_nothing_and_ends_the_host(cx: &mut TestAppContext) {
+        let served = Served::new();
+        let (shell, cx) = served.open(cx);
+        cx.dispatch_action(Quit);
+        assert!(!cx.has_pending_prompt());
+        close(&shell, cx);
+        assert_eq!(served.left(), Left::End { now: true });
+    }
+
+    #[gpui::test]
+    fn quitting_over_work_asks_and_stop_ends_it(cx: &mut TestAppContext) {
+        let served = Served::new();
+        let (shell, cx) = served.open(cx);
+        work(&served, &shell, cx);
+        cx.dispatch_action(Quit);
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        cx.dispatch_action(Quit);
+        cx.simulate_prompt_answer("Stop Everything and Quit");
+        cx.run_until_parked();
+        close(&shell, cx);
+        assert_eq!(served.left(), Left::End { now: true });
+    }
+
+    #[gpui::test]
+    fn closing_over_work_leaves_it_running(cx: &mut TestAppContext) {
+        let served = Served::new();
+        let (shell, cx) = served.open(cx);
+        work(&served, &shell, cx);
+        cx.dispatch_action(Quit);
+        cx.simulate_prompt_answer("Close Window and Keep Going");
+        cx.run_until_parked();
+        close(&shell, cx);
+        assert_eq!(served.left(), Left::Bye);
+        assert_eq!(served.engine.working(), 1);
+
+        // The next window says so.
+        let (again, cx) = served.open(cx);
+        until(cx, |cx| {
+            cx.read(|cx| again.read(cx).host.says == Says::Kept(1))
+        });
+        assert!(cx.debug_bounds("host-line").is_some());
+    }
+
+    #[gpui::test]
+    fn a_host_that_keeps_dying_is_left_until_the_user_tries_again(cx: &mut TestAppContext) {
+        let served = Served::new();
+        let (shell, cx) = served.open(cx);
+        // Each cut waits for the window to have linked again.
+        for links in 1..=3 {
+            until(cx, |cx| cx.read(|cx| shell.read(cx).host.links == links));
+            served.cut();
+        }
+        until(cx, |cx| {
+            cx.read(|cx| shell.read(cx).host.says == Says::Gone)
+        });
+        assert!(!served.engine.has_window());
+        cx.update(|window, cx| shell.update(cx, |shell, cx| shell.try_again(window, cx)));
+        until(cx, |_| served.engine.has_window());
+    }
+
+    #[gpui::test]
+    fn another_builds_host_is_told_to_finish_and_can_be_stopped(cx: &mut TestAppContext) {
+        let served = Served::new();
+        let (shell, cx) = served.launch(cx, "a newer build");
+        until(cx, |cx| {
+            cx.read(|cx| shell.read(cx).host.says == Says::Updating)
+        });
+        assert_eq!(served.left(), Left::End { now: false });
+        cx.update(|_, cx| shell.update(cx, |shell, cx| shell.stop_old(cx)));
+        assert_eq!(served.left(), Left::End { now: true });
+        assert!(!served.engine.has_window());
     }
 }

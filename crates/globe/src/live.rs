@@ -1,5 +1,6 @@
 mod chunks;
 mod drift;
+mod globe;
 mod reveal;
 mod steps;
 
@@ -63,6 +64,9 @@ pub(crate) struct Live {
     room: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Where this frame draws the words that move.
     words: Words,
+    /// When the small globe started to turn. It moves in the frames that the
+    /// large one asks for, and asks for none.
+    born: Instant,
     /// Wakes the view for the next frame of a slow motion.
     timer: Option<Task<()>>,
 }
@@ -386,6 +390,7 @@ impl Live {
             reveal: Reveal::new(graph, cx.background_executor().now()),
             room: Rc::default(),
             words: Words::default(),
+            born: cx.background_executor().now(),
             timer: None,
         }
     }
@@ -746,6 +751,13 @@ impl Live {
 
     fn row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         work::drew(Part::MessageRow);
+        let turn = match reduce_motion(cx) {
+            true => 0.,
+            false => {
+                let now = cx.background_executor().now();
+                globe::turned(now.saturating_duration_since(self.born).as_secs_f32())
+            }
+        };
         let section_ix = self.sections.partition_point(|s| s.start <= index) - 1;
         let section = &self.sections[section_ix];
         let part = index - section.start;
@@ -799,9 +811,9 @@ impl Live {
                     canvas(|_, _, _| (), move |bounds, _, _, _| room.set(Some(bounds))).size_full(),
                 )
             }
-            Key::Steps(_) => row.child(section.steps_row(section_ix, cx.entity())),
+            Key::Steps(_) => row.child(section.steps_row(section_ix, turn, cx)),
             Key::Item(_) => match &section.details {
-                Some(details) if part == 0 => row.child(details.header(section_ix, cx.entity())),
+                Some(details) if part == 0 => row.child(details.header(section_ix, turn, cx)),
                 Some(details) => {
                     let offset = part - 1;
                     let inputs = details.input.len() + section.body.len();

@@ -2,8 +2,11 @@
 //! one line. While the agent works, it names the step at hand. Afterwards it
 //! counts them. A click shows them all.
 
-use super::{Details, Live, Section};
-use crate::press::{Press, Serial};
+use super::{Details, Live, Section, globe};
+use crate::{
+    press::{Press, Serial},
+    theme::Accent,
+};
 use globe_core::{
     readable::{Work, tally},
     session::{Item, ItemContent},
@@ -18,22 +21,28 @@ const EDIT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" heig
 const READ: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M9.2 1.9H4.6c-.8 0-1.4.6-1.4 1.4v9.4c0 .8.6 1.4 1.4 1.4h6.8c.8 0 1.4-.6 1.4-1.4V5.5zM9.2 1.9v3.6h3.6M5.8 8.4h4.4M5.8 11h4.4" fill="none" stroke="black" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
 const SEARCH: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M7 2.3c2.6 0 4.7 2.1 4.7 4.7S9.600 11.700 7 11.700 2.300 9.600 2.300 7 4.400 2.300 7 2.300zM10.400 10.400l3.300 3.300" fill="none" stroke="black" stroke-width="1.3" stroke-linecap="round"/></svg>"##;
 const TOOL: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M8 2l5.200 3v6L8 14l-5.200-3V5zM2.800 5L8 8l5.200-3M8 8v6" fill="none" stroke="black" stroke-width="1.3" stroke-linejoin="round"/></svg>"##;
-const THOUGHT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M8 2.200c.5 3.300 2.200 5 5.500 5.500-3.300.6-5 2.300-5.500 5.600-.5-3.300-2.200-5-5.500-5.600 3.300-.5 5-2.200 5.500-5.500z" fill="none" stroke="black" stroke-width="1.3" stroke-linejoin="round"/></svg>"##;
 
-fn icon(work: Option<Work>) -> Svg {
-    let data = match work {
-        None => THOUGHT,
-        Some(Work::Command) => COMMAND,
-        Some(Work::Edit) => EDIT,
-        Some(Work::Read) => READ,
-        Some(Work::Search | Work::Web) => SEARCH,
-        Some(Work::Agent | Work::Other) => TOOL,
+/// The globe for thinking, or the mark of a kind of work. `turn` is how far the
+/// globe has turned while the agent thinks, and nothing once it has thought.
+fn icon(work: Option<Work>, turn: Option<f32>, cx: &App) -> AnyElement {
+    let Some(work) = work else {
+        let color = match turn {
+            Some(_) => cx.global::<Accent>().0,
+            None => rgb(SUBJECT),
+        };
+        return globe::icon(turn.unwrap_or_default(), color.into()).into_any_element();
     };
-    svg()
-        .data(data)
-        .size(px(15.))
-        .flex_shrink_0()
-        .text_color(rgb(SUBJECT))
+    let data = match work {
+        Work::Command => COMMAND,
+        Work::Edit => EDIT,
+        Work::Read => READ,
+        Work::Search | Work::Web => SEARCH,
+        Work::Agent | Work::Other => TOOL,
+    };
+    let mark = svg().data(data).size(px(15.)).text_color(rgb(SUBJECT));
+    // As wide as the globe, so that the words after them line up.
+    let place = div().flex().flex_shrink_0().justify_center().w(px(16.));
+    place.child(mark).into_any_element()
 }
 
 pub(super) fn is_step(item: &Item) -> bool {
@@ -63,6 +72,7 @@ struct Line {
     /// What the step at hand works on. Empty once they are counted.
     subject: SharedString,
     live: bool,
+    thinking: bool,
     failed: usize,
     declined: usize,
 }
@@ -99,6 +109,10 @@ impl Steps {
 }
 
 impl Details {
+    fn thinks(&self) -> bool {
+        self.work.is_none() && !(self.finished || self.over)
+    }
+
     /// The words before what this step works on.
     fn label(&self) -> SharedString {
         let past = self.finished || self.over;
@@ -140,6 +154,7 @@ impl Live {
                 label: now.map(Details::label).unwrap_or_default(),
                 subject: now.map(|step| step.summary.clone()).unwrap_or_default(),
                 live,
+                thinking: live && all().next_back().is_some_and(Details::thinks),
                 failed: all().filter(|step| step.error).count(),
                 declined: all().filter(|step| step.declined).count(),
             }
@@ -154,6 +169,7 @@ impl Live {
                 label: label.into(),
                 subject: SharedString::default(),
                 live,
+                thinking: live && all().next_back().is_some_and(Details::thinks),
                 failed: all().filter(|step| step.error).count(),
                 declined: all().filter(|step| step.declined).count(),
             }
@@ -180,7 +196,7 @@ impl Live {
 fn plain(
     id: &'static str,
     index: usize,
-    work: Option<Work>,
+    icon: AnyElement,
     label: SharedString,
     subject: SharedString,
     open: bool,
@@ -203,7 +219,7 @@ fn plain(
         .cursor_pointer()
         .text_size(px(13.))
         .text_color(rgb(LABEL))
-        .child(icon(work))
+        .child(icon)
         .child(
             div()
                 .flex_shrink_0()
@@ -241,6 +257,13 @@ fn outcome(name: &'static str, color: u32, text: String) -> Div {
 }
 
 impl Section {
+    /// Whether the globe of this row turns.
+    #[cfg(test)]
+    pub(super) fn thinks(&self) -> bool {
+        let line = self.steps.as_ref().is_some_and(|steps| steps.line.thinking);
+        line || self.details.as_ref().is_some_and(Details::thinks)
+    }
+
     #[cfg(test)]
     pub(super) fn spoken(&self) -> Option<String> {
         let (label, subject) = match (&self.steps, &self.details) {
@@ -252,14 +275,20 @@ impl Section {
     }
 
     /// The line that stands for all the steps under it.
-    pub(super) fn steps_row(&self, index: usize, view: Entity<Live>) -> impl IntoElement + use<> {
+    pub(super) fn steps_row(
+        &self,
+        index: usize,
+        turn: f32,
+        cx: &Context<Live>,
+    ) -> impl IntoElement + use<> {
+        let view = cx.entity();
         let steps = self.steps.as_ref().expect("a run of steps");
         let line = &steps.line;
         let label = line.label.clone();
         plain(
             "live-steps",
             index,
-            line.work,
+            icon(line.work, line.thinking.then_some(turn), cx),
             label,
             line.subject.clone(),
             steps.open,
@@ -287,11 +316,17 @@ impl Section {
 
 impl Details {
     /// One step.
-    pub(super) fn header(&self, index: usize, view: Entity<Live>) -> impl IntoElement + use<> {
+    pub(super) fn header(
+        &self,
+        index: usize,
+        turn: f32,
+        cx: &Context<Live>,
+    ) -> impl IntoElement + use<> {
+        let view = cx.entity();
         plain(
             "live-disclosure",
             index,
-            self.work,
+            icon(self.work, self.thinks().then_some(turn), cx),
             self.label(),
             self.summary.clone(),
             self.expanded,

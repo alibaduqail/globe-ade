@@ -761,3 +761,25 @@ fn a_closed_line_says_what_failed_and_that_a_stopped_step_is_over(cx: &mut TestA
     press(turn.cx, "live-steps-2");
     assert_eq!(turn.lines()[1..], ["Ran false", "Ran sleep 100"]);
 }
+
+#[gpui::test]
+fn the_small_globe_turns_only_while_the_agent_thinks(cx: &mut TestAppContext) {
+    let mut turn = Working::new(cx);
+    let thinks = |turn: &Working| {
+        turn.view.read_with(turn.cx, |live, _| {
+            let shown = live.sections.iter().filter(|section| section.len() > 0);
+            shown.filter(|section| section.thinks()).count()
+        })
+    };
+    turn.block(BlockContent::Thinking("Where is it?".into()));
+    assert_eq!((turn.lines(), thinks(&turn)), (vec!["Thinking".into()], 1));
+    turn.done("Bash", json!({ "command": "ls" }));
+    assert_eq!(thinks(&turn), 0);
+    turn.block(BlockContent::Thinking("There".into()));
+    assert_eq!((turn.lines(), thinks(&turn)), (vec!["Thinking".into()], 1));
+    turn.finish(Outcome::Completed);
+    assert_eq!(
+        (turn.lines(), thinks(&turn)),
+        (vec!["Ran 1 command".into()], 0)
+    );
+}

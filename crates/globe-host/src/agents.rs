@@ -25,7 +25,13 @@ struct Identity {
 fn identity(pid: u32) -> io::Result<Option<Identity>> {
     let stat = match fs::read_to_string(format!("/proc/{pid}/stat")) {
         Ok(stat) => stat,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                // It went between the opening and the reading.
+                || error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()) =>
+        {
+            return Ok(None);
+        }
         Err(error) => return Err(error),
     };
     // Field 3 on. The name before them can hold spaces and brackets.

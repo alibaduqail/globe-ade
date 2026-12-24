@@ -8,7 +8,7 @@
 mod common;
 
 use async_tungstenite::tungstenite::{self, Message, WebSocket};
-use common::{HALF, talker};
+use common::{HALF, replay, talker};
 use globe_engine::{
     archive::Worker,
     engine::{Engine, Feed, Left, Space, ThreadHandle},
@@ -490,6 +490,38 @@ fn a_replaced_host_finishes_its_turns_takes_no_new_prompt_and_goes() {
     let records = saved(&fixture.data);
     assert!(records.iter().all(|r| r.session.turns().len() == 1));
     window.shutdown();
+}
+
+#[test]
+fn a_replaced_host_waits_for_no_answer_and_keeps_what_was_queued() {
+    let asks = include_str!("../../../fixtures/claude-code/permission-allow.jsonl");
+    let mut fixture = Fixture::new(Some(&replay(asks, &[])));
+    let host = fixture.host();
+    let first = window(&fixture.data);
+    let thread = first.adopt(Record::new(project(&fixture.data)), Model::default());
+    thread
+        .desk(Action::Submit("Create hello.txt".into()))
+        .unwrap();
+    until("request", || thread.read(|t| t.request_id().is_some()));
+    thread.desk(Action::Enqueue("Then this".into())).unwrap();
+    first.leave(Left::Bye);
+
+    // A window of another build tells it to finish, and can't answer for it.
+    fixture.end(false);
+    assert!(fixture.ended(host));
+    assert_eq!(agents(&fixture.data), [""; 0]);
+
+    fixture.host();
+    let next = window(&fixture.data);
+    let record = saved(&fixture.data).remove(0);
+    let thread = next.adopt(record, Model::default());
+    thread.drain_saves();
+    thread.read(|t| {
+        assert!(!t.busy());
+        let queued: Vec<_> = t.queue().prompts().map(|(_, text)| text).collect();
+        assert_eq!((queued, t.queue().paused()), (vec!["Then this"], true));
+    });
+    next.leave(Left::End { now: true });
 }
 
 /// The next status of phone access that `wanted` takes.

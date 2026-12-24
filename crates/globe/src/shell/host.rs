@@ -166,10 +166,9 @@ impl Host {
             true => Left::End { now: true },
             false => Left::Bye,
         };
-        // With no link, say it on a connection of its own.
+        // Also on a connection of its own, which works before the link is up.
         if self.stop
             && let Some(at) = &self.at
-            && self.says != Says::Nothing
             && let Ok(stream) = globe_host::connect(&at.data)
         {
             let _ = globe_engine::engine::end(stream, true);
@@ -318,7 +317,9 @@ impl Shell {
 
     /// Quit Globe. With agents at work or a phone able to reach it, asks first.
     pub(super) fn quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
-        let working = self.host.apart() && self.engine.working() > 0;
+        // An old host that still finishes its turns isn't linked, so they aren't counted.
+        let working =
+            self.host.says == Says::Updating || self.host.apart() && self.engine.working() > 0;
         let phone = self.host.apart() && self.phone.read(cx).is_on();
         if !working && !phone {
             return self.stop_and_quit(&StopAndQuit, window, cx);
@@ -427,10 +428,13 @@ mod tests {
                 for stream in listener.incoming().flatten() {
                     held.lock().unwrap().push(stream.try_clone().unwrap());
                     let (engine, tell) = (serving.clone(), tell.clone());
+                    let held = stream.try_clone().unwrap();
                     thread::spawn(move || {
                         if let Ok(how) = engine.serve(stream, "test") {
                             let _ = tell.send(how);
                         }
+                        // A host closes what it has served, whoever holds a copy.
+                        let _ = held.shutdown(Shutdown::Both);
                     });
                 }
             });
@@ -594,6 +598,11 @@ mod tests {
             cx.read(|cx| shell.read(cx).host.says == Says::Updating)
         });
         assert_eq!(served.left(), Left::End { now: false });
+        // Its turns aren't in this window's count, but they may be running.
+        cx.dispatch_action(Quit);
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
         cx.update(|_, cx| shell.update(cx, |shell, cx| shell.stop_old(cx)));
         assert_eq!(served.left(), Left::End { now: true });
         assert!(!served.engine.has_window());

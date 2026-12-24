@@ -33,7 +33,7 @@ exec 3<&0
   case "$line" in *'"type":"user"'*) printf '%s\n' '@INIT@' ;; esac
   printf '%s\n' "$line" >> "$inbox/received"
 done) &
-while ! grep -qs '"type":"user"' "$inbox/received"; do sleep 0.01; done
+while [ -d "$inbox" ] && ! grep -qs '"type":"user"' "$inbox/received"; do sleep 0.01; done
 n=1
 while [ -d "$inbox" ]; do
   if [ -f "$inbox/$n" ]; then cat "$inbox/$n"; n=$((n+1)); else sleep 0.01; fi

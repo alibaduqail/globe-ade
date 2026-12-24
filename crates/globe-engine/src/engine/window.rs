@@ -348,11 +348,11 @@ impl ThreadHandle {
     fn refuse(&self, action: &Action) -> Acted {
         // What was typed is kept, and goes with the next link.
         if let Action::KeepDraft(text) = action {
-            self.act(By::Desk, |inner| {
+            let kept = self.act(By::Desk, |inner| {
                 inner.mirror.draft = Some(text.clone());
-                inner.thread.keep_draft(text);
+                inner.thread.keep_draft(text)
             });
-            return Ok(Done::Yes);
+            return Ok(if kept { Done::Yes } else { Done::No });
         }
         if action.by_hand() {
             self.act(By::Desk, |inner| {

@@ -198,9 +198,10 @@ impl Engine {
     /// Lets go of what only a window can hold. Agents, queues and open requests
     /// stay.
     fn release(&self, port: &Arc<Port>) {
-        {
-            lock(&self.0.served).take_if(|served| Arc::ptr_eq(served, port));
-        }
+        lock(&self.0.served).take_if(|served| Arc::ptr_eq(served, port));
+        // Letting a held prompt go would start an agent in an engine that is
+        // quitting.
+        let quitting = lock(&self.0.lists).closed;
         for slot in self.slots() {
             self.handle(slot).act(By::Engine, |inner| {
                 if inner
@@ -209,7 +210,9 @@ impl Engine {
                     .is_some()
                 {
                     inner.news.notices.clear();
-                    inner.thread.release_window();
+                    if !quitting {
+                        inner.thread.release_window();
+                    }
                 }
             });
         }

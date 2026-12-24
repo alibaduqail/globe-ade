@@ -495,6 +495,10 @@ impl Engine {
         for slot in self.slots() {
             self.handle(slot).shutdown();
         }
+        // A window hears how its threads ended, then that the engine is gone.
+        if let Some(window) = lock(&self.0.served).take() {
+            window.close();
+        }
         lock(&self.0.lists).watchers.clear();
         self.finish_saving();
     }

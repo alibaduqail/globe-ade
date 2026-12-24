@@ -8,7 +8,7 @@ use crate::{
 use globe_core::session::RequestId;
 use globe_engine::{
     engine::{Engine, Heard, Notice, ThreadHandle},
-    thread::{Refusal, Thread},
+    thread::{Acted, Action, Done, Refusal, Thread},
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -197,7 +197,7 @@ impl Chat {
         let focus = cx.focus_handle();
         cx.on_focus_in(&focus, window, |_, _, cx| cx.emit(Focused))
             .detach();
-        self.thread.desk(Thread::look_for_repository);
+        let _ = self.thread.desk(Action::LookForRepository);
         self.asked = self.thread.request_id();
         let wake = self.thread.wake();
         self.listening = Some(cx.spawn_in(window, async move |this, cx| {
@@ -241,12 +241,12 @@ impl Chat {
     }
 
     pub fn toggle_pin(&mut self, cx: &mut Context<Self>) {
-        let _ = self.thread.desk(Thread::toggle_pin);
+        let _ = self.thread.desk(Action::TogglePin);
         self.follow_quiet(cx);
     }
 
     pub fn mark_read(&mut self, cx: &mut Context<Self>) {
-        if self.thread.desk(Thread::mark_read) {
+        if self.thread.desk(Action::MarkRead) == Ok(Done::Yes) {
             cx.notify();
         }
     }
@@ -292,7 +292,7 @@ impl Chat {
     /// goes, so that none goes yet. Call it before an operation that can send.
     fn hold(&mut self) -> bool {
         let held = self.picker.is_some() || !matches!(self.page, Page::Chat);
-        self.thread.desk(|thread| thread.set_held(held));
+        let _ = self.thread.desk(Action::Hold(held));
         held
     }
 
@@ -331,7 +331,7 @@ impl Chat {
     }
 
     pub(crate) fn remember_group_member(&mut self, cx: &mut Context<Self>) {
-        self.thread.desk(Thread::remember);
+        let _ = self.thread.desk(Action::Remember);
         self.follow_quiet(cx);
     }
 
@@ -343,18 +343,18 @@ impl Chat {
             return;
         };
         let value = draft.read(cx).value();
-        self.thread.desk(|thread| thread.keep_draft(&value));
+        let _ = self.thread.desk(Action::KeepDraft(value.to_string()));
         self.draft_save = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(1)).await;
             let _ = this.update(cx, |chat, cx| {
-                chat.thread.desk(Thread::save_if_dirty);
+                let _ = chat.thread.desk(Action::SaveIfDirty);
                 chat.follow_quiet(cx);
             });
         }));
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
-        self.thread.desk(Thread::save);
+        let _ = self.thread.desk(Action::Save);
         self.follow_quiet(cx);
     }
 
@@ -365,7 +365,7 @@ impl Chat {
         {
             return self.answer(&request, false, window, cx);
         }
-        let sent = self.send_draft(window, cx, Thread::submit);
+        let sent = self.send_draft(window, cx, Action::Submit);
         // Some refusals leave words for the user, which have to be drawn.
         if matches!(sent, Err(Refusal::Failed(_))) {
             cx.notify();
@@ -374,18 +374,16 @@ impl Chat {
 
     /// Hands the composer's text to the thread, once the screen knows which of
     /// it the agent already has.
-    fn send_draft<T>(
+    fn send_draft(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-        send: fn(&mut Thread, &crate::models::engine::Catalog, &str) -> T,
-    ) -> T {
+        send: fn(String) -> Action,
+    ) -> Acted {
         loop {
             let text = self.draft(window, cx).read(cx).value();
-            let catalog = cx.global::<Catalog>();
-            let sent = self
-                .thread
-                .desk_if_heard(|thread| send(thread, catalog, &text));
+            self.expect_same_models(cx);
+            let sent = self.thread.desk_if_heard(send(text.to_string()));
             self.hear(window, cx);
             if let Some(sent) = sent {
                 return sent;
@@ -393,8 +391,19 @@ impl Chat {
         }
     }
 
+    /// An action that reads the model lists reads the engine's copy, which
+    /// [`crate::models::share`] keeps the same as the screen's. The tests check
+    /// that they are the same whenever such an action is made.
+    fn expect_same_models(&self, _cx: &App) {
+        #[cfg(test)]
+        assert!(
+            **_cx.global::<Catalog>() == self.thread.engine().models(),
+            "the engine's model lists are not the screen's"
+        );
+    }
+
     fn stop(&mut self, cx: &mut Context<Self>) {
-        let _ = self.thread.desk(Thread::stop);
+        let _ = self.thread.desk(Action::Stop);
         self.follow_quiet(cx);
     }
 
@@ -515,7 +524,7 @@ impl Chat {
             && commit
         {
             let name = input.read(cx).value();
-            let _ = self.thread.desk(|thread| thread.rename(&name));
+            let _ = self.thread.desk(Action::Rename(name.to_string()));
             self.follow_quiet(cx);
         }
         self.focus(window, cx);
@@ -523,7 +532,7 @@ impl Chat {
     }
 
     pub fn toggle_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.thread.desk(Thread::toggle_archive).is_err() {
+        if self.thread.desk(Action::ToggleArchive).is_err() {
             return;
         }
         self.tools = Tools::default();
@@ -532,7 +541,7 @@ impl Chat {
     }
 
     pub fn toggle_settled(&mut self, cx: &mut Context<Self>) {
-        if self.thread.desk(Thread::toggle_settled).is_err() {
+        if self.thread.desk(Action::ToggleSettled).is_err() {
             return;
         }
         self.follow_quiet(cx);
@@ -548,8 +557,8 @@ impl Chat {
             .draft_field()
             .is_some_and(|draft| !draft.read(cx).value().trim().is_empty());
         let in_use = composing || self.tools.in_use();
-        self.thread
-            .desk(|thread| thread.settle_if_idle(now_ms, in_use))
+        let settle = Action::SettleIfIdle { now_ms, in_use };
+        self.thread.desk(settle) == Ok(Done::Yes)
     }
 }
 

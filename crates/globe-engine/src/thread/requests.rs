@@ -6,6 +6,7 @@ use globe_core::{
     claude,
     session::{Ask, Command, Decision, RequestId},
 };
+use serde::{Deserialize, Serialize};
 
 /// Claude Code gives this to the model as the tool's result, so it says whose
 /// words these are.
@@ -16,11 +17,12 @@ pub fn denial(reply: &str) -> String {
     }
 }
 
-pub enum Reply<'a> {
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Reply {
     /// Lets a tool run, or answers a question with the options picked for each part.
-    Allow { choices: &'a [Vec<String>] },
+    Allow { choices: Vec<Vec<String>> },
     /// `reason` is what the user wrote in place of allowing.
-    Deny { reason: Option<&'a str> },
+    Deny { reason: Option<String> },
 }
 
 impl Thread {
@@ -42,7 +44,7 @@ impl Thread {
         &mut self,
         catalog: &Catalog,
         id: &RequestId,
-        reply: Reply<'_>,
+        reply: Reply,
     ) -> Result<(), Refusal> {
         if self.stopping {
             return Err(Refusal::Stopping);
@@ -58,9 +60,9 @@ impl Thread {
                 let mut message = denial("");
                 if let Some(reason) = reason.filter(|reason| !reason.trim().is_empty()) {
                     if self.decline_carries_reply() {
-                        message = denial(reason);
+                        message = denial(&reason);
                     } else {
-                        self.enqueue(catalog, reason)?;
+                        self.enqueue(catalog, &reason)?;
                     }
                 }
                 Decision::Deny { message }

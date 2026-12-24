@@ -4,7 +4,7 @@ use crate::{
     terminal::{TerminalAction, TerminalPane},
 };
 use globe_core::git::Checked;
-use globe_engine::thread::Thread;
+use globe_engine::thread::{Action, Thread};
 use gpui::{prelude::*, *};
 use std::path::PathBuf;
 
@@ -43,7 +43,7 @@ impl Chat {
     /// Opens once the thread's folder is ready, which may take a worktree step.
     fn open(&mut self, opening: Opening, window: &mut Window, cx: &mut Context<Self>) {
         self.opening = Some(opening);
-        let _ = self.thread.desk(Thread::open_folder);
+        let _ = self.thread.desk(Action::OpenFolder);
         self.hear(window, cx);
     }
 
@@ -66,7 +66,7 @@ impl Chat {
             Opening::Tool(Tool::GitHub) => {
                 let Some(target) = self.thread.read(Thread::target) else {
                     let why = "Open GitHub from a thread with its own Git worktree.";
-                    self.thread.desk(|thread| thread.report(why.into()));
+                    let _ = self.thread.desk(Action::Report(why.into()));
                     cx.notify();
                     return;
                 };

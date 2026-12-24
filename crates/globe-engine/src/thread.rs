@@ -17,12 +17,14 @@ use globe_core::{
     runtime::{Permissions, Runtime, Settings, Update},
     session::{BlockId, Command, Decision, Event, Outcome, Status, TurnState},
 };
+use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
     path::PathBuf,
     time::{Duration, Instant},
 };
 
+mod action;
 mod checkout;
 mod log;
 mod prompts;
@@ -31,6 +33,7 @@ mod requests;
 mod selection;
 mod submission;
 
+pub use action::{Acted, Action, Done};
 use checkout::Preparation;
 #[cfg(feature = "test-support")]
 pub use checkout::disk_lookups;
@@ -107,7 +110,7 @@ impl Summary<'_> {
 }
 
 /// Why an operation did nothing, or could not finish.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Refusal {
     Archived,
     Settled,

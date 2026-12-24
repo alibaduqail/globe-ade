@@ -172,7 +172,9 @@ fn a_request_is_allowed_or_denied() {
         assert_eq!(owner.thread.state(), State::Waiting);
         let request = owner.thread.request_id().unwrap();
         let answer = if allow {
-            Reply::Allow { choices: &[] }
+            Reply::Allow {
+                choices: Vec::new(),
+            }
         } else {
             Reply::Deny { reason: None }
         };

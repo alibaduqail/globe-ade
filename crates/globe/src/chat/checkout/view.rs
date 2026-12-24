@@ -3,7 +3,7 @@ use crate::{
     chat::view::button,
     press::{Fixed, Press},
 };
-use globe_engine::thread::Thread;
+use globe_engine::thread::{Action, Thread};
 use gpui::{prelude::*, *};
 use gpui_component::input::Input;
 
@@ -208,7 +208,7 @@ impl Chat {
                             button("git-cancel-setup", "Cancel")
                                 .acts_on(Fixed)
                                 .on_click(cx.listener(|this, _, w, cx| {
-                                    this.thread.desk(Thread::clear_error);
+                                    let _ = this.thread.desk(Action::ClearError);
                                     this.back_to_chat(w, cx)
                                 })),
                         )
@@ -241,7 +241,7 @@ impl Chat {
             .on_key_down(cx.listener(
                 |this, e: &KeyDownEvent, w, cx| match e.keystroke.key.as_str() {
                     "escape" => {
-                        this.thread.desk(Thread::clear_error);
+                        let _ = this.thread.desk(Action::ClearError);
                         this.back_to_chat(w, cx);
                     }
                     "enter" => this.confirm_setup(w, cx),

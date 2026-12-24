@@ -410,12 +410,16 @@ fn reply(inner: &mut Inner, catalog: &Catalog, request: &RequestId, answer: &Ans
         .ok_or(Rejection::RequestClosed)?;
     // A permission must never be allowed by something meant for a question.
     let reply = match (answer, &open.ask) {
-        (Answer::Allow, Ask::Permission { .. }) => Reply::Allow { choices: &[] },
+        (Answer::Allow, Ask::Permission { .. }) => Reply::Allow {
+            choices: Vec::new(),
+        },
         (Answer::Choices(choices), Ask::Question { questions, .. }) if fits(choices, questions) => {
-            Reply::Allow { choices }
+            Reply::Allow {
+                choices: choices.clone(),
+            }
         }
         (Answer::Deny { message }, _) => Reply::Deny {
-            reason: message.as_deref(),
+            reason: message.clone(),
         },
         _ => return Err(Rejection::Invalid("That answer doesn't fit the request.")),
     };

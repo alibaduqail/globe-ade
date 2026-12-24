@@ -202,7 +202,7 @@ impl Chat {
         model.id = Some("-invalid".into());
         assert!(model.validate().is_err());
         self.thread
-            .desk(|thread| thread.record_mut().model = Some(model));
+            .desk_with(|thread| thread.record_mut().model = Some(model));
         self.draft(window, cx)
             .update(cx, |draft, cx| draft.set_value("Go", window, cx));
         self.submit(window, cx);
@@ -365,7 +365,7 @@ fn release_over_replacement(
 
     let replace = |view: &mut VisualTestContext, request| {
         chat.update(view, |chat, cx| {
-            chat.thread.desk(|thread| {
+            chat.thread.desk_with(|thread| {
                 let session = &mut thread.record_mut().session;
                 let old = session.requests()[0].clone();
                 session.apply(Event::RequestWithdrawn { request: old.id });

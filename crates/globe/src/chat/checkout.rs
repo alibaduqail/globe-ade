@@ -2,7 +2,7 @@
 use super::Chat;
 use crate::review::{Closed, Review};
 use globe_core::git::{self, Repository};
-use globe_engine::thread::Thread;
+use globe_engine::thread::{Action, Done, Thread};
 use gpui::{prelude::*, *};
 use gpui_component::input::InputState;
 use std::path::PathBuf;
@@ -25,7 +25,7 @@ pub(super) struct Setup {
 impl Chat {
     /// Looks again when the user comes back, for a repository created meanwhile.
     pub(crate) fn look_for_repository(&mut self, cx: &mut Context<Self>) {
-        if self.thread.desk(Thread::look_for_repository) {
+        if self.thread.desk(Action::LookForRepository) == Ok(Done::Yes) {
             cx.notify();
         }
     }
@@ -51,7 +51,7 @@ impl Chat {
         if self.thread.read(|t| !t.needs_worktree() || t.busy()) {
             return;
         }
-        self.thread.desk(Thread::clear_error);
+        let _ = self.thread.desk(Action::ClearError);
         let loading = cx.focus_handle();
         loading.focus(window, cx);
         self.page = Page::Loading(loading.clone());
@@ -78,7 +78,7 @@ impl Chat {
                             let why = result
                                 .err()
                                 .unwrap_or_else(|| "No Git repository found.".into());
-                            chat.thread.desk(|thread| thread.fail_folder(why));
+                            let _ = chat.thread.desk(Action::FailFolder(why));
                             return chat.follow_quiet(cx);
                         }
                     };
@@ -114,9 +114,8 @@ impl Chat {
         if let Page::Setup(setup) = &self.page {
             let name = setup.name.read(cx).value().trim().to_owned();
             let base = setup.base.clone();
-            let _ = self
-                .thread
-                .desk(|thread| thread.create_worktree(name, base));
+            let create = Action::CreateWorktree { branch: name, base };
+            let _ = self.thread.desk(create);
             self.hear(window, cx);
         }
     }

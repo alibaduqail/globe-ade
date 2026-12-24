@@ -245,8 +245,8 @@ fn check_submission(cx: &mut TestAppContext, queued: bool) {
         ..Default::default()
     };
     chat.update(w, |c, cx| {
-        c.thread.desk(|t| t.record_mut().model = None);
-        c.thread.desk(|t| t.set_default(named("sonnet")));
+        c.thread.desk_with(|t| t.record_mut().model = None);
+        c.thread.desk_with(|t| t.set_default(named("sonnet")));
         cx.notify();
     });
     w.simulate_input("private follow-up");
@@ -799,7 +799,7 @@ fn permissions_that_change_during_the_worktree_check_hold_the_prompt_back(cx: &m
             chat.update(cx, |c, _| {
                 if c.thread.preparing().is_some() {
                     c.thread
-                        .desk(|t| t.record_mut().permissions = Permissions::Bypass);
+                        .desk_with(|t| t.record_mut().permissions = Permissions::Bypass);
                     steps.close();
                 }
             });

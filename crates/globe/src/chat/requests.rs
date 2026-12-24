@@ -1,9 +1,9 @@
 //! Every button acts on the request it was drawn for. Recheck the id if the
 //! model changed before redraw.
 use super::{Chat, view::button};
-use crate::{models::Catalog, press::Press};
+use crate::press::Press;
 use globe_core::session::{Ask, RequestId};
-use globe_engine::thread::{Reply, Thread};
+use globe_engine::thread::{Action, Reply, Thread};
 use gpui::{prelude::*, *};
 
 impl Chat {
@@ -44,18 +44,17 @@ impl Chat {
         cx: &mut Context<Self>,
     ) {
         let replying = self.replying_to(cx).as_ref() == Some(id);
-        let reason = (!allow && replying).then(|| self.draft_value(cx));
+        let reason = (!allow && replying).then(|| self.draft_value(cx).to_string());
         let reply = if allow {
             Reply::Allow {
-                choices: &self.choices,
+                choices: self.choices.clone(),
             }
         } else {
-            Reply::Deny {
-                reason: reason.as_deref(),
-            }
+            Reply::Deny { reason }
         };
-        let catalog = cx.global::<Catalog>();
-        let _ = self.thread.desk(|thread| thread.answer(catalog, id, reply));
+        self.expect_same_models(cx);
+        let request = id.clone();
+        let _ = self.thread.desk(Action::Answer { request, reply });
         self.hear(window, cx);
     }
 

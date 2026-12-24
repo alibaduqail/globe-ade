@@ -71,7 +71,7 @@ pub enum State {
 }
 
 /// The models reached through one provider, or through one Codex backend.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Group {
     pub provider: Provider,
     pub backend: Option<String>,
@@ -113,7 +113,7 @@ impl Group {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Catalog {
     groups: Vec<Group>,
 }

@@ -6,7 +6,7 @@ use crate::{
     models::{self, Catalog},
     press::{Fixed, Press, Serial},
 };
-use globe_engine::thread::Thread;
+use globe_engine::thread::{Action, Done, Thread};
 use gpui::{prelude::*, *};
 
 /// Space between the model and the permissions.
@@ -20,7 +20,7 @@ impl Chat {
     }
 
     pub fn set_space_default(&mut self, default: Model, cx: &mut Context<Self>) {
-        if self.thread.desk(|thread| thread.set_default(default)) {
+        if self.thread.desk(Action::SetDefault(default)) == Ok(Done::Yes) {
             self.picker = None;
             self.hold();
             cx.notify();
@@ -43,12 +43,11 @@ impl Chat {
             }
             match pick {
                 Picked::Model(model) => {
-                    let catalog = cx.global::<Catalog>();
-                    this.thread
-                        .desk(|thread| thread.set_model(catalog, model.clone()))
+                    this.expect_same_models(cx);
+                    let _ = this.thread.desk(Action::SetModel(model.clone()));
                 }
                 Picked::Effort(level) => {
-                    this.thread.desk(|thread| thread.set_effort(level.clone()))
+                    let _ = this.thread.desk(Action::SetEffort(level.clone()));
                 }
                 Picked::Done => {
                     this.picker = None;
@@ -225,7 +224,7 @@ impl Chat {
                         button("fresh-session", "Start fresh")
                             .acts_on(Serial(index))
                             .on_click(cx.listener(|this, &Serial(index), w, cx| {
-                                let fresh = this.thread.desk(|thread| thread.start_fresh(index));
+                                let fresh = this.thread.desk(Action::StartFresh(index));
                                 if fresh.is_ok() {
                                     this.follow_quiet(cx);
                                     this.focus(w, cx);

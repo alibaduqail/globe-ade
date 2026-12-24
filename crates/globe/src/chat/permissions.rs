@@ -7,7 +7,7 @@ use crate::{
     theme::Accent,
 };
 use globe_core::runtime::Permissions;
-use globe_engine::thread::Thread;
+use globe_engine::thread::{Action, Thread};
 use gpui::{prelude::*, *};
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 
@@ -97,9 +97,7 @@ impl Chat {
     }
 
     fn set_permissions(&mut self, permissions: Permissions, cx: &mut Context<Self>) {
-        let _ = self
-            .thread
-            .desk(|thread| thread.set_permissions(permissions));
+        let _ = self.thread.desk(Action::SetPermissions(permissions));
         self.follow_quiet(cx);
     }
 

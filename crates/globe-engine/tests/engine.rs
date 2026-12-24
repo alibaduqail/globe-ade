@@ -298,7 +298,15 @@ fn either_client_answers_a_request_and_only_the_first_counts() {
         assert!(matches!(answer("w", choices), Err(Rejection::Invalid(_))));
         let desk = || {
             let catalog = Catalog::loading();
-            thread.desk(|t| t.answer(&catalog, &id, Reply::Allow { choices: &[] }))
+            thread.desk_with(|t| {
+                t.answer(
+                    &catalog,
+                    &id,
+                    Reply::Allow {
+                        choices: Vec::new(),
+                    },
+                )
+            })
         };
         if desktop_first {
             desk().unwrap();
@@ -446,7 +454,7 @@ fn a_desktop_change_holds_back_a_prompt_that_is_on_its_way() {
     let steps = host.engine.hold_steps();
     let pending = send(&host, "p", &thread, "What is a git worktree?");
     // The desktop picks another model before the prompt leaves.
-    thread.desk(|t| {
+    thread.desk_with(|t| {
         let model = Model {
             id: Some("haiku".into()),
             ..Model::default()
@@ -474,12 +482,12 @@ fn stop_names_a_turn_and_a_held_thread_takes_no_prompt() {
     let host = Host::new(&replay(INTERRUPT, &[]));
     let thread = host.thread();
     let mut client = Client::new(&thread);
-    thread.desk(|t| t.set_held(true));
+    thread.desk_with(|t| t.set_held(true));
     assert_eq!(
         verdict(send(&host, "held", &thread, "Create hello.txt")),
         Err(Rejection::Busy)
     );
-    thread.desk(|t| t.set_held(false));
+    thread.desk_with(|t| t.set_held(false));
     verdict(send(&host, "p", &thread, "Create hello.txt")).unwrap();
     request(&mut client);
     let stop = |change, turn| verdict(host.engine.stop(change, thread.id(), turn));

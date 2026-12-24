@@ -3,12 +3,12 @@ use crate::{
     models::Catalog,
     press::{Press, Serial},
 };
-use globe_engine::thread::Thread;
+use globe_engine::thread::{Action, Done, Thread};
 use gpui::{prelude::*, *};
 
 impl Chat {
     pub(super) fn enqueue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let _ = self.send_draft(window, cx, Thread::enqueue);
+        let _ = self.send_draft(window, cx, Action::Enqueue);
     }
 
     pub(super) fn queue_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
@@ -40,11 +40,9 @@ impl Chat {
                 row = row.child(button("queue-resume", "Resume").acts_on(first).on_click(
                     cx.listener(|this, &Serial(first), w, cx| {
                         this.hold();
-                        let catalog = cx.global::<Catalog>();
+                        this.expect_same_models(cx);
                         // The buttons act on the prompt they were drawn beside.
-                        let _ = this.thread.desk(|thread| {
-                            (thread.queue().taken() == first).then(|| thread.resume_queue(catalog))
-                        });
+                        let _ = this.thread.desk(Action::ResumeQueue { first });
                         this.hear(w, cx);
                         cx.notify();
                     }),
@@ -55,10 +53,8 @@ impl Chat {
                     button("queue-edit", "Edit")
                         .acts_on(first)
                         .on_click(cx.listener(|this, &Serial(first), w, cx| {
-                            let taken = this.thread.desk(|thread| {
-                                (thread.queue().taken() == first).then(|| thread.take_queued())
-                            });
-                            if let Some(Ok(text)) = taken {
+                            let taken = this.thread.desk(Action::TakeQueued { first });
+                            if let Ok(Done::Text(text)) = taken {
                                 this.append_draft(&text, w, cx);
                                 // Written as a follow-up, so it must not answer an open request.
                                 this.reply_to = None;
@@ -71,10 +67,8 @@ impl Chat {
                     button("queue-remove", "Remove")
                         .acts_on(first)
                         .on_click(cx.listener(|this, &Serial(first), _, cx| {
-                            let removed = this.thread.desk(|thread| {
-                                (thread.queue().taken() == first).then(|| thread.remove_queued())
-                            });
-                            if removed == Some(Ok(())) {
+                            let removed = this.thread.desk(Action::RemoveQueued { first });
+                            if removed == Ok(Done::Yes) {
                                 cx.notify();
                             }
                         })),

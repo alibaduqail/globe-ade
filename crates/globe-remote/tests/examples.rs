@@ -307,7 +307,7 @@ impl Replay {
     /// Sends a prompt from the computer and has the agent say this much.
     fn start(&mut self, thread: &ThreadHandle, prompt: &str, agent: usize, says: &[Value]) {
         let catalog = self.computer.engine.models();
-        thread.desk(|t| t.submit(&catalog, prompt)).unwrap();
+        thread.desk_with(|t| t.submit(&catalog, prompt)).unwrap();
         self.say(agent, says);
     }
 

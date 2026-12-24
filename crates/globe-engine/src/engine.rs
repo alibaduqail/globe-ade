@@ -18,7 +18,7 @@ use crate::{
     archive::{Archive, Created, Worker},
     history::Record,
     models::{Catalog, Model},
-    thread::{Effect, Queue, State, Summary, Thread},
+    thread::{Acted, Action, Effect, Queue, State, Summary, Thread},
 };
 use async_channel::{Receiver, Sender};
 use globe_core::{
@@ -212,8 +212,8 @@ struct Slot {
 
 /// One thread. Cheap to clone and to send between threads.
 ///
-/// Reads are short. Don't call a handle from inside [`ThreadHandle::read`] or
-/// [`ThreadHandle::desk`]: its lock is held there.
+/// Reads are short. Don't call a handle from inside [`ThreadHandle::read`]: its
+/// lock is held there.
 #[derive(Clone)]
 pub struct ThreadHandle {
     engine: Engine,
@@ -498,20 +498,29 @@ impl ThreadHandle {
 
     /// What the person at the computer does. Screen work comes back through
     /// [`ThreadHandle::take_news`], and the engine carries out the rest.
-    pub fn desk<T>(&self, change: impl FnOnce(&mut Thread) -> T) -> T {
-        self.act(By::Desk, |inner| change(&mut inner.thread))
+    pub fn desk(&self, action: Action) -> Acted {
+        self.act(By::Desk, |inner| {
+            inner.thread.perform(&self.engine.catalog(), action)
+        })
     }
 
     /// [`ThreadHandle::desk`], unless the desktop has notices left to hear. Use
     /// it to send what is in the composer: the agent may have it already.
-    pub fn desk_if_heard<T>(&self, change: impl FnOnce(&mut Thread) -> T) -> Option<T> {
+    pub fn desk_if_heard(&self, action: Action) -> Option<Acted> {
         let mut inner = self.lock();
         if !inner.news.notices.is_empty() {
             return None;
         }
-        let result = change(&mut inner.thread);
+        let result = inner.thread.perform(&self.engine.catalog(), action);
         self.carry_out(&mut inner, By::Desk);
         Some(result)
+    }
+
+    /// Changes the thread by hand, as [`ThreadHandle::desk`] does with an
+    /// [`Action`].
+    #[cfg(feature = "test-support")]
+    pub fn desk_with<T>(&self, change: impl FnOnce(&mut Thread) -> T) -> T {
+        self.act(By::Desk, |inner| change(&mut inner.thread))
     }
 
     fn act<T>(&self, by: By, change: impl FnOnce(&mut Inner) -> T) -> T {

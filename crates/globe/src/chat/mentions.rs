@@ -1,6 +1,7 @@
 //! Mention completion inserts a relative path, never the contents of a file.
 use super::Chat;
 use crate::{files, press::Press};
+use globe_engine::thread::Action;
 use gpui::{prelude::*, *};
 use gpui_component::input::{Enter, Escape, MoveDown, MoveUp};
 use std::{ops::Range, path::PathBuf};
@@ -45,7 +46,7 @@ impl Chat {
                     match paths {
                         Ok(paths) => chat.mentions.paths = paths,
                         Err(error) => {
-                            chat.thread.desk(|thread| thread.report(error));
+                            let _ = chat.thread.desk(Action::Report(error));
                             chat.mentions.visible = false;
                         }
                     }

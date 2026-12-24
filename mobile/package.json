@@ -2,6 +2,7 @@
   "name": "globe-mobile",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "main": "index.ts",
   "packageManager": "pnpm@11.20.0",

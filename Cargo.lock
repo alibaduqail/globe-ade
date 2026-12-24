@@ -2068,6 +2068,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "globe-client"
+version = "0.1.0"
+dependencies = [
+ "async-tungstenite",
+ "globe-core",
+ "globe-engine",
+ "globe-protocol",
+ "globe-remote",
+ "globe-testing",
+ "serde_json",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
 name = "globe-core"
 version = "0.1.0"
 dependencies = [

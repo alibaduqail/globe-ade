@@ -196,15 +196,22 @@ impl Engine {
     }
 
     /// Brings a copy up to date.
-    fn apply(&self, conn: &Conn, update: Update) {
+    fn apply(&self, conn: &Arc<Conn>, update: Update) {
         let Some(handle) = self.thread(&update.thread) else {
             return;
         };
+        // Lines of an earlier link can still be on their way in when the next
+        // one says what each copy holds. Asked under the thread's lock, so that
+        // none is applied after that.
+        let over = || !self.conn().is_some_and(|now| Arc::ptr_eq(&now, conn));
         // A copy that already agrees has nothing new to draw, as most do when
         // they are first held.
         let mut differs = update.whole.is_some() || !update.events.is_empty();
         if differs || update.head.is_some() {
             handle.act(By::Engine, |inner| {
+                if over() {
+                    return;
+                }
                 inner.mirror.run = Some(conn.run.clone());
                 // What the engine said before it read the window's latest
                 // action would undo it. A newer update is on its way.
@@ -231,6 +238,9 @@ impl Engine {
             checked = workspace.map(|workspace| workspace.check());
         }
         handle.act(By::Engine, |inner| {
+            if over() {
+                return;
+            }
             if let Some(requests) = update.requests {
                 differs |= inner.thread.record().session.requests() != requests;
                 inner.thread.mirror_requests(requests);
@@ -451,5 +461,57 @@ pub(super) mod test_pair {
                 peer.engine.shutdown();
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::super::Heard;
+    use super::{Down, Engine, Update, link};
+    use crate::{history::Record, models::Model};
+    use globe_core::session::{Command, Event};
+    use std::{os::unix::net::UnixStream, path::PathBuf};
+
+    /// Links to an engine that only greets.
+    fn greeted(window: &Engine) -> UnixStream {
+        let (near, far) = UnixStream::pair().unwrap();
+        let run = "one".into();
+        link::write(&mut &far, &Down::Welcome { run }).unwrap();
+        window.connect(near, "test").unwrap();
+        far
+    }
+
+    /// The next link starts from what the copy held, so an event from the last
+    /// one would be in it twice.
+    #[test]
+    fn a_line_of_an_earlier_link_changes_nothing() {
+        let window = Engine::linked(None);
+        let record = Record::new(PathBuf::from("/project"));
+        let copy = window.adopt(record, Model::default());
+        let update = || Update {
+            thread: copy.id().to_owned(),
+            whole: None,
+            head: None,
+            events: vec![Event::Sent(Command::Prompt("Hello".into()))],
+            requests: None,
+            live: None,
+            changed: true,
+            notices: Vec::new(),
+            heard: Heard::More,
+            actions: 0,
+        };
+        let count = || copy.read(|thread| thread.record().session.event_count());
+
+        let _engine = greeted(&window);
+        let earlier = window.conn().unwrap();
+        window.apply(&earlier, update());
+        assert_eq!(count(), 1);
+
+        let _engine = greeted(&window);
+        window.apply(&earlier, update());
+        assert_eq!(count(), 1, "the event was applied again");
+        window.apply(&window.conn().unwrap(), update());
+        assert_eq!(count(), 2);
     }
 }

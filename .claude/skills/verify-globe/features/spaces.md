@@ -1,6 +1,6 @@
 # Project spaces
 
-Click the space name to open the list of every space. Type to filter it, press Enter to open the highlighted one, or choose **Add project…** or **Edit this space…**. With an empty search, Enter returns to the last space. Escape or a click on the page closes the list.
+Click the space name to open the list of every space. Type to filter it, press Enter to open the highlighted one, or choose **Add project…** or **Edit this space…**. The list opens with the space on screen highlighted. Below it come the spaces with an agent at work or a reply to read, then the most recently used. Escape or a click on the page closes the list.
 
 The row at the bottom shows as many spaces as fit, in their saved order: the active one, those with an agent at work or a reply to read, then the most recently used. **+N** opens the full list. Horizontal trackpad scrolling and **Control+Tab** move through that row. **Command+1** to **Command+9** follow the saved order of every space.
 

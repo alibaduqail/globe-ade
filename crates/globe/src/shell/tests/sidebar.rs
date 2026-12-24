@@ -222,9 +222,17 @@ fn the_list_of_spaces_finds_one_by_name_and_returns_the_focus(cx: &mut TestAppCo
     w.simulate_input("bak");
     w.simulate_keystrokes("enter");
     assert_eq!(active(w), 2);
-    // With no search, Enter goes back to the last space.
+    // The list opens on the space on screen, and the last one comes next.
     click(w, "space-menu");
     w.simulate_keystrokes("enter");
+    assert_eq!(active(w), 2);
+    // Clearing a search goes back to it too.
+    click(w, "space-menu");
+    w.simulate_input("o");
+    w.simulate_keystrokes("down backspace enter");
+    assert_eq!(active(w), 2);
+    click(w, "space-menu");
+    w.simulate_keystrokes("down enter");
     assert_eq!(active(w), 0);
     click(w, "space-menu");
     click(w, "finder-3");

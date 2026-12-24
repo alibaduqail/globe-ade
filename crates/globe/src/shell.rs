@@ -183,6 +183,7 @@ pub struct Shell {
     allow_down: bool,
     slide: Option<Slide>,
     error: Option<&'static str>,
+    crashed: Option<startup::Crash>,
     unread: unread::Unread,
 }
 
@@ -200,6 +201,7 @@ impl Shell {
             damage,
             settings,
             worker,
+            crashed,
             threads,
             phone,
         } = startup;
@@ -217,8 +219,8 @@ impl Shell {
             switcher: Self::pane(Self::switcher, cx),
             icon: settings.icon,
             sidebar_width: settings.sidebar_width,
-            // A collapsed sidebar would hide what couldn't be read.
-            sidebar_collapsed: settings.sidebar_collapsed && damage.is_none(),
+            // A collapsed sidebar would hide what went wrong.
+            sidebar_collapsed: settings.sidebar_collapsed && damage.is_none() && crashed.is_none(),
             sidebar_drag_offset: None,
             peek: None,
             finder: None,
@@ -244,6 +246,7 @@ impl Shell {
             allow_down: false,
             slide: None,
             error: None,
+            crashed,
             unread: unread::Unread::new(damage),
         };
         for project in settings.projects {
@@ -370,7 +373,8 @@ impl Shell {
             list_scroll: ScrollHandle::new(),
             selected: 0,
             reveal: false,
-            restore_latest: true,
+            // The thread on screen may be what Globe can't draw.
+            restore_latest: self.crashed.is_none(),
             show_settled: false,
             show_archived: false,
         });

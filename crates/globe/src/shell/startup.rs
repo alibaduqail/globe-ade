@@ -1,6 +1,7 @@
 use super::phone;
 use crate::{
     archive::{Archive, Worker},
+    crash,
     history::Listing,
     spaces::{Damage, Opened, Project, Settings},
     theme::Theme,
@@ -16,10 +17,18 @@ pub(crate) struct Startup {
     pub(super) damage: Option<Damage>,
     pub(super) settings: Settings,
     pub(super) worker: Option<Worker>,
+    pub(super) crashed: Option<Crash>,
     /// The threads of each space, by its index in the settings.
     pub(super) threads: Vec<(usize, Threads)>,
     /// The phone access setting, when there is somewhere to keep it.
     pub(super) phone: Option<Arc<phone::Store>>,
+}
+
+/// The last run ended without quitting.
+pub(super) struct Crash {
+    /// Where panics are written down. Not every crash can write one, such as a
+    /// loss of power.
+    pub log: Option<PathBuf>,
 }
 
 pub(super) type Threads = Receiver<Result<Listing, String>>;
@@ -57,6 +66,12 @@ impl Startup {
             .as_ref()
             .and_then(|p| p.parent())
             .map(|root| Worker::start(root.to_owned()));
+        let crashed = worker.as_ref().filter(|worker| worker.crashed).map(|_| {
+            let log = preferences.as_ref().map(|p| p.with_file_name(crash::FILE));
+            Crash {
+                log: log.filter(|log| log.exists()),
+            }
+        });
         let threads = worker
             .as_ref()
             .map(|worker| load(&worker.archive, &settings))
@@ -70,6 +85,7 @@ impl Startup {
             first_run,
             damage,
             settings,
+            crashed,
             worker,
             threads,
             phone,

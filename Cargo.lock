@@ -2061,6 +2061,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "signal-hook",
  "tempfile",
  "toml 1.2.3+spec-1.1.0",
  "uuid",
@@ -2086,10 +2087,13 @@ name = "globe-engine"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "async-io",
  "dirs",
+ "futures-lite",
  "globe-core",
  "globe-engine",
  "globe-testing",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

@@ -7,6 +7,7 @@ use std::env;
 use std::future::poll_fn;
 use std::io::{self, Error, ErrorKind};
 use std::os::unix::process::CommandExt;
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command as Process, Stdio};
 use std::sync::{Arc, Mutex};
@@ -32,6 +33,10 @@ pub(crate) mod codex;
 
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const LINE_LIMIT: u64 = 16 * 1024 * 1024;
+
+/// A CLI that writes this line makes its worker panic, in either protocol.
+#[cfg(feature = "test-support")]
+pub const PANIC: &str = "panic";
 
 pub const CLAUDE_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
@@ -80,6 +85,10 @@ enum Protocol {
     Codex(CodexLaunch),
 }
 
+/// Told the process id of an agent as soon as it runs, on the agent's own OS
+/// thread. Write it down there, so that a crash can't leave it unknown.
+pub type Started = Box<dyn FnOnce(u32) + Send>;
+
 pub struct Runtime {
     commands: Sender<Command>,
     stop: Arc<Mutex<Option<Instant>>>,
@@ -121,6 +130,7 @@ pub fn start_claude(
     session: &Session,
     resume: Option<SessionId>,
     settings: Settings,
+    started: Started,
 ) -> (Runtime, Receiver<Update>) {
     spawn(
         executable,
@@ -130,6 +140,7 @@ pub fn start_claude(
             settings,
             resume,
         },
+        started,
     )
 }
 
@@ -140,6 +151,7 @@ pub fn start_codex(
     resume: Option<SessionId>,
     backend: Option<String>,
     settings: Settings,
+    started: Started,
 ) -> (Runtime, Receiver<Update>) {
     let cwd = cwd.into_path();
     let launch = CodexLaunch {
@@ -149,10 +161,15 @@ pub fn start_codex(
         cwd: cwd.clone(),
         next_block: session.next_block_number(),
     };
-    spawn(executable, cwd, Protocol::Codex(launch))
+    spawn(executable, cwd, Protocol::Codex(launch), started)
 }
 
-fn spawn(executable: PathBuf, cwd: PathBuf, protocol: Protocol) -> (Runtime, Receiver<Update>) {
+fn spawn(
+    executable: PathBuf,
+    cwd: PathBuf,
+    protocol: Protocol,
+    started: Started,
+) -> (Runtime, Receiver<Update>) {
     let name = match &protocol {
         Protocol::Claude { .. } => "Claude Code",
         Protocol::Codex(_) => "Codex",
@@ -171,10 +188,20 @@ fn spawn(executable: PathBuf, cwd: PathBuf, protocol: Protocol) -> (Runtime, Rec
             &cwd,
             name,
             protocol,
+            started,
             &input,
             &output,
             &deadline,
         );
+        // A panic ends the CLI on its way out of `run`. Without a last word the
+        // thread would wait for this agent until Globe restarts.
+        let run = async {
+            if AssertUnwindSafe(run).catch_unwind().await.is_err() {
+                let error = format!("Globe lost track of {name}, so the reply was cut off.");
+                let _ = output.send(Update::Error(error)).await;
+                let _ = emit(&output, Event::ProcessExited { code: None }).await;
+            }
+        };
         async_io::block_on(cancelled.or(run));
     });
     let worker = match worker {
@@ -197,17 +224,23 @@ fn spawn(executable: PathBuf, cwd: PathBuf, protocol: Protocol) -> (Runtime, Rec
     )
 }
 
+#[expect(clippy::too_many_arguments, reason = "one caller, which owns them all")]
 async fn run(
     executable: &Path,
     cwd: &Path,
     name: &str,
     protocol: Protocol,
+    started: Started,
     input: &Receiver<Command>,
     output: &Sender<Update>,
     stop: &Mutex<Option<Instant>>,
 ) {
     let result = match launch(executable, cwd, &protocol) {
-        Ok(child) => drive(Agent(child), protocol, input, output, stop).await,
+        Ok(child) => {
+            let agent = Agent(child);
+            started(agent.0.id());
+            drive(agent, protocol, input, output, stop).await
+        }
         Err(error) => Err(Error::other(format!(
             "Cannot start in {}. Check the project folder and CLI installation. {error}",
             cwd.display()
@@ -544,6 +577,8 @@ impl Reader {
             }
             self.eof = matches!(ready, Ready::Exit | Ready::Line(0));
             let text = std::str::from_utf8(line).map_err(Error::other)?.trim();
+            #[cfg(feature = "test-support")]
+            assert!(text != PANIC, "a test asked for this");
             if !text.is_empty() {
                 let content = text.to_owned();
                 line.clear();

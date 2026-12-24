@@ -235,12 +235,12 @@ impl Chat {
         self.shown.as_ref().map(|shown| &shown.draft)
     }
 
-    /// Blank until the composer is built. Only a new thread has text before
-    /// that, and a new thread has no requests or queue.
+    /// The saved text until the composer is built from it.
     fn draft_value(&self, cx: &App) -> SharedString {
-        self.draft_field()
-            .map(|draft| draft.read(cx).value())
-            .unwrap_or_default()
+        match self.draft_field() {
+            Some(draft) => draft.read(cx).value(),
+            None => self.thread.read(|t| t.record().draft.clone()).into(),
+        }
     }
 
     fn placeholder(&self) -> &'static str {
@@ -349,15 +349,14 @@ impl Chat {
         self.follow_quiet(cx);
     }
 
-    /// Copies the composer into the record until the first prompt is sent. The
-    /// file follows once typing pauses, or when the chat shuts down.
+    /// Copies the composer into the record. The file follows once typing
+    /// pauses, or when the chat shuts down.
     fn keep_draft(&mut self, cx: &mut Context<Self>) {
-        let unsent = self.thread.read(|thread| thread.record().unsent());
-        let Some(draft) = self.draft_field().filter(|_| unsent) else {
+        let value = self.draft_value(cx);
+        let kept = self.thread.desk(Action::KeepDraft(value.to_string()));
+        if kept != Ok(Done::Yes) {
             return;
-        };
-        let value = draft.read(cx).value();
-        let _ = self.thread.desk(Action::KeepDraft(value.to_string()));
+        }
         self.draft_save = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(1)).await;
             let _ = this.update(cx, |chat, cx| {
@@ -424,6 +423,8 @@ impl Chat {
     fn clear_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(draft) = self.draft_field() {
             draft.update(cx, |draft, cx| draft.set_value("", window, cx));
+            // That emits no change event.
+            self.keep_draft(cx);
         }
     }
 
@@ -580,11 +581,8 @@ impl Chat {
 
     /// Settles a chat that has been idle. Returns whether it did, because only
     /// the shell knows if the thread's row is on screen.
-    pub fn settle_if_idle(&mut self, now_ms: u64, cx: &App) -> bool {
-        let composing = self
-            .draft_field()
-            .is_some_and(|draft| !draft.read(cx).value().trim().is_empty());
-        let in_use = composing || self.tools.in_use();
+    pub fn settle_if_idle(&mut self, now_ms: u64) -> bool {
+        let in_use = self.tools.in_use();
         let settle = Action::SettleIfIdle { now_ms, in_use };
         self.thread.desk(settle) == Ok(Done::Yes)
     }

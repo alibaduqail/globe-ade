@@ -191,6 +191,8 @@ impl Chat {
         if !draft.starts_with(&context) {
             context.push_str(&draft);
             field.update(cx, |field, cx| field.set_value(context, window, cx));
+            // That emits no change event.
+            self.keep_draft(cx);
         }
         self.focus(window, cx);
         cx.notify();

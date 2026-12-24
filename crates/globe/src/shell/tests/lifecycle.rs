@@ -30,9 +30,9 @@ fn window(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
     (shell, w)
 }
 
-fn exchange() -> [Event; 2] {
+fn exchange(prompt: &str) -> [Event; 2] {
     [
-        Event::Sent(Command::Prompt("Go".into())),
+        Event::Sent(Command::Prompt(prompt.into())),
         Event::TurnFinished {
             outcome: Outcome::Completed,
         },
@@ -40,8 +40,14 @@ fn exchange() -> [Event; 2] {
 }
 
 fn converse(chat: &Entity<Chat>, w: &mut VisualTestContext) {
+    send(chat, "Go", w);
+}
+
+fn send(chat: &Entity<Chat>, prompt: &str, w: &mut VisualTestContext) {
     w.update(|window, cx| {
-        chat.update(cx, |chat, cx| chat.feed(exchange().into(), window, cx));
+        chat.update(cx, |chat, cx| {
+            chat.feed(exchange(prompt).into(), window, cx)
+        });
     });
     w.run_until_parked();
 }
@@ -98,7 +104,7 @@ impl Saved {
     fn record(&self, title: &str, age: u64) -> Record {
         let mut record = Record::new(self.root());
         record.title = title.into();
-        for event in exchange() {
+        for event in exchange("Go") {
             record.session.apply(event);
         }
         record.updated_ms = millis(SystemTime::now()) - age;
@@ -296,11 +302,46 @@ fn a_draft_survives_a_restart(cx: &mut TestAppContext) {
         titles(&shell, w, |chat| chat.drafted),
         ["Fix the login redirect now"]
     );
-    converse(&selected(&shell, w), w);
+    send(&selected(&shell, w), "Fix the login redirect now", w);
     saved.reopen(&shell, w);
     assert_eq!(saved.drafts(), [""]);
     assert_eq!(titles(&shell, w, |chat| chat.drafted), Vec::<String>::new());
-    assert_eq!(titles(&shell, w, |_| true), ["Go"]);
+    assert_eq!(titles(&shell, w, |_| true), ["Fix the login redirect now"]);
+}
+
+#[gpui::test]
+fn unsent_text_in_a_thread_with_replies_survives_a_restart(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let saved = Saved::new();
+    saved.history().save(&saved.record("Real", DAY)).unwrap();
+    let (shell, w) = window(cx);
+    saved.open(&shell, w);
+    let composer = |shell: &Entity<Shell>, w: &VisualTestContext| {
+        selected(shell, w).read_with(w, |chat, cx| chat.draft_text(cx).unwrap())
+    };
+    w.simulate_input("Next, the tests");
+    w.executor().advance_clock(Duration::from_secs(1));
+    w.run_until_parked();
+    saved.sync(&shell, w);
+    assert_eq!(saved.drafts(), ["Next, the tests"]);
+
+    saved.reopen(&shell, w);
+    assert_eq!(composer(&shell, w), "Next, the tests");
+    // It is no new thread, so the list doesn't call it a draft.
+    assert_eq!(titles(&shell, w, |chat| chat.drafted), Vec::<String>::new());
+
+    // Sending other words, as a phone can, leaves these alone.
+    converse(&selected(&shell, w), w);
+    saved.reopen(&shell, w);
+    assert_eq!(composer(&shell, w), "Next, the tests");
+
+    w.simulate_keystrokes(CLEAR);
+    w.simulate_input("Go");
+    converse(&selected(&shell, w), w);
+    assert_eq!(composer(&shell, w), "");
+    saved.reopen(&shell, w);
+    assert_eq!(composer(&shell, w), "");
+    assert_eq!(saved.drafts(), [""]);
 }
 
 #[gpui::test]

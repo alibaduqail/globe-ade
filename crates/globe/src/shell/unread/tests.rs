@@ -251,3 +251,44 @@ fn the_notes_leave_room_for_threads_in_the_smallest_window(cx: &mut TestAppConte
     let new_thread = cx.debug_bounds("new-thread").unwrap();
     assert!(new_thread.bottom() < px(330.), "{new_thread:?}");
 }
+
+#[gpui::test]
+fn after_a_crash_globe_opens_without_the_last_thread(cx: &mut TestAppContext) {
+    let store = Store::new();
+    let mut record = Record::new(store.projects[2].clone());
+    record.title = "Breaks the window".into();
+    History::new(store.dir.path().into()).save(&record).unwrap();
+    let id = record.id.clone();
+    store.edit(|saved| {
+        saved["projects"][2]["last_thread"] = id.into();
+        saved["sidebar_collapsed"] = true.into();
+    });
+    let title = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
+        shell.read_with(cx, |s, cx| {
+            let space = &s.spaces[s.active];
+            let title = space.threads[space.selected].read(cx).summary().title;
+            (space.threads.len(), title.into_owned())
+        })
+    };
+
+    // What a Globe that never quit leaves behind.
+    let running = store.dir.path().join("running");
+    fs::create_dir(&running).unwrap();
+    fs::write(running.join("dead.agents"), "").unwrap();
+    let (shell, w) = open(cx, &store.file());
+    assert_eq!(title(&shell, w), (2, "New thread".into()));
+    assert!(w.debug_bounds("crashed").is_some());
+    // This crash left no log to show.
+    assert!(w.debug_bounds("show-crashed").is_none());
+    assert_eq!(fs::read_dir(&running).unwrap().count(), 0);
+
+    fs::write(running.join("dead.agents"), "").unwrap();
+    fs::write(store.dir.path().join(crate::crash::FILE), "").unwrap();
+    let (_, w) = open(cx, &store.file());
+    assert!(w.debug_bounds("show-crashed").is_some());
+
+    // That run quit, so the next one goes back to the thread.
+    let (shell, w) = open(cx, &store.file());
+    assert_eq!(title(&shell, w), (1, "Breaks the window".into()));
+    assert!(w.debug_bounds("crashed").is_none());
+}

@@ -43,6 +43,9 @@ pub use log::{Change, TurnHeader};
 pub use queue::Queue;
 pub use requests::{Reply, denial};
 
+/// The longest that text an agent sent stays only in memory.
+const SAVE_EVERY: Duration = Duration::from_secs(2);
+
 /// What the agent is doing, or how its last turn ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -494,7 +497,7 @@ impl Thread {
 
     /// Settles a thread that nobody has used for a week, or a new one that has
     /// a worktree and no text. `in_use` is the owner's reason to keep it, such as
-    /// an open terminal or unsent words. This skips the save, because the next
+    /// an open terminal. This skips the save, because the next
     /// launch reaches the same answer. Returns whether it did.
     pub fn settle_if_idle(&mut self, now_ms: u64, in_use: bool) -> bool {
         let idle = self.open()
@@ -502,6 +505,7 @@ impl Thread {
             && !self.busy()
             && !self.unread
             && !in_use
+            && self.record.draft.trim().is_empty()
             && self.queue.is_empty();
         if idle {
             self.settle();
@@ -516,10 +520,10 @@ impl Thread {
         self.record.settled = true;
     }
 
-    /// Keeps the unsent text of a thread with no turns yet. Returns whether it
-    /// did, and then the owner calls [`Thread::save_if_dirty`] once typing pauses.
+    /// Keeps the text in the composer. Returns whether it changed, and then the
+    /// owner calls [`Thread::save_if_dirty`] once typing pauses.
     pub fn keep_draft(&mut self, text: &str) -> bool {
-        if !self.record.unsent() {
+        if self.record.draft == text {
             return false;
         }
         self.record.draft = text.to_owned();
@@ -545,6 +549,11 @@ impl Thread {
             let reply = archive.save(&self.record);
             self.effects.push(Effect::Save(reply));
         }
+    }
+
+    /// When what isn't saved yet has to be.
+    pub(crate) fn save_due(&self) -> Option<Instant> {
+        self.dirty.then(|| self.last_save + SAVE_EVERY)
     }
 
     pub fn save_if_dirty(&mut self) {
@@ -584,13 +593,14 @@ impl Thread {
                 },
             );
         }
-        if let Event::Sent(Command::Prompt(text)) = &event
-            && self.record.unsent()
-        {
-            if self.record.untitled() {
+        if let Event::Sent(Command::Prompt(text)) = &event {
+            if self.record.unsent() && self.record.untitled() {
                 self.record.name_after(text);
             }
-            self.record.draft.clear();
+            // Words written since then are still unsent.
+            if self.record.draft == *text {
+                self.record.draft.clear();
+            }
         }
         if matches!(
             event,
@@ -831,7 +841,8 @@ impl Thread {
             }
         }
         self.retire_agent();
-        if self.dirty && (checkpoint || self.last_save.elapsed() >= Duration::from_secs(2)) {
+        // The owner calls [`Thread::save_if_dirty`] when it is due and the agent pauses.
+        if self.dirty && (checkpoint || self.last_save.elapsed() >= SAVE_EVERY) {
             self.save()
         }
         if completed {

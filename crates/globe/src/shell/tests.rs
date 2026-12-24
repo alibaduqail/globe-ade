@@ -820,6 +820,7 @@ fn commands_persist_for_only_their_space(cx: &mut TestAppContext) {
     w.run_until_parked();
     shell.read_with(w, |s, _| assert_eq!(s.spaces[1].threads.len(), 2));
 }
+mod answer_keys;
 mod cost;
 mod first_run;
 mod keyboard;

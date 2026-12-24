@@ -74,6 +74,17 @@ pub(crate) fn all(blocks: Vec<Block>) -> Div {
         .children(pieces.map(|piece| piece.view()))
 }
 
+/// The scroll position that [`with_more_below`] keeps under `key`.
+pub(crate) fn scroll_handle(key: SharedString, window: &mut Window, cx: &mut App) -> ScrollHandle {
+    let handle = window.use_keyed_state(key, cx, |_, _| ScrollHandle::new());
+    handle.read(cx).clone()
+}
+
+/// Whether some of the content is still out of view below.
+pub(crate) fn more_below(handle: &ScrollHandle) -> bool {
+    handle.max_offset().y + handle.offset().y > px(1.)
+}
+
 /// `content` in its scrolling box, with a line under it while some of it is
 /// still out of view below.
 pub(crate) fn with_more_below(
@@ -82,10 +93,8 @@ pub(crate) fn with_more_below(
     window: &mut Window,
     cx: &mut App,
 ) -> Div {
-    let handle = window.use_keyed_state(key, cx, |_, _| ScrollHandle::new());
-    let handle = handle.read(cx).clone();
-    let below = |handle: &ScrollHandle| handle.max_offset().y + handle.offset().y > px(1.);
-    let more = below(&handle);
+    let handle = scroll_handle(key, window, cx);
+    let more = more_below(&handle);
     let laid_out = handle.clone();
     div()
         .flex()
@@ -96,7 +105,7 @@ pub(crate) fn with_more_below(
         .child(canvas(
             |_, _, _| (),
             move |_, _, window, _| {
-                if below(&laid_out) != more {
+                if more_below(&laid_out) != more {
                     window.request_animation_frame();
                 }
             },

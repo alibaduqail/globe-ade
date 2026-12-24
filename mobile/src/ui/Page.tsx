@@ -1,7 +1,8 @@
 // The pieces of a page of settings or of a first start: a large title, cards
 // with rows, and a code to compare.
 
-import { useEffect, useRef, type ReactNode } from 'react';
+import { HeaderShownContext } from '@react-navigation/elements';
+import { useContext, useEffect, useRef, type ReactNode } from 'react';
 import {
   AccessibilityInfo,
   Platform,
@@ -20,10 +21,20 @@ import { CHROME_SCALE, colors, mono, type } from './theme.ts';
 
 export const PHONE_NAME = Platform.OS === 'ios' ? 'iPhone' : 'Android phone';
 
+/** The whole screen without its rounded ends. A header already keeps the top free. */
+export function PageArea({ children }: { children: ReactNode }) {
+  const header = useContext(HeaderShownContext);
+  return (
+    <SafeAreaView edges={header ? ['right', 'bottom', 'left'] : undefined} style={styles.screen}>
+      {children}
+    </SafeAreaView>
+  );
+}
+
 /** A page with a large title, for one thing at a time. */
 export function Page({ title, children }: { title: string; children: ReactNode }) {
   return (
-    <SafeAreaView style={styles.screen}>
+    <PageArea>
       <ScrollView
         automaticallyAdjustKeyboardInsets
         contentContainerStyle={styles.page}
@@ -34,7 +45,7 @@ export function Page({ title, children }: { title: string; children: ReactNode }
         </Text>
         {children}
       </ScrollView>
-    </SafeAreaView>
+    </PageArea>
   );
 }
 

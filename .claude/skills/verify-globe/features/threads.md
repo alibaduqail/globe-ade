@@ -22,7 +22,7 @@ Quit, cut one file under `threads/v1/<project key>/` in half, and launch again. 
 
 ### Settled threads
 
-Settle a thread with the header button, the right-click menu, the command bar or ⇧⌘S. The next thread opens, or an empty one when none is left. A settled thread keeps its composer, and a sent prompt or **Reopen** brings it back. Settling ends the idle agent process, takes the thread out of its group and leaves its terminal running.
+Settle a thread from the menu that its name opens, the right-click menu, the command bar or ⇧⌘S. The next thread opens, or an empty one when none is left. A settled thread keeps its composer, and a sent prompt or **Reopen** brings it back. Settling ends the idle agent process, takes the thread out of its group and leaves its terminal running.
 
 Globe settles a thread a week after its last prompt or finished turn. It checks when a space loads, when another thread opens and once an hour. It skips the open thread, pins, groups, unread replies, unsent text, queued messages, terminals and run panels.
 
@@ -64,8 +64,8 @@ To check it live with Claude Code on Manual and Haiku, ask it to run `python3 -c
 | Area | Selectors |
 |---|---|
 | Sidebar | `new-thread`, `thread-0`, `thread-status-0`, `thread-menu`, `waiting-threads`, `running-threads`, `draft-threads`, `draft-line-0`, `pinned-threads`, `other-threads`, `settled`, `archived` |
-| Thread | `rename`, `rename-save`, `rename-cancel`, `settle`, `settled-note`, `archive`, `composer`, `send`, `stop` |
+| Thread | `thread-name`, `name-menu`, `pin`, `rename`, `rename-save`, `rename-cancel`, `settle`, `settled-note`, `archive`, `composer`, `send`, `stop` |
 | Request | `request`, `choice-0-0`, `allow`, `deny`, `allow-session`, `session-offer`, `allowed`, `ask-again`, `readable-file`, `readable-removed`, `readable-added`, `more-below` |
 | Reply | `live-transcript`, `live-answer`, `live-disclosure-2`, `live-summary`, `live-done`, `live-failed`, `live-declined`, `live-detail`, `latest` |
 
-Thread, choice and disclosure indices depend on the conversation. Restore uses the same selector as Archive, and Reopen the same as Settle. Answer uses the same selector as Allow once.
+Thread, choice and disclosure indices depend on the conversation. `pin`, `rename`, `run`, `github`, `show-worktree`, `settle` and `archive` are in the menu that `thread-name` opens, and `files` and `terminal` are icons beside it. Restore uses the same selector as Archive, and Reopen the same as Settle. Answer uses the same selector as Allow once.

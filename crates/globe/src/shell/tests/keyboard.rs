@@ -1,5 +1,5 @@
 //! Moving between threads, tools and projects without the pointer.
-use super::{Shell, add_project, click, drag, finish_slide, setup};
+use super::{Shell, add_project, click, drag, finish_slide, pick, setup};
 use crate::history::{Listing, Record};
 use gpui::{Entity, TestAppContext, VisualTestContext, px, size};
 
@@ -200,7 +200,7 @@ fn escape_leaves_run_without_losing_what_was_typed(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let (_, w) = project(cx, folder.path());
     w.simulate_input("half a prompt");
-    click(w, "run");
+    pick(w, "run");
     w.run_until_parked();
     w.simulate_input("cargo test");
     w.simulate_keystrokes("escape");
@@ -208,7 +208,7 @@ fn escape_leaves_run_without_losing_what_was_typed(cx: &mut TestAppContext) {
     assert!(w.debug_bounds("run-panel").is_none());
     assert_eq!(focused_text(w), "half a prompt");
 
-    click(w, "run");
+    pick(w, "run");
     w.run_until_parked();
     assert_eq!(focused_text(w), "cargo test");
 
@@ -321,7 +321,7 @@ fn the_command_bar_offers_what_the_thread_header_does(cx: &mut TestAppContext) {
 fn rename_starts_from_the_name_the_sidebar_shows(cx: &mut TestAppContext) {
     let (shell, w) = window(cx);
     w.simulate_input("Investigate flaky tests");
-    click(w, "rename");
+    pick(w, "rename");
     assert_eq!(focused_text(w), "Investigate flaky tests");
     // Saved unchanged, a draft still goes by its own first words.
     w.simulate_keystrokes("enter");

@@ -246,10 +246,14 @@ fn a_button_that_appeared_under_the_pointer_redraws_when_the_pointer_leaves(
     let chat = add_threads(&shell, cx, ["A"].map(String::from).into_iter()).remove(0);
     let row = cx.debug_bounds("thread-0").unwrap().center();
     cx.simulate_click(row, Modifiers::default());
-    // Clicking Rename puts Save in its place, and no button sees the pointer enter.
-    let button = cx.debug_bounds("archive").unwrap().center();
-    let rename = cx.debug_bounds("rename").unwrap().center();
-    cx.simulate_click(rename, Modifiers::default());
+    // Renaming puts Save where the terminal's icon was, and no button sees the
+    // pointer enter.
+    let button = cx.debug_bounds("terminal").unwrap().center();
+    for name in ["thread-name", "rename"] {
+        let place = cx.debug_bounds(name).unwrap().center();
+        cx.simulate_click(place, Modifiers::default());
+        cx.run_until_parked();
+    }
     cx.simulate_event(ScrollEvent {
         position: button,
         ..Default::default()

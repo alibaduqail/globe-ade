@@ -1,6 +1,6 @@
 //! Allowing a request and stopping a reply from the keyboard. A scripted
 //! Claude Code asks, and records what it is told.
-use super::{click, setup};
+use super::{click, pick, setup};
 use crate::{
     chat::{Chat, State},
     shell::Shell,
@@ -432,7 +432,7 @@ fn what_is_in_front_of_the_chat_keeps_both_keys(cx: &mut TestAppContext) {
     cx.simulate_input("zzzz");
     pressed(cx, "list of spaces");
     cx.simulate_keystrokes("escape");
-    click(cx, "rename");
+    pick(cx, "rename");
     pass(cx, SETTLED);
     allow(cx);
     assert_eq!(agent.state(cx), State::Waiting, "rename");
@@ -553,7 +553,7 @@ fn the_allow_key_does_not_answer_behind_another_view(cx: &mut TestAppContext) {
     let (shell, cx, _project) = open(cx);
     let agent = send(&shell, cx, &[bash("ls")]);
     pass(cx, SETTLED);
-    click(cx, "run");
+    pick(cx, "run");
     assert!(cx.debug_bounds("request").is_none());
     // Out of the panel's fields, so that only the hidden card holds the key.
     click(cx, "globe-brand");
@@ -571,7 +571,7 @@ fn a_field_beside_the_chat_keeps_the_allow_key(cx: &mut TestAppContext) {
     let (shell, cx, _project) = open(cx);
     let agent = send(&shell, cx, &[bash("ls")]);
     // A command field has the keyboard, with the request drawn next to it.
-    click(cx, "run");
+    pick(cx, "run");
     click(cx, "tool-split");
     assert!(cx.debug_bounds("request").is_some());
     pass(cx, SETTLED);

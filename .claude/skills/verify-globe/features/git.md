@@ -6,7 +6,7 @@ Use a disposable Git repository with a first commit. Give it an uncommitted edit
 
 1. Open the project. A new thread proposes a unique `globe/` branch. **Set up…** lets you name it, choose a local base branch and create the worktree without sending a prompt.
 2. The first prompt otherwise creates the branch from the current commit. The original checkout keeps uncommitted files. If you opened a subfolder, the agent starts in the matching subfolder of the worktree.
-3. Click **Finder** to locate the checkout. Edit a file there and verify the selected thread’s project graph follows that folder. Check that a second thread starts with its own copy of the committed file.
+3. Click the thread’s name, then **Show in Finder** to locate the checkout. Edit a file there and verify the selected thread’s project graph follows that folder. Check that a second thread starts with its own copy of the committed file.
 4. Archive, restore and reopen the project. Check that the same thread retains its branch and changes. Globe keeps the worktree under `~/Library/Application Support/Globe ADE/worktrees/<thread-id>`. Removing a space or archiving a thread leaves the checkout on disk.
 
 Existing conversations created in the original folder still use it. Plain folders share files across threads. A missing or mismatched linked checkout blocks the next prompt. Worktrees share Git metadata and do not restrict filesystem access.

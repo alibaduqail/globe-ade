@@ -6,7 +6,7 @@ use crate::{
 };
 use globe_engine::thread::Thread;
 use gpui::{prelude::*, *};
-use gpui_component::input::{Input, Textarea};
+use gpui_component::input::Textarea;
 
 pub(super) fn button(name: &'static str, title: impl Into<SharedString>) -> Stateful<Div> {
     div()
@@ -29,133 +29,6 @@ pub(super) fn button(name: &'static str, title: impl Into<SharedString>) -> Stat
 }
 
 impl Chat {
-    fn header(&self, cx: &mut Context<Self>) -> Div {
-        let bar = div()
-            .h(px(53.))
-            .flex_shrink_0()
-            .border_b_1()
-            .border_color(rgba(0xffffff13))
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .pl(px(21.))
-            .pr(px(14.))
-            .text_size(px(13.));
-        if let Some(input) = &self.rename {
-            return bar
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
-                    if event.keystroke.key == "escape" {
-                        cx.stop_propagation();
-                        this.finish_rename(false, w, cx);
-                    }
-                }))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(Input::new(input).aria_label("Thread name")),
-                )
-                .child(
-                    button("rename-cancel", "Cancel")
-                        .acts_on(Fixed)
-                        .on_click(cx.listener(|this, _, w, cx| this.finish_rename(false, w, cx))),
-                )
-                .child(
-                    button("rename-save", "Save")
-                        .acts_on(Fixed)
-                        .on_click(cx.listener(|this, _, w, cx| this.finish_rename(true, w, cx))),
-                );
-        }
-        let (project, title, pinned) = self.thread.read(|thread| {
-            let record = thread.record();
-            let folder = record.project.file_name().unwrap_or_default();
-            let project = folder.to_string_lossy().to_string();
-            (project, record.heading().into_owned(), record.pinned)
-        });
-        bar.on_mouse_down(MouseButton::Left, |e, w, _| {
-            if e.click_count == 2 {
-                w.zoom_window()
-            }
-        })
-        .child(
-            container_query(move |size, _, _| {
-                div()
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    // A narrow split pane has no room for both names.
-                    .when(size.width >= px(240.), |s| {
-                        s.child(
-                            div()
-                                .truncate()
-                                .max_w(relative(0.4))
-                                .text_color(rgb(0xaaa7b7))
-                                .child(project.clone()),
-                        )
-                        .child(div().text_color(rgb(0x888593)).child("/"))
-                    })
-                    .child(
-                        div()
-                            .debug_selector(|| "thread-title".into())
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title.clone()),
-                    )
-            })
-            .flex_1()
-            .w(px(0.))
-            .h_full(),
-        )
-        .when(
-            self.thread.read(Thread::open) && self.thread.preparing().is_none(),
-            |bar| {
-                let title = if pinned { "Unpin" } else { "Pin" };
-                bar.child(
-                    button("pin", title)
-                        .when(pinned, |b| b.text_color(rgb(0xd5c0ff)))
-                        .acts_on(title)
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_pin(cx))),
-                )
-            },
-        )
-        .child(
-            button("rename", "Rename")
-                .acts_on(Fixed)
-                .on_click(cx.listener(|this, _, w, cx| {
-                    if this.thread.preparing().is_none() {
-                        this.start_rename(w, cx);
-                    }
-                })),
-        )
-        .when(self.thread.read(Thread::can_settle), |s| {
-            let title = if self.thread.settled() {
-                "Reopen"
-            } else {
-                "Settle"
-            };
-            s.child(
-                button("settle", title)
-                    .acts_on(title)
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_settled(cx))),
-            )
-        })
-        .when(!self.thread.busy(), |s| {
-            let title = if self.thread.archived() {
-                "Restore"
-            } else {
-                "Archive"
-            };
-            s.child(
-                button("archive", title)
-                    .acts_on(title)
-                    .on_click(cx.listener(|this, _, w, cx| this.toggle_archive(w, cx))),
-            )
-        })
-    }
-
     fn welcome(&self, cx: &mut Context<Self>) -> Div {
         let heading = div()
             .flex_1()
@@ -387,16 +260,13 @@ impl Chat {
                 .children(self.handoff_bar(cx))
                 .child(self.composer(window, cx));
         }
+        body = body.children(self.checkout_line(cx));
         div()
             .size_full()
             .flex()
             .flex_col()
             .relative()
-            .child(self.header(cx))
-            .when(show_tools && !self.thread.archived(), |root| {
-                root.child(self.tool_bar(cx))
-            })
-            .children(self.checkout_bar(cx))
+            .child(self.header(show_tools, window, cx))
             .child(
                 div()
                     .flex()

@@ -30,6 +30,7 @@ pub(crate) mod scratch;
 mod selection;
 use checkout::Page;
 mod tools;
+mod top_bar;
 mod view;
 pub(crate) use globe_engine::thread::{State, Summary};
 pub(crate) use tools::Tool;
@@ -63,10 +64,12 @@ pub(crate) fn color(state: State) -> u32 {
     }
 }
 
-/// What is open above the composer.
+/// The menu or panel that is open over the conversation.
 enum Picker {
     Model(Entity<ModelPicker>),
     Permissions(Entity<PopupMenu>),
+    /// What the thread's name opens.
+    Thread(Entity<PopupMenu>),
 }
 
 /// What a chat needs once it is on screen. Most saved threads never are, so
@@ -312,7 +315,7 @@ impl Chat {
         if let Some(picker) = &self.picker {
             match picker {
                 Picker::Model(picker) => picker.read(cx).focus_handle(cx),
-                Picker::Permissions(menu) => menu.focus_handle(cx),
+                Picker::Permissions(menu) | Picker::Thread(menu) => menu.focus_handle(cx),
             }
         } else if let Page::Loading(focus) = &self.page {
             focus.clone()

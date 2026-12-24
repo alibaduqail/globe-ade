@@ -25,6 +25,13 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
     cx.simulate_click(bounds.center(), Modifiers::default());
 }
 
+/// Presses a line of the menu that the thread's name opens.
+fn pick(cx: &mut VisualTestContext, line: &'static str) {
+    click(cx, "thread-name");
+    cx.run_until_parked();
+    click(cx, line);
+}
+
 #[gpui::test]
 fn a_space_profile_is_one_edit_and_keeps_the_folder(cx: &mut TestAppContext) {
     let (shell, cx) = setup(cx);
@@ -179,7 +186,7 @@ fn overrides_stay_with_their_thread_and_pins_stay_with_their_space(cx: &mut Test
     click(w, "choose-model");
     click(w, "model-opus");
     w.simulate_keystrokes("escape");
-    click(w, "pin");
+    pick(w, "pin");
     assert!(w.debug_bounds("pinned-threads").is_some());
     let first = selected(w);
     assert_eq!(first.1, Provider::Claude);
@@ -215,7 +222,7 @@ fn overrides_stay_with_their_thread_and_pins_stay_with_their_space(cx: &mut Test
     w.simulate_keystrokes("ctrl-shift-tab");
     assert_eq!(selected(w).0, 0);
     assert!(selected(w).2);
-    click(w, "pin");
+    pick(w, "pin");
     assert!(w.debug_bounds("pinned-threads").is_none());
 }
 

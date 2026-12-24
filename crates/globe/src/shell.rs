@@ -52,6 +52,16 @@ pub(crate) fn allow_keys(cx: &App) -> String {
     shortcuts::label(&AllowRequest, cx)
 }
 
+/// The keys that settle a thread, as a menu shows them.
+pub(crate) fn settle_keys(cx: &App) -> String {
+    shortcuts::label(&SettleThread, cx)
+}
+
+/// The keys that open the terminal, as a tooltip shows them.
+pub(crate) fn terminal_keys(cx: &App) -> String {
+    shortcuts::label(&ToggleTerminal, cx)
+}
+
 pub(crate) fn register_menu(cx: &mut App) {
     shortcuts::bind(cx);
     cx.on_action(|_: &Quit, cx| cx.quit());

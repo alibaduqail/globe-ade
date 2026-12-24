@@ -352,6 +352,7 @@ impl Chat {
             if let Some(request) = self.request_panel(window, cx) {
                 body = body.child(self.watch_card(request, window, cx));
             }
+            body = body.children(self.allowed_bar(window, cx));
             if self.settled() && !self.busy() {
                 body = body.child(
                     div()

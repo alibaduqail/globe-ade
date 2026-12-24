@@ -10,7 +10,7 @@ use crate::{
 use globe_core::{
     git::Checked,
     runtime::{self, Runtime, Settings, Update},
-    session::{Command, Decision, Event, Outcome, RequestId, Status, TurnState},
+    session::{Command, Decision, Event, Grant, Outcome, RequestId, Status, TurnState},
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -23,6 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod allowed;
 mod answer_keys;
 mod checkout;
 mod composer;
@@ -143,6 +144,7 @@ struct Agent {
     runtime: Runtime,
     updates: async_channel::Receiver<Update>,
     receiver: Task<()>,
+    allowed: Vec<Grant>,
 }
 
 /// What is open above the composer.
@@ -549,7 +551,7 @@ impl Chat {
             && matches!(self.checkout.page, Page::Chat)
         {
             return match self.replying_to(cx) {
-                Some(request) => self.answer(&request, false, window, cx),
+                Some(request) => self.answer(&request, requests::Verdict::Deny, window, cx),
                 None => self.enqueue(window, cx),
             };
         }
@@ -661,6 +663,7 @@ impl Chat {
                 runtime,
                 updates: queued,
                 receiver,
+                allowed: Vec::new(),
             });
         }
         self.send(Command::Prompt(text), cx);
@@ -813,6 +816,7 @@ impl Chat {
                 }
                 _ => {}
             }
+            self.remember_grants(&event);
             self.record_event(event, &model);
             if let Some(Command::Answer { request, .. }) = &self.pending
                 && self.record.session.request(request).is_none()

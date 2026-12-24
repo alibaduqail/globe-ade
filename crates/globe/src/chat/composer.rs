@@ -1,5 +1,5 @@
 //! The row under the draft: the model and effort on the left, and one round button on the right.
-use super::Chat;
+use super::{Chat, requests::Verdict};
 use crate::{
     motion::reduce_motion,
     press::{Press, Serial},
@@ -75,7 +75,7 @@ impl Chat {
             .on_click(cx.listener(|this, id, w, cx| match *id {
                 "reply" => {
                     if let Some(request) = this.replying_to(cx) {
-                        this.answer(&request, false, w, cx)
+                        this.answer(&request, Verdict::Deny, w, cx)
                     }
                 }
                 "queue" => this.enqueue(w, cx),

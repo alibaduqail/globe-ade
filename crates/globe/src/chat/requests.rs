@@ -17,6 +17,16 @@ pub(super) fn denial(reply: &str) -> String {
     }
 }
 
+/// The user's answer to a request.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Verdict {
+    Deny,
+    /// Allow this once. A question is answered this way.
+    Once,
+    /// Allow, and stop asking about what the request offers.
+    Session,
+}
+
 impl Chat {
     /// `InputState::set_value` emits no change event, so every caller that
     /// clears the draft with it must also call this.
@@ -56,7 +66,7 @@ impl Chat {
     pub(super) fn answer(
         &mut self,
         id: &RequestId,
-        allow: bool,
+        verdict: Verdict,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -66,7 +76,7 @@ impl Chat {
         let Some(request) = self.record.session.request(id) else {
             return;
         };
-        let decision = if !allow {
+        let decision = if verdict == Verdict::Deny {
             let mut message = denial("");
             if self.replying_to(cx).is_some() {
                 if self.decline_carries_reply() {
@@ -78,9 +88,15 @@ impl Chat {
             Decision::Deny { message }
         } else {
             match &request.ask {
-                Ask::Permission { input, .. } => Decision::Allow {
-                    input: input.clone(),
-                },
+                Ask::Permission { input, grants, .. } => {
+                    let input = input.clone();
+                    if verdict == Verdict::Once || grants.is_empty() {
+                        Decision::Allow { input }
+                    } else {
+                        let grants = grants.clone();
+                        Decision::AllowForSession { input, grants }
+                    }
+                }
                 Ask::Question { questions, input } => {
                     if questions.is_empty()
                         || self.choices.len() != questions.len()
@@ -120,6 +136,7 @@ impl Chat {
             return None;
         }
         let request = self.record.session.requests().first()?;
+        let mut offered = Vec::new();
         let mut content = div()
             .id("content")
             .min_h_0()
@@ -132,7 +149,9 @@ impl Chat {
                 tool,
                 input,
                 description,
+                grants,
             } => {
+                offered = grants.clone();
                 let folder = self.working_directory();
                 let input = globe_core::readable::blocks(input, &[&folder]);
                 let tool = globe_core::readable::visible(tool);
@@ -217,6 +236,9 @@ impl Chat {
             }
         };
         let label = format!("{label}  {}", crate::shell::allow_keys(cx));
+        let offer =
+            (!offered.is_empty()).then(|| self.session_offer(&request.id, &offered, window, cx));
+        let session = (!offered.is_empty()).then(|| self.session_button(&request.id, cx));
         let deny = match self.replying_to(cx) {
             Some(_) => format!("{}  ↵", self.decline_name()),
             None => "Deny".into(),
@@ -242,25 +264,26 @@ impl Chat {
                     window,
                     cx,
                 ))
+                .children(offer)
                 .child(
                     div()
                         .flex()
                         .flex_shrink_0()
                         .justify_end()
                         .gap(px(8.))
-                        .child(
-                            button("deny", deny).acts_on(request.id.clone()).on_click(
-                                cx.listener(|this, id, w, cx| this.answer(id, false, w, cx)),
-                            ),
-                        )
+                        // Apart from the two that act once.
+                        .children(session.map(|button| div().mr_auto().child(button)))
+                        .child(button("deny", deny).acts_on(request.id.clone()).on_click(
+                            cx.listener(|this, id, w, cx| this.answer(id, Verdict::Deny, w, cx)),
+                        ))
                         .child(
                             button("allow", label)
                                 .bg(rgb(0x615688))
                                 .when(!ready, |s| s.opacity(0.45))
                                 .acts_on(request.id.clone())
-                                .on_click(
-                                    cx.listener(|this, id, w, cx| this.answer(id, true, w, cx)),
-                                ),
+                                .on_click(cx.listener(|this, id, w, cx| {
+                                    this.answer(id, Verdict::Once, w, cx)
+                                })),
                         ),
                 ),
         )

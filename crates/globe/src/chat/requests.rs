@@ -1,10 +1,9 @@
 //! Every button acts on the request it was drawn for. Recheck the id if the
 //! model changed before redraw.
 use super::{Chat, Provider, view::button};
-use crate::{press::Press, readable};
+use crate::press::Press;
 use globe_core::{
     claude,
-    readable::{blocks, visible},
     session::{Ask, Command, Decision, RequestId},
 };
 use gpui::{prelude::*, *};
@@ -135,10 +134,12 @@ impl Chat {
                 description,
             } => {
                 let folder = self.working_directory();
-                let input = blocks(input, &[&folder]);
-                let tool = visible(tool);
+                let input = globe_core::readable::blocks(input, &[&folder]);
+                let tool = globe_core::readable::visible(tool);
                 // A description that the input also holds is drawn once.
-                let description = description.as_deref().map(|d| visible(d).into_owned());
+                let description = description
+                    .as_deref()
+                    .map(|d| globe_core::readable::visible(d).into_owned());
                 let description = description.filter(|d| input.iter().all(|b| b.text != *d));
                 content = content
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(format!(
@@ -146,7 +147,7 @@ impl Chat {
                         self.active_provider().name()
                     )))
                     .when_some(description.clone(), |s, d| s.child(d))
-                    .child(readable::all(input));
+                    .child(crate::readable::all(input));
                 ("Allow once", true)
             }
             Ask::Question { questions, .. } => {
@@ -234,7 +235,7 @@ impl Chat {
                 .border_1()
                 .border_color(rgb(0x645b79))
                 .text_size(px(13.))
-                .child(readable::with_more_below(
+                .child(crate::readable::with_more_below(
                     format!("request-scroll-{}", request.id.as_str()).into(),
                     content,
                     window,

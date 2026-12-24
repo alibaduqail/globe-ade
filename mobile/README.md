@@ -21,13 +21,13 @@ A development build may talk to this computer over plain `ws`. A release build o
 
 An Android emulator needs `adb reverse tcp:8787 tcp:8787` first.
 
-In Expo Go on the iOS simulator, a pairing link opens like this:
+A pairing link opens a native Debug build on the iOS simulator like this:
 
 ```sh
-xcrun simctl openurl booted 'exp://127.0.0.1:8081/--/127.0.0.1:8787/pair#code=THECODE'
+xcrun simctl openurl booted 'globe://127.0.0.1:8787/pair#code=THECODE'
 ```
 
-The practice computer's folder is new each time, so after you restart it the phone counts as removed. Pair it again.
+The practice computer's folder is new each time, so after you restart it the app says a different computer answered. Unpair in Settings, then pair again.
 
 ### States it can't be brought to
 

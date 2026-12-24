@@ -3,10 +3,12 @@
 
 use crate::{
     agents,
+    connect::{self, Connect},
     log::Log,
-    phone::{Ask, Phone, Setup},
+    phone::{Ask, Phone, Setup, computer_name},
     socket::{same_user, socket_path},
 };
+use globe_connect::{list::Kind, relay::Relay};
 use globe_engine::{
     archive::Worker,
     engine::{Engine, Left},
@@ -132,27 +134,46 @@ fn serve(options: Options) -> io::Result<()> {
         port: 0,
         ..setup
     };
+    let connections = setup.connections.clone();
     let window = engine.clone();
     let phone = Arc::new(Phone::start(engine.clone(), setup, move |status| {
         if let Ok(status) = serde_json::to_value(status) {
             window.tell_window_of_host(status);
         }
     }));
-    let asked = phone.clone();
+    let window = engine.clone();
+    let setup = connect::Setup {
+        folder: data,
+        kind: Kind::Computer,
+        name: computer_name(),
+        relay: Relay::of_this_build().map(Arc::new),
+        connections,
+    };
+    let connect = Connect::start(engine.clone(), setup, move |status| {
+        if let Ok(status) = serde_json::to_value(connect::Message { connect: status }) {
+            window.tell_window_of_host(status);
+        }
+    });
+    let connect = Arc::new(connect);
+    let asked = (phone.clone(), connect.clone());
     engine.on_window_ask(move |ask| {
-        if let Ok(ask) = serde_json::from_value::<Ask>(ask) {
-            asked.ask(ask);
+        if let Ok(ask) = serde_json::from_value::<connect::Message<_>>(ask.clone()) {
+            asked.1.ask(ask.connect);
+        } else if let Ok(ask) = serde_json::from_value::<Ask>(ask) {
+            asked.0.ask(ask);
         }
     });
 
     let (left, gone) = mpsc::channel();
     accept(listener, engine.clone(), options.build, left, log.clone())?;
-    let why = wait(&engine, &phone, &gone, options.idle);
+    let stays = || phone.on() || connect.on();
+    let why = wait(&engine, stays, &gone, options.idle);
     // First, so that a new window starts its own host and doesn't link here.
     let _ = fs::remove_file(&socket);
     log.line(&format!("stop: {why}"));
     // Phones first, so that none asks a stopping engine for anything.
     phone.shutdown();
+    connect.shutdown();
     engine.shutdown();
     log.line("stopped");
     Ok(())
@@ -195,7 +216,7 @@ fn accept(
 /// Returns when the host is done, with the reason.
 fn wait(
     engine: &Engine,
-    phone: &Phone,
+    stays: impl Fn() -> bool,
     gone: &mpsc::Receiver<Left>,
     idle: Duration,
 ) -> &'static str {
@@ -211,7 +232,7 @@ fn wait(
                 engine.drain();
             }
             // The window closed. With nothing to carry on, so does the host.
-            Ok(Left::Bye) if !working && !phone.on() && !engine.has_window() => {
+            Ok(Left::Bye) if !working && !stays() && !engine.has_window() => {
                 return "the window closed";
             }
             // A window that crashed leaves the host to the idle time.
@@ -225,8 +246,8 @@ fn wait(
         if draining && !engine.progressing() {
             return "replaced by another build";
         }
-        // With phone access on, it stays until the user stops it.
-        if working || phone.on() || engine.has_window() {
+        // With phone access or Globe Connect on, it stays until the user stops it.
+        if working || stays() || engine.has_window() {
             since = Instant::now();
         } else if since.elapsed() >= idle {
             return "nothing to do";

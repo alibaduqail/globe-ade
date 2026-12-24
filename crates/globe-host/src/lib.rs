@@ -11,6 +11,7 @@
 )]
 
 mod agents;
+pub mod connect;
 mod host;
 mod log;
 pub mod phone;

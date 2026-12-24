@@ -5,8 +5,8 @@
 mod common;
 
 use common::{
-    ALLOW, Computer, DENY, INTERRUPT, Phone, QUESTION, TEXT, Watched, finish, git, prompt, replay,
-    settings,
+    ALLOW, Computer, DENY, INTERRUPT, Phone, QUESTION, TEXT, Watched, finish, flood, git, prompt,
+    replay, settings,
 };
 use globe_engine::history::Record;
 use serde_json::{Value, json};
@@ -299,24 +299,6 @@ fn a_bookmark_from_before_a_restart_gets_the_thread_again() {
     let back = phone.watch_thread(&thread, Some(&watched.cursor));
     assert_eq!(back.kinds[0], "snapshot");
     assert_eq!(back.turns, watched.turns);
-}
-
-/// Streams 20 MB of reply, which no socket takes without being read.
-fn flood() -> String {
-    let lines: Vec<&str> = TEXT.lines().collect();
-    let first = lines.iter().position(|l| l.contains("text_delta")).unwrap();
-    let step: Value = serde_json::from_str(lines[first]).unwrap();
-    let mut delta = step["msg"].clone();
-    delta["event"]["delta"]["text"] = "BIG".into();
-    let delta = delta.to_string();
-    let (start, end) = delta.split_once("BIG").unwrap();
-    let before = replay(&lines[..first].join("\n"), &[]);
-    let after = replay(&lines[first..].join("\n"), &[]);
-    let after = after.strip_prefix("#!/bin/sh\nset -eu\n").unwrap();
-    format!(
-        "{before}big=$(printf '%010000d' 0)\ni=0\nwhile [ $i -lt 2000 ]; do\n\
-         printf '%s%s%s\\n' '{start}' \"$big\" '{end}'\ni=$((i+1))\ndone\n{after}"
-    )
 }
 
 #[test]

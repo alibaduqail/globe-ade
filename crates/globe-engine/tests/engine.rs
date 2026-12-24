@@ -550,6 +550,29 @@ fn a_thread_one_client_starts_is_there_for_all() {
     assert_eq!(host.saved().len(), 1);
 }
 
+#[test]
+fn a_thread_that_fails_to_start_keeps_its_prompt_and_its_place() {
+    let host = Host::new(&replay(TEXT, &[]));
+    git(&host.project(), &["init", "-b", "main"]);
+    git(&host.project(), &["commit", "--allow-empty", "-m", "Base"]);
+    fs::write(host.project().join(".git/worktrees"), "").unwrap();
+    let list = host.engine.watch_threads();
+    let _feed = host.engine.feed();
+    let pending = host
+        .engine
+        .start_thread("n", &host.space(), "Try this", settings());
+    assert!(matches!(verdict(pending), Ok(Accepted::ThreadStarted(_))));
+    let failed = loop {
+        match list.changes.recv_blocking().unwrap() {
+            ListChange::Thread(listed) if listed.summary.state == State::Error => break listed,
+            _ => {}
+        }
+    };
+    assert_ne!(failed.active_ms, 0);
+    let record = host.engine.thread(&failed.id).unwrap().record();
+    assert_eq!(record.draft, "Try this");
+}
+
 fn git(path: &Path, args: &[&str]) {
     let status = Command::new("/usr/bin/git")
         .current_dir(path)

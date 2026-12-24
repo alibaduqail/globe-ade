@@ -240,6 +240,8 @@ impl Engine {
             record.model = Some(settings.model);
             record.effort = settings.effort;
             record.permissions = settings.permissions;
+            // Should it fail to start, it still lists where a new thread does.
+            record.touch();
             if !self.can_launch(&record) {
                 return Some(Err(Rejection::ProviderMissing));
             }

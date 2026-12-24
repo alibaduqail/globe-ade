@@ -60,17 +60,20 @@ pub enum Action {
 
 impl Action {
     /// Whether a window's own copy can answer for it. Such an action only
-    /// changes the thread, so a window linked to an engine does not wait.
+    /// changes the thread, so a window linked to an engine does not wait. The
+    /// window asks some of these about every thread, so waiting would stall it.
     pub(crate) fn quiet(&self) -> bool {
         matches!(
             self,
             Self::LookForRepository
                 | Self::MarkRead
                 | Self::Hold(_)
+                | Self::SetDefault(_)
                 | Self::Remember
                 | Self::KeepDraft(_)
                 | Self::Save
                 | Self::SaveIfDirty
+                | Self::SettleIfIdle { .. }
                 | Self::SetModel(_)
                 | Self::SetEffort(_)
                 | Self::ClearError

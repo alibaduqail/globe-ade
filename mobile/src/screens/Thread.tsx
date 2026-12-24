@@ -22,6 +22,7 @@ import {
   KeyboardAvoidingView,
   Pressable,
   ScrollView,
+  type ScrollViewInstance,
   StyleSheet,
   Text,
   TextInput,
@@ -95,6 +96,7 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
   // Typing redraws this screen. The list is rebuilt only when the turns change.
   const rows = useMemo(() => build(turns), [build, turns]);
   const list = useRef<FlashListRef<Row>>(null);
+  const waiting = useRef<ScrollViewInstance>(null);
   const [atEnd, setAtEnd] = useState(false);
   const [opened, setOpened] = useState<ReadonlySet<string>>(new Set());
   const [loading, setLoading] = useState(false);
@@ -364,7 +366,12 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
         ) : null}
         {/* Typing under an open request, there is no room for both. */}
         {(pending.length || queued.length) && !(keyboard && request) ? (
-          <ScrollView style={{ maxHeight: 150 * Math.min(fontScale, 1.6), flexGrow: 0 }}>
+          // The newest is at the bottom, so that is what shows.
+          <ScrollView
+            ref={waiting}
+            onContentSizeChange={() => waiting.current?.scrollToEnd({ animated: false })}
+            style={{ maxHeight: 150 * Math.min(fontScale, 1.6), flexGrow: 0 }}
+          >
             <View style={styles.pending}>
               {queued.map((prompt, i) => (
                 <View key={prompt.id ?? i} style={styles.queued}>

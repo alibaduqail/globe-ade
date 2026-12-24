@@ -6,6 +6,7 @@ import type { ThreadView } from '../src/client.ts';
 import type { OutboxItem } from '../src/outbox.ts';
 import type { Permissions, Thread, ThreadState, Turn } from '../src/protocol.ts';
 import {
+  ago,
   denyLabel,
   denyText,
   effortName,
@@ -57,9 +58,34 @@ test('threads are grouped: needs you, running, then the latest', () => {
     ['Needs you', ['asks']],
     ['Running', ['busy']],
     ['Recent', ['new', 'old', 'elsewhere']],
+    ['Settled', ['settled']],
   ]);
   assert.deepEqual(shown('space-2'), [['Recent', ['elsewhere']]]);
   assert.deepEqual(shown('space-3'), []);
+});
+
+test('a search looks at titles and branches, in any case', () => {
+  const list = [
+    thread('Chart the TIDES', 'done'),
+    thread('other', 'done', { branch: 'globe/tides' }),
+    thread('neither', 'done'),
+  ];
+  const found = (find: string) => sections(list, null, find).flatMap((s) => s.data.map((t) => t.id));
+  assert.deepEqual(found(' tides '), ['Chart the TIDES', 'other']);
+  assert.deepEqual(found(''), ['Chart the TIDES', 'other', 'neither']);
+  assert.deepEqual(found('nothing'), []);
+});
+
+test('a row says how long ago in a few letters', () => {
+  const minute = 60_000;
+  const now = 1_798_000_000_000;
+  assert.equal(ago(now - 20_000, now), 'now');
+  assert.equal(ago(now - 59 * minute, now), '59m');
+  assert.equal(ago(now - 60 * minute, now), '1h');
+  assert.equal(ago(now - 47 * 60 * minute, now), '1d');
+  // The computer's clock may be ahead, and zero means it doesn't know.
+  assert.equal(ago(now + minute, now), 'now');
+  assert.equal(ago(0, now), '');
 });
 
 const prompt = (
@@ -265,7 +291,6 @@ test('space colors are checked before they style anything', () => {
   assert.deepEqual(spaceColors(['#ffaf8c', '#bba6ff']), {
     top: '#ffaf8c',
     bottom: '#bba6ff',
-    accent: '#f5c2ba',
   });
   assert.equal(spaceColors(['url(x)', '']).top, '#ffaf8c');
   assert.equal(spaceColors(undefined).bottom, '#bba6ff');
@@ -296,7 +321,7 @@ test('the next step never says again what the refusal says', () => {
   }
 });
 
-test('a header never hides or renames what a reply runs on', () => {
+test('a thread never hides or renames what a reply runs on', () => {
   const modes: Permissions[] = ['manual', 'auto', 'bypass'];
   const notes = (next: Permissions, running?: Permissions) =>
     permissionNotes({
@@ -307,18 +332,22 @@ test('a header never hides or renames what a reply runs on', () => {
   assert.deepEqual(permissionNotes(null), []);
   assert.deepEqual(
     permissionNotes({ settings: { ...SETTINGS, permissions: 'manual' }, allowed_for_session: true }),
-    [{ text: 'Some steps run without asking', bypass: false }],
+    // Manual is named too, so that the exception has something to be one to.
+    [
+      { text: 'Manual', bypass: false },
+      { text: 'Some steps run without asking', bypass: false },
+    ],
   );
   assert.deepEqual(notes('manual'), []);
   assert.deepEqual(notes('auto'), [['Auto', false]]);
-  assert.deepEqual(notes('bypass'), [['⚠︎ Bypass permissions', true]]);
+  assert.deepEqual(notes('bypass'), [['Bypass permissions', true]]);
   assert.deepEqual(notes('manual', 'bypass'), [
-    ['⚠︎ This reply: Bypass permissions', true],
+    ['This reply: Bypass permissions', true],
     ['Next: Manual', false],
   ]);
   assert.deepEqual(notes('bypass', 'manual'), [
     ['This reply: Manual', false],
-    ['⚠︎ Next: Bypass permissions', true],
+    ['Next: Bypass permissions', true],
   ]);
   for (const next of modes) {
     for (const running of modes) {

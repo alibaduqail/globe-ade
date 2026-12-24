@@ -64,17 +64,34 @@ export function useAppActive(): boolean {
   return active;
 }
 
-export function useKeyboardShown(): boolean {
-  const [shown, setShown] = useState(Keyboard.isVisible());
+/** How much of the window's end the keyboard covers, 0 while it is hidden. */
+export function useKeyboardHeight(): number {
+  const [height, setHeight] = useState(() => Keyboard.metrics()?.height ?? 0);
   useEffect(() => {
     // Android has no "will" events.
     const when = Platform.OS === 'ios' ? 'Will' : 'Did';
-    const up = Keyboard.addListener(`keyboard${when}Show`, () => setShown(true));
-    const down = Keyboard.addListener(`keyboard${when}Hide`, () => setShown(false));
+    const up = Keyboard.addListener(`keyboard${when}Show`, (event) => {
+      Keyboard.scheduleLayoutAnimation(event);
+      setHeight(event.endCoordinates.height);
+    });
+    const down = Keyboard.addListener(`keyboard${when}Hide`, (event) => {
+      Keyboard.scheduleLayoutAnimation(event);
+      setHeight(0);
+    });
     return () => {
       up.remove();
       down.remove();
     };
   }, []);
-  return shown;
+  return height;
+}
+
+/** The time, told again every minute, for text that says how long ago. */
+export function useMinute(): number {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 60_000);
+    return () => clearInterval(timer);
+  }, []);
+  return now;
 }

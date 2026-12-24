@@ -51,15 +51,31 @@ export function providerName(provider: string): string {
   return visible(provider);
 }
 
-export type Section = { title: 'Needs you' | 'Running' | 'Recent'; data: Thread[] };
+export type Section = { title: 'Needs you' | 'Running' | 'Recent' | 'Settled'; data: Thread[] };
 
-/** The main list in the plan's three groups. `space` narrows it to one space. */
-export function sections(threads: Thread[], space: string | null): Section[] {
-  const main = mainThreads(threads).filter((t) => !space || t.space === space);
+/**
+ * The main list in the plan's three groups, then the settled threads, which the
+ * screen keeps folded. `space` narrows it to one space, and `find` to titles
+ * and branches that contain it.
+ */
+export function sections(threads: Thread[], space: string | null, find = ''): Section[] {
+  const wanted = find.trim().toLowerCase();
+  const shown = threads.filter(
+    (t) =>
+      (!space || t.space === space) &&
+      `${t.title}\n${t.branch ?? ''}`.toLowerCase().includes(wanted),
+  );
+  const main = mainThreads(shown);
   const groups: Section[] = [
     { title: 'Needs you', data: main.filter((t) => t.needs_attention) },
     { title: 'Running', data: main.filter((t) => !t.needs_attention && isRunning(t.state)) },
     { title: 'Recent', data: main.filter((t) => !t.needs_attention && !isRunning(t.state)) },
+    {
+      title: 'Settled',
+      data: shown
+        .filter((t) => t.settled && !t.archived)
+        .sort((a, b) => b.active_ms - a.active_ms),
+    },
   ];
   return groups.filter((group) => group.data.length > 0);
 }
@@ -300,7 +316,7 @@ export const PERMISSIONS = {
 } as const;
 
 /**
- * What a thread's header says about permissions. A reply that runs on other ones
+ * What a thread's screen says about permissions. A reply that runs on other ones
  * than the next prompt gets both named, Manual too. Otherwise Manual, the mode a
  * thread starts on, goes unsaid. What was allowed on the computer is said
  * whatever the mode, since the mode alone would no longer be true.
@@ -310,7 +326,7 @@ export function permissionNotes(
 ) {
   if (!status) return [];
   const note = (prefix: string, mode: Permissions) => ({
-    text: `${mode === 'bypass' ? '⚠︎ ' : ''}${prefix}${PERMISSIONS[mode].label}`,
+    text: `${prefix}${PERMISSIONS[mode].label}`,
     bypass: mode === 'bypass',
   });
   const next = status.settings.permissions;
@@ -318,7 +334,7 @@ export function permissionNotes(
   const notes =
     running && running !== next
       ? [note('This reply: ', running), note('Next: ', next)]
-      : next === 'manual'
+      : next === 'manual' && !status.allowed_for_session
         ? []
         : [note('', next)];
   if (status.allowed_for_session) {
@@ -343,22 +359,24 @@ export const STATE_COLORS: Record<ThreadState, string> = {
 
 const HEX = /^#[0-9a-f]{6}$/i;
 
-/** A space's two colors, checked, and the one bright color drawn from them. */
+/** A space's two colors, checked. */
 export function spaceColors(colors: string[] | undefined) {
   const [first, second] = colors ?? [];
-  // Globe's first space, for a space that is gone or has colors this can't read.
-  const top = first && HEX.test(first) ? first : '#ffaf8c';
-  const bottom = second && HEX.test(second) ? second : '#bba6ff';
-  // As the computer mixes it: the warm color, a fifth of the cool, then white.
-  const channel = (at: number) => {
-    const warm = parseInt(top.slice(at, at + 2), 16);
-    const cool = parseInt(bottom.slice(at, at + 2), 16);
-    const mixed = warm * 0.8 + cool * 0.2;
-    return Math.round(mixed * 0.75 + 255 * 0.25)
-      .toString(16)
-      .padStart(2, '0');
+  return {
+    // Globe's first space, for a space that is gone or has colors this can't read.
+    top: first && HEX.test(first) ? first : '#ffaf8c',
+    bottom: second && HEX.test(second) ? second : '#bba6ff',
   };
-  return { top, bottom, accent: `#${channel(1)}${channel(3)}${channel(5)}` };
+}
+
+/** How long ago, as short as a list row needs: `now`, `5m`, `2h`, `3d`. */
+export function ago(at: number, now: number): string {
+  if (at === 0) return '';
+  const minutes = Math.floor(Math.max(0, now - at) / 60_000);
+  if (minutes < 1) return 'now';
+  if (minutes < 60) return `${minutes}m`;
+  if (minutes < 24 * 60) return `${Math.floor(minutes / 60)}h`;
+  return `${Math.floor(minutes / (24 * 60))}d`;
 }
 
 /** `3:42 PM` for today, and the date with it for any other day. */

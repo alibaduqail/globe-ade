@@ -549,6 +549,7 @@ Each file in `fixtures/remote-protocol/` is one exchange. Each line is `{"from":
 | `permission-denied` | Deny with a message |
 | `permission-closed` | The computer answered first |
 | `question-answered` | Answer two questions |
+| `allowed-for-session` | The computer allows the request for the session, and the app is told only that something runs without asking |
 | `permissions-changed` | The computer changes the permissions during a reply, and the app can't change them back |
 | `prompt-queued` | A prompt waits, then runs |
 | `stop` | Stop a turn, then a late Stop |

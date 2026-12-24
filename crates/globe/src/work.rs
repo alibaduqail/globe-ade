@@ -8,7 +8,8 @@ pub(crate) enum Part {
     Sidebar,
     ThreadRow,
     MessageRow,
-    /// A look at the disk for a chat's repository.
+    /// A look at the disk for a thread's repository. The engine counts these.
+    #[cfg(test)]
     DiskLookup,
 }
 
@@ -33,8 +34,12 @@ mod counting {
 
     /// How often `part` is drawn, or done, while `f` runs.
     pub(crate) fn count(part: Part, f: impl FnOnce()) -> usize {
-        let before = DRAWN.get()[part as usize];
+        let done = || match part {
+            Part::DiskLookup => globe_engine::thread::disk_lookups(),
+            _ => DRAWN.get()[part as usize],
+        };
+        let before = done();
         f();
-        DRAWN.get()[part as usize] - before
+        done() - before
     }
 }

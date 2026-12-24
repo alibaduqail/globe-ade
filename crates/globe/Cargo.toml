@@ -14,6 +14,8 @@ gpui-rio = "=0.1.0"
 gpui-base = "=1.0.0"
 gpui-component = "=1.0.0"
 globe-core = { path = "../globe-core" }
+globe-engine = { path = "../globe-engine" }
+globe-remote = { path = "../globe-remote" }
 gpui_platform.workspace = true
 async-channel = "2"
 dirs = "6"
@@ -23,8 +25,10 @@ memchr = "2"
 jiff = { version = "0.2", default-features = false, features = ["std"] }
 image = { version = "0.25", default-features = false }
 notify = "9"
+# The pairing code on screen. Only its squares are used, which Globe draws.
+qrcode = { version = "0.15", default-features = false, features = ["std"] }
 regex = "1"
-rustix = { version = "1", features = ["process", "fs"] }
+rustix = { version = "1", features = ["process", "fs", "system"] }
 serde.workspace = true
 serde_json.workspace = true
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
@@ -40,7 +44,12 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSWo
 gpui_platform = { workspace = true, features = ["wayland", "x11"] }
 
 [dev-dependencies]
+# A test acts as a phone, and another reads the code on screen back.
+async-tungstenite = { version = "0.35", default-features = false, features = ["handshake"] }
+globe-remote = { path = "../globe-remote", features = ["test-support"] }
+rqrr = { version = "0.11", default-features = false }
 globe-core = { path = "../globe-core", features = ["test-support"] }
+globe-engine = { path = "../globe-engine", features = ["test-support"] }
 globe-testing = { path = "../globe-testing" }
 gpui = { workspace = true, features = ["test-support"] }
 rustix = { version = "1", features = ["process", "time"] }

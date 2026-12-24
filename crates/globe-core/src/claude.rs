@@ -180,9 +180,17 @@ impl Decoder {
                 request: RequestId::new(request_id),
             }],
             Wire::ControlResponse | Wire::RateLimitEvent => Vec::new(),
-            Wire::Result(result) => vec![Event::TurnFinished {
-                outcome: result.outcome(),
-            }],
+            Wire::Result(result) => {
+                let lost =
+                    result.startup_failure_reason.as_deref() == Some("resume_target_not_found");
+                let finished = Event::TurnFinished {
+                    outcome: result.outcome(),
+                };
+                lost.then_some(Event::ResumeFailed)
+                    .into_iter()
+                    .chain([finished])
+                    .collect()
+            }
         }
     }
 
@@ -254,10 +262,16 @@ impl Decoder {
     }
 }
 
+/// The fields of a tool's input that name its file.
+pub(crate) const FILES: [&str; 2] = ["file_path", "notebook_path"];
+/// The text an edit takes out, and the text it puts there.
+pub(crate) const EDIT: [&str; 2] = ["old_string", "new_string"];
+/// The fields that best say what a call without a file or a command did.
+pub(crate) const SUMMARY: [&str; 5] = ["pattern", "url", "query", "description", "prompt"];
+
 /// The files that a call's input names.
 pub(crate) fn files(input: &Value) -> impl Iterator<Item = &str> {
-    let names = ["file_path", "notebook_path"].into_iter();
-    names.filter_map(|name| input[name].as_str())
+    FILES.into_iter().filter_map(|name| input[name].as_str())
 }
 
 const INTERRUPTION_NOTES: [&str; 2] = [
@@ -766,6 +780,7 @@ struct TurnResult {
     is_error: bool,
     terminal_reason: Option<String>,
     errors: Option<Vec<String>>,
+    startup_failure_reason: Option<String>,
 }
 
 impl TurnResult {

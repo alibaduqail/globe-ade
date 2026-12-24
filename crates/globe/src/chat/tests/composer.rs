@@ -1,5 +1,10 @@
 use super::{Chat, Record, Worker, click, open, wait};
-use crate::{accounts::Provider, chat::Changed, history::History, models::Model};
+use crate::{
+    accounts::Provider,
+    chat::Changed,
+    history::History,
+    models::{Catalog, Model},
+};
 use globe_core::{
     runtime::{Permissions, Update},
     session::{Command, Event, Outcome},
@@ -30,8 +35,13 @@ fn a_mention_and_the_panel_leave_the_draft_alone(cx: &mut TestAppContext) {
     w.simulate_input("now");
     chat.read_with(w, |c, cx| {
         assert_eq!(c.draft_value(cx), format!("{draft}now"));
-        assert_eq!(c.level(cx).as_deref(), Some("max"));
-        assert!(c.record.session.turns().is_empty());
+        assert_eq!(
+            c.thread
+                .read(|t| t.level(cx.global::<Catalog>()))
+                .as_deref(),
+            Some("max")
+        );
+        assert!(c.thread.record().session.turns().is_empty());
     });
 
     // Reopening the chat keeps both choices.
@@ -40,7 +50,12 @@ fn a_mention_and_the_panel_leave_the_draft_alone(cx: &mut TestAppContext) {
     let (chat, w) = open(cx, saved, &worker);
     chat.read_with(w, |c, cx| {
         assert_eq!(c.model(cx).id.as_deref(), Some("sonnet"));
-        assert_eq!(c.level(cx).as_deref(), Some("max"));
+        assert_eq!(
+            c.thread
+                .read(|t| t.level(cx.global::<Catalog>()))
+                .as_deref(),
+            Some("max")
+        );
     });
 }
 
@@ -68,7 +83,7 @@ fn one_button_sends_stops_or_queues(cx: &mut TestAppContext) {
     let tmp = tempfile::tempdir().unwrap();
     let worker = Worker::start(tmp.path().join("support"));
     let (chat, w) = open(cx, Record::new(tmp.path().into()), &worker);
-    chat.update(w, |c, _| c.executable = Some(program(tmp.path())));
+    chat.update(w, |c, _| c.thread.use_program(program(tmp.path())));
     let buttons = |w: &mut VisualTestContext| {
         w.run_until_parked();
         ["send", "stop", "queue"].map(|name| w.debug_bounds(name).is_some())
@@ -79,7 +94,7 @@ fn one_button_sends_stops_or_queues(cx: &mut TestAppContext) {
     w.simulate_input("first");
     let place = w.debug_bounds("send").unwrap();
     click(w, "send");
-    wait(&chat, w, |c| c.can_queue() || !c.busy());
+    wait(&chat, w, |c| c.thread.can_queue() || !c.thread.busy());
     assert_eq!(buttons(w), [false, true, false]);
     assert_eq!(w.debug_bounds("stop").unwrap(), place);
     w.simulate_input("second");
@@ -90,16 +105,16 @@ fn one_button_sends_stops_or_queues(cx: &mut TestAppContext) {
     click(w, "queue");
     assert_eq!(buttons(w), [false, true, false]);
     click(w, "stop");
-    chat.read_with(w, |c, _| assert!(c.stopping));
+    chat.read_with(w, |c, _| assert!(c.thread.stopping()));
     w.simulate_input("third");
     assert_eq!(buttons(w), [false, true, false]);
     fs::write(tmp.path().join("release"), "").unwrap();
-    wait(&chat, w, |c| !c.busy());
+    wait(&chat, w, |c| !c.thread.busy());
     assert_eq!(buttons(w), [true, false, false]);
     chat.update(w, |c, _| c.shutdown());
 }
 
-fn program(dir: &Path) -> std::path::PathBuf {
+pub(super) fn program(dir: &Path) -> std::path::PathBuf {
     let path = dir.join("replay");
     let mut script = String::from(
         "#!/bin/sh\nset -eu\nwhile IFS= read -r line; do\nprintf '%s\\n' \"$line\" >> prompts\nwhile ! test -f release; do sleep 0.02; done\n",
@@ -126,10 +141,10 @@ fn queued_turns_wait_for_success_and_keep_the_new_draft(cx: &mut TestAppContext)
         let tmp = tempfile::tempdir().unwrap();
         let worker = Worker::start(tmp.path().join("support"));
         let (chat, w) = open(cx, Record::new(tmp.path().into()), &worker);
-        chat.update(w, |c, _| c.executable = Some(program(tmp.path())));
+        chat.update(w, |c, _| c.thread.use_program(program(tmp.path())));
         w.simulate_input("first");
         click(w, "send");
-        wait(&chat, w, |c| c.can_queue() || !c.busy());
+        wait(&chat, w, |c| c.thread.can_queue() || !c.thread.busy());
         w.simulate_input("second");
         click(w, "queue");
         assert!(w.debug_bounds("queue-bar").is_some());
@@ -143,7 +158,7 @@ fn queued_turns_wait_for_success_and_keep_the_new_draft(cx: &mut TestAppContext)
         }
         w.simulate_input("unsent");
         fs::write(tmp.path().join("release"), "").unwrap();
-        wait(&chat, w, |c| !c.busy());
+        wait(&chat, w, |c| !c.thread.busy());
         let lines = fs::read_to_string(tmp.path().join("prompts")).unwrap();
         chat.read_with(w, |c, cx| {
             assert_eq!(c.draft_field().unwrap().read(cx).value().as_ref(), "unsent")
@@ -176,14 +191,14 @@ fn failed_turn_leaves_followup_for_review(cx: &mut TestAppContext) {
         .unwrap()
         .replace("sleep 0.02; done", "sleep 0.02; done\nexit 5");
     globe_testing::script(&script, &source);
-    chat.update(w, |c, _| c.executable = Some(script));
+    chat.update(w, |c, _| c.thread.use_program(script));
     w.simulate_input("first");
     click(w, "send");
-    wait(&chat, w, |c| c.can_queue() || !c.busy());
+    wait(&chat, w, |c| c.thread.can_queue() || !c.thread.busy());
     w.simulate_input("follow-up");
     click(w, "queue");
     fs::write(tmp.path().join("release"), "").unwrap();
-    wait(&chat, w, |c| c.agent.is_none());
+    wait(&chat, w, |c| c.thread.agent().is_none());
     assert!(w.debug_bounds("queue-resume").is_some());
     assert_eq!(
         fs::read_to_string(tmp.path().join("prompts"))
@@ -215,14 +230,14 @@ fn check_submission(cx: &mut TestAppContext, queued: bool) {
     let root = super::worktrees::project(tmp.path());
     let worker = Worker::start(tmp.path().join("support"));
     let (chat, w) = open(cx, Record::new(root), &worker);
-    chat.update(w, |c, _| c.executable = Some(program(tmp.path())));
+    chat.update(w, |c, _| c.thread.use_program(program(tmp.path())));
     w.simulate_input("first");
     click(w, "send");
-    wait(&chat, w, |c| c.can_queue() || !c.busy());
+    wait(&chat, w, |c| c.thread.can_queue() || !c.thread.busy());
     let cwd = chat.read_with(w, |c, _| c.working_directory());
     if !queued {
         fs::write(cwd.join("release"), "").unwrap();
-        wait(&chat, w, |c| !c.busy());
+        wait(&chat, w, |c| !c.thread.busy());
     }
     // An imported chat can have turns and still follow its space.
     let named = |id: &str| Model {
@@ -230,17 +245,19 @@ fn check_submission(cx: &mut TestAppContext, queued: bool) {
         ..Default::default()
     };
     chat.update(w, |c, cx| {
-        c.record.model = None;
-        c.default_model = named("sonnet");
+        c.thread.desk_with(|t| t.record_mut().model = None);
+        c.thread.desk_with(|t| t.set_default(named("sonnet")));
         cx.notify();
     });
     w.simulate_input("private follow-up");
     // Change the profile just as validation starts, without racing the Git worker.
+    let steps = chat.read_with(w, |c, _| c.thread.engine().hold_steps());
     let change = w.update(|_, cx| {
         cx.subscribe(&chat, move |chat, _: &Changed, cx| {
             chat.update(cx, |c, cx| {
-                if c.checkout.preparing.is_some() {
+                if c.thread.preparing().is_some() {
                     c.set_space_default(named("opus"), cx);
+                    steps.close();
                 }
             });
         })
@@ -251,7 +268,7 @@ fn check_submission(cx: &mut TestAppContext, queued: bool) {
     } else {
         click(w, "send");
     }
-    wait(&chat, w, |c| !c.busy());
+    wait(&chat, w, |c| !c.thread.busy());
     drop(change);
     let prompts = || fs::read_to_string(cwd.join("prompts")).unwrap();
     assert_eq!(prompts().lines().count(), 1);
@@ -263,7 +280,7 @@ fn check_submission(cx: &mut TestAppContext, queued: bool) {
         assert_eq!(c.draft_value(cx).trim(), "private follow-up");
     });
     click(w, "send");
-    wait(&chat, w, |c| !c.busy());
+    wait(&chat, w, |c| !c.thread.busy());
     assert_eq!(prompts().lines().count(), 2);
     assert!(
         prompts()
@@ -282,10 +299,10 @@ fn queue_behind_a_running_turn<'a>(
 ) -> (Entity<Chat>, &'a mut VisualTestContext) {
     let root = super::worktrees::project(temp);
     let (chat, w) = open(cx, Record::new(root), worker);
-    chat.update(w, |c, _| c.executable = Some(program(temp)));
+    chat.update(w, |c, _| c.thread.use_program(program(temp)));
     w.simulate_input("first");
     click(w, "send");
-    wait(&chat, w, |c| c.can_queue() || !c.busy());
+    wait(&chat, w, |c| c.thread.can_queue() || !c.thread.busy());
     w.simulate_input("deploy once");
     click(w, "queue");
     (chat, w)
@@ -299,19 +316,24 @@ fn a_cli_exit_during_the_worktree_check_sends_the_followup_once(cx: &mut TestApp
     let worker = Worker::start(tmp.path().join("support"));
     let (chat, w) = queue_behind_a_running_turn(cx, tmp.path(), &worker);
     let cwd = chat.read_with(w, |c, _| c.working_directory());
+    let steps = chat.read_with(w, |c, _| c.thread.engine().hold_steps());
     let exited = Cell::new(false);
     let watch = w.update(|window, cx| {
         let window = window.window_handle();
+        let steps = steps.clone();
         cx.subscribe(&chat, move |chat, _: &Changed, cx| {
             let c = chat.read(cx);
-            if c.queue.sending && c.checkout.preparing.is_some() && !exited.replace(true) {
+            if c.thread.queue().sending() && c.thread.preparing().is_some() && !exited.replace(true)
+            {
+                let steps = steps.clone();
                 cx.defer(move |cx| {
                     window
                         .update(cx, |_, w, cx| {
                             chat.update(cx, |c, cx| {
-                                assert!(c.checkout.preparing.is_some());
+                                assert!(c.thread.preparing().is_some());
                                 let exit = Event::ProcessExited { code: Some(0) };
                                 c.receive(std::iter::once(Update::Event(exit)), w, cx);
+                                steps.close();
                             })
                         })
                         .unwrap();
@@ -320,8 +342,9 @@ fn a_cli_exit_during_the_worktree_check_sends_the_followup_once(cx: &mut TestApp
         })
     });
     fs::write(cwd.join("release"), "").unwrap();
-    wait(&chat, w, |c| c.turns().len() == 2 && !c.busy());
+    wait(&chat, w, |c| c.turns().len() == 2 && !c.thread.busy());
     drop(watch);
+    assert!(steps.is_closed(), "the agent never exited during the check");
     assert!(w.debug_bounds("queue-bar").is_none());
     let prompts = fs::read_to_string(cwd.join("prompts")).unwrap();
     assert_eq!(prompts.matches("deploy once").count(), 1);
@@ -335,20 +358,25 @@ fn stop_reaches_the_agent_while_a_tool_is_opening(cx: &mut TestAppContext) {
     let tmp = tempfile::tempdir().unwrap();
     let worker = Worker::start(tmp.path().join("support"));
     let (chat, w) = queue_behind_a_running_turn(cx, tmp.path(), &worker);
+    let steps = chat.read_with(w, |c, _| c.thread.engine().hold_steps());
     let pressed = Cell::new(false);
     let watch = w.update(|_, cx| {
+        let steps = steps.clone();
         cx.subscribe(&chat, move |chat, _: &Changed, cx| {
             chat.update(cx, |c, cx| {
-                if c.checkout.preparing.is_some() && !pressed.replace(true) {
+                if c.thread.preparing().is_some() && !pressed.replace(true) {
                     c.stop(cx);
+                    steps.close();
                 }
             });
         })
     });
     click(w, "files");
-    wait(&chat, w, |c| c.checkout.preparing.is_none());
+    wait(&chat, w, |c| c.thread.preparing().is_none());
     drop(watch);
-    chat.read_with(w, |c, _| assert!(c.stopping && c.queue.paused));
+    chat.read_with(w, |c, _| {
+        assert!(c.thread.stopping() && c.thread.queue().paused())
+    });
     assert!(w.debug_bounds("tool-back").is_none());
     chat.update(w, |c, _| c.shutdown());
 }
@@ -433,15 +461,20 @@ fn claude_runs_the_model_and_effort_named_on_the_button(cx: &mut TestAppContext)
             .replace("set -eu", "set -eu\nprintf '%s\\n' \"$@\" > args");
         globe_testing::script(&script, &source);
         fs::write(tmp.path().join("release"), "").unwrap();
-        chat.update(w, |c, _| c.executable = Some(script));
+        chat.update(w, |c, _| c.thread.use_program(script));
         chat.read_with(w, |c, cx| {
             assert_eq!(models::name(&c.model(cx), cx), name);
-            assert_eq!(c.level(cx).as_deref(), effort);
+            assert_eq!(
+                c.thread
+                    .read(|t| t.level(cx.global::<Catalog>()))
+                    .as_deref(),
+                effort
+            );
         });
         assert_eq!(w.debug_bounds("effort-level").is_some(), effort.is_some());
         w.simulate_input("go");
         click(w, "send");
-        wait(&chat, w, |c| !c.busy());
+        wait(&chat, w, |c| !c.thread.busy());
         let args = fs::read_to_string(tmp.path().join("args")).unwrap();
         assert!(args.contains(&format!("--model\n{id}\n")), "{args}");
         match effort {
@@ -449,7 +482,10 @@ fn claude_runs_the_model_and_effort_named_on_the_button(cx: &mut TestAppContext)
             None => assert!(!args.contains("--effort"), "{args}"),
         }
         chat.update(w, |c, _| {
-            assert_eq!(c.record.model.as_ref().unwrap().id.as_deref(), Some(id));
+            assert_eq!(
+                c.thread.record().model.as_ref().unwrap().id.as_deref(),
+                Some(id)
+            );
             c.shutdown();
         });
     }
@@ -470,17 +506,24 @@ fn codex_runs_the_effort_named_on_the_button(cx: &mut TestAppContext) {
         });
         let (chat, w) = open(cx, record, &worker);
         let program = super::worktrees::codex(&root, &root, "gpt-6.2-sol");
-        chat.update(w, |c, _| c.executable = Some(program));
+        chat.update(w, |c, _| c.thread.use_program(program));
         if let Some(level) = chosen {
             click(w, "choose-model");
             assert_eq!(level, "persistent");
             click(w, "effort-persistent");
             w.simulate_keystrokes("escape");
         }
-        chat.read_with(w, |c, cx| assert_eq!(c.level(cx).as_deref(), Some(effort)));
+        chat.read_with(w, |c, cx| {
+            assert_eq!(
+                c.thread
+                    .read(|t| t.level(cx.global::<Catalog>()))
+                    .as_deref(),
+                Some(effort)
+            )
+        });
         w.simulate_input("go");
         click(w, "send");
-        wait(&chat, w, |c| !c.busy());
+        wait(&chat, w, |c| !c.thread.busy());
         let wire = fs::read_to_string(root.join("codex-input")).unwrap();
         let turn: serde_json::Value = serde_json::from_str(wire.lines().last().unwrap()).unwrap();
         assert_eq!(turn["params"]["model"], "gpt-6.2-sol");
@@ -509,15 +552,15 @@ fn a_level_reported_late_does_not_hold_back_a_queued_prompt(cx: &mut TestAppCont
     let worker = Worker::start(tmp.path().join("support"));
     let (chat, w) = open(cx, Record::new(tmp.path().into()), &worker);
     set(w, None);
-    chat.update(w, |c, _| c.executable = Some(program(tmp.path())));
+    chat.update(w, |c, _| c.thread.use_program(program(tmp.path())));
     w.simulate_input("first");
     click(w, "send");
-    wait(&chat, w, |c| c.can_queue() || !c.busy());
+    wait(&chat, w, |c| c.thread.can_queue() || !c.thread.busy());
     w.simulate_input("second");
     click(w, "queue");
     set(w, Some("high"));
     fs::write(tmp.path().join("release"), "").unwrap();
-    wait(&chat, w, |c| !c.busy());
+    wait(&chat, w, |c| !c.thread.busy());
     let prompts = fs::read_to_string(tmp.path().join("prompts")).unwrap();
     assert_eq!(prompts.lines().count(), 2);
     chat.update(w, |c, _| c.shutdown());
@@ -551,7 +594,7 @@ fn the_picker_stays_inside_a_small_window_and_closes_without_a_choice(cx: &mut T
         click(w, "choose-model");
         w.simulate_keystrokes("escape");
         assert!(w.debug_bounds("model-picker").is_none());
-        chat.read_with(w, |c, _| assert!(c.record.model.is_none()));
+        chat.read_with(w, |c, _| assert!(c.thread.record().model.is_none()));
     }
 }
 
@@ -576,9 +619,9 @@ fn stop_pressed_during_one_reply_leaves_the_next_one_running(cx: &mut TestAppCon
     feed(w, vec![done, prompt("Second")]);
     assert!(w.debug_bounds("stop").unwrap().contains(&stop));
     w.simulate_mouse_up(stop, MouseButton::Left, Modifiers::default());
-    chat.read_with(w, |c, _| assert!(!c.queue.paused));
+    chat.read_with(w, |c, _| assert!(!c.thread.queue().paused()));
     click(w, "stop");
-    chat.read_with(w, |c, _| assert!(c.queue.paused));
+    chat.read_with(w, |c, _| assert!(c.thread.queue().paused()));
 }
 
 /// Like [`program`], and keeps the arguments of each launch in `args`.
@@ -591,7 +634,7 @@ fn recorded_program(dir: &Path) -> std::path::PathBuf {
 }
 
 fn permissions(chat: &Entity<Chat>, w: &VisualTestContext) -> Permissions {
-    chat.read_with(w, |c, _| c.record.permissions)
+    chat.read_with(w, |c, _| c.thread.record().permissions)
 }
 
 #[gpui::test]
@@ -612,7 +655,7 @@ fn a_thread_keeps_the_permissions_its_first_prompt_was_sent_with(cx: &mut TestAp
         let mut worker = Worker::start(storage.clone());
         let (chat, w) = open(cx, Record::new(tmp.path().into()), &worker);
         fs::write(tmp.path().join("release"), "").unwrap();
-        chat.update(w, |c, _| c.executable = Some(recorded_program(tmp.path())));
+        chat.update(w, |c, _| c.thread.use_program(recorded_program(tmp.path())));
         w.simulate_input("go");
         if let Some(row) = row {
             click(w, "choose-permissions");
@@ -624,7 +667,7 @@ fn a_thread_keeps_the_permissions_its_first_prompt_was_sent_with(cx: &mut TestAp
         w.simulate_input(" on");
         chat.read_with(w, |c, cx| assert_eq!(c.draft_value(cx).as_ref(), "go on"));
         click(w, "send");
-        wait(&chat, w, |c| !c.busy());
+        wait(&chat, w, |c| !c.thread.busy());
         assert!(w.debug_bounds("choose-permissions").is_none());
         chat.update(w, |c, _| c.shutdown());
         worker.finish();
@@ -634,10 +677,10 @@ fn a_thread_keeps_the_permissions_its_first_prompt_was_sent_with(cx: &mut TestAp
         let saved = History::new(storage).load(tmp.path()).unwrap().remove(0);
         let (chat, w) = open(cx, saved, &worker);
         assert!(w.debug_bounds("choose-permissions").is_none());
-        chat.update(w, |c, _| c.executable = Some(tmp.path().join("replay")));
+        chat.update(w, |c, _| c.thread.use_program(tmp.path().join("replay")));
         w.simulate_input("again");
         click(w, "send");
-        wait(&chat, w, |c| !c.busy());
+        wait(&chat, w, |c| !c.thread.busy());
         let args = fs::read_to_string(tmp.path().join("args")).unwrap();
         let args: Vec<_> = args.lines().collect();
         let modes: Vec<_> = args
@@ -669,12 +712,12 @@ fn codex_receives_the_permissions_of_the_thread(cx: &mut TestAppContext) {
         .replace("workspaceWrite", "dangerFullAccess")
         .replace("on-request", "never");
     globe_testing::script(&program, &script);
-    chat.update(w, |c, _| c.executable = Some(program));
+    chat.update(w, |c, _| c.thread.use_program(program));
     click(w, "choose-permissions");
     click(w, "permissions-bypass");
     w.simulate_input("go");
     click(w, "send");
-    wait(&chat, w, |c| !c.busy());
+    wait(&chat, w, |c| !c.thread.busy());
     let wire = fs::read_to_string(root.join("codex-input")).unwrap();
     let turn: serde_json::Value = serde_json::from_str(wire.lines().last().unwrap()).unwrap();
     assert_eq!(turn["method"], "turn/start");
@@ -748,23 +791,26 @@ fn permissions_that_change_during_the_worktree_check_hold_the_prompt_back(cx: &m
     let root = super::worktrees::project(tmp.path());
     let worker = Worker::start(tmp.path().join("support"));
     let (chat, w) = open(cx, Record::new(root), &worker);
-    chat.update(w, |c, _| c.executable = Some(program(tmp.path())));
+    chat.update(w, |c, _| c.thread.use_program(program(tmp.path())));
     w.simulate_input("careful");
+    let steps = chat.read_with(w, |c, _| c.thread.engine().hold_steps());
     let change = w.update(|_, cx| {
-        cx.subscribe(&chat, |chat, _: &Changed, cx| {
+        cx.subscribe(&chat, move |chat, _: &Changed, cx| {
             chat.update(cx, |c, _| {
-                if c.checkout.preparing.is_some() {
-                    c.record.permissions = Permissions::Bypass;
+                if c.thread.preparing().is_some() {
+                    c.thread
+                        .desk_with(|t| t.record_mut().permissions = Permissions::Bypass);
+                    steps.close();
                 }
             });
         })
     });
     click(w, "send");
-    wait(&chat, w, |c| !c.busy());
+    wait(&chat, w, |c| !c.thread.busy());
     drop(change);
     chat.read_with(w, |c, cx| {
-        assert!(c.agent.is_none() && c.turns().is_empty());
-        assert!(c.error.as_ref().unwrap().contains("permissions"));
+        assert!(c.thread.agent().is_none() && c.turns().is_empty());
+        assert!(c.thread.error().unwrap().contains("permissions"));
         assert_eq!(c.draft_value(cx).as_ref(), "careful");
     });
 }

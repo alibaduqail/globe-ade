@@ -198,7 +198,8 @@ fn film() {
         let environment = cx.new(|_| Default::default());
         let record = Record::new(root.clone());
         let model = Model::default();
-        cx.new(|_| Chat::with_default(record, None, model, environment, graph))
+        let engine = globe_engine::engine::Engine::new(None);
+        cx.new(|_| Chat::with_default(&engine, record, model, environment, graph))
     });
     let window = {
         let chat = chat.clone();

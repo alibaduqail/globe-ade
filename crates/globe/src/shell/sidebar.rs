@@ -308,6 +308,7 @@ impl Shell {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&space.list_scroll)
             .child(self.thread_list(index, cx))
             .when(space.page == Page::Graph, |s| {
                 s.child(graph_key(space.project.theme, height < px(590.)))

@@ -1,0 +1,914 @@
+//! One thread: its record, its agent, the prompts that wait and the rules for
+//! all of them.
+//!
+//! [`Thread`] is a synchronous state machine. It never waits and never draws. Its
+//! owner calls its operations, then carries out what [`Thread::take_effects`]
+//! returns and feeds the results back.
+
+use crate::history::Delivery;
+use crate::{
+    archive::{Archive, Created},
+    history::{Delivered, Record, Source},
+    models::{Catalog, Model},
+};
+use checkout::Purpose;
+use globe_core::{
+    git::{Checked, Workspace},
+    runtime::{Permissions, Runtime, Settings, Update},
+    session::{BlockId, Command, Decision, Event, Outcome, Status, TurnState},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    borrow::Cow,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+mod action;
+mod checkout;
+mod log;
+mod prompts;
+mod queue;
+mod requests;
+mod selection;
+mod submission;
+
+pub use action::{Acted, Action, Done};
+use checkout::Preparation;
+#[cfg(feature = "test-support")]
+pub use checkout::disk_lookups;
+pub use log::{Change, TurnHeader};
+pub use queue::Queue;
+pub use requests::{Reply, denial};
+
+/// What the agent is doing, or how its last turn ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Preparing(&'static str),
+    Running,
+    Waiting,
+    Stopping,
+    Error,
+    Failed,
+    Stopped,
+    Done,
+    /// A new thread with unsent text.
+    Draft,
+    New,
+}
+
+impl State {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Preparing(step) => step,
+            Self::Running => "Running",
+            Self::Waiting => "Waiting",
+            Self::Stopping => "Stopping",
+            Self::Error => "Error",
+            Self::Failed => "Failed",
+            Self::Stopped => "Stopped",
+            Self::Done => "Done",
+            Self::Draft => "Draft",
+            Self::New => "New",
+        }
+    }
+}
+
+/// What a list of threads shows about one of them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Summary<'a> {
+    pub title: Cow<'a, str>,
+    pub branch: Option<Cow<'a, str>>,
+    pub state: State,
+    pub pinned: bool,
+    pub archived: bool,
+    pub settled: bool,
+    /// Unsent text puts a new thread at the top of the list.
+    pub drafted: bool,
+    /// An empty new thread. The list leaves it out, and opening another
+    /// thread drops it.
+    pub vacant: bool,
+    pub unread: bool,
+    pub needs_attention: bool,
+    pub busy: bool,
+    pub can_settle: bool,
+}
+
+impl Summary<'_> {
+    /// Neither settled nor archived.
+    pub fn open(&self) -> bool {
+        !self.settled && !self.archived
+    }
+
+    pub fn into_owned(self) -> Summary<'static> {
+        Summary {
+            title: self.title.into_owned().into(),
+            branch: self.branch.map(|branch| branch.into_owned().into()),
+            ..self
+        }
+    }
+}
+
+/// Why an operation did nothing, or could not finish.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Refusal {
+    Archived,
+    Settled,
+    /// A reply, a stop or a worktree step is in the way.
+    Busy,
+    /// The owner is holding prompts back. See [`Thread::set_held`].
+    Held,
+    Empty,
+    /// No reply is running.
+    Idle,
+    Stopping,
+    /// An answer is already on its way.
+    Answering,
+    /// The request was answered, withdrawn or replaced.
+    NotOpen,
+    /// A question still needs a choice.
+    Unanswered,
+    NothingQueued,
+    /// The first queued prompt is on its way.
+    Sending,
+    Paused,
+    /// The thread has no prompts yet.
+    Unsent,
+    /// The first prompt fixed this.
+    Sent,
+    /// The model, effort or permissions are no longer what the prompt was written under.
+    SettingsChanged,
+    /// The conversation has moved on since the offer was made.
+    Outdated,
+    /// The thread has its own folder already, or is not in Git.
+    NoWorktree,
+    /// Something went wrong. [`Thread::error`] shows the same words.
+    Failed(String),
+    /// A remote client's prompt could not be written down, so it was not sent.
+    Unsaved,
+    /// A remote client's prompt may or may not have reached the agent.
+    Unknown,
+}
+
+/// What the owner of a thread has to do after calling it, in this order.
+#[must_use]
+pub enum Effect {
+    /// What [`Thread::summary`] reports, or what is on screen, may differ.
+    Changed,
+    /// The thread took the text it was given. When `queued`, it now waits in the
+    /// queue, so it is no longer a draft. Otherwise keep it until [`Effect::Sent`].
+    Taken { queued: bool },
+    /// The agent has this prompt, which did not wait in the queue.
+    Sent(String),
+    /// The agent has a decline with this message. See [`denial`].
+    Declined(String),
+    /// A new agent. Feed what it says to [`Thread::receive`] while
+    /// [`Thread::agent`] still returns this number, and drop the rest.
+    Agent(u64, async_channel::Receiver<Update>),
+    /// Run [`Workspace::check`] off the owner's thread, then call [`Thread::checked`].
+    Check(Workspace),
+    /// Wait for the new worktree, then call [`Thread::created`].
+    Create(async_channel::Receiver<Result<Created, String>>),
+    /// Wait for the save, then call [`Thread::saved`].
+    Save(async_channel::Receiver<Result<(), String>>),
+    /// Wait for the save, then call [`Thread::recorded`].
+    Record(async_channel::Receiver<Result<(), String>>),
+    /// The thread changed folder. Close whatever still runs in the old one.
+    Moved,
+    /// The folder is checked, as [`Thread::open_folder`] asked.
+    Ready(Checked),
+}
+
+struct Agent {
+    id: u64,
+    model: Model,
+    settings: Settings,
+    /// Gone once [`Thread::halt`] ended the process.
+    runtime: Option<Runtime>,
+    updates: async_channel::Receiver<Update>,
+}
+
+/// A remote client's prompt that has not started its turn yet.
+struct Flight {
+    id: String,
+    asked: Delivered,
+    /// The agent's writer has it.
+    handed: bool,
+}
+
+pub struct Thread {
+    record: Record,
+    flight: Option<Flight>,
+    /// What became of a remote client's prompt, until its owner takes it.
+    delivered: Option<(String, Result<Delivered, Refusal>)>,
+    /// Kept once a client has watched this thread.
+    log: Option<log::Log>,
+    default_model: Model,
+    archive: Option<Archive>,
+    queue: Queue,
+    agent: Option<Agent>,
+    /// Numbers the agents, so that what an old one still says can be told apart.
+    agents: u64,
+    pending: Option<Command>,
+    stopping: bool,
+    preparing: Option<Preparation>,
+    /// Whether the project was found in a Git repository.
+    repository: bool,
+    held: bool,
+    /// A turn ended since [`Thread::mark_read`].
+    unread: bool,
+    error: Option<String>,
+    save_error: bool,
+    dirty: bool,
+    last_save: Instant,
+    executable: Option<PathBuf>,
+    effects: Vec<Effect>,
+    /// The provider refused to resume the session in the last source.
+    lost: bool,
+}
+
+// An owner on any OS thread can hold one.
+const _: fn() = || {
+    fn send<T: Send>() {}
+    send::<Thread>();
+};
+
+impl Thread {
+    /// Costs nothing: no disk, no process. Every saved thread is one of these.
+    pub fn new(record: Record, archive: Option<Archive>, default_model: Model) -> Self {
+        Self {
+            repository: record.worktree().is_some(),
+            record,
+            default_model,
+            archive,
+            queue: Queue::default(),
+            agent: None,
+            agents: 0,
+            pending: None,
+            stopping: false,
+            preparing: None,
+            held: false,
+            unread: false,
+            error: None,
+            save_error: false,
+            dirty: false,
+            last_save: Instant::now(),
+            executable: None,
+            effects: Vec::new(),
+            lost: false,
+            flight: None,
+            delivered: None,
+            log: None,
+        }
+    }
+
+    pub fn take_effects(&mut self) -> Vec<Effect> {
+        std::mem::take(&mut self.effects)
+    }
+
+    fn changed(&mut self) {
+        self.effects.push(Effect::Changed);
+    }
+
+    pub fn id(&self) -> &str {
+        &self.record.id
+    }
+
+    pub fn record(&self) -> &Record {
+        &self.record
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// The provider can no longer resume this thread's session, so only a
+    /// fresh start gets a reply.
+    pub fn session_lost(&self) -> bool {
+        self.lost
+    }
+
+    fn lost_message(&self, model: &Model) -> String {
+        format!(
+            "{} can't resume this session. Start fresh to go on.",
+            model.provider.name()
+        )
+    }
+
+    /// Shows a failure of something done for this thread, such as reading its files.
+    pub fn report(&mut self, error: String) {
+        self.error = Some(error);
+    }
+
+    pub fn clear_error(&mut self) {
+        self.error = None;
+    }
+
+    /// The last save failed.
+    pub fn save_error(&self) -> bool {
+        self.save_error
+    }
+
+    pub fn pending(&self) -> Option<&Command> {
+        self.pending.as_ref()
+    }
+
+    pub fn stopping(&self) -> bool {
+        self.stopping
+    }
+
+    /// The number of the running agent. See [`Effect::Agent`].
+    pub fn agent(&self) -> Option<u64> {
+        self.agent.as_ref().map(|agent| agent.id)
+    }
+
+    /// The worktree step under way, in words.
+    pub fn preparing(&self) -> Option<&'static str> {
+        self.preparing.as_ref().map(Preparation::label)
+    }
+
+    /// Holds back new and queued prompts, for as long as the owner shows
+    /// something that could change where they go.
+    pub fn set_held(&mut self, held: bool) {
+        self.held = held;
+    }
+
+    pub(crate) fn held(&self) -> bool {
+        self.held
+    }
+
+    pub fn archived(&self) -> bool {
+        self.record.archived
+    }
+
+    pub fn settled(&self) -> bool {
+        self.record.settled && !self.archived()
+    }
+
+    pub fn open(&self) -> bool {
+        !self.settled() && !self.archived()
+    }
+
+    pub fn vacant(&self) -> bool {
+        self.record.vacant() && !self.busy()
+    }
+
+    fn needs_attention(&self) -> bool {
+        !self.archived()
+            && !self.stopping
+            && self.pending.is_none()
+            && self.record.session.status() == Status::WaitingOnUser
+    }
+
+    pub fn busy(&self) -> bool {
+        self.preparing.is_some() || self.stopping || self.agent_active()
+    }
+
+    fn agent_active(&self) -> bool {
+        self.pending.is_some()
+            || matches!(
+                self.record.session.status(),
+                Status::Working | Status::WaitingOnUser | Status::Interrupting
+            )
+    }
+
+    pub fn summary(&self) -> Summary<'_> {
+        Summary {
+            title: self.record.heading(),
+            branch: self.branch_name().map(Cow::from),
+            state: self.state(),
+            pinned: self.record.pinned,
+            archived: self.archived(),
+            settled: self.settled(),
+            drafted: self.record.drafted() && self.open() && !self.busy(),
+            vacant: self.vacant(),
+            unread: self.unread,
+            needs_attention: self.needs_attention(),
+            busy: self.busy(),
+            can_settle: self.can_settle(),
+        }
+    }
+
+    pub fn state(&self) -> State {
+        if let Some(step) = self.preparing() {
+            return State::Preparing(step);
+        }
+        if self.stopping {
+            return State::Stopping;
+        }
+        if self.pending.is_some() {
+            return State::Running;
+        }
+        match self.record.session.status() {
+            Status::WaitingOnUser => State::Waiting,
+            Status::Working => State::Running,
+            Status::Interrupting => State::Stopping,
+            _ if self.error.is_some() || self.save_error => State::Error,
+            _ => match self.record.session.turns().last().map(|turn| &turn.state) {
+                Some(TurnState::Finished(Outcome::Completed)) => State::Done,
+                Some(TurnState::Finished(Outcome::Failed { .. })) => State::Failed,
+                Some(_) => State::Stopped,
+                None if self.record.drafted() => State::Draft,
+                None => State::New,
+            },
+        }
+    }
+
+    pub fn toggle_pin(&mut self) -> Result<(), Refusal> {
+        if self.archived() {
+            return Err(Refusal::Archived);
+        }
+        if self.settled() {
+            return Err(Refusal::Settled);
+        }
+        if self.preparing.is_some() {
+            return Err(Refusal::Busy);
+        }
+        self.record.pinned = !self.record.pinned;
+        self.save();
+        self.changed();
+        Ok(())
+    }
+
+    /// Returns whether there was anything unread.
+    pub fn mark_read(&mut self) -> bool {
+        std::mem::take(&mut self.unread)
+    }
+
+    pub fn rename(&mut self, name: &str) -> Result<(), Refusal> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(Refusal::Empty);
+        }
+        self.record.title = name.chars().take(120).collect();
+        self.save();
+        self.changed();
+        Ok(())
+    }
+
+    /// Archives the thread, or restores it.
+    pub fn toggle_archive(&mut self) -> Result<(), Refusal> {
+        if self.busy() {
+            return Err(Refusal::Busy);
+        }
+        self.agent = None;
+        self.queue.paused = true;
+        self.record.archived = !self.record.archived;
+        if !self.archived() {
+            self.record.touch();
+        }
+        self.save();
+        self.changed();
+        Ok(())
+    }
+
+    pub fn can_settle(&self) -> bool {
+        !self.record.unsent() && !self.archived() && !self.busy()
+    }
+
+    /// Settles the thread, or reopens it.
+    pub fn toggle_settled(&mut self) -> Result<(), Refusal> {
+        if !self.can_settle() {
+            return Err(match () {
+                () if self.record.unsent() => Refusal::Unsent,
+                () if self.archived() => Refusal::Archived,
+                () => Refusal::Busy,
+            });
+        }
+        if self.settled() {
+            self.record.touch();
+        } else {
+            self.settle();
+        }
+        self.save();
+        self.changed();
+        Ok(())
+    }
+
+    /// Settles a thread that nobody has used for a week, or a new one that has
+    /// a worktree and no text. `in_use` is the owner's reason to keep it, such as
+    /// an open terminal or unsent words. This skips the save, because the next
+    /// launch reaches the same answer. Returns whether it did.
+    pub fn settle_if_idle(&mut self, now_ms: u64, in_use: bool) -> bool {
+        let idle = self.open()
+            && (self.record.bare() || self.record.idle(now_ms))
+            && !self.busy()
+            && !self.unread
+            && !in_use
+            && self.queue.is_empty();
+        if idle {
+            self.settle();
+        }
+        idle
+    }
+
+    fn settle(&mut self) {
+        // The next prompt starts a new process and resumes the same session.
+        self.agent = None;
+        self.unread = false;
+        self.record.settled = true;
+    }
+
+    /// The first prompt settles it, so it can't change under a prompt that is on its way.
+    pub fn can_set_permissions(&self) -> bool {
+        self.record.unsent() && !self.archived() && !self.busy()
+    }
+
+    pub fn set_permissions(&mut self, permissions: Permissions) -> Result<(), Refusal> {
+        if !self.can_set_permissions() {
+            return Err(match () {
+                () if !self.record.unsent() => Refusal::Sent,
+                () if self.archived() => Refusal::Archived,
+                () => Refusal::Busy,
+            });
+        }
+        if self.record.permissions != permissions {
+            self.record.permissions = permissions;
+            self.error = None;
+            self.save();
+            self.changed();
+        }
+        Ok(())
+    }
+
+    /// Keeps the unsent text of a thread with no turns yet. Returns whether it
+    /// did, and then the owner calls [`Thread::save_if_dirty`] once typing pauses.
+    pub fn keep_draft(&mut self, text: &str) -> bool {
+        if !self.record.unsent() {
+            return false;
+        }
+        self.record.draft = text.to_owned();
+        if self.record.drafted() {
+            self.record.settled = false;
+        }
+        self.dirty = true;
+        true
+    }
+
+    /// New threads have no history entry until the first save. A persistent
+    /// group needs the thread ID even when the composer still holds a draft.
+    pub fn remember(&mut self) {
+        if self.record.session.turns().is_empty() && self.preparing.is_none() {
+            self.save();
+        }
+    }
+
+    pub fn save(&mut self) {
+        self.last_save = Instant::now();
+        self.dirty = false;
+        if let Some(archive) = &self.archive {
+            let reply = archive.save(&self.record);
+            self.effects.push(Effect::Save(reply));
+        }
+    }
+
+    pub fn save_if_dirty(&mut self) {
+        if self.dirty {
+            self.save();
+        }
+    }
+
+    /// The result of an [`Effect::Save`].
+    pub fn saved(&mut self, succeeded: bool) {
+        if self.save_error == succeeded {
+            self.save_error = !succeeded;
+            self.changed();
+        }
+    }
+
+    fn record_event(&mut self, event: Event, model: &Model) {
+        if let Event::TurnStarted {
+            session,
+            model: resolved,
+            ..
+        } = &event
+        {
+            let index = self
+                .record
+                .session
+                .turns()
+                .iter()
+                .position(|turn| !matches!(turn.state, TurnState::Finished(_)))
+                .unwrap_or(self.record.session.turns().len());
+            self.record.sources.insert(
+                index,
+                Source {
+                    model: model.clone(),
+                    session: Some(session.clone()),
+                    resolved: resolved.clone(),
+                },
+            );
+        }
+        if let Event::Sent(Command::Prompt(text)) = &event
+            && self.record.unsent()
+        {
+            if self.record.untitled() {
+                self.record.name_after(text);
+            }
+            self.record.draft.clear();
+        }
+        if matches!(
+            event,
+            Event::Sent(Command::Prompt(_)) | Event::TurnFinished { .. }
+        ) {
+            self.record.touch();
+        }
+        if matches!(event, Event::Sent(Command::Prompt(_))) {
+            self.record_turn();
+        }
+        let before = self
+            .log
+            .as_ref()
+            .map(|_| log::Before::new(&event, &self.record.session));
+        self.record.session.apply(event);
+        if let (Some(log), Some(before)) = (&mut self.log, before) {
+            log.push(before, &self.record.session);
+        }
+        // An unsent draft may still be waiting for its save.
+        self.dirty |= !self.record.unsent();
+    }
+
+    /// Notes which turn a remote client's prompt started.
+    fn record_turn(&mut self) {
+        let Some(flight) = self.flight.take() else {
+            return;
+        };
+        let turn = self.record.session.turns().len();
+        let found = self
+            .record
+            .deliveries
+            .iter_mut()
+            .find(|d| d.id == flight.id);
+        if let Some(delivery) = found {
+            delivery.turn = Some(turn);
+        }
+        self.delivered = Some((flight.id, Ok(flight.asked)));
+    }
+
+    /// The first half of a remote client's prompt: nothing goes out until its
+    /// change id is on disk, so that the same id never sends twice.
+    fn record_delivery(
+        &mut self,
+        id: String,
+        asked: Delivered,
+        purpose: Purpose,
+    ) -> Result<(), Refusal> {
+        let Some(archive) = &self.archive else {
+            self.delivered = Some((id, Err(Refusal::Unsaved)));
+            return Err(self.fail_folder("Globe storage is unavailable. Nothing was sent.".into()));
+        };
+        self.record.deliveries.push(Delivery {
+            id: id.clone(),
+            turn: None,
+            asked,
+        });
+        let reply = archive.save(&self.record);
+        self.last_save = Instant::now();
+        self.dirty = false;
+        self.flight = Some(Flight {
+            id,
+            asked,
+            handed: false,
+        });
+        self.preparing = Some(Preparation::Recording(Some(purpose)));
+        self.effects.push(Effect::Record(reply));
+        self.changed();
+        Ok(())
+    }
+
+    /// The result of an [`Effect::Record`].
+    pub fn recorded(&mut self, catalog: &Catalog, result: Result<(), String>) {
+        let Some(Preparation::Recording(purpose)) = self.preparing.take() else {
+            return;
+        };
+        self.saved(result.is_ok());
+        if let Err(error) = result {
+            if let Some(flight) = self.flight.take() {
+                self.record.deliveries.retain(|d| d.id != flight.id);
+                self.delivered = Some((flight.id, Err(Refusal::Unsaved)));
+            }
+            self.fail_folder(format!("Nothing was sent. {error}"));
+            return;
+        }
+        // A new thread now exists for good, whatever becomes of its prompt.
+        if let Some(flight) = &self.flight
+            && flight.asked == Delivered::Thread
+        {
+            self.delivered = Some((flight.id.clone(), Ok(Delivered::Thread)));
+        }
+        if let Some(purpose) = purpose
+            && let Ok(Some((cwd, Purpose::Prompt(submission)))) = self.in_workspace(purpose)
+        {
+            // A failure shows in `error`.
+            let _ = self.submit_in(catalog, cwd, submission);
+        }
+        self.changed();
+    }
+
+    /// What became of a remote client's prompt, once that is known. Its owner
+    /// asks after every operation.
+    pub(crate) fn settle_delivery(&mut self) -> Option<(String, Result<Delivered, Refusal>)> {
+        if let Some(done) = self.delivered.take() {
+            return Some(done);
+        }
+        let flight = self.flight.as_ref()?;
+        if self.preparing.is_some() || (flight.handed && self.agent.is_some()) {
+            return None;
+        }
+        let flight = self.flight.take()?;
+        // The writer had it and never said so. It stays on record, so that
+        // the same id can't send it a second time.
+        if flight.handed {
+            return Some((flight.id, Err(Refusal::Unknown)));
+        }
+        let why = self.error.clone().unwrap_or_else(|| "Not sent.".into());
+        self.forget(&flight);
+        Some((flight.id, Err(Refusal::Failed(why))))
+    }
+
+    /// Drops the record of a prompt that certainly did not go. A new thread
+    /// exists all the same, so its own stays.
+    fn forget(&mut self, flight: &Flight) {
+        if flight.asked != Delivered::Thread {
+            self.record.deliveries.retain(|d| d.id != flight.id);
+            self.save();
+        }
+    }
+
+    /// Ends the agent's process. What it already said can still be received.
+    pub(crate) fn halt(&mut self) -> Option<Runtime> {
+        self.agent.as_mut()?.runtime.take()
+    }
+
+    /// Starts keeping recent events. Without a watcher nothing is kept.
+    pub(crate) fn start_log(&mut self) {
+        if self.log.is_none() {
+            self.log = Some(log::Log::new(&self.record.session));
+        }
+    }
+
+    /// See [`log::Log::since`].
+    pub(crate) fn changes_since(&self, seq: u64) -> Option<Vec<Change>> {
+        self.log.as_ref()?.since(seq, &self.record)
+    }
+
+    pub(crate) fn trim_log(&mut self) {
+        if let Some(log) = &mut self.log {
+            log.trim();
+        }
+    }
+
+    /// Takes what the agent said. Returns the block when all that happened is
+    /// that its text grew, so that only its row needs drawing.
+    pub fn receive(
+        &mut self,
+        catalog: &Catalog,
+        updates: impl IntoIterator<Item = Update>,
+    ) -> Option<BlockId> {
+        let before = self.state();
+        let active = self.agent_active();
+        let model = self.active_choice().clone();
+        let mut checkpoint = false;
+        let mut completed = false;
+        let mut other = false;
+        let mut streamed = None;
+        for update in updates {
+            let event = match update {
+                Update::Error(error) => {
+                    // The process ending must not hide why nothing will work.
+                    self.error = Some(match self.lost {
+                        true => format!("{} {error}", self.lost_message(&model)),
+                        false => error,
+                    });
+                    other = true;
+                    continue;
+                }
+                Update::Event(event) => event,
+            };
+            match &event {
+                Event::BlockDelta { block, .. } if streamed.is_none_or(|b| b == *block) => {
+                    streamed = Some(*block)
+                }
+                _ => other = true,
+            }
+            match &event {
+                Event::Sent(Command::Prompt(text)) => {
+                    if !self.acknowledge_queued(text) {
+                        self.effects.push(Effect::Sent(text.clone()));
+                    }
+                    self.pending = None;
+                    checkpoint = true;
+                }
+                Event::Sent(Command::Answer {
+                    decision: Decision::Deny { message },
+                    ..
+                }) => self.effects.push(Effect::Declined(message.clone())),
+                Event::ResumeFailed => {
+                    self.lost = true;
+                    self.error = Some(self.lost_message(&model));
+                }
+                Event::TurnStarted { .. } => {
+                    self.lost = false;
+                    checkpoint = true;
+                }
+                Event::RequestOpened { .. } => checkpoint = true,
+                Event::TurnFinished { outcome } => {
+                    completed = *outcome == Outcome::Completed && !self.stopping;
+                    if !completed {
+                        self.pause_queue();
+                    }
+                    self.pending = None;
+                    self.stopping = false;
+                    checkpoint = true;
+                }
+                Event::ProcessExited { .. } => {
+                    // A follow-up still waiting on its worktree check starts a new process.
+                    let unsent = self.queue.sending && self.pending.is_none();
+                    if !completed && !unsent {
+                        self.pause_queue();
+                    }
+                    self.agent = None;
+                    self.stopping = false;
+                    self.pending = None;
+                    checkpoint = true;
+                }
+                _ => {}
+            }
+            self.record_event(event, &model);
+            if let Some(Command::Answer { request, .. }) = &self.pending
+                && self.record.session.request(request).is_none()
+            {
+                self.pending = None;
+            }
+        }
+        if self.dirty && (checkpoint || self.last_save.elapsed() >= Duration::from_secs(2)) {
+            self.save()
+        }
+        if completed {
+            // A queue that can't go on pauses, which is all there is to say.
+            let _ = self.advance(catalog);
+        }
+        if active && !self.agent_active() {
+            self.unread = true;
+        }
+        if before != self.state() || checkpoint {
+            self.changed();
+            other = true;
+        }
+        streamed.filter(|_| !other)
+    }
+
+    /// Stops the agent and keeps everything it said. Nothing is left to carry out.
+    pub fn shutdown(&mut self) {
+        self.preparing = None;
+        self.pending = None;
+        self.stopping = false;
+        if let Some(agent) = self.agent.take() {
+            // Join the writer before draining the events the owner hasn't taken yet.
+            drop(agent.runtime);
+            while let Ok(update) = agent.updates.try_recv() {
+                if let Update::Event(event) = update {
+                    self.record_event(event, &agent.model);
+                }
+            }
+            // A process stopped this way says no last word. Loading the file
+            // would add the end for it, so add it now, or a watcher keeps a
+            // reply that still streams.
+            if matches!(
+                self.record.session.status(),
+                Status::Working | Status::WaitingOnUser | Status::Interrupting
+            ) {
+                self.record_event(Event::ProcessExited { code: None }, &agent.model);
+            }
+        }
+        if self.dirty
+            && let Some(archive) = &self.archive
+        {
+            let _ = archive.save(&self.record);
+            self.dirty = false;
+        }
+        self.effects.clear();
+    }
+}
+
+/// What only tests may reach.
+impl Thread {
+    #[cfg(feature = "test-support")]
+    pub fn record_mut(&mut self) -> &mut Record {
+        &mut self.record
+    }
+
+    /// Runs this program in place of the installed CLI.
+    #[cfg(feature = "test-support")]
+    pub fn use_program(&mut self, program: PathBuf) {
+        self.executable = Some(program);
+    }
+
+    /// Blocks until the archive has finished every job queued before this one.
+    #[cfg(feature = "test-support")]
+    pub fn drain_saves(&self) {
+        if let Some(archive) = &self.archive {
+            let _ = archive.load("/nowhere".into()).recv_blocking();
+        }
+    }
+}

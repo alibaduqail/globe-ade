@@ -1,64 +1,9 @@
-use super::{Catalog, Entry, Group, Model, Provider, State, claude_group, discover, load, survey};
-use globe_core::claude;
+use super::{
+    CODEX_LEVELS, Catalog, Entry, Group, Model, Provider, State, claude_group, discover, load,
+    recorded, survey,
+};
 use serde_json::{Value, json};
 use std::cell::RefCell;
-
-const RECORDED: &str = include_str!("../../../../fixtures/claude-code/models.jsonl");
-
-const CODEX_LEVELS: [&str; 7] = [
-    "low",
-    "medium",
-    "high",
-    "xhigh",
-    "max",
-    "ultra",
-    "persistent",
-];
-
-/// Claude's list as recorded, set to Fable at high effort, beside a short Codex list set to its
-/// second model at extra high. Claude has not reported the effort of Haiku yet.
-impl Catalog {
-    pub(crate) fn sample() -> Self {
-        let mut list = recorded();
-        list.configured = Some("claude-fable-5-2".into());
-        list.configured_effort = Some("high".into());
-        let mut claude = claude_group(list);
-        for entry in &mut claude.entries {
-            if entry.name.starts_with("Opus") || entry.name.starts_with("Sonnet") {
-                entry.level = Some("medium".into());
-            }
-        }
-        let mut codex = Group::new(Provider::Codex, State::Ready);
-        for (id, name) in [
-            ("gpt-6.3-astra", "GPT-6.3-Astra"),
-            ("gpt-6.2-sol", "GPT-6.2-Sol"),
-        ] {
-            codex.entries.push(Entry {
-                id: id.into(),
-                name: name.into(),
-                efforts: CODEX_LEVELS.map(String::from).into(),
-                level: Some("xhigh".into()),
-                resolved: id.into(),
-                older: false,
-            });
-        }
-        codex.configure(Some("gpt-6.2-sol".into()));
-        let mut catalog = Self::loading();
-        catalog.accept(Provider::Codex, Ok(vec![codex]));
-        catalog.accept(Provider::Claude, Ok(vec![claude]));
-        catalog
-    }
-}
-
-fn recorded() -> claude::ModelList {
-    let answers: String = RECORDED
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .filter(|line| line["dir"] == "out")
-        .map(|line| format!("{}\n", line["msg"]))
-        .collect();
-    claude::list_models(Vec::new(), answers.as_bytes()).unwrap()
-}
 
 fn unset(provider: Provider) -> Model {
     Model {

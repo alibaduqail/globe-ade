@@ -1,20 +1,32 @@
 //! Provider sign-ins belong to the computer, not to a project or its settings file.
-use super::settings::button;
+use super::{
+    Shell,
+    settings::{Panel, button},
+    welcome::Step,
+};
 use crate::{
-    accounts::{Provider, Status},
+    accounts::{self, Provider, Status},
     logo,
     press::{Fixed, Press},
 };
 use gpui::{prelude::*, *};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    collections::HashSet,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 #[derive(Default)]
 pub(super) struct Subscriptions {
     claude: State,
     codex: State,
+    /// Providers with a check running.
+    looking: HashSet<Provider>,
+    /// Every check asked for, since tests don't run the CLIs.
+    #[cfg(test)]
+    pub(super) asked: Vec<Provider>,
 }
 
 #[derive(Default)]
@@ -32,22 +44,20 @@ struct Login {
     finished: async_channel::Receiver<()>,
 }
 
-impl Provider {
-    fn guide(self, install: bool) -> &'static str {
-        match (self, install) {
-            (Self::Claude, true) => "https://code.claude.com/docs/en/quickstart",
-            (Self::Claude, false) => "https://code.claude.com/docs/en/authentication",
-            (Self::Codex, true) => "https://developers.openai.com/codex/cli/",
-            (Self::Codex, false) => "https://developers.openai.com/codex/auth/",
-        }
+fn guide(provider: Provider, install: bool) -> &'static str {
+    match (provider, install) {
+        (Provider::Claude, true) => "https://code.claude.com/docs/en/quickstart",
+        (Provider::Claude, false) => "https://code.claude.com/docs/en/authentication",
+        (Provider::Codex, true) => "https://developers.openai.com/codex/cli/",
+        (Provider::Codex, false) => "https://developers.openai.com/codex/auth/",
     }
+}
 
-    fn account(self, plan: Option<&str>) -> String {
-        match (self, plan) {
-            (Self::Claude, Some(plan)) => format!("Claude {plan}"),
-            (Self::Claude, None) => "Claude account".to_owned(),
-            (Self::Codex, _) => "ChatGPT account".to_owned(),
-        }
+fn account(provider: Provider, plan: Option<&str>) -> String {
+    match (provider, plan) {
+        (Provider::Claude, Some(plan)) => format!("Claude {plan}"),
+        (Provider::Claude, None) => "Claude account".to_owned(),
+        (Provider::Codex, _) => "ChatGPT account".to_owned(),
     }
 }
 
@@ -91,25 +101,67 @@ impl Subscriptions {
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.check(false, cx);
+    }
+
+    /// Looks again at what was missing or signed out, in case that changed while
+    /// the user was away. The old answer stays on screen until the new one.
+    fn look_again(&mut self, cx: &mut Context<Self>) {
+        self.check(true, cx);
+    }
+
+    fn check(&mut self, quietly: bool, cx: &mut Context<Self>) {
         for provider in [Provider::Claude, Provider::Codex] {
-            if matches!(self.state(provider), State::Checking | State::SigningIn(_)) {
+            let state = self.state(provider);
+            let wanted = match state {
+                State::Checking | State::SigningIn(_) => false,
+                State::Ready(Status::Missing | Status::SignedOut) | State::Incomplete => true,
+                State::Idle | State::Ready(_) => !quietly,
+            };
+            if !wanted {
                 continue;
             }
-            *self.state(provider) = State::Checking;
+            if !quietly {
+                *state = State::Checking;
+            }
+            // Refresh waits for a check that is already running.
+            if !self.looking.insert(provider) {
+                continue;
+            }
+            #[cfg(test)]
+            self.asked.push(provider);
             if !cx.background_executor().is_test() {
                 cx.spawn(async move |this, cx| {
-                    let status = cx.background_spawn(async move { provider.status() }).await;
+                    let status = cx
+                        .background_spawn(async move { accounts::status(provider) })
+                        .await;
                     let _ = this.update(cx, |view, cx| {
-                        if matches!(view.state(provider), State::Checking) {
-                            *view.state(provider) = State::Ready(status);
-                            cx.notify();
-                        }
+                        view.checked(provider, status, cx);
                     });
                 })
                 .detach();
             }
         }
-        cx.notify();
+        if !quietly {
+            cx.notify();
+        }
+    }
+
+    /// The answer to a check. A sign-in started since then outranks it.
+    pub(super) fn checked(&mut self, provider: Provider, status: Status, cx: &mut Context<Self>) {
+        self.looking.remove(&provider);
+        let state = self.state(provider);
+        let news = match state {
+            State::Idle | State::Checking => true,
+            State::Ready(before) => *before != status,
+            // Still signed out, so keep the command for Terminal on screen.
+            State::Incomplete => status != Status::SignedOut,
+            State::SigningIn(_) => false,
+        };
+        if news {
+            *state = State::Ready(status);
+            cx.notify();
+        }
     }
 
     fn sign_in(&mut self, provider: Provider, cx: &mut Context<Self>) {
@@ -133,7 +185,7 @@ impl Subscriptions {
             let flag = cancelled.clone();
             let result = cx
                 .background_spawn(async move {
-                    let status = provider.login(&flag);
+                    let status = accounts::login(provider, &flag);
                     drop(done);
                     status
                 })
@@ -164,7 +216,7 @@ impl Subscriptions {
             .child(logo::tile(provider));
         let detail = match state {
             State::Idle | State::Checking => "Checking sign-in…".to_owned(),
-            State::Ready(Status::SignedIn(plan)) => provider.account(*plan),
+            State::Ready(Status::SignedIn(plan)) => account(provider, *plan),
             State::Ready(Status::ApiKey) => "Using an API key".to_owned(),
             State::Ready(Status::Missing) => "CLI not found".to_owned(),
             State::Ready(Status::Unavailable) => "Couldn’t verify sign-in".to_owned(),
@@ -235,7 +287,7 @@ impl Subscriptions {
                             "Sign-in help ↗"
                         },
                     )
-                    .acts_on(provider.guide(missing))
+                    .acts_on(guide(provider, missing))
                     .on_click(|url, _, cx| cx.open_url(url)),
                 )
             }
@@ -251,7 +303,14 @@ impl Drop for Subscriptions {
 
 impl Render for Subscriptions {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let description = "Sign in with Claude or ChatGPT for all your spaces. Globe checks for existing CLI sign-ins on this computer.";
+        let none = [&self.claude, &self.codex]
+            .iter()
+            .all(|state| matches!(state, State::Ready(Status::Missing)));
+        let description = if none {
+            "Globe runs Claude Code or Codex. Install one of them with its setup guide, then come back here."
+        } else {
+            "Sign in with Claude or ChatGPT for all your spaces. Globe checks for existing CLI sign-ins on this computer."
+        };
         let note = "Each tool manages its own credentials. Globe doesn’t save tokens or API keys.";
         let sources = [
             (Provider::Claude, &self.claude),
@@ -274,6 +333,7 @@ impl Render for Subscriptions {
             .line_height(px(21.))
             .child(
                 div()
+                    .debug_selector(move || if none { "needs-cli" } else { "sign-ins" }.into())
                     .mb(px(12.))
                     .text_color(rgb(0xc6c4d0))
                     .child(description),
@@ -288,6 +348,22 @@ impl Render for Subscriptions {
                     .text_color(rgb(0xaaa9b7))
                     .child(note),
             )
+    }
+}
+
+impl Shell {
+    /// Someone who left to install a CLI or to sign in finds the rows up to date.
+    pub(super) fn follow_return(window: &mut Window, cx: &mut Context<Self>) {
+        cx.observe_window_activation(window, |shell, window, cx| {
+            let on_screen =
+                shell.welcome == Some(Step::Accounts) || shell.panel == Some(Panel::Subscriptions);
+            if window.is_window_active() && on_screen {
+                shell
+                    .subscriptions
+                    .update(cx, |view, cx| view.look_again(cx));
+            }
+        })
+        .detach();
     }
 }
 

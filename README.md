@@ -46,7 +46,7 @@ Use the account for the agent you want to run.
 2. Click the project name at the top of the sidebar, then **Add project…**, and choose your project folder. If you skipped that on first launch, an empty chat also has **Open a project folder…**.
 3. Click **New thread**, choose a model beside **Send**, and ask, "What does this project do, and which file should I read first?"
 
-The strip at the right edge of a chat is a map of the conversation. Point at it to see which prompt a part belongs to, click to jump there, or drag to skim.
+The strip at the right edge of a chat is a map of the conversation and its scroll bar. The bright lines are the part on screen. Point at it to see which prompt a part belongs to, click to jump there, or drag to skim.
 
 While the agent works, a small globe of your project turns to the files it opens. The files then fly to the words of the reply. To see less of this, turn on Reduce Motion in macOS, or lower **Dither** in **Settings → Appearance**.
 

@@ -302,9 +302,12 @@ export const PERMISSIONS = {
 /**
  * What a thread's header says about permissions. A reply that runs on other ones
  * than the next prompt gets both named, Manual too. Otherwise Manual, the mode a
- * thread starts on, goes unsaid.
+ * thread starts on, goes unsaid. What was allowed on the computer is said
+ * whatever the mode, since the mode alone would no longer be true.
  */
-export function permissionNotes(status: Pick<Status, 'settings' | 'running_permissions'> | null) {
+export function permissionNotes(
+  status: Pick<Status, 'settings' | 'running_permissions' | 'allowed_for_session'> | null,
+) {
   if (!status) return [];
   const note = (prefix: string, mode: Permissions) => ({
     text: `${mode === 'bypass' ? '⚠︎ ' : ''}${prefix}${PERMISSIONS[mode].label}`,
@@ -312,8 +315,16 @@ export function permissionNotes(status: Pick<Status, 'settings' | 'running_permi
   });
   const next = status.settings.permissions;
   const running = status.running_permissions;
-  if (running && running !== next) return [note('This reply: ', running), note('Next: ', next)];
-  return next === 'manual' ? [] : [note('', next)];
+  const notes =
+    running && running !== next
+      ? [note('This reply: ', running), note('Next: ', next)]
+      : next === 'manual'
+        ? []
+        : [note('', next)];
+  if (status.allowed_for_session) {
+    notes.push({ text: 'Some steps run without asking', bypass: false });
+  }
+  return notes;
 }
 
 /** The colors of the computer's states. */

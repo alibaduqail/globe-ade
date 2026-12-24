@@ -683,6 +683,27 @@ fn permission_allowed() {
 }
 
 #[test]
+fn allowed_for_session() {
+    let mut replay = Replay::new("allowed-for-session");
+    let thread = replay.asked();
+    let [start, whole] = claude::call(0, "Bash", &tests_input());
+    let mut ask = claude::ask("request-1", 0, "Bash", &tests_input(), "Run the tests");
+    ask["request"]["permission_suggestions"] = json!([{"type": "addRules", "behavior": "allow",
+        "destination": "localSettings", "rules": [{"toolName": "Bash", "ruleContent": "cargo test"}]}]);
+    replay.start(&thread, RUN_TESTS, 1, &[start, whole, ask]);
+    replay.to(7);
+    // The person at the computer allows the tests for the session. The phone
+    // was never told that this was on offer.
+    let request = globe_core::session::RequestId::new("request-1");
+    let allow = Action::AllowForSessionAtTheComputer { request };
+    thread.desk(allow).unwrap();
+    replay.to(8);
+    let passed = claude::output(0, "test result: ok. 12 passed", false);
+    replay.say(1, &[passed]);
+    replay.finish();
+}
+
+#[test]
 fn permission_denied() {
     let mut replay = waiting_for_permission("permission-denied");
     replay.to(10);

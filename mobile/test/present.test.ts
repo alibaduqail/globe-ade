@@ -305,6 +305,10 @@ test('a header never hides or renames what a reply runs on', () => {
     }).map((note) => [note.text, note.bypass]);
 
   assert.deepEqual(permissionNotes(null), []);
+  assert.deepEqual(
+    permissionNotes({ settings: { ...SETTINGS, permissions: 'manual' }, allowed_for_session: true }),
+    [{ text: 'Some steps run without asking', bypass: false }],
+  );
   assert.deepEqual(notes('manual'), []);
   assert.deepEqual(notes('auto'), [['Auto', false]]);
   assert.deepEqual(notes('bypass'), [['⚠︎ Bypass permissions', true]]);

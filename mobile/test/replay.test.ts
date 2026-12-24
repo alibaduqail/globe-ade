@@ -179,6 +179,15 @@ const scenarios: Record<string, (lines: Line[]) => Promise<void>> = {
       [['not_sent', 'settings_changed', 'Add a toggle for it.']],
     );
   },
+  async 'allowed-for-session'(lines) {
+    const { r, extra } = await run(lines);
+    assert.deepEqual(extra, []);
+    const status = thread(r).status!;
+    assert.equal(status.settings.permissions, 'manual');
+    assert.equal(status.allowed_for_session, true);
+    assert.deepEqual(status.requests, []);
+    assert.deepEqual(r.client.getState().outbox, []);
+  },
   async 'permissions-changed'(lines) {
     const { r, extra } = await run(lines);
     assert.deepEqual(extra, []);

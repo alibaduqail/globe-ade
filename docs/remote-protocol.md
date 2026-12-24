@@ -173,7 +173,7 @@ Start on `manual`. Ask the user to confirm once more before `bypass`. The space'
 
 | `permissions` | Label | Meaning |
 | --- | --- | --- |
-| `manual` | Manual | The user answers each request |
+| `manual` | Manual | The user answers each request, except what they allowed for the session |
 | `auto` | Auto | The provider's own reviewer answers |
 | `bypass` | Bypass permissions | Nothing is asked, even outside the project folder |
 
@@ -377,9 +377,12 @@ Ignore `put_item` and `append` for a turn or item that you don't hold.
 | `requests` | Open requests, oldest first |
 | `settings` | The model, effort and permissions the thread shows now, which the next prompt runs with. Send them as `seen` |
 | `running_permissions` | Present only while a reply runs with other permissions than `settings.permissions`, because the person at the computer changed them during it |
+| `allowed_for_session` | Present, and `true`, only while the running agent holds something the person at the computer allowed for the session |
 | `unread` | Nobody has looked at the last reply |
 
 When `running_permissions` is present, show it as the running reply's and `settings.permissions` as the next prompt's. Never show a reply that runs on `bypass` as anything else.
+
+While `allowed_for_session` is `true`, say that some steps run without asking, whatever `settings.permissions` shows. The phone isn't told what was allowed, and no message can allow it or take it back. An `answer` of kind `allow` is for its one request, also when the computer offers more for it.
 
 A request has `id`, `kind` and `deny_text`.
 

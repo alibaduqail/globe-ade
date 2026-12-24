@@ -382,6 +382,7 @@ pub(crate) fn status(status: &engine::Status) -> Option<protocol::Status> {
             permissions: permissions(status.permissions),
         },
         running_permissions: status.running_permissions.map(permissions),
+        allowed_for_session: status.allowed_for_session,
         unread: status.unread,
     })
 }

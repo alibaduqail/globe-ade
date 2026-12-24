@@ -45,6 +45,8 @@ impl Chat {
     ) {
         let replying = self.replying_to(cx).as_ref() == Some(id);
         let reason = (!allow && replying).then(|| self.draft_value(cx).to_string());
+        // Words that go to the agent now. Codex's join the queue instead.
+        let says = reason.is_some() && self.thread.read(Thread::decline_carries_reply);
         let reply = if allow {
             Reply::Allow {
                 choices: self.choices.clone(),
@@ -54,7 +56,10 @@ impl Chat {
         };
         self.expect_same_models(cx);
         let request = id.clone();
-        let _ = self.thread.desk(Action::Answer { request, reply });
+        let sent = self.thread.desk(Action::Answer { request, reply });
+        if says && sent.is_ok() {
+            self.show_end(cx);
+        }
         self.hear(window, cx);
     }
 
@@ -166,6 +171,7 @@ impl Chat {
                 )
             }
         };
+        let label = format!("{label}  {}", crate::shell::allow_keys(cx));
         let deny = match self.replying_to(cx) {
             Some(_) => format!("{}  ↵", self.decline_name()),
             None => "Deny".into(),
@@ -186,7 +192,7 @@ impl Chat {
                 .border_color(rgb(0x645b79))
                 .text_size(px(13.))
                 .child(crate::readable::with_more_below(
-                    format!("request-scroll-{}", request.id.as_str()).into(),
+                    super::answer_keys::scroll_key(&request.id),
                     content,
                     window,
                     cx,

@@ -27,6 +27,13 @@ impl Row {
             Self::Group(items) => items[0],
         }
     }
+
+    pub(super) fn holds(&self, index: usize) -> bool {
+        match self {
+            Self::Thread(i) => *i == index,
+            Self::Group(items) => items.contains(&index),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

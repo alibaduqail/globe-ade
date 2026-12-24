@@ -2,7 +2,7 @@ use super::{
     EditSpace, NewThread, OpenSettings, Page, SettleThread, Shell, ToggleSidebar, shortcuts,
 };
 use crate::{
-    chat::{Chat, Tool},
+    chat::{Chat, State, Tool},
     palette::{Entry, Palette, Pick},
     press::{Fixed, Press},
 };
@@ -21,6 +21,11 @@ enum Destination {
     Open(Tool),
     Changes,
     Settle,
+    Back,
+    Model,
+    Pin,
+    Rename,
+    Archive,
 }
 
 pub(super) struct Commands {
@@ -61,6 +66,9 @@ impl Shell {
             &keys(&ToggleSidebar),
             Destination::Sidebar,
         );
+        if current.tool_open() || self.spaces[self.active].page == Page::Graph {
+            add("Back to chat", "Action", Destination::Back);
+        }
         let cwd = current.can_open_tool().then(|| current.working_directory());
         if cwd.is_some() {
             add(
@@ -92,6 +100,22 @@ impl Shell {
                 "Settle thread"
             };
             add(title, &keys(&SettleThread), Destination::Settle);
+        }
+        if current.can_open_tool() {
+            add("Choose model", "Action", Destination::Model);
+        }
+        // An empty new thread has no row to pin or archive.
+        let preparing = matches!(facts.state, State::Preparing(_));
+        if facts.open() && !preparing && !facts.vacant {
+            let title = if facts.pinned { "Unpin" } else { "Pin" };
+            add(&format!("{title} thread"), "Action", Destination::Pin);
+        }
+        if current.can_rename() {
+            add("Rename thread", "Action", Destination::Rename);
+        }
+        if !facts.busy && !facts.vacant {
+            let title = if facts.archived { "Restore" } else { "Archive" };
+            add(&format!("{title} thread"), "Action", Destination::Archive);
         }
         for space in &self.spaces {
             let name = space.project.name();
@@ -202,9 +226,18 @@ impl Shell {
                     (Some(Destination::Open(tool)), _) => chat.open_tool(*tool, w, cx),
                     (Some(Destination::Changes), _) => chat.open_review(w, cx),
                     (Some(Destination::Settle), _) => chat.toggle_settled(cx),
+                    (Some(Destination::Back), _) => chat.hide_tool(w, cx),
+                    (Some(Destination::Model), _) => chat.choose_model(w, cx),
+                    (Some(Destination::Pin), _) => chat.toggle_pin(cx),
+                    (Some(Destination::Rename), _) => chat.start_rename(w, cx),
+                    (Some(Destination::Archive), _) => chat.toggle_archive(w, cx),
                     (_, Pick::File(path)) => chat.open_file(path.clone(), w, cx),
                     _ => {}
                 });
+                // Archiving takes the composer away, and the focus with it.
+                if matches!(action, Some(Destination::Archive)) {
+                    self.focus_page(w, cx);
+                }
             }
         }
     }

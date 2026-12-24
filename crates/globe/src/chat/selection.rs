@@ -73,6 +73,11 @@ impl Chat {
         }
     }
 
+    pub fn choose_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_conversation();
+        self.open_picker(window, cx);
+    }
+
     /// Names the model and effort the next prompt goes to, and opens the panel that sets them.
     /// The permissions are beside it.
     pub(super) fn selector(&self, cx: &mut Context<Self>) -> ContainerQuery {

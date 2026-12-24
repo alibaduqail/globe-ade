@@ -114,7 +114,7 @@ fn one_button_sends_stops_or_queues(cx: &mut TestAppContext) {
     chat.update(w, |c, _| c.shutdown());
 }
 
-fn program(dir: &Path) -> std::path::PathBuf {
+pub(super) fn program(dir: &Path) -> std::path::PathBuf {
     let path = dir.join("replay");
     let mut script = String::from(
         "#!/bin/sh\nset -eu\nwhile IFS= read -r line; do\nprintf '%s\\n' \"$line\" >> prompts\nwhile ! test -f release; do sleep 0.02; done\n",

@@ -98,6 +98,34 @@ The round button sends a prompt. During a reply it stops the agent, or queues wh
 
 For GitHub.com projects, install and sign in to the GitHub CLI. Use **Changes** to commit and push the thread branch, then open **GitHub**. Review the base branch and message before creating a draft or ready PR. Globe shows checks for the published commit and recent review feedback. **Add to chat** copies feedback into an editable draft. **Review comment** lets you check a PR comment before posting it.
 
+## Use Globe from your phone
+
+**Phone access** lets a phone read your threads, send prompts and answer the agent on this computer. It is off until you turn it on. It works while Globe is open and the computer is awake.
+
+A paired phone can approve commands, and it can start threads on **Bypass permissions**, which never ask. Pair only phones that you control.
+
+You need:
+
+- [Tailscale](https://tailscale.com/download) on the computer and on the phone, signed in to the same network.
+- HTTPS certificates turned on for that network, on the [DNS page of the Tailscale admin console](https://login.tailscale.com/admin/dns).
+- The phone app in [`mobile/`](mobile). It is not in an app store. Run it from source: `pnpm install`, then `pnpm start`, in that folder.
+
+Then:
+
+1. On the computer, open **Settings**, then **Phone access**, and turn it on. If something is in the way, the page says what to do.
+2. Click **Pair a phone**.
+3. In the phone app, scan the QR code, or type the address and the code. A code works once, for 5 minutes.
+
+To remove a phone, click **Remove** next to it on the same page, then **Remove** again. It is cut off at once. A phone that isn't used for 30 days loses its access.
+
+Good to know:
+
+- Globe uses port 8790 on your Tailscale network, through `tailscale serve`. It leaves your other ports alone and never replaces a handler that it didn't make. It won't use the port while Funnel is on for it.
+- Other devices on your Tailscale network can reach the port, but need a code or a key to get in.
+- Turning the switch off cuts off every phone and removes the handler. Quitting Globe does the same, and the phones connect again at the next start. After a crash the handler stays until then.
+- On Linux, Tailscale may need `sudo tailscale set --operator=$USER` once.
+- The phone app connects only to `ts.net` names.
+
 ## Before an agent makes changes
 
 Check which folder the agent will work in.

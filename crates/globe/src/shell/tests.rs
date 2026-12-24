@@ -1,9 +1,6 @@
 // A glob import would bring in `gpui::test` and make `#[gpui::test]` expand into itself.
 use super::{CARD_INSET, Shell};
-use crate::{
-    archive::Worker,
-    history::{History, Record},
-};
+use crate::history::{History, Record};
 use gpui::{Entity, TestAppContext, px, size};
 
 fn setup(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
@@ -681,7 +678,7 @@ fn removing_a_space_saves_the_sent_prompt_before_the_next_ui_batch(cx: &mut Test
     let (shell, view) = setup(cx);
     view.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            s.worker = Some(Worker::start(storage.path().into()));
+            s.use_storage(storage.path().into(), cx);
             s.open_folders(vec![path.clone()], w, cx);
         });
     });
@@ -707,7 +704,7 @@ fn removing_a_space_saves_the_sent_prompt_before_the_next_ui_batch(cx: &mut Test
             s.remove(w, cx);
             assert_eq!(s.spaces.len(), 1);
             s.open_folders(vec![path], w, cx);
-            s.worker.as_mut().unwrap().finish();
+            s.engine.finish_saving();
         });
     });
     view.run_until_parked();
@@ -740,7 +737,7 @@ fn check_partial_reply(cx: &mut TestAppContext, close_window: bool) {
     let (shell, view) = setup(cx);
     view.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            s.worker = Some(Worker::start(storage.path().into()));
+            s.use_storage(storage.path().into(), cx);
             s.open_folders(vec![path.clone()], w, cx);
             s.spaces[s.active].threads[0].update(cx, |chat, cx| chat.receive_partial_reply(w, cx));
         });
@@ -775,11 +772,11 @@ fn loading_history_respects_a_new_thread_selection(cx: &mut TestAppContext) {
     let (shell, view) = setup(cx);
     view.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            s.worker = Some(Worker::start(storage.path().into()));
+            s.use_storage(storage.path().into(), cx);
             s.open_folders(paths.into(), w, cx);
             s.new_thread(w, cx);
             // Finish the queued reads before GPUI handles their results.
-            s.worker.as_mut().unwrap().finish();
+            s.engine.finish_saving();
         });
     });
     view.run_until_parked();
@@ -1052,7 +1049,7 @@ fn welcome_import_restores_a_chat_and_drops_the_placeholder(cx: &mut TestAppCont
     cx.update(|w, cx| {
         shell.update(cx, |s, cx| {
             s.preferences = Some(settings.clone());
-            s.worker = Some(Worker::start(home.clone()));
+            s.use_storage(home.clone(), cx);
             s.placeholder = true;
             s.welcome_step(super::welcome::Step::Accounts, w, cx);
         })
@@ -1190,9 +1187,9 @@ fn a_click_cannot_select_a_thread_that_moved_under_the_pointer(cx: &mut TestAppC
     cx.simulate_resize(size(px(1200.), px(800.)));
     cx.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            s.worker = Some(Worker::start(storage.path().into()));
+            s.use_storage(storage.path().into(), cx);
             s.load_threads(0, w, cx);
-            s.worker.as_mut().unwrap().finish();
+            s.engine.finish_saving();
         })
     });
     cx.run_until_parked();

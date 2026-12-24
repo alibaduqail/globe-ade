@@ -48,7 +48,7 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let Some(request) = self.request_id() else {
+        let Some(request) = self.thread.request_id() else {
             return card;
         };
         // Kept only while every frame draws this card, so it starts over when
@@ -99,7 +99,7 @@ impl Chat {
         let now = cx.background_executor().now();
         // A second press, soon after the first answered, is no follow-up to queue.
         let left = self.keys.request_left;
-        let waiting = self.request_id().is_some() || left.is_some_and(|t| now - t < SETTLE);
+        let waiting = self.thread.request_id().is_some() || left.is_some_and(|t| now - t < SETTLE);
         if waiting && !held {
             self.allow_drawn(now, window, cx);
         }
@@ -134,7 +134,7 @@ impl Chat {
     /// Does what the round button does while it shows Stop. Returns whether
     /// there was a reply to stop.
     pub(crate) fn stop_key(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.tools.terminal_focused(window, cx) || self.picker.is_some() || !self.busy() {
+        if self.tools.terminal_focused(window, cx) || self.picker.is_some() || !self.thread.busy() {
             return false;
         }
         self.stop(cx);

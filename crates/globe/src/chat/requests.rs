@@ -1,52 +1,35 @@
 //! Every button acts on the request it was drawn for. Recheck the id if the
 //! model changed before redraw.
-use super::{Chat, Provider, view::button};
+use super::{Chat, view::button};
 use crate::press::Press;
-use globe_core::{
-    claude,
-    session::{Ask, Command, Decision, RequestId},
-};
+use globe_core::session::{Ask, RequestId};
+use globe_engine::thread::{Action, Reply, Thread};
 use gpui::{prelude::*, *};
-
-/// Claude Code gives this to the model as the tool's result, so it says whose
-/// words these are.
-pub(super) fn denial(reply: &str) -> String {
-    match reply.trim() {
-        "" => "Declined by the user.".into(),
-        reply => format!("The user declined this request and said:\n{reply}"),
-    }
-}
 
 impl Chat {
     /// `InputState::set_value` emits no change event, so every caller that
     /// clears the draft with it must also call this.
     pub(super) fn track_reply(&mut self, cx: &App) {
         if self.draft_value(cx).trim().is_empty() {
-            self.reply_to = self.request_id();
+            self.reply_to = self.asked.clone();
         }
     }
 
-    /// The displayed request, if the draft was written in answer to it.
+    /// The request the screen last heard of, if the draft was written in answer
+    /// to it. The agent may have withdrawn it since, and then answering it does
+    /// nothing, so the draft survives.
     pub(super) fn replying_to(&self, cx: &App) -> Option<RequestId> {
-        self.request_id().filter(|id| {
+        self.asked.clone().filter(|id| {
             self.reply_to.as_ref() == Some(id)
-                && self.pending.is_none()
-                && self.can_queue()
+                && self.thread.read(|thread| thread.pending().is_none())
+                && self.thread.can_queue()
                 && !self.draft_value(cx).trim().is_empty()
         })
     }
 
-    /// Codex's decline has no field for a reason.
-    fn decline_carries_reply(&self) -> bool {
-        match self.active_provider() {
-            Provider::Claude => true,
-            Provider::Codex => false,
-        }
-    }
-
     /// What sending a reply to the open request does.
     pub(super) fn decline_name(&self) -> &'static str {
-        if self.decline_carries_reply() {
+        if self.thread.read(Thread::decline_carries_reply) {
             "Deny and send"
         } else {
             "Deny and queue"
@@ -60,55 +43,19 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.stopping || self.pending.is_some() || self.request_id().as_ref() != Some(id) {
-            return;
-        }
-        let Some(request) = self.record.session.request(id) else {
-            return;
-        };
-        let decision = if !allow {
-            let mut message = denial("");
-            if self.replying_to(cx).is_some() {
-                if self.decline_carries_reply() {
-                    message = denial(&self.draft_value(cx));
-                } else {
-                    self.enqueue(window, cx);
-                }
+        let replying = self.replying_to(cx).as_ref() == Some(id);
+        let reason = (!allow && replying).then(|| self.draft_value(cx).to_string());
+        let reply = if allow {
+            Reply::Allow {
+                choices: self.choices.clone(),
             }
-            Decision::Deny { message }
         } else {
-            match &request.ask {
-                Ask::Permission { input, .. } => Decision::Allow {
-                    input: input.clone(),
-                },
-                Ask::Question { questions, input } => {
-                    if questions.is_empty()
-                        || self.choices.len() != questions.len()
-                        || self.choices.iter().any(Vec::is_empty)
-                    {
-                        return;
-                    }
-                    let labels = self
-                        .choices
-                        .iter()
-                        .map(|set| set.join(", "))
-                        .collect::<Vec<_>>();
-                    let chosen = questions
-                        .iter()
-                        .zip(&labels)
-                        .map(|(q, label)| (q.text.as_str(), label.as_str()))
-                        .collect::<Vec<_>>();
-                    claude::answer_questions(input, &chosen)
-                }
-            }
+            Reply::Deny { reason }
         };
-        self.send(
-            Command::Answer {
-                request: id.clone(),
-                decision,
-            },
-            cx,
-        );
+        self.expect_same_models(cx);
+        let request = id.clone();
+        let _ = self.thread.desk(Action::Answer { request, reply });
+        self.hear(window, cx);
     }
 
     pub(super) fn request_panel(
@@ -116,10 +63,11 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
-        if !self.busy() || self.stopping || self.pending.is_some() {
-            return None;
-        }
-        let request = self.record.session.requests().first()?;
+        let request = self.thread.read(|thread| {
+            let open = thread.busy() && !thread.stopping() && thread.pending().is_none();
+            let first = thread.record().session.requests().first();
+            first.filter(|_| open).cloned()
+        })?;
         let mut content = div()
             .id("content")
             .min_h_0()
@@ -127,6 +75,7 @@ impl Chat {
             .flex()
             .flex_col()
             .gap(px(6.));
+        let provider = self.thread.read(Thread::active_provider).name();
         let (label, ready) = match &request.ask {
             Ask::Permission {
                 tool,
@@ -142,10 +91,11 @@ impl Chat {
                     .map(|d| globe_core::readable::visible(d).into_owned());
                 let description = description.filter(|d| input.iter().all(|b| b.text != *d));
                 content = content
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(format!(
-                        "Allow {} to use {tool}?",
-                        self.active_provider().name()
-                    )))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("Allow {provider} to use {tool}?",)),
+                    )
                     .when_some(description.clone(), |s, d| s.child(d))
                     .child(crate::readable::all(input));
                 ("Allow once", true)
@@ -188,7 +138,7 @@ impl Chat {
                                 })
                                 .acts_on(request.id.clone())
                                 .on_click(cx.listener(move |this, id, _, cx| {
-                                    if this.request_id().as_ref() != Some(id) {
+                                    if this.thread.request_id().as_ref() != Some(id) {
                                         return;
                                     }
                                     if this.choices.len() <= i {

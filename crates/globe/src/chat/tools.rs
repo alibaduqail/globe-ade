@@ -1,9 +1,10 @@
-use super::{Chat, Page, submission::Submission, view::button};
+use super::{Chat, Page, view::button};
 use crate::{
     press::{Fixed, Press},
     terminal::{TerminalAction, TerminalPane},
 };
-use globe_core::git::{Checked, Workspace};
+use globe_core::git::Checked;
+use globe_engine::thread::{Action, Thread};
 use gpui::{prelude::*, *};
 use std::path::PathBuf;
 
@@ -15,9 +16,9 @@ pub(crate) enum Tool {
     GitHub,
 }
 
-pub(super) enum Intent {
-    Prompt(Submission),
-    Open(Tool),
+/// What to open once the thread's folder is ready.
+pub(super) enum Opening {
+    Tool(Tool),
     File(PathBuf),
 }
 
@@ -46,55 +47,41 @@ impl Tools {
 }
 
 impl Chat {
-    pub(super) fn in_workspace(
-        &mut self,
-        intent: Intent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.record.worktree().is_some() {
-            self.check_workspace(intent, window, cx);
-        } else if self.needs_worktree() {
-            self.create_checkout(self.default_branch(), None, Some(intent), window, cx);
-        } else {
-            // A project folder has no branch to check, so nothing waits for it.
-            match Workspace::Project(self.record.project.clone()).check() {
-                Ok(cwd) => self.ready(cwd, intent, window, cx),
-                Err(error) => self.checkout_error(error, cx),
-            }
-        }
+    /// Opens once the thread's folder is ready, which may take a worktree step.
+    fn open(&mut self, opening: Opening, window: &mut Window, cx: &mut Context<Self>) {
+        self.opening = Some(opening);
+        let _ = self.thread.desk(Action::OpenFolder);
+        self.hear(window, cx);
     }
 
     pub(super) fn ready(
         &mut self,
         cwd: Checked,
-        intent: Intent,
+        opening: Opening,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let previous = window.focused(cx);
         let foreground = previous.as_ref() == Some(&self.draft_focus(window, cx));
-        match intent {
-            Intent::Prompt(submission) => return self.submit_in(cwd, submission, window, cx),
-            Intent::File(path) => {
-                self.ready(cwd, Intent::Open(Tool::Files), window, cx);
+        match opening {
+            Opening::File(path) => {
+                self.ready(cwd, Opening::Tool(Tool::Files), window, cx);
                 if let Some(view) = &self.tools.files {
                     view.update(cx, |view, cx| view.open(path, cx));
                 }
             }
-            Intent::Open(Tool::GitHub) => {
-                let Some(target) = self.target() else {
-                    self.error =
-                        Some("Open GitHub from a thread with its own Git worktree.".into());
+            Opening::Tool(Tool::GitHub) => {
+                let Some(target) = self.thread.read(Thread::target) else {
+                    let why = "Open GitHub from a thread with its own Git worktree.";
+                    let _ = self.thread.desk(Action::Report(why.into()));
                     cx.notify();
                     return;
                 };
                 if let Some(view) = &self.tools.github {
                     view.update(cx, |view, cx| view.refresh(cx));
                 } else {
-                    let view = cx.new(|cx| {
-                        crate::github::GitHub::new(target, &self.record.title, window, cx)
-                    });
+                    let title = self.thread.read(|thread| thread.record().title.clone());
+                    let view = cx.new(|cx| crate::github::GitHub::new(target, &title, window, cx));
                     cx.subscribe_in(
                         &view,
                         window,
@@ -112,7 +99,7 @@ impl Chat {
                 }
                 self.tools.active = Some(Tool::GitHub);
             }
-            Intent::Open(Tool::Files) => {
+            Opening::Tool(Tool::Files) => {
                 if self.tools.files.is_none() {
                     let files =
                         cx.new(|cx| crate::explorer::Explorer::new(cwd.into_path(), window, cx));
@@ -133,8 +120,8 @@ impl Chat {
                 }
                 self.tools.active = Some(Tool::Files);
             }
-            Intent::Open(Tool::Run) => {
-                let Some(workspace) = self.workspace() else {
+            Opening::Tool(Tool::Run) => {
+                let Some(workspace) = self.thread.read(Thread::workspace) else {
                     return;
                 };
                 self.tools.run.get_or_insert_with(|| {
@@ -145,7 +132,7 @@ impl Chat {
                 });
                 self.tools.active = Some(Tool::Run);
             }
-            Intent::Open(Tool::Terminal) => {
+            Opening::Tool(Tool::Terminal) => {
                 if self.tools.terminal.is_none() {
                     let pane = cx.new(|cx| TerminalPane::new(cwd, window, cx));
                     cx.subscribe_in(&pane, window, |chat, _, action, w, cx| match action {
@@ -196,7 +183,6 @@ impl Chat {
         cx.notify();
     }
 
-    /// See [`Chat::move_to`].
     pub(super) fn close_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let focused = self
             .tool_focus(cx)
@@ -208,13 +194,15 @@ impl Chat {
     }
 
     pub(crate) fn supports_github(&self) -> bool {
-        self.record.worktree().is_some() || self.checkout.repository && self.can_branch()
+        self.thread.read(|thread| {
+            thread.record().worktree().is_some() || thread.repository() && thread.can_branch()
+        })
     }
 
     pub(crate) fn can_open_tool(&self) -> bool {
-        self.checkout.preparing.is_none()
-            && !self.archived()
-            && matches!(self.checkout.page, Page::Chat)
+        self.thread.preparing().is_none()
+            && !self.thread.archived()
+            && matches!(self.page, Page::Chat)
             && self.rename.is_none()
     }
 
@@ -223,10 +211,10 @@ impl Chat {
             return;
         }
         self.picker = None;
+        self.hold();
         self.tools.active = None;
         self.focus(window, cx);
-        self.error = None;
-        self.in_workspace(Intent::File(path), window, cx);
+        self.open(Opening::File(path), window, cx);
     }
 
     pub(crate) fn open_tool(&mut self, tool: Tool, window: &mut Window, cx: &mut Context<Self>) {
@@ -237,10 +225,10 @@ impl Chat {
             return self.hide_tool(window, cx);
         }
         self.picker = None;
+        self.hold();
         self.tools.active = None;
         self.focus(window, cx);
-        self.error = None;
-        self.in_workspace(Intent::Open(tool), window, cx);
+        self.open(Opening::Tool(tool), window, cx);
     }
 
     pub(super) fn tool_focus(&self, cx: &App) -> Option<FocusHandle> {
@@ -349,7 +337,7 @@ mod tests {
                 r#"Explain @"design spec.md" please"#
             );
             assert!(chat.tools.active.is_none());
-            assert!(chat.record.session.turns().is_empty());
+            assert!(chat.thread.record().session.turns().is_empty());
         });
     }
 }

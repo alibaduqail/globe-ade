@@ -4,6 +4,7 @@ use crate::{
     history::{Listing, Record, millis},
     press::Press,
 };
+use globe_engine::engine::ThreadHandle;
 use gpui::{prelude::*, *};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -123,18 +124,20 @@ impl Space {
                 // A group goes where its most urgent thread belongs.
                 Some(group) => {
                     let items = self.indices(group, cx);
-                    let place = items
-                        .iter()
-                        .map(|&i| Section::of(&self.threads[i].read(cx).summary()))
-                        .min();
+                    let of = |i: &usize| {
+                        let chat = self.threads[*i].read(cx);
+                        chat.with_summary(|chat| Section::of(&chat))
+                    };
+                    let place = items.iter().map(of).min();
                     (place.unwrap_or(Section::Threads), Row::Group(items))
                 }
                 None => {
-                    let chat = chat.summary();
-                    if chat.vacant {
+                    let place =
+                        chat.with_summary(|chat| (!chat.vacant).then(|| Section::of(&chat)));
+                    let Some(place) = place else {
                         continue;
-                    }
-                    (Section::of(&chat), Row::Thread(i))
+                    };
+                    (place, Row::Thread(i))
                 }
             };
             sections[place as usize].1.push(row);
@@ -213,11 +216,10 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<Chat> {
-        let archive = self.worker.as_ref().map(|w| w.archive.clone());
         // This runs for every saved thread. Listen here only to the chat itself.
         // What an open chat needs goes in `Shown`.
-        let chat =
-            cx.new(|_| Chat::with_default(record, archive, default.clone(), environment, graph));
+        let chat = cx
+            .new(|_| Chat::with_default(&self.engine, record, default.clone(), environment, graph));
         cx.subscribe(&chat, |shell, chat, _: &Focused, cx| {
             let space = &mut shell.spaces[shell.active];
             if space.page != Page::Chat || space.threads[space.selected] == chat {
@@ -267,9 +269,46 @@ impl Shell {
         chat
     }
 
+    /// Lists a thread that another client started, above the others and
+    /// without leaving what is on screen.
+    pub(super) fn show_created(
+        &mut self,
+        thread: &ThreadHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let record = thread.record();
+        let project = &record.project;
+        let Some(i) = self.spaces.iter().position(|s| s.project.root == *project) else {
+            return;
+        };
+        let space = &self.spaces[i];
+        if space
+            .threads
+            .iter()
+            .any(|chat| chat.read(cx).id() == record.id)
+        {
+            return;
+        }
+        // The engine has it already, so the chat takes it from there.
+        let chat = self.chat(
+            record,
+            &space.project.profile.model,
+            space.environment.clone(),
+            space.graph.clone(),
+            window,
+            cx,
+        );
+        self.spaces[i].threads.insert(0, chat);
+        self.spaces[i].selected += 1;
+        cx.notify();
+    }
+
     pub(super) fn load_threads(&self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(worker) = &self.worker else { return };
-        let reply = worker.archive.load(self.spaces[index].project.root.clone());
+        let Some(archive) = self.engine.archive() else {
+            return;
+        };
+        let reply = archive.load(self.spaces[index].project.root.clone());
         self.await_threads(index, reply, window, cx);
     }
 
@@ -344,6 +383,7 @@ impl Shell {
             })
             .collect();
         if records.is_empty() {
+            self.engine.loaded(&space.project.root);
             return;
         }
         // A space nobody has opened since this was recorded counts as used when
@@ -374,6 +414,7 @@ impl Shell {
                 self.chat(record, default, environment, graph, window, cx)
             })
             .collect::<Vec<_>>();
+        self.engine.loaded(&self.spaces[i].project.root);
         // The switcher shows what is going on in every space, but a thread read
         // from disk has no agent. The rest of a space only shows while it is
         // visible, unless its age brings it into the switcher.
@@ -386,7 +427,9 @@ impl Shell {
             && space.threads.len() == 1
             && space.threads[0].read(cx).untouched()
         {
-            space.threads = chats;
+            for placeholder in std::mem::replace(&mut space.threads, chats) {
+                placeholder.update(cx, |chat, _| chat.shutdown());
+            }
             space.selected = newest;
             space.restore_groups(cx);
             let active_chat = i == self.active && space.page == Page::Chat;

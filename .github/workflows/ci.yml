@@ -48,3 +48,24 @@ jobs:
           name: globe-linux-x86_64
           path: target/globe-linux-x86_64.tar.gz
           if-no-files-found: error
+
+  # The phone app. It only runs when the app or the recorded exchanges changed.
+  mobile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: changes
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        # A base that git can't read, as after a new branch, counts as a change.
+        run: git diff --quiet "$BASE...HEAD" -- mobile fixtures/remote-protocol || echo "mobile=true" >> "$GITHUB_OUTPUT"
+      - if: steps.changes.outputs.mobile
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      # corepack reads the pnpm version from mobile/package.json.
+      - if: steps.changes.outputs.mobile
+        run: corepack enable && pnpm install --frozen-lockfile && pnpm check
+        working-directory: mobile

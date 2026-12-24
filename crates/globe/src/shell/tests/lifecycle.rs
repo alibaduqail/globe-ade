@@ -121,6 +121,8 @@ impl Saved {
 
     /// Waits until the worker has done everything asked of it so far.
     fn sync(&self, shell: &Entity<Shell>, w: &mut VisualTestContext) {
+        // Over a link, the engine has heard the window first.
+        shell.read_with(w, |s, _| s.engine.sync());
         let last = shell.read_with(w, |s, _| s.engine.archive().unwrap().load("/none".into()));
         last.recv_blocking().unwrap().unwrap();
         w.run_until_parked();

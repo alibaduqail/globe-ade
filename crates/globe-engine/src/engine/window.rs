@@ -422,8 +422,8 @@ pub(super) mod test_pair {
         }
 
         /// Waits until the engine has done everything asked before, and the
-        /// copies have it.
-        pub(in crate::engine) fn sync(&self) {
+        /// copies have it. Does nothing without a link.
+        pub fn sync(&self) {
             if let (Some(linked), Some(conn)) = (&self.0.linked, self.conn()) {
                 let _ = linked.ask(&conn, |ask| Up::Ping { ask });
             }

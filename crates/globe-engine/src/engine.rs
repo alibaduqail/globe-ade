@@ -302,9 +302,6 @@ impl Engine {
     }
 
     pub fn archive(&self) -> Option<Archive> {
-        // A test that waits on the archive waits for the engine's saves too.
-        #[cfg(feature = "test-support")]
-        self.sync();
         self.0.archive.clone()
     }
 
@@ -509,6 +506,7 @@ impl Engine {
         // for it rather than end it.
         #[cfg(feature = "test-support")]
         if self.peer().is_some() {
+            self.sync();
             if let Some(archive) = self.archive() {
                 let _ = archive.load("/none".into()).recv_blocking();
             }

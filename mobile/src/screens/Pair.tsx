@@ -30,7 +30,16 @@ type Step =
   | { name: 'wait'; text: string }
   | { name: 'confirm'; url: string; code: string; host: HostFound };
 
-export function PairScreen({ link, onLinkUsed }: { link: string | null; onLinkUsed: () => void }) {
+export function PairScreen({
+  link,
+  onLinkUsed,
+  done,
+}: {
+  link: string | null;
+  onLinkUsed: () => void;
+  /** It is paired. The first computer moves the app on by itself. */
+  done: () => void;
+}) {
   const state = useClient();
   const [step, setStep] = useState<Step>({ name: 'form' });
   const [address, setAddress] = useState('');
@@ -42,7 +51,10 @@ export function PairScreen({ link, onLinkUsed }: { link: string | null; onLinkUs
   const attempt = useRef(0);
 
   // What ended the last pairing, such as a removal on the computer.
-  const shown = refusal ?? (state.connection.phase === 'refused' ? state.connection.refusal : null);
+  const shown =
+    refusal ??
+    // Of another computer, it is not for here.
+    (!state.host && state.connection.phase === 'refused' ? state.connection.refusal : null);
 
   function start() {
     setProblem(null);
@@ -95,8 +107,8 @@ export function PairScreen({ link, onLinkUsed }: { link: string | null; onLinkUs
     const mine = start();
     setStep({ name: 'wait', text: `Pairing with ${visible(target.host.name)}…` });
     const refused = await client.pair({ ...target, name: phone });
-    // When it worked, the app has moved on to the threads.
-    if (mine !== attempt.current || !refused) return;
+    if (mine !== attempt.current) return;
+    if (!refused) return done();
     setRefusal(refused);
     setStep({ name: 'form' });
   }

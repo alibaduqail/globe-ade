@@ -56,6 +56,22 @@ async function until_closed(from: Socket, to: Socket, size: number): Promise<num
  */
 const SETUP = 6;
 
+/**
+ * The local rate limiter counts in whole minutes of the clock. A count that
+ * crossed into the next minute starts again, once, from another address.
+ */
+async function inOneMinute(count: (attempt: number) => Promise<void>) {
+  const minute = () => Math.floor(Date.now() / 60_000);
+  for (let attempt = 0; ; attempt++) {
+    const started = minute();
+    try {
+      return await count(attempt);
+    } catch (error) {
+      if (attempt > 0 || minute() === started) throw error;
+    }
+  }
+}
+
 describe('limits', { concurrency: true }, () => {
   test('3 devices join at once', async () => {
     const me = person();
@@ -138,22 +154,29 @@ describe('limits', { concurrency: true }, () => {
       ['/sign-in', 30, 400],
       ['/v1/nothing', 120, 404],
     ] as const) {
-      const address = `192.0.2.${most}`;
-      for (let n = 0; n < most; n++) assert.equal(await ask(path, address), under, `${path} ${n}`);
-      assert.equal(await ask(path, address), 429, path);
-      assert.equal(await ask(path, '192.0.2.200'), under, 'another address is free');
+      await inOneMinute(async (attempt) => {
+        const address = `192.0.${attempt}.${most}`;
+        for (let n = 0; n < most; n++) assert.equal(await ask(path, address), under, `${path} ${n}`);
+        assert.equal(await ask(path, address), 429, path);
+        assert.equal(await ask(path, '192.0.2.200'), under, 'another address is free');
+      });
     }
     // All of an IPv6 /64 is one address.
-    for (let n = 0; n < 30; n++) await ask('/sign-in', `2001:db8:1:2::${n + 1}`);
-    assert.equal(await ask('/sign-in', '2001:db8:1:2:ffff::1'), 429);
-    assert.equal(await ask('/sign-in', '2001:db8:1:3::1'), 400);
+    await inOneMinute(async (attempt) => {
+      const net = `2001:db8:${attempt + 1}`;
+      for (let n = 0; n < 30; n++) await ask('/sign-in', `${net}:2::${n + 1}`);
+      assert.equal(await ask('/sign-in', `${net}:2:ffff::1`), 429);
+      assert.equal(await ask('/sign-in', `${net}:3::1`), 400);
+    });
   });
 
   test('one address cannot open more sockets than that either', async () => {
-    const address = '198.51.100.9';
-    for (let n = 0; n < 120; n++) await connect(relay, '/v1/other', '', address);
-    const refusal = await refused(connect(relay, '/v1/join', 'Ticket x', address));
-    assert.deepEqual([refusal.status, refusal.code], [429, 'too_many']);
+    await inOneMinute(async (attempt) => {
+      const address = `198.51.${100 + attempt}.9`;
+      for (let n = 0; n < 120; n++) await connect(relay, '/v1/other', '', address);
+      const refusal = await refused(connect(relay, '/v1/join', 'Ticket x', address));
+      assert.deepEqual([refusal.status, refusal.code], [429, 'too_many']);
+    });
   });
 });
 

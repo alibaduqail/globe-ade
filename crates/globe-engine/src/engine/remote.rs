@@ -104,7 +104,7 @@ struct Outcome {
 }
 
 /// The first result of every change since the engine started, and of every
-/// prompt on record.
+/// prompt on record, sent or still waiting.
 // ponytail: one small entry for each change of a run. Cap it if a run sees millions.
 #[derive(Default)]
 pub(super) struct Outcomes(HashMap<String, Outcome>);
@@ -119,6 +119,13 @@ impl Outcomes {
             };
             self.0.entry(id.clone()).or_insert_with(|| Outcome {
                 verdict: Some(verdict(&record.id, result)),
+                waiting: Vec::new(),
+            });
+        }
+        for (id, _) in record.queue.prompts() {
+            let Some(id) = id else { continue };
+            self.0.entry(id.into()).or_insert_with(|| Outcome {
+                verdict: Some(Ok(Accepted::Queued)),
                 waiting: Vec::new(),
             });
         }

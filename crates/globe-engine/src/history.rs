@@ -1,4 +1,4 @@
-use crate::{accounts::Provider, models::Model, saved_file};
+use crate::{accounts::Provider, models::Model, saved_file, thread::Queue};
 use globe_core::{
     git::Worktree,
     runtime::Permissions,
@@ -97,6 +97,9 @@ pub struct Record {
     /// The text in the composer, not sent yet.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub draft: String,
+    /// The prompts that wait for a reply to end.
+    #[serde(default, skip_serializing_if = "Queue::is_empty")]
+    pub(crate) queue: Queue,
     pub session: Session,
     #[serde(default)]
     pub model: Option<Model>,
@@ -128,6 +131,7 @@ impl Record {
             settled: false,
             updated_ms: 0,
             draft: String::new(),
+            queue: Queue::default(),
             session: Session::new(),
             model: None,
             effort: None,
@@ -370,6 +374,7 @@ fn read_snapshot(path: &Path, project: &Path) -> io::Result<(SystemTime, Record)
             );
         }
     }
+    record.queue.release(&record.deliveries);
     if record.session.process() == Process::Running {
         record.session.apply(Event::ProcessExited { code: None });
     }

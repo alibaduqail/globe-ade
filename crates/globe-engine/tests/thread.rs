@@ -77,6 +77,19 @@ impl Owner {
         }
     }
 
+    /// Quits, and opens the thread again from its file.
+    fn restart(&mut self) {
+        self.thread.shutdown();
+        self.worker.finish();
+        let support = self.dir.path().join("support");
+        let saved = History::new(support.clone()).load(self.dir.path()).unwrap();
+        self.worker = Worker::start(support);
+        let archive = Some(self.worker.archive.clone());
+        self.thread = Thread::new(saved[0].clone(), archive, Model::default());
+        self.thread.use_program(self.dir.path().join("replay"));
+        self.agent = None;
+    }
+
     fn submit(&mut self, text: &str) {
         self.thread.submit(&self.catalog, text).unwrap();
         self.carry_out();
@@ -152,6 +165,64 @@ fn a_queued_prompt_goes_out_when_the_reply_ends() {
     // Only a prompt that never waited is reported as sent.
     assert_eq!(owner.sent, ["Reply with only the word: one."]);
     assert_eq!(owner.thread.state(), State::Done);
+}
+
+#[test]
+fn a_queued_prompt_survives_a_restart_and_waits_for_the_user() {
+    let mut owner = Owner::new(&replay(TEXT, &[RESULT]));
+    owner.submit("What is a git worktree?");
+    owner.run_until(|thread| {
+        let begun = !thread.record().session.turns().is_empty();
+        begun && !reply(thread.record()).is_empty()
+    });
+    // The text leaves the draft and joins the queue in one save.
+    owner.thread.keep_draft("And a branch?");
+    owner.submit("And a branch?");
+    owner.submit("And a tag?");
+    assert_eq!(owner.thread.record().draft, "");
+    owner.restart();
+    assert!(!owner.thread.busy());
+    assert!(owner.thread.queue().paused());
+    let waiting: Vec<_> = owner.thread.queue().prompts().map(|(_, t)| t).collect();
+    assert_eq!(waiting, ["And a branch?", "And a tag?"]);
+    assert_eq!(owner.received().len(), 1);
+
+    owner.thread.resume_queue(&owner.catalog).unwrap();
+    owner.carry_out();
+    owner.run_until(|thread| thread.queue().len() == 1);
+    owner.restart();
+    // The first one has its turn, so it does not wait any more.
+    assert_eq!(owner.thread.queue().preview(), Some("And a tag?"));
+    let turn = owner.thread.record().session.turns().last().unwrap();
+    assert_eq!(turn.prompt.as_deref(), Some("And a branch?"));
+
+    assert_eq!(owner.thread.take_queued().unwrap(), "And a tag?");
+    owner.thread.keep_draft("And a tag?");
+    owner.restart();
+    assert!(owner.thread.queue().is_empty());
+    assert_eq!(owner.thread.record().draft, "And a tag?");
+}
+
+#[test]
+fn a_queued_prompt_that_went_out_as_globe_quit_does_not_wait_too() {
+    let two = include_str!("../../../fixtures/claude-code/two-turns.jsonl");
+    let mut owner = Owner::new(&replay(two, &[]));
+    owner.submit("Reply with only the word: one.");
+    owner.run_until(Thread::can_queue);
+    owner.submit("Reply with only the word: two.");
+    owner.run_until(|thread| thread.queue().sending() || thread.queue().is_empty());
+    assert!(
+        owner.thread.queue().sending(),
+        "nobody has read that it went"
+    );
+    // The CLI says the rest and exits, and the owner reads none of it.
+    let (_, updates) = owner.agent.clone().unwrap();
+    while !updates.is_closed() {
+        std::thread::yield_now();
+    }
+    owner.restart();
+    assert_eq!(owner.thread.record().session.turns().len(), 2);
+    assert!(owner.thread.queue().is_empty());
 }
 
 #[test]

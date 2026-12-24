@@ -228,8 +228,8 @@ impl Chat {
 
 impl Render for Chat {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.draft(window, cx);
         self.forget_card();
+        self.draft(window, cx);
         match &self.checkout.page {
             Page::Review(view) => return div().size_full().child(view.clone()),
             Page::Setup(form) => return self.setup_view(form, cx),

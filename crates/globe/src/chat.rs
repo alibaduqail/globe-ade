@@ -182,7 +182,6 @@ pub(crate) struct Chat {
     stopping: bool,
     error: Option<String>,
     choices: Vec<Vec<String>>,
-    keys: answer_keys::AnswerKeys,
     /// The request on screen when the draft was last blank.
     reply_to: Option<RequestId>,
     needs_sync: bool,
@@ -191,6 +190,7 @@ pub(crate) struct Chat {
     shown: Option<Shown>,
     draft_save: Option<Task<()>>,
     rename: Option<Entity<InputState>>,
+    keys: answer_keys::AnswerKeys,
 }
 
 impl Chat {
@@ -231,13 +231,13 @@ impl Chat {
             stopping: false,
             error: None,
             choices: Vec::new(),
-            keys: Default::default(),
             reply_to: None,
             needs_sync: true,
             unshown: None,
             shown: None,
             draft_save: None,
             rename: None,
+            keys: Default::default(),
         }
     }
 

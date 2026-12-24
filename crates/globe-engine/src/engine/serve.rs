@@ -154,7 +154,10 @@ impl Engine {
                 if !record.valid_id() || record.id != hold.id {
                     return;
                 }
-                record.end_lost_process();
+                // A new thread has no agent to have lost.
+                if record.session.event_count() > 0 {
+                    record.end_lost_process();
+                }
                 self.adopt(record, hold.default_model.clone())
             }
             // Written since this engine read the project, as an import is.
@@ -302,7 +305,8 @@ impl ThreadHandle {
             Box::new(live)
         });
         let news = std::mem::take(&mut inner.news);
-        if events.is_empty() && head.is_none() && live.is_none() && news.is_empty() {
+        let quiet = events.is_empty() && head.is_none() && whole.is_none();
+        if quiet && live.is_none() && news.is_empty() {
             return;
         }
         let notices: Vec<_> = news

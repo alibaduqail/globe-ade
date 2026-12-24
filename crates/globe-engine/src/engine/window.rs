@@ -198,28 +198,45 @@ impl Engine {
         let Some(handle) = self.thread(&update.thread) else {
             return;
         };
-        let mut opened = false;
-        handle.act(By::Engine, |inner| {
-            if update.whole.is_some() || !update.events.is_empty() {
+        // A copy that already agrees has nothing new to draw, as most do when
+        // they are first held.
+        let mut differs = update.whole.is_some() || !update.events.is_empty();
+        if differs || update.head.is_some() {
+            handle.act(By::Engine, |inner| {
                 inner.mirror.run = Some(conn.run.clone());
-            }
-            if let Some(record) = update.whole {
-                inner.thread.mirror_whole(*record);
-            }
-            if let Some(head) = update.head {
-                inner.thread.mirror_head(*head);
-            }
-            for event in update.events {
-                inner.thread.mirror_event(event);
-            }
+                if let Some(record) = update.whole {
+                    inner.thread.mirror_whole(*record);
+                }
+                if let Some(head) = update.head {
+                    differs |= !inner.thread.record().same_head(&head);
+                    inner.thread.mirror_head(*head);
+                }
+                for event in update.events {
+                    inner.thread.mirror_event(event);
+                }
+            });
+        }
+        // The engine checked this folder, so that the window can open something
+        // in it. Proof of a check can't cross the link, so the window checks it
+        // too, before the thread stops being busy.
+        let mut checked = None;
+        if update.notices.iter().any(|n| matches!(n, Noted::Ready)) {
+            let workspace = handle.read(Thread::workspace);
+            checked = workspace.map(|workspace| workspace.check());
+        }
+        handle.act(By::Engine, |inner| {
             if let Some(requests) = update.requests {
+                differs |= inner.thread.record().session.requests() != requests;
                 inner.thread.mirror_requests(requests);
             }
             if let Some(live) = update.live {
+                differs |= inner.thread.live() != *live;
                 inner.thread.set_live(*live);
             }
-            inner.news.changed |= update.changed;
-            inner.news.heard.merge(update.heard);
+            if differs {
+                inner.news.changed |= update.changed;
+                inner.news.heard.merge(update.heard);
+            }
             for noted in update.notices {
                 inner.mirror.got = inner.mirror.got.saturating_add(1);
                 let notice = match noted {
@@ -227,17 +244,20 @@ impl Engine {
                     Noted::Sent(text) => Notice::Sent(text),
                     Noted::Declined(text) => Notice::Declined(text),
                     Noted::Moved => Notice::Moved,
-                    Noted::Ready => {
-                        opened = true;
-                        continue;
-                    }
+                    Noted::Ready => match checked.take() {
+                        Some(Ok(folder)) => Notice::Ready(folder),
+                        Some(Err(error)) => {
+                            let why = format!("Couldn’t verify the worktree. {error}");
+                            inner.thread.report(why);
+                            inner.news.changed = true;
+                            continue;
+                        }
+                        None => continue,
+                    },
                 };
                 inner.news.notices.push(notice);
             }
         });
-        if opened {
-            handle.check_opened();
-        }
     }
 
     /// Takes in a thread that another client started.
@@ -355,23 +375,6 @@ impl ThreadHandle {
             }
         }
         self.engine.list(&self.slot.id, None, false);
-    }
-
-    /// The engine checked this folder, so that the window can open something in
-    /// it. Proof of a check can't cross the link, so the window checks it too.
-    fn check_opened(&self) {
-        let Some(workspace) = self.read(Thread::workspace) else {
-            return;
-        };
-        let checked = workspace.check();
-        self.act(By::Engine, |inner| match checked {
-            Ok(cwd) => inner.news.notices.push(Notice::Ready(cwd)),
-            Err(error) => {
-                let why = format!("Couldn’t verify the worktree. {error}");
-                inner.thread.report(why);
-                inner.news.changed = true;
-            }
-        });
     }
 }
 

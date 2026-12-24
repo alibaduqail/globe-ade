@@ -38,6 +38,12 @@ use gpui::{prelude::*, *};
 use shell::{Shell, Startup};
 
 fn initialize(cx: &mut App) {
+    // A linked engine wakes the window from a thread the test scheduler does
+    // not know.
+    #[cfg(test)]
+    if std::env::var_os("GLOBE_TEST_LINKED").is_some() {
+        cx.background_executor().allow_parking();
+    }
     gpui_component::init(cx);
     gpui_component::Theme::change(gpui_component::ThemeMode::Dark, None, cx);
     // The library's black menus stand out against the rest of Globe.

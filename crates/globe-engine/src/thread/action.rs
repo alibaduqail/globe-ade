@@ -59,12 +59,14 @@ pub enum Action {
 }
 
 impl Action {
-    /// Whether the caller learns nothing from it. Such an action only changes
-    /// the thread, so a window linked to an engine does not wait for it.
+    /// Whether a window's own copy can answer for it. Such an action only
+    /// changes the thread, so a window linked to an engine does not wait.
     pub(crate) fn quiet(&self) -> bool {
         matches!(
             self,
-            Self::Hold(_)
+            Self::LookForRepository
+                | Self::MarkRead
+                | Self::Hold(_)
                 | Self::Remember
                 | Self::KeepDraft(_)
                 | Self::Save

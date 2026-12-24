@@ -302,6 +302,9 @@ impl Engine {
     }
 
     pub fn archive(&self) -> Option<Archive> {
+        // A test that waits on the archive waits for the engine's saves too.
+        #[cfg(feature = "test-support")]
+        self.sync();
         self.0.archive.clone()
     }
 
@@ -498,6 +501,15 @@ impl Engine {
 
     /// Waits until every save asked for so far is on disk. Nothing saves after.
     pub fn finish_saving(&self) {
+        // A test's two engines share a worker, which the other one holds. Wait
+        // for it rather than end it.
+        #[cfg(feature = "test-support")]
+        if self.peer().is_some() {
+            if let Some(archive) = self.archive() {
+                let _ = archive.load("/none".into()).recv_blocking();
+            }
+            return;
+        }
         let worker = lock(&self.0.worker).take();
         drop(worker);
     }

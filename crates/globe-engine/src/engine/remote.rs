@@ -134,6 +134,11 @@ fn answered(verdict: Verdict) -> Pending {
 impl Engine {
     /// Runs a change once. `run` returns nothing when the result comes later.
     fn once(&self, change: &str, run: impl FnOnce() -> Option<Verdict>) -> Pending {
+        // Other clients talk to the engine that owns the threads. A window's
+        // copies start no agent, so an answer would never come.
+        if self.0.linked.is_some() {
+            return answered(Err(Rejection::Busy));
+        }
         let (sender, pending) = async_channel::bounded(1);
         {
             let mut outcomes = lock(&self.0.outcomes);

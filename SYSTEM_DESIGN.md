@@ -389,6 +389,7 @@ Code and tests enforce each of these rules. Do not weaken one without a decision
 - Only `Session::apply` changes a session. Each event it applies gets a strictly increasing `Seq`. Globe derives the status from turns, requests and process state, and never stores it apart.
 - The user can answer a request only while it is displayed and still open. `Event::request_expiry` closes a request when it is answered or withdrawn, when its turn ends and when the process exits. Globe never persists an open request.
 - A thread id is a canonical UUID equal to the file stem. A record loads only from its own project's directory. A worktree `subdir` has only normal path components, and the project path ends with it.
+- Globe never saves over a file of its own that it couldn't read in full. Before anything replaces such a `spaces.json`, it copies it to `spaces-unreadable-<n>.json` beside it, never over an earlier copy. Without a copy it writes no `spaces.json`. Each project and each setting loads on its own, a thread file that can't be read stays where it is, and the sidebar says what is missing and where.
 - A record that loads with process state `Running` receives `ProcessExited`. That event abandons unfinished turns and keeps their streamed text, marked `Aborted`.
 - Acknowledged prompts and partial replies survive closing a chat, a space or the window. `Space::shutdown` drains every chat before the archive worker finishes.
 - An import never overwrites a local thread. `History::import` uses `persist_noclobber`, and each provider session id maps to one thread per project and provider.
@@ -413,7 +414,7 @@ Code and tests enforce each of these rules. Do not weaken one without a decision
 
 This section applies, because transcripts reach tens of megabytes per thread and gigabytes per user.
 
-- **Primary engine, now:** one JSON snapshot per thread at `threads/v1/<UUIDv5 of the project path>/<thread id>.json`. `History::save` writes a private temporary file in the same directory, calls `sync_all`, then renames it over the old file. `Settings::save` writes `spaces.json` the same way, without fsync. Both use `saved_file::prepare`, so the file mode is 0600.
+- **Primary engine, now:** one JSON snapshot per thread at `threads/v1/<UUIDv5 of the project path>/<thread id>.json`. `History::save` writes a private temporary file in the same directory, calls `sync_all`, then renames it over the old file. `Settings::save` writes `spaces.json` the same way, with `fsync` in place of `sync_all`, because it runs on the UI thread. On a Mac, that leaves the file in the drive's cache, so a sudden loss of power can still lose it. Both use `saved_file::prepare`, so the file mode is 0600.
 - **Primary engine, target:** one directory per thread at `threads/v2/<project key>/<thread id>/`, holding `meta.json`, `snapshot.json` and `events.jsonl` (§4.3).
 - **Message board, target:** one append-only log per project at `board/v1/<project key>/log.jsonl`, mode 0600. Deleting a post rewrites this log without it. Copies of the text can remain elsewhere (§13).
 - **Secondary indexes:** none. The directory per project is the index for "the threads of a project".
@@ -443,6 +444,7 @@ This section applies, because transcripts reach tens of megabytes per thread and
 
 - An older and a newer Globe build must each read the other's files, so that a rollback works. Give every new field `#[serde(default)]`. Never reuse a field for a new meaning. The code already follows this rule for `pinned`, `model`, `sources` and `origin`.
 - Upgrade old records at load, in one function. Today that function is `read_snapshot`. The next save writes the upgraded form.
+- A value that a build doesn't know, such as a new provider, makes it leave out the project or thread that holds it (§8). It keeps the file, and its next save of `spaces.json` doesn't include that project.
 - A layout change that old builds can't read gets a new version directory, as `threads/v1` becomes `threads/v2`. The new build reads v1 when v2 lacks a thread, writes v2, and leaves v1 untouched for one release, so a downgraded build still sees the old threads. A downgraded build can't see threads created after the upgrade, and the release notes must say so.
 - **Target:** once events are persisted, the event format is public. Never rename a variant or a field. Add new ones with defaults. Replay never skips a row it can't read, because that would leave `next_seq` too low and replay later text twice (§8). It follows these rules:
   - If the row's `seq` is readable and its event is not, replay applies `Event::Unrecognized` in its place. That counts the row in `Diagnostics` and advances `next_seq`.
@@ -466,7 +468,8 @@ This section applies, because transcripts reach tens of megabytes per thread and
 | Agents wake each other in a loop (target) | The board shows that wakes are paused | The step limit, the hourly limit and the **Automatic wakes** switch (§4.5). |
 | The board is unavailable (target) | The agent sees a tool error and continues | `globe board-bridge` returns an error instead of waiting. |
 | The disk is full or a save fails | The chat badge shows **Error** | The chat sets `save_error`. The previous snapshot stays intact. |
-| A thread file is damaged | That thread is missing. Other threads load. | Load skips the file and reports it. |
+| A thread file is damaged, or holds a value this build doesn't know | That thread is missing. The sidebar of its space says how many are, and in which folder. Other threads load. | Load skips the file, leaves it where it is and counts it. |
+| `spaces.json` is damaged, can't be opened, or holds a value this build doesn't know | The sidebar says what couldn't be read and shows where the file is kept. The welcome screens don't appear. Projects that can be read load. If Globe couldn't copy the file, the sidebar says that changes to spaces won't be saved. | `Settings::open` loads each project and each setting on its own and copies the file before anything can save over it. Without a copy, Globe writes no `spaces.json`. |
 | Git hangs, for example on a push over the network | An error after 90 s | The timeout kills the Git process group. Git never prompts. |
 | Globe creates a worktree, then the record save fails | An error on the chat | The worktree path follows from the thread id, so the next save reconnects them. |
 | A second Globe instance runs | Lost updates and a doubly resumed provider session | **Now:** not handled. **Target:** the host holds the data dir lock, and a second window connects to the same host. |
@@ -581,7 +584,7 @@ Globe writes each session to one store, so there are no dual writes. The provide
 
 ## 12. Observability & operations  `[Ch 2]`
 
-- **Logs:** two `eprintln!` calls report load problems. Nothing goes to a file. **Target:** a panic hook writes the time, version, thread name, source location and backtrace to a size-capped `crash.log` in the data dir. It leaves out the panic message, which can contain transcript text. After a crash, the window says so and offers to show the log. Nothing is uploaded.
+- **Logs:** load problems go to stderr with their reason, and the sidebar says what is missing. Nothing goes to a file. **Target:** a panic hook writes the time, version, thread name, source location and backtrace to a size-capped `crash.log` in the data dir. It leaves out the panic message, which can contain transcript text. After a crash, the window says so and offers to show the log. Nothing is uploaded.
 - **Metrics:** `Session::diagnostics` counts discrepancies, unrecognized events and unmatched events for each thread. Badges show agent state and save errors. **Target:** show the diagnostics in a debug view, and warn when a save takes longer than 100 ms.
 - **Verification:** `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`, and the `verify-globe` skill, which screenshots the real window.
 - **Deploy:** GitHub Actions builds an ad-hoc signed macOS app and a Linux x86-64 binary for each commit. The macOS app is not notarized. To roll back, install an earlier artifact.
@@ -600,7 +603,7 @@ Globe writes each session to one store, so there are no dual writes. The provide
   - In Globe: such a thread holds the text as `board_post` input, as a `board_read` result or in the wake prompt. Those copies stay until the user deletes each thread (F10).
   - Outside Globe: the agent's CLI may keep its own transcript of that thread, and its model provider received the text. Globe can't delete either.
   - If the user wrote the post and deletes it before any agent reads it or is woken by it, no thread and no provider has a copy.
-- **Access control:** thread files have mode 0600. `spaces.json` gets its mode from the umask. **Target:** write `spaces.json` the same way as thread files.
+- **Access control:** thread files, `spaces.json` and its copies have mode 0600.
 - **Sharing between providers:** today, text moves from one provider to another only through the explicit handoff. The board adds a second path that needs no approval for each post. Update the README's promise about earlier messages when the board ships.
 - **Agent trust:** agent output and repository content are untrusted. Posts on the message board are untrusted too (§4.5). A worktree is not a sandbox. The user picks what an agent may do without asking before the first prompt of a thread: Manual, Auto or Bypass. Globe passes that choice on every launch, so the CLI's own settings don't decide it. A new thread starts on Manual. On Bypass nothing is asked, and Codex runs without its sandbox. Globe shows each permission request and offers **Stop**. Child processes don't inherit a parent CLI's identity or messaging channel.
 - **Human override:** **Stop**, **Deny**, and review before a commit, merge or push. A push first checks that the head the user reviewed is still the head.

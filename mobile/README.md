@@ -47,11 +47,41 @@ It also has a thread with tables, a quote, links, raw HTML and shortened tool ou
 
 ### Globe Connect
 
-The address of the relay is `RELAY_ADDRESS` in `src/platform.ts`. While it is empty, the app does not offer [Globe Connect](../docs/globe-connect.md). A development build can use another one, also over plain `http` on this computer:
+The address of the relay is `RELAY_ADDRESS` in `src/platform.ts`. While it is empty, the app does not offer [Globe Connect](../docs/globe-connect.md). A development build can use another one, also over plain `http` on this computer.
+
+`node scripts/practice-connect.ts` runs the real relay on this computer, with a stand-in for GitHub and two invented computers. Laptop can approve other devices. Box is a server. It needs `pnpm install` in `relay/` too, and keeps everything in a temporary folder.
 
 ```sh
-EXPO_PUBLIC_GLOBE_RELAY=http://localhost:8787 pnpm start
+# in mobile/, one terminal each
+node scripts/practice-connect.ts
+EXPO_PUBLIC_GLOBE_RELAY=http://localhost:8797 pnpm start
 ```
+
+It also starts `practice-host.ts` on port 8787, to pair with by the code `ABCD2345EFGH`. `PORT` moves it. An Android emulator needs `adb reverse` for 8797, 8798 and 8787.
+
+Call a command with `curl 127.0.0.1:8798/NAME`. Start with `first` or `empty`.
+
+| Name | What happens |
+| --- | --- |
+| `first` | Laptop starts the account and lets Box in. The phone is not on it |
+| `empty` | Nobody is on the account. The next to sign in is the first |
+| `sign-in` | Signs the phone in without the browser, after "Continue in the browser" |
+| `look` | Laptop opens the phone's request and prints the code. Again, and the code is new |
+| `approve`, `refuse` | Laptop answers the phone's request |
+| `expire` | The phone's sign-in is too old |
+| `hold` | The phone stays at "You are signed in". Call it before `sign-in` |
+| `ask-laptop`, `ask-box` | A computer signs in and asks to join. The phone can approve it |
+| `code` | The code that the asking computer shows |
+| `withdraw` | The computers stop asking |
+| `laptop-off`, `laptop-on`, `box-off`, `box-on` | Globe stops or starts there |
+| `laptop-old` | Globe on Laptop is too old for the app. Again, and it is good |
+| `laptop-same` | Laptop says that it is the computer on port 8787. Pair with that one too |
+| `remove` | Laptop removes the phone |
+| `unlisted` | The relay says that the phone is not on the list |
+| `fork` | Laptop signs two lists, which must never be |
+| `newer` | The relay needs a newer app |
+| `down` | No connection to the relay |
+| `up` | Ends `hold`, `unlisted`, `newer` and `down` |
 
 `relay/test/phone.test.ts` runs the app without its screens against the real relay.
 

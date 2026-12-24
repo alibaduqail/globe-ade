@@ -50,6 +50,10 @@ pub enum Broken {
     Differs,
     /// The other device's entries break a rule of the list.
     List(Problem),
+    /// This computer serves nobody now.
+    Off,
+    /// The connection ended.
+    Lost,
 }
 
 impl From<snow::Error> for Broken {
@@ -265,23 +269,14 @@ impl Claim {
         self.device(list).is_some()
     }
 
-    /// Takes the opener's first text into the list. `save` runs if that brought
-    /// something new, and has to succeed. Returns the opener and the text to send
-    /// back, which both hold for the list as it is now.
-    pub fn settle(
-        &self,
-        text: &str,
-        list: &mut List,
-        save: impl FnOnce(&List) -> Result<(), Broken>,
-    ) -> Result<(Device, String), Broken> {
+    /// Takes the opener's first text into the list, which may grow also when the
+    /// opener is refused. Returns the opener and the text to send back, which
+    /// both hold for the list as it is now.
+    pub fn settle(&self, text: &str, list: &mut List) -> Result<(Device, String), Broken> {
         let First::Entries(entries) = read_first(text)? else {
             return Err(Broken::Rules);
         };
-        let mut next = list.clone();
-        if next.merge(&entries).map_err(Broken::List)? > 0 {
-            save(&next)?;
-            *list = next;
-        }
+        list.merge(&entries).map_err(Broken::List)?;
         let device = self.device(list).ok_or(Broken::NotListed)?.clone();
         let missing = self.hello.latest.missing(list)?;
         Ok((device, first_text(&First::Entries(values(&missing)))))
@@ -380,8 +375,9 @@ impl Channel {
             TAKEN => {
                 let taken = rest.try_into().map_err(|_| Broken::Rules)?;
                 let taken = u32::from_be_bytes(taken) as usize;
-                // Nobody can take more than was sent.
-                if taken > WINDOW - self.room {
+                // Nobody can take more than was sent, or has a reason to say
+                // nothing.
+                if taken == 0 || taken > WINDOW - self.room {
                     return Err(Broken::Rules);
                 }
                 self.room += taken;

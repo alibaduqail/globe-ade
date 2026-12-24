@@ -41,6 +41,11 @@ impl Keys {
         &self.channel
     }
 
+    /// For the one file that keeps them.
+    pub(crate) fn secrets(&self) -> (&[u8; 32], &[u8; 32]) {
+        (self.sign.as_bytes(), &self.channel_secret)
+    }
+
     pub(crate) fn channel_secret(&self) -> &[u8; 32] {
         &self.channel_secret
     }

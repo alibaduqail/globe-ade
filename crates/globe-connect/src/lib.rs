@@ -17,11 +17,19 @@
 )]
 
 mod bytes;
-pub mod channel;
+mod channel;
+pub mod join;
 mod keys;
 pub mod list;
+mod members;
+mod net;
+pub mod relay;
+pub mod retry;
 
+pub use channel::Broken;
 pub use keys::Keys;
+pub use members::{Members, Stopped};
+pub use net::{Control, Refused, Sealed, accept, connect, open, sign_in};
 
 #[cfg(test)]
 mod testing;

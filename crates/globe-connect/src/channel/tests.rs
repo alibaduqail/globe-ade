@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 use super::*;
 use crate::{
     list::Change,
@@ -34,10 +36,6 @@ struct Opened {
     entries: String,
 }
 
-fn saved(_: &List) -> Result<(), Broken> {
-    Ok(())
-}
-
 fn pair() -> Pair {
     let list = household();
     let opened = open(&known("phone"), &known("computer"), &list, &list).expect("open");
@@ -46,7 +44,7 @@ fn pair() -> Pair {
     let first = pair.computer.text().expect("first text");
     let (device, back) = opened
         .claim
-        .settle(&first, &mut list.clone(), saved)
+        .settle(&first, &mut list.clone())
         .expect("listed");
     assert_eq!(device.name, "Test phone");
     say(&mut pair.computer, &mut pair.opener, &back);
@@ -244,7 +242,7 @@ fn settled(opener: &Known, theirs: &List, ours: &mut List) -> Result<(Device, St
     let pair = &mut opened.pair;
     say(&mut pair.opener, &mut pair.computer, &opened.entries);
     let text = pair.computer.text().expect("first text");
-    opened.claim.settle(&text, ours, saved)
+    opened.claim.settle(&text, ours)
 }
 
 #[test]
@@ -269,7 +267,7 @@ fn a_stranger_a_server_and_a_wrong_key_are_refused() {
     let mut opened = open(&mixed, &known("computer"), &before, &before).expect("open");
     opened.claim.hello.id = known("phone").keys.id().to_owned();
     assert_eq!(
-        opened.claim.settle(&opened.entries, &mut list, saved).err(),
+        opened.claim.settle(&opened.entries, &mut list).err(),
         not_listed
     );
     assert!(!opened.claim.is_listed(&list));
@@ -284,29 +282,10 @@ fn the_side_that_is_behind_gets_what_it_misses() {
 
     // The computer is behind. It learns of the tablet from the tablet.
     let mut computers = old.clone();
-    let mut kept = 0;
-    let mut opened = open(&tablet, &known("computer"), &new, &old).expect("open");
-    let pair = &mut opened.pair;
-    say(&mut pair.opener, &mut pair.computer, &opened.entries);
-    let text = pair.computer.text().expect("first text");
-    let save = |list: &List| {
-        kept = list.entries().len();
-        Ok(())
-    };
-    let (device, back) = opened
-        .claim
-        .settle(&text, &mut computers, save)
-        .expect("listed");
-    assert_eq!((device.name.as_str(), kept), ("Test tablet", 4));
+    let (device, back) = settled(&tablet, &new, &mut computers).expect("listed");
+    assert_eq!(device.name, "Test tablet");
+    assert_eq!(computers.entries().len(), 4);
     assert_eq!(back, r#"{"entries":[]}"#);
-
-    // If it can't save that, nobody comes in.
-    let mut unsaved = old.clone();
-    let failed = opened
-        .claim
-        .settle(&text, &mut unsaved, |_| Err(Broken::Rules));
-    assert_eq!(failed.err(), Some(Broken::Rules));
-    assert_eq!(unsaved.entries().len(), 3);
 
     // The opener is behind.
     let (_, back) = settled(&phone, &old, &mut new.clone()).expect("listed");
@@ -404,7 +383,7 @@ fn session(name: &str, opener: &str, theirs: &List, ours: &List) -> Value {
         messages: Vec::new(),
     };
     recording.seal("opener", LAST, first.as_bytes());
-    let settled = claim.settle(&first, &mut ours.clone(), saved);
+    let settled = claim.settle(&first, &mut ours.clone());
     let back = settled.as_ref().map_or_else(|_| refusal(), |s| s.1.clone());
     recording.seal("computer", LAST, back.as_bytes());
     if settled.is_ok() {

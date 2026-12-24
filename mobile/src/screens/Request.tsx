@@ -92,13 +92,14 @@ export function RequestCard({
         onScroll={(event) => overflows(event.nativeEvent.contentOffset.y)}
       >
         {/* Inside the scroll, so that large text leaves the buttons on screen. */}
+        {/* The heading is capped, so that large text leaves room for what gets allowed. */}
         <View>
-          <Text accessibilityRole="header" style={type.title}>
+          <Text accessibilityRole="header" maxFontSizeMultiplier={CHROME_SCALE} style={type.title}>
             {request.kind === 'permission'
               ? `Allow ${agent} to use ${visible(request.tool)}?`
               : `${agent} asks`}
           </Text>
-          <Text style={type.small}>
+          <Text maxFontSizeMultiplier={CHROME_SCALE} style={type.small}>
             {where}
             {count > 1 ? ` · 1 of ${count}` : ''}
           </Text>

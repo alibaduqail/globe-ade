@@ -1,0 +1,69 @@
+{
+  "about": "Written by mobile/test/connect-fixtures.ts. Every key here is made up.",
+  "rounds": [
+    {
+      "name": "a computer",
+      "device": {
+        "id": "qTAUs6ydR4pLm2LH5x-MP3W1AE8YBdBUoDT_Qqqm-LE",
+        "channel": "4Accimkr9ZwNh3qV5nVLRyMNEUGgjisGga-9oE23mxk",
+        "kind": "computer",
+        "name": "Test computer"
+      },
+      "approver": "3D0pTF8mwwJy_tjrRm8wO7zSJjbMtmfZgE2U4_zB-VY",
+      "first": "lIb_Lb-qJ555xMeomL4JJ-dcht0nQcDlzh9YilGLyu0",
+      "nonceN": "jHCzk7xOuspdhMfZRFHGyKcF72ZBKTaELWk83oYgZHk",
+      "nonceA": "mL_FC1Udm-LAC_VPMbo5sG023XDcPYOGaod4hiGbovs",
+      "commit": "kzYvK3AYrGrS5udcPty1nJRBfaBy1n9SiBDdzjJqfEI",
+      "code": "590089",
+      "shown": "590 089"
+    },
+    {
+      "name": "a server, approved by a computer",
+      "device": {
+        "id": "LBPypNTdX_tIh5QvBsxGJQBOtoRH2WQ-1SEoj2o7-U4",
+        "channel": "l5D8Ecnw-bsqYLEa_Qqko0Lbe2hcxFEnYBFsm8VIXho",
+        "kind": "server",
+        "name": "Test server"
+      },
+      "approver": "qTAUs6ydR4pLm2LH5x-MP3W1AE8YBdBUoDT_Qqqm-LE",
+      "first": "lIb_Lb-qJ555xMeomL4JJ-dcht0nQcDlzh9YilGLyu0",
+      "nonceN": "MfnLxrZPktiOJU6hMuQEkNuruPvFW2-_QeTXLtS6Bhk",
+      "nonceA": "GicFzG1L0pS1KxwdT8xzQFIgZN3c3FL3r6vGS58VaAo",
+      "commit": "hcluN2cOaYWUXo13P5MDYE34dA1HjFU6oks7ZVJcIRU",
+      "code": "189937",
+      "shown": "189 937"
+    },
+    {
+      "name": "a name with accents",
+      "device": {
+        "id": "5cdphCpMus9UlzJWnvIKXe9zKpB0M4orxLlQjs47CQg",
+        "channel": "ACbh7hMXNvhblHAglKJV2fgTxYcgGrNS1sjD_IYfKww",
+        "kind": "phone",
+        "name": "Téléphone de test 📱"
+      },
+      "approver": "3D0pTF8mwwJy_tjrRm8wO7zSJjbMtmfZgE2U4_zB-VY",
+      "first": "lIb_Lb-qJ555xMeomL4JJ-dcht0nQcDlzh9YilGLyu0",
+      "nonceN": "QblsZN89JHBaq_Z7NQO0io_1eMtQ3QsjviGR2jnISRI",
+      "nonceA": "NL_iM5wOuFCmILCXEAzPYq1YADRwitTdPGFefG5M2Uw",
+      "commit": "D_mdwLTw3zT67S_xmkixkEOCK9bRXjqXtFnQzNQ5xZ4",
+      "code": "742148",
+      "shown": "742 148"
+    },
+    {
+      "name": "a name of 256 bytes",
+      "device": {
+        "id": "Yp86u5I-_RH8knhqKTngx16h4uu9SXw8f7fE3c3wHh0",
+        "channel": "lqb6ut0xG35A96bdnNB-dEsyrB2TlaqqsdLyvJmhUBA",
+        "kind": "computer",
+        "name": "💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻💻"
+      },
+      "approver": "3D0pTF8mwwJy_tjrRm8wO7zSJjbMtmfZgE2U4_zB-VY",
+      "first": "lIb_Lb-qJ555xMeomL4JJ-dcht0nQcDlzh9YilGLyu0",
+      "nonceN": "TU_xHBJbwDHlAqvhYi3zlSpg0XlmoGUb4uOkpfahg4w",
+      "nonceA": "ODGr5U5fw2mfFn_6ziqw_Qb4R8XE1gOCbRThD_MgJTw",
+      "commit": "ShXSbHxSC4V43HHZ70hc8xmaf-ZUGZWPAsl4SSt-PWg",
+      "code": "742755",
+      "shown": "742 755"
+    }
+  ]
+}

@@ -249,6 +249,9 @@ impl<T: Line> Wire<T> {
                 }
             }
             queued.close();
+            // A closed queue keeps what is in it, and someone may be waiting at
+            // a mark there.
+            while queued.try_recv().is_ok() {}
             drop(buffer);
             let _ = out.shutdown(Shutdown::Both);
         });
@@ -286,5 +289,45 @@ impl<T: Line> Wire<T> {
 
     pub fn ended(&self) -> bool {
         self.lines.is_closed()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::{Down, Wire};
+    use std::{
+        os::unix::net::UnixStream,
+        sync::{Arc, mpsc},
+        thread,
+        time::Duration,
+    };
+
+    /// A window can quit while the engine waits for its writer to catch up.
+    #[test]
+    fn a_reader_that_leaves_ends_the_wait_for_the_writer() {
+        let (near, far) = UnixStream::pair().unwrap();
+        let (wire, _writer) = Wire::<Down>::new(&near, 8).unwrap();
+        let wire = Arc::new(wire);
+        // More than the socket holds, so the writer blocks on the first line.
+        for _ in 0..3 {
+            let run = "x".repeat(1 << 20);
+            wire.push(Down::Welcome { run });
+        }
+        while wire.lines.len() > 2 {
+            thread::yield_now();
+        }
+        let (waiting, (went_on, done)) = (wire.clone(), mpsc::channel());
+        thread::spawn(move || {
+            waiting.catch_up(0);
+            let _ = went_on.send(());
+        });
+        // Until the wait is queued behind the lines.
+        while wire.lines.len() < 3 {
+            thread::yield_now();
+        }
+        drop(far);
+        let ended = done.recv_timeout(Duration::from_secs(10));
+        assert_eq!(ended, Ok(()), "still waiting for a writer that is gone");
     }
 }

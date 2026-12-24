@@ -887,8 +887,10 @@ fn a_grant_ends_with_the_agents_process() {
         }),
         // These two end it with the next prompt, or after it.
         ("another model", |_, thread| {
-            let mut model = Model::default();
-            model.id = Some("haiku".into());
+            let model = Model {
+                id: Some("haiku".into()),
+                ..Model::default()
+            };
             thread.desk(Action::SetModel(model)).unwrap();
             // The agent that has it still runs.
             assert!(holds_a_grant(thread));

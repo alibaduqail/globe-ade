@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     list::Change,
-    testing::{Known, extend, folder, household, known},
+    testing::{Known, extend, fixture, folder, household, known},
 };
 use serde_json::json;
 use std::{collections::VecDeque, fs};
@@ -469,8 +469,9 @@ fn the_channel_still_makes_the_bytes_of_the_fixture() {
     if std::env::var_os("GLOBE_WRITE_FIXTURES").is_some() {
         fs::write(&path, &text).expect("write");
     }
+    // Not as text: a build with other crates may keep fields in another order.
     assert!(
-        fs::read_to_string(&path).is_ok_and(|saved| saved == text),
+        fixture::<Value>("channel.json") == file,
         "the channel no longer makes the bytes of channel.json"
     );
 }

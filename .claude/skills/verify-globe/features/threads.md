@@ -1,5 +1,7 @@
 # Agent threads
 
+Shift-Command-] and Shift-Command-[ (Ctrl+Shift on Linux) open the next and previous thread in sidebar order, through groups, skipping Settled and Archived, and wrap at the ends. The sidebar scrolls to show the row. The driver takes `key cmd-}` and `key cmd-{`, which is how a keyboard reports them. A draft's header shows the same name as its row, and Rename starts from it. Run `cargo test --locked -p globe --lib -- shell::tests::keyboard`.
+
 Open a project, choose **New thread** and check the project path. New Git threads use [separate worktrees](git.md). Sending a prompt uses the [selected provider and model](profiles.md). Use a temporary project for live checks.
 
 ## Sidebar list
@@ -30,11 +32,18 @@ A request shows the tool's input as text, never as JSON. A file inside the threa
 
 A closed tool row has the tool and one line of what it did: the command's first line, the file or the search. An open row shows the input as the request did. A call the user refused says **Declined**, also after a restart, and any other error says **Failed**.
 
+## Allow and Stop from the keyboard
+
+⌘↩ (Ctrl+Enter on Linux) does what **Allow once** or **Answer** does, and the button shows the key. ⌘. (Ctrl+. on Linux) does what **Stop** does and leaves the composer's text. Both act on the focused pane. Neither acts on the chat while the command bar, a menu, the list of spaces, the model picker or Settings is open, or while a terminal has the keyboard. The allow key also leaves a press in any other text field alone, such as one in a tool split beside the chat. Escape doesn't stop a reply.
+
+The allow key answers only a request that has been in view for half a second, so check that a press right after it appears, or right after another takes its place, does nothing. Holding the key answers one request. While a request says **More below**, each press scrolls less than a screen, and half a second after the end comes into view the next one allows. With nothing waiting, the key still sends or queues the composer's text.
+
 ## Offline checks
 
 - `cargo test -p globe-core readable` checks what a request and a tool row say, and that no field is left out.
 - `cargo test -p globe-core --test runtime` checks the process and its input and output with local scripts.
 - `cargo test -p globe --lib chat::` checks the composer, permission decisions, questions and Stop.
+- `cargo test -p globe --lib answer_keys` checks both keys against a scripted Claude Code, with the test clock in place of waiting.
 - `cargo test -p globe --lib live::` checks tool details, scrolling and streamed replies.
 - `cargo test -p globe --lib shell::` checks thread selection, drafts, renaming and archiving. `shell::tests::lifecycle` covers what adds a thread to the sidebar and what settles it.
 - `cargo test -p globe --lib history::` checks what a reopened project recovers.

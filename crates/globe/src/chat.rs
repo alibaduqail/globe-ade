@@ -17,8 +17,10 @@ use gpui_component::{
 };
 use std::time::{Duration, Instant};
 
+mod answer_keys;
 mod checkout;
 mod composer;
+mod keyboard;
 mod mentions;
 mod permissions;
 mod queue;
@@ -101,6 +103,7 @@ pub(crate) struct Chat {
     shown: Option<Shown>,
     draft_save: Option<Task<()>>,
     rename: Option<Entity<InputState>>,
+    keys: answer_keys::AnswerKeys,
 }
 
 impl Chat {
@@ -140,6 +143,7 @@ impl Chat {
             shown: None,
             draft_save: None,
             rename: None,
+            keys: Default::default(),
         }
     }
 
@@ -179,13 +183,18 @@ impl Chat {
                 .default_value(text)
         });
         draft.update(cx, |draft, cx| draft.set_selected_range(end..end, cx));
-        cx.subscribe_in(&draft, window, |this, _, event: &InputEvent, window, cx| {
-            if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
-                this.submit(window, cx);
-            } else if matches!(event, InputEvent::Change) {
-                this.draft_changed(cx);
-            }
-        })
+        cx.subscribe_in(
+            &draft,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter {
+                    shift: false,
+                    secondary,
+                } if !(*secondary && this.keys.press_taken) => this.submit(window, cx),
+                InputEvent::Change => this.draft_changed(cx),
+                _ => {}
+            },
+        )
         .detach();
         cx.observe_global::<Catalog>(|chat, cx| {
             crate::models::share(chat.thread.engine(), cx);
@@ -469,6 +478,9 @@ impl Chat {
         }
         let request = self.thread.request_id();
         if self.asked != request {
+            if self.asked.is_some() {
+                self.keys.request_left = Some(cx.background_executor().now());
+            }
             self.asked = request;
             self.choices.clear();
             let hint = self.placeholder();
@@ -508,8 +520,11 @@ impl Chat {
     }
 
     pub fn start_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let title = self.thread.read(|thread| thread.record().title.clone());
-        let input = cx.new(|cx| InputState::new(window, cx).default_value(title));
+        self.show_conversation();
+        let name = self
+            .thread
+            .read(|thread| thread.record().heading().into_owned());
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(name));
         cx.subscribe_in(&input, window, |this, _, event: &InputEvent, w, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 this.finish_rename(true, w, cx);
@@ -527,8 +542,14 @@ impl Chat {
             && commit
         {
             let name = input.read(cx).value();
-            let _ = self.thread.desk(Action::Rename(name.to_string()));
-            self.follow_quiet(cx);
+            // Saved unchanged, a draft keeps going by its first words.
+            let shown = self
+                .thread
+                .read(|thread| thread.record().heading().into_owned());
+            if name.trim() != shown.trim() {
+                let _ = self.thread.desk(Action::Rename(name.to_string()));
+                self.follow_quiet(cx);
+            }
         }
         self.focus(window, cx);
         cx.notify();

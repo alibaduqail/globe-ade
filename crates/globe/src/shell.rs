@@ -36,10 +36,21 @@ actions!(
         SettleThread,
         PreviousSpace,
         NextSpace,
+        NextThread,
+        PreviousThread,
+        PaneLeft,
+        PaneRight,
         EditSpace,
+        AllowRequest,
+        StopReply,
         Quit
     ]
 );
+
+/// The keys that allow a request, as its button shows them.
+pub(crate) fn allow_keys(cx: &App) -> String {
+    shortcuts::label(&AllowRequest, cx)
+}
 
 pub(crate) fn register_menu(cx: &mut App) {
     shortcuts::bind(cx);
@@ -47,6 +58,8 @@ pub(crate) fn register_menu(cx: &mut App) {
     cx.set_menus([Menu::new("globe").items([
         MenuItem::action("Command bar…", OpenCommands),
         MenuItem::action("New thread", NewThread),
+        MenuItem::action("Next thread", NextThread),
+        MenuItem::action("Previous thread", PreviousThread),
         MenuItem::action("Settle or reopen thread", SettleThread),
         MenuItem::action("Toggle terminal", ToggleTerminal),
         MenuItem::action("Import projects…", ImportProjects),
@@ -83,7 +96,10 @@ struct Space {
     threads: Vec<Entity<Chat>>,
     pane_scroll: ScrollHandle,
     column: Entity<Pane>,
+    list_scroll: ScrollHandle,
     selected: usize,
+    /// The sidebar has yet to scroll to the thread the keyboard moved to.
+    reveal: bool,
     restore_latest: bool,
     show_settled: bool,
     show_archived: bool,
@@ -153,6 +169,8 @@ pub struct Shell {
     subscriptions: Entity<Subscriptions>,
     phone: Entity<PhoneAccess>,
     swipe: Swipe,
+    /// The allow key has been pressed and not yet let go.
+    allow_down: bool,
     slide: Option<Slide>,
     error: Option<&'static str>,
     unread: unread::Unread,
@@ -213,6 +231,7 @@ impl Shell {
             focus: cx.focus_handle(),
             subscriptions: cx.new(Subscriptions::new),
             swipe: Swipe::default(),
+            allow_down: false,
             slide: None,
             error: None,
             unread: unread::Unread::new(damage),
@@ -338,7 +357,9 @@ impl Shell {
             threads: vec![chat],
             pane_scroll: ScrollHandle::new(),
             column: Self::pane(Self::space_column, cx),
+            list_scroll: ScrollHandle::new(),
             selected: 0,
+            reveal: false,
             restore_latest: true,
             show_settled: false,
             show_archived: false,
@@ -919,6 +940,11 @@ impl Render for Shell {
                         (welcome::Step::Accounts, "enter") => {
                             this.welcome_step(welcome::Step::Projects, w, cx)
                         }
+                        (welcome::Step::Projects, "enter")
+                            if this.picker.as_ref().is_none_or(|p| p.selected().is_empty()) =>
+                        {
+                            this.choose_folder(w, cx)
+                        }
                         (welcome::Step::Projects, "escape") => {
                             this.welcome_step(welcome::Step::Accounts, w, cx)
                         }
@@ -995,6 +1021,8 @@ impl Render for Shell {
                         cx.stop_propagation();
                     }
                 }));
+            root = Self::keyboard(root, cx);
+            root = Self::answer_keys(root, cx);
         }
         let listener = cx.listener(Self::on_swipe);
         root = root.child(
@@ -1046,10 +1074,12 @@ impl Render for Shell {
     }
 }
 
+mod answer_keys;
 mod commands;
 mod dial;
 mod finder;
 mod imports;
+mod keyboard;
 mod pane;
 mod peek;
 mod phone;

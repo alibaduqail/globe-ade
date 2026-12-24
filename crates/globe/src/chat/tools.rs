@@ -24,7 +24,7 @@ pub(super) enum Opening {
 
 #[derive(Default)]
 pub(super) struct Tools {
-    active: Option<Tool>,
+    pub active: Option<Tool>,
     pub docked: bool,
     github: Option<Entity<crate::github::GitHub>>,
     files: Option<Entity<crate::explorer::Explorer>>,
@@ -33,6 +33,13 @@ pub(super) struct Tools {
 }
 
 impl Tools {
+    pub(super) fn terminal_focused(&self, window: &Window, cx: &App) -> bool {
+        let terminal = self.terminal.as_ref();
+        self.active == Some(Tool::Terminal)
+            && terminal
+                .is_some_and(|pane| pane.read(cx).focus_handle(cx).contains_focused(window, cx))
+    }
+
     /// Whether closing the tools could stop a process or lose an edit.
     pub fn in_use(&self) -> bool {
         self.terminal.is_some() || self.run.is_some()
@@ -169,7 +176,7 @@ impl Chat {
         });
     }
 
-    fn hide_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn hide_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.tools.active = None;
         self.tools.docked = false;
         self.focus(window, cx);

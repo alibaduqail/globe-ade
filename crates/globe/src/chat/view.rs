@@ -45,6 +45,7 @@ impl Chat {
             return bar
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
                     if event.keystroke.key == "escape" {
+                        cx.stop_propagation();
                         this.finish_rename(false, w, cx);
                     }
                 }))
@@ -69,7 +70,7 @@ impl Chat {
             let record = thread.record();
             let folder = record.project.file_name().unwrap_or_default();
             let project = folder.to_string_lossy().to_string();
-            (project, record.title.clone(), record.pinned)
+            (project, record.heading().into_owned(), record.pinned)
         });
         bar.on_mouse_down(MouseButton::Left, |e, w, _| {
             if e.click_count == 2 {
@@ -234,6 +235,7 @@ impl Chat {
 
 impl Render for Chat {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.forget_card();
         self.draft(window, cx);
         match &self.page {
             Page::Review(view) => return div().size_full().child(view.clone()),
@@ -368,7 +370,7 @@ impl Chat {
             );
         } else {
             if let Some(request) = self.request_panel(window, cx) {
-                body = body.child(request);
+                body = body.child(self.watch_card(request, window, cx));
             }
             if self.thread.settled() && !self.thread.busy() {
                 body = body.child(

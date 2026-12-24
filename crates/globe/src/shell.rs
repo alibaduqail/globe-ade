@@ -230,6 +230,10 @@ impl Shell {
         })
         .detach();
         Self::follow_return(window, cx);
+        if let Some(preferences) = &this.preferences {
+            let folder = startup::scratch_folder(preferences);
+            cx.set_global(crate::chat::scratch::Scratch(folder));
+        }
         let paths: Vec<_> = std::env::args_os()
             .skip(1)
             .map(PathBuf::from)

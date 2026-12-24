@@ -1,5 +1,5 @@
-//! What someone sees who has no CLI yet.
-use super::Shell;
+//! What someone sees who skipped the welcome, or has no CLI yet.
+use super::{Shell, click};
 use crate::{
     accounts::{Provider, Status},
     shell::{Startup, welcome::Step},
@@ -42,6 +42,30 @@ fn open<'a>(
     cx.simulate_resize(size(px(1320.), px(840.)));
     cx.run_until_parked();
     (shell, cx)
+}
+
+#[gpui::test]
+fn an_empty_thread_in_the_scratch_folder_offers_a_project(cx: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (_, cx) = open(cx, data.path(), "Workspace");
+
+    click(cx, "scratch-open");
+    assert!(cx.did_prompt_for_paths());
+    let project = data.path().join("Atlas");
+    std::fs::create_dir(&project).unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![project]));
+    cx.run_until_parked();
+    // The project opens as its own space, which is not a scratch folder.
+    assert!(cx.debug_bounds("composer").is_some());
+    assert!(cx.debug_bounds("scratch-open").is_none());
+}
+
+#[gpui::test]
+fn a_real_project_has_no_scratch_button(cx: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (_, cx) = open(cx, data.path(), "Atlas");
+    assert!(cx.debug_bounds("composer").is_some());
+    assert!(cx.debug_bounds("scratch-open").is_none());
 }
 
 /// The user leaves for Terminal or a browser and comes back.

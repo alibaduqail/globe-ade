@@ -6,10 +6,11 @@ use crate::{
     models::{Catalog, Model},
 };
 use globe_core::runtime::{Permissions, Settings};
+use serde::{Deserialize, Serialize};
 
 /// The fields stay private to this file: [`Submission::confirm`] is the only way
 /// to get the prompt out for sending.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Submission {
     /// The change id of a remote client's prompt, until it is on record.
     pub id: Option<(String, Delivered)>,

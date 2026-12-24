@@ -58,6 +58,46 @@ pub enum Action {
     FailFolder(String),
 }
 
+impl Action {
+    /// Whether the caller learns nothing from it. Such an action only changes
+    /// the thread, so a window linked to an engine does not wait for it.
+    pub(crate) fn quiet(&self) -> bool {
+        matches!(
+            self,
+            Self::Hold(_)
+                | Self::Remember
+                | Self::KeepDraft(_)
+                | Self::Save
+                | Self::SaveIfDirty
+                | Self::SetModel(_)
+                | Self::SetEffort(_)
+                | Self::ClearError
+                | Self::Report(_)
+                | Self::FailFolder(_)
+        )
+    }
+
+    /// Whether the user did this. The window does the rest by itself, so a lost
+    /// link has nothing to say about them.
+    pub(crate) fn by_hand(&self) -> bool {
+        !matches!(
+            self,
+            Self::LookForRepository
+                | Self::MarkRead
+                | Self::Hold(_)
+                | Self::SetDefault(_)
+                | Self::Remember
+                | Self::KeepDraft(_)
+                | Self::Save
+                | Self::SaveIfDirty
+                | Self::SettleIfIdle { .. }
+                | Self::ClearError
+                | Self::Report(_)
+                | Self::FailFolder(_)
+        )
+    }
+}
+
 /// What an action did, when it did not refuse.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Done {

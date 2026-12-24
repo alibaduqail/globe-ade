@@ -4,7 +4,6 @@ use crate::{
     history::{History, Record},
 };
 use globe_core::session::{Ask, ItemContent};
-use globe_engine::thread::Thread;
 use gpui::{AppContext, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
 use gpui_component::Root;
 use std::{
@@ -228,7 +227,7 @@ impl Chat {
 
     /// Blocks until the archive has finished every job queued before this one.
     pub(crate) fn drain(&self) {
-        self.thread.read(Thread::drain_saves);
+        self.thread.drain_saves();
     }
 
     pub(crate) fn receive_partial_reply(

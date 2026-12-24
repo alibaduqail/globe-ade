@@ -1,0 +1,440 @@
+//! The window's end of a link. Its threads are copies: they read like any
+//! thread, every change goes to the engine as data, and comes back to them.
+
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use super::link::{self, Down, Hold, LinkError, Noted, Up, Update, Wire};
+use super::{By, Engine, Feed, Notice, ThreadHandle, lock};
+use crate::{
+    archive::Worker,
+    history::Record,
+    thread::{Acted, Action, Done, Refusal, Thread},
+};
+use std::{
+    collections::HashMap,
+    io::BufReader,
+    os::unix::net::UnixStream,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+
+/// The longest the window's thread waits for an answer. Then the link counts as
+/// lost.
+const WAIT: Duration = Duration::from_secs(2);
+/// The lines the engine may fall behind by. A launch holds every saved thread
+/// at once.
+const BACKLOG: usize = 1 << 16;
+/// The longest one write may wait.
+const STUCK: Duration = Duration::from_secs(5);
+const LOST: &str = "Globe lost its connection to its engine. Nothing was changed.";
+
+/// What only a window's engine has.
+#[derive(Default)]
+pub(super) struct Linked {
+    /// Gone while there is no link.
+    conn: Mutex<Option<Arc<Conn>>>,
+    asks: AtomicU64,
+}
+
+struct Conn {
+    wire: Wire<Up>,
+    writer: Mutex<Option<JoinHandle<()>>>,
+    run: String,
+    waiting: Mutex<HashMap<u64, mpsc::SyncSender<Option<Acted>>>>,
+}
+
+/// What a copy knows about its link.
+#[derive(Default)]
+pub(super) struct Mirror {
+    /// The notices this link has brought.
+    got: u64,
+    /// The engine run whose events the copy holds.
+    run: Option<String>,
+    /// The unsent text this window typed.
+    draft: Option<String>,
+}
+
+impl Linked {
+    /// Sends a line that the engine answers, and waits for the answer. Nothing
+    /// when none comes.
+    fn ask(&self, conn: &Conn, line: impl FnOnce(u64) -> Up) -> Option<Option<Acted>> {
+        let ask = self.asks.fetch_add(1, Ordering::Relaxed);
+        let (answer, answered) = mpsc::sync_channel(1);
+        lock(&conn.waiting).insert(ask, answer);
+        // Losing the link ends the wire first, then forgets who waits.
+        if conn.wire.ended() {
+            return None;
+        }
+        conn.wire.push(line(ask));
+        answered.recv_timeout(WAIT).ok()
+    }
+}
+
+impl Engine {
+    /// A window's engine. Each of its threads is a copy of one that an engine
+    /// in another process owns. [`Engine::connect`] links the two. `worker` is
+    /// for reading saved threads: the copies save nothing.
+    pub fn linked(worker: Option<Worker>) -> Self {
+        let archive = worker.as_ref().map(|worker| worker.archive.clone());
+        Self::start(worker, archive, Some(Linked::default()))
+    }
+
+    /// Links to the engine at the other end of `stream`, or links again after
+    /// the link was lost. The copies stay, and catch up. `build` must be the
+    /// engine's. Blocks for the greeting, at most two seconds.
+    ///
+    /// [`Feed::Lost`] says when this link is gone. Until the next one, the
+    /// copies refuse changes.
+    pub fn connect(&self, stream: UnixStream, build: &str) -> Result<(), LinkError> {
+        let Some(linked) = &self.0.linked else {
+            return Err(LinkError::Broken("this engine owns its threads".into()));
+        };
+        self.unlink();
+        stream.set_read_timeout(Some(WAIT))?;
+        stream.set_write_timeout(Some(STUCK))?;
+        let build = build.into();
+        link::write(&mut &stream, &Up::Hello { build })?;
+        let mut input = BufReader::new(stream.try_clone()?);
+        let run = match link::read::<Down>(&mut input)? {
+            Some(Down::Welcome { run }) => run,
+            Some(Down::Refused(why)) => return Err(why),
+            _ => return Err(LinkError::Broken("no greeting".into())),
+        };
+        stream.set_read_timeout(None)?;
+        let (wire, writer) = Wire::new(&stream, BACKLOG)?;
+        let conn = Arc::new(Conn {
+            wire,
+            writer: Mutex::new(Some(writer)),
+            run,
+            waiting: Mutex::default(),
+        });
+        *lock(&linked.conn) = Some(conn.clone());
+        let (engine, follower) = (self.clone(), conn.clone());
+        thread::spawn(move || engine.follow(&follower, input));
+
+        conn.wire.push(Up::Models(self.models()));
+        let (spaces, loaded) = {
+            let lists = lock(&self.0.lists);
+            (lists.spaces.clone(), lists.loaded.clone())
+        };
+        conn.wire.push(Up::Spaces(spaces));
+        for slot in self.slots() {
+            self.handle(slot).hold_copy();
+        }
+        for project in loaded {
+            conn.wire.push(Up::Loaded(project));
+        }
+        Ok(())
+    }
+
+    fn conn(&self) -> Option<Arc<Conn>> {
+        lock(&self.0.linked.as_ref()?.conn).clone()
+    }
+
+    pub(super) fn tell_engine(&self, line: impl FnOnce() -> Up) {
+        if let Some(conn) = self.conn() {
+            conn.wire.push(line());
+        }
+    }
+
+    /// Ends the link on purpose, once what is queued has gone.
+    pub(super) fn unlink(&self) {
+        let Some(linked) = &self.0.linked else {
+            return;
+        };
+        let conn = lock(&linked.conn).take();
+        if let Some(conn) = conn {
+            conn.wire.close();
+            if let Some(writer) = lock(&conn.writer).take() {
+                let _ = writer.join();
+            }
+            conn.wire.end();
+            lock(&conn.waiting).clear();
+        }
+    }
+
+    /// The link is gone. The copies stay as they are.
+    fn lose(&self, conn: &Arc<Conn>) {
+        let Some(linked) = &self.0.linked else {
+            return;
+        };
+        let current = lock(&linked.conn).take_if(|held| Arc::ptr_eq(held, conn));
+        conn.wire.end();
+        lock(&conn.waiting).clear();
+        if current.is_some() {
+            self.tell_desk(Feed::Lost);
+        }
+    }
+
+    /// Reads what the engine says until the link ends.
+    fn follow(&self, conn: &Arc<Conn>, mut input: BufReader<UnixStream>) {
+        while let Ok(Some(line)) = link::read::<Down>(&mut input) {
+            match line {
+                Down::Thread(update) => self.apply(conn, *update),
+                Down::Acted { ask, acted } => {
+                    if let Some(waiting) = lock(&conn.waiting).remove(&ask) {
+                        let _ = waiting.try_send(acted);
+                    }
+                }
+                Down::Created(record) => self.created(*record),
+                Down::Welcome { .. } | Down::Refused(_) => break,
+            }
+        }
+        self.lose(conn);
+    }
+
+    /// Brings a copy up to date.
+    fn apply(&self, conn: &Conn, update: Update) {
+        let Some(handle) = self.thread(&update.thread) else {
+            return;
+        };
+        let mut opened = false;
+        handle.act(By::Engine, |inner| {
+            if update.whole.is_some() || !update.events.is_empty() {
+                inner.mirror.run = Some(conn.run.clone());
+            }
+            if let Some(record) = update.whole {
+                inner.thread.mirror_whole(*record);
+            }
+            if let Some(head) = update.head {
+                inner.thread.mirror_head(*head);
+            }
+            for event in update.events {
+                inner.thread.mirror_event(event);
+            }
+            if let Some(requests) = update.requests {
+                inner.thread.mirror_requests(requests);
+            }
+            if let Some(live) = update.live {
+                inner.thread.set_live(*live);
+            }
+            inner.news.changed |= update.changed;
+            inner.news.heard.merge(update.heard);
+            for noted in update.notices {
+                inner.mirror.got = inner.mirror.got.saturating_add(1);
+                let notice = match noted {
+                    Noted::Taken { queued } => Notice::Taken { queued },
+                    Noted::Sent(text) => Notice::Sent(text),
+                    Noted::Declined(text) => Notice::Declined(text),
+                    Noted::Moved => Notice::Moved,
+                    Noted::Ready => {
+                        opened = true;
+                        continue;
+                    }
+                };
+                inner.news.notices.push(notice);
+            }
+        });
+        if opened {
+            handle.check_opened();
+        }
+    }
+
+    /// Takes in a thread that another client started.
+    fn created(&self, record: Record) {
+        if self.thread(&record.id).is_some() {
+            return;
+        }
+        let model = {
+            let lists = lock(&self.0.lists);
+            let space = lists.spaces.iter().find(|s| s.root == record.project);
+            space.map(|space| space.model.clone()).unwrap_or_default()
+        };
+        let handle = self.adopt(record, model);
+        self.tell_desk(Feed::Created(handle));
+    }
+}
+
+impl ThreadHandle {
+    /// Tells the engine that the window has this copy, and how far it goes.
+    pub(super) fn hold_copy(&self) {
+        let Some(conn) = self.engine.conn() else {
+            return;
+        };
+        let mut inner = self.lock();
+        inner.mirror.got = 0;
+        let other_run = inner.mirror.run.as_ref().is_some_and(|r| *r != conn.run);
+        let record = inner.thread.record();
+        let session = &record.session;
+        let hold = Hold {
+            id: record.id.clone(),
+            project: record.project.clone(),
+            default_model: inner.thread.default_model().clone(),
+            have: (!other_run).then(|| (session.event_count(), session.process())),
+            record: record.saved.is_none().then(|| record.clone()),
+            draft: inner.mirror.draft.clone(),
+        };
+        conn.wire.push(Up::Hold(Box::new(hold)));
+    }
+
+    /// Changes a copy's thread. Nothing comes back when `if_heard` and there
+    /// are notices to take first.
+    ///
+    /// An action whose result the caller reads waits for the engine, and what
+    /// it changed is in the copy before this returns. A [quiet](Action::quiet)
+    /// one changes the copy at once, goes to the engine and does not wait.
+    pub(super) fn ask_engine(&self, action: Action, if_heard: bool) -> Option<Acted> {
+        let heard = if if_heard {
+            let inner = self.lock();
+            if !inner.news.notices.is_empty() {
+                return None;
+            }
+            Some(inner.mirror.got)
+        } else {
+            None
+        };
+        let (Some(linked), Some(conn)) = (&self.engine.0.linked, self.engine.conn()) else {
+            return Some(self.refuse(&action));
+        };
+        let thread = self.id().to_owned();
+        if action.quiet() {
+            let acted = self.act(By::Desk, |inner| {
+                if let Action::KeepDraft(text) = &action {
+                    inner.mirror.draft = Some(text.clone());
+                }
+                inner.thread.perform(&self.engine.catalog(), action.clone())
+            });
+            conn.wire.push(Up::Do {
+                thread,
+                ask: None,
+                heard: None,
+                action,
+            });
+            return Some(acted);
+        }
+        let answer = linked.ask(&conn, |ask| Up::Do {
+            thread,
+            ask: Some(ask),
+            heard,
+            action: action.clone(),
+        });
+        answer.unwrap_or_else(|| {
+            self.engine.lose(&conn);
+            Some(self.refuse(&action))
+        })
+    }
+
+    /// What happens to an action while there is no engine.
+    fn refuse(&self, action: &Action) -> Acted {
+        // What was typed is kept, and goes with the next link.
+        if let Action::KeepDraft(text) = action {
+            self.act(By::Desk, |inner| {
+                inner.mirror.draft = Some(text.clone());
+                inner.thread.keep_draft(text);
+            });
+            return Ok(Done::Yes);
+        }
+        if action.by_hand() {
+            self.act(By::Desk, |inner| {
+                inner.thread.report(LOST.into());
+                inner.news.changed = true;
+            });
+        }
+        Err(Refusal::Failed(LOST.into()))
+    }
+
+    /// Takes the copy off every list, and has the engine close the thread.
+    pub(super) fn close_copy(&self) {
+        self.lock().closed = true;
+        lock(&self.engine.0.lists).threads.remove(&self.slot.id);
+        if let (Some(linked), Some(conn)) = (&self.engine.0.linked, self.engine.conn()) {
+            let thread = self.slot.id.clone();
+            let closed = linked.ask(&conn, |ask| Up::Close { thread, ask });
+            if closed.is_none() {
+                self.engine.lose(&conn);
+            }
+        }
+        self.engine.list(&self.slot.id, None, false);
+    }
+
+    /// The engine checked this folder, so that the window can open something in
+    /// it. Proof of a check can't cross the link, so the window checks it too.
+    fn check_opened(&self) {
+        let Some(workspace) = self.read(Thread::workspace) else {
+            return;
+        };
+        let checked = workspace.check();
+        self.act(By::Engine, |inner| match checked {
+            Ok(cwd) => inner.news.notices.push(Notice::Ready(cwd)),
+            Err(error) => {
+                let why = format!("Couldn’t verify the worktree. {error}");
+                inner.thread.report(why);
+                inner.news.changed = true;
+            }
+        });
+    }
+}
+
+/// A window and its engine in this process, so that the desktop's tests can run
+/// over a link.
+#[cfg(feature = "test-support")]
+pub(super) mod test_pair {
+    use super::{Engine, Linked, Up, Worker, lock};
+    use crate::archive::Archive;
+    use std::{
+        os::unix::net::UnixStream,
+        thread::{self, JoinHandle},
+    };
+
+    /// The engine a test's window is linked to.
+    pub struct Peer {
+        engine: Engine,
+        serving: Option<JoinHandle<()>>,
+    }
+
+    pub fn wanted() -> bool {
+        std::env::var_os("GLOBE_TEST_LINKED").is_some()
+    }
+
+    #[allow(clippy::expect_used)]
+    pub fn open(worker: Option<Worker>, archive: Option<Archive>) -> Engine {
+        let engine = Engine::start(worker, archive.clone(), None);
+        let window = Engine::start(None, archive, Some(Linked::default()));
+        let (near, far) = UnixStream::pair().expect("a pair of sockets");
+        let serving = engine.clone();
+        let serving = thread::spawn(move || {
+            let _ = serving.serve(far, "test");
+        });
+        window.connect(near, "test").expect("a link");
+        *lock(&window.0.peer) = Some(Peer {
+            engine,
+            serving: Some(serving),
+        });
+        window
+    }
+
+    impl Engine {
+        pub(in crate::engine) fn peer(&self) -> Option<Engine> {
+            lock(&self.0.peer).as_ref().map(|peer| peer.engine.clone())
+        }
+
+        /// Waits until the engine has done everything asked before, and the
+        /// copies have it.
+        pub(in crate::engine) fn sync(&self) {
+            if let (Some(linked), Some(conn)) = (&self.0.linked, self.conn()) {
+                let _ = linked.ask(&conn, |ask| Up::Ping { ask });
+            }
+        }
+
+        /// Quits the engine at the other end of a test's link.
+        pub(in crate::engine) fn stop_peer(&self) {
+            let peer = lock(&self.0.peer).take();
+            if let Some(mut peer) = peer {
+                if let Some(serving) = peer.serving.take() {
+                    let _ = serving.join();
+                }
+                peer.engine.shutdown();
+            }
+        }
+    }
+}

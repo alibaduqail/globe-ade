@@ -277,6 +277,10 @@ impl Shell {
                         }
                     }
                     Feed::Created(thread) => shell.show_created(&thread, window, cx),
+                    Feed::Lost => {
+                        shell.error = Some("Lost the connection to Globe’s engine");
+                        cx.notify();
+                    }
                 });
                 if heard.is_err() {
                     break;

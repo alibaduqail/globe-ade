@@ -3,9 +3,10 @@
 use super::{Effect, Refusal, Thread, submission::Submission};
 use crate::{history::Delivered, models::Catalog};
 use globe_core::session::{Command, Decision, Status};
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Queue {
     messages: VecDeque<Submission>,
     /// How many messages have left the front, which tells the first ones apart.
@@ -48,7 +49,7 @@ impl Queue {
 
     fn pop(&mut self) -> Option<Submission> {
         let next = self.messages.pop_front()?;
-        self.taken += 1;
+        self.taken = self.taken.saturating_add(1);
         Some(next)
     }
 }

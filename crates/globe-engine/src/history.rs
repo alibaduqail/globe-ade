@@ -35,7 +35,7 @@ fn summary(prompt: &str) -> String {
         .collect()
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Source {
     pub model: Model,
     pub session: Option<SessionId>,
@@ -44,7 +44,7 @@ pub struct Source {
 
 /// A change that a remote client asked for, kept so that asking again does not
 /// send it again. It is written before the prompt goes to the agent.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Delivery {
     pub id: String,
     /// The turn the prompt started. Without one, nobody knows whether it went.
@@ -63,7 +63,7 @@ pub enum Delivered {
     Thread,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Origin {
     #[serde(default)]
     pub t3: bool,
@@ -219,7 +219,61 @@ impl Record {
             && u128::from(now_ms.saturating_sub(self.updated_ms)) >= SETTLE_AFTER.as_millis()
     }
 
-    fn valid_id(&self) -> bool {
+    /// The record without its session, which a link sends apart.
+    pub(crate) fn head(&self) -> Self {
+        Self {
+            session: Session::new(),
+            ..self.clone()
+        }
+    }
+
+    /// Whether everything but the session is the same.
+    pub(crate) fn same_head(&self, other: &Self) -> bool {
+        // Every field is named, so that a new one can't be missed.
+        let Self {
+            origin,
+            id,
+            project,
+            worktree,
+            title,
+            archived,
+            pinned,
+            settled,
+            updated_ms,
+            draft,
+            session: _,
+            model,
+            effort,
+            permissions,
+            sources,
+            deliveries,
+            saved: _,
+        } = self;
+        *origin == other.origin
+            && *id == other.id
+            && *project == other.project
+            && *worktree == other.worktree
+            && *title == other.title
+            && *archived == other.archived
+            && *pinned == other.pinned
+            && *settled == other.settled
+            && *updated_ms == other.updated_ms
+            && *draft == other.draft
+            && *model == other.model
+            && *effort == other.effort
+            && *permissions == other.permissions
+            && *sources == other.sources
+            && *deliveries == other.deliveries
+    }
+
+    /// An agent that was running when this was written is gone.
+    pub(crate) fn end_lost_process(&mut self) {
+        if self.session.process() == Process::Running {
+            self.session.apply(Event::ProcessExited { code: None });
+        }
+    }
+
+    pub(crate) fn valid_id(&self) -> bool {
         Uuid::try_parse(&self.id).is_ok_and(|id| id.to_string() == self.id)
     }
 }
@@ -347,9 +401,7 @@ fn read_snapshot(path: &Path, project: &Path) -> io::Result<(SystemTime, Record)
             );
         }
     }
-    if record.session.process() == Process::Running {
-        record.session.apply(Event::ProcessExited { code: None });
-    }
+    record.end_lost_process();
     let saved = metadata.modified()?;
     record.saved = Some(saved);
     if record.updated_ms == 0 {

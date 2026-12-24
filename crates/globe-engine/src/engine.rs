@@ -8,9 +8,13 @@
 //! of remote changes. The model catalog is read under a thread's lock and written
 //! under none. A thread's lock is never taken under the lists.
 
+mod link;
 mod remote;
+mod serve;
 mod watch;
+mod window;
 
+pub use link::LinkError;
 pub use remote::{Accepted, Answer, Pending, Rejection, Settings, Verdict};
 pub use watch::{Cursor, ListChange, ListWatch, Push, Start, Status, ThreadWatch};
 
@@ -18,7 +22,7 @@ use crate::{
     archive::{Archive, Created, Worker},
     history::Record,
     models::{Catalog, Model},
-    thread::{Acted, Action, Effect, Queue, State, Summary, Thread},
+    thread::{Acted, Action, Done, Effect, Queue, State, Summary, Thread},
 };
 use async_channel::{Receiver, Sender};
 use globe_core::{
@@ -26,6 +30,7 @@ use globe_core::{
     runtime::Update,
     session::{BlockId, RequestId},
 };
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -41,7 +46,7 @@ const FRAME: Duration = Duration::from_millis(12);
 const BATCH: usize = 2048;
 
 /// A space, as the desktop shows it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Space {
     pub root: PathBuf,
     pub name: String,
@@ -79,6 +84,8 @@ pub enum Feed {
     Thread(String),
     /// Another client started this thread.
     Created(ThreadHandle),
+    /// The link to the engine is gone. See [`Engine::connect`].
+    Lost,
 }
 
 /// What the desktop has to do on screen about its own thread.
@@ -96,7 +103,7 @@ pub enum Notice {
 }
 
 /// How much the agent said since the desktop last asked.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum Heard {
     #[default]
     Nothing,
@@ -112,6 +119,15 @@ impl Heard {
             (Self::Text(before), Some(block)) if before == block => *self,
             _ => Self::More,
         };
+    }
+
+    /// Adds what a linked engine heard.
+    fn merge(&mut self, heard: Self) {
+        match heard {
+            Self::Nothing => {}
+            Self::Text(block) => self.add(Some(block)),
+            Self::More => self.add(None),
+        }
     }
 }
 
@@ -182,6 +198,12 @@ struct Shared {
     replies: Sender<(ThreadHandle, Reply)>,
     #[cfg(feature = "test-support")]
     gate: Mutex<Option<Receiver<()>>>,
+    /// The window this engine serves.
+    served: Mutex<Option<Arc<serve::Port>>>,
+    /// Present in a window's engine, whose threads are copies.
+    linked: Option<window::Linked>,
+    #[cfg(feature = "test-support")]
+    peer: Mutex<Option<window::test_pair::Peer>>,
 }
 
 /// Every thread and what they share. Cheap to clone and to send between threads.
@@ -201,6 +223,10 @@ struct Inner {
     /// told of it, so that its composer keeps the same words.
     theirs: Option<String>,
     watched: Option<watch::Watched>,
+    /// What the window this engine serves was told, if it holds this thread.
+    link: Option<Box<serve::Told>>,
+    /// Kept by a copy.
+    mirror: window::Mirror,
 }
 
 struct Slot {
@@ -228,16 +254,27 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Engine {
     pub fn new(worker: Option<Worker>) -> Self {
         let archive = worker.as_ref().map(|worker| worker.archive.clone());
-        Self::start(worker, archive)
+        #[cfg(feature = "test-support")]
+        if window::test_pair::wanted() {
+            return window::test_pair::open(worker, archive);
+        }
+        Self::start(worker, archive, None)
     }
 
     /// An engine over a worker that the test keeps.
     #[cfg(feature = "test-support")]
     pub fn with_archive(archive: Option<Archive>) -> Self {
-        Self::start(None, archive)
+        if window::test_pair::wanted() {
+            return window::test_pair::open(None, archive);
+        }
+        Self::start(None, archive, None)
     }
 
-    fn start(worker: Option<Worker>, archive: Option<Archive>) -> Self {
+    fn start(
+        worker: Option<Worker>,
+        archive: Option<Archive>,
+        linked: Option<window::Linked>,
+    ) -> Self {
         let (replies, waiting) = async_channel::unbounded::<(ThreadHandle, Reply)>();
         // It ends once the engine is gone, which closes the channel.
         thread::spawn(move || {
@@ -257,6 +294,10 @@ impl Engine {
             replies,
             #[cfg(feature = "test-support")]
             gate: Mutex::default(),
+            served: Mutex::default(),
+            linked,
+            #[cfg(feature = "test-support")]
+            peer: Mutex::default(),
         }))
     }
 
@@ -271,6 +312,7 @@ impl Engine {
 
     /// The model lists the desktop read.
     pub fn set_models(&self, catalog: Catalog) {
+        self.tell_engine(|| link::Up::Models(catalog.clone()));
         {
             let held = self.0.catalog.write();
             *held.unwrap_or_else(PoisonError::into_inner) = catalog;
@@ -292,6 +334,7 @@ impl Engine {
 
     /// The desktop's spaces, in its order.
     pub fn set_spaces(&self, spaces: Vec<Space>) {
+        self.tell_engine(|| link::Up::Spaces(spaces.clone()));
         let mut lists = lock(&self.0.lists);
         // One that comes back has its threads to load again.
         lists
@@ -313,6 +356,21 @@ impl Engine {
     /// Every saved thread of this project has been adopted.
     pub fn loaded(&self, project: &Path) {
         lock(&self.0.lists).loaded.insert(project.to_owned());
+        self.tell_engine(|| link::Up::Loaded(project.to_owned()));
+    }
+
+    /// Reads a project's saved threads and takes them in. A process with no
+    /// window to read them for it calls this for each space it knows.
+    pub fn load(&self, project: &Path, default_model: Model) -> Result<(), String> {
+        let Some(archive) = &self.0.archive else {
+            return Ok(());
+        };
+        let records = archive.load(project.to_owned()).recv_blocking();
+        for record in records.map_err(|_| "Globe storage stopped.".to_owned())?? {
+            self.adopt(record, default_model.clone());
+        }
+        self.loaded(project);
+        Ok(())
     }
 
     /// Takes a thread in. One that is here already stays as it is, so that a
@@ -326,6 +384,7 @@ impl Engine {
         drop(lists);
         let handle = self.handle(slot);
         handle.act(By::Desk, |_| ());
+        handle.hold_copy();
         handle
     }
 
@@ -334,7 +393,12 @@ impl Engine {
         let id = record.id.clone();
         let space = space_id(&record.project);
         let (wake, woken) = async_channel::bounded(1);
-        let thread = Thread::new(record, self.0.archive.clone(), default_model);
+        // The engine that owns a thread is the only writer of its file.
+        let archive = self.0.archive.as_ref().map(|archive| match self.0.linked {
+            Some(_) => archive.read_only(),
+            None => archive.clone(),
+        });
+        let thread = Thread::new(record, archive, default_model);
         #[cfg(feature = "test-support")]
         let thread = self.with_program(thread);
         let slot = Arc::new(Slot {
@@ -349,6 +413,8 @@ impl Engine {
                 closed: false,
                 theirs: None,
                 watched: None,
+                link: None,
+                mirror: window::Mirror::default(),
             }),
         });
         lists.threads.insert(id, slot.clone());
@@ -376,6 +442,9 @@ impl Engine {
     }
 
     fn tell_desk(&self, told: Feed) {
+        if let Feed::Created(handle) = &told {
+            self.offer(handle);
+        }
         if let Some(desk) = &lock(&self.0.lists).desk {
             let _ = desk.try_send(told);
         }
@@ -410,9 +479,16 @@ impl Engine {
         }
     }
 
-    /// Stops every agent, keeps all they said and waits for the last save.
+    /// Stops every agent, keeps all they said and waits for the last save. A
+    /// window's engine only ends its link: the agents go on.
     pub fn shutdown(&self) {
         lock(&self.0.lists).closed = true;
+        if self.0.linked.is_some() {
+            self.unlink();
+            #[cfg(feature = "test-support")]
+            self.stop_peer();
+            return;
+        }
         for slot in self.slots() {
             self.handle(slot).shutdown();
         }
@@ -430,6 +506,10 @@ impl Engine {
     /// in from now on.
     #[cfg(feature = "test-support")]
     pub fn use_program(&self, program: PathBuf) {
+        if let Some(peer) = self.peer() {
+            self.sync();
+            peer.use_program(program.clone());
+        }
         *lock(&self.0.program) = Some(program);
     }
 
@@ -445,6 +525,9 @@ impl Engine {
     /// returned sender is closed or dropped, so that a test can act meanwhile.
     #[cfg(feature = "test-support")]
     pub fn hold_steps(&self) -> Sender<()> {
+        if let Some(peer) = self.peer() {
+            return peer.hold_steps();
+        }
         let (sender, receiver) = async_channel::bounded(1);
         *lock(&self.0.gate) = Some(receiver);
         sender
@@ -499,6 +582,10 @@ impl ThreadHandle {
     /// What the person at the computer does. Screen work comes back through
     /// [`ThreadHandle::take_news`], and the engine carries out the rest.
     pub fn desk(&self, action: Action) -> Acted {
+        if self.engine.0.linked.is_some() {
+            // With no notices to wait for, an answer always comes.
+            return self.ask_engine(action, false).unwrap_or(Ok(Done::No));
+        }
         self.act(By::Desk, |inner| {
             inner.thread.perform(&self.engine.catalog(), action)
         })
@@ -507,6 +594,9 @@ impl ThreadHandle {
     /// [`ThreadHandle::desk`], unless the desktop has notices left to hear. Use
     /// it to send what is in the composer: the agent may have it already.
     pub fn desk_if_heard(&self, action: Action) -> Option<Acted> {
+        if self.engine.0.linked.is_some() {
+            return self.ask_engine(action, true);
+        }
         let mut inner = self.lock();
         if !inner.news.notices.is_empty() {
             return None;
@@ -520,7 +610,32 @@ impl ThreadHandle {
     /// [`Action`].
     #[cfg(feature = "test-support")]
     pub fn desk_with<T>(&self, change: impl FnOnce(&mut Thread) -> T) -> T {
-        self.act(By::Desk, |inner| change(&mut inner.thread))
+        if let Some(peer) = self.peer_thread() {
+            let result = peer.desk_with(change);
+            self.engine.sync();
+            return result;
+        }
+        self.act(By::Desk, |inner| {
+            if let Some(told) = &mut inner.link {
+                told.whole = true;
+            }
+            change(&mut inner.thread)
+        })
+    }
+
+    /// The thread a test's copy was made from.
+    #[cfg(feature = "test-support")]
+    fn peer_thread(&self) -> Option<ThreadHandle> {
+        let peer = self.engine.peer()?;
+        self.engine.sync();
+        peer.thread(self.id())
+    }
+
+    /// Blocks until the archive has finished every save asked for so far.
+    #[cfg(feature = "test-support")]
+    pub fn drain_saves(&self) {
+        self.engine.sync();
+        self.read(Thread::drain_saves);
     }
 
     fn act<T>(&self, by: By, change: impl FnOnce(&mut Inner) -> T) -> T {
@@ -537,7 +652,11 @@ impl ThreadHandle {
             let verdict = remote::verdict(&self.slot.id, result);
             self.engine.resolve(&change, verdict);
         }
+        let copy = self.engine.0.linked.is_some();
         for effect in inner.thread.take_effects() {
+            if copy && !matches!(effect, Effect::Changed) {
+                continue;
+            }
             let notice = match effect {
                 Effect::Changed => {
                     inner.news.changed = true;
@@ -586,6 +705,7 @@ impl ThreadHandle {
         // A queued prompt makes no other news.
         inner.news.changed |= by == By::Client;
         self.publish(inner);
+        self.tell_window(inner);
         if !inner.news.is_empty() {
             let _ = inner.wake.try_send(());
         }
@@ -667,6 +787,11 @@ impl ThreadHandle {
     /// Applies updates as the running agent's would be.
     #[cfg(feature = "test-support")]
     pub fn feed(&self, updates: impl IntoIterator<Item = Update>) {
+        if let Some(peer) = self.peer_thread() {
+            peer.feed(updates);
+            self.engine.sync();
+            return;
+        }
         self.act(By::Engine, |inner| {
             let streamed = inner.thread.receive(&self.engine.catalog(), updates);
             inner.news.heard.add(streamed);
@@ -692,8 +817,11 @@ impl ThreadHandle {
         self.lock().woken.clone()
     }
 
-    /// Stops the agent and keeps everything it said.
+    /// Stops the agent and keeps everything it said. A copy has neither.
     pub fn shutdown(&self) {
+        if self.engine.0.linked.is_some() {
+            return;
+        }
         let (runtime, pump) = {
             let mut inner = self.lock();
             inner.closed = true;
@@ -713,6 +841,9 @@ impl ThreadHandle {
 
     /// Shuts the thread down and takes it off every list.
     pub fn close(&self) {
+        if self.engine.0.linked.is_some() {
+            return self.close_copy();
+        }
         self.shutdown();
         lock(&self.engine.0.lists).threads.remove(&self.slot.id);
         self.engine.list(&self.slot.id, None, false);
@@ -721,6 +852,9 @@ impl ThreadHandle {
     /// Runs this program in place of the installed CLI.
     #[cfg(feature = "test-support")]
     pub fn use_program(&self, program: PathBuf) {
+        if let Some(peer) = self.peer_thread() {
+            peer.use_program(program.clone());
+        }
         self.lock().thread.use_program(program);
     }
 }

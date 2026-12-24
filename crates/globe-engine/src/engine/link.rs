@@ -1,0 +1,290 @@
+//! The link between a window and the engine that owns its threads: one JSON
+//! value on each line of a Unix stream. Both ends come from the same build, so
+//! the lines need no compatibility rules. No line is ever logged: it can hold
+//! prompts and replies.
+
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use super::{Heard, Space};
+use crate::{
+    history::Record,
+    models::{Catalog, Model},
+    thread::{Acted, Action, Live},
+};
+use async_channel::Sender;
+use globe_core::session::{Event, Process, Request};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{
+    io::{self, BufRead, BufWriter, Write},
+    net::Shutdown,
+    os::unix::net::UnixStream,
+    path::PathBuf,
+    thread::{self, JoinHandle},
+};
+
+const KIB: usize = 1 << 10;
+const MIB: usize = 1 << 20;
+
+/// Why there is no link.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LinkError {
+    /// The engine comes from another build of Globe, named here.
+    Build { engine: String },
+    /// Another window holds the engine.
+    Taken,
+    /// The stream failed, or what came over it was not a line of the link.
+    Broken(String),
+}
+
+impl From<io::Error> for LinkError {
+    fn from(error: io::Error) -> Self {
+        Self::Broken(error.to_string())
+    }
+}
+
+/// What the window says.
+#[derive(Serialize, Deserialize)]
+pub(super) enum Up {
+    /// The first line, and only then.
+    Hello {
+        build: String,
+    },
+    Models(Catalog),
+    Spaces(Vec<Space>),
+    Hold(Box<Hold>),
+    /// Every saved thread of this project has been held.
+    Loaded(PathBuf),
+    /// An action on a thread. With `ask`, the window waits for the answer. With
+    /// `heard`, the number of notices it has had, the engine does nothing while
+    /// more are on their way.
+    Do {
+        thread: String,
+        ask: Option<u64>,
+        heard: Option<u64>,
+        action: Action,
+    },
+    Close {
+        thread: String,
+        ask: u64,
+    },
+    /// Answered once everything before it is done.
+    #[cfg(feature = "test-support")]
+    Ping {
+        ask: u64,
+    },
+}
+
+/// The window has a copy of this thread.
+#[derive(Serialize, Deserialize)]
+pub(super) struct Hold {
+    pub id: String,
+    pub project: PathBuf,
+    pub default_model: Model,
+    /// The event count and process state of the copy. Absent when its events
+    /// came from another run of the engine, which may have numbered others the
+    /// same.
+    pub have: Option<(u64, Process)>,
+    /// For a thread that the engine may not find on disk.
+    pub record: Option<Record>,
+    /// The unsent text this window typed.
+    pub draft: Option<String>,
+}
+
+/// What the engine says.
+#[derive(Serialize, Deserialize)]
+pub(super) enum Down {
+    Welcome {
+        run: String,
+    },
+    Refused(LinkError),
+    Thread(Box<Update>),
+    /// The answer to [`Up::Do`] or [`Up::Close`]. No `acted` means that the
+    /// window has notices to hear first.
+    Acted {
+        ask: u64,
+        acted: Option<Acted>,
+    },
+    /// A thread the window holds no copy of.
+    Created(Box<Record>),
+}
+
+/// What happened to one thread. The window applies the parts in this order.
+#[derive(Serialize, Deserialize)]
+pub(super) struct Update {
+    pub thread: String,
+    /// The record, in place of the copy's.
+    pub whole: Option<Box<Record>>,
+    /// Every field of the record but its session.
+    pub head: Option<Box<Record>>,
+    pub events: Vec<Event>,
+    /// The open requests, which a serialized record lacks.
+    pub requests: Option<Vec<Request>>,
+    pub live: Option<Box<Live>>,
+    pub changed: bool,
+    pub notices: Vec<Noted>,
+    pub heard: Heard,
+}
+
+/// A [`Notice`](super::Notice) on its way. A checked folder is proof of a
+/// check, so the window makes its own.
+#[derive(Serialize, Deserialize)]
+pub(super) enum Noted {
+    Taken { queued: bool },
+    Sent(String),
+    Declined(String),
+    Moved,
+    Ready,
+}
+
+/// One end's lines.
+pub(super) trait Line: Serialize + DeserializeOwned + Send + 'static {
+    /// The longest line of the kind that `tag` names.
+    fn limit(tag: &str) -> usize;
+}
+
+// A whole record can be long, so its lines have the most room.
+impl Line for Up {
+    fn limit(tag: &str) -> usize {
+        match tag {
+            "Hold" => 512 * MIB,
+            "Do" => 32 * MIB,
+            "Models" | "Spaces" => 8 * MIB,
+            "Loaded" | "Close" => 64 * KIB,
+            _ => 4 * KIB,
+        }
+    }
+}
+
+impl Line for Down {
+    fn limit(tag: &str) -> usize {
+        match tag {
+            "Thread" | "Created" => 512 * MIB,
+            "Acted" => 32 * MIB,
+            _ => 4 * KIB,
+        }
+    }
+}
+
+/// The variant a line starts with.
+fn tag(line: &[u8]) -> &str {
+    line.strip_prefix(b"{\"")
+        .and_then(|rest| rest.split(|byte| *byte == b'"').next())
+        .and_then(|tag| std::str::from_utf8(tag).ok())
+        .unwrap_or_default()
+}
+
+/// The next line, or nothing once the other end has closed. It reads no more of
+/// a line than its kind may hold.
+pub(super) fn read<T: Line>(input: &mut impl BufRead) -> Result<Option<T>, LinkError> {
+    let broken = |why: &str| LinkError::Broken(why.into());
+    let mut line = Vec::new();
+    loop {
+        let buffer = input.fill_buf()?;
+        if buffer.is_empty() {
+            return match line.is_empty() {
+                true => Ok(None),
+                false => Err(broken("a line was cut off")),
+            };
+        }
+        let end = buffer.iter().position(|byte| *byte == b'\n');
+        let take = end.map_or(buffer.len(), |end| end + 1);
+        line.extend_from_slice(buffer.get(..take).unwrap_or(buffer));
+        input.consume(take);
+        if line.len() > T::limit(tag(&line)) {
+            return Err(broken("a line was too long"));
+        }
+        if end.is_some() {
+            // The parser's words can quote the line, so they are left out.
+            return serde_json::from_slice(&line)
+                .map(Some)
+                .map_err(|_| broken("a line was damaged"));
+        }
+    }
+}
+
+pub(super) fn write<T: Line>(out: &mut impl Write, line: &T) -> io::Result<()> {
+    serde_json::to_writer(&mut *out, line)?;
+    out.write_all(b"\n")
+}
+
+enum Out<T> {
+    Line(T),
+    /// Dropped once every line before it has been written.
+    Mark {
+        _reached: Sender<()>,
+    },
+}
+
+/// One end's way to write to the other. A thread of its own does the writing,
+/// so that nobody waits for a reader.
+pub(super) struct Wire<T> {
+    lines: Sender<Out<T>>,
+    stream: UnixStream,
+}
+
+impl<T: Line> Wire<T> {
+    /// The lines the other end may fall behind by before the link ends.
+    pub fn new(stream: &UnixStream, backlog: usize) -> io::Result<(Self, JoinHandle<()>)> {
+        let (lines, queued) = async_channel::bounded::<Out<T>>(backlog);
+        let out = stream.try_clone()?;
+        let writer = thread::spawn(move || {
+            let mut buffer = BufWriter::new(&out);
+            while let Ok(next) = queued.recv_blocking() {
+                let written = match next {
+                    Out::Line(line) => {
+                        write(&mut buffer, &line).and_then(|()| match queued.is_empty() {
+                            true => buffer.flush(),
+                            false => Ok(()),
+                        })
+                    }
+                    Out::Mark { .. } => buffer.flush(),
+                };
+                if written.is_err() {
+                    break;
+                }
+            }
+            queued.close();
+            drop(buffer);
+            let _ = out.shutdown(Shutdown::Both);
+        });
+        let stream = stream.try_clone()?;
+        Ok((Self { lines, stream }, writer))
+    }
+
+    /// Never waits. A full queue ends the link.
+    pub fn push(&self, line: T) {
+        if self.lines.try_send(Out::Line(line)).is_err() {
+            self.end();
+        }
+    }
+
+    /// Waits for the writer, when more than `behind` lines are queued.
+    pub fn catch_up(&self, behind: usize) {
+        if self.lines.len() > behind {
+            let (_reached, wait) = async_channel::bounded::<()>(1);
+            if self.lines.send_blocking(Out::Mark { _reached }).is_ok() {
+                let _ = wait.recv_blocking();
+            }
+        }
+    }
+
+    /// Takes no more lines. The writer sends what is queued, then ends.
+    pub fn close(&self) {
+        self.lines.close();
+    }
+
+    /// Cuts the link now.
+    pub fn end(&self) {
+        self.lines.close();
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
+
+    pub fn ended(&self) -> bool {
+        self.lines.is_closed()
+    }
+}

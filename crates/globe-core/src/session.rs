@@ -54,12 +54,12 @@ impl BlockId {
     }
 
     pub(crate) fn next_number(self) -> u64 {
-        self.0 + 1
+        self.0.saturating_add(1)
     }
 }
 
 /// What the host sends to the agent.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Command {
     Prompt(String),
     Answer {
@@ -69,10 +69,11 @@ pub enum Command {
     Interrupt,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Decision {
     /// Run the tool with this input.
     Allow {
+        #[serde(deserialize_with = "deserialize_tool_input")]
         input: Value,
     },
     Deny {
@@ -81,7 +82,7 @@ pub enum Decision {
 }
 
 /// Everything that can happen to a session.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Event {
     Sent(Command),
     TurnStarted {
@@ -149,29 +150,31 @@ impl Event {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BlockKind {
     Text,
     Thinking,
     ToolCall { call: ToolCallId, name: String },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BlockContent {
     Text(String),
     Thinking(String),
     ToolCall {
         call: ToolCallId,
         name: String,
+        #[serde(deserialize_with = "deserialize_tool_input")]
         input: Value,
     },
 }
 
 /// What a request asks of the user.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Ask {
     Permission {
         tool: String,
+        #[serde(deserialize_with = "deserialize_tool_input")]
         input: Value,
         description: Option<String>,
     },
@@ -179,11 +182,12 @@ pub enum Ask {
     /// builds on.
     Question {
         questions: Vec<Question>,
+        #[serde(deserialize_with = "deserialize_tool_input")]
         input: Value,
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Question {
     pub text: String,
     pub header: Option<String>,
@@ -191,7 +195,7 @@ pub struct Question {
     pub multi_select: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Choice {
     pub label: String,
     pub description: Option<String>,
@@ -292,7 +296,7 @@ pub enum ToolInput {
     Complete(#[serde(deserialize_with = "deserialize_tool_input")] Value),
 }
 
-// The snapshot has more enclosing objects than a CLI reply. Parse the input
+// A snapshot or a link's line has more enclosing objects than a CLI reply. Parse the input
 // separately so it gets the same JSON depth limit without disabling the limit.
 fn deserialize_tool_input<'de, D: serde::Deserializer<'de>>(data: D) -> Result<Value, D::Error> {
     let raw = Box::<serde_json::value::RawValue>::deserialize(data)?;
@@ -306,7 +310,7 @@ pub struct ToolResult {
 }
 
 /// A request to the user that is still open.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
     pub id: RequestId,
     pub call: ToolCallId,
@@ -461,7 +465,7 @@ impl Session {
 
     pub fn apply(&mut self, event: Event) -> Seq {
         let seq = Seq(self.next_seq);
-        self.next_seq += 1;
+        self.next_seq = self.next_seq.saturating_add(1);
         match event.request_expiry() {
             RequestExpiry::One(id) => self.close_request(id),
             RequestExpiry::All => self.requests.clear(),
@@ -527,6 +531,13 @@ impl Session {
             Event::Unrecognized { .. } => self.diagnostics.unrecognized += 1,
         }
         seq
+    }
+
+    /// Gives a copy the open requests of the session it was made from. They
+    /// are not saved, so a serialized session arrives without them.
+    pub fn with_requests(mut self, requests: Vec<Request>) -> Self {
+        self.requests = requests;
+        self
     }
 
     /// Replay a saved exchange without reviving tool calls or permission requests.

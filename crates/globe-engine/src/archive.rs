@@ -26,6 +26,8 @@ pub struct Created {
 pub struct Archive {
     queue: Sender<Job>,
     worktrees: PathBuf,
+    /// For a copy of a thread, which must write nothing.
+    reads_only: bool,
 }
 
 pub struct Worker {
@@ -69,6 +71,7 @@ impl Worker {
             archive: Archive {
                 queue: tx,
                 worktrees,
+                reads_only: false,
             },
             handle: Some(handle),
         }
@@ -89,6 +92,15 @@ impl Drop for Worker {
 }
 
 impl Archive {
+    /// The same folders, for a holder that saves and creates nothing. The
+    /// engine is the only writer of saved threads.
+    pub(crate) fn read_only(&self) -> Self {
+        Self {
+            reads_only: true,
+            ..self.clone()
+        }
+    }
+
     pub fn worktree_root(&self, record: &Record) -> PathBuf {
         record
             .origin
@@ -104,6 +116,9 @@ impl Archive {
         base: Option<String>,
     ) -> Receiver<Result<Created, String>> {
         let (reply, rx) = async_channel::bounded(1);
+        if self.reads_only {
+            return rx;
+        }
         let _ = self.queue.try_send(Job::Create {
             record: Box::new(record.clone()),
             root: self.worktree_root(record),
@@ -122,7 +137,9 @@ impl Archive {
 
     pub fn save(&self, record: &Record) -> Receiver<Result<(), String>> {
         let (tx, rx) = async_channel::bounded(1);
-        let _ = self.queue.try_send(Job::Save(Box::new(record.clone()), tx));
+        if !self.reads_only {
+            let _ = self.queue.try_send(Job::Save(Box::new(record.clone()), tx));
+        }
         rx
     }
 }

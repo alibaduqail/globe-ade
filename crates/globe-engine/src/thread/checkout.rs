@@ -2,6 +2,7 @@
 use super::{Effect, Refusal, Thread, submission::Submission};
 use crate::{archive::Created, history::Record, models::Catalog};
 use globe_core::git::{self, Checked, Target, Workspace, Worktree};
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// What a folder is being readied for.
@@ -20,7 +21,35 @@ pub(super) enum Preparation {
     Checking(Option<Purpose>),
 }
 
+/// A [`Preparation`] as a copy of the thread needs it: its words, and that
+/// it is under way.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub(super) enum Step {
+    Recording,
+    /// Whether something waits for the folder.
+    Creating(bool),
+    Checking(bool),
+}
+
 impl Preparation {
+    pub fn step(&self) -> Step {
+        match self {
+            Self::Recording(_) => Step::Recording,
+            Self::Creating(purpose) => Step::Creating(purpose.is_some()),
+            Self::Checking(purpose) => Step::Checking(purpose.is_some()),
+        }
+    }
+
+    /// The step of a copy. Its purpose only picks the words.
+    pub fn of(step: Step) -> Self {
+        let purpose = |waits: bool| waits.then_some(Purpose::Folder);
+        match step {
+            Step::Recording => Self::Recording(None),
+            Step::Creating(waits) => Self::Creating(purpose(waits)),
+            Step::Checking(waits) => Self::Checking(purpose(waits)),
+        }
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             Self::Recording(_) => "Sending…",

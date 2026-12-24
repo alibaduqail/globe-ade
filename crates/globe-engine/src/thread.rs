@@ -27,6 +27,7 @@ use std::{
 mod action;
 mod checkout;
 mod log;
+mod mirror;
 mod prompts;
 mod queue;
 mod requests;
@@ -38,6 +39,7 @@ use checkout::Preparation;
 #[cfg(feature = "test-support")]
 pub use checkout::disk_lookups;
 pub use log::{Change, TurnHeader};
+pub(crate) use mirror::Live;
 pub use queue::Queue;
 pub use requests::{Reply, denial};
 
@@ -225,6 +227,8 @@ pub struct Thread {
     effects: Vec<Effect>,
     /// The provider refused to resume the session in the last source.
     lost: bool,
+    /// The events applied since a linked window last heard, while one does.
+    tap: Option<Vec<Event>>,
 }
 
 // An owner on any OS thread can hold one.
@@ -259,6 +263,7 @@ impl Thread {
             flight: None,
             delivered: None,
             log: None,
+            tap: None,
         }
     }
 
@@ -331,6 +336,10 @@ impl Thread {
     /// something that could change where they go.
     pub fn set_held(&mut self, held: bool) {
         self.held = held;
+    }
+
+    pub(crate) fn default_model(&self) -> &Model {
+        &self.default_model
     }
 
     pub(crate) fn held(&self) -> bool {
@@ -620,6 +629,9 @@ impl Thread {
             .log
             .as_ref()
             .map(|_| log::Before::new(&event, &self.record.session));
+        if let Some(tap) = &mut self.tap {
+            tap.push(event.clone());
+        }
         self.record.session.apply(event);
         if let (Some(log), Some(before)) = (&mut self.log, before) {
             log.push(before, &self.record.session);

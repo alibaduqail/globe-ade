@@ -1,0 +1,336 @@
+//! The engine's end of a link. It owns the threads, and tells the window what
+//! its copies need. It never waits for the window while a thread is locked.
+
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use super::link::{self, Down, Hold, LinkError, Noted, Up, Update, Wire};
+use super::{By, Engine, Heard, Inner, Notice, ThreadHandle, lock};
+use crate::{
+    history::Record,
+    models::Model,
+    thread::{Acted, Action, Done, Live, Refusal},
+};
+use globe_core::session::Process;
+use std::{io::BufReader, os::unix::net::UnixStream, path::Path, sync::Arc, time::Duration};
+
+/// The lines a window may fall behind by before it is dropped, a few seconds of
+/// ten agents streaming.
+const BACKLOG: usize = 4096;
+/// How far behind it may be when the engine reads what it says next.
+const BEHIND: usize = 256;
+/// How long a window has to greet.
+const GREETING: Duration = Duration::from_secs(2);
+/// The longest one write may wait, so that a stopped window is let go even when
+/// nothing streams.
+const STOPPED: Duration = Duration::from_secs(30);
+
+/// The engine's way to write to its window.
+pub(super) type Port = Wire<Down>;
+
+/// What the window has been told about a thread it holds.
+pub(super) struct Told {
+    port: Arc<Port>,
+    head: Record,
+    live: Live,
+    /// The notices sent over this link.
+    notices: u64,
+    /// The window changed something, so its copy may differ.
+    again: bool,
+    /// The session was changed by hand.
+    #[cfg(feature = "test-support")]
+    pub(super) whole: bool,
+}
+
+fn gone() -> Refusal {
+    Refusal::Failed("Globe no longer has this thread.".into())
+}
+
+impl Engine {
+    /// Serves one window over `stream`, until it goes or falls behind. Blocks,
+    /// so give each connection a thread. The threads must have been read
+    /// before: see [`Engine::load`].
+    pub fn serve(&self, stream: UnixStream, build: &str) -> Result<(), LinkError> {
+        stream.set_read_timeout(Some(GREETING))?;
+        stream.set_write_timeout(Some(STOPPED))?;
+        let mut input = BufReader::new(stream.try_clone()?);
+        let Some(Up::Hello { build: theirs }) = link::read::<Up>(&mut input)? else {
+            return Err(LinkError::Broken("no greeting".into()));
+        };
+        let (port, writer) = Wire::new(&stream, BACKLOG)?;
+        let port = Arc::new(port);
+        let refusal = if theirs != build {
+            let engine = build.into();
+            Some(LinkError::Build { engine })
+        } else {
+            let mut served = lock(&self.0.served);
+            match &*served {
+                Some(other) if !other.ended() => Some(LinkError::Taken),
+                _ => {
+                    *served = Some(port.clone());
+                    None
+                }
+            }
+        };
+        if let Some(why) = refusal {
+            port.push(Down::Refused(why.clone()));
+            port.close();
+            let _ = writer.join();
+            return Err(why);
+        }
+        port.push(Down::Welcome {
+            run: self.0.run.clone(),
+        });
+        let ended = stream
+            .set_read_timeout(None)
+            .map_err(LinkError::from)
+            .and_then(|()| self.listen(&mut input, &port));
+        self.release(&port);
+        port.end();
+        let _ = writer.join();
+        ended
+    }
+
+    fn listen(&self, input: &mut BufReader<UnixStream>, port: &Arc<Port>) -> Result<(), LinkError> {
+        while let Some(line) = link::read::<Up>(input)? {
+            port.catch_up(BEHIND);
+            match line {
+                Up::Hello { .. } => return Err(LinkError::Broken("a second greeting".into())),
+                Up::Models(catalog) => self.set_models(catalog),
+                Up::Spaces(spaces) => {
+                    self.set_spaces(spaces.clone());
+                    for space in spaces {
+                        if !lock(&self.0.lists).loaded.contains(&space.root) {
+                            // A project that can't be read stays unloaded,
+                            // which makes other clients wait.
+                            let _ = self.load(&space.root, space.model);
+                        }
+                    }
+                }
+                Up::Hold(hold) => self.hold(port, *hold),
+                Up::Loaded(project) => self.offer_unheld(port, &project),
+                Up::Do {
+                    thread,
+                    ask,
+                    heard,
+                    action,
+                } => {
+                    let acted = match self.thread(&thread) {
+                        Some(handle) => handle.window_desk(action, heard),
+                        None => Some(Err(gone())),
+                    };
+                    if let Some(ask) = ask {
+                        port.push(Down::Acted { ask, acted });
+                    }
+                }
+                Up::Close { thread, ask } => {
+                    if let Some(handle) = self.thread(&thread) {
+                        handle.close();
+                    }
+                    let acted = Some(Ok(Done::Yes));
+                    port.push(Down::Acted { ask, acted });
+                }
+                #[cfg(feature = "test-support")]
+                Up::Ping { ask } => {
+                    let acted = Some(Ok(Done::Yes));
+                    port.push(Down::Acted { ask, acted });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes up a thread the window holds, and brings its copy up to date.
+    fn hold(&self, port: &Arc<Port>, hold: Hold) {
+        let handle = match (self.thread(&hold.id), hold.record) {
+            (Some(handle), _) => handle,
+            // A new thread of the window's, or one that an earlier engine
+            // never saved.
+            (None, Some(mut record)) => {
+                if !record.valid_id() || record.id != hold.id {
+                    return;
+                }
+                record.end_lost_process();
+                self.adopt(record, hold.default_model.clone())
+            }
+            // Written since this engine read the project, as an import is.
+            (None, None) => {
+                let _ = self.load(&hold.project, hold.default_model.clone());
+                let Some(handle) = self.thread(&hold.id) else {
+                    return;
+                };
+                handle
+            }
+        };
+        handle.window_hold(port, hold.default_model, hold.have, hold.draft);
+    }
+
+    /// Hands the window the threads of a project that it holds no copy of, which
+    /// other clients started while it wasn't looking.
+    fn offer_unheld(&self, port: &Arc<Port>, project: &Path) {
+        for slot in self.slots() {
+            let inner = lock(&slot.inner);
+            let held = inner
+                .link
+                .as_ref()
+                .is_some_and(|told| Arc::ptr_eq(&told.port, port));
+            let record = inner.thread.record();
+            if !held && !inner.closed && record.project == project && !inner.thread.vacant() {
+                port.push(Down::Created(Box::new(record.clone())));
+            }
+        }
+    }
+
+    /// Tells the window of a thread another client started.
+    pub(super) fn offer(&self, handle: &ThreadHandle) {
+        if let Some(port) = lock(&self.0.served).clone() {
+            port.push(Down::Created(Box::new(handle.record())));
+        }
+    }
+
+    /// Lets go of what only a window can hold. Agents, queues and open requests
+    /// stay.
+    fn release(&self, port: &Arc<Port>) {
+        {
+            lock(&self.0.served).take_if(|served| Arc::ptr_eq(served, port));
+        }
+        for slot in self.slots() {
+            self.handle(slot).act(By::Engine, |inner| {
+                if inner
+                    .link
+                    .take_if(|told| Arc::ptr_eq(&told.port, port))
+                    .is_some()
+                {
+                    inner.news.notices.clear();
+                    inner.thread.release_window();
+                }
+            });
+        }
+    }
+}
+
+impl ThreadHandle {
+    fn window_hold(
+        &self,
+        port: &Arc<Port>,
+        default_model: Model,
+        have: Option<(u64, Process)>,
+        draft: Option<String>,
+    ) {
+        let mut inner = self.lock();
+        if inner.closed {
+            return;
+        }
+        inner.thread.set_default(default_model);
+        // Those from before this link were for another window.
+        inner.news = Default::default();
+        inner.link = None;
+        if let Some(draft) = draft
+            && draft != inner.thread.record().draft
+            && inner.thread.keep_draft(&draft)
+        {
+            inner.thread.save_if_dirty();
+        }
+        inner.thread.tap(true);
+        let record = inner.thread.record();
+        let same = have == Some((record.session.event_count(), record.session.process()));
+        let told = Told {
+            port: port.clone(),
+            head: record.head(),
+            live: inner.thread.live(),
+            notices: 0,
+            again: false,
+            #[cfg(feature = "test-support")]
+            whole: false,
+        };
+        port.push(Down::Thread(Box::new(Update {
+            thread: record.id.clone(),
+            whole: (!same).then(|| Box::new(record.clone())),
+            head: same.then(|| Box::new(told.head.clone())),
+            events: Vec::new(),
+            requests: Some(record.session.requests().to_vec()),
+            live: Some(Box::new(told.live.clone())),
+            changed: true,
+            notices: Vec::new(),
+            heard: Heard::More,
+        })));
+        inner.link = Some(Box::new(told));
+        self.carry_out(&mut inner, By::Engine);
+    }
+
+    /// Performs an action of the window's. Nothing comes back while notices are
+    /// on their way to it.
+    fn window_desk(&self, action: Action, heard: Option<u64>) -> Option<Acted> {
+        let mut inner = self.lock();
+        let Some(told) = &mut inner.link else {
+            return Some(Err(gone()));
+        };
+        if heard.is_some_and(|heard| heard < told.notices) {
+            return None;
+        }
+        told.again = true;
+        let acted = inner.thread.perform(&self.engine.catalog(), action);
+        self.carry_out(&mut inner, By::Desk);
+        Some(acted)
+    }
+
+    /// Sends the window what is new, if it holds this thread. Runs under its
+    /// lock.
+    pub(super) fn tell_window(&self, inner: &mut Inner) {
+        let Some(told) = &mut inner.link else {
+            return;
+        };
+        let events = inner.thread.take_tapped();
+        let again = std::mem::take(&mut told.again);
+        let record = inner.thread.record();
+        let head = (again || !record.same_head(&told.head)).then(|| {
+            told.head = record.head();
+            Box::new(told.head.clone())
+        });
+        #[cfg(feature = "test-support")]
+        let whole = std::mem::take(&mut told.whole).then(|| Box::new(record.clone()));
+        #[cfg(not(feature = "test-support"))]
+        let whole: Option<Box<Record>> = None;
+        let requests = whole.as_ref().map(|w| w.session.requests().to_vec());
+        let live = inner.thread.live();
+        let live = (again || live != told.live).then(|| {
+            told.live = live.clone();
+            Box::new(live)
+        });
+        let news = std::mem::take(&mut inner.news);
+        if events.is_empty() && head.is_none() && live.is_none() && news.is_empty() {
+            return;
+        }
+        let notices: Vec<_> = news
+            .notices
+            .into_iter()
+            .map(|notice| match notice {
+                Notice::Taken { queued } => Noted::Taken { queued },
+                Notice::Sent(text) => Noted::Sent(text),
+                Notice::Declined(text) => Noted::Declined(text),
+                Notice::Moved => Noted::Moved,
+                Notice::Ready(_) => Noted::Ready,
+            })
+            .collect();
+        told.notices = told.notices.saturating_add(notices.len() as u64);
+        told.port.push(Down::Thread(Box::new(Update {
+            thread: record_id(&inner.thread),
+            whole,
+            head,
+            events,
+            requests,
+            live,
+            changed: news.changed,
+            notices,
+            heard: news.heard,
+        })));
+    }
+}
+
+fn record_id(thread: &crate::thread::Thread) -> String {
+    thread.id().to_owned()
+}

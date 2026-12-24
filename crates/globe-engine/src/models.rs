@@ -50,7 +50,7 @@ impl Model {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     pub id: String,
     pub name: String,
@@ -63,15 +63,31 @@ pub struct Entry {
     pub older: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+const NOT_INSTALLED: &str = "Not installed. Open Settings → AI subscriptions.";
+const NOT_LOADED: &str = "Couldn’t load models. You can still enter a model ID.";
+
+/// A name for `&'static str` that keeps serde from borrowing it from the input.
+type Reason = &'static str;
+
+/// Reads a reason back as the one it was. There are only two.
+fn reason<'de, D: serde::Deserializer<'de>>(data: D) -> Result<Reason, D::Error> {
+    let text = String::deserialize(data)?;
+    Ok(if text == NOT_INSTALLED {
+        NOT_INSTALLED
+    } else {
+        NOT_LOADED
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum State {
     Loading,
     Ready,
-    Failed(&'static str),
+    Failed(#[serde(deserialize_with = "reason")] Reason),
 }
 
 /// The models reached through one provider, or through one Codex backend.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Group {
     pub provider: Provider,
     pub backend: Option<String>,
@@ -113,7 +129,7 @@ impl Group {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Catalog {
     groups: Vec<Group>,
 }
@@ -291,10 +307,8 @@ fn ask(
     publish: &Lists,
     talk: impl FnOnce(ChildStdin, BufReader<ChildStdout>, &dyn Fn(Vec<Group>)) + Send + 'static,
 ) -> Result<(), &'static str> {
-    let program = provider
-        .program()
-        .ok_or("Not installed. Open Settings → AI subscriptions.")?;
-    let failed = "Couldn’t load models. You can still enter a model ID.";
+    let program = provider.program().ok_or(NOT_INSTALLED)?;
+    let failed = NOT_LOADED;
     let mut child = accounts::command(program)
         .args(args)
         .process_group(0)

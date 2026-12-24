@@ -8,7 +8,7 @@ Open **Settings → Appearance** to change the two colors and dither. The graph 
 
 ## Saved spaces that can't be read
 
-A missing `spaces.json` is a first launch. Anything else that can't be read is not: no welcome screens appear, and the sidebar says what happened, opening itself if it was hidden. **Show in Finder** (**Show folder** on Linux) reveals the file.
+A missing `spaces.json` is a first launch. Anything else that can't be read is not: no welcome screens appear, and the sidebar says what happened, opening itself if it was hidden. **Show in Finder** (**Show folder** on Linux) reveals the file. At 720×500 the notes scroll, and **New thread** and the thread list stay in sight. The off-screen test window can't reveal files, so press the button only in the real app.
 
 Quit, then cut `spaces.json` in half in the data folder. After launch the sidebar says your saved spaces couldn't be read, and `spaces-unreadable-1.json` beside it holds the damaged file. Add a folder: its threads come back, and the copy stays. Next, restore the copy, give one project a value that doesn't exist (`"top": "Neon"`), and check that the others load and the note counts 1 project. Then `chmod 000 spaces.json`: the note says changes won't be saved, and the file is unchanged after adding a folder and quitting. Restore the mode afterwards.
 

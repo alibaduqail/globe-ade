@@ -221,3 +221,29 @@ fn each_message_says_how_much_is_missing_and_where_it_is() {
         "Couldn’t read 2 threads. Their files are still in /data/threads"
     );
 }
+
+#[gpui::test]
+fn the_notes_leave_room_for_threads_in_the_smallest_window(cx: &mut TestAppContext) {
+    let store = Store::new();
+    store.edit(|saved| saved["projects"][1]["theme"]["top"] = "Neon".into());
+    let history = History::new(store.dir.path().into());
+    history
+        .save(&Record::new(store.projects[2].clone()))
+        .unwrap();
+    let threads = fs::read_dir(store.dir.path().join("threads/v1"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::write(threads.join("damaged.json"), "{").unwrap();
+
+    let (_, cx) = open(cx, &store.file());
+    cx.simulate_resize(size(px(720.), px(500.)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("unread-spaces").is_some());
+    assert!(cx.debug_bounds("unread-threads").is_some());
+    // Room for the heading and a few rows, above the row of spaces.
+    let new_thread = cx.debug_bounds("new-thread").unwrap();
+    assert!(new_thread.bottom() < px(330.), "{new_thread:?}");
+}

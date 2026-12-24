@@ -117,7 +117,7 @@ fn note(name: &'static str, message: String, path: PathBuf) -> Div {
 
 impl Shell {
     /// What the sidebar of a space has to say about files it couldn’t read.
-    pub(super) fn unread_notes(&self, index: usize) -> impl Iterator<Item = Div> {
+    pub(super) fn unread_notes(&self, index: usize) -> Option<Stateful<Div>> {
         let spaces = self.unread.spaces.as_ref().map(|damage| {
             let path = damage.copy.as_ref().unwrap_or(&damage.file);
             note("unread-spaces", spaces_message(damage), path.clone())
@@ -130,7 +130,18 @@ impl Shell {
                 let message = threads_message(*count, folder);
                 note("unread-threads", message, folder.clone())
             });
-        spaces.into_iter().chain(threads)
+        // In a short window the notes scroll, so that threads stay in sight.
+        (spaces.is_some() || threads.is_some()).then(|| {
+            div()
+                .id("unread")
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .max_h(relative(0.45))
+                .overflow_y_scroll()
+                .children(spaces)
+                .children(threads)
+        })
     }
 }
 

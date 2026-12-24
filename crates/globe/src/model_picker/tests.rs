@@ -13,6 +13,13 @@ use gpui_component::{
     input::{Enter, Escape},
 };
 
+/// Everything picked since the last look.
+macro_rules! picked {
+    ($events:ident) => {
+        std::iter::from_fn(|| $events.try_recv().ok()).collect::<Vec<_>>()
+    };
+}
+
 struct Host(Option<Entity<ModelPicker>>);
 
 impl Render for Host {
@@ -373,14 +380,115 @@ fn the_slider_sets_a_level_by_click_drag_and_keyboard(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("up up");
     assert_eq!(events.try_recv().unwrap(), level("medium"));
     assert_eq!(events.try_recv().unwrap(), level("high"));
+    // Turning the level of a highlighted model chooses that model.
     cx.simulate_keystrokes("tab up tab down tab");
-    assert_eq!(events.try_recv().unwrap(), level("medium"));
+    assert_eq!(picked!(events), [claude("opus"), level("medium")]);
     cx.simulate_keystrokes("enter");
-    assert_eq!(events.try_recv().unwrap(), claude("opus"));
-    assert_eq!(events.try_recv().unwrap(), Picked::Done);
+    assert_eq!(picked!(events), [claude("opus"), Picked::Done]);
     cx.simulate_keystrokes("tab enter");
     assert_eq!(events.try_recv().unwrap(), Picked::Done);
     assert!(events.try_recv().is_err());
+}
+
+/// How many levels the effort column offers, and which one it lights.
+fn offered(picker: &Entity<ModelPicker>, cx: &VisualTestContext) -> Option<(usize, String)> {
+    picker.read_with(cx, |picker, cx| {
+        let gauge = picker.gauge(cx)?.ok()?;
+        Some((gauge.levels.len(), gauge.level?))
+    })
+}
+
+#[gpui::test]
+fn the_effort_column_belongs_to_the_model_enter_picks(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    let (picker, cx) = show(cx, Model::default(), Some(None));
+    let mut events = cx.events(&picker);
+    assert_eq!(offered(&picker, cx), Some((5, "high".into())));
+    cx.simulate_input("sol");
+    assert_eq!(offered(&picker, cx), Some((7, "xhigh".into())));
+    // Going to the column and back to change nothing changes nothing.
+    cx.simulate_keystrokes("tab escape");
+    assert_eq!(picked!(events), [Picked::Done]);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(picked!(events), [codex("gpt-6.2-sol"), Picked::Done]);
+}
+
+#[gpui::test]
+fn a_level_turned_for_a_searched_model_chooses_that_model(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    let (picker, cx) = show(cx, Model::default(), Some(None));
+    let mut events = cx.events(&picker);
+    cx.simulate_input("sol");
+    cx.simulate_keystrokes("tab down enter");
+    assert_eq!(
+        picked!(events),
+        [codex("gpt-6.2-sol"), level("high"), Picked::Done]
+    );
+}
+
+#[gpui::test]
+fn the_pointer_crosses_other_models_on_its_way_to_the_slider(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    let (picker, cx) = show(cx, Model::default(), Some(None));
+    let mut events = cx.events(&picker);
+    let over = |cx: &mut VisualTestContext, name| {
+        let at = cx.debug_bounds(name).unwrap().center();
+        cx.simulate_mouse_move(at, None, Modifiers::default());
+    };
+    // What Enter would pick is what the column shows.
+    over(cx, "model-gpt-6.2-sol");
+    assert_eq!(offered(&picker, cx), Some((7, "xhigh".into())));
+    over(cx, "effort-low");
+    assert_eq!(offered(&picker, cx), Some((5, "high".into())));
+    click(cx, "effort-low");
+    assert_eq!(picked!(events), [level("low")]);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(picked!(events), [Picked::Done]);
+
+    // A search names a model, which the pointer cannot take back.
+    cx.simulate_input("sol");
+    over(cx, "model-gpt-6.2-sol");
+    over(cx, "effort-high");
+    click(cx, "effort-high");
+    assert_eq!(picked!(events), [codex("gpt-6.2-sol"), level("high")]);
+}
+
+#[gpui::test]
+fn a_drag_stays_with_the_model_it_started_on(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    let (picker, cx) = show(cx, Model::default(), Some(None));
+    let mut events = cx.events(&picker);
+    cx.simulate_input("opus");
+    let max = cx.debug_bounds("effort-max").unwrap().center();
+    cx.simulate_mouse_down(max, MouseButton::Left, Modifiers::default());
+    assert_eq!(picked!(events), [claude("opus"), level("max")]);
+    // The model leaves the list while the button is down.
+    cx.update(|_, cx| {
+        let catalog = cx.global_mut::<Catalog>();
+        let mut groups = catalog.groups().to_vec();
+        groups.retain(|group| group.provider == Provider::Claude);
+        groups[0].entries.retain(|entry| entry.id != "opus");
+        catalog.accept(Provider::Claude, Ok(groups));
+    });
+    cx.run_until_parked();
+    let low = cx.debug_bounds("effort-low").unwrap().center();
+    cx.simulate_mouse_move(low, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(low, MouseButton::Left, Modifiers::default());
+    assert_eq!(picked!(events), []);
+}
+
+#[gpui::test]
+fn a_model_that_is_not_listed_yet_keeps_the_effort_column(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    let work = Model {
+        backend: Some("work".into()),
+        ..model(Provider::Claude, "opus")
+    };
+    let (picker, cx) = show(cx, work, Some(None));
+    let mut events = cx.events(&picker);
+    cx.simulate_keystrokes("tab down enter");
+    // No level is known for it, so Down lands on the first. No other model is chosen.
+    assert_eq!(picked!(events), [level("low"), Picked::Done]);
 }
 
 #[gpui::test]

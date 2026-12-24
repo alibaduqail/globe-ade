@@ -79,7 +79,8 @@ struct Row {
 struct Dial {
     chosen: Option<String>,
     track: Bounds<Pixels>,
-    dragging: bool,
+    /// The model whose level a drag is setting.
+    dragging: Option<Model>,
     fade: Option<Fade>,
 }
 
@@ -90,7 +91,11 @@ pub(crate) struct ModelPicker {
     rows: Vec<Row>,
     /// Wide enough for the longest family name, so that the newest versions form a column.
     names: Pixels,
+    /// The model that the keys, a search or a click last settled on.
     highlight: Option<Model>,
+    /// The model under the pointer. It is highlighted instead, until the pointer reaches the effort
+    /// column, which returns to `highlight`.
+    hovered: Option<Model>,
     /// Whether the arrow keys act on the slider. The search field keeps the keyboard either way.
     on_effort: bool,
     scroll: UniformListScrollHandle,
@@ -299,6 +304,7 @@ impl ModelPicker {
             rows: Vec::new(),
             names: Pixels::ZERO,
             highlight: None,
+            hovered: None,
             on_effort: false,
             scroll: UniformListScrollHandle::new(),
         };
@@ -313,7 +319,7 @@ impl ModelPicker {
         self.dial = Some(Dial {
             chosen,
             track: Bounds::default(),
-            dragging: false,
+            dragging: None,
             fade: None,
         });
         self
@@ -328,12 +334,13 @@ impl ModelPicker {
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
-        let held = self.highlight.take();
+        let (held, hovered) = (self.highlight.take(), self.hovered.take());
         self.arrange(cx);
         self.highlight = held.filter(|model| self.find(model).is_some());
         if self.highlight.is_none() {
             self.start(cx);
         }
+        self.hovered = hovered.filter(|model| self.find(model).is_some());
         cx.notify();
     }
 
@@ -354,23 +361,45 @@ impl ModelPicker {
         self.names = px(longest as f32 * 7.6).clamp(px(78.), px(150.));
     }
 
-    /// Highlights the current model if it is in the list, or else the first one that matches.
-    fn start(&mut self, cx: &mut Context<Self>) {
+    /// The model that is highlighted, which Enter picks.
+    fn target(&self) -> Option<&Model> {
+        self.hovered.as_ref().or(self.highlight.as_ref())
+    }
+
+    /// The highlighted model, when it is not the chat's own.
+    fn other(&self, cx: &App) -> Option<Model> {
         let current = canonical(cx.global::<Catalog>(), &self.current);
-        let first = self.rows.iter().find_map(|row| match &row.kind {
-            Kind::Family(family) => Some(family.versions[0].model.clone()),
-            _ => None,
-        });
-        self.highlight = Some(current)
-            .filter(|current| self.browsing(cx) && self.find(current).is_some())
-            .or(first);
+        self.target().filter(|model| **model != current).cloned()
+    }
+
+    fn set_highlight(&mut self, model: Option<Model>, cx: &mut Context<Self>) {
+        self.change(
+            |this| {
+                this.highlight = model;
+                this.hovered = None;
+            },
+            cx,
+        );
+    }
+
+    /// Highlights the current model, or in a search the first one that matches. A current model that
+    /// is not listed yet leaves nothing highlighted, so that the effort column stays with it.
+    fn start(&mut self, cx: &mut Context<Self>) {
+        let model = if self.browsing(cx) {
+            Some(canonical(cx.global::<Catalog>(), &self.current))
+                .filter(|current| self.find(current).is_some())
+        } else {
+            self.rows.iter().find_map(|row| match &row.kind {
+                Kind::Family(family) => Some(family.versions[0].model.clone()),
+                _ => None,
+            })
+        };
+        self.set_highlight(model, cx);
         self.reveal(ScrollStrategy::Center);
-        cx.notify();
     }
 
     fn reveal(&self, strategy: ScrollStrategy) {
-        let Some((row, version)) = self.highlight.as_ref().and_then(|model| self.find(model))
-        else {
+        let Some((row, version)) = self.target().and_then(|model| self.find(model)) else {
             self.scroll.scroll_to_item(0, strategy);
             return;
         };
@@ -428,7 +457,7 @@ impl ModelPicker {
             return;
         }
         let row = |model: &Model| self.find(model).map(|(row, _)| row);
-        let held = self.highlight.as_ref().and_then(row);
+        let held = self.target().and_then(row);
         let at = stops.iter().position(|stop| row(stop) == held);
         let next = match (at, forward) {
             (None, true) => 0,
@@ -436,9 +465,8 @@ impl ModelPicker {
             (Some(at), true) => (at + 1) % stops.len(),
             (Some(at), false) => (at + stops.len() - 1) % stops.len(),
         };
-        self.highlight = Some(stops[next].clone());
+        self.set_highlight(Some(stops[next].clone()), cx);
         self.reveal(ScrollStrategy::Nearest);
-        cx.notify();
     }
 
     /// Moves along a family's versions. The keys still move the caret in a search.
@@ -447,8 +475,7 @@ impl ModelPicker {
             return;
         }
         cx.stop_propagation();
-        let Some((row, version)) = self.highlight.as_ref().and_then(|model| self.find(model))
-        else {
+        let Some((row, version)) = self.target().and_then(|model| self.find(model)) else {
             return;
         };
         if let Kind::Family(family) = &self.rows[row].kind {
@@ -458,30 +485,36 @@ impl ModelPicker {
                 version.saturating_sub(1)
             };
             if let Some(version) = family.versions.get(next) {
-                self.highlight = Some(version.model.clone());
+                self.set_highlight(Some(version.model.clone()), cx);
                 self.reveal(ScrollStrategy::Nearest);
-                cx.notify();
             }
         }
     }
 
     fn switch_side(&mut self, cx: &mut Context<Self>) {
         cx.stop_propagation();
+        self.set_highlight(self.target().cloned(), cx);
         self.on_effort = !self.on_effort && matches!(self.gauge(cx), Some(Ok(_)));
-        cx.notify();
     }
 
     fn point_at(&mut self, model: &Model, cx: &mut Context<Self>) {
-        if self.highlight.as_ref() != Some(model) || self.on_effort {
-            self.highlight = Some(model.clone());
+        if self.target() != Some(model) || self.on_effort {
             self.on_effort = false;
-            cx.notify();
+            self.change(|this| this.hovered = Some(model.clone()), cx);
         }
+    }
+
+    /// The model whose levels the effort column shows and sets: the highlighted one, or the chat's
+    /// when nothing is highlighted.
+    fn aim(&self, cx: &App) -> Model {
+        self.target()
+            .cloned()
+            .unwrap_or_else(|| canonical(cx.global::<Catalog>(), &self.current))
     }
 
     fn gauge(&self, cx: &App) -> Option<Result<Gauge, String>> {
         let dial = self.dial.as_ref()?;
-        Some(Gauge::read(&self.current, dial.chosen.as_deref(), cx))
+        Some(Gauge::read(&self.aim(cx), dial.chosen.as_deref(), cx))
     }
 
     fn steps(&self, cx: &App) -> Option<(usize, usize)> {
@@ -512,6 +545,7 @@ impl ModelPicker {
             |this| {
                 this.current = model.clone();
                 this.highlight = Some(model.clone());
+                this.hovered = None;
             },
             cx,
         );
@@ -519,10 +553,14 @@ impl ModelPicker {
         cx.emit(Picked::Model(model));
     }
 
+    /// Setting a level for a highlighted model chooses that model too.
     fn set_level(&mut self, level: &str, cx: &mut Context<Self>) {
         let Some(Ok(gauge)) = self.gauge(cx) else {
             return;
         };
+        if let Some(model) = self.other(cx) {
+            self.pick(model, cx);
+        }
         if gauge.level.as_deref() == Some(level) {
             return;
         }
@@ -553,6 +591,10 @@ impl ModelPicker {
         let (Some(dial), Some(Ok(gauge))) = (&self.dial, self.gauge(cx)) else {
             return;
         };
+        // A list that reloads mid-drag must not carry the drag over to another model.
+        if dial.dragging != Some(self.aim(cx)) {
+            return;
+        }
         let height = (dial.track.bottom() - y) / dial.track.size.height;
         let count = gauge.levels.len();
         let step = (height * count as f32).floor().clamp(0., count as f32 - 1.) as usize;
@@ -589,7 +631,7 @@ impl ModelPicker {
                     model.id.as_deref().unwrap_or_default()
                 );
                 let place = place(model.provider, model.backend.as_deref());
-                let on = self.highlight.as_ref() == Some(model);
+                let on = self.target() == Some(model);
                 self.press(line.id(format!("typed {model:?}")), model, picker)
                     .debug_selector(move || format!("model-typed-{place}"))
                     .aria_label(label.clone())
@@ -639,9 +681,12 @@ impl ModelPicker {
         let hover = model.clone();
         el.role(Role::ListBoxOption)
             .cursor_pointer()
-            .on_mouse_move(move |_, _, cx| {
+            .on_mouse_move(move |e, _, cx| {
                 cx.stop_propagation();
-                hovered.update(cx, |this, cx| this.point_at(&hover, cx));
+                // A drag that leaves the slider is still the slider's.
+                if !e.dragging() {
+                    hovered.update(cx, |this, cx| this.point_at(&hover, cx));
+                }
             })
             .acts_on(model.clone())
             .on_click(move |model, _, cx| {
@@ -655,7 +700,7 @@ impl ModelPicker {
         let provider = newest.model.provider;
         let current = canonical(cx.global::<Catalog>(), &self.current);
         let accent = cx.global::<Accent>().0;
-        let held = |version: &Version| self.highlight.as_ref() == Some(&version.model);
+        let held = |version: &Version| self.target() == Some(&version.model);
         let row_held = family.versions.iter().any(held);
         let chip = |el: Stateful<Div>, version: &Version| {
             let is_current = version.model == current;
@@ -753,7 +798,13 @@ impl ModelPicker {
             // Clipping is square, so the column rounds its own corners inside the border.
             .rounded_r(CORNER - px(1.))
             .border_l_1()
-            .border_color(rgba(0xffffff14));
+            .border_color(rgba(0xffffff14))
+            // The pointer crosses other rows on its way here.
+            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+                if !e.dragging() && this.hovered.is_some() {
+                    this.change(|this| this.hovered = None, cx);
+                }
+            }));
         let gauge = match self.gauge(cx)? {
             Ok(gauge) => gauge,
             Err(reason) => {
@@ -772,13 +823,18 @@ impl ModelPicker {
         let (count, lit) = (gauge.levels.len(), gauge.lit());
         let value = gauge.level.as_deref().map(effort::name).unwrap_or_default();
         let motion = cx.listener(|this, e: &MouseMoveEvent, _, cx| {
-            if e.dragging() && this.dial.as_ref().is_some_and(|dial| dial.dragging) {
+            if e.dragging()
+                && this
+                    .dial
+                    .as_ref()
+                    .is_some_and(|dial| dial.dragging.is_some())
+            {
                 this.drag_to(e.position.y, cx);
             }
         });
         let release = cx.listener(|this, _: &MouseUpEvent, _, _| {
             if let Some(dial) = &mut this.dial {
-                dial.dragging = false;
+                dial.dragging = None;
             }
         });
         let nudge = |up| {
@@ -807,8 +863,9 @@ impl ModelPicker {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                    let aimed = this.aim(cx);
                     if let Some(dial) = &mut this.dial {
-                        dial.dragging = true;
+                        dial.dragging = Some(aimed);
                     }
                     this.on_effort = true;
                     this.drag_to(e.position.y, cx);
@@ -895,11 +952,16 @@ impl Render for ModelPicker {
             }))
             .capture_action(cx.listener(|this, _: &Enter, _, cx| {
                 cx.stop_propagation();
-                if !this.on_effort {
-                    let Some(model) = this.highlight.clone() else {
-                        return;
-                    };
-                    this.pick(model, cx);
+                // From the effort column, the chat's own model is left exactly as it was.
+                let model = if this.on_effort {
+                    this.other(cx)
+                } else {
+                    this.target().cloned()
+                };
+                match model {
+                    Some(model) => this.pick(model, cx),
+                    None if !this.on_effort => return,
+                    None => {}
                 }
                 cx.emit(Picked::Done);
             }))

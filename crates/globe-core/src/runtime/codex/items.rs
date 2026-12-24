@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::field;
 use crate::session::{BlockContent, BlockId, BlockKind, Event, ToolCallId};
@@ -113,6 +113,60 @@ impl Items {
 pub(crate) fn files(input: &Value) -> impl Iterator<Item = &str> {
     let changes = input["changes"].as_array().into_iter().flatten();
     changes.filter_map(|change| change["path"].as_str())
+}
+
+/// One file of a file change, as Codex describes it.
+pub(crate) struct Change {
+    pub path: String,
+    pub how: How,
+    pub moved_to: Option<String>,
+    /// The content of a new or deleted file, or a unified diff.
+    pub diff: String,
+    /// The fields globe doesn't know.
+    pub rest: Map<String, Value>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum How {
+    Added,
+    Deleted,
+    Updated,
+    Unsaid,
+}
+
+/// The files of a `changes` field, if every one of them has the expected shape.
+pub(crate) fn changes(changes: &Value) -> Option<Vec<Change>> {
+    let changes = changes.as_array().filter(|list| !list.is_empty())?;
+    changes.iter().map(change).collect()
+}
+
+fn change(value: &Value) -> Option<Change> {
+    let mut rest = value.as_object()?.clone();
+    let path = value["path"].as_str()?.to_owned();
+    let diff = value["diff"].as_str()?.to_owned();
+    let kind = value["kind"].as_object();
+    let moved = &value["kind"]["move_path"];
+    let how = match value["kind"]["type"].as_str() {
+        Some("add") => How::Added,
+        Some("delete") => How::Deleted,
+        Some("update") => How::Updated,
+        _ => How::Unsaid,
+    };
+    let understood = !matches!(how, How::Unsaid)
+        && (moved.is_null() || moved.is_string())
+        && kind.is_some_and(|kind| kind.keys().all(|k| k == "type" || k == "move_path"));
+    rest.remove("path");
+    rest.remove("diff");
+    if understood {
+        rest.remove("kind");
+    }
+    Some(Change {
+        path,
+        how: if understood { how } else { How::Unsaid },
+        moved_to: moved.as_str().filter(|_| understood).map(str::to_owned),
+        diff,
+        rest,
+    })
 }
 
 fn tool(kind: &str, item: &Value) -> Option<(String, Value)> {

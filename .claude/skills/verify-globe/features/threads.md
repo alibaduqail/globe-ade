@@ -24,8 +24,15 @@ Settle a thread with the header button, the right-click menu, the command bar or
 
 Globe settles a thread a week after its last prompt or finished turn. It checks when a space loads, when another thread opens and once an hour. It skips the open thread, pins, groups, unread replies, unsent text, queued messages, terminals and run panels.
 
+## Permission requests and tool rows
+
+A request shows the tool's input as text, never as JSON. A file inside the thread's folder is named from there. An edit shows removed lines in red and added lines in green, a command keeps its line breaks, and every other field is listed by name, also ones Globe doesn't know. One-line fields come before long ones. Characters that don't show or that change the direction of text are written out, such as `\u{202e}`. A request with more out of view says **More below** until it is scrolled to the end.
+
+A closed tool row has the tool and one line of what it did: the command's first line, the file or the search. An open row shows the input as the request did. A call the user refused says **Declined**, also after a restart, and any other error says **Failed**.
+
 ## Offline checks
 
+- `cargo test -p globe-core readable` checks what a request and a tool row say, and that no field is left out.
 - `cargo test -p globe-core --test runtime` checks the process and its input and output with local scripts.
 - `cargo test -p globe --lib chat::` checks the composer, permission decisions, questions and Stop.
 - `cargo test -p globe --lib live::` checks tool details, scrolling and streamed replies.
@@ -42,7 +49,7 @@ Globe settles a thread a week after its last prompt or finished turn. It checks 
 |---|---|
 | Sidebar | `new-thread`, `thread-0`, `thread-status-0`, `thread-menu`, `waiting-threads`, `running-threads`, `draft-threads`, `draft-line-0`, `pinned-threads`, `other-threads`, `settled`, `archived` |
 | Thread | `rename`, `rename-save`, `rename-cancel`, `settle`, `settled-note`, `archive`, `composer`, `send`, `stop` |
-| Request | `request`, `choice-0-0`, `allow`, `deny` |
-| Reply | `live-transcript`, `live-answer`, `live-disclosure-2`, `live-detail`, `latest` |
+| Request | `request`, `choice-0-0`, `allow`, `deny`, `readable-file`, `readable-removed`, `readable-added`, `more-below` |
+| Reply | `live-transcript`, `live-answer`, `live-disclosure-2`, `live-summary`, `live-done`, `live-failed`, `live-declined`, `live-detail`, `latest` |
 
 Thread, choice and disclosure indices depend on the conversation. Restore uses the same selector as Archive, and Reopen the same as Settle. Answer uses the same selector as Allow once.

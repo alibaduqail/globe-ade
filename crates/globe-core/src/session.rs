@@ -269,6 +269,9 @@ pub struct ToolCall {
     pub name: String,
     pub input: ToolInput,
     pub result: Option<ToolResult>,
+    /// The user said no to it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub declined: bool,
 }
 
 impl ToolCall {
@@ -459,6 +462,14 @@ impl Session {
     pub fn apply(&mut self, event: Event) -> Seq {
         let seq = Seq(self.next_seq);
         self.next_seq += 1;
+        // Before the request closes, while it still names its call.
+        if let Event::Sent(Command::Answer {
+            request,
+            decision: Decision::Deny { .. },
+        }) = &event
+        {
+            self.decline(request);
+        }
         match event.request_expiry() {
             RequestExpiry::One(id) => self.close_request(id),
             RequestExpiry::All => self.requests.clear(),
@@ -627,6 +638,21 @@ impl Session {
         self.current_turn().items.push(Arc::new(item));
     }
 
+    /// A request that is not about a tool call of the transcript marks nothing.
+    fn decline(&mut self, id: &RequestId) {
+        let Some(call) = self.request(id).map(|r| r.call.clone()) else {
+            return;
+        };
+        let found = self
+            .turns
+            .find(|item| matches!(&item.content, ItemContent::ToolCall(c) if c.call == call));
+        if let Some(at) = found
+            && let ItemContent::ToolCall(c) = &mut self.turns.item_mut(at).content
+        {
+            c.declined = true;
+        }
+    }
+
     fn close_request(&mut self, id: &RequestId) {
         match self.requests.iter().position(|r| r.id == *id) {
             Some(i) => {
@@ -649,6 +675,7 @@ impl Session {
                 name,
                 input: ToolInput::Partial(String::new()),
                 result: None,
+                declined: false,
             }),
         };
         self.push_item(Item {
@@ -685,7 +712,7 @@ impl Session {
             BlockState::Completed
         };
         let Some(at) = self.turns.position(block) else {
-            let content = settle(content, None);
+            let content = settle(content, None, false);
             self.push_item(Item {
                 block,
                 state,
@@ -697,11 +724,11 @@ impl Session {
         if item.state != BlockState::Streaming || !streamed_matches(&item.content, &content) {
             self.diagnostics.discrepancies += 1;
         }
-        let result = match &mut item.content {
-            ItemContent::ToolCall(call) => call.result.take(),
-            _ => None,
+        let (result, declined) = match &mut item.content {
+            ItemContent::ToolCall(call) => (call.result.take(), call.declined),
+            _ => (None, false),
         };
-        item.content = settle(content, result);
+        item.content = settle(content, result, declined);
         item.state = state;
     }
 
@@ -716,7 +743,7 @@ impl Session {
     }
 }
 
-fn settle(content: BlockContent, result: Option<ToolResult>) -> ItemContent {
+fn settle(content: BlockContent, result: Option<ToolResult>, declined: bool) -> ItemContent {
     match content {
         BlockContent::Text(text) => ItemContent::Text(text),
         BlockContent::Thinking(text) => ItemContent::Thinking(text),
@@ -725,6 +752,7 @@ fn settle(content: BlockContent, result: Option<ToolResult>) -> ItemContent {
             name,
             input: ToolInput::Complete(input),
             result,
+            declined,
         }),
     }
 }

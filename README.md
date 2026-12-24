@@ -78,7 +78,7 @@ Press **Shift-Command-]** or **Shift-Command-[** (Ctrl+Shift+] and Ctrl+Shift+[ 
 
 A new thread joins the sidebar once you type in it. Until you send it, it stays under **Drafts** near the top with an orange line under it, and Globe saves the text. An empty new thread is gone when you open another one, even if you changed its model. If it already has its own worktree, it moves to **Settled** instead, so you can still reach the folder.
 
-**Settle** a thread when you are done with it for now, or press **⇧⌘S**. It moves to **Settled** at the bottom of the list, and Globe opens the next thread. You can still open, search and read it, and your next message reopens it. Globe settles a thread by itself after a week without a message or a reply. It leaves pinned threads, thread groups and threads with an open terminal or run panel alone.
+**Settle** a thread when you are done with it for now, or press **⇧⌘S**. It moves to **Settled** at the bottom of the list, and Globe opens the next thread. You can still open, search and read it, and your next message reopens it. Globe settles a thread by itself after a week without a message or a reply. It leaves pinned threads, thread groups, and threads with unsent text or an open terminal or run panel alone.
 
 Press **⌘S** to hide the sidebar. Move the pointer to the left edge of the window to bring it back for a moment.
 
@@ -102,7 +102,7 @@ The commands, edits and other steps of a reply fold into one line. While the age
 
 Press **Escape** to go from Files, Run, GitHub or the project graph back to the prompt. An open file closes first, then the file list. A tool beside the chat stays open. What you typed in Run or GitHub is still there when you return. Terminal keeps Escape for the program running in it.
 
-The round button sends a prompt. During a reply it stops the agent, or queues what you have typed. If you have scrolled up, sending jumps to the end and follows the reply. Queueing leaves you where you are reading. The queue advances on success and pauses on Stop, failure or a change of model, effort or permissions. When an agent asks for permission or asks a question, type what to do instead, then press Enter or the round button to decline with that text. Codex can’t take a reason with a decline, so Globe queues the text as a follow-up. Queued messages, and unsent text in a thread that already has messages, are held in memory.
+The round button sends a prompt. During a reply it stops the agent, or queues what you have typed. If you have scrolled up, sending jumps to the end and follows the reply. Queueing leaves you where you are reading. The queue advances on success and pauses on Stop, failure or a change of model, effort or permissions. When an agent asks for permission or asks a question, type what to do instead, then press Enter or the round button to decline with that text. Codex can’t take a reason with a decline, so Globe queues the text as a follow-up. Globe saves what you have typed and not sent. Queued messages are held in memory, and quitting loses them.
 
 ## Review on GitHub
 
@@ -146,6 +146,8 @@ Check which folder the agent will work in.
 Agents can take some actions without asking, and on **Bypass permissions** they never ask first. When an agent asks for permission, the request shows the command, or the file and the lines it changes, and every other setting of the call. Choose **Allow once** or **Deny**, or press **⌘↩** to allow. The key answers the request on screen in the focused thread, once every part of a question has a choice. A request that has only just appeared doesn’t take it, and while it says **More below** the key scrolls instead. It also does nothing while you type in a field other than the composer. Clicking **Stop** or pressing **⌘.** interrupts the agent. It doesn't undo earlier edits.
 
 Some requests also have **Allow for session**, and the card says what that button allows: a command or a pattern of commands, a folder to read, all edits and file commands such as `rm` in the thread’s folder, later changes and deletions of named files, or a network host. It comes from what Claude Code or Codex offers for that request. No key presses it. The grant lasts as long as the agent’s process. It is gone after you settle or archive the thread, change its permissions, or quit Globe, and then the agent asks again. A new model or effort ends it with your next message, and a change of permissions during a reply ends it when the reply does. Globe saves none of it, and nothing is added to the project. While something is allowed, the thread lists it above the composer, where **Ask again** ends the idle agent. Many requests have no third button. Claude Code asks every time about a command that writes a file with `>`, and Codex offers it for file changes and network hosts but not for ordinary commands.
+
+If Globe crashes, or is killed, the replies that were running are cut off. The next start ends any agent that was left running, says so in the sidebar and opens without your last thread, in case that thread caused the crash. When Globe itself failed, `crash.log` in its data folder says where in the code. It holds nothing from your threads, and Globe sends it nowhere.
 
 Globe saves your chats on your computer without encrypting them. Each provider can send your messages and relevant project content to its online service.
 

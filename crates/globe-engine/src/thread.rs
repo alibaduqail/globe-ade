@@ -497,7 +497,7 @@ impl Thread {
 
     /// Settles a thread that nobody has used for a week, or a new one that has
     /// a worktree and no text. `in_use` is the owner's reason to keep it, such as
-    /// an open terminal or unsent words. This skips the save, because the next
+    /// an open terminal. This skips the save, because the next
     /// launch reaches the same answer. Returns whether it did.
     pub fn settle_if_idle(&mut self, now_ms: u64, in_use: bool) -> bool {
         let idle = self.open()
@@ -505,6 +505,7 @@ impl Thread {
             && !self.busy()
             && !self.unread
             && !in_use
+            && self.record.draft.trim().is_empty()
             && self.queue.is_empty();
         if idle {
             self.settle();
@@ -519,10 +520,10 @@ impl Thread {
         self.record.settled = true;
     }
 
-    /// Keeps the unsent text of a thread with no turns yet. Returns whether it
-    /// did, and then the owner calls [`Thread::save_if_dirty`] once typing pauses.
+    /// Keeps the text in the composer. Returns whether it changed, and then the
+    /// owner calls [`Thread::save_if_dirty`] once typing pauses.
     pub fn keep_draft(&mut self, text: &str) -> bool {
-        if !self.record.unsent() {
+        if self.record.draft == text {
             return false;
         }
         self.record.draft = text.to_owned();
@@ -592,13 +593,14 @@ impl Thread {
                 },
             );
         }
-        if let Event::Sent(Command::Prompt(text)) = &event
-            && self.record.unsent()
-        {
-            if self.record.untitled() {
+        if let Event::Sent(Command::Prompt(text)) = &event {
+            if self.record.unsent() && self.record.untitled() {
                 self.record.name_after(text);
             }
-            self.record.draft.clear();
+            // Words written since then are still unsent.
+            if self.record.draft == *text {
+                self.record.draft.clear();
+            }
         }
         if matches!(
             event,

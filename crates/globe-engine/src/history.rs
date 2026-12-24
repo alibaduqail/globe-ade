@@ -94,7 +94,7 @@ pub struct Record {
     /// Zero means unknown, and loading replaces it with the file's time.
     #[serde(default)]
     pub updated_ms: u64,
-    /// The unsent text of a thread that has no turns yet.
+    /// The text in the composer, not sent yet.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub draft: String,
     pub session: Session,

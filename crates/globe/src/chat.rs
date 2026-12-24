@@ -25,6 +25,7 @@ use std::{
 
 mod checkout;
 mod composer;
+mod keyboard;
 mod mentions;
 mod permissions;
 mod queue;
@@ -854,6 +855,7 @@ impl Chat {
     }
 
     pub fn start_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_conversation();
         let input =
             cx.new(|cx| InputState::new(window, cx).default_value(self.record.title.clone()));
         cx.subscribe_in(&input, window, |this, _, event: &InputEvent, w, cx| {

@@ -77,6 +77,31 @@ fn heading(section: Section, first: bool) -> Div {
         .child(title)
 }
 
+/// Scrolls the sidebar so that a row, which starts at `top`, shows from the next
+/// frame on.
+fn bring_into_view(
+    scroll: &ScrollHandle,
+    top: Pixels,
+    height: Pixels,
+    view: Bounds<Pixels>,
+    window: &mut Window,
+) {
+    let above = view.top() - top;
+    let below = view.bottom() - (top + height);
+    // A row taller than the view shows from its top.
+    let by = if above > px(0.) {
+        above
+    } else if below < px(0.) {
+        below.max(above)
+    } else {
+        return;
+    };
+    let mut offset = scroll.offset();
+    offset.y += by;
+    scroll.set_offset(offset);
+    window.request_animation_frame();
+}
+
 /// The heading of a section that starts folded.
 fn fold(
     section: Section,
@@ -140,6 +165,23 @@ impl Space {
             sections[place as usize].1.push(row);
         }
         sections
+    }
+
+    /// The threads of the sidebar from top to bottom, without the settled and
+    /// archived ones.
+    pub(super) fn listed(&self, cx: &App) -> Vec<usize> {
+        let mut listed = Vec::new();
+        for (section, rows) in self.sections(cx) {
+            if self.unfolded(section).is_none() {
+                for row in rows {
+                    match row {
+                        Row::Thread(i) => listed.push(i),
+                        Row::Group(items) => listed.extend(items),
+                    }
+                }
+            }
+        }
+        listed
     }
 
     /// Whether a section shows its rows, if it is one that folds.
@@ -543,6 +585,9 @@ impl Shell {
     ) -> impl IntoElement + use<> {
         let shell = cx.entity();
         let total = rows.iter().fold(-ROW_GAP, |sum, row| sum + row.0 + ROW_GAP);
+        let space = &self.spaces[index];
+        let reveal = space.reveal.then_some(space.selected);
+        let scroll = space.list_scroll.clone();
         canvas(
             move |bounds, window, cx| {
                 let view = window.content_mask().bounds;
@@ -551,6 +596,10 @@ impl Shell {
                 for (height, row) in rows {
                     let origin = point(bounds.left(), top);
                     top += height + ROW_GAP;
+                    if reveal.is_some_and(|i| row.holds(i)) {
+                        shell.update(cx, |shell, _| shell.spaces[index].reveal = false);
+                        bring_into_view(&scroll, origin.y, height, view, window);
+                    }
                     if origin.y + height <= view.top() || origin.y >= view.bottom() {
                         continue;
                     }

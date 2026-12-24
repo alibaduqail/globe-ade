@@ -44,6 +44,7 @@ impl Chat {
             return bar
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
                     if event.keystroke.key == "escape" {
+                        cx.stop_propagation();
                         this.finish_rename(false, w, cx);
                     }
                 }))

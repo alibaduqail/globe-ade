@@ -108,10 +108,10 @@ fn threads_that_need_the_user_come_first_and_a_seen_reply_goes_quiet(cx: &mut Te
     feed(&asks, w, vec![prompt(), started(), question()]);
     feed(&works, w, vec![prompt()]);
     let order = [
-        "draft-threads",
-        "thread-1",
         "waiting-threads",
         "thread-3",
+        "draft-threads",
+        "thread-1",
         "running-threads",
         "thread-2",
     ];

@@ -5,6 +5,7 @@
 
 mod accounts;
 mod chat;
+mod crash;
 mod discovery;
 mod effort;
 mod environment;
@@ -37,6 +38,11 @@ mod work;
 use globe_engine::{archive, history, saved_file};
 use gpui::{prelude::*, *};
 use shell::{Shell, Startup};
+use signal_hook::{
+    consts::{SIGINT, SIGTERM},
+    iterator::Signals,
+    low_level,
+};
 
 fn initialize(cx: &mut App) {
     gpui_component::init(cx);
@@ -73,12 +79,44 @@ fn report_launch(started: std::time::Instant, window: &Window) {
     });
 }
 
+/// Quits as the menu does when another program asks Globe to end, such as
+/// `kill`, Control-C in `cargo run` or a Linux desktop that logs out. Left alone,
+/// these signals end the process at once, and its agents run on.
+fn quit_on_signals(cx: &App) {
+    let Ok(mut signals) = Signals::new([SIGINT, SIGTERM]) else {
+        return;
+    };
+    let (ask, asked) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        let mut again = false;
+        for signal in signals.forever() {
+            if again {
+                // Quitting got stuck, and whoever asks means it.
+                let _ = low_level::emulate_default_handler(signal);
+            }
+            again = true;
+            let _ = ask.try_send(());
+        }
+    });
+    cx.spawn(async move |cx| {
+        if asked.recv().await.is_ok() {
+            cx.update(|cx| cx.quit());
+        }
+    })
+    .detach();
+}
+
 /// Starts the app and blocks until it quits.
 pub fn run() {
     let started = std::time::Instant::now();
-    let startup = Startup::begin(spaces::Settings::path());
+    let preferences = spaces::Settings::path();
+    if let Some(folder) = preferences.as_deref().and_then(std::path::Path::parent) {
+        crash::log_to(folder);
+    }
+    let startup = Startup::begin(preferences);
     gpui_platform::application().run(move |cx: &mut App| {
         initialize(cx);
+        quit_on_signals(cx);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         let bounds = Bounds::centered(None, size(px(1320.), px(840.)), cx);
         cx.open_window(

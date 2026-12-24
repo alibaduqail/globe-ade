@@ -1,4 +1,5 @@
-//! What Globe couldn’t read, and where it is, told in the sidebar.
+//! What Globe couldn’t read, and where it is, told in the sidebar. It also says
+//! when the last run ended without quitting.
 use super::Shell;
 use crate::{history::Listing, press::Press, shell::settings::button, spaces::Damage};
 use gpui::{prelude::*, *};
@@ -86,8 +87,8 @@ fn threads_message(count: usize, folder: &Path) -> String {
     )
 }
 
-/// A warning with a button that shows the file or folder it is about.
-fn note(name: &'static str, message: String, path: PathBuf) -> Div {
+/// A warning. The button shows the file or folder it is about, if there is one.
+fn note(name: &'static str, message: String, path: Option<PathBuf>) -> Div {
     let show = if cfg!(target_os = "linux") {
         "Show folder"
     } else {
@@ -107,22 +108,23 @@ fn note(name: &'static str, message: String, path: PathBuf) -> Div {
         .text_size(px(12.))
         .text_color(rgb(0xffd2c2))
         .child(div().w_full().child(message))
-        .child(
+        .children(path.map(|path| {
             button(name, show)
                 .debug_selector(move || format!("show-{name}"))
                 .role(Role::Button)
                 .aria_label(show)
                 .acts_on(path)
-                .on_click(|path, _, cx| cx.reveal_path(path)),
-        )
+                .on_click(|path, _, cx| cx.reveal_path(path))
+        }))
 }
 
 impl Shell {
-    /// What the sidebar of a space has to say about files it couldn’t read.
+    /// What the sidebar of a space has to say about files it couldn’t read, and
+    /// about a crash.
     pub(super) fn unread_notes(&self, index: usize) -> Option<Stateful<Div>> {
         let spaces = self.unread.spaces.as_ref().map(|damage| {
             let path = damage.copy.as_ref().unwrap_or(&damage.file);
-            note("unread-spaces", spaces_message(damage), path.clone())
+            note("unread-spaces", spaces_message(damage), Some(path.clone()))
         });
         let threads = self
             .unread
@@ -130,10 +132,15 @@ impl Shell {
             .get(&self.spaces[index].project.root)
             .map(|(count, folder)| {
                 let message = threads_message(*count, folder);
-                note("unread-threads", message, folder.clone())
+                note("unread-threads", message, Some(folder.clone()))
             });
+        let crash = self.crashed.as_ref().map(|crash| {
+            let message = "Globe didn’t quit properly last time, so it opened without your last \
+                           thread. Replies that were running are cut off.";
+            note("crashed", message.into(), crash.log.clone())
+        });
         // In a short window the notes scroll, so that threads stay in sight.
-        (spaces.is_some() || threads.is_some()).then(|| {
+        (crash.is_some() || spaces.is_some() || threads.is_some()).then(|| {
             div()
                 .id("unread")
                 .flex()
@@ -141,6 +148,7 @@ impl Shell {
                 .flex_shrink_0()
                 .max_h(relative(0.45))
                 .overflow_y_scroll()
+                .children(crash)
                 .children(spaces)
                 .children(threads)
         })

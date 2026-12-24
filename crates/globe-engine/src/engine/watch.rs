@@ -72,6 +72,8 @@ pub struct Status {
     pub model: Model,
     pub effort: Option<String>,
     pub permissions: Permissions,
+    /// The running reply's, when they differ from `permissions`.
+    pub running_permissions: Option<Permissions>,
     pub unread: bool,
 }
 
@@ -96,6 +98,7 @@ impl Status {
             model: thread.model(catalog),
             effort: thread.level(catalog),
             permissions: record.permissions,
+            running_permissions: thread.still_running_on(),
             unread: summary.unread,
         }
     }

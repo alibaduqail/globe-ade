@@ -14,7 +14,7 @@ use crate::{
 use checkout::Purpose;
 use globe_core::{
     git::{Checked, Workspace},
-    runtime::{Permissions, Runtime, Settings, Update},
+    runtime::{Runtime, Settings, Update},
     session::{BlockId, Command, Decision, Event, Outcome, Status, TurnState},
 };
 use serde::{Deserialize, Serialize};
@@ -27,6 +27,7 @@ use std::{
 mod action;
 mod checkout;
 mod log;
+mod permissions;
 mod prompts;
 mod queue;
 mod requests;
@@ -134,7 +135,7 @@ pub enum Refusal {
     Paused,
     /// The thread has no prompts yet.
     Unsent,
-    /// The first prompt fixed this.
+    /// The thread has started, and only the computer changes this now.
     Sent,
     /// The model, effort or permissions are no longer what the prompt was written under.
     SettingsChanged,
@@ -509,28 +510,6 @@ impl Thread {
         self.record.settled = true;
     }
 
-    /// The first prompt settles it, so it can't change under a prompt that is on its way.
-    pub fn can_set_permissions(&self) -> bool {
-        self.record.unsent() && !self.archived() && !self.busy()
-    }
-
-    pub fn set_permissions(&mut self, permissions: Permissions) -> Result<(), Refusal> {
-        if !self.can_set_permissions() {
-            return Err(match () {
-                () if !self.record.unsent() => Refusal::Sent,
-                () if self.archived() => Refusal::Archived,
-                () => Refusal::Busy,
-            });
-        }
-        if self.record.permissions != permissions {
-            self.record.permissions = permissions;
-            self.error = None;
-            self.save();
-            self.changed();
-        }
-        Ok(())
-    }
-
     /// Keeps the unsent text of a thread with no turns yet. Returns whether it
     /// did, and then the owner calls [`Thread::save_if_dirty`] once typing pauses.
     pub fn keep_draft(&mut self, text: &str) -> bool {
@@ -841,6 +820,7 @@ impl Thread {
                 self.pending = None;
             }
         }
+        self.retire_agent();
         if self.dirty && (checkpoint || self.last_save.elapsed() >= Duration::from_secs(2)) {
             self.save()
         }

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { ThreadView } from '../src/client.ts';
 import type { OutboxItem } from '../src/outbox.ts';
-import type { Thread, ThreadState, Turn } from '../src/protocol.ts';
+import type { Permissions, Thread, ThreadState, Turn } from '../src/protocol.ts';
 import {
   ago,
   denyLabel,
@@ -15,6 +15,7 @@ import {
   newThreadRows,
   nextStep,
   otherQueued,
+  permissionNotes,
   promptRows,
   replyNotice,
   runningTurn,
@@ -316,6 +317,36 @@ test('the next step never says again what the refusal says', () => {
     for (let i = 0; i + 3 <= next.length; i++) {
       const phrase = next.slice(i, i + 3).join(' ');
       assert.ok(!said.includes(phrase), `${code} repeats "${phrase}"`);
+    }
+  }
+});
+
+test('a thread never hides or renames what a reply runs on', () => {
+  const modes: Permissions[] = ['manual', 'auto', 'bypass'];
+  const notes = (next: Permissions, running?: Permissions) =>
+    permissionNotes({
+      settings: { ...SETTINGS, permissions: next },
+      ...(running ? { running_permissions: running } : {}),
+    }).map((note) => [note.text, note.bypass]);
+
+  assert.deepEqual(permissionNotes(null), []);
+  assert.deepEqual(notes('manual'), []);
+  assert.deepEqual(notes('auto'), [['Auto', false]]);
+  assert.deepEqual(notes('bypass'), [['Bypass permissions', true]]);
+  assert.deepEqual(notes('manual', 'bypass'), [
+    ['This reply: Bypass permissions', true],
+    ['Next: Manual', false],
+  ]);
+  assert.deepEqual(notes('bypass', 'manual'), [
+    ['This reply: Manual', false],
+    ['Next: Bypass permissions', true],
+  ]);
+  for (const next of modes) {
+    for (const running of modes) {
+      // The reply's own mode is the first thing said, unless it goes unsaid as Manual.
+      const first = notes(next, running)[0];
+      if (running !== 'manual') assert.match(String(first?.[0]), new RegExp(running, 'i'));
+      assert.equal(notes(next, running).some(([, bypass]) => bypass), [next, running].includes('bypass'));
     }
   }
 });

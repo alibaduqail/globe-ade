@@ -38,6 +38,7 @@ import {
   denyText,
   isAtEnd,
   otherQueued,
+  permissionNotes,
   promptRows,
   providerName,
   replyNotice,
@@ -278,7 +279,7 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
   const queued = otherQueued(state.outbox, view);
   const gone = view?.error ?? null;
   const archived = thread?.archived || gone?.code === 'archived';
-  const permissions = status?.settings.permissions;
+  const permissions = permissionNotes(status);
   const title = visible(thread?.title ?? 'Thread');
   const spaceName = visible(space?.name ?? '');
   const branch = visible(thread?.branch ?? '');
@@ -290,7 +291,8 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
     (state.connection.phase === 'connected' || state.connection.phase === 'connecting');
   const word = thread ? stateLabel(status ?? thread) : '';
   const color = coming ? colors.link : thread && STATE_COLORS[status?.state ?? thread.state];
-  const asks = permissions && PERMISSIONS[permissions].label;
+  const asks =
+    status && (permissions.map((note) => note.text).join(', ') || PERMISSIONS.manual.label);
 
   useLayoutEffect(() => {
     const heading = (
@@ -470,23 +472,23 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
           <Notice text="This thread is archived. Restore it on your computer to continue." />
         ) : (
           <>
-            {permissions && permissions !== 'manual' ? (
-              <View style={styles.permission}>
-                <Icon
-                  name={permissions === 'bypass' ? 'warning-outline' : 'shield-checkmark-outline'}
-                  size={14}
-                  color={permissions === 'bypass' ? colors.warning : colors.muted}
-                />
-                <Text
-                  maxFontSizeMultiplier={CHROME_SCALE}
-                  style={[
-                    type.small,
-                    styles.bold,
-                    permissions === 'bypass' && { color: colors.warning },
-                  ]}
-                >
-                  {PERMISSIONS[permissions].label}
-                </Text>
+            {permissions.length ? (
+              <View style={styles.permissions}>
+                {permissions.map((note) => (
+                  <View key={note.text} style={styles.permission}>
+                    <Icon
+                      name={note.bypass ? 'warning-outline' : 'shield-checkmark-outline'}
+                      size={14}
+                      color={note.bypass ? colors.warning : colors.muted}
+                    />
+                    <Text
+                      maxFontSizeMultiplier={CHROME_SCALE}
+                      style={[type.small, styles.bold, note.bypass && { color: colors.warning }]}
+                    >
+                      {note.text}
+                    </Text>
+                  </View>
+                ))}
               </View>
             ) : null}
             <Composer
@@ -785,5 +787,6 @@ const styles = StyleSheet.create({
   pending: { gap: 8 },
   queued: { borderRadius: 18, padding: 14, gap: 4, backgroundColor: colors.raised },
   bold: { fontWeight: '600' },
-  permission: { flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 14 },
+  permissions: { flexDirection: 'row', flexWrap: 'wrap', columnGap: 16, rowGap: 2, paddingHorizontal: 14 },
+  permission: { flexDirection: 'row', alignItems: 'center', gap: 6 },
 });

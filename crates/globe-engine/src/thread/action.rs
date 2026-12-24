@@ -47,7 +47,8 @@ pub enum Action {
     SetModel(Model),
     SetEffort(String),
     StartFresh(usize),
-    SetPermissions(Permissions),
+    /// A client never does this: it changes a thread that has started.
+    ChangePermissionsAtTheComputer(Permissions),
     OpenFolder,
     CreateWorktree {
         branch: String,
@@ -112,8 +113,10 @@ impl Thread {
             Action::TakeQueued { .. } => return self.take_queued().map(Done::Text),
             Action::RemoveQueued { .. } => return self.remove_queued().map(done),
             Action::StartFresh(turn) => return self.start_fresh(turn).map(done),
-            Action::SetPermissions(permissions) => {
-                return self.set_permissions(permissions).map(done);
+            Action::ChangePermissionsAtTheComputer(permissions) => {
+                return self
+                    .change_permissions_at_the_computer(permissions)
+                    .map(done);
             }
             Action::OpenFolder => return self.open_folder().map(done),
             Action::CreateWorktree { branch, base } => {

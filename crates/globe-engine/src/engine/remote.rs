@@ -364,12 +364,16 @@ fn prompt(
     if *seen != shown {
         return Err(Rejection::SettingsChanged);
     }
+    // Once a thread has started, only the person at the computer changes what its
+    // agent may do. A client's prompt goes under the mode the thread shows.
+    if !thread.record().unsent() && settings.permissions != shown.permissions {
+        return Err(Rejection::SettingsChanged);
+    }
     if !thread.can_launch(settings.model.provider) {
         return Err(Rejection::ProviderMissing);
     }
     if settings.permissions != shown.permissions {
-        // Fixed by the first prompt.
-        let set = thread.set_permissions(settings.permissions);
+        let set = thread.set_first_permissions(settings.permissions);
         set.map_err(|_| Rejection::SettingsChanged)?;
     }
     if settings.model != shown.model {

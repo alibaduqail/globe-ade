@@ -8,12 +8,16 @@
 mod common;
 
 use common::{Computer, Keys, Phone, Watched, git};
-use globe_core::session::{Command, Event, Outcome};
+use globe_core::{
+    runtime::Permissions,
+    session::{Command, Event, Outcome},
+};
 use globe_engine::{
     accounts::Provider,
     engine::{Space, ThreadHandle},
     history::Record,
     models::{Catalog, Entry, Group, Model, State},
+    thread::Action,
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, path::PathBuf, time::Duration};
@@ -724,6 +728,24 @@ fn stop() {
     let mut replay = replying("stop", "Rewriting every file");
     replay.to(11);
     replay.say(1, &[claude::interrupted()]);
+    replay.finish();
+}
+
+#[test]
+fn permissions_changed() {
+    let mut replay = Replay::new("permissions-changed");
+    let thread = replay.asked();
+    let choose = |mode| {
+        let chosen = thread.desk(Action::ChangePermissionsAtTheComputer(mode));
+        chosen.unwrap();
+    };
+    choose(Permissions::Bypass);
+    let block = claude::start(0, json!({"type": "text"}));
+    let so_far = claude::text(0, "Running the tests.");
+    replay.start(&thread, RUN_TESTS, 1, &[block, so_far]);
+    replay.to(7);
+    // The person at the computer chooses Manual while the reply runs.
+    choose(Permissions::Manual);
     replay.finish();
 }
 

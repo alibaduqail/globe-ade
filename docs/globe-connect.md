@@ -70,7 +70,7 @@ A device accepts a list only if every entry passes, from the first on:
 4. In every later entry, `by` is on the list at that point and is a `phone` or a `computer`. A `server` may sign only its own removal.
 5. `add` names an `id` and a `channel` that were never on the list before. A device that was removed comes back with new keys.
 6. `remove` names a device that is on the list.
-7. The signature is right.
+7. The signature is right. An `id` in `add` and the first half of a signature are points of the prime order group, and not its zero. Libraries differ about other points, and one signature must not be right for one device and wrong for another.
 8. The limits hold: 1024 bytes for `body`, 200 entries, 32 devices at a time, and a `name` of 1 to 64 characters without control characters or characters that change the direction of text.
 
 A device keeps the result of its checks with the list, so that it checks each entry once.

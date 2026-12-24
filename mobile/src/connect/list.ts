@@ -39,6 +39,7 @@ export type Problem =
   | 'wrong_number'
   | 'wrong_prev'
   | 'not_one_change'
+  | 'bad_key'
   | 'bad_name'
   | 'first_entry'
   | 'signer_not_listed'
@@ -78,12 +79,23 @@ function binary(value: unknown, length: number): Found<string> {
   return decode(value, length) ? good(value) : bad('encoding');
 }
 
+/** Whether these bytes are a point of the group that keys and signatures come from. */
+function isProperPoint(bytes: Uint8Array): boolean {
+  try {
+    const point = ed25519.Point.fromBytes(bytes);
+    return !point.is0() && point.isTorsionFree();
+  } catch {
+    return false;
+  }
+}
+
 export function readDevice(value: unknown): Found<Device> {
   const found = fields(value, ['id', 'channel', 'kind', 'name']);
   if (!found.ok) return found;
   const { kind, name } = found.value;
   const id = binary(found.value.id, 32);
   if (!id.ok) return id;
+  if (!isProperPoint(decode(id.value, 32)!)) return bad('bad_key');
   const channel = binary(found.value.channel, 32);
   if (!channel.ok) return channel;
   if (kind !== 'phone' && kind !== 'computer' && kind !== 'server') return bad('malformed');
@@ -161,8 +173,12 @@ function readEntry(value: unknown): Found<Read> {
 
 function isSigned({ entry, body }: Read): boolean {
   const signature = decode(entry.sig, 64)!;
-  // Strict RFC 8032, so that every reader agrees about the same bytes.
-  return ed25519.verify(signature, join(LABEL, entry.body), decode(body.by, 32)!, { zip215: false });
+  const key = decode(body.by, 32)!;
+  // Every reader must agree about the same bytes, or a device could split the
+  // list. RFC 8032 lets them differ about points of other groups, so none pass.
+  // `readDevice` looked at the key when it was added.
+  if (!isProperPoint(signature.subarray(0, 32))) return false;
+  return ed25519.verify(signature, join(LABEL, entry.body), key, { zip215: false });
 }
 
 export type Checked = { ok: true; state: ListState } | { ok: false; problem: Problem };

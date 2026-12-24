@@ -57,7 +57,7 @@ test('each bad list fails at its last entry, with the name of the problem', () =
     assert.deepEqual(checkList(entries), { ok: false, problem }, name);
     named.add(problem);
   }
-  assert.equal(named.size, 18, 'every problem has a list');
+  assert.equal(named.size, 19, 'every problem has a list');
 });
 
 test('what a device does with a list that somebody sends', () => {

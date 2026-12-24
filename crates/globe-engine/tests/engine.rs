@@ -925,11 +925,27 @@ fn quitting_leaves_no_grant() {
     let (thread, _client) = granted(&host);
     host.engine.shutdown();
     assert!(!holds_a_grant(&thread));
-    let saved = host.dir.path().join("support");
-    for entry in fs::read_dir(saved).unwrap().flatten() {
-        let text = fs::read_to_string(entry.path()).unwrap_or_default();
-        assert!(!text.contains("git commit *"), "a grant is on disk");
-    }
+    let saved = files(&host.dir.path().join("support"));
+    // The thread is among them, with its prompt.
+    assert!(
+        saved.iter().any(|text| text.contains(r#""Go""#)),
+        "{saved:?}"
+    );
+    assert!(!saved.iter().any(|text| text.contains("git commit *")));
+}
+
+/// The text of every file under `folder`.
+fn files(folder: &Path) -> Vec<String> {
+    fs::read_dir(folder)
+        .unwrap()
+        .flat_map(|entry| {
+            let path = entry.unwrap().path();
+            match path.is_dir() {
+                true => files(&path),
+                false => vec![String::from_utf8_lossy(&fs::read(path).unwrap()).into_owned()],
+            }
+        })
+        .collect()
 }
 
 /// The reply that runs keeps what it was given, and the next one does not.

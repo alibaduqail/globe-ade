@@ -60,7 +60,7 @@ Click the project name to see every space. Type to find one, or choose **Edit th
 
 The row at the bottom of the sidebar holds the spaces you used last, and any space where an agent is working or needs you. Swipe or press **Control+Tab** to move through that row, or press **Command+1** through **Command+9** on macOS (Ctrl+1 through Ctrl+9 on Linux) to jump directly. **Pin** keeps a chat at the top of its space.
 
-The button under each draft names the model and effort the next prompt will use. Click it to change them. Each model family that Claude Code and Codex offer your account has one row, with its versions beside it. You can also search, or type an exact model ID and choose its provider. The globe beside the list sets how hard the model works: click a band, or drag up and down. Changing either during a reply affects the next prompt.
+The button under each draft names the model and effort the next prompt will use. Click it to change them. Each model family that Claude Code and Codex offer your account has one row, with its versions beside it. You can also search, or type an exact model ID and choose its provider. The slider beside the list sets how hard the highlighted model works: click a level, drag up and down, or press Tab and use Up and Down. Setting a level chooses that model, and so does Enter. Escape chooses nothing. Changing either during a reply affects the next prompt.
 
 In a new thread, the button beside it sets what the agent may do without asking. The thread keeps that choice, and the button goes away once you send the first message. Every new thread starts on **Manual**.
 

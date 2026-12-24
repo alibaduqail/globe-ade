@@ -1,0 +1,223 @@
+// A glob import would bring in `gpui::test` and make `#[gpui::test]` expand into itself.
+use super::{spaces_message, threads_message};
+use crate::{
+    history::{History, Record},
+    shell::{Shell, Startup},
+    spaces::{Damage, Project, Settings},
+    theme::Theme,
+};
+use gpui::{AppContext, Entity, TestAppContext, VisualTestContext, px, size};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+/// A data folder with a saved space for each of the projects `a`, `b` and `c`.
+struct Store {
+    dir: tempfile::TempDir,
+    projects: Vec<PathBuf>,
+}
+
+impl Store {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let projects: Vec<_> = ["a", "b", "c"].map(|name| root.join(name)).into();
+        for project in &projects {
+            fs::create_dir(project).unwrap();
+        }
+        let store = Self { dir, projects };
+        Settings {
+            projects: store
+                .projects
+                .iter()
+                .map(|root| Project {
+                    root: root.clone(),
+                    theme: Theme::for_space(0),
+                    profile: Default::default(),
+                    last_thread: None,
+                    groups: Default::default(),
+                    used_ms: 0,
+                })
+                .collect(),
+            active: 2,
+            ..Default::default()
+        }
+        .save(&store.file())
+        .unwrap();
+        store
+    }
+
+    fn file(&self) -> PathBuf {
+        self.dir.path().join("spaces.json")
+    }
+
+    /// Changes the saved spaces as another build of Globe might have written them.
+    fn edit(&self, change: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
+        let mut saved = serde_json::from_slice(&fs::read(self.file()).unwrap()).unwrap();
+        change(&mut saved);
+        self.write(&saved.to_string())
+    }
+
+    fn write(&self, text: &str) -> Vec<u8> {
+        fs::write(self.file(), text).unwrap();
+        text.into()
+    }
+
+    /// Whether a file in the data folder still holds exactly these bytes.
+    fn holds(&self, original: &[u8]) -> bool {
+        fs::read_dir(self.dir.path())
+            .unwrap()
+            .any(|entry| fs::read(entry.unwrap().path()).is_ok_and(|bytes| bytes == original))
+    }
+}
+
+/// Opens the app on a data folder, with every thread already read.
+fn open<'a>(cx: &'a mut TestAppContext, file: &Path) -> (Entity<Shell>, &'a mut VisualTestContext) {
+    cx.update(crate::initialize);
+    let mut startup = Startup::begin(Some(file.into()));
+    startup.worker.as_mut().unwrap().finish();
+    let (root, cx) = cx.add_window_view(|window, cx| {
+        let shell = cx.new(|cx| Shell::new(startup, window, cx));
+        gpui_component::Root::new(shell, window, cx)
+    });
+    let shell = root.read_with(cx, |root, _| {
+        root.view().clone().downcast::<Shell>().unwrap()
+    });
+    cx.simulate_resize(size(px(1320.), px(840.)));
+    cx.run_until_parked();
+    (shell, cx)
+}
+
+/// Adds a folder, which saves the spaces.
+fn add_folder(shell: &Entity<Shell>, cx: &mut VisualTestContext, folder: &Path) {
+    cx.update(|window, cx| {
+        shell.update(cx, |s, cx| s.open_folders(vec![folder.into()], window, cx))
+    });
+    cx.run_until_parked();
+}
+
+fn roots(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> Vec<PathBuf> {
+    shell.read_with(cx, |s, _| {
+        s.spaces
+            .iter()
+            .map(|space| space.project.root.clone())
+            .collect()
+    })
+}
+
+#[gpui::test]
+fn a_damaged_spaces_file_is_kept_and_is_not_a_first_run(cx: &mut TestAppContext) {
+    let store = Store::new();
+    let original = store.write("{\"projects\": [");
+    let (shell, cx) = open(cx, &store.file());
+    shell.read_with(cx, |s, _| {
+        assert!(s.welcome.is_none());
+        assert!(!s.placeholder);
+    });
+    add_folder(&shell, cx, &store.projects[0]);
+    assert!(store.holds(&original), "the damaged file was replaced");
+    assert!(cx.debug_bounds("unread-spaces").is_some());
+}
+
+#[gpui::test]
+fn a_project_this_build_cannot_read_does_not_take_the_others(cx: &mut TestAppContext) {
+    let store = Store::new();
+    let original = store.edit(|saved| saved["projects"][1]["theme"]["top"] = "Neon".into());
+    let (shell, cx) = open(cx, &store.file());
+    let [a, _, c] = &store.projects[..] else {
+        unreachable!()
+    };
+    assert_eq!(roots(&shell, cx), [a.clone(), c.clone()]);
+    // The space that was on screen still is.
+    shell.read_with(cx, |s, _| assert_eq!(&s.spaces[s.active].project.root, c));
+    add_folder(&shell, cx, &store.projects[1]);
+    assert!(store.holds(&original), "the original was replaced");
+    assert!(cx.debug_bounds("unread-spaces").is_some());
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn a_spaces_file_that_cannot_be_kept_is_never_saved_over(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    let store = Store::new();
+    let original = fs::read(store.file()).unwrap();
+    let mode = |mode| {
+        fs::set_permissions(store.file(), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o000);
+    let (shell, cx) = open(cx, &store.file());
+    add_folder(&shell, cx, &store.projects[0]);
+    // So do other changes, such as hiding the sidebar.
+    for _ in 0..2 {
+        shell.update_in(cx, |s, window, cx| s.toggle_sidebar(window, cx));
+    }
+    cx.run_until_parked();
+    mode(0o600);
+    assert_eq!(fs::read(store.file()).unwrap(), original);
+    assert!(cx.debug_bounds("unread-spaces").is_some());
+}
+
+#[gpui::test]
+fn a_thread_that_cannot_be_read_is_reported_in_its_space(cx: &mut TestAppContext) {
+    let store = Store::new();
+    let history = History::new(store.dir.path().into());
+    history
+        .save(&Record::new(store.projects[2].clone()))
+        .unwrap();
+    let threads = fs::read_dir(store.dir.path().join("threads/v1"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let damaged = threads.join("damaged.json");
+    fs::write(&damaged, "{").unwrap();
+
+    let (shell, cx) = open(cx, &store.file());
+    assert!(cx.debug_bounds("unread-threads").is_some());
+    // The file stays where it was.
+    assert_eq!(fs::read_to_string(&damaged).unwrap(), "{");
+    // Another space has nothing to report.
+    cx.update(|window, cx| shell.update(cx, |s, cx| s.switch(0, window, cx)));
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("unread-threads").is_none());
+}
+
+#[test]
+fn each_message_says_how_much_is_missing_and_where_it_is() {
+    let damage = |left_out, copy: Option<&str>| Damage {
+        file: "/data/spaces.json".into(),
+        left_out,
+        copy: copy.map(Into::into),
+    };
+    let kept = Some("/data/spaces-unreadable-1.json");
+    assert_eq!(
+        spaces_message(&damage(None, kept)),
+        "Couldn’t read your saved spaces. Add your folders again to get their threads back. \
+         The earlier file is kept at /data/spaces-unreadable-1.json"
+    );
+    assert!(
+        spaces_message(&damage(Some(1), kept))
+            .starts_with("Couldn’t read 1 project. Add its folder again to get its threads back.")
+    );
+    assert!(spaces_message(&damage(Some(3), kept)).starts_with("Couldn’t read 3 projects."));
+    assert_eq!(
+        spaces_message(&damage(None, None)),
+        "Couldn’t read your saved spaces or copy the file, so changes to spaces won’t be saved. \
+         Check /data/spaces.json, then restart Globe."
+    );
+    let folder = dirs::home_dir().unwrap().join("threads");
+    assert_eq!(
+        threads_message(1, &folder),
+        "Couldn’t read 1 thread. Its file is still in ~/threads"
+    );
+    assert_eq!(
+        threads_message(2, Path::new("/data/threads")),
+        "Couldn’t read 2 threads. Their files are still in /data/threads"
+    );
+}

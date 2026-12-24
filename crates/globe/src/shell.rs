@@ -152,6 +152,7 @@ pub struct Shell {
     swipe: Swipe,
     slide: Option<Slide>,
     error: Option<&'static str>,
+    unread: unread::Unread,
 }
 
 impl Shell {
@@ -165,6 +166,7 @@ impl Shell {
         let Startup {
             preferences,
             first_run,
+            damage,
             settings,
             worker,
             threads,
@@ -182,7 +184,8 @@ impl Shell {
             switcher: Self::pane(Self::switcher, cx),
             icon: settings.icon,
             sidebar_width: settings.sidebar_width,
-            sidebar_collapsed: settings.sidebar_collapsed,
+            // A collapsed sidebar would hide what couldn't be read.
+            sidebar_collapsed: settings.sidebar_collapsed && damage.is_none(),
             sidebar_drag_offset: None,
             peek: None,
             finder: None,
@@ -206,6 +209,7 @@ impl Shell {
             swipe: Swipe::default(),
             slide: None,
             error: None,
+            unread: unread::Unread::new(damage),
         };
         for project in settings.projects {
             this.insert(project, window, cx);
@@ -309,7 +313,9 @@ impl Shell {
         if self.welcome.is_some() {
             return;
         }
-        if let Some(file) = &self.preferences {
+        if let Some(file) = &self.preferences
+            && !self.unread.holds_the_only_copy()
+        {
             let snapshot = Settings {
                 active: self.active,
                 icon: self.icon,
@@ -992,6 +998,7 @@ mod switcher;
 mod thread_groups;
 mod thread_menu;
 mod threads;
+mod unread;
 mod welcome;
 
 #[cfg(test)]

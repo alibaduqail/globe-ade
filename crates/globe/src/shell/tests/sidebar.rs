@@ -2,7 +2,7 @@
 use super::{click, drag, finish_slide, setup};
 use crate::{
     chat::Chat,
-    history::Record,
+    history::{Listing, Record},
     shell::{Shell, thread_groups::DROP_HINT},
 };
 use globe_core::session::{Ask, Command, Event, Outcome};
@@ -181,7 +181,11 @@ fn a_space_that_was_never_opened_ranks_by_its_newest_thread(cx: &mut TestAppCont
             let mut record = Record::new(s.spaces[1].project.root.clone());
             record.title = "Saved".into();
             record.saved = Some(saved);
-            s.list_threads(1, Ok(vec![record]), window, cx);
+            let listing = Listing {
+                records: vec![record],
+                ..Default::default()
+            };
+            s.list_threads(1, Ok(listing), window, cx);
         })
     });
     let used =

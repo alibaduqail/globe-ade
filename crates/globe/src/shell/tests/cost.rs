@@ -2,7 +2,7 @@
 //! busy machine can't fail them and a slow change can't pass them.
 use super::{add_project, click, finish_slide, setup};
 use crate::{
-    history::Record,
+    history::{Listing, Record},
     live::Live,
     models::Catalog,
     shell::Shell,
@@ -46,7 +46,11 @@ fn records(
 
 /// Hands saved threads to the first space, as reading them from disk does.
 fn list(shell: &Entity<Shell>, cx: &mut VisualTestContext, records: Vec<Record>) {
-    cx.update(|window, cx| shell.update(cx, |s, cx| s.list_threads(0, Ok(records), window, cx)));
+    let listing = Listing {
+        records,
+        ..Default::default()
+    };
+    cx.update(|window, cx| shell.update(cx, |s, cx| s.list_threads(0, Ok(listing), window, cx)));
     cx.run_until_parked();
 }
 

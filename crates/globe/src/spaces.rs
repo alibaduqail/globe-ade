@@ -2,7 +2,8 @@ use crate::{icon::Icon, models::Model, saved_file, theme::Theme};
 use gpui::{Pixels, ScrollEvent, TouchPhase, px};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs, io,
+    fs,
+    io::{self, Write},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -76,29 +77,144 @@ impl Default for Settings {
     }
 }
 
+/// The saved spaces as found at launch.
+#[derive(Default)]
+pub struct Opened {
+    pub settings: Settings,
+    /// Nothing was saved before.
+    pub first_run: bool,
+    /// Why some or all of the saved spaces aren't here.
+    pub damage: Option<Damage>,
+}
+
+/// A saved file that couldn’t be read in full.
+pub struct Damage {
+    pub file: PathBuf,
+    /// How many projects were left out. `None` when nothing in the file could be read.
+    pub left_out: Option<usize>,
+    /// The file as it was found. Without this copy, nothing may be saved over it.
+    pub copy: Option<PathBuf>,
+}
+
 impl Settings {
+    /// Reads the saved spaces, and keeps a copy of a file that this build can’t
+    /// read in full before anything replaces it.
+    pub fn open(file: &Path) -> Opened {
+        let damaged = |settings, left_out, copy| Opened {
+            settings,
+            first_run: false,
+            damage: Some(Damage {
+                file: file.to_owned(),
+                left_out,
+                copy,
+            }),
+        };
+        let bytes = match fs::read(file) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Opened {
+                    first_run: true,
+                    ..Default::default()
+                };
+            }
+            Err(error) => {
+                eprintln!("Couldn’t open {}: {error}", file.display());
+                return damaged(Self::default(), None, None);
+            }
+        };
+        let (settings, left_out) = match Self::parse(&bytes) {
+            Ok((settings, 0)) => {
+                return Opened {
+                    settings,
+                    ..Default::default()
+                };
+            }
+            Ok((settings, count)) => (settings, Some(count)),
+            Err(error) => {
+                eprintln!("Couldn’t load {}: {error}", file.display());
+                (Self::default(), None)
+            }
+        };
+        let copy = keep(file, &bytes)
+            .inspect_err(|error| eprintln!("Couldn’t copy {}: {error}", file.display()))
+            .ok();
+        damaged(settings, left_out, copy)
+    }
+
+    /// Reads each project on its own, so that one this build can’t read doesn’t
+    /// take the others with it. Also counts those left out.
+    fn parse(bytes: &[u8]) -> serde_json::Result<(Self, usize)> {
+        let mut saved: serde_json::Value = serde_json::from_slice(bytes)?;
+        let projects = saved
+            .get_mut("projects")
+            .and_then(serde_json::Value::as_array_mut)
+            .map(std::mem::take)
+            .unwrap_or_default();
+        let mut settings: Self = serde_json::from_value(saved)?;
+        let active = settings.active;
+        let mut left_out = 0;
+        for (index, project) in projects.into_iter().enumerate() {
+            match serde_json::from_value::<Project>(project) {
+                Ok(project) if project.root.is_absolute() => settings.projects.push(project),
+                unread => {
+                    let why = unread.err().map_or_else(
+                        || "its folder is not an absolute path".to_owned(),
+                        |error| error.to_string(),
+                    );
+                    eprintln!("Couldn’t load project {}: {why}", index + 1);
+                    left_out += 1;
+                    // The same space stays on screen.
+                    if index < active {
+                        settings.active -= 1;
+                    }
+                }
+            }
+        }
+        settings.active = settings
+            .active
+            .min(settings.projects.len().saturating_sub(1));
+        Ok((settings, left_out))
+    }
+
     pub fn path() -> Option<PathBuf> {
         dirs::config_dir().map(|dir| dir.join("Globe ADE").join("spaces.json"))
     }
 
+    #[cfg(test)]
     pub fn load(file: &Path) -> io::Result<Self> {
-        let mut settings: Self = serde_json::from_slice(&fs::read(file)?)?;
-        settings
-            .projects
-            .retain(|project| project.root.is_absolute());
-        settings.active = settings
-            .active
-            .min(settings.projects.len().saturating_sub(1));
-        Ok(settings)
+        Ok(Self::parse(&fs::read(file)?)?.0)
     }
 
     pub fn save(&self, file: &Path) -> io::Result<()> {
         let directory = file.parent().unwrap_or(Path::new("."));
-        saved_file::prepare(directory, |file| {
+        let temp = saved_file::prepare(directory, |file| {
             Ok(serde_json::to_writer_pretty(file, self)?)
-        })?
-        .persist(file)?;
+        })?;
+        // On disk before it replaces the old file, so that a power loss can't leave neither.
+        temp.as_file().sync_all()?;
+        temp.persist(file)?;
         Ok(())
+    }
+}
+
+/// Copies a saved file to a name beside it that no earlier copy has.
+fn keep(file: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
+    let directory = file.parent().unwrap_or(Path::new("."));
+    let mut temp = saved_file::prepare(directory, |file| file.write_all(bytes))?;
+    temp.as_file().sync_all()?;
+    let mut number = 1;
+    loop {
+        let copy = file.with_file_name(format!("spaces-unreadable-{number}.json"));
+        // Every launch finds the same file until something saves over it.
+        if fs::read(&copy).is_ok_and(|earlier| earlier == bytes) {
+            return Ok(copy);
+        }
+        match temp.persist_noclobber(&copy) {
+            Ok(_) => return Ok(copy),
+            Err(taken) if taken.error.kind() == io::ErrorKind::AlreadyExists => temp = taken.file,
+            Err(failed) => return Err(failed.error),
+        }
+        number += 1;
     }
 }
 
@@ -236,6 +352,64 @@ mod tests {
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
         Settings::default().save(&file).unwrap();
         assert_eq!(mode(), 0o600);
+    }
+
+    #[test]
+    fn each_damaged_file_gets_its_own_private_copy_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("spaces.json");
+        let kept = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            let damage = Settings::open(&file).damage.unwrap();
+            assert_eq!(damage.left_out, None);
+            damage.copy.unwrap()
+        };
+        let first = kept("{");
+        // Another launch before anything saved over the file.
+        assert_eq!(kept("{"), first);
+        let second = kept("");
+        assert_ne!(second, first);
+        assert_eq!(std::fs::read(&first).unwrap(), b"{");
+        assert_eq!(std::fs::read(&second).unwrap(), b"");
+        for copy in [first, second] {
+            let mode = copy.metadata().unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn only_a_missing_file_is_a_first_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("spaces.json");
+        let opened = Settings::open(&file);
+        assert!(opened.first_run && opened.damage.is_none());
+        Settings::default().save(&file).unwrap();
+        let opened = Settings::open(&file);
+        assert!(!opened.first_run && opened.damage.is_none());
+        // A folder can be neither read nor copied.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let opened = Settings::open(&file);
+        assert!(!opened.first_run);
+        assert!(opened.damage.unwrap().copy.is_none());
+    }
+
+    #[test]
+    fn a_project_without_an_absolute_folder_is_counted_as_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("spaces.json");
+        let theme = serde_json::to_value(Theme::for_space(0)).unwrap();
+        let saved = serde_json::json!({
+            "projects": [{"root": "here", "theme": theme}, {"root": "/b", "theme": theme}],
+            "active": 1,
+        });
+        std::fs::write(&file, saved.to_string()).unwrap();
+        let opened = Settings::open(&file);
+        assert_eq!(opened.settings.projects.len(), 1);
+        assert_eq!(opened.settings.active, 0);
+        assert_eq!(opened.damage.unwrap().left_out, Some(1));
     }
 
     #[test]

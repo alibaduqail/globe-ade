@@ -7,6 +7,7 @@
 //! order the input has them.
 
 use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::{Component, Path};
 
@@ -122,6 +123,84 @@ pub fn summary(input: &Value, folders: &[&Path]) -> String {
         .find_map(|name| input[*name].as_str());
     let any = || input.as_object()?.values().find_map(Value::as_str);
     known.or_else(any).map(line).unwrap_or_default()
+}
+
+/// What kind of work a call does, in the order a [`tally`] names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Work {
+    Edit,
+    Command,
+    Read,
+    Search,
+    Web,
+    Agent,
+    Other,
+}
+
+impl Work {
+    pub fn of(tool: &str) -> Self {
+        match tool {
+            "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "Edit files" => Self::Edit,
+            "Bash" | "Shell" => Self::Command,
+            "Read" => Self::Read,
+            "Grep" | "Glob" => Self::Search,
+            "WebFetch" | "WebSearch" | "Web search" => Self::Web,
+            "Task" | "Agent" => Self::Agent,
+            _ => Self::Other,
+        }
+    }
+
+    /// The verb before what one call works on, or `None` where the tool's own
+    /// name says more.
+    pub fn verb(self, finished: bool) -> Option<&'static str> {
+        let (doing, done) = match self {
+            Self::Edit => ("Editing", "Edited"),
+            Self::Command => ("Running", "Ran"),
+            Self::Read => ("Reading", "Read"),
+            Self::Search => ("Searching for", "Searched for"),
+            Self::Web | Self::Agent | Self::Other => return None,
+        };
+        Some(if finished { done } else { doing })
+    }
+
+    fn count(self, n: usize, alone: bool) -> String {
+        let s = if n == 1 { "" } else { "s" };
+        match self {
+            Self::Edit => format!("edited {n} file{s}"),
+            Self::Command => format!("ran {n} command{s}"),
+            Self::Read => format!("read {n} file{s}"),
+            Self::Search => format!("searched {n} time{s}"),
+            Self::Web => format!("used the web {n} time{s}"),
+            Self::Agent => format!("asked {n} agent{s}"),
+            Self::Other if alone => format!("used {n} tool{s}"),
+            Self::Other => format!("used {n} other tool{s}"),
+        }
+    }
+}
+
+/// One line that says what several calls did, from the work and the files of
+/// each. A file that was read or edited twice counts once.
+pub fn tally<'a>(calls: impl IntoIterator<Item = (Work, &'a [String])>) -> String {
+    let mut counts = BTreeMap::<Work, (BTreeSet<&str>, usize)>::new();
+    for (work, files) in calls {
+        let (names, others) = counts.entry(work).or_default();
+        match files {
+            files if !files.is_empty() && matches!(work, Work::Edit | Work::Read) => {
+                names.extend(files.iter().map(String::as_str));
+            }
+            _ => *others += 1,
+        }
+    }
+    let alone = counts.len() == 1;
+    let parts: Vec<_> = counts
+        .into_iter()
+        .map(|(work, (names, others))| work.count(names.len() + others, alone))
+        .collect();
+    let mut line = parts.join(", ");
+    if let Some(first) = line.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    line
 }
 
 /// The first line of `text` that says something, with its spaces collapsed so
@@ -347,7 +426,7 @@ fn changed(out: &mut Vec<Block>, change: codex::items::Change, folders: &[&Path]
 
 #[cfg(test)]
 mod tests {
-    use super::{Block, Tone, blocks, summary, visible};
+    use super::{Block, Tone, Work, blocks, summary, tally, visible};
     use serde_json::{Value, json};
     use std::path::Path;
 
@@ -521,6 +600,35 @@ mod tests {
             ]
         );
         assert_eq!(line(input), "new.rs, old.rs, a.rs, c.rs");
+    }
+
+    #[test]
+    fn a_tally_counts_each_kind_of_work_and_each_file_once() {
+        let files = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let said = |calls: &[(&str, &[&str])]| {
+            let calls: Vec<_> = calls
+                .iter()
+                .map(|(tool, names)| (Work::of(tool), files(names)))
+                .collect();
+            tally(calls.iter().map(|(work, names)| (*work, &names[..])))
+        };
+        let calls: [(&str, &[&str]); 7] = [
+            ("Bash", &[]),
+            ("Read", &["a.rs"]),
+            ("Read", &["a.rs"]),
+            ("Read", &["b.rs"]),
+            ("Edit files", &["a.rs", "c.rs"]),
+            ("Shell", &[]),
+            ("Grep", &[]),
+        ];
+        assert_eq!(
+            said(&calls),
+            "Edited 2 files, ran 2 commands, read 2 files, searched 1 time"
+        );
+        assert_eq!(said(&[("mcp__maps__find", &[])]), "Used 1 tool");
+        let mixed = said(&[("Bash", &[]), ("mcp__maps__find", &[])]);
+        assert_eq!(mixed, "Ran 1 command, used 1 other tool");
+        assert_eq!(said(&[]), "");
     }
 
     #[test]

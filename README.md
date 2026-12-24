@@ -98,6 +98,8 @@ One line above a thread holds what you need most: **Changes** once the thread ha
 
 Click **Split** inside a tool to keep the conversation beside it. Narrow windows can scroll sideways across panes.
 
+The commands, edits and other steps of a reply fold into one line. While the agent works, the line names the step it is at. Afterwards it counts them, such as **Ran 6 commands, read 2 files**. Click it to see each step, and click a step to see its input and output.
+
 Press **Escape** to go from Files, Run, GitHub or the project graph back to the prompt. An open file closes first, then the file list. A tool beside the chat stays open. What you typed in Run or GitHub is still there when you return. Terminal keeps Escape for the program running in it.
 
 The round button sends a prompt. During a reply it stops the agent, or queues what you have typed. If you have scrolled up, sending jumps to the end and follows the reply. Queueing leaves you where you are reading. The queue advances on success and pauses on Stop, failure or a change of model, effort or permissions. When an agent asks for permission or asks a question, type what to do instead, then press Enter or the round button to decline with that text. Codex can’t take a reason with a decline, so Globe queues the text as a follow-up. Queued messages, and unsent text in a thread that already has messages, are held in memory.

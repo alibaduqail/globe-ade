@@ -27,9 +27,6 @@ importers:
       '@types/ws':
         specifier: ^8.18.2
         version: 8.18.2
-      miniflare:
-        specifier: 5.20261217.1
-        version: 5.20261217.1(@types/node@24.12.4)
       typescript:
         specifier: ~6.0.3
         version: 6.0.3

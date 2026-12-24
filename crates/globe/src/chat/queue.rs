@@ -32,6 +32,14 @@ impl Chat {
             .text_size(px(12.))
             .text_color(rgb(0xd6cdeb))
             .child(format!("{label} · {count}"))
+            .when(queue.may_have_gone(), |row| {
+                row.child(
+                    div()
+                        .debug_selector(|| "queue-may-have-gone".into())
+                        .text_color(rgb(0xffbba3))
+                        .child("Globe stopped while sending this. The agent may have it already."),
+                )
+            })
             .child(div().min_w_0().flex_1().truncate().child(preview));
         if !sending {
             let catalog = cx.global::<Catalog>();

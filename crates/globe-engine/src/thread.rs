@@ -42,6 +42,7 @@ pub use log::{Change, TurnHeader};
 pub(crate) use mirror::Live;
 pub use queue::Queue;
 pub use requests::{Reply, denial};
+pub(crate) use submission::Submission;
 
 /// What the agent is doing, or how its last turn ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,10 +245,10 @@ impl Thread {
     pub fn new(record: Record, archive: Option<Archive>, default_model: Model) -> Self {
         Self {
             repository: record.worktree().is_some(),
+            queue: Queue::left(record.queued.clone()),
             record,
             default_model,
             archive,
-            queue: Queue::default(),
             agent: None,
             agents: 0,
             pending: None,
@@ -507,16 +508,21 @@ impl Thread {
     /// an open terminal or unsent words. This skips the save, because the next
     /// launch reaches the same answer. Returns whether it did.
     pub fn settle_if_idle(&mut self, now_ms: u64, in_use: bool) -> bool {
-        let idle = self.open()
-            && (self.record.bare() || self.record.idle(now_ms))
-            && !self.busy()
-            && !self.unread
-            && !in_use
-            && self.queue.is_empty();
+        let idle = self.would_settle(now_ms, in_use);
         if idle {
             self.settle();
         }
         idle
+    }
+
+    /// What [`Thread::settle_if_idle`] would do.
+    pub fn would_settle(&self, now_ms: u64, in_use: bool) -> bool {
+        self.open()
+            && (self.record.bare() || self.record.idle(now_ms))
+            && !self.busy()
+            && !self.unread
+            && !in_use
+            && self.queue.is_empty()
     }
 
     fn settle(&mut self) {
@@ -573,6 +579,7 @@ impl Thread {
     pub fn save(&mut self) {
         self.last_save = Instant::now();
         self.dirty = false;
+        self.record.queued = self.queue.messages().clone();
         if let Some(archive) = &self.archive {
             let reply = archive.save(&self.record);
             self.effects.push(Effect::Save(reply));
@@ -678,23 +685,32 @@ impl Thread {
         asked: Delivered,
         purpose: Purpose,
     ) -> Result<(), Refusal> {
-        let Some(archive) = &self.archive else {
+        if self.archive.is_none() {
             self.delivered = Some((id, Err(Refusal::Unsaved)));
+        } else {
+            self.record.deliveries.push(Delivery {
+                id: id.clone(),
+                turn: None,
+                asked,
+            });
+            self.flight = Some(Flight {
+                id,
+                asked,
+                handed: false,
+            });
+        }
+        self.record_first(purpose)
+    }
+
+    /// Saves the thread, and goes on with `purpose` once that is done.
+    fn record_first(&mut self, purpose: Purpose) -> Result<(), Refusal> {
+        let Some(archive) = &self.archive else {
             return Err(self.fail_folder("Globe storage is unavailable. Nothing was sent.".into()));
         };
-        self.record.deliveries.push(Delivery {
-            id: id.clone(),
-            turn: None,
-            asked,
-        });
+        self.record.queued = self.queue.messages().clone();
         let reply = archive.save(&self.record);
         self.last_save = Instant::now();
         self.dirty = false;
-        self.flight = Some(Flight {
-            id,
-            asked,
-            handed: false,
-        });
         self.preparing = Some(Preparation::Recording(Some(purpose)));
         self.effects.push(Effect::Record(reply));
         self.changed();
@@ -893,6 +909,9 @@ impl Thread {
             drop(agent.runtime);
             while let Ok(update) = agent.updates.try_recv() {
                 if let Update::Event(event) = update {
+                    if let Event::Sent(Command::Prompt(text)) = &event {
+                        self.acknowledge_queued(text);
+                    }
                     self.record_event(event, &agent.model);
                 }
             }
@@ -906,6 +925,9 @@ impl Thread {
                 self.record_event(Event::ProcessExited { code: None }, &agent.model);
             }
         }
+        // The writer has ended, so a prompt it didn't report never went.
+        self.pause_queue();
+        self.record.queued = self.queue.messages().clone();
         if self.dirty
             && let Some(archive) = &self.archive
         {

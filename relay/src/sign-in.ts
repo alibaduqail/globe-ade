@@ -238,6 +238,19 @@ export async function signInPages(request: Request, env: Env, url: URL): Promise
   return stop(404, 'There is nothing here', 'Start again in Globe.');
 }
 
+/**
+ * The body, or `null` if it is longer than `most`. It is counted as it arrives,
+ * because a sender need not say how long it is.
+ */
+async function shortText(request: Request, most: number): Promise<string | null> {
+  let text = '';
+  for await (const piece of request.body?.pipeThrough(new TextDecoderStream()) ?? []) {
+    text += piece;
+    if (text.length > most) return null;
+  }
+  return text;
+}
+
 /** The first page: which device asks, and the ways to sign in. */
 function chooser(request: Request, env: Env, url: URL): Response {
   const c = url.searchParams.get('c') ?? '';
@@ -280,8 +293,8 @@ async function start(
   if (request.headers.get('origin') !== url.origin) {
     return stop(403, 'Start on the sign-in page', 'Open the link that Globe gave you.');
   }
-  if (Number(request.headers.get('content-length')) > 1024) return incomplete();
-  const c = new URLSearchParams(await request.text()).get('c') ?? '';
+  const form = await shortText(request, 1024);
+  const c = new URLSearchParams(form ?? '').get('c') ?? '';
   if (!decode(c, 32)) return incomplete();
   const started: Started = {
     provider: id,

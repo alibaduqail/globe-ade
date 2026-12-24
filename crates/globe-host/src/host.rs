@@ -220,7 +220,9 @@ fn wait(
             Err(RecvTimeoutError::Disconnected) => return "the socket failed",
         }
         engine.flush(UNSAVED);
-        if draining && !working {
+        // A new window can't answer this host's requests, so a turn that waits
+        // for one would keep it for ever.
+        if draining && !engine.progressing() {
             return "replaced by another build";
         }
         // With phone access on, it stays until the user stops it.

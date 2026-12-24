@@ -425,7 +425,7 @@ The `id` of a change is also its idempotency id. Never use one `id` for two diff
 | `stop` | Yes. It names a turn |
 | `pair` | No. A code works once. If the reply is lost, show a new code |
 
-A queued prompt lives only in Globe's memory. If Globe restarts before the prompt starts, `outcome` returns `outcome_unknown` and no turn has its `prompt_id`. Show it as not sent and offer to send it again.
+A queued prompt is saved too. If Globe restarts before the prompt starts, `outcome` still returns `queued`, and the prompt waits in a paused queue for the user at the computer.
 
 ## Errors
 

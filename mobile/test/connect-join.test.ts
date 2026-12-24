@@ -297,6 +297,15 @@ test('N takes only a list that adds exactly what it is, signed by who it compare
     assert.equal(failure(r.joiner), 'not_approved', name);
   }
 
+  // A code for one list does not let another one in, whoever signed it.
+  const other = room();
+  const first = other.all.state.hashes[1]!;
+  const a = createApprover({ id: phone.device.id, first }, fixedRandom('another first'));
+  round(other.joiner, { who: phone, a }, (other.joiner.start() as [JoinMessage])[0]);
+  other.joiner.confirm(1);
+  other.joiner.receive({ type: 'entries', entries: other.all.add(computer, phone).entries });
+  assert.equal(failure(other.joiner), 'not_approved');
+
   const broken = room();
   round(broken.joiner, broken.approver(phone), (broken.joiner.start() as [JoinMessage])[0]);
   broken.joiner.receive({ type: 'entries', entries: [{ body: '{}', sig: 'x' }] });

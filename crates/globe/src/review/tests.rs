@@ -181,3 +181,33 @@ fn long_patches_scroll_and_binary_files_can_be_staged(cx: &mut TestAppContext) {
     click(cx, "git-stage");
     assert_eq!(git(&checkout.root, &["show", ":file"]), "\0binary");
 }
+
+#[gpui::test]
+fn a_long_refusal_opens_at_its_reason_and_leaves_room_to_retry(cx: &mut TestAppContext) {
+    let (dir, checkout, cx) = open(cx);
+    let hooks = dir.path().join("hooks");
+    fs::create_dir(&hooks).expect("hooks folder");
+    globe_testing::script(
+        &hooks.join("pre-commit"),
+        "#!/bin/sh\ni=0; while [ $i -lt 30 ]; do echo \"checked $i\"; i=$((i+1)); done\n\
+         echo 'file:3: unused import'\nexit 1\n",
+    );
+    let hooks = hooks.to_str().expect("path");
+    git(&checkout.root, &["config", "core.hooksPath", hooks]);
+    fs::write(checkout.root.join("file"), "new\n").expect("edit");
+    click(cx, "git-refresh");
+    click(cx, "git-stage");
+    click(cx, "git-commit-message");
+    cx.simulate_input("Try");
+    click(cx, "git-commit");
+
+    let card = cx.debug_bounds("git-review").expect("review");
+    let notice = cx.debug_bounds("git-error").expect("reason");
+    let text = cx.debug_bounds("git-error-text").expect("reason text");
+    assert!(notice.size.height > px(100.), "{notice:?}");
+    assert!(notice.size.height < card.size.height * 0.4, "{notice:?}");
+    assert!(text.top() < notice.top(), "{text:?} {notice:?}");
+    assert!(text.bottom() <= notice.bottom(), "{text:?} {notice:?}");
+    let commit = cx.debug_bounds("git-commit").expect("commit");
+    assert!(card.contains(&commit.center()), "{commit:?} {card:?}");
+}

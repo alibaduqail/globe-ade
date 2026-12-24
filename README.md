@@ -42,8 +42,8 @@ Run these commands from the project directory. The first build can take several 
 
 Use the account for the agent you want to run.
 
-1. Install [Claude Code](https://code.claude.com/docs/en/quickstart) or [Codex](https://developers.openai.com/codex/cli/). In Globe, open **Settings**, then **AI subscriptions**, and sign in if needed.
-2. Click the project name at the top of the sidebar, then **Add project…**, and choose your project folder.
+1. Install [Claude Code](https://code.claude.com/docs/en/quickstart) or [Codex](https://developers.openai.com/codex/cli/). In Globe, open **Settings**, then **AI subscriptions**, and sign in if needed. When you return to Globe, it checks again for a CLI that was missing or signed out.
+2. Click the project name at the top of the sidebar, then **Add project…**, and choose your project folder. If you skipped that on first launch, an empty chat also has **Open a project folder…**.
 3. Click **New thread**, choose a model beside **Send**, and ask, "What does this project do, and which file should I read first?"
 
 The strip at the right edge of a chat is a map of the conversation. Point at it to see which prompt a part belongs to, click to jump there, or drag to skim.
@@ -60,7 +60,7 @@ Click the project name to see every space. Type to find one, or choose **Edit th
 
 The row at the bottom of the sidebar holds the spaces you used last, and any space where an agent is working or needs you. Swipe or press **Control+Tab** to move through that row, or press **Command+1** through **Command+9** on macOS (Ctrl+1 through Ctrl+9 on Linux) to jump directly. **Pin** keeps a chat at the top of its space.
 
-The button under each draft names the model and effort the next prompt will use. Click it to change them. Each model family that Claude Code and Codex offer your account has one row, with its versions beside it. You can also search, or type an exact model ID and choose its provider. The globe beside the list sets how hard the model works: click a band, or drag up and down. Changing either during a reply affects the next prompt.
+The button under each draft names the model and effort the next prompt will use. Click it to change them. Each model family that Claude Code and Codex offer your account has one row, with its versions beside it. You can also search, or type an exact model ID and choose its provider. The slider beside the list sets how hard the highlighted model works: click a level, drag up and down, or press Tab and use Up and Down. Setting a level chooses that model, and so does Enter. Escape chooses nothing. Changing either during a reply affects the next prompt.
 
 In a new thread, the button beside it sets what the agent may do without asking. The thread keeps that choice, and the button goes away once you send the first message. Every new thread starts on **Manual**.
 
@@ -87,7 +87,7 @@ Click a member to return to the group and focus that pane. Drag one member onto 
 Press **⌘K** to find a space, thread, file or action. The command bar looks for files in the focused thread.
 
 - **Terminal** opens a shell in the thread’s working folder. Return to chat or switch spaces to leave it running. **End** closes it. You can also toggle Terminal with Control and backtick.
-- **Run** saves setup, build and launch commands for the space. Each thread runs its own copy when you click **Run**. Environment overrides apply to those commands and are stored locally in plain text. Keep credentials out of these fields.
+- **Run** saves setup, build and launch commands for the space. Each thread runs its own copy when you click **Run**, and Globe keeps the commands. Environment overrides apply to those commands. Globe keeps them only when you click **Save**, and stores them locally in plain text. Keep credentials out of these fields.
 - **Files** previews text and adds an editable path to your draft. You can also type **@** and part of a filename.
 
 Click **Split** inside a tool to keep the conversation beside it. Narrow windows can scroll sideways across panes.
@@ -146,7 +146,7 @@ Check which folder the agent will work in.
 - **With Git**, sending the first message or opening a tool in a new chat creates a separate worktree from the selected base. Newer edits stay in your original folder. When the agent finishes, click **Changes** to review its work.
 - **Without Git**, agents edit files directly in the folder you opened. All chats for that project share those files.
 
-Agents can take some actions without asking, and on **Bypass permissions** they never ask first. When an agent asks for permission, choose **Allow once** or **Deny**. Clicking **Stop** interrupts the agent. It doesn't undo earlier edits.
+Agents can take some actions without asking, and on **Bypass permissions** they never ask first. When an agent asks for permission, the request shows the command, or the file and the lines it changes, and every other setting of the call. Choose **Allow once** or **Deny**. Clicking **Stop** interrupts the agent. It doesn't undo earlier edits.
 
 Globe saves your chats on your computer without encrypting them. Each provider can send your messages and relevant project content to its online service.
 

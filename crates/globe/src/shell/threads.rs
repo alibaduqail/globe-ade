@@ -1,7 +1,7 @@
 use super::{Page, Shell, Space, startup::Threads, thread_groups::Row};
 use crate::{
-    chat::{Changed, Chat, Focused, Settled, Summary},
-    history::{Record, millis},
+    chat::{Changed, Chat, Focused, Settled, Summary, scratch::OpenProject},
+    history::{Listing, Record, millis},
     press::Press,
 };
 use globe_engine::engine::ThreadHandle;
@@ -251,6 +251,10 @@ impl Shell {
             shell.leave_settled(chat, window, cx);
         })
         .detach();
+        cx.subscribe_in(&chat, window, |shell, _, _: &OpenProject, window, cx| {
+            shell.choose_folder(window, cx);
+        })
+        .detach();
         // A streaming reply notifies the chat all the time. The sidebar only
         // draws again for what it shows.
         let mut shown = chat.read(cx).summary().into_owned();
@@ -354,15 +358,20 @@ impl Shell {
     pub(super) fn list_threads(
         &mut self,
         i: usize,
-        result: Result<Vec<Record>, String>,
+        result: Result<Listing, String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Ok(records) = result else {
+        let Ok(listing) = result else {
             self.error = Some("Couldn’t load threads");
             cx.notify();
             return;
         };
+        let root = &self.spaces[i].project.root;
+        if self.unread.threads(root, &listing) && i == self.active {
+            cx.notify();
+        }
+        let records = listing.records;
         let space = &self.spaces[i];
         let records: Vec<_> = records
             .into_iter()

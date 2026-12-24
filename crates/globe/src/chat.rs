@@ -23,6 +23,7 @@ mod mentions;
 mod permissions;
 mod queue;
 mod requests;
+pub(crate) mod scratch;
 mod selection;
 use checkout::Page;
 mod tools;

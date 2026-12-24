@@ -379,8 +379,10 @@ impl Engine {
         let Some(archive) = &self.0.archive else {
             return Ok(());
         };
-        let records = archive.load(project.to_owned()).recv_blocking();
-        for record in records.map_err(|_| "Globe storage stopped.".to_owned())?? {
+        // The window reads them too, and says which files it couldn't.
+        let listing = archive.load(project.to_owned()).recv_blocking();
+        let listing = listing.map_err(|_| "Globe storage stopped.".to_owned())??;
+        for record in listing.records {
             self.adopt(record, default_model.clone());
         }
         self.loaded(project);

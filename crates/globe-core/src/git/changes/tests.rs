@@ -216,10 +216,148 @@ fn push_only_the_thread_branch_and_reject_non_fast_forward_updates() {
         "refs/heads/globe/task"
     );
     git(root, &["commit", "--amend", "-m", "divergent"]);
-    assert!(push(&target, &git(root, &["rev-parse", "HEAD"])).is_err());
+    assert_eq!(
+        push(&target, &git(root, &["rev-parse", "HEAD"])).expect_err("divergent"),
+        "Push rejected: origin/globe/task has commits this branch doesn’t.\n\
+         Open this thread’s Terminal, run git pull --rebase origin globe/task, then push again."
+    );
     assert_eq!(
         git(&remote, &["log", "-1", "--format=%s", "globe/task"]),
         "first"
+    );
+}
+
+/// Points the thread's checkout at hooks of its own.
+fn hook(dir: &Path, target: &Target, name: &str, script: &str) {
+    let hooks = dir.join("hooks");
+    fs::create_dir_all(&hooks).expect("hooks folder");
+    globe_testing::script(&hooks.join(name), &format!("#!/bin/sh\n{script}"));
+    let hooks = hooks.to_str().expect("path");
+    git(&target.root, &["config", "core.hooksPath", hooks]);
+}
+
+/// A thread with one commit to push to a bare origin.
+fn ready_to_push(dir: &Path, target: &Target) -> String {
+    git(dir, &["init", "--bare", "origin.git"]);
+    let remote = dir.join("origin.git");
+    let remote = remote.to_str().expect("path");
+    git(&target.root, &["remote", "add", "origin", remote]);
+    fs::write(target.root.join("shared"), "published\n").expect("edit");
+    git(&target.root, &["commit", "-am", "work"]);
+    git(&target.root, &["rev-parse", "HEAD"])
+}
+
+#[test]
+fn a_taken_branch_name_is_named() {
+    let (dir, target) = fixture();
+    git(&target.project, &["branch", "taken"]);
+    assert_eq!(
+        create(&target.project, &dir.path().join("second"), "taken", None).expect_err("taken"),
+        "fatal: a branch named 'taken' already exists"
+    );
+}
+
+#[test]
+fn a_commit_hook_shows_the_end_of_what_it_printed() {
+    let (dir, target) = fixture();
+    hook(
+        dir.path(),
+        &target,
+        "pre-commit",
+        "echo 'Running lint...'\n\
+         i=0; while [ $i -lt 500 ]; do echo \"checked file $i\"; i=$((i+1)); done\n\
+         printf '\\033[31mretry.py:3: unused import\\033[0m\\n\\t1 error\\007\\n' >&2\n\
+         exit 1\n",
+    );
+    fs::write(target.root.join("shared"), "changed\n").expect("edit");
+    stage(&target, &file(Area::Working, 'M', "shared")).expect("stage");
+    let reason = commit(&target, "Try").expect_err("hook refused");
+    assert!(
+        reason.ends_with("checked file 499\nretry.py:3: unused import\n    1 error"),
+        "{reason}"
+    );
+    assert!(reason.starts_with("…\n"), "{reason}");
+    assert!(reason.lines().count() <= 41, "{reason}");
+}
+
+#[test]
+fn an_empty_commit_says_nothing_is_staged() {
+    let (_dir, target) = fixture();
+    fs::write(target.root.join("shared"), "not staged\n").expect("edit");
+    assert_eq!(
+        commit(&target, "Empty").expect_err("nothing staged"),
+        "Nothing is staged. Stage a file, then commit."
+    );
+}
+
+#[test]
+fn a_hook_on_the_remote_is_not_reported_as_missing_commits() {
+    let (dir, target) = fixture();
+    let head = ready_to_push(dir.path(), &target);
+    globe_testing::script(
+        &dir.path().join("origin.git/hooks/pre-receive"),
+        "#!/bin/sh\necho 'This branch is protected.'\n\
+         echo 'Rules: https://user:hunter2@example.invalid/rules'\nexit 1\n",
+    );
+    assert_eq!(
+        push(&target, &head).expect_err("remote refused"),
+        "remote: This branch is protected.\n\
+         remote: Rules: (URL hidden)\n\
+         The remote refused the push: pre-receive hook declined."
+    );
+}
+
+#[test]
+fn a_push_hook_shows_its_output_but_no_url() {
+    let (dir, target) = fixture();
+    let head = ready_to_push(dir.path(), &target);
+    hook(
+        dir.path(),
+        &target,
+        "pre-push",
+        "echo 'Running tests...'\necho 'to https://user:hunter2@example.invalid/x'\n\
+         echo '2 tests failed' >&2\nexit 1\n",
+    );
+    assert_eq!(
+        push(&target, &head).expect_err("hook refused"),
+        "Running tests...\nto (URL hidden)\n2 tests failed"
+    );
+}
+
+#[test]
+fn a_refused_sign_in_says_to_check_credentials() {
+    let (dir, target) = fixture();
+    let head = ready_to_push(dir.path(), &target);
+    let ssh = dir.path().join("refuse");
+    globe_testing::script(
+        &ssh,
+        "#!/bin/sh\necho 'git@example.invalid: Permission denied (publickey).' >&2\nexit 255\n",
+    );
+    let url = format!("ext::{}", ssh.display());
+    git(&target.root, &["remote", "set-url", "origin", &url]);
+    git(&target.root, &["config", "protocol.ext.allow", "always"]);
+    assert_eq!(
+        push(&target, &head).expect_err("sign-in refused"),
+        "git@example.invalid: Permission denied (publickey).\n\
+         Git couldn’t sign in to origin. Check your credentials, then push again."
+    );
+}
+
+#[test]
+fn an_unreachable_origin_keeps_the_reason_and_hides_the_password() {
+    let (dir, target) = fixture();
+    let head = ready_to_push(dir.path(), &target);
+    let url = "https://user:hunter2@127.0.0.1:1/x.git";
+    git(&target.root, &["remote", "set-url", "origin", url]);
+    let reason = push(&target, &head).expect_err("nothing listens on port 1");
+    assert!(reason.contains("127.0.0.1 port 1"), "{reason}");
+    assert!(
+        reason.ends_with("Git couldn’t reach origin. Check its URL, your access and your network, then push again."),
+        "{reason}"
+    );
+    assert!(
+        !reason.contains("://") && !reason.contains("hunter2"),
+        "{reason}"
     );
 }
 

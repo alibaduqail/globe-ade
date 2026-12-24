@@ -1,4 +1,4 @@
-use crate::history::{History, Record};
+use crate::history::{History, Listing, Record};
 use async_channel::{Receiver, Sender};
 use globe_core::git::{self, Worktree};
 use std::{path::PathBuf, thread};
@@ -6,7 +6,7 @@ use std::{path::PathBuf, thread};
 type Reply<T> = Sender<Result<T, String>>;
 
 enum Job {
-    Load(PathBuf, Reply<Vec<Record>>),
+    Load(PathBuf, Reply<Listing>),
     Save(Box<Record>, Reply<()>),
     Create {
         record: Box<Record>,
@@ -44,7 +44,7 @@ impl Worker {
             while let Ok(job) = rx.recv_blocking() {
                 match job {
                     Job::Load(project, reply) => {
-                        let _ = reply.try_send(history.load(&project));
+                        let _ = reply.try_send(history.list(&project));
                     }
                     Job::Save(record, reply) => {
                         let _ = reply.try_send(history.save(&record));
@@ -129,7 +129,7 @@ impl Archive {
         rx
     }
 
-    pub fn load(&self, project: PathBuf) -> Receiver<Result<Vec<Record>, String>> {
+    pub fn load(&self, project: PathBuf) -> Receiver<Result<Listing, String>> {
         let (tx, rx) = async_channel::bounded(1);
         let _ = self.queue.try_send(Job::Load(project, tx));
         rx
@@ -157,7 +157,7 @@ mod tests {
         record.title = "Renamed".into();
         drop(worker.archive.save(&record));
         let reply = worker.archive.load(record.project.clone());
-        let records = reply.recv_blocking().unwrap().unwrap();
+        let records = reply.recv_blocking().unwrap().unwrap().records;
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].title, record.title);
 

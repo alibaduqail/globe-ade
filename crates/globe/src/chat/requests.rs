@@ -60,7 +60,7 @@ impl Chat {
 
     pub(super) fn request_panel(
         &self,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
         let request = self.thread.read(|thread| {
@@ -82,6 +82,14 @@ impl Chat {
                 input,
                 description,
             } => {
+                let folder = self.working_directory();
+                let input = globe_core::readable::blocks(input, &[&folder]);
+                let tool = globe_core::readable::visible(tool);
+                // A description that the input also holds is drawn once.
+                let description = description
+                    .as_deref()
+                    .map(|d| globe_core::readable::visible(d).into_owned());
+                let description = description.filter(|d| input.iter().all(|b| b.text != *d));
                 content = content
                     .child(
                         div()
@@ -89,12 +97,7 @@ impl Chat {
                             .child(format!("Allow {provider} to use {tool}?",)),
                     )
                     .when_some(description.clone(), |s, d| s.child(d))
-                    .child(
-                        div()
-                            .font_family("Menlo")
-                            .text_size(px(12.))
-                            .child(format!("{input:#}")),
-                    );
+                    .child(crate::readable::all(input));
                 ("Allow once", true)
             }
             Ask::Question { questions, .. } => {
@@ -182,7 +185,12 @@ impl Chat {
                 .border_1()
                 .border_color(rgb(0x645b79))
                 .text_size(px(13.))
-                .child(content)
+                .child(crate::readable::with_more_below(
+                    format!("request-scroll-{}", request.id.as_str()).into(),
+                    content,
+                    window,
+                    cx,
+                ))
                 .child(
                     div()
                         .flex()

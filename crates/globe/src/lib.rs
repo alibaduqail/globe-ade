@@ -24,6 +24,7 @@ mod models;
 mod motion;
 mod palette;
 mod press;
+mod readable;
 mod review;
 mod runner;
 mod shell;

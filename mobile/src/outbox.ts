@@ -26,6 +26,10 @@ export function settle(item: OutboxItem, reply: Reply): OutboxItem {
   const { id, message } = item;
   if (reply.kind === 'lost') return { id, message, state: 'unknown' };
   if (reply.kind === 'not_sent') return { id, message, state: 'not_sent' };
+  // The computer wrote it down and can't say whether it ran. It must keep its id.
+  if (reply.kind === 'error' && reply.error.code === 'outcome_unknown') {
+    return { id, message, state: 'unknown' };
+  }
   if (reply.kind === 'error') return { id, message, state: 'not_sent', error: reply.error };
   const { result } = reply;
   if (result.kind === 'queued') return { id, message, state: 'queued' };

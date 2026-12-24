@@ -114,7 +114,7 @@ test('each prompt on its way says where it is and what can be done', () => {
     ['Not sent', ['again', 'edit', 'discard']],
   ]);
   assert.deepEqual(only([prompt('unknown')], undefined), [
-    ['Unknown: it may have arrived', ['again', 'discard']],
+    ['Unknown: it may have arrived', ['again', 'edit', 'discard']],
   ]);
   // Nothing can be sent while offline, so nothing offers to.
   assert.deepEqual(only([prompt('unknown')], undefined, false), [

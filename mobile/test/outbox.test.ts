@@ -199,6 +199,20 @@ test('unpairing without a connection still forgets, and says so', async () => {
   assert.equal(r.connection().phase, 'stopped');
 });
 
+test('a prompt the computer cannot vouch for keeps its id', () => {
+  const r = connected();
+  const id = send(r);
+  // Globe saved the id, then crashed before the agent confirmed the prompt.
+  reconnect(r);
+  const error = { code: 'outcome_unknown', message: "Globe can't tell." };
+  r.socket().reply('outcome', { kind: 'outcome', error });
+  assert.deepEqual(items(r), [['Add a toggle.', 'unknown']]);
+  assert.equal(r.client.sendAgain(id), id);
+  // The same id gets the same answer.
+  r.socket().refuse('send_prompt', 'outcome_unknown');
+  assert.deepEqual(items(r), [['Add a toggle.', 'unknown']]);
+});
+
 test('a late answer about an item does not undo sending it again', () => {
   const r = connected();
   const id = send(r);

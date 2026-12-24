@@ -251,6 +251,8 @@ Send it when the user has seen the thread. The computer then counts it as read t
 {"type":"reply","id":"00000000-0000-4000-8000-000000000023","result":{"kind":"outcome","result":{"kind":"started"}}}
 ```
 
+The `error` in a result can be `outcome_unknown` too. The host saved the prompt's `id` and stopped before the agent confirmed the prompt, so it may have run. The host gives the same answer from then on. Show it as unknown and keep its `id`.
+
 If the host has no record of it, the reply is the error `outcome_unknown`:
 
 ```json

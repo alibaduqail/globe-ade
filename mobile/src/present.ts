@@ -94,9 +94,11 @@ function promptRow(item: OutboxItem, connected: boolean): PromptRow {
       return {
         ...row,
         label: 'Unknown: it may have arrived',
-        detail: 'Check the thread. Sending again can’t run it twice.',
+        // The computer may never know, so there has to be a way on. Offline, it
+        // may still have an answer.
+        detail: 'Check the thread. Sending again can’t run it twice. Edited, it is a new prompt.',
         warn: true,
-        actions: [...again, 'discard'],
+        actions: connected ? ['again', 'edit', 'discard'] : ['discard'],
       };
   }
 }

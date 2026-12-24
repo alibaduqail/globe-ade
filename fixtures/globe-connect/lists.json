@@ -808,6 +808,38 @@
       ]
     },
     {
+      "name": "a signature outside the group",
+      "problem": "bad_signature",
+      "entries": [
+        {
+          "body": "{\"v\":1,\"n\":0,\"prev\":null,\"at\":1800000000000,\"by\":\"3D0pTF8mwwJy_tjrRm8wO7zSJjbMtmfZgE2U4_zB-VY\",\"add\":{\"id\":\"3D0pTF8mwwJy_tjrRm8wO7zSJjbMtmfZgE2U4_zB-VY\",\"channel\":\"Lo2BAH-ezhFxhMo-oIgbVkx5gjL_-70zJL2HDNyWtHU\",\"kind\":\"phone\",\"name\":\"Test phone\"}}",
+          "sig": "DTGsgiecAzNfrOyGRB14Heunw2KYuwBwfjLdP_p5lhOtjOKcdu6TLRe9mWTCwM07LfsMXGfY2rEShh-n2e0yDw"
+        },
+        {
+          "body": "{\"v\":1,\"n\":1,\"prev\":\"lIb_Lb-qJ555xMeomL4JJ-dcht0nQcDlzh9YilGLyu0\",\"at\":1800000000001,\"by\":\"3D0pTF8mwwJy_tjrRm8wO7zSJjbMtmfZgE2U4_zB-VY\",\"add\":{\"id\":\"qTAUs6ydR4pLm2LH5x-MP3W1AE8YBdBUoDT_Qqqm-LE\",\"channel\":\"4Accimkr9ZwNh3qV5nVLRyMNEUGgjisGga-9oE23mxk\",\"kind\":\"computer\",\"name\":\"Test computer\"}}",
+          "sig": "hyLMovaWbfmrsruVOM6l_dr4gWxkMa_Yx6jghFY_MNX51ZtCquFgC8EBmY8SrrgiIku-C1AjyAm4oqhZlRfjCg"
+        },
+        {
+          "body": "{\"v\":1,\"n\":2,\"prev\":\"PlwAAfwJvkbKAe0b1HAvLihvShy8-PwtMnhbVYD8pmY\",\"at\":1800000000002,\"by\":\"3D0pTF8mwwJy_tjrRm8wO7zSJjbMtmfZgE2U4_zB-VY\",\"add\":{\"id\":\"LBPypNTdX_tIh5QvBsxGJQBOtoRH2WQ-1SEoj2o7-U4\",\"channel\":\"l5D8Ecnw-bsqYLEa_Qqko0Lbe2hcxFEnYBFsm8VIXho\",\"kind\":\"server\",\"name\":\"Test server\"}}",
+          "sig": "lXpHWZeqd8zynt4VUa8kI5rX_201FDFYdOO4mKIK87mK61LFr_W11gROkexw9tjPGpEZhaxoQQ9juTv61b9tDw"
+        },
+        {
+          "body": "{\"v\":1,\"n\":3,\"prev\":\"9rpPFfE7PaMB_8Fl7j7UITENLEg73pL-sW-0JPihWyM\",\"at\":1800000000000,\"by\":\"3D0pTF8mwwJy_tjrRm8wO7zSJjbMtmfZgE2U4_zB-VY\",\"add\":{\"id\":\"eQNnzQ4GWvja9X0puAv0MnHsrsBgVHmlL1n8sDUL-Gs\",\"channel\":\"KLREFjV5Mj6OvbX1-nAcBHDBf4cKsimohK0A2NjobXc\",\"kind\":\"phone\",\"name\":\"Test tablet\"}}",
+          "sig": "dY65gKNP1HoPdwCxN0nkAuMA6hwNrtkyeOQlSbC8qDlIka_nYNsMRZuTbI20J8AbU-Qm8w7pwGQfM9TQDudJBQ"
+        }
+      ]
+    },
+    {
+      "name": "a key outside the group",
+      "problem": "bad_key",
+      "entries": [
+        {
+          "body": "{\"v\":1,\"n\":0,\"prev\":null,\"at\":1800000000001,\"by\":\"nuS6zDpw1puq-3nq4gyHrlKN0cHgT6GexsCnX4HnSeQ\",\"add\":{\"id\":\"nuS6zDpw1puq-3nq4gyHrlKN0cHgT6GexsCnX4HnSeQ\",\"channel\":\"Lo2BAH-ezhFxhMo-oIgbVkx5gjL_-70zJL2HDNyWtHU\",\"kind\":\"phone\",\"name\":\"Test phone\"}}",
+          "sig": "HTBGYJouWqi-eq10ilrPpht2_f4cET288JhmuRG1_P2Kr-wldBdcDfl60OJHg6hc1NEtp8CHVEeSWA3hsQFVAA"
+        }
+      ]
+    },
+    {
       "name": "signed by a removed device",
       "problem": "signer_not_listed",
       "entries": [

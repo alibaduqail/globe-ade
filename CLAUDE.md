@@ -14,7 +14,7 @@ These are assumptions the owner can overturn, not settled decisions. Build on th
 - It is single-user, with no accounts, cloud, or sync of its own. globe keeps its state on the local machine. The agents it drives still call their own remote model services.
 - Each task gets its own git worktree. A worktree separates changes. It is not a security sandbox.
 - It borrows Arc's organizing ideas (spaces, pinned items, split view, a command bar) and its feel. It does not copy Arc's branding or exact visuals.
-- Treat every push as public. Keep secrets, personal details and real chat text out of commits, fixtures and screenshots. The owner plans an MIT license. Adding it is the owner's call.
+- Treat every push as public. Keep secrets, personal details and real chat text out of commits, fixtures and screenshots. The license is MIT.
 
 The feature set is undecided.
 
@@ -68,6 +68,7 @@ Run `. "$HOME/.cargo/env"` first in a fresh shell.
 - `scripts/perf.sh` prints the UI thread cost of startup, streaming, the waiting globe, saving, frames and the project graph. Compare two commits on the same machine, in alternating runs. `scripts/perf-launch.sh` times the real window.
 - `scripts/film.sh <out-dir> [ms,ms,…]` draws a scripted turn of a chat off screen and saves pictures of it, without opening a window.
 - `scripts/screenshot.sh "$PWD/.verify/globe/<name>.png"` saves a picture of the real window.
+- `scripts/package.sh` builds the archive that people download. To release, raise `version` in [Cargo.toml](Cargo.toml), add its section to [CHANGELOG.md](CHANGELOG.md), merge, then push a tag such as `v0.1.0`. The [release workflow](.github/workflows/release.yml) builds, starts and publishes the archives.
 - `scripts/open.sh` opens the app for the owner to try, and leaves it open. Use it whenever they ask to see the app.
 
 Use the `verify-globe` skill in `.claude/skills/` to prove any change a user can see.
@@ -95,7 +96,7 @@ The [CI workflow](.github/workflows/ci.yml) runs the tests below with `cargo tes
 | Write a shortcut once, as `secondary-`, for Command on macOS and Control on Linux. | [shortcuts.rs](crates/globe/src/shell/shortcuts.rs) binds them and reads their labels back. [Source rules](crates/globe-core/tests/source_rules.rs) reject `cmd-` and `⌘` elsewhere. A [shell test](crates/globe/src/shell/tests.rs) runs the app as Linux on any system. |
 | Write a fake CLI or Git hook in a test with `globe_testing::script`. | Linux can refuse to run a script that a test wrote itself, and macOS never does. The [helper](crates/globe-testing/src/lib.rs) makes the script read-only, so editing it in place fails everywhere. [Source rules](crates/globe-core/tests/source_rules.rs) reject making one executable by hand. |
 | Name the real value in a label. Never write "Default" or "space default". | [Source rules](crates/globe-core/tests/source_rules.rs) reject both. `models::name` gives the name of a model. |
-| Run `scripts/check.sh` before work is called done, and merge only when CI's `linux` check is green. | CI runs the same script. Nothing stops a red merge until the owner protects `main` on GitHub. macOS jobs can be cancelled when GitHub has no runner, so `linux` is the check to wait for. |
+| Run `scripts/check.sh` before work is called done, and merge only when CI's `linux` check is green. | CI runs the same script, and GitHub refuses a merge into `main` without a green `linux`. macOS jobs can be cancelled when GitHub has no runner, so `linux` is the check to wait for. |
 | Keep unsafe Rust out of the workspace. | The workspace lint forbids `unsafe_code`. |
 | Keep experiments out of the app and GPUI out of `globe-core` and `globe-engine`. | Review imports and check `cargo tree --locked -p globe-core`. A [test](crates/globe-engine/tests/no_gpui.rs) reads the tree of `globe-engine`. |
 | Export from `globe-core` and `globe-engine` only what the app or the listener for the phone app calls. To add a parameter, change the function instead of adding a second one. | [callers.rs](crates/globe-core/tests/callers.rs) names each export that no crate uses outside tests. Helpers for tests go behind the `test-support` feature. |

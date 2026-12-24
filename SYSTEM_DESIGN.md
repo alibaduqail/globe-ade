@@ -509,7 +509,7 @@ This section applies, because transcripts reach tens of megabytes per thread and
 | Globe creates a worktree, then the record save fails | An error on the chat | The worktree path follows from the thread id, so the next save reconnects them. |
 | A second Globe instance runs | Lost updates and a doubly resumed provider session | **Now:** not handled. **Target:** the host holds the data dir lock, and a second window connects to the same host. |
 | The user moves or renames a project folder | The project's threads disappear from its space | **Now:** not handled, because the store key is a UUIDv5 of the path. See §14. |
-| A release is bad | Depends on the bug | CI keeps build artifacts for each commit. Install an earlier one. §7.2 keeps the data readable. |
+| A release is bad | Depends on the bug | Install an earlier one from the releases page. §7.2 keeps the data readable. |
 
 **Target:** each crash point in the event-log store must converge on the next load.
 
@@ -626,7 +626,7 @@ Globe writes each session to one store, so there are no dual writes. The provide
 - **Logs:** load problems go to stderr with their reason, and the sidebar says what is missing. Globe installs no logger. The WebSocket library logs whole messages at trace level, keys included, and [source rules](crates/globe-core/tests/source_rules.rs) reject installing one. A panic hook writes the time, version, thread name, source location and backtrace to `crash.log` in the data dir, which holds the newest 256 KiB. It leaves out the panic message, which can contain transcript text. It can't record a kill, a loss of power or a crash inside a system library. After any of them, the sidebar says that Globe didn't quit properly and offers to show the log if there is one. Nothing is uploaded.
 - **Metrics:** `Session::diagnostics` counts discrepancies, unrecognized events and unmatched events for each thread. Badges show agent state and save errors. **Target:** show the diagnostics in a debug view, and warn when a save takes longer than 100 ms.
 - **Verification:** `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`, and the `verify-globe` skill, which screenshots the real window.
-- **Deploy:** GitHub Actions builds an ad-hoc signed macOS app and a Linux x86-64 binary for each commit. The macOS app is not notarized. To roll back, install an earlier artifact.
+- **Deploy:** a version tag makes GitHub Actions build an ad-hoc signed macOS app and a Linux x86-64 binary, start both, and publish them with their checksums and the licenses of every library inside. The macOS app is not notarized. To roll back, install an earlier release.
 - **Dependencies:** `cargo audit` runs daily and `cargo deny` checks licenses on each push. GPUI versions are pinned exactly.
 - **Config & secrets:** Globe stores no secrets. Each CLI keeps its own sign-in.
 - **Cost:** Globe itself costs nothing to run. Model usage bills to the user's provider accounts.

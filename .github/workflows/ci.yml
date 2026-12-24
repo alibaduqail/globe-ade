@@ -19,20 +19,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: scripts/check.sh
 
-  release:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: rustup show
-      - uses: Swatinem/rust-cache@v2
-      - run: scripts/bundle.sh
-      - run: ditto -c -k --sequesterRsrc --keepParent 'target/release/Globe ADE.app' target/globe-macos.zip
-      - uses: actions/upload-artifact@v4
-        with:
-          name: globe-macos
-          path: target/globe-macos.zip
-          if-no-files-found: error
-
   linux:
     runs-on: ubuntu-latest
     steps:
@@ -41,13 +27,6 @@ jobs:
       - run: rustup show
       - uses: Swatinem/rust-cache@v2
       - run: scripts/check.sh
-      - run: cargo build --release --locked -p globe
-      - run: tar -C target/release -czf target/globe-linux-x86_64.tar.gz globe
-      - uses: actions/upload-artifact@v4
-        with:
-          name: globe-linux-x86_64
-          path: target/globe-linux-x86_64.tar.gz
-          if-no-files-found: error
 
   # The phone app. It only runs when the app or the recorded exchanges changed.
   mobile:

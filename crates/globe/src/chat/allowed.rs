@@ -23,19 +23,27 @@ fn list(
 ) -> Div {
     let lines = grants.iter().map(|grant| {
         let (words, value) = readable::grant(grant);
+        // A short value fits beside its words. A long one goes under them.
+        let beside = value
+            .as_ref()
+            .is_some_and(|value| !value.contains('\n') && words.len() + value.len() <= 60);
+        let value = value.map(|value| {
+            div()
+                .min_w_0()
+                .when(!beside, |el| el.pl(px(10.)))
+                .font_family("Menlo")
+                .text_size(px(12.))
+                .child(value)
+        });
         div()
             .flex()
-            .flex_col()
             .flex_shrink_0()
+            .map(|el| match beside {
+                true => el.items_baseline().gap(px(8.)),
+                false => el.flex_col(),
+            })
             .child(div().text_color(rgb(0xc3c1cf)).child(words))
-            .children(value.map(|value| {
-                div()
-                    .min_w_0()
-                    .pl(px(10.))
-                    .font_family("Menlo")
-                    .text_size(px(12.))
-                    .child(value)
-            }))
+            .children(value)
     });
     let content = div()
         .id("grants")
@@ -123,10 +131,11 @@ impl Chat {
         cx.notify();
     }
 
-    /// A reminder that stays while anything is allowed.
+    /// A reminder that anything is allowed.
     pub(super) fn allowed_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
         let grants = self.agent.as_ref()?.allowed.clone();
-        if grants.is_empty() {
+        // A request card needs the room more, so this waits until it is answered.
+        if grants.is_empty() || self.request_id().is_some() {
             return None;
         }
         let provider = self.active_provider().name();
@@ -137,9 +146,6 @@ impl Chat {
             format!("Restarts {provider} for your next message. Anything it left running stops")
         };
         let height = window.viewport_size().height * 0.12;
-        // A request card needs the room more, so the list waits until it is answered.
-        let grants = self.request_id().is_none().then_some(grants);
-        let entries = grants.map(|g| list("allowed-list".into(), None, &g, height, window, cx));
         Some(
             div()
                 .debug_selector(|| "allowed".into())
@@ -175,7 +181,14 @@ impl Chat {
                                 .on_click(cx.listener(|this, _, _, cx| this.ask_again(cx))),
                         ),
                 )
-                .children(entries),
+                .child(list(
+                    "allowed-list".into(),
+                    None,
+                    &grants,
+                    height,
+                    window,
+                    cx,
+                )),
         )
     }
 }

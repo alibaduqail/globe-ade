@@ -41,6 +41,7 @@ while IFS= read -r line; do
   n=$((n+1))
   case "$line" in
     *control_response*) printf '%s\n' "$line" >> answers; printf '%s\n' '{result}' ;;
+    *hold*) printf '%s\n' '{init}' ;;
     *plain*) printf '%s\n' '{init}'; printf '%s\n' '{plain}' | sed "s/REQUEST/$$-$n/" ;;
     *long*) printf '%s\n' '{init}'; printf '%s\n' '{long}' | sed "s/REQUEST/$$-$n/" ;;
     *) printf '%s\n' '{init}'; printf '%s\n' '{offered}' | sed "s/REQUEST/$$-$n/" ;;
@@ -118,9 +119,8 @@ fn a_request_is_allowed_for_the_session_only_by_its_own_button(cx: &mut TestAppC
     assert!(cx.debug_bounds("allow").is_some());
     assert!(cx.debug_bounds("allow-session").is_none());
     assert!(cx.debug_bounds("session-offer").is_none());
-    // Nothing is taken back under a running reply.
-    click(cx, "ask-again");
-    assert!(chat.read_with(cx, |chat, _| chat.agent.is_some()));
+    // The card has the room to itself until it is answered.
+    assert!(cx.debug_bounds("allowed").is_none());
     click(cx, "allow");
     answered(&chat, cx);
     assert_eq!(launches(), 1);
@@ -133,6 +133,19 @@ fn a_request_is_allowed_for_the_session_only_by_its_own_button(cx: &mut TestAppC
     assert!(cx.debug_bounds("allowed").is_none());
     click(cx, "deny");
     answered(&chat, cx);
+
+    // Nothing is taken back under a running reply.
+    ask(&chat, cx, "fourth");
+    click(cx, "allow-session");
+    answered(&chat, cx);
+    cx.simulate_input("hold");
+    cx.simulate_keystrokes("enter");
+    wait(&chat, cx, |chat| {
+        chat.pending.is_none() && chat.agent_active()
+    });
+    click(cx, "ask-again");
+    assert!(chat.read_with(cx, |chat, _| chat.agent.is_some()));
+    assert!(cx.debug_bounds("allowed").is_some());
     chat.update(cx, |chat, _| chat.shutdown());
 }
 
@@ -171,12 +184,11 @@ fn a_long_offer_in_a_small_window_keeps_every_button(cx: &mut TestAppContext) {
     assert!(matches!(answer, Decision::AllowForSession { .. }));
 
     // With something already allowed, a second long request still fits.
-    let folded = |cx: &mut VisualTestContext| cx.debug_bounds("allowed").unwrap().size.height;
-    let listed = folded(cx);
+    assert!(cx.debug_bounds("allowed").is_some());
     ask(&chat, cx, "long");
     cx.update(|window, cx| window.simulate_next_frame(cx));
     cx.run_until_parked();
-    assert!(folded(cx) < listed);
+    assert!(cx.debug_bounds("allowed").is_none());
     let card = cx.debug_bounds("request").unwrap();
     for button in ["allow-session", "deny", "allow"] {
         let bounds = cx.debug_bounds(button).unwrap();

@@ -113,12 +113,20 @@ impl Saved {
 
     /// Opens the project and waits for its threads.
     fn open(&self, shell: &Entity<Shell>, w: &mut VisualTestContext) {
+        self.open_on(None, shell, w);
+    }
+
+    /// Opens the project on the thread that was on screen last.
+    fn open_on(&self, last: Option<&Record>, shell: &Entity<Shell>, w: &mut VisualTestContext) {
         w.update(|window, cx| {
             shell.update(cx, |s, cx| {
                 if s.engine.archive().is_none() {
                     s.use_storage(self.storage.path().into(), cx);
                 }
                 s.open_folders(vec![self.root()], window, cx);
+                if let Some(last) = last {
+                    s.spaces[s.active].project.last_thread = Some(last.id.clone());
+                }
             })
         });
         self.sync(shell, w);
@@ -498,11 +506,11 @@ fn a_week_without_activity_settles_a_thread(cx: &mut TestAppContext) {
     ] {
         history.save(record).unwrap();
     }
-    // The newest file is the thread Globe opens, whatever its age.
-    std::thread::sleep(Duration::from_millis(20));
-    history.save(&saved.record("On screen", 8 * DAY)).unwrap();
+    // Globe opens the thread that was on screen, whatever its age.
+    let last = saved.record("On screen", 8 * DAY);
+    history.save(&last).unwrap();
     let (shell, w) = window(cx);
-    saved.open(&shell, w);
+    saved.open_on(Some(&last), &shell, w);
     assert_eq!(titles(&shell, w, |chat| chat.settled), ["Old", "Older"]);
     assert_eq!(
         titles(&shell, w, |chat| chat.open()),

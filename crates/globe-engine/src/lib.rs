@@ -11,4 +11,5 @@ pub mod history;
 pub mod models;
 mod roster;
 pub mod saved_file;
+mod store;
 pub mod thread;

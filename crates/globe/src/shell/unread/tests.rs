@@ -59,6 +59,19 @@ impl Store {
         self.write(&saved.to_string())
     }
 
+    /// Saves two threads in this project and cuts a file of one short.
+    fn damage_thread(&self, project: usize) -> PathBuf {
+        let history = History::new(self.dir.path().into());
+        let [kept, damaged] = [(); 2].map(|()| Record::new(self.projects[project].clone()));
+        history.save(&kept).unwrap();
+        history.save(&damaged).unwrap();
+        let mut projects = fs::read_dir(self.dir.path().join("threads/v2")).unwrap();
+        let folder = projects.next().unwrap().unwrap().path();
+        let file = folder.join(&damaged.id).join("meta.json");
+        fs::write(&file, "{").unwrap();
+        file
+    }
+
     fn write(&self, text: &str) -> Vec<u8> {
         fs::write(self.file(), text).unwrap();
         text.into()
@@ -161,18 +174,7 @@ fn a_spaces_file_that_cannot_be_kept_is_never_saved_over(cx: &mut TestAppContext
 #[gpui::test]
 fn a_thread_that_cannot_be_read_is_reported_in_its_space(cx: &mut TestAppContext) {
     let store = Store::new();
-    let history = History::new(store.dir.path().into());
-    history
-        .save(&Record::new(store.projects[2].clone()))
-        .unwrap();
-    let threads = fs::read_dir(store.dir.path().join("threads/v1"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    let damaged = threads.join("damaged.json");
-    fs::write(&damaged, "{").unwrap();
+    let damaged = store.damage_thread(2);
 
     let (shell, cx) = open(cx, &store.file());
     assert!(cx.debug_bounds("unread-threads").is_some());
@@ -230,17 +232,7 @@ fn each_message_says_how_much_is_missing_and_where_it_is() {
 fn the_notes_leave_room_for_threads_in_the_smallest_window(cx: &mut TestAppContext) {
     let store = Store::new();
     store.edit(|saved| saved["projects"][1]["theme"]["top"] = "Neon".into());
-    let history = History::new(store.dir.path().into());
-    history
-        .save(&Record::new(store.projects[2].clone()))
-        .unwrap();
-    let threads = fs::read_dir(store.dir.path().join("threads/v1"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    fs::write(threads.join("damaged.json"), "{").unwrap();
+    store.damage_thread(2);
 
     let (_, cx) = open(cx, &store.file());
     cx.simulate_resize(size(px(720.), px(500.)));

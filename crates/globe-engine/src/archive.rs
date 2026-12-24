@@ -1,8 +1,9 @@
 use crate::{
     history::{History, Listing, Record},
     roster::{self, Roster},
+    store::Row,
 };
-use async_channel::{Receiver, Sender};
+use async_channel::{Receiver, Sender, TryRecvError};
 use globe_core::{
     git::{self, Worktree},
     runtime::Started,
@@ -13,7 +14,8 @@ type Reply<T> = Sender<Result<T, String>>;
 
 enum Job {
     Load(PathBuf, Reply<Listing>),
-    Save(Box<Record>, Reply<()>),
+    /// The events are the ones since the last save.
+    Save(Box<Record>, Vec<Row>, Reply<()>),
     Create {
         record: Box<Record>,
         root: PathBuf,
@@ -55,13 +57,22 @@ impl Worker {
         let worktrees = root.join("worktrees");
         let handle = thread::spawn(move || {
             let history = History::new(root);
-            while let Ok(job) = rx.recv_blocking() {
+            loop {
+                let job = match rx.try_recv() {
+                    Ok(job) => job,
+                    // Nothing waits, so there is time for older work.
+                    Err(TryRecvError::Empty) if history.convert_one() => continue,
+                    Err(_) => match rx.recv_blocking() {
+                        Ok(job) => job,
+                        Err(_) => break,
+                    },
+                };
                 match job {
                     Job::Load(project, reply) => {
                         let _ = reply.try_send(history.list(&project));
                     }
-                    Job::Save(record, reply) => {
-                        let _ = reply.try_send(history.save(&record));
+                    Job::Save(record, rows, reply) => {
+                        let _ = reply.try_send(history.append(&record, &rows));
                     }
                     Job::Create {
                         record,
@@ -149,9 +160,12 @@ impl Archive {
         rx
     }
 
-    pub fn save(&self, record: &Record) -> Receiver<Result<(), String>> {
+    /// Without every event since the last save, this writes the whole transcript.
+    pub fn save(&self, record: &Record, rows: Vec<Row>) -> Receiver<Result<(), String>> {
         let (tx, rx) = async_channel::bounded(1);
-        let _ = self.queue.try_send(Job::Save(Box::new(record.clone()), tx));
+        let _ = self
+            .queue
+            .try_send(Job::Save(Box::new(record.clone()), rows, tx));
         rx
     }
 }
@@ -165,16 +179,16 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut worker = Worker::start(root.path().to_owned());
         let mut record = Record::new("/a".into());
-        drop(worker.archive.save(&record));
+        drop(worker.archive.save(&record, Vec::new()));
         record.title = "Renamed".into();
-        drop(worker.archive.save(&record));
+        drop(worker.archive.save(&record, Vec::new()));
         let reply = worker.archive.load(record.project.clone());
         let records = reply.recv_blocking().unwrap().unwrap().records;
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].title, record.title);
 
         record.archived = true;
-        drop(worker.archive.save(&record));
+        drop(worker.archive.save(&record, Vec::new()));
         worker.finish();
         let reopened = History::new(root.path().to_owned());
         let records = reopened.load(&record.project).unwrap();

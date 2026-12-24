@@ -10,6 +10,7 @@ use crate::{
     archive::{Archive, Created},
     history::{Delivered, Record, Source},
     models::{Catalog, Model},
+    store::Row,
 };
 use checkout::Purpose;
 use globe_core::{
@@ -229,6 +230,8 @@ pub struct Thread {
     error: Option<String>,
     save_error: bool,
     dirty: bool,
+    /// The events since the last save.
+    unsaved: Vec<Row>,
     last_save: Instant,
     executable: Option<PathBuf>,
     effects: Vec<Effect>,
@@ -260,6 +263,7 @@ impl Thread {
             error: None,
             save_error: false,
             dirty: false,
+            unsaved: Vec::new(),
             last_save: Instant::now(),
             executable: None,
             effects: Vec::new(),
@@ -544,7 +548,7 @@ impl Thread {
         self.last_save = Instant::now();
         self.dirty = false;
         if let Some(archive) = &self.archive {
-            let reply = archive.save(&self.record);
+            let reply = archive.save(&self.record, std::mem::take(&mut self.unsaved));
             self.effects.push(Effect::Save(reply));
         }
     }
@@ -613,6 +617,10 @@ impl Thread {
             .log
             .as_ref()
             .map(|_| log::Before::new(&event, &self.record.session));
+        if self.archive.is_some() {
+            let seq = self.record.session.event_count();
+            self.unsaved.push(Row::new(seq, event.clone()));
+        }
         self.record.session.apply(event);
         if let (Some(log), Some(before)) = (&mut self.log, before) {
             log.push(before, &self.record.session);
@@ -655,7 +663,7 @@ impl Thread {
             turn: None,
             asked,
         });
-        let reply = archive.save(&self.record);
+        let reply = archive.save(&self.record, std::mem::take(&mut self.unsaved));
         self.last_save = Instant::now();
         self.dirty = false;
         self.flight = Some(Flight {
@@ -886,7 +894,7 @@ impl Thread {
         if self.dirty
             && let Some(archive) = &self.archive
         {
-            let _ = archive.save(&self.record);
+            let _ = archive.save(&self.record, std::mem::take(&mut self.unsaved));
             self.dirty = false;
         }
         self.effects.clear();

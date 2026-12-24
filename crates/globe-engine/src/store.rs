@@ -1,0 +1,421 @@
+//! Threads on disk. Each has a folder with three files:
+//!
+//! - `meta.json`: everything about the thread but its transcript
+//! - `snapshot.json`: the transcript as of some event
+//! - `events.jsonl`: the events since, which most saves only add to
+//!
+//! Builds before this one wrote a file for each thread, in `threads/v1`. Those
+//! are read, copied into a folder, and never changed.
+
+use crate::{history::Record, saved_file};
+use globe_core::session::{Event, Process, Session};
+pub use log::Row;
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, HashMap, HashSet},
+    fs,
+    hash::{DefaultHasher, Hasher},
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+use tempfile::NamedTempFile;
+use uuid::Uuid;
+
+mod log;
+#[cfg(test)]
+mod tests;
+mod v1;
+
+const META: &str = "meta.json";
+const SNAPSHOT: &str = "snapshot.json";
+const EVENTS: &str = "events.jsonl";
+
+/// A log may grow this long, or as long as its snapshot if that is longer.
+const LOG: u64 = 64 << 10;
+
+/// A project's threads, and how many of its files couldn't be read into one.
+#[derive(Default)]
+pub struct Listing {
+    /// The one used last comes first.
+    pub records: Vec<Record>,
+    /// Those files stay where they are, in `folder`.
+    pub unreadable: usize,
+    pub folder: PathBuf,
+}
+
+/// What this left on disk for a thread.
+#[derive(Clone, Copy)]
+struct Stored {
+    /// What `meta.json` holds, in short. Streamed text doesn't change it.
+    meta: Option<u64>,
+    /// The length of each file of the transcript.
+    snapshot: u64,
+    log: u64,
+    /// The number of the first event that isn't there.
+    next: u64,
+}
+
+impl Stored {
+    /// Whether the files are as long as they were left. Another Globe, or a
+    /// person, may have changed them.
+    fn untouched(&self, folder: &Path) -> bool {
+        let length = |name| match fs::symlink_metadata(folder.join(name)) {
+            Ok(file) => Some(file.len()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Some(0),
+            Err(_) => None,
+        };
+        length(SNAPSHOT) == Some(self.snapshot) && length(EVENTS) == Some(self.log)
+    }
+}
+
+fn digest(bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    hasher.write(bytes);
+    hasher.finish()
+}
+
+/// Reading changes nothing on disk, because another Globe may be writing there.
+pub struct History {
+    root: PathBuf,
+    /// The threads that this has read in full or written.
+    stored: RefCell<HashMap<String, Stored>>,
+    /// The threads whose log holds lines that couldn't be read.
+    damaged: RefCell<HashSet<String>>,
+    /// Files of earlier builds that have no folder yet, by thread.
+    old: RefCell<BTreeMap<String, Old>>,
+}
+
+struct Old {
+    project: PathBuf,
+    file: PathBuf,
+}
+
+fn invalid(why: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, why)
+}
+
+/// Whether the record belongs in this place.
+fn check(record: &Record, project: &Path, id: Option<&str>) -> io::Result<()> {
+    let placed = record.project == project
+        && record.valid_id()
+        && id == Some(&record.id)
+        && record.worktree().is_none_or(|tree| {
+            let mut parts = tree.subdir.components();
+            parts.all(|part| matches!(part, std::path::Component::Normal(_)))
+                && project.ends_with(&tree.subdir)
+        });
+    if placed {
+        Ok(())
+    } else {
+        Err(invalid("Thread id or project path mismatch"))
+    }
+}
+
+/// Gives an agent that a crash or a quit cut off its end.
+fn settle(session: &mut Session) {
+    if session.process() == Process::Running {
+        session.apply(Event::ProcessExited { code: None });
+    }
+}
+
+/// A complete file that is on disk, to be renamed to `path`.
+fn ready(
+    path: &Path,
+    write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> io::Result<NamedTempFile> {
+    let folder = path.parent().ok_or_else(|| invalid("No folder"))?;
+    let file = saved_file::prepare(folder, |file| write(file))?;
+    file.as_file().sync_all()?;
+    Ok(file)
+}
+
+/// Follows no link, so that a file here can't stand for one elsewhere.
+fn read(path: &Path) -> io::Result<Vec<u8>> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(invalid("Expected a regular file"));
+    }
+    fs::read(path)
+}
+
+impl History {
+    pub fn new(root: PathBuf) -> Self {
+        Self {
+            root: root.join("threads"),
+            stored: RefCell::default(),
+            damaged: RefCell::default(),
+            old: RefCell::default(),
+        }
+    }
+
+    fn directory(&self, version: &str, project: &Path) -> PathBuf {
+        let key = Uuid::new_v5(&Uuid::NAMESPACE_URL, project.as_os_str().as_encoded_bytes());
+        self.root.join(version).join(key.to_string())
+    }
+
+    fn folder(&self, record: &Record) -> PathBuf {
+        self.directory("v2", &record.project).join(&record.id)
+    }
+
+    /// Saves the whole thread.
+    pub fn save(&self, record: &Record) -> Result<(), String> {
+        self.append(record, &[])
+    }
+
+    /// Saves a thread of which these events may not be on disk yet.
+    pub fn append(&self, record: &Record, rows: &[Row]) -> Result<(), String> {
+        if !record.valid_id() {
+            return Err("Invalid thread id".into());
+        }
+        let folder = self.folder(record);
+        // Until this succeeds, nobody knows what is there, and the next save
+        // writes everything.
+        let stored = self.stored.borrow_mut().remove(&record.id);
+        let stored = self
+            .write(&folder, record, rows, stored)
+            .map_err(|error| format!("Couldn’t save thread at {}: {error}", folder.display()))?;
+        self.stored.borrow_mut().insert(record.id.clone(), stored);
+        Ok(())
+    }
+
+    fn write(
+        &self,
+        folder: &Path,
+        record: &Record,
+        rows: &[Row],
+        stored: Option<Stored>,
+    ) -> io::Result<Stored> {
+        // An earlier build has written this thread since, so its file won.
+        if self.old.borrow_mut().remove(&record.id).is_some() && folder.exists() {
+            saved_file::set_aside(folder)?;
+        }
+        let next = record.session.event_count();
+        // Ready before the transcript changes, so that only a rename comes
+        // between a turn and what goes with it, such as the queue it left.
+        let bytes = serde_json::to_vec(record)?;
+        let meta = Some(digest(&bytes));
+        let new = if stored.is_some_and(|stored| stored.meta == meta) {
+            None
+        } else {
+            Some(ready(&folder.join(META), |file| file.write_all(&bytes))?)
+        };
+        let known = stored.filter(|stored| stored.untouched(folder));
+        let stored = match known {
+            Some(stored) if stored.next == next => stored,
+            Some(stored) => match self.extend(folder, rows, next, stored)? {
+                Some(longer) => longer,
+                None => self.replace(folder, record)?,
+            },
+            None => self.replace(folder, record)?,
+        };
+        if let Some(new) = new {
+            new.persist(folder.join(META))?;
+        }
+        Ok(Stored { meta, ..stored })
+    }
+
+    /// Adds to the log, if that brings it up to date and leaves it short enough.
+    fn extend(
+        &self,
+        folder: &Path,
+        rows: &[Row],
+        next: u64,
+        stored: Stored,
+    ) -> io::Result<Option<Stored>> {
+        let new = rows.partition_point(|row| row.seq < stored.next);
+        let rows = &rows[new..];
+        let complete = rows.first().is_some_and(|row| row.seq == stored.next)
+            && stored.next + rows.len() as u64 == next;
+        if !complete {
+            return Ok(None);
+        }
+        let lines = log::lines(rows)?;
+        let length = stored.log + lines.len() as u64;
+        if length > stored.snapshot.max(LOG) {
+            return Ok(None);
+        }
+        saved_file::append(&folder.join(EVENTS), &lines)?;
+        Ok(Some(Stored {
+            log: length,
+            next,
+            ..stored
+        }))
+    }
+
+    /// Writes the whole transcript. The log ends after the snapshot is in place,
+    /// and until then its events are numbered below the snapshot's next one.
+    fn replace(&self, folder: &Path, record: &Record) -> io::Result<Stored> {
+        let path = folder.join(SNAPSHOT);
+        let file = ready(&path, |file| {
+            Ok(serde_json::to_writer(file, &record.session)?)
+        })?;
+        let snapshot = file.as_file().metadata()?.len();
+        file.persist(path)?;
+        let log = folder.join(EVENTS);
+        if self.damaged.borrow().contains(&record.id) && log.exists() {
+            // Nothing else has what couldn't be read.
+            saved_file::set_aside(&log)?;
+        }
+        self.damaged.borrow_mut().remove(&record.id);
+        match fs::remove_file(log) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        Ok(Stored {
+            meta: None,
+            snapshot,
+            log: 0,
+            next: record.session.event_count(),
+        })
+    }
+
+    /// Adds a thread that came from another app, unless it is here already.
+    pub fn import(&self, record: &Record) -> io::Result<bool> {
+        if !record.valid_id() {
+            return Err(invalid("Invalid thread id"));
+        }
+        let folder = self.folder(record);
+        let old = self.directory("v1", &record.project);
+        if folder.join(META).try_exists()? || v1::path(&old, &record.id).try_exists()? {
+            return Ok(false);
+        }
+        self.replace(&folder, record)?;
+        let path = folder.join(META);
+        let meta = ready(&path, |file| Ok(serde_json::to_writer(file, record)?))?;
+        match meta.persist_noclobber(path) {
+            Ok(_) => Ok(true),
+            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e.error),
+        }
+    }
+
+    /// Reads every thread of a project, and counts what it left out.
+    pub fn list(&self, project: &Path) -> Result<Listing, String> {
+        let directory = self.directory("v2", project);
+        let mut listing = Listing {
+            folder: directory.clone(),
+            ..Listing::default()
+        };
+        let mut found = HashMap::new();
+        for path in v1::entries(&directory)? {
+            let name = path.file_name().and_then(|name| name.to_str());
+            // A folder that was set aside has a longer name.
+            let Some(id) = name.filter(|name| Uuid::try_parse(name).is_ok()) else {
+                continue;
+            };
+            match self.read_folder(&path, project) {
+                Ok(record) => {
+                    found.insert(record.id.clone(), record);
+                }
+                Err(error) => {
+                    eprintln!("Couldn’t load thread at {}: {error}", path.display());
+                    // An import or a copy that a crash cut short left no thread.
+                    if path.join(META).exists() {
+                        listing.unreadable += 1;
+                        found.remove(id);
+                    }
+                }
+            }
+        }
+        let old = self.directory("v1", project);
+        for path in v1::entries(&old)? {
+            if path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            let id = path.file_stem().and_then(|id| id.to_str());
+            if let Some(known) = id.and_then(|id| found.get(id))
+                && !v1::newer(&path, known, &self.folder(known))
+            {
+                continue;
+            }
+            match v1::read(&path, project) {
+                Ok(record) => {
+                    self.stored.borrow_mut().remove(&record.id);
+                    let old = Old {
+                        project: project.to_owned(),
+                        file: path,
+                    };
+                    self.old.borrow_mut().insert(record.id.clone(), old);
+                    found.insert(record.id.clone(), record);
+                }
+                Err(error) => {
+                    eprintln!("Couldn’t load thread at {}: {error}", path.display());
+                    if listing.unreadable == 0 {
+                        listing.folder = old.clone();
+                    }
+                    listing.unreadable += 1;
+                }
+            }
+        }
+        listing.records = found.into_values().collect();
+        listing.records.sort_unstable_by(|a, b| {
+            let latest = b.updated_ms.cmp(&a.updated_ms);
+            latest.then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(listing)
+    }
+
+    fn read_folder(&self, folder: &Path, project: &Path) -> io::Result<Record> {
+        if !fs::symlink_metadata(folder)?.is_dir() {
+            return Err(invalid("Expected a folder"));
+        }
+        let mut record: Record = serde_json::from_slice(&read(&folder.join(META))?)?;
+        check(
+            &record,
+            project,
+            folder.file_name().and_then(|n| n.to_str()),
+        )?;
+        record.queue.release(&record.deliveries);
+        if record.updated_ms == 0 {
+            record.updated_ms = v1::modified(&folder.join(META))?;
+        }
+        let snapshot = read(&folder.join(SNAPSHOT))?;
+        record.session = serde_json::from_slice(&snapshot)?;
+        let log = match read(&folder.join(EVENTS)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            log => log?,
+        };
+        let found = log::replay(&mut record.session, &log);
+        // Only a whole log can grow. Otherwise the next save writes a snapshot.
+        if found.damaged {
+            eprintln!("Some saved events are unreadable in {}", folder.display());
+            self.damaged.borrow_mut().insert(record.id.clone());
+        } else if found.length == log.len() {
+            let stored = Stored {
+                meta: None,
+                snapshot: snapshot.len() as u64,
+                log: log.len() as u64,
+                next: record.session.event_count(),
+            };
+            self.stored.borrow_mut().insert(record.id.clone(), stored);
+        }
+        settle(&mut record.session);
+        Ok(record)
+    }
+
+    /// Copies one thread of an earlier build into a folder of its own. Returns
+    /// whether there was one left. Call it when no other work waits.
+    pub fn convert_one(&self) -> bool {
+        let Some((id, Old { project, file })) = self.old.borrow_mut().pop_first() else {
+            return false;
+        };
+        let copied = v1::read(&file, &project)
+            .map_err(|error| error.to_string())
+            .and_then(|record| {
+                self.old.borrow_mut().insert(id, Old { project, file });
+                self.save(&record)
+            });
+        if let Err(error) = copied {
+            // The file is still there, and the next start tries again.
+            eprintln!("Couldn’t copy a thread of an earlier version: {error}");
+        }
+        true
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl History {
+    /// The threads alone.
+    pub fn load(&self, project: &Path) -> Result<Vec<Record>, String> {
+        self.list(project).map(|listing| listing.records)
+    }
+}

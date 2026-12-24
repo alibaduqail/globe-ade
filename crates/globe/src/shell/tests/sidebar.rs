@@ -2,7 +2,7 @@
 use super::{click, drag, finish_slide, setup};
 use crate::{
     chat::Chat,
-    history::{Listing, Record},
+    history::{Listing, Record, millis},
     shell::{Shell, thread_groups::DROP_HINT},
 };
 use globe_core::session::{Ask, Command, Event, Outcome};
@@ -176,12 +176,12 @@ fn the_switcher_keeps_recent_spaces_and_swipes_between_them(cx: &mut TestAppCont
 fn a_space_that_was_never_opened_ranks_by_its_newest_thread(cx: &mut TestAppContext) {
     let (shell, w) = setup(cx);
     let _dir = add_spaces(&shell, w, &["a", "b"]);
-    let saved = SystemTime::now() + Duration::from_secs(3600);
+    let used = millis(SystemTime::now() + Duration::from_secs(3600));
     w.update(|window, cx| {
         shell.update(cx, |s, cx| {
             let mut record = Record::new(s.spaces[1].project.root.clone());
             record.title = "Saved".into();
-            record.saved = Some(saved);
+            record.updated_ms = used;
             let listing = Listing {
                 records: vec![record],
                 ..Default::default()

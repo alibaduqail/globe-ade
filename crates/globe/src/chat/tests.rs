@@ -391,6 +391,7 @@ fn release_over_replacement(
 }
 
 mod composer;
+mod follow;
 mod readable;
 mod replies;
 mod worktrees;

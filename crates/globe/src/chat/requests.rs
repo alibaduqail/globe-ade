@@ -45,6 +45,8 @@ impl Chat {
     ) {
         let replying = self.replying_to(cx).as_ref() == Some(id);
         let reason = (!allow && replying).then(|| self.draft_value(cx).to_string());
+        // Words that go to the agent now. Codex's join the queue instead.
+        let says = reason.is_some() && self.thread.read(Thread::decline_carries_reply);
         let reply = if allow {
             Reply::Allow {
                 choices: self.choices.clone(),
@@ -54,7 +56,10 @@ impl Chat {
         };
         self.expect_same_models(cx);
         let request = id.clone();
-        let _ = self.thread.desk(Action::Answer { request, reply });
+        let sent = self.thread.desk(Action::Answer { request, reply });
+        if says && sent.is_ok() {
+            self.show_end(cx);
+        }
         self.hear(window, cx);
     }
 

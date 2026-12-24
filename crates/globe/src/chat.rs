@@ -454,6 +454,8 @@ impl Chat {
                         self.clear_draft(window, cx);
                         self.track_reply(cx);
                         cx.notify();
+                    } else {
+                        self.show_end(cx);
                     }
                 }
                 Notice::Sent(text) => {

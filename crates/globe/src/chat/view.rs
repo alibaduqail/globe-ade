@@ -1,7 +1,7 @@
 use super::{Chat, Page};
 use crate::{
     history::Source,
-    live::Update,
+    live::{Live, Update},
     press::{Fixed, Press},
 };
 use globe_engine::thread::Thread;
@@ -276,6 +276,14 @@ impl Render for Chat {
 }
 
 impl Chat {
+    /// Brings the end of the transcript into view. Only for what the user sends now: a queued
+    /// message shows above the composer, so queueing it or sending it later leaves them reading.
+    pub(super) fn show_end(&self, cx: &mut Context<Self>) {
+        if let Some(shown) = &self.shown {
+            shown.live.update(cx, Live::follow);
+        }
+    }
+
     fn conversation(
         &mut self,
         window: &mut Window,

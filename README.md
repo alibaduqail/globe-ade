@@ -6,18 +6,42 @@ Globe is a desktop app for working with Claude Code and Codex. Open a project fo
 
 Each project has its own space with pinned chats, a default model and a map of how its files connect. Swipe sideways in the sidebar to switch projects while agents keep working.
 
-![Globe showing three chats for a bakery website and a map of its files. In the open chat, Claude suggests a change to Saturday's closing time.](assets/globe-example.png)
+![Globe with four threads for a bakery website: one needs an answer, one is running and two are done. In the open thread, the agent has changed Saturday's closing time and shows the edited line.](assets/globe-example.png)
 
-*In this sample chat, Claude shows how one edit would update the bakery's hours on two pages.*
+*A sample project. Each thread works in its own Git worktree, and the ones that need you come first.*
 
-## Try Globe on your Mac
+## Download
 
-Globe runs on Macs with Apple silicon. You can explore the file map without signing in.
+Get the latest version from the [releases page](https://github.com/alibaduqail/globe-ade/releases/latest). You can explore the file map without signing in to an agent.
+
+**Mac with Apple silicon**
+
+1. Download `globe-…-macos-arm64.zip`, open it, and move **Globe ADE** to your Applications folder.
+2. Open it. The app is not notarized by Apple, so macOS refuses the first time.
+3. Open **System Settings → Privacy & Security**, scroll down to the message about Globe ADE, and click **Open Anyway**. macOS asks once.
+
+**Linux on x86-64, with Wayland or X11**
+
+The program needs glibc 2.39 or newer, as in Ubuntu 24.04 and Debian 13, and a Vulkan driver.
+
+```sh
+sudo apt install sqlite3 libvulkan1 mesa-vulkan-drivers libwayland-client0 libxkbcommon0 libxkbcommon-x11-0 libfontconfig1 libfreetype6
+tar -xzf globe-*-linux-x86_64.tar.gz
+./globe-*-linux-x86_64/globe
+```
+
+Linux shortcuts use Ctrl in place of Command; for example, Ctrl+N opens a new thread and Ctrl+, opens settings. Globe looks for Claude Code and Codex in `/usr/bin`, `/usr/local/bin`, and `~/.local/bin`.
 
 <details>
-<summary>Build and open Globe</summary>
+<summary>Build it yourself</summary>
 
-In Terminal, run `xcode-select --install` to install the Xcode Command Line Tools. Install [Rust using rustup](https://rustup.rs/), then open a new Terminal window and run these commands.
+Install [Rust using rustup](https://rustup.rs/). On a Mac, also run `xcode-select --install`. On Ubuntu, install the build and graphics dependencies:
+
+```sh
+sudo apt install build-essential pkg-config sqlite3 libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libfreetype-dev libvulkan1 mesa-vulkan-drivers
+```
+
+Then open a new terminal and run:
 
 ```sh
 git clone https://github.com/alibaduqail/globe-ade.git
@@ -25,20 +49,11 @@ cd globe-ade
 cargo run --locked
 ```
 
-The first build can take five to ten minutes, because it optimizes the interface libraries. Later builds take seconds. To open Globe from Finder later, run `scripts/bundle.sh` in the same folder. It creates `target/release/Globe ADE.app`.
+The first build can take five to ten minutes, because it optimizes the interface libraries. Later builds take seconds. To open your build from Finder, run `scripts/bundle.sh` in the same folder. It creates `target/release/Globe ADE.app`.
 
 </details>
 
-## Try Globe on Linux
-
-The Linux build supports Wayland and X11. Install Rust with [rustup](https://rustup.rs/) and, on Ubuntu, the build and graphics dependencies:
-
-```sh
-sudo apt install build-essential pkg-config sqlite3 libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libfreetype-dev libvulkan1 mesa-vulkan-drivers
-cargo run --locked
-```
-
-Run these commands from the project directory. The first build can take several minutes. Linux shortcuts use Ctrl in place of Command; for example, Ctrl+N opens a new thread and Ctrl+, opens settings. Globe looks for Claude Code and Codex in `/usr/bin`, `/usr/local/bin`, and `~/.local/bin`.
+## Start your first thread
 
 Use the account for the agent you want to run.
 
@@ -51,6 +66,8 @@ The strip at the right edge of a chat is a map of the conversation and its scrol
 While the agent works, a small globe of your project turns to the files it opens. The files then fly to the words of the reply. To see less of this, turn on Reduce Motion in macOS, or lower **Dither** in **Settings → Appearance**.
 
 Click the graph button at the top of the sidebar to open the map of your project. Rotate the globe and hover over a file to see its connections.
+
+![The project map: the bakery website's files as linked dots on a globe, with a key in the sidebar](assets/globe-map.jpg)
 
 To change project colors, open **Settings** and choose **Appearance**. On macOS, you can also change Globe's Dock icon there.
 
@@ -151,4 +168,6 @@ If Globe crashes, or is killed, the replies that were running are cut off. The n
 
 Globe saves your chats on your computer without encrypting them. Each provider can send your messages and relevant project content to its online service.
 
-GitHub Actions builds an ad-hoc signed macOS app and a Linux x86-64 binary. Download them from the artifacts attached to a successful CI run. The Linux binary requires compatible system graphics libraries; the macOS app is not notarized.
+## License
+
+Globe is under the [MIT license](LICENSE). Each download lists the open source libraries inside it in `THIRD_PARTY_LICENSES.txt`. The Claude and OpenAI logos are [trademarks of their owners](assets/providers/README.md).

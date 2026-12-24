@@ -1,0 +1,15 @@
+Globe contains the open source libraries below. Each one is listed under its
+license. Globe itself is under the MIT license, in the file LICENSE.
+{{#each licenses}}
+
+================================================================================
+{{{name}}}
+
+Used by:
+{{#each used_by}}
+- {{crate.name}} {{crate.version}}{{#if crate.repository}}, {{{crate.repository}}}{{/if}}
+{{/each}}
+--------------------------------------------------------------------------------
+
+{{{text}}}
+{{/each}}

@@ -32,6 +32,8 @@ fn open<'a>(
     .save(&file)
     .unwrap();
     cx.update(crate::initialize);
+    // The archive answers from a thread of its own.
+    cx.executor().allow_parking();
     let (root, cx) = cx.add_window_view(|window, cx| {
         let shell = cx.new(|cx| Shell::new(Startup::begin(Some(file)), window, cx));
         gpui_component::Root::new(shell, window, cx)

@@ -27,11 +27,11 @@ impl Shell {
             (i != self.active, mark.is_none(), mark, used)
         });
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Find a space"));
-        cx.subscribe(&search, |this, search, event: &InputEvent, cx| {
+        cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change)
                 && let Some(finder) = &mut this.finder
             {
-                finder.cursor = first_choice(&search.read(cx).value());
+                finder.cursor = 0;
                 finder.scroll.scroll_to_item(0);
                 cx.notify();
             }
@@ -41,7 +41,7 @@ impl Shell {
         self.finder = Some(Finder {
             search,
             order: order.into_iter().map(|i| self.spaces[i].id()).collect(),
-            cursor: first_choice(""),
+            cursor: 0,
             scroll: ScrollHandle::new(),
         });
         cx.notify();
@@ -208,11 +208,6 @@ impl Shell {
             .acts_on(id)
             .on_click(cx.listener(|this, id, window, cx| this.pick_space(*id, window, cx)))
     }
-}
-
-/// The space on screen leads the list, so Enter goes to the one after it.
-fn first_choice(query: &str) -> usize {
-    usize::from(query.trim().is_empty())
 }
 
 fn entry(id: &'static str, title: &'static str) -> Stateful<Div> {

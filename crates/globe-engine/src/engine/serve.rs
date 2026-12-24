@@ -15,7 +15,7 @@ use crate::{
     models::Model,
     thread::{Acted, Action, Done, Live, Refusal},
 };
-use globe_core::session::Process;
+use globe_core::session::{Process, Status};
 use std::{io::BufReader, os::unix::net::UnixStream, path::Path, sync::Arc, time::Duration};
 
 /// The lines a window may fall behind by before it is dropped, a few seconds of
@@ -154,8 +154,9 @@ impl Engine {
                 if !record.valid_id() || record.id != hold.id {
                     return;
                 }
-                // A new thread has no agent to have lost.
-                if record.session.event_count() > 0 {
+                // Only a turn in flight can have lost its agent. Ending one
+                // that wasn't would change a copy that was right.
+                if record.session.status() != Status::Idle {
                     record.end_lost_process();
                 }
                 self.adopt(record, hold.default_model.clone())

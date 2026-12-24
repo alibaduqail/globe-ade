@@ -2102,9 +2102,15 @@ name = "globe-engine"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "async-io",
+ "async-tungstenite",
  "dirs",
+ "futures-lite",
+ "globe-client",
  "globe-core",
  "globe-engine",
+ "globe-protocol",
+ "globe-remote",
  "globe-testing",
  "serde",
  "serde_json",

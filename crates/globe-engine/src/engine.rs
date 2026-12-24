@@ -8,12 +8,15 @@
 //! of remote changes. The model catalog is read under a thread's lock and written
 //! under none. A thread's lock is never taken under the lists.
 
+mod far;
 mod link;
 mod remote;
 mod serve;
 mod watch;
 mod window;
 
+pub use far::{Carrier, Computer, Far, Look};
+pub use globe_client::{Auth, Reach, Why};
 pub use link::LinkError;
 pub use remote::{Accepted, Answer, Pending, Rejection, Settings, Verdict};
 pub use serve::{Left, end};
@@ -90,6 +93,8 @@ pub enum Feed {
     Lost,
     /// Something from the process that holds the engine.
     Host(serde_json::Value),
+    /// About another computer. See [`Engine::far`].
+    Far(Far),
 }
 
 /// What the desktop has to do on screen about its own thread.
@@ -143,11 +148,20 @@ pub struct News {
     pub changed: bool,
     pub notices: Vec<Notice>,
     pub heard: Heard,
+    /// How many turns were put in front of the others, which moves those.
+    pub earlier: usize,
+    /// Prompts that never went and that no composer has. The draft of the
+    /// thread has them too, so a chat that opens takes its news first.
+    pub returned: Vec<String>,
 }
 
 impl News {
     pub fn is_empty(&self) -> bool {
-        !self.changed && self.notices.is_empty() && self.heard == Heard::Nothing
+        !self.changed
+            && self.notices.is_empty()
+            && self.heard == Heard::Nothing
+            && self.earlier == 0
+            && self.returned.is_empty()
     }
 }
 
@@ -210,6 +224,8 @@ struct Shared {
     served: Mutex<Option<Arc<serve::Port>>>,
     /// Present in a window's engine, whose threads are copies.
     linked: Option<window::Linked>,
+    /// Present when the threads are copies of another computer's.
+    far: Option<far::Port>,
     #[cfg(feature = "test-support")]
     peer: Mutex<Option<window::test_pair::Peer>>,
 }
@@ -266,7 +282,7 @@ impl Engine {
         if window::test_pair::wanted() {
             return window::test_pair::open(worker, archive);
         }
-        Self::start(worker, archive, None)
+        Self::start(worker, archive, None, None)
     }
 
     /// An engine over a worker that the test keeps.
@@ -275,13 +291,14 @@ impl Engine {
         if window::test_pair::wanted() {
             return window::test_pair::open(None, archive);
         }
-        Self::start(None, archive, None)
+        Self::start(None, archive, None, None)
     }
 
     fn start(
         worker: Option<Worker>,
         archive: Option<Archive>,
         linked: Option<window::Linked>,
+        far: Option<far::Port>,
     ) -> Self {
         let (replies, waiting) = async_channel::unbounded::<(ThreadHandle, Reply)>();
         // It ends once the engine is gone, which closes the channel.
@@ -305,9 +322,15 @@ impl Engine {
             asks: Mutex::default(),
             served: Mutex::default(),
             linked,
+            far,
             #[cfg(feature = "test-support")]
             peer: Mutex::default(),
         }))
+    }
+
+    /// Whether the threads are copies, which another engine owns.
+    fn copies(&self) -> bool {
+        self.0.linked.is_some() || self.0.far.is_some()
     }
 
     pub fn archive(&self) -> Option<Archive> {
@@ -319,8 +342,14 @@ impl Engine {
         catalog.unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The model lists the desktop read.
+    /// The model lists the desktop read. Another computer has its own.
     pub fn set_models(&self, catalog: Catalog) {
+        if self.0.far.is_none() {
+            self.put_models(catalog);
+        }
+    }
+
+    fn put_models(&self, catalog: Catalog) {
         self.tell_engine(|| link::Up::Models(catalog.clone()));
         {
             let held = self.0.catalog.write();
@@ -341,8 +370,14 @@ impl Engine {
         lock(&self.0.lists).threads.values().cloned().collect()
     }
 
-    /// The desktop's spaces, in its order.
+    /// The desktop's spaces, in its order. Another computer has its own.
     pub fn set_spaces(&self, spaces: Vec<Space>) {
+        if self.0.far.is_none() {
+            self.put_spaces(spaces);
+        }
+    }
+
+    fn put_spaces(&self, spaces: Vec<Space>) {
         self.tell_engine(|| link::Up::Spaces(spaces.clone()));
         let mut lists = lock(&self.0.lists);
         // One that comes back has its threads to load again.
@@ -392,6 +427,9 @@ impl Engine {
     /// Takes a thread in. One that is here already stays as it is, so that a
     /// record never has two writers.
     pub fn adopt(&self, record: Record, default_model: Model) -> ThreadHandle {
+        if self.0.far.is_some() {
+            return self.adopt_far(record, default_model);
+        }
         let mut lists = lock(&self.0.lists);
         if let Some(slot) = lists.threads.get(&record.id) {
             return self.handle(slot.clone());
@@ -414,7 +452,10 @@ impl Engine {
             Some(_) => archive.read_only(),
             None => archive.clone(),
         });
-        let thread = Thread::new(record, archive, default_model);
+        let mut thread = Thread::new(record, archive, default_model);
+        if self.0.far.is_some() {
+            thread.make_far(None);
+        }
         #[cfg(feature = "test-support")]
         let thread = self.with_program(thread);
         let slot = Arc::new(Slot {
@@ -510,6 +551,9 @@ impl Engine {
     /// Takes no new prompt and starts no queued one, so that the running turns
     /// are the last. The engine is to be shut down after them.
     pub fn drain(&self) {
+        if self.0.far.is_some() {
+            return;
+        }
         lock(&self.0.lists).closed = true;
         for slot in self.slots() {
             self.handle(slot)
@@ -520,6 +564,9 @@ impl Engine {
     /// Saves what has waited `age` since its last save. An agent that says
     /// something and goes quiet brings no update to save it with.
     pub fn flush(&self, age: Duration) {
+        if self.0.far.is_some() {
+            return;
+        }
         for slot in self.slots() {
             let handle = self.handle(slot);
             let mut inner = handle.lock();
@@ -531,9 +578,13 @@ impl Engine {
     }
 
     /// Stops every agent, keeps all they said and waits for the last save. A
-    /// window's engine only ends its link: the agents go on.
+    /// window's engine only ends its link: the agents go on. So do those on
+    /// another computer.
     pub fn shutdown(&self) {
         lock(&self.0.lists).closed = true;
+        if self.0.far.is_some() {
+            return self.end_driver();
+        }
         if self.0.linked.is_some() {
             self.unlink();
             #[cfg(feature = "test-support")]
@@ -649,6 +700,9 @@ impl ThreadHandle {
     /// What the person at the computer does. Screen work comes back through
     /// [`ThreadHandle::take_news`], and the engine carries out the rest.
     pub fn desk(&self, action: Action) -> Acted {
+        if let Some(port) = &self.engine.0.far {
+            return self.ask_far(port, action, false).unwrap_or(Ok(Done::No));
+        }
         if self.engine.0.linked.is_some() {
             // With no notices to wait for, an answer always comes.
             return self.ask_engine(action, false).unwrap_or(Ok(Done::No));
@@ -661,6 +715,9 @@ impl ThreadHandle {
     /// [`ThreadHandle::desk`], unless the desktop has notices left to hear. Use
     /// it to send what is in the composer: the agent may have it already.
     pub fn desk_if_heard(&self, action: Action) -> Option<Acted> {
+        if let Some(port) = &self.engine.0.far {
+            return self.ask_far(port, action, true);
+        }
         if self.engine.0.linked.is_some() {
             return self.ask_engine(action, true);
         }
@@ -719,7 +776,7 @@ impl ThreadHandle {
             let verdict = remote::verdict(&self.slot.id, result);
             self.engine.resolve(&change, verdict);
         }
-        let copy = self.engine.0.linked.is_some();
+        let copy = self.engine.copies();
         for effect in inner.thread.take_effects() {
             if copy && !matches!(effect, Effect::Changed) {
                 continue;
@@ -886,7 +943,7 @@ impl ThreadHandle {
 
     /// Stops the agent and keeps everything it said. A copy has neither.
     pub fn shutdown(&self) {
-        if self.engine.0.linked.is_some() {
+        if self.engine.copies() {
             return;
         }
         let (runtime, pump) = {
@@ -908,6 +965,9 @@ impl ThreadHandle {
 
     /// Shuts the thread down and takes it off every list.
     pub fn close(&self) {
+        if self.engine.0.far.is_some() {
+            return self.close_far();
+        }
         if self.engine.0.linked.is_some() {
             return self.close_copy();
         }

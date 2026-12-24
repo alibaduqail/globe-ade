@@ -142,7 +142,7 @@ impl Engine {
     /// for reading saved threads: the copies save nothing.
     pub fn linked(worker: Option<Worker>) -> Self {
         let archive = worker.as_ref().map(|worker| worker.archive.clone());
-        Self::start(worker, archive, Some(Linked::default()))
+        Self::start(worker, archive, Some(Linked::default()), None)
     }
 
     /// Links to the engine at the other end of `stream`, or links again after
@@ -494,8 +494,8 @@ pub(super) mod test_pair {
 
     #[allow(clippy::expect_used)]
     pub fn open(worker: Option<Worker>, archive: Option<Archive>) -> Engine {
-        let engine = Engine::start(worker, archive.clone(), None);
-        let window = Engine::start(None, archive, Some(Linked::default()));
+        let engine = Engine::start(worker, archive.clone(), None, None);
+        let window = Engine::start(None, archive, Some(Linked::default()), None);
         let (near, far) = UnixStream::pair().expect("a pair of sockets");
         let serving = engine.clone();
         let serving = thread::spawn(move || {

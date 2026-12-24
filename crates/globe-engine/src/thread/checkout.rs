@@ -59,6 +59,20 @@ impl Preparation {
         }
     }
 
+    /// The words of a step on another computer. They are Globe's own, so a
+    /// newer one can have some that this one doesn't.
+    pub fn known(step: &str) -> &'static str {
+        let known = [
+            Step::Recording,
+            Step::Creating(false),
+            Step::Creating(true),
+            Step::Checking(true),
+        ];
+        let known = known.map(|step| Self::of(step).label());
+        let found = known.into_iter().find(|known| *known == step);
+        found.unwrap_or("Preparing…")
+    }
+
     pub fn cancel_prompt(&mut self) {
         match self {
             Self::Recording(purpose) | Self::Creating(purpose) | Self::Checking(purpose) => {
@@ -94,7 +108,7 @@ impl Thread {
     /// Checks each parent folder on disk until one is a repository, so only a
     /// thread on screen does it. Returns whether it was found just now.
     pub fn look_for_repository(&mut self) -> bool {
-        if self.repository {
+        if self.repository || self.far.is_some() {
             return false;
         }
         self.repository = in_repository(&self.record);
@@ -122,6 +136,7 @@ impl Thread {
                     && self.record.resume(self.choice()).is_none()
             }))
             && self.record.worktree().is_none()
+            && self.far.is_none()
     }
 
     pub fn target(&self) -> Option<Target> {
@@ -133,8 +148,12 @@ impl Thread {
     }
 
     /// Nothing when the thread has a worktree that Globe cannot locate. It must
-    /// not fall back to the project folder.
+    /// not fall back to the project folder. A thread on another computer has
+    /// no folder here either.
     pub fn workspace(&self) -> Option<Workspace> {
+        if self.far.is_some() {
+            return None;
+        }
         match self.target() {
             Some(target) => Some(Workspace::Worktree(target)),
             None if self.record.worktree().is_some() => None,
@@ -148,7 +167,10 @@ impl Thread {
     }
 
     pub fn branch_name(&self) -> Option<&str> {
-        self.record.worktree().map(|tree| tree.branch.as_str())
+        match &self.far {
+            Some(far) => far.branch.as_deref(),
+            None => self.record.worktree().map(|tree| tree.branch.as_str()),
+        }
     }
 
     /// Shows why the folder could not be readied, and holds the queue.

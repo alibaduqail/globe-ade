@@ -1,7 +1,11 @@
 //! The models each provider offers. The provider's own CLI is the only source, so nothing here
 //! lists a model by name.
-use crate::accounts::{self, Provider};
+use crate::{
+    accounts::{self, Provider},
+    thread::far,
+};
 use globe_core::{claude, process::stop_group, runtime::CLAUDE_EFFORTS};
+use globe_protocol as protocol;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -137,6 +141,52 @@ pub struct Catalog {
 impl Catalog {
     pub fn groups(&self) -> &[Group] {
         &self.groups
+    }
+
+    /// The models of another computer. One that this Globe can't name is left
+    /// out.
+    pub(crate) fn of_computer(groups: Vec<protocol::ModelGroup>) -> Self {
+        let groups = groups.into_iter().filter_map(|group| {
+            let first = group
+                .models
+                .first()
+                .and_then(|entry| far::model(&entry.model));
+            let named = || {
+                let known = [Provider::Claude, Provider::Codex];
+                known.into_iter().find(|p| p.name() == group.name)
+            };
+            let provider = first.as_ref().map(|model| model.provider).or_else(named)?;
+            let entries = group.models.into_iter().filter_map(|entry| {
+                let model = far::model(&entry.model)?;
+                let id = model.id.filter(|_| model.provider == provider)?;
+                Some(Entry {
+                    resolved: id.clone(),
+                    id,
+                    name: entry.name,
+                    efforts: entry.efforts.iter().map(|e| e.as_str().into()).collect(),
+                    level: entry.effort_if_unset.map(|e| e.as_str().into()),
+                    older: entry.older,
+                })
+            });
+            Some(Group {
+                provider,
+                backend: first.and_then(|model| model.backend),
+                name: group.name,
+                entries: entries.collect(),
+                configured: None,
+                state: match group.listing {
+                    protocol::Listing::Loading => State::Loading,
+                    protocol::Listing::Ready => State::Ready,
+                    protocol::Listing::Failed { reason } if reason == NOT_INSTALLED => {
+                        State::Failed(NOT_INSTALLED)
+                    }
+                    protocol::Listing::Failed { .. } => State::Failed(NOT_LOADED),
+                },
+            })
+        });
+        Self {
+            groups: groups.collect(),
+        }
     }
 
     fn group(&self, model: &Model) -> Option<&Group> {

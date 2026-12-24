@@ -24,17 +24,26 @@ impl Provider {
         }
     }
 
-    /// The CLI in a trusted install location.
-    pub fn program(self) -> Option<PathBuf> {
-        let name = match self {
+    /// Its CLI, and its name in the remote protocol.
+    pub(crate) fn word(self) -> &'static str {
+        match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
-        };
+        }
+    }
+
+    pub(crate) fn of_word(word: &str) -> Option<Self> {
+        let known = [Self::Claude, Self::Codex];
+        known.into_iter().find(|provider| provider.word() == word)
+    }
+
+    /// The CLI in a trusted install location.
+    pub fn program(self) -> Option<PathBuf> {
         ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
             .into_iter()
             .map(PathBuf::from)
             .chain(dirs::home_dir().map(|home| home.join(".local/bin")))
-            .map(|folder| folder.join(name))
+            .map(|folder| folder.join(self.word()))
             .find(|path| path.is_absolute() && path.is_file())
     }
 }

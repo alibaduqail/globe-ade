@@ -90,7 +90,7 @@ impl Engine {
         stream.set_read_timeout(Some(GREETING))?;
         stream.set_write_timeout(Some(STOPPED))?;
         let mut input = BufReader::new(stream.try_clone()?);
-        let theirs = match link::read::<Up>(&mut input)? {
+        let theirs = match link::greeting::<Up>(&mut input)? {
             Some(Up::Hello { build }) => build,
             Some(Up::End { now }) => return Ok(Left::End { now }),
             _ => return Err(LinkError::Broken("no greeting".into())),

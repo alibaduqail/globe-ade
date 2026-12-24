@@ -66,6 +66,11 @@ impl Thread {
         if let Some((id, asked)) = submission.id.take() {
             return self.record_delivery(id, asked, Purpose::Prompt(submission));
         }
+        // On disk before the agent has it, or a crash would make Resume send it
+        // twice without a word.
+        if self.queue.sending && self.archive.is_some() {
+            return self.record_first(Purpose::Prompt(submission));
+        }
         match self.in_workspace(Purpose::Prompt(submission))? {
             Some((cwd, Purpose::Prompt(submission))) => self.submit_in(catalog, cwd, submission),
             _ => Ok(()),

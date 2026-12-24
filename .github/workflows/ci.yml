@@ -60,7 +60,7 @@ jobs:
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         # A base that git can't read, as after a new branch, counts as a change.
-        run: git diff --quiet "$BASE...HEAD" -- mobile fixtures/remote-protocol || echo "mobile=true" >> "$GITHUB_OUTPUT"
+        run: git diff --quiet "$BASE...HEAD" -- mobile fixtures/remote-protocol fixtures/globe-connect || echo "mobile=true" >> "$GITHUB_OUTPUT"
       - if: steps.changes.outputs.mobile
         uses: actions/setup-node@v4
         with:
@@ -69,3 +69,23 @@ jobs:
       - if: steps.changes.outputs.mobile
         run: corepack enable && pnpm install --frozen-lockfile && pnpm check
         working-directory: mobile
+
+  # The relay. It takes the list's code from the phone app, so it also runs when that changed.
+  relay:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: changes
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: git diff --quiet "$BASE...HEAD" -- relay mobile/src/connect || echo "relay=true" >> "$GITHUB_OUTPUT"
+      - if: steps.changes.outputs.relay
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      # corepack reads the pnpm version from relay/package.json.
+      - if: steps.changes.outputs.relay
+        run: corepack enable && pnpm install --frozen-lockfile && pnpm check
+        working-directory: relay

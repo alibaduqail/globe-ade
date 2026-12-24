@@ -60,6 +60,8 @@ An entry is the exact text that was signed, and the signature:
 | `add` | `{"id","channel","kind","name"}` of the device that comes in. Or: |
 | `remove` | The `id` of the device that goes |
 
+`v`, `n` and `at` are written in digits only, with no sign, point or exponent, and are below 2^53.
+
 The signature is Ed25519 over `"globe-connect list v1\n" ‖ body`. The hash of an entry is SHA-256 of `body`, as base64url.
 
 A device accepts a list only if every entry passes, from the first on:
@@ -71,7 +73,7 @@ A device accepts a list only if every entry passes, from the first on:
 5. `add` names an `id` and a `channel` that were never on the list before. A device that was removed comes back with new keys.
 6. `remove` names a device that is on the list.
 7. The signature is right. An `id` in `add` and the first half of a signature are points of the prime order group, and not its zero. Libraries differ about other points, and one signature must not be right for one device and wrong for another.
-8. The limits hold: 1024 bytes for `body`, 200 entries, 32 devices at a time, and a `name` of 1 to 64 characters without control characters or characters that change the direction of text.
+8. The limits hold: 1024 bytes for `body`, 200 entries, 32 devices at a time, and a `name` of 1 to 64 Unicode code points. A name has no control character (U+0000 to U+001F, U+007F to U+009F), no line or paragraph separator (U+2028, U+2029), nothing that changes the direction of text (U+061C, U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069) and no half of a surrogate pair.
 
 A device keeps the result of its checks with the list, so that it checks each entry once.
 
@@ -81,7 +83,7 @@ An entry with a higher `v` comes from a newer Globe. The device keeps what it ha
 
 The hash of the first entry names the whole list. A device saves it when it joins and never accepts another.
 
-The list only grows. A device that holds entry `n` refuses a list that is shorter, or that has another entry at a place it already knows. A shorter one is old news from the relay: keep the longer one and carry on. A different entry at a known place means that somebody made two lists: stop using Globe Connect, say so, and offer to join again.
+The list only grows. A device that holds entry `n` refuses a list that is shorter, or that has another entry at a place it already knows. A shorter one is old news from the relay: keep the longer one and carry on. A different entry at a known place, rightly signed by a device that was on the list, means that somebody made two lists: stop using Globe Connect, say so, and offer to join again. Without such a signature it is junk from the relay and is only refused. A different first entry is another list, and is refused too.
 
 The relay can hold back an entry, such as a removal. So two devices also compare lists each time a channel opens, and the one that is behind gets the missing entries there. See [The channel](#the-channel).
 
@@ -106,7 +108,7 @@ The device connects to `/v1/join` with its ticket. The relay's first message is:
 {"type":"hello","account":"…","who":"octocat","entries":[]}
 ```
 
-`who` is for showing only. The device shows it, so that a person notices if they are in somebody else's account.
+`who` is for showing only. The device shows it, so that a person notices if they are in somebody else's account. For Apple it is `Apple account` and four characters of the account, because the relay asks Apple for no name.
 
 ### The first device
 
@@ -114,7 +116,7 @@ If `entries` is empty, a phone or computer signs the first entry, sends `{"type"
 
 ### Every other device
 
-Both screens show the same six digits, and the person says on both that they match. The digits depend on the keys that each side really saw. Each side is bound to its own random number before it sees the other's, so the relay gets one guess in a million, and a wrong guess shows two different codes.
+Both screens show the same six digits, and the person says on both that they match. The digits depend on the keys that each side really saw. Each side is bound to its own random number before it sees the other's, so the relay gets one guess in a million for each of at most 20 rounds, and a wrong guess shows two different codes.
 
 The new device is **N**. The device that approves is **A**, a phone or a computer on the list. One round goes like this:
 
@@ -124,7 +126,7 @@ The new device is **N**. The device that approves is **A**, a phone or a compute
 | 2 | A | `{"type":"answer","join":7,"round":1,"nonce":"…","first":"…"}` | Sent when the person opens the request. `first` is the hash of the first entry. The relay adds `by`, the `id` of A |
 | 3 | N | `{"type":"reveal","round":1,"nonce":"…"}` | Its own nonce. Only now. A checks it against `commit`, and drops the request if it is wrong |
 
-`nonce` is 32 random bytes. `who(N) = id ‖ channel ‖ text(kind) ‖ text(name)`, with the keys as bytes.
+`nonce` is 32 random bytes. `who(N) = id ‖ channel ‖ text(kind) ‖ text(name)`, with the keys as bytes. `id of A` and `first` also go in as their 32 bytes.
 
 Both sides then have:
 
@@ -150,7 +152,7 @@ Then N saves its keys and the list, and connects as a device. If the person says
 These rules keep the relay from trying many codes until two agree:
 
 - A answers once each time the person opens a request. A later `join` for a request that is open changes nothing on A's screen and gets no answer by itself.
-- N uses a round once. After a `reveal` it sends a new `join` with the next `round`, a new nonce and a new commit, so that another device can answer too. N shows the newest code and the name of the device it belongs to. Once the person has confirmed a code, N takes no more answers. N gives up after 20 rounds.
+- N uses a round once. After a `reveal` it sends a new `join` with the next `round`, a new nonce and a new commit, so that another device can answer too. N shows the newest code and the name of the device it belongs to. Once the person has confirmed a code, N takes no more answers. The last `join` has `round` 20, and its code can still be confirmed.
 
 ### When no old device is left
 
@@ -177,7 +179,7 @@ Authorization: Globe <account>.<id>.<at>.<signature>
 signature = Ed25519 over "globe-connect relay v1\n" ‖ <host of the relay> ‖ "\n" ‖ <path with query> ‖ "\n" ‖ <account> ‖ "\n" ‖ <at>
 ```
 
-`at` is the time in milliseconds. The relay allows 10 minutes of difference. A refusal is an HTTP status with `{"code":"…","message":"…"}`:
+`<host of the relay>` is the host as in the address: in small letters, with the port only if it is not the usual one. `at` is the time in milliseconds. The relay allows 10 minutes of difference. A refusal is an HTTP status with `{"code":"…","message":"…"}`:
 
 | Status | `code` | |
 | --- | --- | --- |
@@ -186,7 +188,10 @@ signature = Ed25519 over "globe-connect relay v1\n" ‖ <host of the relay> ‖ 
 | 401 | `clock` | The device's clock is wrong. `now` has the relay's time |
 | 403 | `not_allowed` | A server tried to open something |
 | 404 | `offline` | That device is not connected, or does not serve |
+| 426 | `upgrade_required` | The request is in order, and has to come as a WebSocket |
 | 429 | `too_many` | A limit |
+
+A plain `GET` gets the same refusals, and 426 if there is none. An app that can't read why a WebSocket failed asks this way.
 
 ### Messages of a device
 
@@ -197,7 +202,7 @@ JSON text. The device sends the text `ping` every 30 seconds and gets `pong`. A 
 | Relay | `{"type":"list","entries":[…],"online":["id"]}` | First message. The whole list |
 | Relay | `{"type":"entry","entry":{…}}` | A new entry |
 | Relay | `{"type":"online","online":["id"]}` | The devices that serve and are connected, on each change |
-| Relay | `{"type":"join","join":7,"round":1,"device":{…},"commit":"…"}` | Somebody wants to join. Again for each round. Not sent to servers |
+| Relay | `{"type":"join","join":7,"round":1,"device":{…},"commit":"…"}` | Somebody wants to join. Again for each round, and to a device that connects meanwhile. Not sent to servers |
 | Relay | `{"type":"reveal","join":7,"round":1,"nonce":"…"}` | Only to the device that answered that round |
 | Relay | `{"type":"join_ended","join":7}` | It was approved or refused, or the device left |
 | Relay | `{"type":"stream","stream":"…","from":"id"}` | Somebody opens this device |
@@ -208,6 +213,8 @@ JSON text. The device sends the text `ping` every 30 seconds and gets `pong`. A 
 | Device | `{"type":"delete_account","id":1}` | Deletes everything that the relay has. Not from a server |
 
 A joining device gets `hello`, `answer`, `refused`, `entries` (the whole list, once it is on it), `done` and `error`. It may send `join`, `reveal`, `append` (only the first entry of an empty list) and `start_again`.
+
+The relay closes a connection with 4401 (the device was removed, or the account or ticket is gone), 4408 (silent too long), 4409 (the same device connected again), 4429 (a limit), or 1002, 1003, 1007 or 1009 for a message that it can't take.
 
 ### Streams
 
@@ -225,13 +232,15 @@ When an entry removes a device, the relay closes all its connections. The comput
 | Devices connected, for each account | 32, one connection for each device. A newer one replaces the older |
 | Devices that join at once | 3 |
 | Streams to one device | 8 |
-| Passed on, for each account and day | 2 GiB and 1,000,000 messages |
-| Sign-in pages, for each IP address | 30 a minute |
-| Connections, for each IP address | 120 a minute |
+| Taken in, for each account and day | 2 GiB and 1,000,000 messages, of streams and of devices |
+| Sign-in pages, for each IPv4 address or IPv6 /64 | 30 a minute |
+| Connections, for each IPv4 address or IPv6 /64 | 120 a minute |
+
+Past the day's limit no stream opens, and a message closes its connection. Removing a device and deleting the account still work.
 
 ### What it keeps
 
-The device list: names, public keys and times. No email address, no name of a person, no content, no log of IP addresses. Deleting the account deletes the list.
+The device list: names, public keys and times. A count of what the day has used. For 15 minutes after a sign-in, the account and the GitHub user name. No email address, no content, no log of IP addresses. Deleting the account deletes the list. The day's count goes at midnight UTC.
 
 ## The channel
 

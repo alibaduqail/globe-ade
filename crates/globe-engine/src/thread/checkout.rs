@@ -15,7 +15,7 @@ pub(super) enum Purpose {
 /// A step that takes time. It has no purpose once that was cancelled, or when
 /// the user only asked for a worktree.
 pub(super) enum Preparation {
-    /// Writing down a remote client's prompt before it goes anywhere.
+    /// Writing down a queued or a remote client's prompt before it goes anywhere.
     Recording(Option<Purpose>),
     Creating(Option<Purpose>),
     Checking(Option<Purpose>),

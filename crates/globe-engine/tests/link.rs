@@ -13,7 +13,7 @@ use globe_core::{
 };
 use globe_engine::{
     archive::Worker,
-    engine::{Engine, Feed, Left, LinkError, Settings, Space, Status, ThreadHandle},
+    engine::{Accepted, Engine, Feed, Left, LinkError, Settings, Space, Status, ThreadHandle},
     history::{History, Record},
     models::Model,
     thread::{Action, Done, Reply, State, Thread},
@@ -444,6 +444,13 @@ fn damaged_lines_the_wrong_build_and_a_second_window_end_only_that_link() {
         assert!(matches!(ended, Err(LinkError::Broken(_))), "{ended:?}");
     }
 
+    // A stranger can't have a long line read by naming a kind that may be long.
+    let (mut socket, serving) = host.serve();
+    let _ = write!(socket, "{{\"Hold\":\"{too_long}");
+    let ended = serving.join().unwrap();
+    let why = LinkError::Broken("a line was too long".into());
+    assert_eq!(ended, Err(why));
+
     let window = Window::new(&host);
     let other = Engine::linked(None);
     let (socket, serving) = host.serve();
@@ -467,6 +474,70 @@ fn damaged_lines_the_wrong_build_and_a_second_window_end_only_that_link() {
     let (copy, owner) = window.thread(&host);
     copy.desk(Action::Rename("Still linked".into())).unwrap();
     same(&copy, &owner);
+}
+
+#[test]
+fn a_long_word_of_the_host_reaches_the_window() {
+    let host = Host::new(None);
+    let window = Window::new(&host);
+    // As a list of many paired phones is.
+    let long = serde_json::Value::from("x".repeat(500_000));
+    host.engine.tell_window_of_host(long.clone());
+    loop {
+        match window.feed.recv_blocking().unwrap() {
+            Feed::Host(value) if value == long => break,
+            Feed::Lost => panic!("the link ended"),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn a_prompt_that_waited_is_there_after_a_restart_and_goes_once() {
+    let mut host = Host::new(None);
+    let owner = host
+        .engine
+        .adopt(Record::new(host.project()), Model::default());
+    owner.desk(Action::Submit("First".into())).unwrap();
+    until(&owner, |t| text(t).contains(HALF));
+    let id = owner.id().to_owned();
+    let settings = Settings {
+        model: Model::default(),
+        effort: None,
+        permissions: Permissions::Manual,
+    };
+    let send = |engine: &Engine| {
+        engine
+            .send_prompt("next", &id, "Second", settings.clone(), &settings)
+            .recv_blocking()
+            .unwrap()
+    };
+    assert_eq!(send(&host.engine), Ok(Accepted::Queued));
+    host.engine.shutdown();
+
+    host.restart();
+    let owner = host.engine.thread(&id).unwrap();
+    let waiting = |t: &Thread| {
+        let prompts: Vec<_> = t
+            .queue()
+            .prompts()
+            .map(|(_, text)| text.to_owned())
+            .collect();
+        (prompts, t.queue().paused())
+    };
+    assert_eq!(owner.read(waiting), (vec!["Second".to_owned()], true));
+    // A phone that asks again gets the first answer.
+    assert_eq!(send(&host.engine), Ok(Accepted::Queued));
+    assert_eq!(owner.read(waiting).0.len(), 1);
+
+    host.release("go");
+    owner.desk(Action::ResumeQueue { first: 0 }).unwrap();
+    until(&owner, |t| done(t) && t.record().session.turns().len() == 2);
+    owner.drain_saves();
+    host.engine.shutdown();
+    host.restart();
+    let owner = host.engine.thread(&id).unwrap();
+    assert_eq!(owner.read(waiting), (vec![], false));
 }
 
 /// What differs between two runs of the same steps: ids, times and folders.

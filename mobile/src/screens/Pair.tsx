@@ -13,12 +13,12 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
 import type { HostFound } from '../client.ts';
 import type { Refusal } from '../connection.ts';
 import { normalizeCode, parseAppLink, parseTypedAddress } from '../pairing-link.ts';
 import { nextStep, visible } from '../present.ts';
 import { Button, Notice } from '../ui/common.tsx';
+import { PageArea } from '../ui/Page.tsx';
 import { client, useClient } from '../ui/phone.ts';
 import { colors, mono, type } from '../ui/theme.ts';
 
@@ -118,7 +118,7 @@ export function PairScreen({
   }
 
   return (
-    <SafeAreaView style={styles.screen}>
+    <PageArea>
       <KeyboardAvoidingView behavior="padding" style={styles.screen}>
         <ScrollView contentContainerStyle={styles.body} keyboardShouldPersistTaps="handled">
           <Text accessibilityRole="header" maxFontSizeMultiplier={1.6} style={styles.title}>
@@ -206,7 +206,7 @@ export function PairScreen({
           ) : null}
         </ScrollView>
       </KeyboardAvoidingView>
-    </SafeAreaView>
+    </PageArea>
   );
 }
 
@@ -217,7 +217,7 @@ function Scanner({ found, cancel }: { found: (data: string) => void; cancel: () 
     if (permission && !permission.granted && permission.canAskAgain) void request();
   }, [permission]);
   return (
-    <SafeAreaView style={styles.screen}>
+    <PageArea>
       <Text
         accessibilityRole="header"
         maxFontSizeMultiplier={1.6}
@@ -253,7 +253,7 @@ function Scanner({ found, cancel }: { found: (data: string) => void; cancel: () 
       <View style={styles.body}>
         <Button label="Type it instead" onPress={cancel} />
       </View>
-    </SafeAreaView>
+    </PageArea>
   );
 }
 

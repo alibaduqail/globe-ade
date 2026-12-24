@@ -205,8 +205,12 @@ pub struct Status {
     pub queue: Queue,
     /// Open requests, oldest first.
     pub requests: Vec<OpenRequest>,
-    /// What the thread shows now.
+    /// What the thread shows now, and what the next prompt runs with.
     pub settings: Settings,
+    /// Present while a reply runs with other permissions than `settings`, which
+    /// only the computer can bring about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_permissions: Option<Permissions>,
     pub unread: bool,
 }
 

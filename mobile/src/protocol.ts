@@ -176,6 +176,7 @@ const status = object({
   }),
   requests: list(request),
   settings,
+  running_permissions: optional(oneOf('manual', 'auto', 'bypass')),
   unread: boolean,
 });
 

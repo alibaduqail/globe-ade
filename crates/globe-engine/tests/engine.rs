@@ -17,7 +17,7 @@ use globe_engine::{
     },
     history::{Delivered, Delivery, History, Record},
     models::{Catalog, Model},
-    thread::{Change, Refusal, Reply, State},
+    thread::{Action, Change, Refusal, Reply, State},
 };
 use std::{
     fs,
@@ -571,6 +571,182 @@ fn a_thread_that_fails_to_start_keeps_its_prompt_and_its_place() {
     assert_ne!(failed.active_ms, 0);
     let record = host.engine.thread(&failed.id).unwrap().record();
     assert_eq!(record.draft, "Try this");
+}
+
+const MODES: [Permissions; 3] = [Permissions::Manual, Permissions::Auto, Permissions::Bypass];
+
+/// A CLI that answers every prompt it reads once `release` is there, and notes
+/// what each launch was given.
+fn answering() -> String {
+    let mut script = String::from(
+        "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$@\" >> args\nwhile IFS= read -r line; do\n\
+         printf '%s\\n' \"$line\" >> received\nwhile ! test -f release; do sleep 0.01; done\n",
+    );
+    for line in TEXT.lines() {
+        let step: serde_json::Value = serde_json::from_str(line).unwrap();
+        if step["dir"] == "out" {
+            let message = step["msg"].to_string().replace('\'', "'\\''");
+            script.push_str(&format!("printf '%s\\n' '{message}'\n"));
+        }
+    }
+    script.push_str("done\n");
+    script
+}
+
+/// The mode each launch of [`answering`] was given.
+fn launched(host: &Host) -> Vec<String> {
+    let args = fs::read_to_string(host.project().join("args")).unwrap();
+    let mut words = args.lines();
+    std::iter::from_fn(|| {
+        words.find(|word| *word == "--permission-mode")?;
+        words.next().map(str::to_owned)
+    })
+    .collect()
+}
+
+fn flag(permissions: Permissions) -> String {
+    match permissions {
+        Permissions::Manual => "manual",
+        Permissions::Auto => "auto",
+        Permissions::Bypass => "bypassPermissions",
+    }
+    .into()
+}
+
+fn under(permissions: Permissions) -> Settings {
+    Settings {
+        permissions,
+        ..settings()
+    }
+}
+
+/// Sends a client's prompt under `asked`, by a client that says it saw `seen`.
+fn ask(host: &Host, thread: &ThreadHandle, asked: Permissions, seen: Permissions) -> Verdict {
+    let change = format!("ask-{}-{asked:?}-{seen:?}", thread.id());
+    let engine = &host.engine;
+    let pending = engine.send_prompt(&change, thread.id(), "More", under(asked), &under(seen));
+    verdict(pending)
+}
+
+/// Every way to ask for another mode than the thread shows is refused, and
+/// nothing about the thread moves.
+fn only_takes(host: &Host, thread: &ThreadHandle, shown: Permissions) {
+    let look = || {
+        let record = thread.record();
+        let queue = thread.read(|t| (t.queue().len(), t.queue().paused()));
+        (
+            record.permissions,
+            record.model,
+            record.session.turns().len(),
+            record.deliveries.len(),
+            queue,
+        )
+    };
+    let before = look();
+    let received = host.received();
+    for asked in MODES {
+        for seen in MODES {
+            if (asked, seen) == (shown, shown) {
+                continue;
+            }
+            // Another model too, which must not be taken on the way.
+            let mut wanted = under(asked);
+            if asked != shown {
+                wanted.model.id = Some("haiku".into());
+            }
+            let change = format!("no-{}-{shown:?}-{asked:?}-{seen:?}", thread.id());
+            let engine = &host.engine;
+            let pending = engine.send_prompt(&change, thread.id(), "More", wanted, &under(seen));
+            assert_eq!(
+                verdict(pending),
+                Err(Rejection::SettingsChanged),
+                "shown {shown:?}, asked {asked:?}, seen {seen:?}"
+            );
+        }
+    }
+    assert_eq!(look(), before, "shown {shown:?}");
+    assert_eq!(host.received(), received, "shown {shown:?}");
+}
+
+/// A thread whose first prompt a client sent under `mode`.
+fn started_under(host: &Host, mode: Permissions) -> (ThreadHandle, Client) {
+    let thread = host.thread();
+    let client = Client::new(&thread);
+    let change = format!("first-{}", thread.id());
+    let engine = &host.engine;
+    let pending = engine.send_prompt(&change, thread.id(), "Go", under(mode), &settings());
+    assert_eq!(verdict(pending), Ok(Accepted::Started));
+    (thread, client)
+}
+
+fn answered(turns: usize) -> impl Fn(&Client) -> bool {
+    move |client| client.turns.len() == turns && client.finished()
+}
+
+#[test]
+fn a_client_cannot_change_the_mode_of_a_thread_that_has_started() {
+    for mode in MODES {
+        let host = Host::new(&answering());
+        host.release("release");
+        let (thread, mut client) = started_under(&host, mode);
+        client.until(answered(1));
+        assert_eq!(client.status.permissions, mode);
+        only_takes(&host, &thread, mode);
+        assert_eq!(ask(&host, &thread, mode, mode), Ok(Accepted::Started));
+        client.until(answered(2));
+        assert!(launched(&host).iter().all(|launch| *launch == flag(mode)));
+    }
+}
+
+#[test]
+fn a_client_queues_only_under_the_mode_the_thread_shows() {
+    for mode in MODES {
+        let host = Host::new(&answering());
+        let (thread, mut client) = started_under(&host, mode);
+        client.until(|c| c.status.state == State::Running);
+        only_takes(&host, &thread, mode);
+        assert_eq!(ask(&host, &thread, mode, mode), Ok(Accepted::Queued));
+        host.release("release");
+        client.until(answered(2));
+        assert_eq!(launched(&host), [flag(mode)]);
+    }
+}
+
+#[test]
+fn after_the_desktop_switches_a_thread_a_client_gets_only_the_new_mode() {
+    for (from, to) in MODES.into_iter().flat_map(|a| MODES.map(|b| (a, b))) {
+        if from == to {
+            continue;
+        }
+        for during_the_reply in [false, true] {
+            let host = Host::new(&answering());
+            if !during_the_reply {
+                host.release("release");
+            }
+            let (thread, mut client) = started_under(&host, from);
+            match during_the_reply {
+                true => client.until(|c| c.status.state == State::Running),
+                false => client.until(answered(1)),
+            }
+            let chosen = thread.desk(Action::ChangePermissionsAtTheComputer(to));
+            chosen.unwrap();
+            // The client hears what the next prompt runs with, and also what the
+            // reply that still runs was started with.
+            let running = during_the_reply.then_some(from);
+            client.until(|c| c.status.permissions == to);
+            assert_eq!(client.status.running_permissions, running);
+            only_takes(&host, &thread, to);
+            let sent = match during_the_reply {
+                true => Accepted::Queued,
+                false => Accepted::Started,
+            };
+            assert_eq!(ask(&host, &thread, to, to), Ok(sent));
+            host.release("release");
+            client.until(answered(2));
+            client.until(|c| c.status.running_permissions.is_none());
+            assert_eq!(launched(&host), [flag(from), flag(to)]);
+        }
+    }
 }
 
 fn git(path: &Path, args: &[&str]) {

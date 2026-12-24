@@ -4,7 +4,16 @@
 import type { ClientState, ThreadView } from './client.ts';
 import type { Refusal, Reply } from './connection.ts';
 import type { OutboxItem } from './outbox.ts';
-import type { ModelGroup, ModelRef, Settings, Thread, ThreadState, Turn } from './protocol.ts';
+import type {
+  ModelGroup,
+  ModelRef,
+  Permissions,
+  Settings,
+  Status,
+  Thread,
+  ThreadState,
+  Turn,
+} from './protocol.ts';
 import { isRunning, mainThreads } from './threads.ts';
 
 // Characters that draw nothing, look like a space, or reorder the text around
@@ -289,6 +298,23 @@ export const PERMISSIONS = {
     meaning: 'Nothing is asked, even outside the project folder.',
   },
 } as const;
+
+/**
+ * What a thread's header says about permissions. A reply that runs on other ones
+ * than the next prompt gets both named, Manual too. Otherwise Manual, the mode a
+ * thread starts on, goes unsaid.
+ */
+export function permissionNotes(status: Pick<Status, 'settings' | 'running_permissions'> | null) {
+  if (!status) return [];
+  const note = (prefix: string, mode: Permissions) => ({
+    text: `${mode === 'bypass' ? '⚠︎ ' : ''}${prefix}${PERMISSIONS[mode].label}`,
+    bypass: mode === 'bypass',
+  });
+  const next = status.settings.permissions;
+  const running = status.running_permissions;
+  if (running && running !== next) return [note('This reply: ', running), note('Next: ', next)];
+  return next === 'manual' ? [] : [note('', next)];
+}
 
 /** The colors of the computer's states. */
 export const STATE_COLORS: Record<ThreadState, string> = {

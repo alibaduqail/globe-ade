@@ -33,13 +33,13 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
-  PERMISSIONS,
   STATE_COLORS,
   denyText,
   effortName,
   isAtEnd,
   modelName,
   otherQueued,
+  permissionNotes,
   promptRows,
   providerName,
   replyNotice,
@@ -282,7 +282,6 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
   const queued = otherQueued(state.outbox, view);
   const gone = view?.error ?? null;
   const archived = thread?.archived || gone?.code === 'archived';
-  const permissions = status?.settings.permissions;
   const where = [space?.name, thread?.title].filter(Boolean).map((s) => visible(s!)).join(' · ');
 
   return (
@@ -302,15 +301,17 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
             {thread.branch ? ` · ${visible(thread.branch)}` : ''}
           </Text>
         ) : null}
-        {permissions && permissions !== 'manual' ? (
-          <Text
-            maxFontSizeMultiplier={CHROME_SCALE}
-            style={[styles.permission, permissions === 'bypass' && styles.bypass]}
-          >
-            {permissions === 'bypass' ? '⚠︎ ' : ''}
-            {PERMISSIONS[permissions].label}
-          </Text>
-        ) : null}
+        <View style={styles.permissions}>
+          {permissionNotes(status).map((note) => (
+            <Text
+              key={note.text}
+              maxFontSizeMultiplier={CHROME_SCALE}
+              style={[styles.permission, note.bypass && styles.bypass]}
+            >
+              {note.text}
+            </Text>
+          ))}
+        </View>
       </View>
       {status?.error ? <Notice text={visible(status.error)} tone="warning" /> : null}
       {gone && !archived ? (
@@ -678,6 +679,7 @@ const styles = StyleSheet.create({
     borderColor: colors.line,
   },
   metaText: { flex: 1 },
+  permissions: { flexShrink: 1, alignItems: 'flex-end', gap: 4 },
   permission: {
     ...type.small,
     fontWeight: '600',

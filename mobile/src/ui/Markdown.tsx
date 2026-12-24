@@ -6,7 +6,7 @@ import * as Clipboard from 'expo-clipboard';
 import { memo, useState, type ReactNode } from 'react';
 import { Alert, Linking, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { decodeEntities, lex, linkTarget } from '../markdown.ts';
-import { Button } from './common.tsx';
+import { IconButton } from './common.tsx';
 import { colors, mono, type } from './theme.ts';
 
 export function confirmLink(href: string) {
@@ -20,9 +20,9 @@ export function confirmLink(href: string) {
   ]);
 }
 
-function inline(tokens: Token[] | undefined, accent: string): ReactNode[] {
+function inline(tokens: Token[] | undefined): ReactNode[] {
   return (tokens ?? []).map((token, index) => {
-    const nested = () => inline((token as Tokens.Generic).tokens, accent);
+    const nested = () => inline((token as Tokens.Generic).tokens);
     switch (token.type) {
       case 'strong':
         return (
@@ -57,7 +57,7 @@ function inline(tokens: Token[] | undefined, accent: string): ReactNode[] {
             key={index}
             accessibilityRole="link"
             onPress={() => confirmLink(token.href)}
-            style={[styles.link, { color: accent }]}
+            style={styles.link}
           >
             {token.type === 'image'
               ? `Image: ${decodeEntities(token.text || 'no description')}`
@@ -82,9 +82,10 @@ export function CodeBlock({ code, label }: { code: string; label: string }) {
     <View style={styles.code}>
       <View style={styles.codeBar}>
         <Text style={type.small}>{label}</Text>
-        <Button
-          label={copied ? 'Copied' : 'Copy'}
-          tone="quiet"
+        <IconButton
+          label={copied ? 'Copied' : 'Copy the code'}
+          icon={copied ? 'checkmark' : 'copy-outline'}
+          size={16}
           onPress={() => {
             void Clipboard.setStringAsync(code);
             setCopied(true);
@@ -100,7 +101,7 @@ export function CodeBlock({ code, label }: { code: string; label: string }) {
   );
 }
 
-function Table({ table, accent }: { table: Tokens.Table; accent: string }) {
+function Table({ table }: { table: Tokens.Table }) {
   // A column is as wide as its longest cell, within limits.
   const widths = table.header.map((head, column) => {
     const longest = Math.max(
@@ -125,7 +126,7 @@ function Table({ table, accent }: { table: Tokens.Table; accent: string }) {
                   { width: widths[column], textAlign: table.align[column] ?? 'left' },
                 ]}
               >
-                {inline(cell.tokens, accent)}
+                {inline(cell.tokens)}
               </Text>
             ))}
           </View>
@@ -135,7 +136,7 @@ function Table({ table, accent }: { table: Tokens.Table; accent: string }) {
   );
 }
 
-function block(token: Token, index: number, accent: string): ReactNode {
+function block(token: Token, index: number): ReactNode {
   switch (token.type) {
     case 'space':
     case 'def':
@@ -148,19 +149,19 @@ function block(token: Token, index: number, accent: string): ReactNode {
           selectable
           style={[type.title, styles.block, { fontSize: token.depth < 3 ? 19 : 17 }]}
         >
-          {inline(token.tokens, accent)}
+          {inline(token.tokens)}
         </Text>
       );
     case 'code':
       return <CodeBlock key={index} code={token.text} label={token.lang || 'Code'} />;
     case 'table':
-      return <Table key={index} table={token as Tokens.Table} accent={accent} />;
+      return <Table key={index} table={token as Tokens.Table} />;
     case 'hr':
       return <View key={index} style={styles.rule} />;
     case 'blockquote':
       return (
         <View key={index} style={styles.quote}>
-          {(token as Tokens.Blockquote).tokens.map((child, i) => block(child, i, accent))}
+          {(token as Tokens.Blockquote).tokens.map((child, i) => block(child, i))}
         </View>
       );
     case 'list': {
@@ -179,7 +180,7 @@ function block(token: Token, index: number, accent: string): ReactNode {
                     : '•'}
               </Text>
               <View style={styles.listBody}>
-                {item.tokens.map((child, n) => block(child, n, accent))}
+                {item.tokens.map((child, n) => block(child, n))}
               </View>
             </View>
           ))}
@@ -198,21 +199,15 @@ function block(token: Token, index: number, accent: string): ReactNode {
       const { tokens, text, raw } = token as Tokens.Generic;
       return (
         <Text key={index} selectable style={[type.body, styles.block]}>
-          {tokens ? inline(tokens, accent) : decodeEntities(text ?? raw)}
+          {tokens ? inline(tokens) : decodeEntities(text ?? raw)}
         </Text>
       );
     }
   }
 }
 
-export const MarkdownBlock = memo(function MarkdownBlock({
-  raw,
-  accent,
-}: {
-  raw: string;
-  accent: string;
-}) {
-  return <>{lex(raw).map((token, index) => block(token, index, accent))}</>;
+export const MarkdownBlock = memo(function MarkdownBlock({ raw }: { raw: string }) {
+  return <>{lex(raw).map((token, index) => block(token, index))}</>;
 });
 
 const styles = StyleSheet.create({
@@ -220,20 +215,28 @@ const styles = StyleSheet.create({
   strong: { fontWeight: '700' },
   em: { fontStyle: 'italic' },
   del: { textDecorationLine: 'line-through' },
-  codespan: { fontFamily: mono, fontSize: 14, backgroundColor: colors.chip },
-  link: { textDecorationLine: 'underline' },
-  code: { marginVertical: 6, backgroundColor: colors.code, borderRadius: 10 },
+  codespan: { fontFamily: mono, fontSize: 14, color: colors.muted },
+  link: { color: colors.link, fontWeight: '500' },
+  code: {
+    marginVertical: 6,
+    borderRadius: 14,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
+    backgroundColor: colors.code,
+  },
   codeBar: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingLeft: 12,
+    paddingLeft: 14,
+    paddingRight: 6,
+    paddingTop: 4,
   },
-  codeBody: { paddingHorizontal: 12, paddingBottom: 12 },
+  codeBody: { paddingHorizontal: 14, paddingBottom: 14 },
   table: {
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: colors.line,
-    borderRadius: 8,
+    borderRadius: 14,
     overflow: 'hidden',
   },
   tableRow: {
@@ -241,10 +244,10 @@ const styles = StyleSheet.create({
     borderTopWidth: StyleSheet.hairlineWidth,
     borderColor: colors.line,
   },
-  tableHead: { borderTopWidth: 0, backgroundColor: colors.chip },
+  tableHead: { borderTopWidth: 0, backgroundColor: colors.raised },
   cell: { paddingHorizontal: 10, paddingVertical: 6 },
   rule: { height: StyleSheet.hairlineWidth, backgroundColor: colors.line, marginVertical: 10 },
-  quote: { borderLeftWidth: 3, borderColor: colors.requestLine, paddingLeft: 12, marginVertical: 4 },
+  quote: { borderLeftWidth: 3, borderColor: colors.chosen, paddingLeft: 12, marginVertical: 4 },
   listItem: { flexDirection: 'row', gap: 8 },
   marker: { marginVertical: 4, minWidth: 18, color: colors.muted },
   listBody: { flex: 1 },

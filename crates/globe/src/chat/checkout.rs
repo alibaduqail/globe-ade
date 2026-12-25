@@ -1,6 +1,6 @@
 //! The setup and review pages of a thread's folder.
 use super::{Chat, tools::Opening};
-use crate::review::{Closed, Review};
+use crate::review::{Closed, Quote, Review};
 use globe_core::git::{self, Repository};
 use globe_engine::thread::{Action, Done, Thread};
 use gpui::{prelude::*, *};
@@ -151,6 +151,10 @@ impl Chat {
                     this.back_to_chat(w, cx)
                 })
                 .detach();
+                cx.subscribe_in(&review, window, |this, _, event: &Quote, w, cx| {
+                    this.quote(&event.0, w, cx)
+                })
+                .detach();
                 self.tools.review.insert(review).clone()
             }
         };
@@ -158,6 +162,21 @@ impl Chat {
         self.hold();
         self.focus(window, cx);
         cx.notify();
+    }
+
+    /// Puts a line of the changes into the message, on lines of its own.
+    fn quote(&mut self, quote: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.draft(window, cx).update(cx, |draft, cx| {
+            let value = draft.value();
+            let before = value.get(..draft.cursor()).unwrap_or_default();
+            let gap = match before {
+                "" => "",
+                before if before.ends_with('\n') => "\n",
+                _ => "\n\n",
+            };
+            draft.insert(format!("{gap}{quote}\n"), window, cx);
+        });
+        self.back_to_chat(window, cx);
     }
 
     /// Whether Changes is open and may be left for something else.

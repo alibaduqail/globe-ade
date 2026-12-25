@@ -1,6 +1,6 @@
 use super::{
-    Body, Closed, Job, LINE, Part, Phase, Review, Row, Snapshot, count, name,
-    patch::{self, Line, Patch},
+    Body, Closed, Job, LINE, Part, Phase, Quote, Review, Row, Snapshot, count, name,
+    patch::{self, Line},
     total,
 };
 use crate::{
@@ -14,6 +14,7 @@ use gpui_component::{
     input::{Input, MoveDown, MoveUp, Textarea},
     scroll::ScrollableElement,
 };
+use std::ops::Range;
 
 /// The height of every row of the list, also of a heading.
 const ROW: Pixels = px(42.);
@@ -189,15 +190,39 @@ impl Review {
 
     fn heading(&self, part: Part, cx: &Context<Self>) -> Div {
         let snapshot = self.snapshot.as_ref().expect("loaded file list");
-        let files = snapshot.changes.files.iter();
-        let files: Vec<_> = files.filter(|file| Part::of(file) == part).collect();
-        let (selector, title) = match part {
+        let files = &snapshot.changes.files;
+        let all = files.iter().filter(|file| Part::of(file) == part).count();
+        // Only what the filter leaves on screen. A button must not take more.
+        let shown = self.rows.iter().filter_map(|row| match row {
+            Row::File(index) => Some(&files[*index]),
+            Row::Heading(_) => None,
+        });
+        let shown: Vec<_> = shown.filter(|f| Part::of(f) == part).cloned().collect();
+        let filtered = shown.len() < all;
+        let many = match filtered {
+            true => format!("{} of {all}", shown.len()),
+            false => all.to_string(),
+        };
+        let (selector, button) = match part {
             Part::Conflict => ("git-conflicts", None),
-            Part::Unstaged => ("git-unstaged", Some(("git-stage-all", "Stage all"))),
-            Part::Staged => ("git-staged", Some(("git-unstage-all", "Unstage all"))),
+            Part::Unstaged => {
+                let title = if filtered { "Stage these" } else { "Stage all" };
+                let stage = (button("git-stage-all", title), Job::Stage(shown));
+                ("git-unstaged", Some(stage))
+            }
+            Part::Staged => {
+                let title = if filtered {
+                    "Unstage these"
+                } else {
+                    "Unstage all"
+                };
+                let unstage = (button("git-unstage-all", title), Job::Unstage(shown));
+                ("git-staged", Some(unstage))
+            }
             Part::Committed => ("git-committed", None),
         };
-        let many = title.filter(|_| files.len() > 1);
+        // One file has its own button.
+        let button = button.filter(|_| all > 1);
         div()
             .debug_selector(move || selector.into())
             .w_full()
@@ -216,15 +241,11 @@ impl Review {
                     })
                     .child(part.title()),
             )
-            .child(div().text_color(ui::MUTED).child(files.len().to_string()))
+            .child(div().text_color(ui::MUTED).child(many))
             .child(div().flex_1())
-            .children(many.map(|(id, title)| {
-                let all = match part {
-                    Part::Staged => Job::Unstage(snapshot.all(Area::Staged)),
-                    _ => Job::Stage(snapshot.all(Area::Working)),
-                };
-                self.command(button(id, title).small().quiet(), None, all, cx)
-            }))
+            .children(
+                button.map(|(button, job)| self.command(button.small().quiet(), None, job, cx)),
+            )
     }
 
     fn file_row(&self, index: usize, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
@@ -238,6 +259,7 @@ impl Review {
             _ => ui::MUTED,
         };
         let title = name(file.path.file_name().unwrap_or_default().as_ref());
+        let shown = from_left(&title.clone().into());
         let parent = file.path.parent().filter(|p| !p.as_os_str().is_empty());
         let detail = match (&file.from, parent) {
             (Some(from), _) => Some(format!("from {}", name(from))),
@@ -275,10 +297,10 @@ impl Review {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(label(title).text_ellipsis_middle())
+                    .child(label(shown).text_ellipsis_middle())
                     .children(detail.map(|detail| {
                         // The end of a folder's path tells files of one module apart.
-                        label(detail)
+                        label(from_left(&detail.into()))
                             .text_ellipsis_start()
                             .text_size(px(11.))
                             .text_color(ui::MUTED)
@@ -302,7 +324,7 @@ impl Review {
         let rows = uniform_list(
             "git-files",
             self.rows.len(),
-            cx.processor(|this, range: std::ops::Range<usize>, window, cx| {
+            cx.processor(|this, range: Range<usize>, window, cx| {
                 let row = |row: &Row| match *row {
                     Row::Heading(part) => this.heading(part, cx).into_any_element(),
                     Row::File(index) => this.file_row(index, window, cx).into_any_element(),
@@ -365,7 +387,7 @@ impl Review {
             .h(ui::HEADER)
             .border_b_1()
             .child(
-                label(title)
+                label(from_left(&title.into()))
                     .text_ellipsis_start()
                     .font_weight(FontWeight::MEDIUM),
             )
@@ -442,12 +464,9 @@ impl Review {
                 };
                 diff.child(says(text).text_color(ui::MUTED))
             }
-            Body::Patch(patch) => {
-                let digits = patch.digits;
-                let patch = patch.clone();
-                let lines = list(self.lines.clone(), move |i, _, cx| {
-                    line(i, &patch, digits, cx).into_any_element()
-                });
+            Body::Patch(_) => {
+                let line = cx.processor(|this, index, _, cx| this.line(index, cx));
+                let lines = list(self.lines.clone(), line);
                 diff.child(
                     div()
                         .relative()
@@ -548,6 +567,8 @@ impl Review {
                         self.command(
                             button("git-commit", "Commit staged")
                                 .main()
+                                // Level with a message of one line.
+                                .mb(px(4.))
                                 .tip(format!("Commit staged  {}", crate::shell::allow_keys(cx))),
                             match (any_staged, message.trim().is_empty()) {
                                 (false, true) => Some("Stage a file and write a message first"),
@@ -592,72 +613,150 @@ impl Review {
     }
 }
 
-fn line(index: usize, patch: &Patch, digits: usize, cx: &App) -> Div {
-    let row = div()
-        .debug_selector(move || format!("git-line-{index}"))
-        .w_full()
-        .flex()
-        .font_family(ui::code(cx))
-        .text_size(px(12.))
-        .line_height(LINE)
-        .min_h(LINE);
-    let Line {
-        side,
-        old,
-        new,
-        text,
-        words,
-        odd,
-    } = match &patch.rows[index] {
-        patch::Row::Line(line) => line,
-        patch::Row::Gap(name) => {
-            return row
-                .px(px(13.))
-                .gap(px(10.))
-                .my(px(6.))
-                .bg(ui::HOVER)
-                .text_color(ui::MUTED)
-                .child("⋯")
-                .child(label(name.clone()));
-        }
-        patch::Row::Note(note) => {
-            return row
-                .px(px(13.))
-                .font_family(".SystemUIFont")
-                .text_color(ui::MUTED)
-                .child(note.clone());
-        }
+/// A line with its file and number, for a message to the agent.
+fn quote(file: &Change, line: &Line) -> Option<String> {
+    let (number, when) = match (line.new, line.old) {
+        (Some(new), _) => (new, ""),
+        (None, Some(old)) => (old, " (before the change)"),
+        (None, None) => return None,
     };
-    let number = |number: &Option<u32>| {
-        div()
-            .flex_shrink_0()
-            .w(px(digits as f32 * 7. + 9.))
-            .text_right()
-            .text_size(px(11.))
-            .text_color(ui::FAINT)
-            .children(number.map(|number| number.to_string()))
+    let path = match &file.from {
+        Some(from) if line.new.is_none() => from,
+        _ => &file.path,
     };
-    let signed = old.is_some() || new.is_some();
-    row.pr(px(13.))
-        .bg(side.ground())
-        .text_color(ui::TEXT)
-        .child(number(old))
-        .child(number(new))
-        .child(
+    let text = line.text.trim_end();
+    let end = text.floor_char_boundary(300);
+    let more = if end < text.len() { "…" } else { "" };
+    let place = format!("{}:{number}{when}\n", name(path));
+    Some(match text {
+        "" => place,
+        _ => format!("{place}> {}{more}\n", &text[..end]),
+    })
+}
+
+/// Text with Arabic or Hebrew in it, held to run from the left like the names
+/// and the code around it. Otherwise `عربي.ts` would read as `ts.عربي`.
+fn from_left(text: &SharedString) -> SharedString {
+    let turns = |c: char| matches!(c, '\u{590}'..='\u{8ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{fefc}');
+    match text.chars().any(turns) {
+        true => format!("\u{200e}{text}").into(),
+        false => text.clone(),
+    }
+}
+
+impl Review {
+    fn line(&self, index: usize, cx: &Context<Self>) -> AnyElement {
+        let snapshot = self.snapshot.as_ref().expect("loaded file");
+        let Body::Patch(patch) = &snapshot.body else {
+            return div().into_any_element();
+        };
+        let row = div()
+            .debug_selector(move || format!("git-line-{index}"))
+            .w_full()
+            .flex()
+            .font_family(ui::code(cx))
+            .text_size(px(12.))
+            .line_height(LINE)
+            .min_h(LINE);
+        let line = match &patch.rows[index] {
+            patch::Row::Line(line) => line,
+            patch::Row::Gap(name) => {
+                // The list measures a row without its margin.
+                return div()
+                    .w_full()
+                    .py(px(6.))
+                    .child(
+                        row.px(px(13.))
+                            .gap(px(10.))
+                            .bg(ui::HOVER)
+                            .text_color(ui::MUTED)
+                            .child("⋯")
+                            .child(label(from_left(name))),
+                    )
+                    .into_any_element();
+            }
+            patch::Row::Note(note) => {
+                return row
+                    .px(px(13.))
+                    .font_family(".SystemUIFont")
+                    .text_color(ui::MUTED)
+                    .child(note.clone())
+                    .into_any_element();
+            }
+        };
+        let Line {
+            side,
+            old,
+            new,
+            text,
+            words,
+            odd,
+        } = line;
+        let number = |number: &Option<u32>| {
             div()
                 .flex_shrink_0()
-                .w(SIGN)
-                .text_center()
-                .font_weight(FontWeight::BOLD)
-                .text_color(side.ink())
-                .when(signed, |s| s.child(side.sign())),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .child(side.text(text.clone(), words, odd)),
-        )
+                .w(px(patch.digits as f32 * 7. + 9.))
+                .text_right()
+                .text_size(px(11.))
+                .text_color(ui::FAINT)
+                .children(number.map(|number| number.to_string()))
+        };
+        let signed = old.is_some() || new.is_some();
+        // The base direction of code is from the left, whatever word comes first.
+        let shift = from_left(text).len() - text.len();
+        let shifted = |marks: &[Range<usize>]| -> Vec<_> {
+            let marks = marks.iter();
+            marks.map(|r| r.start + shift..r.end + shift).collect()
+        };
+        let shown = side.text(from_left(text), &shifted(words), &shifted(odd));
+        row.relative()
+            .group("git-line")
+            .pr(px(13.))
+            .bg(side.ground())
+            .text_color(ui::TEXT)
+            .child(number(old))
+            .child(number(new))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .w(SIGN + px(5.))
+                    .text_center()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(side.ink())
+                    .when(signed, |s| s.child(side.sign())),
+            )
+            .child(div().flex_1().min_w_0().child(shown))
+            .children(
+                snapshot
+                    .file()
+                    .and_then(|file| quote(file, line))
+                    .map(|quote| {
+                        // Only the line under the pointer has it, so Tab doesn't stop at each.
+                        div()
+                            .absolute()
+                            .top_0()
+                            .right(px(18.))
+                            .invisible()
+                            .group_hover("git-line", |s| s.visible())
+                            .child(
+                                button(("git-quote", index), "Quote in chat")
+                                    .small()
+                                    // No higher than the line, or the next one covers it.
+                                    .h(LINE)
+                                    .bg(ui::RAISED)
+                                    .font_family(".SystemUIFont")
+                                    .tip("Adds this line to your message")
+                                    .acts_on(quote)
+                                    .on_click(cx.listener(|this, quote: &String, _, cx| {
+                                        if !this.busy() {
+                                            cx.emit(Quote(quote.clone()));
+                                        }
+                                    })),
+                            )
+                    }),
+            )
+            .into_any_element()
+    }
 }
 
 impl Render for Review {

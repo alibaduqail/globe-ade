@@ -257,6 +257,21 @@ fn changes_can_be_left_and_keeps_the_message_and_the_place(cx: &mut TestAppConte
     escape(w);
     escape(w);
     assert!(w.debug_bounds("composer").is_some());
+
+    // A line goes into the message, below the words that are there.
+    w.simulate_input("Two things.");
+    show(w);
+    wait_for(w, "the text", |w| w.debug_bounds("git-line-0").is_some());
+    let line = w.debug_bounds("git-line-0").unwrap().center();
+    w.simulate_mouse_move(line, None, Default::default());
+    w.run_until_parked();
+    click(w, "git-quote-0");
+    w.run_until_parked();
+    w.simulate_input("Why?");
+    chat.read_with(w, |chat, cx| {
+        let message = "Two things.\n\nb:1\n> new\n\nWhy?";
+        assert_eq!(chat.draft_value(cx), message);
+    });
 }
 
 #[gpui::test]

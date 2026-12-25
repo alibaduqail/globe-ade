@@ -15,6 +15,10 @@ use patch::Patch;
 pub(crate) struct Closed;
 impl EventEmitter<Closed> for Review {}
 
+/// A line that the user wants to say something about, for the composer.
+pub(crate) struct Quote(pub String);
+impl EventEmitter<Quote> for Review {}
+
 pub(crate) struct Review {
     target: Target,
     /// Around the whole page. The list has the focus unless someone types.
@@ -206,16 +210,6 @@ impl Snapshot {
             index,
             body,
         })
-    }
-
-    /// The changes in this area that one button can stage or unstage. A conflict
-    /// is for the user to resolve first.
-    fn all(&self, area: Area) -> Vec<Change> {
-        let files = self.changes.files.iter();
-        files
-            .filter(|file| file.area == area && file.kind != 'U')
-            .cloned()
-            .collect()
     }
 
     fn file(&self) -> Option<&Change> {

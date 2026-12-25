@@ -406,7 +406,7 @@ fn a_filter_shows_the_files_that_match_and_the_arrows_choose_among_them(cx: &mut
         .collect();
     let mut names: Vec<_> = names.iter().map(String::as_str).collect();
     names.extend(["docs/Read me.md", "docs/more.md"]);
-    let (_dir, _checkout, cx) = list(cx, &names);
+    let (_dir, checkout, cx) = list(cx, &names);
     click(cx, "git-file-5");
     press(cx, "/");
     cx.simulate_input("DOCS m");
@@ -415,6 +415,11 @@ fn a_filter_shows_the_files_that_match_and_the_arrows_choose_among_them(cx: &mut
     press(cx, "down down");
     assert_eq!(selected(cx), "Not staged docs/more.md");
     assert!(cx.debug_bounds("git-file-2").is_none());
+    // One button for all stages only what the filter shows.
+    click(cx, "git-stage-all");
+    let staged = git(&checkout.root, &["diff", "--cached", "--name-only"]);
+    assert_eq!(staged, "docs/Read me.md\ndocs/more.md\n");
+    click(cx, "git-unstage-all");
     let review = page(cx);
     let closed = cx.update(|window, cx| review.update(cx, |r, cx| r.escape(window, cx)));
     assert!(closed);

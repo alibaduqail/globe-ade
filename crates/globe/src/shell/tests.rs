@@ -785,17 +785,36 @@ fn removing_a_space_saves_the_sent_prompt_before_the_next_ui_batch(cx: &mut Test
             s.engine.finish_saving();
         });
     });
-    let opened = |s: &Shell, cx: &gpui::App| {
-        let space = &s.spaces[s.active];
-        !space.threads[space.selected].read(cx).turns().is_empty()
-    };
-    let deadline = Instant::now() + Duration::from_secs(30);
-    view.run_until_parked();
-    while !shell.read_with(view, opened) {
-        assert!(Instant::now() < deadline, "the thread never opened");
-        std::thread::sleep(Duration::from_millis(5));
+    let mut until = |what: &str, done: &mut dyn FnMut(&mut VisualTestContext) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(30);
         view.run_until_parked();
-    }
+        while !done(view) {
+            assert!(Instant::now() < deadline, "the thread was never {what}");
+            std::thread::sleep(Duration::from_millis(5));
+            view.run_until_parked();
+        }
+    };
+    until("listed", &mut |view| {
+        view.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                let mut threads = s.spaces[s.active].threads.iter();
+                let sent = threads.find(|chat| chat.read(cx).summary().title == "test prompt");
+                let Some(sent) = sent.cloned() else {
+                    return false;
+                };
+                // Over a link the window can read the disk before the engine's last
+                // save. Then the thread comes a moment later, beside a new one.
+                s.open_thread(&sent, w, cx);
+                true
+            })
+        })
+    });
+    until("opened", &mut |view| {
+        shell.read_with(view, |s, cx| {
+            let space = &s.spaces[s.active];
+            !space.threads[space.selected].read(cx).turns().is_empty()
+        })
+    });
     shell.read_with(view, |s, cx| {
         let space = &s.spaces[s.active];
         assert_eq!(space.threads.len(), 1);

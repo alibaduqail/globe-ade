@@ -637,6 +637,21 @@ impl Phone {
     }
 }
 
+/// Off is what a new user has. A window that never hears it can't offer the
+/// switch.
+#[test]
+fn a_window_hears_that_phone_access_is_off() {
+    let mut fixture = Fixture::new(None);
+    fixture.host();
+    for _ in 0..2 {
+        let window = window(&fixture.data);
+        let feed = window.feed();
+        window.ask_host(serde_json::to_value(Ask::Report).unwrap());
+        assert_eq!(told(&feed, |_| true), Status::default());
+        window.shutdown();
+    }
+}
+
 /// Turns phone access on and pairs a phone, from a window that then closes with
 /// another code on screen. Tailscale is a fake. Returns the phone, the
 /// listener's port and that code.

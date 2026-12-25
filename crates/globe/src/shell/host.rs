@@ -626,6 +626,12 @@ mod tests {
         let (shell, cx) = served.open(cx);
         work(&served, &shell, cx);
         cx.dispatch_action(Quit);
+        cx.run_until_parked();
+        let question = cx.debug_bounds("question").unwrap();
+        for button in ["question-stay", "question-keep", "question-go"] {
+            let button = cx.debug_bounds(button).unwrap();
+            assert!(button.left() > question.left() && button.right() < question.right());
+        }
         answer(cx, "question-keep");
         close(&shell, cx);
         assert_eq!(served.left(), Left::Bye);

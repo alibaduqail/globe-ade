@@ -163,7 +163,12 @@ impl Linked {
             return None;
         }
         conn.wire.push(line(ask));
-        answered.recv_timeout(wait).ok()
+        let answer = answered.recv_timeout(wait).ok();
+        #[cfg(feature = "test-support")]
+        if test_pair::wanted() {
+            conn.folders_checked();
+        }
+        answer
     }
 }
 
@@ -657,6 +662,16 @@ pub(super) mod test_pair {
         window
     }
 
+    impl super::Conn {
+        /// A folder is checked on a thread of its own. The desktop's tests click
+        /// what that opens right after they asked for it.
+        pub(super) fn folders_checked(&self) {
+            while !lock(&self.checking).is_empty() {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
     impl Engine {
         pub(in crate::engine) fn peer(&self) -> Option<Engine> {
             lock(&self.0.peer).as_ref().map(|peer| peer.engine.clone())
@@ -667,10 +682,7 @@ pub(super) mod test_pair {
         pub fn sync(&self) {
             if let (Some(linked), Some(conn)) = (&self.0.linked, self.conn()) {
                 let _ = linked.ask(&conn, WAIT, |ask| Up::Ping { ask });
-                // A folder is checked on a thread of its own.
-                while !lock(&conn.checking).is_empty() {
-                    thread::sleep(Duration::from_millis(1));
-                }
+                conn.folders_checked();
             }
         }
 

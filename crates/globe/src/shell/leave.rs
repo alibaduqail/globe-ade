@@ -315,7 +315,8 @@ impl Shell {
                     }
                     cx.stop_propagation();
                 }))
-                .w(px(420.))
+                // Three answers in one row need more room than two.
+                .w(px(if goes_on { 520. } else { 420. }))
                 .max_w(relative(0.92))
                 .p(px(22.))
                 .flex()
@@ -348,6 +349,7 @@ impl Shell {
                     div()
                         .mt(px(4.))
                         .flex()
+                        .flex_wrap()
                         .justify_end()
                         .gap(px(8.))
                         .child(

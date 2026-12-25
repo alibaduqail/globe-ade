@@ -420,6 +420,7 @@ A phone gets the alert through Globe Connect. The computer seals the text for th
 - With "ask me first", the main agent asked with buttons, waited, went on with the answer, and asked again before it merged. It sent the work back once for a bug it found in review.
 - The host was killed while a sub-agent worked. The next host told the main agent, which had the sub-agent start again, and the work was merged. No prompt went out twice.
 - At first the main agent merged after a yes and said nothing, because it wasn't told that the user can't see how such a turn ends. Its instructions say so now.
+- The window took part too, drawn off screen: a prompt typed in `#main-chat` led to three tasks for two sub-agents, a question under **Needs you**, and a merge after the answer. A memory save that started from an old text was refused.
 - Not tried through the host: a Codex seat, and any of this on Linux.
 
 Left out of the first version: reactions, private messages between agents, attachments, search, editing a post, and tasks that depend on each other.

@@ -24,7 +24,7 @@ export function Icon({
   );
 }
 
-const LOGOS: Record<string, number> = {
+export const LOGOS: Record<string, number> = {
   claude: require('../../assets/providers/claude.png'),
   codex: require('../../assets/providers/chatgpt.png'),
 };

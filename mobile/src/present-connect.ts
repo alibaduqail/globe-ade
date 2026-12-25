@@ -2,8 +2,11 @@
 // `present.ts`, nothing here has a side effect. Every name that comes out went
 // through `visible`.
 
+import type { AlertPlace } from './alert-place.ts';
+import { placeKey } from './boards.ts';
 import {
   computerOf,
+  scopeId,
   type ClientState,
   type ComputerState,
   type ConnectState,
@@ -170,8 +173,14 @@ export function hasUnsent(
   draft: (thread: string) => string,
 ): boolean {
   const about = (id: string) => keys.includes(computerOf(id));
+  const places = state.boards.flatMap(({ space, tasks }) => [
+    placeKey(space),
+    ...tasks.map((task) => placeKey(space, task.id)),
+  ]);
   return (
-    state.threads.some((thread) => about(thread.id) && draft(thread.id).trim() !== '') ||
+    [...state.threads.map((thread) => thread.id), ...places].some(
+      (id) => about(id) && draft(id).trim() !== '',
+    ) ||
     state.outbox.some(
       ({ message, state }) =>
         state !== 'started' &&
@@ -261,6 +270,15 @@ export function alertsTrouble({ code }: AlertsState): string | null {
     no_address: 'Waiting for Apple. This phone has to be online.',
     failed: 'Globe Connect didn’t take this. The phone tells it again when it connects the next time.',
   }[code];
+}
+
+/** Where a tap on an alert leads, if its computer is on this phone's list. */
+export function alertRoute({ computers }: ClientState, place: AlertPlace) {
+  const key = `c.${place.by}`;
+  if (!computers.some((one) => one.key === key)) return null;
+  if ('thread' in place) return { page: 'Thread' as const, id: scopeId(key, place.thread) };
+  const { task, entry } = place;
+  return { page: 'Channel' as const, space: scopeId(key, place.space), task, post: entry };
 }
 
 const KINDS = { phone: 'Phone', computer: 'Computer', server: 'Server' } as const;

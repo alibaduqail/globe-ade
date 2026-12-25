@@ -221,6 +221,27 @@ test('the name goes to each computer that has none, and not where it was skipped
   assert.equal(named().length, 2);
 });
 
+test('a mention waits until its place was on the screen, also over a restart', () => {
+  const r = rig();
+  r.client.start();
+  signIn(r);
+  r.client.openList();
+  const watch = r.socket().last('watch_boards').id;
+  const told = (id: number, task?: number) => ({ id, task, by: MAIN, text: '@sam', at_ms: id });
+  const show = (mentions: Json[]) =>
+    r.socket().receive({ type: 'put_board', watch, board: board({ mentions }) });
+  r.socket().receive({ type: 'boards', watch, username: 'sam', boards: [board()] });
+  show([told(3), told(4, 2)]);
+  r.client.seePlace('space-1');
+  assert.deepEqual(r.client.getState().seen, { 'space-1': [3] });
+  // The one that the computer no longer lists is forgotten.
+  show([told(4, 2), told(6)]);
+  r.client.seePlace('space-1', 2);
+  assert.deepEqual(r.client.getState().seen, { 'space-1': [4] });
+  const again = rig({ secrets: r.secrets, data: r.data });
+  assert.deepEqual(again.client.getState().seen, { 'space-1': [4] });
+});
+
 test('two computers never share a board or a place', () => {
   const pairings = ['main', 'p.two'].map((member, n) => ({
     member,

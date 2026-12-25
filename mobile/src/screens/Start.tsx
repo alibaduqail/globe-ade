@@ -13,9 +13,10 @@ import { type } from '../ui/theme.ts';
 import { AccountBody } from './Account.tsx';
 import { JoiningPage } from './Join.tsx';
 import type { Routes } from './routes.ts';
+import { AskUsername } from './Username.tsx';
 
 export function StartScreen({ navigation }: NativeStackScreenProps<Routes, 'Start'>) {
-  const { connect, connection } = useClient();
+  const { connect, connection, username } = useClient();
   const focused = useIsFocused();
   // What ended the last pairing, such as a removal on the computer.
   const ended = connection.phase === 'refused' ? connection.refusal : null;
@@ -32,6 +33,8 @@ export function StartScreen({ navigation }: NativeStackScreenProps<Routes, 'Star
   }
 
   if (connect.phase === 'joined') {
+    // The Join page may be on top and asks the same.
+    if (username === null && focused) return <AskUsername who={connect.who} />;
     const trouble = accountTrouble(connect);
     return (
       <Page title="Now add a computer">

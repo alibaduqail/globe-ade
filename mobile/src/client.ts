@@ -36,6 +36,7 @@ import {
 import {
   COMPUTERS_KEY,
   PAIRING_KEY,
+  SEEN_KEY,
   USERNAME_KEY,
   createDrafts,
   readJson,
@@ -98,6 +99,8 @@ export type ClientState = {
   places: Readonly<Record<string, PlaceView>>;
   /** What the person said that agents should call them. `null` before they were asked. */
   username: { name: string } | null;
+  /** The mentions that were on this screen, by space. */
+  seen: Readonly<Record<string, readonly number[]>>;
   /** Whether any computer keeps its threads up to date. */
   listLive: boolean;
   /** The threads that are open, by id. */
@@ -136,7 +139,7 @@ const MAIN = 'main';
 const PREFIX = 'at:';
 
 /** An id of a computer as the screens see it. Two computers never share one. */
-function scopeId(key: string, id: string): string {
+export function scopeId(key: string, id: string): string {
   return key === MAIN && !id.startsWith(PREFIX) ? id : `${PREFIX}${key}/${id}`;
 }
 
@@ -276,6 +279,7 @@ export function createClient(deps: ClientDeps) {
   const flatActs = createFlat<Act>();
   const flatBoards = createFlat<Board>();
   let username = readJson<{ name: string }>(data, USERNAME_KEY);
+  let seen = readJson<ClientState['seen']>(data, SEEN_KEY) ?? {};
 
   // The computers.
 
@@ -360,6 +364,14 @@ export function createClient(deps: ClientDeps) {
     else secrets.set(PAIRING_KEY, JSON.stringify(main.pairing));
   }
 
+  /** Losing it only shows a mention again. */
+  function saveSeen(next: ClientState['seen']) {
+    seen = next;
+    try {
+      data.set(SEEN_KEY, JSON.stringify(seen));
+    } catch {}
+  }
+
   /** Removes the chats, the prompts and the drafts of a computer. */
   function wipe(member: Member) {
     const others = inUse().length > 0;
@@ -368,6 +380,8 @@ export function createClient(deps: ClientDeps) {
       // The text for a new thread belongs to no computer until it is sent.
       drafts.clear((id) => (id === 'new' ? !others : computerOf(id) === member.key));
     } catch {}
+    const kept = Object.entries(seen).filter(([space]) => computerOf(space) !== member.key);
+    if (kept.length < Object.keys(seen).length) saveSeen(Object.fromEntries(kept));
     if (member.key === MAIN) return;
     noteComputers(savedComputers().filter((key) => key !== member.key));
     release(member);
@@ -488,6 +502,7 @@ export function createClient(deps: ClientDeps) {
         ),
       ),
       username,
+      seen,
       listLive: all.some(({ computer }) => computer.listLive),
       open: Object.fromEntries(
         all.flatMap(({ key, computer }) =>
@@ -699,6 +714,18 @@ export function createClient(deps: ClientDeps) {
         close();
         release(member);
       };
+    },
+    /** The person looked at a place, so what mentions them there no longer waits. */
+    seePlace(space: string, task?: number) {
+      const board = state.boards.find((one) => one.space === space);
+      const before = seen[space] ?? [];
+      // Only those that the computer still lists, so that this can't grow.
+      const now = (board?.mentions ?? [])
+        .filter((one) => one.task === task || before.includes(one.id))
+        .map((one) => one.id);
+      if (now.every((id) => before.includes(id))) return;
+      saveSeen({ ...seen, [space]: now });
+      changed();
     },
     async loadEarlierPosts(space: string, task?: number): Promise<void> {
       const { member, id } = find(space);

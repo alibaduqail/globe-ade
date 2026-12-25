@@ -5,9 +5,12 @@ import { decode } from '../../mobile/src/connect/bytes.ts';
 import { ticketChallenge } from '../../mobile/src/connect/relay-auth.ts';
 import { JOIN_HEADER, type Joins } from './account.ts';
 import { refusal, type Env } from './env.ts';
+import { authorize, isMakerPage, makerPages } from './oauth.ts';
 import { signInPages } from './sign-in.ts';
+import { isLoopback } from './web.ts';
 
 export { Account } from './account.ts';
+export { Assistant, AssistantCode } from './assistant.ts';
 export { SignIn } from './sign-in.ts';
 
 const DEVICE_ROUTES = /^\/v1\/(device\?serves=[01]|open\/[\w-]{43}|accept\/[\w-]{22})$/;
@@ -64,21 +67,39 @@ async function connect(request: Request, env: Env, url: URL): Promise<Response> 
   return env.ACCOUNT.getByName(account).fetch(new Request(url, { headers }));
 }
 
+/** The part that answers for an address, and the limit it has. */
+function route(request: Request, env: Env, url: URL) {
+  const { pathname } = url;
+  if (pathname === '/sign-in' || pathname.startsWith('/sign-in/')) {
+    return { near: env.SIGN_IN_LIMIT, wide: env.SIGN_IN_WIDE_LIMIT, answer: () => signInPages(request, env, url) };
+  }
+  if (pathname.startsWith('/v1/')) {
+    return { near: env.CONNECT_LIMIT, wide: env.CONNECT_WIDE_LIMIT, answer: () => connect(request, env, url) };
+  }
+  // A key or a code must not cross the network in the open. And no id of a
+  // program and no code is safe without the key of this relay.
+  const sealed = url.protocol === 'https:' || isLoopback(url);
+  if (!sealed || !env.ACCOUNT_KEY || env.ACCOUNT_KEY.length < 32) return null;
+  if (pathname === '/authorize') {
+    const mayTry = () => isFree(request, env.CODE_LIMIT, env.CODE_WIDE_LIMIT);
+    const answer = () => authorize(request, env, url, mayTry);
+    return { near: env.SIGN_IN_LIMIT, wide: env.SIGN_IN_WIDE_LIMIT, answer };
+  }
+  if (isMakerPage(pathname)) {
+    return { near: env.MAKER_LIMIT, wide: env.MAKER_WIDE_LIMIT, answer: () => makerPages(request, env, url) };
+  }
+  return null;
+}
+
 export default {
   async fetch(request, env): Promise<Response> {
-    const url = new URL(request.url);
-    const pages = url.pathname === '/sign-in' || url.pathname.startsWith('/sign-in/');
-    if (!pages && !url.pathname.startsWith('/v1/')) {
-      return refusal(404, 'not_found', 'There is nothing here.');
-    }
-    const free = pages
-      ? await isFree(request, env.SIGN_IN_LIMIT, env.SIGN_IN_WIDE_LIMIT)
-      : await isFree(request, env.CONNECT_LIMIT, env.CONNECT_WIDE_LIMIT);
-    if (!free) {
+    const found = route(request, env, new URL(request.url));
+    if (!found) return refusal(404, 'not_found', 'There is nothing here.');
+    if (!(await isFree(request, found.near, found.wide))) {
       return refusal(429, 'too_many', 'Too many requests. Wait a minute.');
     }
     try {
-      return pages ? await signInPages(request, env, url) : await connect(request, env, url);
+      return await found.answer();
     } catch {
       // What went wrong may name a person or hold a secret, so it goes nowhere.
       return refusal(500, 'internal', 'The relay could not do that.');

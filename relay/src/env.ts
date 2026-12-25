@@ -1,6 +1,7 @@
 // The bindings and settings of the Worker, and what its parts share.
 
 import type { Account } from './account.ts';
+import type { Assistant, AssistantCode } from './assistant.ts';
 import type { SignIn } from './sign-in.ts';
 
 export type Env = {
@@ -10,6 +11,16 @@ export type Env = {
   CONNECT_LIMIT: RateLimit;
   SIGN_IN_WIDE_LIMIT: RateLimit;
   CONNECT_WIDE_LIMIT: RateLimit;
+  ASSISTANT: DurableObjectNamespace<Assistant>;
+  ASSISTANT_CODE: DurableObjectNamespace<AssistantCode>;
+  /** What the servers of the makers ask, for each of their addresses. */
+  MAKER_LIMIT: RateLimit;
+  MAKER_WIDE_LIMIT: RateLimit;
+  /** Codes that a person types, for each address. */
+  CODE_LIMIT: RateLimit;
+  CODE_WIDE_LIMIT: RateLimit;
+  /** The calls of one assistant. */
+  CALL_LIMIT: RateLimit;
   /** The key that turns a GitHub or Apple number into an account. A secret. */
   ACCOUNT_KEY: string;
   GITHUB_CLIENT_ID?: string;
@@ -28,11 +39,15 @@ export type Env = {
   GITHUB_API_URL?: string;
   APPLE_URL?: string;
   APNS_URL?: string;
+  /** Where the tests catch what wakes an assistant. */
+  WAKE_URL?: string;
   /** What one account may pass on in a day, if not the usual. */
   DAY_BYTES?: string;
   DAY_MESSAGES?: string;
   /** How long a device may be silent before it counts as gone, if not 90. */
   GONE_SECONDS?: string;
+  /** How long news for an assistant gathers before it is woken, if not 10. */
+  WAKE_SECONDS?: string;
 };
 
 /** A refusal, in the shape that `docs/globe-connect.md` gives it. */

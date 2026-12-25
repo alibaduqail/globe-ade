@@ -3,7 +3,6 @@
 // account number is read, and no token is kept.
 
 import { DurableObject } from 'cloudflare:workers';
-import { hmac } from '@noble/hashes/hmac.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { utf8ToBytes } from '@noble/hashes/utils.js';
 import { decode, encode } from '../../mobile/src/connect/bytes.ts';
@@ -11,7 +10,9 @@ import { isName } from '../../mobile/src/connect/list.ts';
 import type { Session } from './account.ts';
 import type { Env } from './env.ts';
 import { escape, page } from './pages.ts';
+import { mac, random, same } from './secrets.ts';
 import { signToken } from './token.ts';
+import { shortText } from './web.ts';
 
 /** A sign-in that succeeded, until the ticket ends. One for each `c`. */
 export class SignIn extends DurableObject<Env> {
@@ -181,20 +182,12 @@ const PROVIDERS: Record<string, Provider> = {
   },
 };
 
-const mac = (env: Env, text: string) =>
-  encode(hmac(sha256, utf8ToBytes(env.ACCOUNT_KEY), utf8ToBytes(text)));
-
 const cookieFor = (value: string, seconds: number) =>
   `${COOKIE}=${value}; Max-Age=${seconds}; Path=/; Secure; HttpOnly; SameSite=Lax`;
 
 function seal(env: Env, started: Started): string {
   const body = encode(utf8ToBytes(JSON.stringify(started)));
   return `${body}.${mac(env, `globe-connect cookie v1\n${body}`)}`;
-}
-
-function same(a: string, b: string): boolean {
-  const [left, right] = [utf8ToBytes(a), utf8ToBytes(b)];
-  return left.length === right.length && crypto.subtle.timingSafeEqual(left, right);
 }
 
 /** What `seal` sealed, from this browser's cookie, if it is whole and in time. */
@@ -208,9 +201,7 @@ function unseal(env: Env, request: Request): Started | null {
   return started.until > Date.now() ? started : null;
 }
 
-const random = () => encode(crypto.getRandomValues(new Uint8Array(32)));
-
-const stop = (status: number, title: string, text: string, cookie?: string) =>
+export const stop = (status: number, title: string, text: string, cookie?: string) =>
   page(status, title, `<p>${escape(text)}</p>`, [], cookie);
 
 const incomplete = () =>
@@ -234,19 +225,6 @@ export async function signInPages(request: Request, env: Env, url: URL): Promise
     return finish(request, env, url, id, provider, back);
   }
   return stop(404, 'There is nothing here', 'Start again in Globe.');
-}
-
-/**
- * The body, or `null` if it is longer than `most`. It is counted as it arrives,
- * because a sender need not say how long it is.
- */
-async function shortText(request: Request, most: number): Promise<string | null> {
-  let text = '';
-  for await (const piece of request.body?.pipeThrough(new TextDecoderStream()) ?? []) {
-    text += piece;
-    if (text.length > most) return null;
-  }
-  return text;
 }
 
 /** The first page: which device asks, and the ways to sign in. */

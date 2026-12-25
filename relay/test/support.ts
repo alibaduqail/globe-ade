@@ -159,6 +159,57 @@ async function fakeProviders() {
   };
 }
 
+// What wakes the assistants.
+
+/** A delivery as the address that it was for got it. */
+export type Woken = { headers: Json; text: string; body: Json };
+type Answer = { status: number; headers?: Record<string, string>; body?: string; after?: Promise<void> };
+
+/** Stands in for every address on the web that the relay sends to. */
+async function fakeWeb() {
+  const got = new Map<string, Woken[]>();
+  /** What an address answers, if not the challenge or yes. */
+  const answers = new Map<string, (woken: Woken) => Answer>();
+  let wake = () => {};
+  const server = createServer(async (request, response) => {
+    let text = '';
+    for await (const chunk of request) text += chunk;
+    const url = decodeURIComponent((request.url ?? '').slice(1));
+    const woken = { headers: request.headers, text, body: JSON.parse(text) };
+    const answer = answers.get(url)?.(woken) ?? {
+      status: 200,
+      body: JSON.stringify({ challenge: woken.body.challenge }),
+    };
+    got.set(url, [...(got.get(url) ?? []), woken]);
+    wake();
+    await answer.after;
+    response.writeHead(answer.status, answer.headers);
+    response.end(answer.body);
+  });
+  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+  const arrived = (url: string) => got.get(url) ?? [];
+  return {
+    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    answers,
+    arrived,
+    /** What came to `url`, once there are `count`. */
+    async until(url: string, count: number): Promise<Woken[]> {
+      const deadline = Date.now() + PATIENCE;
+      while (arrived(url).length < count) {
+        assert.ok(Date.now() < deadline, `${arrived(url).length} of ${count} came to ${url}`);
+        await new Promise<void>((done) => {
+          const timer = setTimeout(done, 100);
+          const others = wake;
+          wake = () => (clearTimeout(timer), others(), done());
+        });
+        wake = () => {};
+      }
+      return arrived(url);
+    },
+    close: () => new Promise((done) => server.close(done)),
+  };
+}
+
 // The relay.
 
 let address = 0;
@@ -176,6 +227,7 @@ export const someAddress = () => `10.${(address >> 16) & 255}.${(address >> 8) &
 
 export async function startRelay(vars: Record<string, string> = {}) {
   const providers = await fakeProviders();
+  const web = await fakeWeb();
   const harness = createTestHarness({
     workers: [
       {
@@ -192,6 +244,8 @@ export async function startRelay(vars: Record<string, string> = {}) {
           GITHUB_API_URL: providers.url,
           APPLE_URL: providers.url,
           ...pushVars(providers),
+          WAKE_URL: web.url,
+          WAKE_SECONDS: '0.3',
           ...vars,
         },
       },
@@ -204,6 +258,7 @@ export async function startRelay(vars: Record<string, string> = {}) {
     origin,
     host: url.host,
     providers,
+    web,
     harness,
     /** Puts the account to sleep, with its connections kept, as Cloudflare does. */
     evict: (account: string) =>
@@ -211,6 +266,7 @@ export async function startRelay(vars: Record<string, string> = {}) {
     async stop() {
       await harness.close();
       await providers.close();
+      await web.close();
     },
   };
 }
@@ -261,6 +317,8 @@ export class Socket {
   #wake = () => {};
   readonly closed: Promise<{ code: number; reason: string }>;
   readonly ws: WebSocket;
+  /** What a computer was told of its assistants when it connected. */
+  assistants: Json[] = [];
 
   constructor(ws: WebSocket) {
     this.ws = ws;
@@ -303,6 +361,19 @@ export class Socket {
     for (;;) {
       const message = (await this.take()) as Json;
       if (message.type === type) return message;
+    }
+  }
+
+  /** The next message that this is right for. The others stay. */
+  async pick(right: string | ((message: Json) => boolean)): Promise<Json> {
+    const others = [];
+    for (;;) {
+      const message = (await this.take()) as Json;
+      if (typeof right === 'string' ? message.type === right : right(message)) {
+        this.#queue.unshift(...others);
+        return message;
+      }
+      others.push(message);
     }
   }
 
@@ -415,7 +486,10 @@ export class Device {
     const socket = await accepted(this.get(`/v1/device?serves=${serves ? 1 : 0}`));
     const first = await socket.next('list');
     this.take(first.entries);
-    if (this.listed.kind !== 'phone') await socket.next('alerts');
+    if (this.listed.kind !== 'phone') {
+      await socket.next('alerts');
+      socket.assistants = (await socket.pick('assistants')).assistants;
+    }
     return socket;
   }
 

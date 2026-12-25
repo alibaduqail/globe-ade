@@ -10,6 +10,7 @@ import {
   type DeviceRow,
   type RequestRow,
 } from './client.ts';
+import type { AlertsState } from './connect/alerts.ts';
 import { newThreadRows, timeLabel, visible, type PromptRow } from './present.ts';
 import type { Space } from './protocol.ts';
 
@@ -243,6 +244,23 @@ export function accountTrouble(connect: ConnectState): string | null {
     stopped: 'Not connected.',
     refused: connection.phase === 'refused' ? connection.refusal.message : '',
   }[connection.phase];
+}
+
+export const LEVELS = [
+  { level: 'off', label: 'Off' },
+  { level: 'needed', label: 'Only when an agent needs me' },
+  { level: 'all', label: 'Every update' },
+] as const;
+
+/** Why no alert comes although the person wants them, or `null`. */
+export function alertsTrouble({ code }: AlertsState): string | null {
+  if (!code) return null;
+  return {
+    not_allowed: 'iOS doesn’t let Globe show alerts.',
+    not_offered: 'This Globe Connect has no alerts.',
+    no_address: 'Waiting for Apple. This phone has to be online.',
+    failed: 'Globe Connect didn’t take this. The phone tells it again when it connects the next time.',
+  }[code];
 }
 
 const KINDS = { phone: 'Phone', computer: 'Computer', server: 'Server' } as const;

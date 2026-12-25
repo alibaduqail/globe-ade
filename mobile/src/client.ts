@@ -6,6 +6,7 @@
 import type { Act, ActReply } from './acts.ts';
 import { encode, join } from './connect/bytes.ts';
 import { createAccount, type ConnectState } from './connect/account.ts';
+import type { AlertsPhone } from './connect/alerts.ts';
 import type { Device } from './connect/list.ts';
 import type { RelayDeps } from './connect/relay.ts';
 import { createComputer, type Computer, type ThreadView } from './computer.ts';
@@ -51,6 +52,8 @@ export type ClientDeps = ConnectionDeps & {
   data: Store;
   /** Without it, Globe Connect is not offered. */
   relay?: RelayDeps;
+  /** Without it, this phone has no alerts. */
+  alerts?: AlertsPhone;
 };
 
 export type ComputerState = {

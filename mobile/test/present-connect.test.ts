@@ -41,6 +41,7 @@ const joined = (extra: object = {}): ConnectState => ({
   devices: [],
   entries: 1,
   requests: [],
+  alerts: null,
   ...extra,
 });
 const cutOff: ConnectState = {

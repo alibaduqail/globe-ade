@@ -18,6 +18,7 @@ import { Icon } from '../ui/Icon.tsx';
 import { Row, Section } from '../ui/Page.tsx';
 import { client, useClient } from '../ui/phone.ts';
 import { colors, type } from '../ui/theme.ts';
+import { AlertsSection } from './Alerts.tsx';
 import { RequestSection } from './Approve.tsx';
 import type { HomeTabs, Routes } from './routes.ts';
 
@@ -47,6 +48,7 @@ export function SettingsScreen({ navigation }: Props) {
       </View>
       <View style={styles.apart}>
         <ConnectSection connect={connect} open={(page) => navigation.navigate(page)} />
+        <AlertsSection connect={connect} join={() => navigation.navigate('Join')} />
         <Section>
           <Row
             first

@@ -98,6 +98,7 @@ export function Row({
   first = false,
   more = false,
   disabled = false,
+  chosen,
   hint,
   press,
 }: {
@@ -110,6 +111,8 @@ export function Row({
   /** It opens a page. */
   more?: boolean;
   disabled?: boolean;
+  /** For one of several choices: whether it is the current one. */
+  chosen?: boolean;
   hint?: string;
   press?: () => void;
 }) {
@@ -138,10 +141,10 @@ export function Row({
   }
   return (
     <Pressable
-      accessibilityRole="button"
+      accessibilityRole={chosen === undefined ? 'button' : 'radio'}
       accessibilityLabel={[label, detail].filter(Boolean).join(', ')}
       accessibilityHint={hint}
-      accessibilityState={{ disabled }}
+      accessibilityState={{ disabled, checked: chosen }}
       disabled={disabled}
       onPress={press}
       style={({ pressed }) => [

@@ -4,37 +4,51 @@ A Cloudflare Worker that lets the devices of one person find each other. It keep
 
 ## Run it here
 
-You need Node 22.18 or newer.
+Open Terminal on your computer. You need a copy of this repository, [Node.js 24 LTS](https://nodejs.org/en/download), Git, curl and OpenSSL. The relay also supports Node 22.18 and later. Open the repository folder in Terminal. It is the folder that contains `relay` and `docs`. Run each line and wait for it to finish before the next.
 
 ```sh
 cd relay
-corepack enable
+npm install --global pnpm@11.20.0
 pnpm install --frozen-lockfile
 pnpm check
 ```
 
 `pnpm check` checks the types, builds the Worker without deploying it, and runs the tests. The tests start the Worker on this computer, connect to it with real WebSockets, and stand in for GitHub and Apple. They need no account.
 
-To run it by itself at `http://localhost:8787`, put a key in `.dev.vars` (git ignores it) and start it:
+To run it by itself at `http://localhost:8787`, create `.dev.vars` with a key and start it. If the file already exists, check that it contains `ACCOUNT_KEY` and keep the existing key.
 
 ```sh
-echo "ACCOUNT_KEY=$(openssl rand -base64 32)" > .dev.vars
+test -e .dev.vars || echo "ACCOUNT_KEY=$(openssl rand -base64 32)" > .dev.vars
 pnpm dev
 ```
 
 ## Put it on Cloudflare
 
-You need a Cloudflare account (the free plan is enough to start) and a GitHub account. Sign in with Apple also needs a paid Apple Developer membership, and you can add it later: the sign-in page offers only what is set up.
+You need a Cloudflare account and a GitHub account. Start on Workers Free. Sign in with Apple needs an Apple Developer Program membership, usually US$99 a year, and a primary App ID on that team. You can add it later. The sign-in page offers only the providers you set up.
+
+The phone, computer and server must all use the same relay. This source has no default relay address. Before you set it up for your devices, ask the person who builds Globe to provide phone and computer builds for your address. The server can also take the address at startup. See [Globe on a server](../docs/server.md). The browser test below works without those builds.
 
 Nobody has run these steps against the real services yet.
 
 ### 1. Deploy
 
-1. Make an account at <https://dash.cloudflare.com/sign-up> and confirm your email address.
-2. In `relay/`, run `pnpm wrangler login`. A browser opens. Allow it.
-3. Run `pnpm wrangler deploy`. The first time, it may ask you to choose a `workers.dev` name. It prints the address of the relay, such as `https://globe-relay.yourname.workers.dev`.
+1. Make an account at <https://dash.cloudflare.com/sign-up> and confirm your email address. Use the same account in the dashboard and in the terminal.
+2. For a free address, open **Workers & Pages** in the dashboard. Set **Your subdomain** to a name if it has none. That is the account's name within `workers.dev`. The Worker itself is named `globe-relay` in `wrangler.jsonc`.
+3. Follow **Run it here** through `pnpm check`. Stay in the `relay` folder for the rest of the commands. Run `pnpm wrangler login` on the computer with your browser. Approve the request, then return to Terminal. Use `pnpm wrangler whoami` to check the account. If you have several accounts, select the intended account when prompted or set `export CLOUDFLARE_ACCOUNT_ID=ACCOUNT_ID` first. Replace `ACCOUNT_ID` with the ID shown by `whoami`.
+4. Run `pnpm wrangler deploy`. It creates the Worker and its two SQLite Durable Object classes. If asked to register a `workers.dev` subdomain, choose **Yes** and enter the account subdomain you want. With the free address, it prints a URL like `https://globe-relay.yourname.workers.dev`.
 
-The rest of this page writes that address as `<relay>`. Choose it with care. The apps are built with it, and GitHub and Apple are told it.
+#### Use your own domain, if you have one
+
+Do this before setting up sign-in. Use an unused name, such as `relay.example.com`, under a domain that is already [active on Cloudflare](https://developers.cloudflare.com/fundamentals/manage-domains/add-site/). In `wrangler.jsonc`, replace the `"workers_dev": true,` line with these two lines. Replace the example host with yours.
+
+```jsonc
+"workers_dev": false,
+"routes": [{ "pattern": "relay.example.com", "custom_domain": true }],
+```
+
+Run `pnpm wrangler deploy` again. Cloudflare creates the DNS record and HTTPS certificate. Check **Workers & Pages > globe-relay > Settings > Domains & Routes** and wait for HTTPS to work. Keep the change to `wrangler.jsonc` for future deploys. Check your registrar's purchase and renewal prices if you need to buy a domain.
+
+The rest of this page writes your final address as `<relay>`. Substitute the full address starting with `https://`, without angle brackets or a slash at the end.
 
 ### 2. The account key
 
@@ -44,7 +58,7 @@ The relay turns a GitHub or Apple account number into an account name with a sec
 openssl rand -base64 32
 ```
 
-Then give it to the Worker. Paste it when asked:
+Then give it to the Worker. Paste it when asked and press Enter. The terminal may hide what you paste. Run later secret commands the same way. Each `secret put` deploys a new Worker version.
 
 ```sh
 pnpm wrangler secret put ACCOUNT_KEY
@@ -54,13 +68,13 @@ Keep this key. Cloudflare does not show it again. With another key every sign-in
 
 ### 3. GitHub sign-in
 
-1. Open <https://github.com/settings/developers>, then **OAuth Apps**, then **New OAuth App**.
+1. Open <https://github.com/settings/developers>, then **OAuth Apps**, then **New OAuth App**. If this is your first app, the button may say **Register a new application**.
 2. Fill in:
    - **Application name**: `Globe`. People see it when they sign in.
    - **Homepage URL**: `<relay>`
    - **Authorization callback URL**: `<relay>/sign-in/github/callback`
-   - Leave **Enable Device Flow** off.
-3. Register it. Copy the **Client ID**, then choose **Generate a new client secret**.
+   - Leave **Enable Device Flow** off. If **Expire user access tokens** appears, keep it on. The relay uses the token once and discards it.
+3. Click **Register application**. Copy the **Client ID**, then choose **Generate a new client secret**. Copy the value and keep it in your password manager.
 4. Give both to the Worker, pasting each when asked:
 
 ```sh
@@ -68,57 +82,67 @@ pnpm wrangler secret put GITHUB_CLIENT_ID
 pnpm wrangler secret put GITHUB_CLIENT_SECRET
 ```
 
+GitHub's organization restrictions can stop an OAuth app from reaching private organization resources. Globe sign-in only asks who you are. Use a personal GitHub account you can sign into, and keep using that same account on all your devices.
+
 ### 4. Apple sign-in
 
-Go to <https://developer.apple.com/account>, then **Certificates, Identifiers & Profiles**.
+Go to <https://developer.apple.com/account> as the Account Holder or an Admin with access to **Certificates, Identifiers & Profiles**. Select the team for your app.
 
-1. **Identifiers**: have an **App ID** with **Sign in with Apple** ticked. Use the phone app's, or make one.
+1. Under **Identifiers**, open your app's explicit **App ID**. Enable **Sign in with Apple**, click **Configure**, choose **Enable as a primary App ID** if setting it up for the first time, then save the configuration and the App ID. If it is already grouped with a primary App ID, use that primary in the next steps. If you have no App ID for your app on this team, stop here and have the app owner set one up.
 2. **Identifiers**, **+**, **Services IDs**: give it the description `Globe` (people see it) and an identifier such as `com.example.globe.signin`. Register it, open it, tick **Sign in with Apple** and choose **Configure**:
    - **Primary App ID**: the one from step 1.
    - **Domains**: the host of `<relay>`, without `https://`.
    - **Return URLs**: `<relay>/sign-in/apple/callback`
-3. **Keys**, **+**: tick **Sign in with Apple**, choose **Configure** and the same App ID, and register. Download the `.p8` file. Apple lets you do that once. Note the **Key ID**.
-4. Find your **Team ID** on the membership page.
+
+   Click **Done**, **Continue**, then **Save**. Apple does not require a verification file for web sign-in.
+3. Under **Keys**, click **+** and enter a key name. Tick **Sign in with Apple**, choose **Configure** and the same primary App ID, then **Save**, **Continue** and **Register**. Click **Download** for the `.p8` file. You can download it once. Note the **Key ID**.
+4. Find your **Team ID** in **Membership details**. Use the team that owns these identifiers and key.
 5. Give all four to the Worker. `APPLE_CLIENT_ID` is the identifier of the Services ID:
 
 ```sh
 pnpm wrangler secret put APPLE_CLIENT_ID
 pnpm wrangler secret put APPLE_TEAM_ID
 pnpm wrangler secret put APPLE_KEY_ID
-pnpm wrangler secret put APPLE_PRIVATE_KEY < /path/to/AuthKey_XXXXXXXXXX.p8
+pnpm wrangler secret put APPLE_PRIVATE_KEY < "$HOME/Downloads/AuthKey_XXXXXXXXXX.p8"
 ```
 
-Keep the `.p8` file out of the repository. If Apple asks you to verify the domain with a file, the relay can't serve one yet.
+Replace the example file name with the one you downloaded. If the file is elsewhere, use its full path inside the quotes. Keep it in a secure backup outside the repository.
+
+Apple allows a client secret to last at most six months. The relay makes a new one valid for five minutes each time it exchanges a sign-in code. You do not have to renew those secrets by hand. Keep your membership active. If you replace a key, use the new key ID and file in the Worker before you revoke the old key.
 
 ### 5. Check it
 
 ```sh
-curl '<relay>/v1/device?serves=0'
+curl -i '<relay>/v1/device?serves=0'
 ```
 
-The answer is `{"code":"not_listed",…}`. Then open the sign-in page in a browser and sign in:
+Expect HTTP 401 and `"code":"not_listed"` in the response. This request has no device signed in. For each provider you set up, run both lines below to make a fresh link. Copy the printed link into your browser, click the provider's button, and finish in that same browser.
 
 ```sh
 c=$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')
 echo "<relay>/sign-in?c=$c&name=Test"
 ```
 
-It ends on "Go back to Globe". Nothing is left of this test after 15 minutes.
+It ends on "Go back to Globe". Close the page. This test checks browser sign-in. It creates no device list and does not check joining or connections between devices. Its temporary sign-in expires 15 minutes after you click the provider's button.
 
 ### Later
 
-To update, pull the code, then run `pnpm install --frozen-lockfile`, `pnpm check` and `pnpm wrangler deploy`. A deploy cuts the connections, and devices connect again. To take the relay down, with everything it holds, run `pnpm wrangler delete`.
+To update, get the new code. Keep your Worker name, domain settings and account key. In `relay`, run `pnpm install --frozen-lockfile`, `pnpm check` and `pnpm wrangler deploy`. A deploy can interrupt connections. Devices can connect again.
+
+To take the relay down for good, check the account with `pnpm wrangler whoami`, then run `pnpm wrangler delete --name globe-relay` from `relay`. If you changed the Worker name, use the name in your configuration. Confirm only if the command names the intended Worker. Deletion removes the device lists and ends access through the relay. Remove its OAuth credentials at GitHub and Apple if you no longer use them. If you paid for Workers or bought a domain, manage those renewals separately.
 
 ## What it costs
 
 These are Cloudflare's numbers as of December 2026. Check [Workers pricing](https://developers.cloudflare.com/workers/platform/pricing/) and [Durable Objects pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/).
 
-- **Free plan**: about 100,000 requests a day and 13,000 GB-seconds of Durable Object time. Past a limit, requests fail until midnight UTC, and there is no bill.
-- **Paid plan**: from 5 US dollars a month, with much higher limits. Past them you pay for what you use.
-- **Devices that only wait** cost almost nothing. The relay sleeps while they are connected.
-- **Open streams** cost the most. Each message passed on counts as a twentieth of a request, and an account's object is awake while its streams are busy, at about 460 GB-seconds an hour. The free plan covers roughly 28 busy hours a day.
+- **Free plan**: 100,000 Worker requests per day. Separately, Durable Objects get 100,000 billable requests, 13,000 GB-seconds, 5 million rows read and 100,000 rows written per day. Stored data has a 5 GB total cap. Going over a free quota can make requests fail. Daily limits reset at midnight UTC.
+- **Paid plan**: starts at US$5 a month per Cloudflare account, with monthly allowances. Further use is billed separately. Check both pricing pages before upgrading.
+- **Waiting devices** can stay connected while their account's object sleeps. Opening connections, actual activity, and alarms can still use the allowances.
+- **Busy streams**: Cloudflare bills 20 incoming WebSocket messages as one Durable Object request. Outgoing messages are free. One continuously billed object uses about 460 GB-seconds in an hour. That makes about 28 such object-hours total per day if duration is the first free limit you hit.
 
-**Anyone with a GitHub or Apple account can sign in to your relay.** There is no list of allowed people. Each account can pass on 2 GiB and 1,000,000 messages a day, and each IP address is limited (see `wrangler.jsonc`). Those limits are per account and per address, so many of either can still use up the free plan's day or add to a paid bill. Set a usage notification in the Cloudflare dashboard.
+**Anyone with a GitHub or Apple account can sign in to your relay.** There is no list of allowed people. Each account can pass on 2 GiB and 1,000,000 messages a day. The address limits in `wrangler.jsonc` are approximate and apply separately at each Cloudflare location. Many accounts or addresses can still use up the free plan's day or add to a paid bill.
+
+In the dashboard, open **Workers & Pages**, select **globe-relay**, and open **Metrics**. Open **Durable Objects** for requests, duration and storage by class. On a paid account, use **Billing > Spend limits** to set email alerts or limits for Workers and Durable Objects separately. Alerts leave the relay running. Limits can interrupt service across the account.
 
 ## What it stores
 
@@ -126,9 +150,9 @@ These are Cloudflare's numbers as of December 2026. Check [Workers pricing](http
 - For each sign-in, for 15 minutes: the account, and the GitHub user name, or for Apple a few characters of the account name.
 - Never: an email address, anything that passes through a stream, a token from GitHub or Apple, or a list of IP addresses.
 
-Deleting the account in Globe deletes the list at once. The day's count goes at midnight UTC.
+Deleting the account in Globe deletes the list at once. The day's allowance resets at midnight UTC.
 
-Logs are off. Keep them off: the addresses of the sign-in pages hold device names and one-time codes.
+The configuration turns Workers Logs off. Keep observability off and avoid live request logs. Sign-in addresses hold device names and one-time codes.
 
 ## Settings
 

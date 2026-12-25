@@ -187,6 +187,22 @@ pub(super) fn blocks(
     column
 }
 
+/// What the author of a post goes by. An agent keeps the name it had when it
+/// wrote this, whatever the team is now.
+pub(super) fn author(board: &Board, post: &Post) -> String {
+    let agent = match post.by {
+        By::Globe => return "Globe".into(),
+        By::User if board.user().is_empty() => return "You".into(),
+        By::User => return board.user().to_owned(),
+        By::Main => Agent::Main,
+        By::Task(id) => Agent::Task(id),
+    };
+    match (post.seat.as_deref(), board.state()) {
+        (Some(seat), Some(state)) => state.label(post.by, seat),
+        _ => board.label(agent),
+    }
+}
+
 /// A row with the author's picture and name, and `content` beside it.
 pub(super) fn signed(
     board: &Board,
@@ -201,16 +217,8 @@ pub(super) fn signed(
         By::Task(id) => Some(Agent::Task(id)),
         By::User | By::Globe => None,
     };
-    // As it was when it wrote this, whatever the team is now.
-    let seat = post.seat.as_deref();
-    let name = match (agent, seat, board.state()) {
-        (Some(_), Some(seat), Some(state)) => state.label(post.by, seat),
-        (Some(agent), ..) => board.label(agent),
-        _ if post.by == By::Globe => "Globe".into(),
-        _ if board.user().is_empty() => "You".into(),
-        _ => board.user().to_owned(),
-    };
-    let seat = seat.or_else(|| board.seat(agent?));
+    let name = author(board, post);
+    let seat = post.seat.as_deref().or_else(|| board.seat(agent?));
     let quiet = |text: String| {
         div()
             .flex_shrink_0()

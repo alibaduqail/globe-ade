@@ -14,7 +14,10 @@ use crate::shell::{
 };
 use globe_engine::accounts::Provider;
 use globe_engine::board::{Agent, By, End, Entry, Fact, Say, Seat, TaskId, TaskState, Team, Told};
-use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, px, size};
+use gpui::{
+    Entity, Modifiers, MouseButton, SystemNotificationResponse, TestAppContext, VisualTestContext,
+    px, size,
+};
 
 pub(in crate::shell) mod script;
 use super::Side;
@@ -431,6 +434,54 @@ fn a_mention_is_seen_only_in_front_of_the_user(cx: &mut TestAppContext) {
     assert_eq!(needs(&shell, cx, 1), []);
     let saved = crate::spaces::Settings::load(&file).unwrap();
     assert_eq!((saved.projects[0].seen, saved.projects[1].seen), (0, seq));
+}
+
+#[gpui::test]
+fn a_question_reaches_a_user_who_is_in_another_app(cx: &mut TestAppContext) {
+    let (shell, mut script, cx) = open_talk(cx);
+    let ask = |script: &mut Script, text: &str| {
+        let options = ["Yes".to_owned(), "No".to_owned()].to_vec();
+        let text = text.into();
+        script.add(By::Main, Fact::Asked { text, options })
+    };
+    script.begin(Agent::Main, "main");
+    hear(&shell, cx, script.news());
+    let first = ask(&mut script, "Merge the secret plan?");
+    hear(&shell, cx, script.news());
+    assert!(cx.shown_system_notifications().is_empty(), "it is in front");
+
+    click(cx, "space-0");
+    finish_slide(cx);
+    cx.deactivate_window();
+    cx.run_until_parked();
+    // A new link sends all of it again, which is no news.
+    hear(&shell, cx, [script.board()]);
+    assert!(cx.shown_system_notifications().is_empty());
+    let second = ask(&mut script, "Push it?");
+    hear(&shell, cx, script.news());
+    let shown = cx.shown_system_notifications();
+    assert_eq!(shown.len(), 1);
+    let project = shell.read_with(cx, |s, _| s.spaces[1].project.name());
+    assert_eq!(shown[0].title, "Claude Orchestrator");
+    assert_eq!(shown[0].body, format!("Needs you · {project}"));
+
+    cx.simulate_system_notification_response(SystemNotificationResponse {
+        tag: shown[0].tag.clone(),
+        action_id: None,
+    });
+    cx.run_until_parked();
+    assert!(shows(cx, "needs-page"));
+    // One that was answered elsewhere takes its notification along.
+    cx.deactivate_window();
+    ask(&mut script, "Tag it?");
+    hear(&shell, cx, script.news());
+    assert_eq!(cx.delivered_system_notifications().len(), 1);
+    for question in [first, second, second + 1] {
+        let choice = 0;
+        script.add(By::User, Fact::Answered { question, choice });
+    }
+    hear(&shell, cx, script.news());
+    assert!(cx.delivered_system_notifications().is_empty());
 }
 
 #[gpui::test]

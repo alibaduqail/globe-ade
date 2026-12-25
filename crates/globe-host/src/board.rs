@@ -296,9 +296,9 @@ impl Open {
         task.is_none_or(|task| task.state == TaskState::Dropped)
     }
 
-    /// The settings for the next prompt of a running agent. It keeps the
-    /// permissions it began with, and a sub-agent also its provider, since only
-    /// that one knows the task.
+    /// The settings for the next prompt of a running agent. The team changes
+    /// no permissions of an agent at work, and no provider of a sub-agent, since
+    /// only that one knows the task.
     fn settings(&self, who: Agent, seen: &Settings) -> Settings {
         let seat: Option<&Seat> = match who {
             Agent::Main => Some(&self.team.main),

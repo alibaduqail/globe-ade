@@ -61,14 +61,22 @@ impl Shell {
         }
         if let Some(next) = waiting.first() {
             self.open_thread(next, window, cx);
-        } else if self.needing(cx) > 0 && self.welcome.is_none() {
+        } else if self.needing(cx) > 0 {
             // A question or a mention on a board.
-            self.commands = None;
-            if self.panel.is_some() {
-                self.close_settings(window, cx);
-            }
-            self.show_talk(Spot::Needs, window, cx);
+            self.open_needs(window, cx);
         }
+    }
+
+    /// Opens the list of what waits for the user, wherever they are.
+    pub(super) fn open_needs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.welcome.is_some() {
+            return;
+        }
+        self.commands = None;
+        if self.panel.is_some() {
+            self.close_settings(window, cx);
+        }
+        self.show_talk(Spot::Needs, window, cx);
     }
 
     /// Goes to a thread of any space, wherever the user is.

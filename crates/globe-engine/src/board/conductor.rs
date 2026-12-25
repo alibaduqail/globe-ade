@@ -100,7 +100,7 @@ fn next(state: &State, team: &Team, git: bool) -> Option<Fact> {
                 let why = words::limit(state.turns);
                 return Some(Fact::Paused { why });
             }
-            // A thread keeps the permissions it began with.
+            // New permissions in the team make a new main agent.
             let kept = state
                 .main
                 .as_ref()

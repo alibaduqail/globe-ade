@@ -386,6 +386,8 @@ fn film() {
         let shell = film.shell.clone();
         film.act(move |w, cx| shell.update(cx, |shell, cx| shell.close_settings(w, cx)));
         let shell = film.shell.clone();
+        let agents = root.path().join("Globe ADE/CLAUDE.md");
+        std::fs::write(agents, "Use tabs.").unwrap();
         film.act(move |w, cx| shell.update(cx, |shell, cx| shell.turn_to(1, w, cx)));
         film.take(&format!("empty{size}"));
     }

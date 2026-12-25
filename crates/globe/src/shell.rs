@@ -610,6 +610,9 @@ impl Shell {
         for chat in &space.threads {
             chat.update(cx, |chat, cx| chat.set_instructions(answer, cx));
         }
+        if let Some(main) = space.places.get(&board::Place::Main) {
+            main.update(cx, |main, cx| main.ask_about(Vec::new(), cx));
+        }
         self.save();
         cx.notify();
     }
@@ -713,7 +716,7 @@ impl Shell {
         self.spaces[from].graph.update(cx, |g, _| g.stop());
         self.active = index;
         if let Some(board::Spot::At(place)) = talk {
-            self.channel(index, place, window, cx);
+            self.enter(place, window, cx);
         }
         self.activate(window, cx);
         self.look(window, cx);
@@ -868,12 +871,17 @@ impl Shell {
         };
         self.slide = None;
         self.profile = None;
+        let left = self.active == index;
         let space = self.spaces.remove(index);
         space.shutdown(cx);
         if self.active > index {
             self.active -= 1;
         }
         self.active = self.active.min(self.spaces.len() - 1);
+        if left && matches!(self.talk, Some(board::Spot::At(_))) {
+            self.talk = Some(board::Spot::At(board::Place::Main));
+            self.enter(board::Place::Main, window, cx);
+        }
         let root = space.project.root.clone();
         self.removed.retain(|project| project.root != root);
         self.removed.push(space.project);

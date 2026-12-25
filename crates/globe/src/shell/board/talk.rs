@@ -5,9 +5,11 @@ use super::{
     channel::{Channel, Go},
 };
 use crate::{
+    chat::instructions::Instruct,
     shell::{Shell, Swipe, shared},
     spaces::Project,
 };
+use globe_core::instructions;
 use globe_engine::board::Told;
 use gpui::{prelude::*, *};
 
@@ -68,6 +70,7 @@ impl Shell {
         };
         let glance = board.read(cx).glance();
         let was = std::mem::replace(&mut self.spaces[i].glance, glance);
+        self.tell_of_board(i, &was, window, cx);
         let now = &self.spaces[i].glance;
         if was.main != now.main && i == self.active {
             cx.notify();
@@ -105,6 +108,14 @@ impl Shell {
         let channel = cx.new(|cx| Channel::new(board, place, window, cx));
         cx.subscribe_in(&channel, window, |shell, _, go: &Go, window, cx| {
             shell.follow(go, window, cx);
+        })
+        .detach();
+        cx.subscribe(&channel, |shell, channel, Instruct(answer), cx| {
+            let mut spaces = shell.spaces.iter();
+            let here = spaces.position(|space| space.places.values().any(|c| *c == channel));
+            if let Some(space) = here {
+                shell.set_instructions(space, Some(*answer), cx);
+            }
         })
         .detach();
         self.spaces[index].places.insert(place, channel.clone());
@@ -162,11 +173,49 @@ impl Shell {
         self.spaces[self.active].graph.update(cx, |g, _| g.stop());
         self.talk = Some(spot);
         if let Spot::At(place) = spot {
-            self.channel(self.active, place, window, cx);
+            self.enter(place, window, cx);
         }
         self.look(window, cx);
         self.focus_page(window, cx);
         cx.notify();
+    }
+
+    /// Prepares a place of the active space's Main Chat to be shown.
+    pub(in crate::shell) fn enter(
+        &mut self,
+        place: Place,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let channel = self.channel(self.active, place, window, cx);
+        if place == Place::Main {
+            self.look_for_instructions(&channel, cx);
+        }
+    }
+
+    /// Asks in Main Chat about the project's own instructions, unless the user
+    /// has answered in this space.
+    fn look_for_instructions(&self, channel: &Entity<Channel>, cx: &mut Context<Self>) {
+        let project = &self.spaces[self.active].project;
+        if project.instructions.is_some() {
+            return;
+        }
+        let root = project.root.clone();
+        let found = cx.background_spawn(async move { instructions::files(&root) });
+        let channel = channel.downgrade();
+        cx.spawn(async move |shell, cx| {
+            let found = found.await;
+            let _ = shell.update(cx, |shell, cx| {
+                // The answer can have come in the meantime, in a chat.
+                let mut spaces = shell.spaces.iter();
+                let space =
+                    spaces.find(|s| s.places.get(&Place::Main) == channel.upgrade().as_ref());
+                if space.is_some_and(|space| space.project.instructions.is_none()) {
+                    let _ = channel.update(cx, |channel, cx| channel.ask_about(found, cx));
+                }
+            });
+        })
+        .detach();
     }
 
     /// Goes to a part of Main Chat in any space.

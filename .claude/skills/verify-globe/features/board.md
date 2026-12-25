@@ -12,7 +12,9 @@ Open Main Chat with the button in front of the spaces at the bottom of the sideb
 4. An agent asks a question. Its choices are buttons in Main Chat and under Needs you. After one click all of them are locked until the host answers.
 5. An agent mentions you by name. The box of the space gets a badge, and the post is listed under Needs you. It leaves the list once its place is on screen in an active window, or once you have written there after it, also from a phone. Questions and permission requests stay until they are answered.
 6. Posts are text from an agent. A picture address loads nothing, and a link never runs anything.
-7. Resize the window to 720 by 500. The panel beside a chat then covers the chat, and Escape closes it.
+7. Switch to another app, and let an agent ask a question or mention you. A notification names the agent and the project, never the post. Click it and **Needs you** opens. It goes away once the question is answered.
+8. Open Main Chat in a project with a `CLAUDE.md` whose question nobody answered. The same card as in a thread stands above the box. **Follow** and **Don’t follow** count for the whole space and take the card away everywhere.
+9. Resize the window to 720 by 500. The panel beside a chat then covers the chat, and Escape closes it.
 
 ## Check the team
 
@@ -33,7 +35,7 @@ Open Main Chat with the button in front of the spaces at the bottom of the sideb
 
 ## Selectors
 
-- Main Chat uses `talk`, `main-chat`, `board-send`, `board-loading`, `board-empty`, `board-paused`, `board-refused`, `task-branch` and `task-closed`.
+- Main Chat uses `talk`, `main-chat`, `board-send`, `board-loading`, `board-empty`, `board-paused`, `board-refused`, `instructions-bar`, `task-branch` and `task-closed`.
 - Needs you uses `needs-page`, `needs-empty`, `needs-space-0`, `need-thread`, and `need-<entry>` and `need-open-<entry>` with the number of the entry.
 - The panel uses `threads`, `threads-panel`, `side-close`, `side-empty`, `main-agent` and `side-task-<task>`.
 - The team uses `team-editor`, `main-name`, `main-model`, `main-permissions`, `add-seat`, `team-problem`, `at-once-less`, `at-once-more`, `turns-less` and `turns-more`. A seat has `seat-name-0`, `seat-model-0`, `seat-permissions-0` and `seat-remove-0`, and the numbers are never used again while the page is open.

@@ -116,6 +116,10 @@ impl Board {
         self.space == space
     }
 
+    pub fn space(&self) -> &str {
+        &self.space
+    }
+
     pub fn team(&self) -> &Team {
         &self.team
     }
@@ -324,6 +328,13 @@ impl Board {
         needs.extend(self.mentions().map(|(seq, _)| (seq, Need::Mention(seq))));
         needs.sort_unstable();
         needs.into_iter().map(|(_, need)| need).collect()
+    }
+
+    /// Who wrote the newest of what waits for the user.
+    pub fn asks(&self) -> Option<String> {
+        let (Need::Question(seq) | Need::Mention(seq)) = *self.needs().last()?;
+        let post = self.state.as_ref()?.posts.get(&seq)?;
+        Some(post::author(self, post))
     }
 
     pub fn glance(&self) -> Glance {

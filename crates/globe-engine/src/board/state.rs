@@ -253,7 +253,7 @@ pub struct Task {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Main {
     pub thread: String,
-    /// It keeps the permissions it began with.
+    /// New permissions in the team make a new main agent.
     pub(super) seat: Seat,
     pub(super) gone: bool,
 }

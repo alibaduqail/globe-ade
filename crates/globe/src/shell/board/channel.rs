@@ -5,6 +5,7 @@ use super::{
     rows::{self, Answer, Row},
 };
 use crate::{
+    chat::instructions::{Instruct, question},
     glyph,
     live::chunks::Body,
     models::{self, Catalog},
@@ -35,6 +36,7 @@ pub(in crate::shell) enum Go {
 }
 
 impl EventEmitter<Go> for Channel {}
+impl EventEmitter<Instruct> for Channel {}
 
 pub(in crate::shell) struct Channel {
     pub(super) place: Place,
@@ -51,6 +53,9 @@ pub(in crate::shell) struct Channel {
     pub(super) zone: TimeZone,
     /// The user pressed "Drop task" and hasn't confirmed it.
     asks_to_drop: bool,
+    /// The project's files for agents, while the user hasn't said whether they
+    /// count. Many users only ever write here.
+    instructions: Vec<&'static str>,
 }
 
 impl Channel {
@@ -100,6 +105,7 @@ impl Channel {
             bodies: HashMap::new(),
             zone: TimeZone::system(),
             asks_to_drop: false,
+            instructions: Vec::new(),
         };
         this.sync(window, cx);
         this
@@ -457,6 +463,13 @@ impl Channel {
             )
     }
 
+    pub fn ask_about(&mut self, instructions: Vec<&'static str>, cx: &mut Context<Self>) {
+        if self.instructions != instructions {
+            self.instructions = instructions;
+            cx.notify();
+        }
+    }
+
     fn composer(&mut self, cx: &mut Context<Self>) -> Div {
         let foot = div()
             .flex_shrink_0()
@@ -529,7 +542,13 @@ impl Channel {
             )
             .acts_on(Fixed)
             .on_click(cx.listener(|this, _, w, cx| this.send(w, cx)));
+        let instructions = (!self.instructions.is_empty()).then(|| {
+            let answer = cx.listener(|_, answer: &bool, _, cx| cx.emit(Instruct(*answer)));
+            let note = " Your answer counts for every agent of the space. A Codex thread keeps what it started with.";
+            question(&self.instructions, note, None, answer)
+        });
         foot.children(refused)
+            .children(instructions)
             .when(paused, |foot| {
                 foot.child(note(
                     "board-paused",

@@ -16,6 +16,7 @@ pub(super) enum Panel {
     Spaces,
     Import,
     Subscriptions,
+    GitHub,
     Phone,
 }
 
@@ -26,6 +27,7 @@ impl Panel {
             Self::Spaces => "Spaces",
             Self::Import => "Import projects",
             Self::Subscriptions => "AI subscriptions",
+            Self::GitHub => "GitHub",
             Self::Phone => "Phone access",
         }
     }
@@ -84,6 +86,9 @@ impl Shell {
 
     pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.phone.update(cx, |phone, cx| phone.cancel_pairing(cx));
+        if self.panel == Some(Panel::GitHub) {
+            self.github_account.update(cx, |view, _| view.cancel());
+        }
         self.dial.cancel();
         self.scan = None;
         self.picker = None;
@@ -102,6 +107,9 @@ impl Shell {
         if self.panel == Some(panel) && self.profile.is_none() {
             return;
         }
+        if self.panel == Some(Panel::GitHub) {
+            self.github_account.update(cx, |view, _| view.cancel());
+        }
         self.dial.cancel();
         self.scan = None;
         self.picker = None;
@@ -113,6 +121,8 @@ impl Shell {
         self.focus_page(window, cx);
         if panel == Panel::Phone {
             self.phone.update(cx, |phone, cx| phone.check(cx));
+        } else if panel == Panel::GitHub {
+            self.github_account.update(cx, |view, cx| view.check(cx));
         } else if panel == Panel::Subscriptions {
             self.subscriptions.update(cx, |view, cx| view.refresh(cx));
         } else if panel == Panel::Import {
@@ -173,6 +183,7 @@ impl Shell {
                     (Panel::Spaces, "spaces", "❖"),
                     (Panel::Import, "import-projects", "↓"),
                     (Panel::Subscriptions, "subscriptions", "✦"),
+                    (Panel::GitHub, "github-settings", "⑂"),
                     (Panel::Phone, "phone", "▮"),
                 ]
                 .into_iter()
@@ -305,6 +316,7 @@ impl Shell {
                 );
                 div().w_full().child(self.subscriptions.clone())
             }
+            Panel::GitHub => div().w_full().child(self.github_account.clone()),
             Panel::Phone => div().w_full().child(self.phone.clone()),
         };
         let content = div()

@@ -125,7 +125,9 @@ The round button sends a prompt. During a reply it stops the agent, or queues wh
 
 ## Review on GitHub
 
-For GitHub.com projects, install and sign in to the GitHub CLI. Use **Changes** to commit and push the thread branch, then open **GitHub**. Review the base branch and message before creating a draft or ready PR. Globe shows checks for the published commit and recent review feedback. **Add to chat** copies feedback into an editable draft. **Review comment** lets you check a PR comment before posting it.
+Open **Settings → GitHub** to check your GitHub.com account, even before opening a repository. Globe uses the same account as GitHub CLI (`gh`). If prompted, install GitHub CLI and click **Refresh**. Choose **Sign in with GitHub**, then **Copy code and open GitHub**. Paste the one-time code into GitHub and approve the request in your browser. The CLI manages the credentials for all projects.
+
+Use **Changes** to commit and push the thread branch, then open **GitHub**. Review the base branch and message before creating a draft or ready PR. Globe shows checks for the published commit and recent review feedback. **Add to chat** copies feedback into an editable draft. **Review comment** lets you check a PR comment before posting it.
 
 ## Use Globe from your phone
 

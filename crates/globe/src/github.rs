@@ -578,12 +578,20 @@ impl Render for GitHub {
                         }),
                 );
         if let Some(error) = &self.error {
-            panel = panel.child(
-                div()
-                    .debug_selector(|| "pr-error".into())
-                    .text_color(rgb(0xffafb3))
-                    .child(error.clone()),
-            );
+            panel = panel
+                .child(
+                    button("github-account", "GitHub account")
+                        .acts_on(Fixed)
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(crate::shell::GitHubSettings), cx)
+                        }),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "pr-error".into())
+                        .text_color(rgb(0xffafb3))
+                        .child(error.clone()),
+                );
         }
         if let Some(notice) = &self.notice {
             panel = panel.child(div().text_color(rgb(0x9ce1b6)).child(notice.clone()));

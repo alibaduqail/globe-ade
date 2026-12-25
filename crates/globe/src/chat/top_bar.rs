@@ -231,14 +231,25 @@ impl Chat {
         })
         .children(self.changes_button(cx))
         .when(tools && !archived, |bar| {
-            bar.child(self.tool_icon("files", "Files".into(), FILES, Tool::Files, cx))
-                .child(self.tool_icon(
-                    "terminal",
-                    format!("Terminal  {}", terminal_keys(cx)),
-                    TERMINAL,
-                    Tool::Terminal,
-                    cx,
-                ))
+            bar.child(
+                button("github-shortcut", "GitHub")
+                    .acts_on(Fixed)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.supports_github() {
+                            this.open_tool(Tool::GitHub, window, cx);
+                        } else {
+                            window.dispatch_action(Box::new(crate::shell::GitHubSettings), cx);
+                        }
+                    })),
+            )
+            .child(self.tool_icon("files", "Files".into(), FILES, Tool::Files, cx))
+            .child(self.tool_icon(
+                "terminal",
+                format!("Terminal  {}", terminal_keys(cx)),
+                TERMINAL,
+                Tool::Terminal,
+                cx,
+            ))
         })
     }
 

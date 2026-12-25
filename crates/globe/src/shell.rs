@@ -28,6 +28,7 @@ actions!(
     [
         OpenCommands,
         OpenSettings,
+        GitHubSettings,
         ImportProjects,
         ShowWelcome,
         ToggleSidebar,
@@ -187,6 +188,7 @@ pub struct Shell {
     dial: dial::Dial,
     focus: FocusHandle,
     subscriptions: Entity<Subscriptions>,
+    github_account: Entity<github_account::AccountView>,
     phone: Entity<PhoneAccess>,
     swipe: Swipe,
     /// The allow key has been pressed and not yet let go.
@@ -252,6 +254,7 @@ impl Shell {
             dial: dial::Dial::new(cx),
             focus: cx.focus_handle(),
             subscriptions: cx.new(Subscriptions::new),
+            github_account: cx.new(|_| github_account::AccountView::default()),
             swipe: Swipe::default(),
             allow_down: false,
             slide: None,
@@ -1019,6 +1022,11 @@ impl Shell {
             this.commands = None;
             this.open_settings(w, cx)
         }));
+        root = root.on_action(cx.listener(|this, _: &GitHubSettings, w, cx| {
+            this.commands = None;
+            this.open_settings(w, cx);
+            this.select_panel(Panel::GitHub, w, cx);
+        }));
         if let Some(panel) = self.panel {
             let ink = self.spaces[self.active].project.theme.palette().ink;
             return root
@@ -1139,6 +1147,7 @@ mod answer_keys;
 mod commands;
 mod dial;
 mod finder;
+mod github_account;
 mod imports;
 mod keyboard;
 mod pane;

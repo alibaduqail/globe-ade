@@ -64,6 +64,18 @@ pub fn capture(
     leftovers: Leftovers,
     cancelled: impl Fn() -> bool,
 ) -> io::Result<Output> {
+    capture_with_progress(command, timeout, limit, leftovers, cancelled, |_| {})
+}
+
+/// Report cumulative stderr while a command is waiting for user interaction.
+pub(crate) fn capture_with_progress(
+    command: &mut Command,
+    timeout: Duration,
+    limit: Limit,
+    leftovers: Leftovers,
+    cancelled: impl Fn() -> bool,
+    mut progress: impl FnMut(&[u8]),
+) -> io::Result<Output> {
     if cancelled() {
         return Err(io::Error::other("Command cancelled."));
     }
@@ -80,6 +92,9 @@ pub fn capture(
             let exited = waitid(WaitId::Pid(pid), options)?.is_some();
             let out = limit.drain(&mut child.stdout, &mut stdout)?;
             let err = limit.drain(&mut child.stderr, &mut stderr)?;
+            if err {
+                progress(&stderr);
+            }
             if exited {
                 return Ok(());
             }

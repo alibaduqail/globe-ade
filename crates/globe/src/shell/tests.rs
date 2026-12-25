@@ -474,6 +474,20 @@ fn app_icon_persists_across_spaces_and_theme_resets(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn github_account_is_available_without_a_repository(cx: &mut TestAppContext) {
+    let (_, cx) = setup(cx);
+    cx.simulate_resize(size(px(720.), px(500.)));
+    cx.run_until_parked();
+    click(cx, "github-shortcut");
+    assert!(cx.debug_bounds("github-account-panel").is_some());
+    cx.simulate_keystrokes("escape");
+    assert!(cx.debug_bounds("composer").is_some());
+    cx.simulate_keystrokes("secondary-,");
+    click(cx, "github-settings");
+    assert!(cx.debug_bounds("github-account-panel").is_some());
+}
+
+#[gpui::test]
 fn command_comma_and_escape_restore_the_active_page(cx: &mut TestAppContext) {
     let (shell, cx) = setup(cx);
     cx.simulate_resize(size(px(1240.), px(820.)));

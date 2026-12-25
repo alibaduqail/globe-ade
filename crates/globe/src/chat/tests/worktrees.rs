@@ -1,4 +1,5 @@
 use super::{History, Record, Worker, click, open, pick, wait, wait_for};
+use crate::chat::Tool;
 use globe_core::process::{Leftovers, Limit, capture};
 use gpui::{TestAppContext, px, size};
 use std::{
@@ -194,6 +195,68 @@ fn setup_selects_a_base_and_review_round_trips_to_the_draft(cx: &mut TestAppCont
     });
     assert!(w.debug_bounds("send").is_some());
     assert_eq!(git(&root, &["branch", "--show-current"]), "main");
+}
+
+#[gpui::test]
+fn changes_can_be_left_and_keeps_the_message_and_the_place(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let temp = tempfile::tempdir().unwrap();
+    let root = project(temp.path());
+    let worker = Worker::start(temp.path().join("support"));
+    let (chat, w) = open(cx, Record::new(root), &worker);
+    click(w, "git-setup");
+    w.run_until_parked();
+    click(w, "git-create");
+    wait(&chat, w, |chat| !chat.thread.busy());
+    let folder = chat.read_with(w, |chat, _| chat.working_directory());
+    for name in ["a", "b", "c"] {
+        fs::write(folder.join(name), "new\n").unwrap();
+    }
+    let show = |w: &mut gpui::VisualTestContext| {
+        w.update(|window, cx| chat.update(cx, |chat, cx| chat.open_review(window, cx)));
+        wait_for(w, "Changes", |w| w.debug_bounds("git-review").is_some());
+    };
+    let place = |w: &mut gpui::VisualTestContext| {
+        chat.read_with(w, |chat, cx| {
+            let review = chat.tools.review.as_ref().unwrap();
+            review.read(cx).place(cx)
+        })
+    };
+    let kept = ("Not staged b".to_owned(), "Three files".to_owned());
+    show(w);
+    w.simulate_keystrokes("down c");
+    w.simulate_input("Three files");
+    w.run_until_parked();
+    assert_eq!(place(w), kept);
+
+    // Escape, a tool and the command bar all lead out of it.
+    let escape = |w: &mut gpui::VisualTestContext| {
+        assert!(w.update(|window, cx| chat.update(cx, |chat, cx| chat.escape_tool(window, cx))));
+        w.run_until_parked();
+    };
+    escape(w);
+    assert!(w.debug_bounds("composer").is_some());
+    show(w);
+    assert_eq!(place(w), kept);
+    chat.read_with(w, |chat, cx| {
+        assert!(chat.can_open_tool(cx) && chat.tool_open(cx))
+    });
+    w.update(|window, cx| {
+        chat.update(cx, |chat, cx| chat.open_tool(Tool::Files, window, cx));
+    });
+    wait(&chat, w, |chat| !chat.thread.busy());
+    assert!(w.debug_bounds("explorer-row-0").is_some());
+    show(w);
+    w.update(|window, cx| chat.update(cx, |chat, cx| chat.leave_tool(window, cx)));
+    w.run_until_parked();
+    // Files was open below.
+    assert!(w.debug_bounds("explorer-row-0").is_some());
+    show(w);
+    assert_eq!(place(w), kept);
+    escape(w);
+    escape(w);
+    assert!(w.debug_bounds("composer").is_some());
 }
 
 #[gpui::test]

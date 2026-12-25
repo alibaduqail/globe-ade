@@ -13,7 +13,7 @@ use crate::{
     models::Catalog,
     motion::reduce_motion,
     press::Fixed,
-    readable::Piece,
+    readable::{Piece, with_words},
     ui::{self, button},
     work::{self, Part},
 };
@@ -414,25 +414,18 @@ impl Section {
 
 /// A complete tool input, cut into pieces that are each short enough to draw alone.
 fn pieces(input: &serde_json::Value, folders: &[&Path]) -> Vec<Piece> {
-    let cut = blocks(input, folders).into_iter().flat_map(|block| {
+    let blocks = with_words(blocks(input, folders));
+    let cut = blocks.into_iter().flat_map(|(block, words)| {
         let body = Body::plain(&block.text);
-        let mut name = block.name.map(SharedString::from);
+        let mut name = block.name.clone().map(SharedString::from);
         // An empty text still gets a piece, for its name.
         (0..body.len().max(1)).map(move |i| {
-            let text = if body.len() == 0 {
-                SharedString::default()
+            let place = if body.len() == 0 {
+                0..0
             } else {
-                body.part(i)
+                body.place(i).0
             };
-            let text = match text.strip_suffix('\n') {
-                Some(line) => line.to_owned().into(),
-                None => text,
-            };
-            Piece {
-                tone: block.tone,
-                name: name.take(),
-                text,
-            }
+            Piece::new(&block, &words, place, name.take())
         })
     });
     cut.collect()

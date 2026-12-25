@@ -9,8 +9,15 @@ impl Chat {
     ///
     /// Hiding a tool keeps its view, so what was typed in it is still there.
     pub(crate) fn escape_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Page::Review(review) = &self.page {
+            // It has questions and a filter that close first, and stays while Git writes.
+            if !review.update(cx, |review, cx| review.escape(window, cx)) {
+                self.back_to_chat(window, cx);
+            }
+            return true;
+        }
         let tool = self.tools.active;
-        if !self.can_open_tool() || tool.is_none() || tool == Some(Tool::Terminal) {
+        if !self.can_open_tool(cx) || tool.is_none() || tool == Some(Tool::Terminal) {
             return false;
         }
         if self.tools.docked {
@@ -21,8 +28,17 @@ impl Chat {
         true
     }
 
-    pub(crate) fn tool_open(&self) -> bool {
-        self.tools.active.is_some()
+    pub(crate) fn tool_open(&self, cx: &App) -> bool {
+        self.tools.active.is_some() || self.reviewing(cx)
+    }
+
+    /// Leaves Changes, or else the tool that is open.
+    pub(crate) fn leave_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reviewing(cx) {
+            self.back_to_chat(window, cx);
+        } else {
+            self.hide_tool(window, cx);
+        }
     }
 
     /// Whether there is only the conversation, without a tool, a picker or the changes.
@@ -47,6 +63,9 @@ impl Chat {
     /// The name field and the model picker are part of the conversation, which
     /// a tool that is not beside it covers.
     pub(super) fn show_conversation(&mut self) {
+        if matches!(self.page, Page::Review(_)) {
+            self.page = Page::Chat;
+        }
         if !self.tools.docked {
             self.tools.active = None;
         }

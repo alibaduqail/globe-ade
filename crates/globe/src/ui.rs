@@ -60,6 +60,19 @@ pub(crate) const WARNING: Shade = Shade::Fixed(0xf0ce84ff, 0xffe0a0ff);
 /// Done, added or signed in.
 pub(crate) const GOOD: Shade = Shade::Fixed(0x9fe3bdff, 0xc0f5d6ff);
 
+/// The sign and the counts of lines that a change adds. Blue, and orange for the
+/// ones it removes, because about one man in twelve can't tell green from red.
+pub(crate) const ADDED: Shade = Shade::Fixed(0x9cc4ffff, 0xc6deffff);
+pub(crate) const REMOVED: Shade = Shade::Fixed(0xffb87aff, 0xffd6b0ff);
+/// Behind a whole line that was added or removed. The text on it is [`TEXT`].
+pub(crate) const ADDED_LINE: Shade = Shade::Fixed(0x4a8dff3d, 0x4a8dff52);
+pub(crate) const REMOVED_LINE: Shade = Shade::Fixed(0xff9a3d33, 0xff9a3d47);
+/// Behind the words in it that differ, on top of the colour of the line.
+pub(crate) const ADDED_WORDS: Shade = Shade::Fixed(0x4a8dff66, 0x4a8dff80);
+pub(crate) const REMOVED_WORDS: Shade = Shade::Fixed(0xff9a3d42, 0xff9a3d52);
+/// Behind a character that was written out because nobody could see it.
+pub(crate) const ODD: Shade = Shade::Fixed(0xf0ce84ff, 0xffe0a0ff);
+
 /// Second lines, headings and shortcuts in the sidebar.
 pub(crate) const SIDE_MUTED: Shade = Shade::Fixed(0xffffffc4, 0xffffffff);
 /// No background of its own.

@@ -1,0 +1,153 @@
+//! The whole review from the keyboard. Every key does what a button or a click
+//! does, and the buttons name theirs.
+use super::{Job, Phase, Review, Row};
+use globe_core::git::Area;
+use gpui::{prelude::*, *};
+
+impl Review {
+    /// Closes what is smaller than the page, and says whether there was any.
+    pub fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if matches!(self.phase, Phase::Confirm { .. }) {
+            self.set_phase(Phase::Ready, cx);
+            return true;
+        }
+        let filtered = !self.filter.read(cx).value().is_empty();
+        if filtered {
+            self.filter
+                .update(cx, |filter, cx| filter.set_value("", window, cx));
+            self.arrange(cx);
+            self.reveal();
+        }
+        if filtered || self.filter.focus_handle(cx).is_focused(window) {
+            self.focus.focus(window, cx);
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    /// Gives the keyboard back to the list from a button, which can be gone when
+    /// its job is done. Someone who types goes on typing.
+    pub(super) fn rest(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let types = self.message.focus_handle(cx).is_focused(window)
+            || self.filter.focus_handle(cx).is_focused(window);
+        if !types && self.page.contains_focused(window, cx) {
+            self.focus.focus(window, cx);
+        }
+    }
+
+    pub(super) fn key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (key, held) = (&event.keystroke, event.is_held);
+        if key.key == "enter" && key.modifiers.secondary(cx) && !held {
+            self.commit(window, cx);
+            return cx.stop_propagation();
+        }
+        let types = self.message.focus_handle(cx).is_focused(window)
+            || self.filter.focus_handle(cx).is_focused(window);
+        let shift = key.modifiers.shift;
+        if types || key.modifiers.modified() && key.modifiers != Modifiers::shift() {
+            return;
+        }
+        match key.key.as_str() {
+            "up" | "k" => self.step(false, cx),
+            "down" | "j" => self.step(true, cx),
+            "space" => self.turn_page(!shift, cx),
+            "pagedown" => self.turn_page(true, cx),
+            "pageup" => self.turn_page(false, cx),
+            "s" if !held => self.stage_selected(window, cx),
+            "c" if !held => self.message.focus_handle(cx).focus(window, cx),
+            "/" if !held => self.filter.focus_handle(cx).focus(window, cx),
+            "enter" if !held => self.confirm(window, cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    /// Selects the file above or below. The ends of the list are ends.
+    pub(super) fn step(&mut self, down: bool, cx: &mut Context<Self>) {
+        let Some(snapshot) = &self.snapshot else {
+            return;
+        };
+        let files = self.rows.iter().filter_map(|row| match row {
+            Row::File(index) => Some(*index),
+            Row::Heading(_) => None,
+        });
+        let files: Vec<_> = files.collect();
+        let next = match files.iter().position(|index| *index == snapshot.index) {
+            Some(at) if down => files.get(at + 1),
+            Some(at) => at.checked_sub(1).and_then(|at| files.get(at)),
+            // The filter leaves the selected file out.
+            None => files.first(),
+        };
+        if let Some(&next) = next {
+            self.select(next, cx);
+        }
+    }
+
+    /// Scrolls the text by a little less than its height, so that no line goes
+    /// by unseen.
+    fn turn_page(&self, down: bool, cx: &mut Context<Self>) {
+        let page = self.lines.viewport_bounds().size.height;
+        let step = (page - px(40.)).max(page / 2.);
+        self.lines.scroll_by(if down { step } else { -step });
+        cx.notify();
+    }
+
+    fn stage_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.waiting().is_some() || self.reading.is_some() {
+            return;
+        }
+        let file = self.snapshot.as_ref().and_then(|snapshot| snapshot.file());
+        let Some(file) = file.cloned() else { return };
+        let job = match file.area {
+            Area::Working => Job::Stage(vec![file]),
+            Area::Staged => Job::Unstage(vec![file]),
+            Area::Committed => return,
+        };
+        self.start(job, window, cx);
+    }
+
+    fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(snapshot) = &self.snapshot else {
+            return;
+        };
+        let message = self.message.read(cx).value();
+        let staged = snapshot.changes.files.iter();
+        let staged = staged.filter(|file| file.area == Area::Staged).count() > 0;
+        if self.waiting().is_none() && staged && !message.trim().is_empty() {
+            let job = Job::Commit(message, snapshot.changes.clone());
+            self.ask_or_start(job, window, cx);
+        }
+    }
+
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Phase::Confirm { job, .. } = &self.phase {
+            let job = job.clone();
+            self.start(job, window, cx);
+        }
+    }
+
+    pub(super) fn ask_or_start(&mut self, job: Job, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((title, question)) = job.confirmation(&self.target) else {
+            return self.start(job, window, cx);
+        };
+        self.notice = None;
+        // So that Enter and Escape answer the question.
+        if self.page.contains_focused(window, cx) {
+            self.focus.focus(window, cx);
+        }
+        self.set_phase(
+            Phase::Confirm {
+                job,
+                title,
+                question,
+            },
+            cx,
+        );
+    }
+}

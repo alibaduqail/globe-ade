@@ -90,10 +90,12 @@ impl Shell {
             &keys(&ToggleSidebar),
             Destination::Sidebar,
         );
-        if current.tool_open() || self.spaces[self.active].page == Page::Graph {
+        if current.tool_open(cx) || self.spaces[self.active].page == Page::Graph {
             add("Back to chat", "Action", Destination::Back);
         }
-        let cwd = current.can_open_tool().then(|| current.working_directory());
+        let cwd = current
+            .can_open_tool(cx)
+            .then(|| current.working_directory());
         if cwd.is_some() {
             add(
                 "Toggle terminal",
@@ -113,7 +115,7 @@ impl Shell {
                     Destination::Open(Tool::GitHub),
                 );
             }
-            if facts.branch.is_some() && !facts.busy {
+            if facts.branch.is_some() && !facts.busy && !current.reviewing(cx) {
                 add("Review changes", "Action · Git", Destination::Changes);
             }
         }
@@ -125,7 +127,7 @@ impl Shell {
             };
             add(title, &keys(&SettleThread), Destination::Settle);
         }
-        if current.can_open_tool() {
+        if current.can_open_tool(cx) {
             add("Choose model", "Action", Destination::Model);
         }
         // An empty new thread has no row to pin or archive.
@@ -250,7 +252,7 @@ impl Shell {
                     (Some(Destination::Open(tool)), _) => chat.open_tool(*tool, w, cx),
                     (Some(Destination::Changes), _) => chat.open_review(w, cx),
                     (Some(Destination::Settle), _) => chat.toggle_settled(cx),
-                    (Some(Destination::Back), _) => chat.hide_tool(w, cx),
+                    (Some(Destination::Back), _) => chat.leave_tool(w, cx),
                     (Some(Destination::Model), _) => chat.choose_model(w, cx),
                     (Some(Destination::Pin), _) => chat.toggle_pin(cx),
                     (Some(Destination::Rename), _) => chat.start_rename(w, cx),

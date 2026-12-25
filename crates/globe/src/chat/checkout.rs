@@ -140,15 +140,29 @@ impl Chat {
         let Some(target) = self.thread.read(Thread::target) else {
             return;
         };
-        let review = cx.new(|cx| Review::new(target, window, cx));
-        cx.subscribe_in(&review, window, |this, _, _: &Closed, w, cx| {
-            this.back_to_chat(w, cx)
-        })
-        .detach();
+        let review = match &self.tools.review {
+            Some(review) => {
+                review.update(cx, |review, cx| review.reopen(target, window, cx));
+                review.clone()
+            }
+            None => {
+                let review = cx.new(|cx| Review::new(target, window, cx));
+                cx.subscribe_in(&review, window, |this, _, _: &Closed, w, cx| {
+                    this.back_to_chat(w, cx)
+                })
+                .detach();
+                self.tools.review.insert(review).clone()
+            }
+        };
         self.page = Page::Review(review);
         self.hold();
         self.focus(window, cx);
         cx.notify();
+    }
+
+    /// Whether Changes is open and may be left for something else.
+    pub(crate) fn reviewing(&self, cx: &App) -> bool {
+        matches!(&self.page, Page::Review(review) if !review.read(cx).busy())
     }
 
     pub(super) fn back_to_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -35,6 +35,8 @@ pub(super) struct Tools {
     /// What Run has to say while it is not on screen.
     pub note: Option<Note>,
     terminal: Option<Entity<TerminalPane>>,
+    /// Changes, with the message and the place that were left there.
+    pub review: Option<Entity<crate::review::Review>>,
 }
 
 impl Tools {
@@ -149,7 +151,7 @@ impl Chat {
                             chat.hide_tool(w, cx);
                         }
                         TerminalAction::Restart => {
-                            if chat.can_open_tool() {
+                            if chat.can_open_tool(cx) {
                                 chat.tools.terminal = None;
                                 chat.tools.active = None;
                                 chat.open_tool(Tool::Terminal, w, cx);
@@ -249,17 +251,27 @@ impl Chat {
         })
     }
 
-    pub(crate) fn can_open_tool(&self) -> bool {
+    pub(crate) fn can_open_tool(&self, cx: &App) -> bool {
         self.thread.preparing().is_none()
             && !self.thread.archived()
-            && matches!(self.page, Page::Chat)
+            && (matches!(self.page, Page::Chat) || self.reviewing(cx))
             && self.rename.is_none()
     }
 
+    /// Goes from Changes to the page that tools open on.
+    fn leave_review(&mut self) -> bool {
+        let reviewing = matches!(self.page, Page::Review(_));
+        if reviewing {
+            self.page = Page::Chat;
+        }
+        reviewing
+    }
+
     pub(crate) fn open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_open_tool() {
+        if !self.can_open_tool(cx) {
             return;
         }
+        self.leave_review();
         self.picker = None;
         self.hold();
         self.tools.active = None;
@@ -268,10 +280,11 @@ impl Chat {
     }
 
     pub(crate) fn open_tool(&mut self, tool: Tool, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_open_tool() {
+        if !self.can_open_tool(cx) {
             return;
         }
-        if self.tools.active == Some(tool) {
+        // From Changes the key means this tool, also when it was left open below.
+        if !self.leave_review() && self.tools.active == Some(tool) {
             return self.hide_tool(window, cx);
         }
         self.picker = None;

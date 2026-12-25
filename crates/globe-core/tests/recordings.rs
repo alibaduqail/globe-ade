@@ -76,7 +76,7 @@ fn answering_a_withdrawn_request_changes_nothing_but_is_counted() {
 #[test]
 fn every_recording_replays_with_nothing_unexplained() {
     let names = recording_names();
-    assert_eq!(names.len(), 21, "the README lists 21 recorded sessions");
+    assert_eq!(names.len(), 24, "the README lists 24 recorded sessions");
     for name in &names {
         let replay = replay(recording(name));
         assert!(!replay.steps.is_empty(), "{name}");

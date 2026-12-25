@@ -360,3 +360,26 @@ fn resume_missing() {
     assert!(replay.session.info().is_none(), "no turn started");
     assert_eq!(replay.session.process(), Process::Exited { code: Some(1) });
 }
+
+/// Without this the user reads "Turn failed", or takes the reason for a reply.
+#[test]
+fn a_turn_that_the_service_refused_says_why_and_has_no_reply() {
+    for (name, reason) in [
+        (
+            "usage-limit",
+            "You've hit your 5-hour limit · resets Jan 1, 2030 at 12am (UTC)",
+        ),
+        ("api-error", "API Error: 400 The request is not valid."),
+        (
+            "signed-out",
+            "Claude Code is signed out. Sign in under Settings → AI subscriptions, \
+             then send your message again.",
+        ),
+    ] {
+        let replay = replay(recording(name));
+        let turn = only(replay.session.turns());
+        let errors = vec![reason.to_owned()];
+        assert_eq!(turn.state, TurnState::Finished(Outcome::Failed { errors }));
+        assert!(turn.items.is_empty(), "{name}: {:?}", turn.items);
+    }
+}

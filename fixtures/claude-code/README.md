@@ -6,6 +6,8 @@ These are examples, not a contract. Every statement below is true of these files
 
 Re-record with `scripts/record-claude-session.py fixtures/claude-code`. It spends a little of the signed-in account's usage, about two cents for all scenarios.
 
+The scenarios under "Without an account" were recorded on 2026-12-25 from version 2.1.358. There the installed CLI talks to [`stand_in_api.py`](../../scripts/stand_in_api.py) on the same machine, which answers in place of the Anthropic API. Every line that the CLI wrote is real. The model's words, the errors and the limit's headers are made up, so these files show what the CLI does with them and not what the service sends.
+
 ## File format
 
 One JSON object per line:
@@ -47,6 +49,14 @@ One JSON object per line:
 | `session-rule-1.jsonl`, `session-rule-2.jsonl` | The host allows a command for the session with what the CLI suggests. The same command is not asked again, and a different one is. A redirect is asked again. The resumed process asks for the first command again. Recorded on 2026-12-24 from version 2.1.358. |
 | `session-edits-1.jsonl`, `session-edits-2.jsonl` | The host allows a `Write` for the session. The next `Write` and an `rm` are not asked. The resumed process asks for a `Write` again. Recorded on 2026-12-24 from version 2.1.358. |
 
+### Without an account
+
+| File | What happens |
+|---|---|
+| `usage-limit.jsonl` | The service refuses the prompt because the subscription's five-hour limit is reached. |
+| `api-error.jsonl` | The service calls the request invalid. |
+| `signed-out.jsonl` | The CLI has no sign-in. |
+
 ## How the CLI was started
 
 ```sh
@@ -56,6 +66,8 @@ claude --print --model haiku --safe-mode --strict-mcp-config \
 ```
 
 `models` adds `--no-session-persistence`. Scenarios in which the host answers a request, and the two that name a permission mode, add `--permission-prompt-tool stdio`. That flag changes what the session offers. With it, `init` lists 30 tools instead of 25. The extra ones are `AskUserQuestion`, `EnterPlanMode`, `ExitPlanMode`, `SendToProject` and `SendToProjectContext`.
+
+The scenarios without an account add `--permission-prompt-tool stdio --permission-mode manual`. They run with an empty settings folder and `TZ=UTC`.
 
 `--safe-mode` and `--strict-mcp-config` turn off the user's plugins, skills, hooks, and MCP servers. A normal session in a real project will have more tools and may emit messages these files do not contain.
 
@@ -163,6 +175,16 @@ The host writes `{"type": "control_request", "request_id": "<any>", "request": {
 
 - A turn that the process survives ends with exactly one `result`. It carries `subtype`, `is_error`, `terminal_reason`, `stop_reason`, `num_turns`, `result_index`, `total_cost_usd`, `usage` and `duration_ms`. A success also has the final text in `result`, equal to the last text block.
 
+### When the service refuses
+
+- The turn ends with a `result` of `subtype: "success"`, `is_error: true` and `terminal_reason: "api_error"`. It has no `errors`. The reason is in `result`, in words for the user.
+- The same words come first as an `assistant` line with `is_api_error_message: true`. No `stream_event` precedes it. It is not a reply.
+- `api_error_status` holds the HTTP status and `api_error_type` the kind of error. `api_error` was `usage_limit_reached` for the limit and `no_credential` without a sign-in, where no request was made and the status is null.
+- A `rate_limit_event` precedes the refusal at a limit. `resetsAt` is in seconds since 1970. The words of the `result` name the same time in the time zone of the machine.
+- Without a sign-in the words are "Not logged in · Please run /login". That command exists only in the CLI's own terminal view.
+- The process stays alive and exits with 1 after stdin closes.
+- `system` `ui_invalidate` starts each of these files. It carries nothing about the session.
+
 ## What this means for globe's model
 
 Four things are separate and need separate state:
@@ -176,7 +198,7 @@ Four things are separate and need separate state:
 
 - Subagents, where `parent_tool_use_id` is set, and tools that run in parallel.
 - MCP tools, images, file attachments, hooks, and context compaction.
-- Failures after startup: an API error, a retry, a rate limit that blocks, a crash.
+- What the real service sends with an error or at a limit, a warning before a limit, and a crash.
 - A request to the host that is never answered and never interrupted.
 - Several requests open at once, plan approval, and a late answer to a withdrawn request.
 - Changing the model in the middle of a session, or a mode other than `acceptEdits`.
@@ -200,7 +222,8 @@ These files are committed, so the recorder removes what is personal before writi
 - Every timestamp is moved so the scenario starts at 2026-01-01T00:00:00Z. Gaps between timestamps are kept.
 - In `init`, the lists `plugins`, `skills`, `slash_commands` and `terminal_slash_commands` are emptied, and `messaging_socket_path` is replaced.
 - In the answers in `models.jsonl`, only `models`, `applied.model` and `applied.effort` are kept. The originals also hold the account and its settings.
-- In `rate_limit_event`, `rate_limit_info` keeps only `status` and `rateLimitType`.
+- In `rate_limit_event`, `rate_limit_info` keeps only `status` and `rateLimitType`. Without an account it is kept whole, because its figures are made up.
+- The ids of background tasks and their runs are renumbered too, and their times in milliseconds are moved. The user's number in the path of a task's output is 0.
 - A thinking block's `signature` holds the model's thinking in encrypted form. It is replaced with the word `scrubbed`.
 - In `result`, `credential_expires_at` is replaced with a fixed date.
 

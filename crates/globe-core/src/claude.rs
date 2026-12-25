@@ -126,7 +126,9 @@ impl Decoder {
                 model,
                 cwd,
             }],
-            Wire::System(System::Status | System::ThinkingTokens) => Vec::new(),
+            Wire::System(System::Status | System::ThinkingTokens | System::UiInvalidate) => {
+                Vec::new()
+            }
             Wire::StreamEvent {
                 api_message_id,
                 event,
@@ -134,7 +136,14 @@ impl Decoder {
                 .stream_event(api_message_id, event)
                 .into_iter()
                 .collect(),
-            Wire::Assistant { message, aborted } => message
+            // The result repeats it as the reason that the turn failed.
+            Wire::Assistant {
+                is_api_error_message: true,
+                ..
+            } => Vec::new(),
+            Wire::Assistant {
+                message, aborted, ..
+            } => message
                 .content
                 .into_iter()
                 .map(|content| Event::BlockCompleted {
@@ -692,6 +701,9 @@ enum Wire {
         message: AssistantMessage,
         #[serde(default)]
         aborted: bool,
+        /// Claude Code wrote this in place of the model.
+        #[serde(default)]
+        is_api_error_message: bool,
     },
     User {
         message: UserMessage,
@@ -718,6 +730,7 @@ enum System {
     },
     Status,
     ThinkingTokens,
+    UiInvalidate,
 }
 
 #[derive(Debug, Deserialize)]
@@ -902,18 +915,42 @@ struct TurnResult {
     is_error: bool,
     terminal_reason: Option<String>,
     errors: Option<Vec<String>>,
+    /// The reply, or why there is none.
+    result: Option<String>,
+    api_error: Option<String>,
+    api_error_type: Option<String>,
     startup_failure_reason: Option<String>,
 }
+
+/// Where Globe signs in. The CLI's own words name a command that it only has
+/// in a terminal.
+const SIGN_IN: &str = "Settings → AI subscriptions";
 
 impl TurnResult {
     fn outcome(self) -> Outcome {
         match self.terminal_reason.as_deref() {
             Some("aborted_streaming" | "aborted_tools") => Outcome::Interrupted,
             _ if self.is_error => Outcome::Failed {
-                errors: self.errors.unwrap_or_default(),
+                errors: self.reasons(),
             },
             _ => Outcome::Completed,
         }
+    }
+
+    fn reasons(self) -> Vec<String> {
+        if self.api_error.as_deref() == Some("no_credential") {
+            return vec![format!(
+                "Claude Code is signed out. Sign in under {SIGN_IN}, then send your message again."
+            )];
+        }
+        let mut reasons = self.errors.unwrap_or_default();
+        if reasons.is_empty() {
+            reasons.extend(self.result.filter(|text| !text.trim().is_empty()));
+        }
+        if self.api_error_type.as_deref() == Some("authentication_error") {
+            reasons.push(format!("Check your sign-in under {SIGN_IN}."));
+        }
+        reasons
     }
 }
 

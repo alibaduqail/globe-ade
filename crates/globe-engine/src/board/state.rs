@@ -4,7 +4,7 @@
 use super::{Seat, mention, words};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt,
     sync::Arc,
 };
@@ -198,6 +198,30 @@ pub enum Fact {
     },
 }
 
+impl Fact {
+    /// The words of somebody who wrote in a task.
+    pub fn says(&self) -> Option<&str> {
+        match self {
+            Self::Posted { text, .. } | Self::Asked { text, .. } => Some(text),
+            Self::Moved { text, .. } if !text.trim().is_empty() => Some(text),
+            _ => None,
+        }
+    }
+
+    /// What Globe says about an agent whose turn went wrong.
+    pub fn note(&self, agent: &str) -> Option<String> {
+        words::note(self, agent)
+    }
+
+    /// Whether the entry is one that Globe asks "go on?" about.
+    pub fn asks_to_go_on(&self) -> bool {
+        matches!(
+            self,
+            Self::Paused { .. } | Self::Ended { .. } | Self::Refused { .. }
+        )
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     pub seq: u64,
@@ -213,6 +237,8 @@ pub struct Entry {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Post {
     pub at_ms: u64,
+    /// The entry's id, if the user wrote it.
+    pub(super) id: Option<String>,
     pub by: By,
     /// What the agent that wrote it ran as. The user can change the seat later.
     pub seat: Option<Arc<Seat>>,
@@ -303,6 +329,44 @@ impl State {
     /// What the agent runs as. One that never had a turn has nothing yet.
     pub fn seat(&self, who: Agent) -> Option<&Seat> {
         self.seats.get(&who).map(|seat| &**seat)
+    }
+
+    /// The posts that mention the user and that they didn't answer. Whoever writes
+    /// in a place has read what is there.
+    pub fn mentions(&self) -> impl Iterator<Item = (u64, &Post)> {
+        let mut answered: HashMap<Option<TaskId>, u64> = HashMap::new();
+        for (seq, post) in &self.posts {
+            if post.by == By::User {
+                answered.insert(post.task, *seq);
+            }
+        }
+        self.posts.iter().filter_map(move |(seq, post)| {
+            let mentions = matches!(
+                post.fact,
+                Fact::Posted {
+                    needs_user: true,
+                    ..
+                } | Fact::Moved {
+                    needs_user: true,
+                    ..
+                }
+            );
+            let waits = answered.get(&post.task).is_none_or(|last| seq > last);
+            (mentions && waits && !post.removed).then_some((*seq, post))
+        })
+    }
+
+    /// How many posts each task has, without its prompt.
+    pub fn replies(&self) -> HashMap<TaskId, usize> {
+        let mut count = HashMap::new();
+        for post in self.posts.values() {
+            if let Some(id) = post.task
+                && post.fact.says().is_some()
+            {
+                *count.entry(id).or_default() += 1;
+            }
+        }
+        count
     }
 
     /// What an agent goes by on the screen. A seat can have two tasks at once,
@@ -759,6 +823,7 @@ impl State {
         };
         let post = Post {
             at_ms: entry.at_ms,
+            id: (entry.by == By::User).then(|| entry.id.clone()),
             by: entry.by,
             seat: agent.and_then(|agent| self.seats.get(&agent).cloned()),
             task,

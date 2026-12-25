@@ -11,6 +11,7 @@ import { isName } from '../../mobile/src/connect/list.ts';
 import type { Session } from './account.ts';
 import type { Env } from './env.ts';
 import { escape, page } from './pages.ts';
+import { signToken } from './token.ts';
 
 /** A sign-in that succeeded, until the ticket ends. One for each `c`. */
 export class SignIn extends DurableObject<Env> {
@@ -80,23 +81,15 @@ const github = (env: Env) => env.GITHUB_URL ?? 'https://github.com';
 const apple = (env: Env) => env.APPLE_URL ?? 'https://appleid.apple.com';
 
 /** The secret that Apple wants: a token that this relay signs for itself. */
-async function appleSecret(env: Env): Promise<string> {
-  const base64 = env.APPLE_PRIVATE_KEY!.replace(/-----[A-Z ]+-----|\s/g, '');
-  const bytes = Uint8Array.from(atob(base64), (letter) => letter.charCodeAt(0));
-  const curve = { name: 'ECDSA', namedCurve: 'P-256' };
-  const key = await crypto.subtle.importKey('pkcs8', bytes, curve, false, ['sign']);
+function appleSecret(env: Env): Promise<string> {
   const now = Math.floor(Date.now() / 1000);
-  const part = (value: object) => encode(utf8ToBytes(JSON.stringify(value)));
-  const signed = `${part({ alg: 'ES256', kid: env.APPLE_KEY_ID })}.${part({
+  return signToken(env.APPLE_PRIVATE_KEY!, env.APPLE_KEY_ID!, {
     iss: env.APPLE_TEAM_ID,
     iat: now,
     exp: now + 300,
     aud: apple(env),
     sub: env.APPLE_CLIENT_ID,
-  })}`;
-  const algorithm = { name: 'ECDSA', hash: 'SHA-256' };
-  const signature = await crypto.subtle.sign(algorithm, key, utf8ToBytes(signed));
-  return `${signed}.${encode(new Uint8Array(signature))}`;
+  });
 }
 
 /**

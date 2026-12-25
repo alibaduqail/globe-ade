@@ -38,6 +38,9 @@ export type Person = {
   claims?: Json;
 };
 
+/** An alert as Apple got it. */
+export type Pushed = { token: string; headers: Json; body: Json };
+
 type Grant = { person: Person; redirect: string; challenge: string | null; nonce: string | null };
 
 async function fakeProviders() {
@@ -45,25 +48,35 @@ async function fakeProviders() {
   const grants = new Map<string, Grant>();
   let url = '';
 
-  const appleSecretIsGood = (secret: string) => {
-    const [head = '', body = '', signature = ''] = secret.split('.');
+  /** The claims of a token that this relay signed, or nothing. */
+  const signed = (token: string, keyId: string): Json | null => {
+    const [head = '', body = '', signature = ''] = token.split('.');
     const read = (part: string) => JSON.parse(Buffer.from(part, 'base64url').toString());
-    const claims = read(body);
-    return (
+    const good =
       read(head).alg === 'ES256' &&
-      read(head).kid === 'apple-key' &&
-      claims.iss === 'apple-team' &&
-      claims.sub === 'apple-client' &&
-      claims.aud === url &&
-      claims.exp > Date.now() / 1000 &&
+      read(head).kid === keyId &&
       verify(
         'sha256',
         Buffer.from(`${head}.${body}`),
         { key: publicKey, dsaEncoding: 'ieee-p1363' },
         Buffer.from(signature, 'base64url'),
-      )
+      );
+    return good ? read(body) : null;
+  };
+
+  const appleSecretIsGood = (secret: string) => {
+    const claims = signed(secret, 'apple-key');
+    return (
+      claims?.iss === 'apple-team' &&
+      claims.sub === 'apple-client' &&
+      claims.aud === url &&
+      claims.exp > Date.now() / 1000
     );
   };
+
+  /** What a phone's address answers in place of yes. */
+  const answers = new Map<string, { status: number; reason: string }>();
+  const pushed: Pushed[] = [];
 
   const server = createServer(async (request, response) => {
     let body = '';
@@ -73,6 +86,17 @@ async function fakeProviders() {
       response.writeHead(status, { 'content-type': 'application/json' });
       response.end(JSON.stringify(value));
     };
+    const token = /^\/3\/device\/(\w+)$/.exec(request.url ?? '')?.[1];
+    if (token) {
+      const { headers } = request;
+      const claims = signed(headers.authorization?.replace('bearer ', '') ?? '..', 'push-key');
+      const fresh = claims?.iss === 'push-team' && Date.now() / 1000 - claims.iat < 3600;
+      if (request.method !== 'POST' || !fresh) return reply(403, { reason: 'InvalidProviderToken' });
+      const answer = answers.get(token);
+      if (answer) return reply(answer.status, { reason: answer.reason });
+      pushed.push({ token, headers, body: JSON.parse(body) });
+      return reply(200, {});
+    }
     const grant = grants.get(sent.get('code') ?? '');
     if (request.url === '/login/oauth/access_token') {
       const proven = createHash('sha256').update(sent.get('code_verifier') ?? '').digest();
@@ -116,6 +140,8 @@ async function fakeProviders() {
   return {
     url,
     appleKey: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+    answers,
+    pushed,
     /** The person says yes on the provider's page. The way back to the relay. */
     approve(location: string, person: Person): string {
       const asked = new URL(location).searchParams;
@@ -136,6 +162,15 @@ async function fakeProviders() {
 // The relay.
 
 let address = 0;
+/** The settings of a relay that may ask Apple to pass alerts on. */
+export const pushVars = (providers: { url: string; appleKey: string }) => ({
+  APNS_KEY: providers.appleKey,
+  APNS_KEY_ID: 'push-key',
+  APNS_TEAM_ID: 'push-team',
+  APNS_TOPIC: 'com.example.globe',
+  APNS_URL: providers.url,
+});
+
 /** An address of its own, so that one test's limits are not another's. */
 export const someAddress = () => `10.${(address >> 16) & 255}.${(address >> 8) & 255}.${address++ & 255}`;
 
@@ -156,6 +191,7 @@ export async function startRelay(vars: Record<string, string> = {}) {
           GITHUB_URL: providers.url,
           GITHUB_API_URL: providers.url,
           APPLE_URL: providers.url,
+          ...pushVars(providers),
           ...vars,
         },
       },
@@ -379,6 +415,7 @@ export class Device {
     const socket = await accepted(this.get(`/v1/device?serves=${serves ? 1 : 0}`));
     const first = await socket.next('list');
     this.take(first.entries);
+    if (this.listed.kind !== 'phone') await socket.next('alerts');
     return socket;
   }
 

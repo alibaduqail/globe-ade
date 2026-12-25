@@ -9,6 +9,7 @@ mod arrival;
 mod opened;
 mod serve;
 
+use crate::alerts::Alerts;
 use futures_lite::FutureExt;
 use globe_connect::{
     Members,
@@ -16,7 +17,7 @@ use globe_connect::{
     relay::Relay,
 };
 use globe_engine::engine::Engine;
-use globe_remote::{Channels, Connections, one_line};
+use globe_remote::{Channels, Connections, boards::Service, one_line};
 use opened::Opened;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -193,6 +194,10 @@ pub struct Setup {
     pub relay: Option<Arc<Relay>>,
     /// The same as phone access has.
     pub connections: Connections,
+    /// Whoever has the message boards.
+    pub boards: Option<Service>,
+    /// What waits for the phones. Without one, there are no alerts.
+    pub alerts: Option<Arc<Alerts>>,
 }
 
 enum Job {
@@ -401,6 +406,7 @@ impl Worker {
             &self.setup.folder.join("phone"),
             self.setup.name.clone(),
             self.setup.connections.clone(),
+            self.setup.boards.clone(),
             relay.clone(),
             members.clone(),
         );
@@ -549,7 +555,21 @@ impl Worker {
     /// The caller may go on with `work` after that.
     async fn or<T>(&mut self, work: impl Future<Output = T>) -> Woken<T> {
         self.tell();
-        let came = self.kept.get().map(|joined| joined.channels.changes());
+        let joined = self.kept.get();
+        let alerts = self.setup.alerts.clone();
+        if let Some(alerts) = &alerts
+            && !joined.as_ref().is_some_and(|one| one.members.on())
+        {
+            // No phone is told anything from here.
+            alerts.keep(|_, _| false);
+        }
+        let alerted = async {
+            match &alerts {
+                Some(alerts) => alerts.changed().await,
+                None => std::future::pending().await,
+            }
+        };
+        let came = joined.map(|joined| joined.channels.changes());
         let channels = async {
             match came {
                 Some(came) => came.recv().await,
@@ -564,7 +584,10 @@ impl Worker {
             }
         };
         let changed = async {
-            let _ = self.changes.recv().or(channels).await;
+            let listed = async {
+                let _ = self.changes.recv().or(channels).await;
+            };
+            listed.or(alerted).await;
             Woken::Changed
         };
         // The person comes first, however much the relay sends.

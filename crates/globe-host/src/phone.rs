@@ -7,7 +7,7 @@
 
 use globe_engine::{engine::Engine, saved_file};
 pub use globe_remote::Problem;
-use globe_remote::{Connections, Listener, Options, Tailscale};
+use globe_remote::{Connections, Listener, Options, Tailscale, boards::Service};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -105,6 +105,8 @@ pub struct Setup {
     pub again: Duration,
     /// Shared with Globe Connect, so that one limit holds for both.
     pub connections: Connections,
+    /// Whoever has the message boards.
+    pub boards: Option<Service>,
 }
 
 impl Setup {
@@ -116,6 +118,7 @@ impl Setup {
             port: PORT,
             again: AGAIN,
             connections: Connections::default(),
+            boards: None,
         }
     }
 }
@@ -442,6 +445,7 @@ impl Worker {
                 name: computer_name(),
                 port,
                 connections: self.setup.connections.clone(),
+                boards: self.setup.boards.clone(),
             };
             Listener::start(self.engine.clone(), options)
         };

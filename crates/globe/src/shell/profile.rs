@@ -127,7 +127,7 @@ impl Shell {
             let (saved, team) = (project.profile.team.clone(), project.team());
             let (board, user) = (
                 self.spaces[self.active].board.clone(),
-                self.username.clone(),
+                self.username.text().to_owned(),
             );
             cx.new(|cx| TeamEditor::new(board, saved, team, user, window, cx))
         });

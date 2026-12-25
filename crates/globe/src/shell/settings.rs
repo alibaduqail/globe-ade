@@ -197,10 +197,13 @@ impl Shell {
             self.connect.update(cx, |connect, cx| connect.close(cx));
         }
         self.panel = Some(panel);
-        self.name_field = (panel == Panel::Username).then(|| self.name_field(window, cx));
+        self.name_field = None;
+        self.ready_name_field(window, cx);
         self.page_scroll = ScrollHandle::new();
         self.focus_page(window, cx);
-        if let Some(field) = &self.name_field {
+        if panel == Panel::Username
+            && let Some(field) = &self.name_field
+        {
             field.focus_handle(cx).focus(window, cx);
         }
         if panel == Panel::Phone {
@@ -390,7 +393,9 @@ impl Shell {
                 div().w_full().child(self.subscriptions.clone())
             }
             Panel::Phone if self.connect.read(cx).is_set_up() => {
-                div().w_full().child(self.connect.clone())
+                let page = div().w_full().flex().flex_col().gap(px(18.));
+                page.children(self.name_question(cx))
+                    .child(self.connect.clone())
             }
             Panel::Phone => div().w_full().child(self.phone.clone()),
             Panel::Username => self.username_view(cx),

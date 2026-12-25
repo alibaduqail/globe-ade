@@ -8,14 +8,12 @@ use serde::{Deserialize, Serialize};
 /// What a window says.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Say {
-    /// Who works in this space, and the name that agents write after `@` to
-    /// reach the user. A window says it for each space once it is linked, and
-    /// again after a change. The answer is [`Told::Board`].
-    Team {
-        space: String,
-        team: Team,
-        user: String,
-    },
+    /// Who works in this space. A window says it for each space once it is
+    /// linked, and again after a change. The answer is [`Told::Board`].
+    Team { space: String, team: Team },
+    /// What the agents of every space call the user. Without one, it only asks.
+    /// The answer is [`Told::Name`].
+    Name(Option<String>),
     /// Something the user did. The same `id` again does nothing.
     Did {
         space: String,
@@ -45,6 +43,13 @@ pub enum Told {
     Entry { space: String, entry: Entry },
     /// The project memory as it is now.
     Memory { space: String, text: String },
+    /// What agents write after `@` to reach the user. No name yet if nobody was
+    /// asked, and an empty one if the user wants none.
+    Name {
+        name: Option<String>,
+        /// Why the name that this window sent was not taken.
+        problem: Option<String>,
+    },
     /// What the window asked for was not done. `why` is for the user, and `id`
     /// names a [`Say::Did`].
     Refused {

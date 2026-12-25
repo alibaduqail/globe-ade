@@ -205,6 +205,20 @@ impl Board {
         Ok(steps)
     }
 
+    /// Whether the user's devices still have to hear of this entry. A question
+    /// or a mention that the user answered needs no alert any more.
+    pub fn needs_alert(&self, entry: u64) -> bool {
+        let state = &self.state;
+        match state.alerts.get(&entry) {
+            None => false,
+            Some(false) => true,
+            Some(true) => {
+                state.questions.contains_key(&entry)
+                    || state.mentions().any(|(seq, _)| seq == entry)
+            }
+        }
+    }
+
     /// Whether this change id is a step of a board's, and not a user's prompt.
     pub fn is_step(change: &str) -> bool {
         change.starts_with("board-")

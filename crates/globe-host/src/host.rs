@@ -184,7 +184,10 @@ fn serve(options: Options) -> io::Result<()> {
         )
     });
 
-    let setup = Setup::new(data.clone());
+    let setup = Setup {
+        boards: Some(boards.service()),
+        ..Setup::new(data.clone())
+    };
     #[cfg(feature = "test-support")]
     let setup = Setup {
         program: Some(options.tailscale),
@@ -205,6 +208,8 @@ fn serve(options: Options) -> io::Result<()> {
         name: computer_name(),
         relay: Relay::of_this_build().map(Arc::new),
         connections,
+        boards: Some(boards.service()),
+        alerts: Some(boards.alerts.clone()),
     };
     let tells = server.clone();
     let connect = Connect::start(engine.clone(), setup, move |status| {

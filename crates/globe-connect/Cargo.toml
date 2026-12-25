@@ -26,6 +26,8 @@ futures-lite = "2"
 futures-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 futures-sink = "0.3"
 getrandom = { version = "0.3", features = ["std"] }
+# Seals an alert for a phone that is asleep. iOS opens it with CryptoKit alone.
+hpke = { version = "0.15", default-features = false, features = ["alloc", "chacha", "getrandom", "x25519"] }
 # The relay's answer to a request, before the socket's frames.
 httparse = "1"
 # The certificates that this system trusts.

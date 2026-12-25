@@ -10,8 +10,10 @@ The relay finds your computers. It can't open them. The right to use a computer 
 
 | Someone who takes over the relay, or your account | |
 | --- | --- |
-| Can | See the names of your devices, their public keys, IP addresses, times and sizes. Cut connections. Hold back news. Ask for an approval, which you would have to give. Delete the account at the relay |
-| Can't | Read chats or code. Send a prompt. Approve a command. Add a device |
+| Can | See the names of your devices, their public keys, IP addresses, times and sizes. See that an alert went out, when, how large it is, to which phone, and whether it needs you. Cut connections. Hold back news and alerts, repeat an alert, or make a phone show one of Globe's two fixed sentences. Ask for an approval, which you would have to give. Delete the account at the relay |
+| Can't | Read chats, code or alerts. Put words of its own on a phone's screen. Send a prompt. Approve a command. Add a device |
+
+Apple passes the alerts on to an iPhone. It sees that one went out, when, how large it is, and whether it needs you, but not what it says. See [Alerts](#alerts).
 
 Not covered: a stolen phone that is unlocked, an approval that you give to a stranger by mistake, malware on a computer, a false update of Globe itself, and a rented server, which its hosting company can reach.
 
@@ -37,6 +39,8 @@ A device makes two key pairs when it starts to join. It makes new ones each time
 
 - An **Ed25519** pair signs. Its public key, as text, is the device's `id`.
 - An **X25519** pair opens channels. Its public key is the device's `channel`.
+
+A phone that wants [alerts](#alerts) makes one more X25519 pair for them alone.
 
 A computer keeps them in the folder `connect` in Globe's data folder, readable by its user only. A phone keeps them in protected storage, out of backups. Nothing sends or logs a private key.
 
@@ -223,9 +227,11 @@ JSON text. The device sends the text `ping` every 30 seconds and gets `pong`. A 
 | Relay | `{"type":"join_ended","join":7}` | It was approved or refused, or the device left |
 | Relay | `{"type":"stream","stream":"…","from":"id"}` | Somebody opens this device |
 | Relay | `{"type":"done","id":1}` or `{"type":"error","id":1,"code":"…","message":"…"}` | Reply to the message with that `id` |
+| Relay | `{"type":"alerts","phones":[…]}` | To computers and servers. See [Alerts](#alerts) |
 | Relay | `{"type":"gone"}` | The account was deleted or started again. The relay closes after it |
 | Device | `{"type":"append","id":1,"entry":{…}}` | Add an entry. `conflict` if somebody else was first: take the new entries, check again and sign anew. See [Keeping it true](#keeping-it-true) |
 | Device | `answer`, `refuse` | See [Joining](#joining) |
+| Device | `alerts`, `alert` | See [Alerts](#alerts) |
 | Device | `{"type":"delete_account","id":1}` | Deletes everything that the relay has. Not from a server |
 
 A joining device gets `hello`, `answer`, `refused`, `entries` (the whole list, once it is on it), `done` and `error`. It may send `join`, `reveal`, `append` (only the first entry of an empty list) and `start_again`.
@@ -250,6 +256,8 @@ When an entry removes a device, the relay closes all its connections. The comput
 | Requests to join, for each account and hour | 20 |
 | Streams to one device | 8 |
 | Taken in, for each account and day | 2 GiB and 1,000,000 messages, of streams and of devices |
+| Alerts, for each account | 200 an hour and 500 a day. One for each phone that gets it |
+| One sealed alert | 3600 characters |
 | Sign-in pages, for each IPv4 address or IPv6 /64 | 30 a minute, and 120 for each IPv6 /48 |
 | Connections, for each IPv4 address or IPv6 /64 | 120 a minute, and 480 for each IPv6 /48 |
 
@@ -257,7 +265,7 @@ Past the day's limit no stream opens, and a message closes its connection. Remov
 
 ### What it keeps
 
-The device list: names, public keys and times. A count of what the day has used, and the times of the last hour's requests to join. For 15 minutes after a sign-in, the account and the GitHub user name. No email address, no content, no log of IP addresses. Deleting the account deletes the list. The two counts go at midnight UTC.
+The device list: names, public keys and times. For each phone that wants alerts, the address that Apple gave it, its level and its key for alerts, until it switches them off or is removed. A count of what the day has used, one of the alerts, and the times of the last hour's requests to join. For 15 minutes after a sign-in, the account and the GitHub user name. No email address, no content, no log of IP addresses. Deleting the account deletes the list. The counts go at midnight UTC.
 
 ## The channel
 
@@ -294,6 +302,90 @@ If the entries at the lower of the two `n` differ, the side that sees it closes,
 Then the [remote protocol](remote-protocol.md) starts with the computer's `hello`. The channel has already proved who the opener is, so there is no `pair` or `sign_in`, and both are refused with `invalid_message`, as is `unpair`. Pings, limits and retries are those of the remote protocol.
 
 A computer ends every channel of a device as soon as its list says that the device is gone. What a device asked before that is finished. Nothing starts after it.
+
+## Alerts
+
+An agent on a [message board](remote-protocol.md#the-message-board) can need the user while their phone is asleep. The computer then sends an alert through the relay and Apple. Neither can read it.
+
+### The phone asks for them
+
+The phone makes an X25519 pair for alerts and never uses its `channel` key for them: the part of the app that opens alerts runs while the phone is locked. It tells the relay over `/v1/device`, and again on a connection after something changed:
+
+```json
+{"type":"alerts","id":1,"level":"needed","token":"<hex>","sandbox":false,"key":"…","sig":"…"}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `level` | `all`, or `needed` for only those where an agent needs the user |
+| `token` | The address that Apple gave this phone, in hex |
+| `sandbox` | `true` for an app that was built for development, which Apple serves from another host |
+| `key` | The public key for alerts |
+| `sig` | The phone's Ed25519 key over `"globe-connect alerts v1\n" ‖ hash of the first entry ‖ "\n" ‖ key`, all as text |
+
+To switch them off it sends `{"type":"alerts","id":1,"level":"off"}` and nothing else, and the relay deletes what it had. The reply is `done`, or an error: `not_offered` if this relay can't reach Apple, or `invalid`. Only a phone may send this.
+
+The relay keeps it beside the device and drops it with the device. After `list` and on each change, it tells the computers and servers which phones want alerts, without the token:
+
+```json
+{"type":"alerts","phones":[{"id":"…","key":"…","sig":"…","level":"needed"}]}
+```
+
+### The computer sends one
+
+A computer seals only for a phone that is on its own checked list and whose `sig` is right. So the relay can't have an alert sealed for a key of its own. It leaves out the phones whose `level` doesn't want this alert.
+
+```json
+{"type":"alert","id":2,"needed":true,"to":[{"id":"…","sealed":"…"}]}
+```
+
+`sealed` is HPKE (RFC 9180) in base mode with X25519, HKDF-SHA256 and ChaCha20-Poly1305. `info` is `globe alert v1`, and there is no additional data. It is the base64url text of the encapsulated key, which is 32 bytes, ‖ the ciphertext. Inside is JSON:
+
+```json
+{"body":"{\"by\":\"…\",…}","sig":"…"}
+```
+
+`sig` is the computer's Ed25519 key over `"globe alert v1\n" ‖ body`. `body` is JSON text:
+
+| Field | Meaning |
+| --- | --- |
+| `by`, `to` | The `id` of the computer and of the phone |
+| `at` | Milliseconds since 1970 by the computer's clock |
+| `space` | The space of the board |
+| `entry` | The post that it is about. Absent if a thread waits for a permission or an answer |
+| `task` | The task that the post is in. Absent for `#main-chat` |
+| `thread` | The thread that waits, in place of `entry` |
+| `title`, `text` | What to show, at most 120 and 300 bytes. Plain text from an agent |
+
+The reply is `done` once Apple has taken the alert for every phone that still wants it, also if none does. `limit` means that the account has sent too many, `not_offered` that this relay can't reach Apple, and `failed` that Apple didn't take it. The computer tries again after `failed` or a lost connection, waiting longer each time. So an alert can come twice. A phone shows the second one in place of the first, by `by`, `space` and `entry` or `thread`.
+
+An alert that needs the user waits for a connection for as long as its question or mention is open. An update that is older than 10 minutes is dropped. The board notes an alert once the relay took it, and hands it out again after a restart if it didn't.
+
+### Apple
+
+The relay asks Apple with `POST /3/device/<token>`. `apns-push-type` is `alert`, `apns-priority` is `10` and `apns-expiration` is a day ahead:
+
+```json
+{"aps":{"alert":{"title":"Globe","body":"An agent needs you"},"sound":"default","mutable-content":1},"s":"<sealed>"}
+```
+
+An update that needs nobody says `An agent has an update` and has no sound. The relay checks each phone's `level` too. It forgets a token that Apple calls dead.
+
+### The phone shows it
+
+The app opens `s` before iOS shows the alert, and shows `title` and `text` in place of the fixed sentence. It does so only if all of this is true:
+
+- The seal opens with its key for alerts.
+- `by` is a computer or a server on the phone's own checked list, and `sig` is right.
+- `to` is the phone's own `id`.
+
+If not, it shows one of the two fixed sentences, `An agent needs you` or `An agent has an update`, and never other words from `aps.alert`. So the relay can't put words of its own on the screen.
+
+`fixtures/globe-connect/alerts.json` has one sealed alert with made-up keys, to open in a test.
+
+### The username
+
+Agents reach the user with `@` and a name. The computer keeps it with its boards, and there is one for the whole computer. The computer's page and the phone app ask "What should agents call you?" once the person is signed in, and offer the GitHub name if it is allowed. The person can skip it. The answer goes to the computer with [`set_username`](remote-protocol.md#the-message-board) through the channel, and never to the relay.
 
 ## Removing a device
 

@@ -12,10 +12,13 @@
 mod conductor;
 mod log;
 mod mention;
+#[cfg(feature = "test-support")]
+mod scene;
 mod state;
 #[cfg(test)]
 mod tests;
 mod tools;
+mod view;
 mod wire;
 mod words;
 
@@ -23,6 +26,8 @@ use crate::{models::Model, saved_file};
 pub use conductor::{Seen, Step};
 use globe_core::runtime::Permissions;
 use log::Log;
+#[cfg(feature = "test-support")]
+pub use scene::Scene;
 use serde::{Deserialize, Serialize};
 pub use state::{
     Agent, By, End, Entry, Fact, Main, Post, Question, Refusal, State, Task, TaskId, TaskState,
@@ -124,6 +129,25 @@ impl Team {
     }
 }
 
+/// Whether agents could call the user this. An empty name goes without one. A
+/// seat can have the name already, which [`Team::check`] says.
+pub fn check_username(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Ok(());
+    }
+    // The rules for the name of a seat, which also keep "main" and "all" free.
+    let seat = Seat {
+        name: name.into(),
+        ..Seat::default()
+    };
+    let alone = Team {
+        seats: vec![seat],
+        ..Team::default()
+    };
+    let checked = alone.check("");
+    checked.map_err(|why| why.replace("Name a seat with", "Use"))
+}
+
 /// The board of one space. One host at a time may have it open.
 pub struct Board {
     space: String,
@@ -182,6 +206,13 @@ impl Board {
         self.team = team;
         self.user = user.into();
         self.git = git;
+        Ok(())
+    }
+
+    /// The same for only the name of the user.
+    pub fn set_user(&mut self, user: &str) -> Result<(), String> {
+        self.team.check(user)?;
+        self.user = user.into();
         Ok(())
     }
 

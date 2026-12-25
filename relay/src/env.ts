@@ -18,10 +18,16 @@ export type Env = {
   APPLE_TEAM_ID?: string;
   APPLE_KEY_ID?: string;
   APPLE_PRIVATE_KEY?: string;
+  /** The key for alerts to iPhones, its number, its team and the app's bundle id. */
+  APNS_KEY?: string;
+  APNS_KEY_ID?: string;
+  APNS_TEAM_ID?: string;
+  APNS_TOPIC?: string;
   /** Where the providers are, if not at their own addresses. */
   GITHUB_URL?: string;
   GITHUB_API_URL?: string;
   APPLE_URL?: string;
+  APNS_URL?: string;
   /** What one account may pass on in a day, if not the usual. */
   DAY_BYTES?: string;
   DAY_MESSAGES?: string;

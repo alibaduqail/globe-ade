@@ -99,6 +99,8 @@ impl There {
             name: name.into(),
             relay: Some(cloud.relay()),
             connections: Default::default(),
+            boards: None,
+            alerts: None,
         };
         let status = Arc::<Mutex<Status>>::default();
         let told = status.clone();

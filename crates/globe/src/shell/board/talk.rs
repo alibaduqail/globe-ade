@@ -38,7 +38,7 @@ impl Shell {
             self.engine.clone(),
             shared(project).id(),
             project.team(),
-            self.username.clone(),
+            self.username.text().to_owned(),
             project.seen,
         );
         let board = cx.new(|_| board);
@@ -52,6 +52,8 @@ impl Shell {
             | Told::Entry { space, .. }
             | Told::Memory { space, .. }
             | Told::Refused { space, .. } => space,
+            // It is about no space. See `hear_name`.
+            Told::Name { .. } => return,
         };
         let own = &self.spaces[..self.own_spaces()];
         let boards = own.iter().map(|space| &space.board);
@@ -61,13 +63,13 @@ impl Shell {
         }
     }
 
-    /// Tells the host of a change to a team, a space's model or the username.
+    /// Tells the boards of a change to a team, a space's model or the username.
     pub(in crate::shell) fn share_teams(&self, cx: &mut Context<Self>) {
         for space in &self.spaces[..self.own_spaces()] {
             let team = space.project.team();
-            space
-                .board
-                .update(cx, |board, cx| board.set_team(team, &self.username, cx));
+            space.board.update(cx, |board, cx| {
+                board.set_team(team, self.username.text(), cx)
+            });
         }
     }
 

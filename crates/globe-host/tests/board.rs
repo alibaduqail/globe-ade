@@ -9,7 +9,19 @@
     clippy::panic
 )]
 
+mod cloud;
+#[path = "../../globe-remote/tests/common/mod.rs"]
+mod common;
+
+use async_io::block_on;
+use cloud::{Cloud, person};
 use globe_connect::list::Kind;
+use globe_connect::{
+    Members,
+    alert::{Alert, Level, phone},
+    relay::Said as FromRelay,
+    testing::known,
+};
 use globe_core::runtime::Permissions;
 use globe_engine::{
     archive::Worker,
@@ -19,7 +31,10 @@ use globe_engine::{
     models::Model,
     thread::{Action, State as Shown},
 };
-use globe_host::{Asked, Said};
+use globe_host::{
+    Asked, Said,
+    connect::{Ask, Connect, Setup, State as Online, Status},
+};
 use serde_json::{Value, json};
 use std::{
     env, fs,
@@ -311,6 +326,8 @@ impl Turn {
 
 /// A temporary data folder with two projects in Git, and what runs over it.
 struct Fixture {
+    /// Where the host finds the relay.
+    relay: String,
     data: PathBuf,
     hosts: Vec<Child>,
     turns: mpsc::Receiver<Turn>,
@@ -386,6 +403,7 @@ exec '{program}' --exact agent_process "$0" --nocapture --test-threads=1
             }
         });
         Self {
+            relay: String::new(),
             data,
             hosts: Vec::new(),
             turns,
@@ -403,6 +421,7 @@ exec '{program}' --exact agent_process "$0" --nocapture --test-threads=1
             .args(["--exact", "host_process", "--test-threads=1"])
             .env(DATA, &self.data)
             .env(IDLE, idle_ms.to_string())
+            .env("GLOBE_RELAY", &self.relay)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -524,6 +543,9 @@ struct Window {
     state: State,
     memory: String,
     refused: Vec<String>,
+    /// The username as the host tells it, and why it took no other.
+    named: Option<(Option<String>, Option<String>)>,
+    connect: Status,
 }
 
 impl Window {
@@ -554,9 +576,26 @@ impl Window {
             state: State::default(),
             memory: String::new(),
             refused: Vec::new(),
+            named: None,
+            connect: Status::default(),
         };
+        if window.name(None).0.is_none() {
+            window.name(Some("sam"));
+        }
         window.team(team);
         window
+    }
+
+    /// Says a name, or asks for it, and returns the answer.
+    fn name(&mut self, name: Option<&str>) -> (Option<String>, Option<String>) {
+        self.hear();
+        self.named = None;
+        self.say(Say::Name(name.map(String::from)));
+        until("the name", || {
+            self.hear();
+            self.named.is_some()
+        });
+        self.named.take().unwrap()
     }
 
     fn say(&self, say: Say) {
@@ -568,7 +607,6 @@ impl Window {
         self.say(Say::Team {
             space: self.space.clone(),
             team: team.clone(),
-            user: "sam".into(),
         });
         self.board();
     }
@@ -605,8 +643,13 @@ impl Window {
         let mut whole = false;
         while let Ok(heard) = self.feed.try_recv() {
             let Feed::Host(value) = heard else { continue };
-            let Said::Board(told) = serde_json::from_value(value).unwrap() else {
-                continue;
+            let told = match serde_json::from_value(value).unwrap() {
+                Said::Board(told) => told,
+                Said::Connect(status) => {
+                    self.connect = status;
+                    continue;
+                }
+                Said::Phone(_) => continue,
             };
             match told {
                 Told::Board {
@@ -622,6 +665,7 @@ impl Window {
                 Told::Entry { space, entry } if space == self.space => self.state.apply(&entry),
                 Told::Memory { space, text } if space == self.space => self.memory = text,
                 Told::Refused { why, .. } => self.refused.push(why),
+                Told::Name { name, problem } => self.named = Some((name, problem)),
                 _ => {}
             }
         }
@@ -1222,6 +1266,39 @@ fn what_the_user_does_in_a_main_agents_chat_reaches_its_board() {
 }
 
 #[test]
+fn agents_reach_the_user_by_the_name_that_the_host_keeps() {
+    let mut fixture = Fixture::new();
+    fixture.host();
+    let mut window = Window::new(&fixture, &team(1));
+    let name = |name: &str| Some(name.to_owned());
+    for wrong in ["builder", "all", "two words"] {
+        let (kept, problem) = window.name(Some(wrong));
+        assert_eq!(kept, name("sam"));
+        assert!(problem.is_some(), "{wrong}");
+    }
+    window.post(None, "Go.");
+    let main = fixture.turn("main");
+    assert_eq!(window.name(Some("alex")), (name("alex"), None));
+    for text in ["@sam is nobody.", "@alex is here."] {
+        main.agent
+            .call("board_post", json!({"text": text}))
+            .unwrap();
+    }
+    window.until("the mention", |state| {
+        format!("{:?}", state.mentions().collect::<Vec<_>>()).contains("@alex is here.")
+    });
+    assert_eq!(window.state.mentions().count(), 1);
+
+    window.engine.leave(Left::End { now: true });
+    fixture.ended();
+    fixture.host();
+    let mut window = Window::new(&fixture, &team(1));
+    assert_eq!(window.name(None), (name("alex"), None));
+    // No name is an answer too.
+    assert_eq!(window.name(Some("")), (name(""), None));
+}
+
+#[test]
 fn a_new_model_for_the_main_agent_holds_from_its_next_prompt() {
     let mut fixture = Fixture::new();
     fixture.host();
@@ -1285,7 +1362,6 @@ fn a_removed_space_keeps_its_board_and_starts_nothing_until_it_is_back() {
     window.say(Say::Team {
         space: window.space.clone(),
         team: team(1),
-        user: "sam".into(),
     });
     until("another refusal", || {
         window.hear();
@@ -1309,8 +1385,7 @@ fn nothing_a_window_says_about_a_board_ends_the_host() {
     let mut bad = team(1);
     bad.seats.push(bad.seats[0].clone());
     for (space, team) in [(window.space.clone(), bad), ("../..".into(), team(1))] {
-        let user = "sam".into();
-        window.say(Say::Team { space, team, user });
+        window.say(Say::Team { space, team });
     }
     let task = TaskId(9);
     let facts = [
@@ -1373,4 +1448,300 @@ fn a_host_that_is_replaced_takes_no_step_and_the_next_one_does_it() {
     // The end of the last turn was noted, so nobody has to say "go on".
     assert!(!window.state.paused);
     fixture.turn("builder").end("Bye.");
+}
+
+/// A phone that joined, and has only its keys and its address at Apple.
+struct Pocket {
+    members: Members,
+    token: String,
+    _dir: tempfile::TempDir,
+}
+
+impl Window {
+    fn connect(&self, ask: Ask) {
+        let asked = serde_json::to_value(Asked::Connect(ask)).unwrap();
+        self.engine.ask_host(asked);
+    }
+
+    #[track_caller]
+    fn online<T>(&mut self, look: impl Fn(&Status) -> Option<T>) -> T {
+        let mut found = None;
+        until("status", || {
+            self.hear();
+            found = look(&self.connect);
+            found.is_some()
+        });
+        found.unwrap()
+    }
+
+    /// Signs the computer in, and lets a phone in.
+    fn with_phone(&mut self, cloud: &Cloud) -> Pocket {
+        fn link(status: &Status) -> Option<String> {
+            match &status.state {
+                Online::SigningIn { link } => Some(link.clone()),
+                _ => None,
+            }
+        }
+        let person = person();
+        self.connect(Ask::SignIn);
+        let page = self.online(link);
+        cloud.tell(&format!("sign-in {page} {person}"));
+        self.online(|status| (status.state == Online::On).then_some(()));
+
+        let dir = tempfile::tempdir().unwrap();
+        let setup = Setup {
+            folder: dir.path().into(),
+            kind: Kind::Phone,
+            name: "Test phone".into(),
+            relay: Some(cloud.relay()),
+            connections: Default::default(),
+            boards: None,
+            alerts: None,
+        };
+        let (tell, told) = mpsc::channel();
+        let phone = Connect::start(Engine::new(None), setup, move |status| {
+            let _ = tell.send(status.clone());
+        });
+        phone.ask(Ask::SignIn);
+        let next = |look: &dyn Fn(&Status) -> bool| loop {
+            let status = told.recv_timeout(LONG).unwrap();
+            if look(&status) {
+                return status;
+            }
+        };
+        let page = link(&next(&|status| link(status).is_some())).unwrap();
+        cloud.tell(&format!("sign-in {page} {person}"));
+        let join = self.online(|status| status.requests.first().map(|one| one.join));
+        self.connect(Ask::Open(join));
+        let compare = next(&|status| matches!(status.state, Online::Compare { .. }));
+        let Online::Compare { round, .. } = compare.state else {
+            unreachable!()
+        };
+        self.online(|status| status.requests.first()?.code.clone());
+        phone.ask(Ask::CodesMatch(round));
+        self.connect(Ask::Approve(join));
+        next(&|status| status.state == Online::On);
+        phone.shutdown();
+        Pocket {
+            members: Members::load(&dir.path().join("connect")).unwrap().unwrap(),
+            token: format!("{person:064x}"),
+            _dir: dir,
+        }
+    }
+
+    /// How many alerts the board noted as over.
+    fn alerted(&self, fixture: &Fixture) -> usize {
+        let boards = fs::read_dir(fixture.data.join("board/v1")).unwrap();
+        let logs =
+            boards.filter_map(|one| fs::read_to_string(one.unwrap().path().join("log.jsonl")).ok());
+        logs.map(|log| log.matches(r#""alerted""#).count()).sum()
+    }
+}
+
+impl Pocket {
+    fn id(&self) -> &str {
+        self.members.id()
+    }
+
+    /// Tells the relay that it wants the alerts where somebody needs the user.
+    /// The key is signed by `signer`.
+    fn wants(&self, cloud: &Cloud, signer: &globe_connect::Keys) {
+        let first = self.members.list().first().unwrap().to_owned();
+        let wanted = phone::wants(signer, &first, Level::Needed);
+        block_on(async {
+            let mut control = globe_connect::connect(&cloud.relay(), &self.members)
+                .await
+                .unwrap_or_else(|_| panic!("the relay refused the phone"));
+            control.send_as_phone(&json!({
+                "type": "alerts", "id": 1, "level": "needed", "token": self.token,
+                "sandbox": true, "key": wanted.key, "sig": wanted.sig,
+            }));
+            loop {
+                match control.next().await.unwrap() {
+                    FromRelay::Done { .. } => break,
+                    FromRelay::Error { code, .. } => panic!("{code}"),
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    /// The next alert that Apple got for this phone, opened with the phone's key.
+    fn opens(&self, cloud: &Cloud, computer: &str) -> Alert {
+        let pushed = cloud.tell(&format!("pushed {}", self.token));
+        assert!(!pushed.contains("@sam"));
+        let pushed: Value = serde_json::from_str(&pushed).expect("an alert");
+        assert_eq!(pushed["aps"]["alert"]["body"], "An agent needs you");
+        let sealed = pushed["s"].as_str().unwrap();
+        phone::open(sealed, computer, self.id())
+            .expect("sealed for this phone")
+            .0
+    }
+
+    fn waiting(&self, cloud: &Cloud) -> String {
+        cloud.tell(&format!("waiting {}", self.token))
+    }
+}
+
+#[test]
+#[ignore = "needs Node and the relay's packages"]
+fn a_mention_reaches_a_sleeping_phone_and_nobody_else() {
+    let cloud = Cloud::shared();
+    let mut fixture = Fixture::new();
+    fixture.relay = cloud.origin.clone();
+    fixture.host();
+    let mut window = Window::new(&fixture, &team(1));
+    let phone = window.with_phone(cloud);
+    let this = |status: &Status| Some(status.devices.iter().find(|one| one.this)?.id.clone());
+    let computer = window.online(this);
+    phone.wants(cloud, phone.members.keys());
+
+    window.post(None, "Go.");
+    let main = fixture.turn("main");
+    let mention = |agent: &Agent, text: &str| {
+        agent.call("board_post", json!({"text": text})).unwrap();
+    };
+    mention(&main.agent, "@sam Look at this.");
+    let alert = phone.opens(cloud, &computer);
+    assert_eq!((alert.space, alert.task), (window.space.clone(), None));
+    assert!(alert.title.ends_with("mentioned you"), "{}", alert.title);
+    assert_eq!(alert.text, "@sam Look at this.");
+    let entry = alert.entry.unwrap();
+    window.until("the post", |state| state.posts.contains_key(&entry));
+
+    // It wants no mere update, such as that a task started.
+    main.assign("builder", "One");
+    let builder = fixture.turn("builder");
+    until("the update to be over", || window.alerted(&fixture) == 2);
+    mention(&builder.agent, "@sam Is this right?");
+    let alert = phone.opens(cloud, &computer);
+    assert_eq!(alert.task, Some(window.task("One").0));
+    assert_eq!(phone.waiting(cloud), "0");
+
+    // A thread that waits for a permission is no post.
+    main.agent.order(&json!({"ask": true}));
+    let alert = phone.opens(cloud, &computer);
+    let thread = window.thread(Who::Main).id().to_owned();
+    assert_eq!((alert.entry, alert.thread), (None, Some(thread)));
+
+    // The relay could swap the key for one of its own, but can't sign it.
+    phone.wants(cloud, &known("stranger").keys);
+    mention(&builder.agent, "@sam Not for everybody.");
+    until("the alert to be over", || window.alerted(&fixture) == 4);
+    phone.wants(cloud, phone.members.keys());
+    mention(&builder.agent, "@sam Once more.");
+    assert_eq!(phone.opens(cloud, &computer).text, "@sam Once more.");
+
+    let (devices, entries) = (vec![phone.id().into()], usize::MAX);
+    window.connect(Ask::Remove { devices, entries });
+    window.online(|status| (status.devices.len() == 1).then_some(()));
+    mention(&builder.agent, "@sam Anybody there?");
+    until("the alert to be over", || window.alerted(&fixture) == 6);
+    assert_eq!(phone.waiting(cloud), "0");
+}
+
+#[test]
+#[ignore = "needs Node and the relay's packages"]
+fn an_alert_waits_for_the_relay_and_for_a_new_host() {
+    let cloud = Cloud::start();
+    let mut fixture = Fixture::new();
+    fixture.relay = cloud.origin.clone();
+    fixture.host();
+    let mut window = Window::new(&fixture, &team(1));
+    let phone = window.with_phone(&cloud);
+    let this = |status: &Status| Some(status.devices.iter().find(|one| one.this)?.id.clone());
+    let computer = window.online(this);
+    phone.wants(&cloud, phone.members.keys());
+
+    window.post(None, "Go.");
+    let main = fixture.turn("main");
+    cloud.tell("kill");
+    window.online(|status| (status.state != Online::On).then_some(()));
+    let post = |text: &str| {
+        main.agent
+            .call("board_post", json!({"text": text}))
+            .unwrap()
+    };
+    post("@sam Before.");
+    window.until("the mention", |state| state.mentions().count() == 1);
+    // Whoever answers needs no alert about it any more.
+    window.post(None, "I saw it.");
+    until("the alert to be over", || window.alerted(&fixture) == 1);
+    post("@sam After.");
+    window.until("the mention", |state| state.mentions().count() == 1);
+    window.until("the turn", |state| state.running.contains(&Who::Main));
+    main.end("Bye.");
+    window.until("rest", |state| state.running.is_empty());
+    window.engine.leave(Left::End { now: true });
+    fixture.ended();
+    assert_eq!(window.alerted(&fixture), 1);
+
+    cloud.tell("start");
+    fixture.host();
+    let window = Window::new(&fixture, &team(1));
+    assert_eq!(phone.opens(&cloud, &computer).text, "@sam After.");
+    until("the alert to be over", || window.alerted(&fixture) == 2);
+}
+
+#[test]
+#[ignore = "needs Node and the relay's packages"]
+fn a_phone_reads_and_writes_on_the_board_of_a_host() {
+    let cloud = Cloud::shared();
+    let mut fixture = Fixture::new();
+    fixture.relay = cloud.origin.clone();
+    fixture.host();
+    let mut window = Window::new(&fixture, &team(1));
+    let pocket = window.with_phone(cloud);
+    let this = |status: &Status| Some(status.devices.iter().find(|one| one.this)?.id.clone());
+    let computer = window.online(this);
+    let relay = cloud.relay();
+    let channel = block_on(globe_connect::open(&relay, &pocket.members, &computer));
+    let mut phone = common::Phone::sealed(channel.unwrap_or_else(|_| panic!("no channel")));
+
+    let space = window.space.clone();
+    phone.send("watch_boards", json!({}));
+    let boards = phone.find(|message| message["type"] == "boards");
+    assert_eq!(boards["username"], "sam");
+    assert!(
+        boards["boards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|one| one["space"] == *space)
+    );
+    let watch = phone.send("watch_posts", json!({"space": space}));
+    phone.find(|message| message["type"] == "posts");
+
+    // Sent twice, it is one entry.
+    let post_id = "00000000-0000-4000-8000-00000000abcd";
+    for _ in 0..2 {
+        phone.send_as(post_id, "post", json!({"space": space, "text": "Go."}));
+        let answer = phone.reply(post_id);
+        assert_eq!(answer["result"]["kind"], "done", "{answer}");
+    }
+    let main = fixture.turn("main");
+    assert!(main.prompt.contains("> Go."), "{}", main.prompt);
+    window.until("the post", |state| !state.posts.is_empty());
+    assert_eq!(window.state.posts.len(), 1);
+    let post = phone.find(|message| message["type"] == "put_post");
+    assert_eq!(
+        (&post["watch"], &post["post"]["post_id"]),
+        (&json!(watch), &json!(post_id))
+    );
+
+    phone.result("set_username", json!({"username": "alex"}));
+    until("the name", || {
+        window.hear();
+        window.named == Some((Some("alex".into()), None))
+    });
+    main.agent
+        .call("board_post", json!({"text": "@alex Hello."}))
+        .unwrap();
+    let board = phone.find(|message| {
+        message["type"] == "put_board" && message["board"]["mentions"][0].is_object()
+    });
+    assert_eq!(
+        board["board"]["mentions"][0]["text"], "@alex Hello.",
+        "{board}"
+    );
 }

@@ -10,6 +10,7 @@
     clippy::indexing_slicing
 )]
 
+pub mod alerts;
 mod board;
 pub mod connect;
 pub mod crash;

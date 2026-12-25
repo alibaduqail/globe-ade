@@ -1,7 +1,7 @@
 //! What a place on the board shows, from top to bottom. Two lists of rows can be
 //! compared, so that a new entry only lays out again what it changed.
 use super::{Board, Place};
-use globe_engine::board::{Agent, By, End, Fact, Post, Refusal, State, Task, TaskId, TaskState};
+use globe_engine::board::{Agent, By, Fact, Post, State, Task, TaskId, TaskState};
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use std::collections::HashMap;
 
@@ -55,36 +55,6 @@ pub(super) fn date(at_ms: u64, zone: &TimeZone) -> Date {
     at.to_zoned(zone.clone()).date()
 }
 
-/// Whether the entry is one that Globe asks "go on?" about.
-fn asks_to_go_on(fact: &Fact) -> bool {
-    matches!(
-        fact,
-        Fact::Paused { .. } | Fact::Ended { .. } | Fact::Refused { .. }
-    )
-}
-
-/// How many posts a task has, without the prompt.
-fn replies(state: &State) -> HashMap<TaskId, usize> {
-    let mut count = HashMap::new();
-    for post in state.posts.values() {
-        if let Some(id) = post.task
-            && says(&post.fact).is_some()
-        {
-            *count.entry(id).or_default() += 1;
-        }
-    }
-    count
-}
-
-/// The words of somebody who wrote in a task.
-pub(super) fn says(fact: &Fact) -> Option<&str> {
-    match fact {
-        Fact::Posted { text, .. } | Fact::Asked { text, .. } => Some(text),
-        Fact::Moved { text, .. } if !text.trim().is_empty() => Some(text),
-        _ => None,
-    }
-}
-
 pub(super) fn rows(board: &Board, place: Place, zone: &TimeZone) -> Vec<Row> {
     let Some(state) = board.state() else {
         return Vec::new();
@@ -99,7 +69,7 @@ pub(super) fn rows(board: &Board, place: Place, zone: &TimeZone) -> Vec<Row> {
         })
         .collect();
     let replies = match place {
-        Place::Main => replies(state),
+        Place::Main => state.replies(),
         Place::Task(_) => HashMap::new(),
     };
     let mut day = None;
@@ -161,7 +131,7 @@ fn in_chat(
             joined: false,
             removed: post.removed,
         }),
-        fact if matches!(fact, Fact::Asked { .. }) || asks_to_go_on(fact) => {
+        fact if matches!(fact, Fact::Asked { .. }) || fact.asks_to_go_on() => {
             let answer = if let Some(choice) = answers.get(&seq) {
                 Answer::Chosen(*choice)
             } else if !state.questions.contains_key(&seq) {
@@ -190,7 +160,7 @@ fn in_task(board: &Board, id: TaskId, seq: u64, post: &Post) -> Option<Row> {
     let agent = name(By::Task(id));
     let text = match &post.fact {
         Fact::Assigned { .. } => return Some(Row::Prompt(id)),
-        fact if says(fact).is_some() => {
+        fact if fact.says().is_some() => {
             return Some(Row::Post {
                 seq,
                 joined: false,
@@ -203,28 +173,9 @@ fn in_task(board: &Board, id: TaskId, seq: u64, post: &Post) -> Option<Row> {
             (to, by) => format!("{}: {}", name(by), state_name(*to).to_lowercase()),
         },
         Fact::Carried { .. } => format!("{agent} started a chat for this task"),
-        _ => note(&post.fact, &agent)?,
+        _ => post.fact.note(&agent)?,
     };
     Some(Row::Note { seq, text })
-}
-
-/// What Globe says about an agent whose turn went wrong.
-pub(super) fn note(fact: &Fact, agent: &str) -> Option<String> {
-    Some(match fact {
-        Fact::Paused { why } => why.clone(),
-        Fact::Ended { how, why, .. } => match (how, why.trim()) {
-            (End::Done, _) => format!("{agent} ended its turn without a report"),
-            (End::Stopped, _) => format!("{agent} was stopped"),
-            (End::Failed, "") => format!("{agent}’s turn failed"),
-            (End::Failed, why) => format!("{agent}’s turn failed: {why}"),
-        },
-        Fact::Refused { why, .. } => match why {
-            Refusal::Busy => format!("Globe couldn’t reach {agent}, because it was busy"),
-            Refusal::Gone => format!("The chat of {agent} is gone"),
-            Refusal::Failed(why) => format!("Globe couldn’t reach {agent}: {why}"),
-        },
-        _ => return None,
-    })
 }
 
 /// What a task is doing. Its chat only exists once the first prompt is out.

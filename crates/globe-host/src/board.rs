@@ -7,24 +7,30 @@ mod kits;
 
 use crate::{
     Said,
+    alerts::Alerts,
     log::Log,
     tools::{self, Desk, Server},
 };
+use globe_connect::{alert::Alert, relay::now};
 use globe_core::{git::checkout_root, session};
 use globe_engine::{
     archive::Saving,
     board::{
         Agent, Board, Brief, End, Fact, Refusal, Say, Seat, Seen, Step, TaskState, Team, Told, Who,
+        check_username,
     },
     engine::{Accepted, Engine, Pending, Rejection, Settings, ThreadHandle},
+    saved_file,
     thread::{Action, Thread},
 };
+use globe_remote::boards::{self as phones, Ask, Service, Watches};
 use kits::{Agents, Holder, Kits};
 use serde_json::Value;
 use session::{Outcome, RequestId, TurnState};
 use std::{
     collections::{BTreeMap, HashMap},
-    io,
+    fs,
+    io::{self, Write},
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
@@ -53,6 +59,13 @@ enum Message {
         tool: String,
         arguments: Value,
         reply: mpsc::SyncSender<Result<String, String>>,
+    },
+    /// From a phone.
+    Phone(Ask),
+    /// The user's phones have this alert, or it needs none.
+    Alerted {
+        space: String,
+        entry: u64,
     },
     Stop,
 }
@@ -110,6 +123,8 @@ impl Desk for Counter {
 /// The boards, as the host's life drives them.
 pub(crate) struct Boards {
     front: Arc<Front>,
+    /// What waits for Globe Connect.
+    pub alerts: Arc<Alerts>,
     /// Gone after [`Boards::shutdown`].
     running: Mutex<Option<(Server, JoinHandle<()>)>>,
 }
@@ -157,24 +172,43 @@ impl Boards {
             }
         })?;
 
+        let over = front.clone();
+        let alerts = Arc::new(Alerts::new(move |alert| {
+            // One about a permission is on no board.
+            if let Some(entry) = alert.entry {
+                let space = alert.space;
+                over.send(Message::Alerted { space, entry });
+            }
+        }));
+        let folder = data.join("board").join("v1");
         let keeper = Keeper {
             engine,
-            folder: data.join("board").join("v1"),
+            username: saved_username(&folder.join(USERNAME), &log),
+            folder,
             kits,
             front: front.clone(),
             log,
             open: HashMap::new(),
+            watches: Arc::default(),
+            alerts: alerts.clone(),
         };
         let keep = thread::Builder::new().name("boards".into());
         let keep = keep.spawn(move || keeper.run(&messages))?;
         Ok(Arc::new(Self {
             front,
+            alerts,
             running: Mutex::new(Some((server, keep))),
         }))
     }
 
     pub fn say(&self, say: Say) {
         self.front.send(Message::Say(say));
+    }
+
+    /// Takes what the phones ask.
+    pub fn service(&self) -> Service {
+        let front = self.front.clone();
+        Arc::new(move |ask| front.send(Message::Phone(ask)))
     }
 
     /// Whether a step is due or under way. The host stays until then.
@@ -420,6 +454,21 @@ fn refusal(why: Rejection) -> Refusal {
     }
 }
 
+/// The file in the folder of the boards that says what agents call the user.
+const USERNAME: &str = "username";
+
+/// Without a file nobody was asked yet. An empty one means no name.
+fn saved_username(file: &Path, log: &Log) -> Option<String> {
+    match fs::read_to_string(file) {
+        Ok(name) => check_username(&name).is_ok().then_some(name),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => {
+            log.line(&format!("couldn't read the username: {}", error.kind()));
+            None
+        }
+    }
+}
+
 /// The loop, and all that only it has.
 struct Keeper {
     engine: Engine,
@@ -430,6 +479,51 @@ struct Keeper {
     log: Log,
     /// The boards of the spaces that a window named, by space.
     open: HashMap<String, Open>,
+    /// What agents write after `@` to reach the user.
+    username: Option<String>,
+    /// The phones that show a board. Only this thread takes the lock.
+    watches: Arc<Mutex<Watches>>,
+    alerts: Arc<Alerts>,
+}
+
+/// What the phones may do here.
+impl phones::Boards for Keeper {
+    fn spaces(&self) -> Vec<String> {
+        self.open.keys().cloned().collect()
+    }
+
+    fn board(&mut self, space: &str) -> Option<&mut Board> {
+        Some(&mut self.open.get_mut(space)?.board)
+    }
+
+    fn waits(&self, thread: &str) -> bool {
+        let thread = self.engine.thread(thread);
+        thread.is_some_and(|thread| thread.read(|t| t.summary().needs_attention))
+    }
+
+    fn username(&self) -> Option<String> {
+        self.username.clone()
+    }
+
+    fn call_user(&mut self, name: &str) -> Result<(), String> {
+        check_username(name)?;
+        for open in self.open.values() {
+            open.team.check(name)?;
+        }
+        let saved = saved_file::prepare(&self.folder, |file| file.write_all(name.as_bytes()));
+        let saved = saved.and_then(|file| Ok(file.persist(self.folder.join(USERNAME))?));
+        saved.map_err(|_| "Globe couldn’t save this name.")?;
+        self.username = Some(name.into());
+        for open in self.open.values_mut() {
+            open.board.set_user(name)?;
+            open.brief = open.board.brief();
+        }
+        for open in self.open.values() {
+            self.outfit(open);
+        }
+        self.tell_name(None);
+        Ok(())
+    }
 }
 
 impl Keeper {
@@ -473,6 +567,15 @@ impl Keeper {
             }) => {
                 let _ = reply.send(self.call(&key, &tool, &arguments));
             }
+            Some(Message::Phone(ask)) => {
+                let watches = self.watches.clone();
+                let mut watches = watches.lock().unwrap_or_else(PoisonError::into_inner);
+                watches.answer(ask, self);
+            }
+            Some(Message::Alerted { space, entry }) => {
+                // An error is a full disk. The next host tells the phones again.
+                let _ = self.with(&space, |board| board.see(Seen::Alerted { entry }));
+            }
             Some(Message::Wake | Message::Stop) | None => {}
         }
     }
@@ -483,16 +586,32 @@ impl Keeper {
         }
     }
 
+    fn tell_name(&self, problem: Option<String>) {
+        let name = self.username.clone();
+        self.tell(Told::Name { name, problem });
+    }
+
     fn said(&mut self, say: Say) {
-        let (space, id) = match &say {
-            Say::Team { space, .. } | Say::SaveMemory { space, .. } => (space.clone(), None),
-            Say::Did { space, id, .. } => (space.clone(), Some(id.clone())),
-        };
-        let done = match say {
-            Say::Team { team, user, .. } => self.team(&space, team, &user),
-            Say::Did { id, fact, .. } => self.with(&space, |board| board.user(&id, fact)),
-            Say::SaveMemory { text, base, .. } => {
-                self.with(&space, |board| board.save_memory(&text, Some(&base)))
+        let (space, id, done) = match say {
+            Say::Name(name) => {
+                let problem = name.map(|name| phones::Boards::call_user(self, &name));
+                // A name that was taken is told already.
+                return match problem {
+                    Some(Ok(())) => {}
+                    problem => self.tell_name(problem.and_then(Result::err)),
+                };
+            }
+            Say::Team { space, team } => {
+                let done = self.team(&space, team);
+                (space, None, done)
+            }
+            Say::Did { space, id, fact } => {
+                let done = self.with(&space, |board| board.user(&id, fact));
+                (space, Some(id), done)
+            }
+            Say::SaveMemory { space, text, base } => {
+                let done = self.with(&space, |board| board.save_memory(&text, Some(&base)));
+                (space, None, done)
             }
         };
         if let Err(why) = done {
@@ -510,7 +629,12 @@ impl Keeper {
     }
 
     /// A window says who works in a space, which also opens its board.
-    fn team(&mut self, space: &str, team: Team, user: &str) -> Result<(), String> {
+    fn team(&mut self, space: &str, team: Team) -> Result<(), String> {
+        let user = self.username.clone().unwrap_or_default();
+        // A phone can choose a name while this board is closed. A sub-agent that
+        // has it already keeps it, and the board opens.
+        let taken = team.check(&user).is_err();
+        let user = if taken { "" } else { user.as_str() };
         let spaces = self.engine.spaces();
         let project = spaces.into_iter().find(|known| known.id() == space);
         let project = project.ok_or("Globe doesn't have this space.")?.root;
@@ -600,6 +724,7 @@ impl Keeper {
             if !here.contains_key(&space) {
                 // Its file stays, for when the space comes back.
                 self.kits.remove(&open.project);
+                self.alerts.keep(|_, alert| alert.space != space);
                 continue;
             }
             // Until its threads are here, a step or a thread can look gone.
@@ -611,8 +736,19 @@ impl Keeper {
             }
             self.remember(&space, &mut open);
             self.publish(&space, &mut open);
+            self.alerts.keep(|needed, alert| {
+                alert.space != space
+                    || match (alert.entry, &alert.thread) {
+                        (Some(entry), _) => open.board.needs_alert(entry),
+                        (None, Some(thread)) => phones::Boards::waits(self, thread),
+                        (None, None) => needed,
+                    }
+            });
             self.open.insert(space, open);
         }
+        let watches = self.watches.clone();
+        let mut watches = watches.lock().unwrap_or_else(PoisonError::into_inner);
+        watches.look(self);
         let engine = &self.engine;
         self.kits.sweep(|thread| engine.thread(thread).is_some());
         self.front.active.store(active, Ordering::SeqCst);
@@ -636,7 +772,7 @@ impl Keeper {
             open.searched = true;
         }
         self.collect(open)?;
-        self.follow(open)?;
+        self.follow(space, open)?;
         loop {
             self.publish(space, open);
             if self.front.draining.load(Ordering::SeqCst) {
@@ -669,6 +805,10 @@ impl Keeper {
             {
                 self.stop(&thread);
             }
+            let watches = self.watches.lock();
+            let watches = watches.unwrap_or_else(PoisonError::into_inner);
+            watches.news(space, &open.board, &entry);
+            drop(watches);
             let space = space.into();
             self.tell(Told::Entry { space, entry });
         }
@@ -715,8 +855,21 @@ impl Keeper {
                 title,
                 text,
             } => {
-                self.alert(needed, &title, &text);
-                return open.board.see(Seen::Alerted { entry });
+                if !open.board.needs_alert(entry) {
+                    return open.board.see(Seen::Alerted { entry });
+                }
+                let post = open.board.state().posts.get(&entry);
+                let alert = Alert {
+                    at: post.map_or_else(now, |post| post.at_ms),
+                    space: space.into(),
+                    entry: Some(entry),
+                    task: post.and_then(|post| post.task).map(|task| task.0),
+                    thread: None,
+                    title,
+                    text,
+                };
+                self.alert(needed, alert);
+                return Ok(());
             }
             Step::Start {
                 change,
@@ -911,16 +1064,23 @@ impl Keeper {
     /// Tells the board what its agents did, by comparing what it knows with what
     /// their threads show. So it needs no event, and finds what happened before
     /// a restart.
-    fn follow(&self, open: &mut Open) -> Result<(), String> {
+    fn follow(&self, space: &str, open: &mut Open) -> Result<(), String> {
         for (thread, (who, name)) in open.threads() {
             if !open.board.waits_for(who) {
-                self.look(open, who, &name, thread)?;
+                self.look(space, open, who, &name, thread)?;
             }
         }
         Ok(())
     }
 
-    fn look(&self, open: &mut Open, who: Agent, name: &str, thread: String) -> Result<(), String> {
+    fn look(
+        &self,
+        space: &str,
+        open: &mut Open,
+        who: Agent,
+        name: &str,
+        thread: String,
+    ) -> Result<(), String> {
         let running = |open: &Open| open.board.state().running.contains(&who);
         let Some(handle) = self.engine.thread(&thread) else {
             return match running(open) {
@@ -983,11 +1143,16 @@ impl Keeper {
         }
         if look.asks.is_some() && look.asks != followed.asked {
             followed.asked = look.asks;
-            self.alert(
-                true,
-                &format!("{name} asks you"),
-                "It waits for your answer.",
-            );
+            let alert = Alert {
+                at: now(),
+                space: space.into(),
+                entry: None,
+                task: None,
+                thread: Some(followed.thread.clone()),
+                title: format!("{name} asks you"),
+                text: "It waits for your answer.".into(),
+            };
+            self.alert(true, alert);
         }
         if !look.busy && open.board.state().running.contains(&who) {
             // No turn came, or something else kept the thread busy.
@@ -1007,12 +1172,13 @@ impl Keeper {
         Ok(())
     }
 
-    /// Every alert for the user's devices passes here. Nothing takes them there
-    /// yet, so the log only counts those that need the user.
-    fn alert(&self, needed: bool, _title: &str, _text: &str) {
+    /// Every alert for the user's devices passes here. The log counts those that
+    /// need the user.
+    fn alert(&self, needed: bool, alert: Alert) {
         if needed {
             self.log.line("an agent needs the user");
         }
+        self.alerts.put(needed, alert);
     }
 
     /// Kills this host where a test wants it to.

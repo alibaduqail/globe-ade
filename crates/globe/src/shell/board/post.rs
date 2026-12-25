@@ -3,7 +3,7 @@
 use super::{
     Board,
     channel::{Channel, Go, options},
-    rows::{self, Row, note, state_name},
+    rows::{self, Row, state_name},
 };
 use crate::{
     live::chunks::Body,
@@ -387,7 +387,7 @@ impl Channel {
                         .text_color(ui::MUTED)
                         .child("You removed this post.")
                 } else {
-                    let text = rows::says(&post.fact).unwrap_or_default().to_owned();
+                    let text = post.fact.says().unwrap_or_default().to_owned();
                     self.text(seq, post.by, &text, false, window, cx)
                 };
                 let words = words.debug_selector(move || format!("words-{seq}"));
@@ -551,7 +551,7 @@ pub(super) fn asked(board: &Board, seq: u64, fact: &Fact) -> (String, Vec<String
         (Fact::Asked { text, options }, _) => (text.clone(), options.clone()),
         (_, Some(open)) => (open.text.clone(), open.options.clone()),
         (fact, None) => (
-            note(fact, &board.label(Agent::Main)).unwrap_or_default(),
+            fact.note(&board.label(Agent::Main)).unwrap_or_default(),
             vec!["Go on".into(), "Stop here".into()],
         ),
     }

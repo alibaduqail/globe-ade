@@ -119,6 +119,27 @@ fn reason(why: &Refusal) -> &str {
     }
 }
 
+// On the screen.
+
+/// What Globe says about an agent whose turn went wrong.
+pub(super) fn note(fact: &Fact, agent: &str) -> Option<String> {
+    Some(match fact {
+        Fact::Paused { why } => why.clone(),
+        Fact::Ended { how, why, .. } => match (how, why.trim()) {
+            (End::Done, _) => format!("{agent} ended its turn without a report"),
+            (End::Stopped, _) => format!("{agent} was stopped"),
+            (End::Failed, "") => format!("{agent}’s turn failed"),
+            (End::Failed, why) => format!("{agent}’s turn failed: {why}"),
+        },
+        Fact::Refused { why, .. } => match why {
+            Refusal::Busy => format!("Globe couldn’t reach {agent}, because it was busy"),
+            Refusal::Gone => format!("The chat of {agent} is gone"),
+            Refusal::Failed(why) => format!("Globe couldn’t reach {agent}: {why}"),
+        },
+        _ => return None,
+    })
+}
+
 // Posts.
 
 /// Whether a reader or a CLI may take `c` for the end of a line.

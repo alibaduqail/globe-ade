@@ -623,11 +623,11 @@ fn gone(target: &Target) -> Result<String, String> {
     let place = target.root.display();
     Ok(if tip(&target.project, &branch)?.is_some() {
         format!(
-            "This thread’s folder was deleted or moved. If you moved it, put it back at {place}, because Git forgets it once Globe makes a new one. Its branch {branch} is still in the project, without edits that were never committed."
+            "This thread’s folder was deleted or moved. Its branch {branch} is still in the project, without edits that were never committed. If you moved the folder, put it back first, because Git forgets it once Globe makes a new one. It was at {place}."
         )
     } else {
         format!(
-            "This thread’s folder was deleted or moved, and the project has no branch {branch} any more. If you moved the folder, put it back at {place}. Otherwise Globe can make both again, from the commit the thread started at."
+            "This thread’s folder was deleted or moved, and the project has no branch {branch} any more. Globe can make both again, from the commit the thread started at. If you moved the folder, put it back first. It was at {place}."
         )
     })
 }
@@ -762,7 +762,7 @@ pub(super) fn in_the_way(
 pub(super) fn would_overwrite(own: &[PathBuf]) -> String {
     let own: Vec<_> = own.iter().map(PathBuf::as_path).collect();
     format!(
-        "Your project folder has files of its own where this thread adds some: {}. Move them away first, so that nothing of yours gets lost.",
+        "This thread adds files where your project folder has its own: {}. Rename or move yours first, so that nothing gets lost.",
         name_files(&own)
     )
 }

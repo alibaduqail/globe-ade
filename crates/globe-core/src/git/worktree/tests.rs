@@ -410,7 +410,10 @@ fn a_merge_never_overwrites_a_file_that_git_does_not_know() {
                 } else {
                     theirs
                 };
-                assert!(why.contains(&format!("some: {place}. ")), "{case}: {why}");
+                assert!(
+                    why.contains(&format!("its own: {place}. ")),
+                    "{case}: {why}"
+                );
                 assert_eq!(state(&original), before, "{case}");
                 let read = |file: &str| fs::read_to_string(original.join(file)).expect(file);
                 assert_eq!(
@@ -656,7 +659,7 @@ fn a_folder_that_was_only_moved_can_go_back_with_all_it_had() {
     };
     let place = task.root.display().to_string();
     assert!(
-        why.contains("If you moved it") && why.contains(&place),
+        why.contains("If you moved the folder") && why.contains(&place),
         "{why}"
     );
     fs::rename(&moved, &task.root).expect("move back");

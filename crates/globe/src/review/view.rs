@@ -607,7 +607,7 @@ impl Review {
                                 .debug_selector(|| "git-conflict-count".into())
                                 .flex_shrink_0()
                                 .text_color(ui::DANGER)
-                                .child(format!("{} in conflict", count(conflicts))),
+                                .child(format!("{} in conflict  ·", count(conflicts))),
                         )
                     })
                     .child(label(summary).text_color(ui::MUTED))

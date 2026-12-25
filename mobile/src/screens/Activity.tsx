@@ -2,8 +2,9 @@ import type { CompositeScreenProps } from '@react-navigation/native';
 import type { NativeBottomTabScreenProps } from '@react-navigation/bottom-tabs/unstable';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { useEffect, useState } from 'react';
-import { Pressable, ScrollView, Text, View } from 'react-native';
+import { ActivityIndicator, FlatList, Pressable, Text, View } from 'react-native';
 import { ago, visible } from '../present.ts';
+import { stateLabel } from '../threads.ts';
 import { Button } from '../ui/common.tsx';
 import { client, useClient, useMinute } from '../ui/phone.ts';
 import { colors, type } from '../ui/theme.ts';
@@ -15,7 +16,7 @@ type Props = CompositeScreenProps<
 >;
 
 export function ActivityScreen({ navigation }: Props) {
-  const { spaces, threads } = useClient();
+  const { connection, spaces, threads, listLive } = useClient();
   useEffect(() => client.openList(), []);
   const [days, setDays] = useState(7);
   const now = useMinute();
@@ -27,11 +28,8 @@ export function ActivityScreen({ navigation }: Props) {
     .sort((a, b) => b.active_ms - a.active_ms);
   const counts = new Map<string, number>();
   for (const t of recent) counts.set(t.space, (counts.get(t.space) ?? 0) + 1);
-  return (
-    <ScrollView
-      contentInsetAdjustmentBehavior="automatic"
-      contentContainerStyle={{ padding: 16, gap: 14 }}
-    >
+  const top = (
+    <View style={{ gap: 14 }}>
       <View style={{ flexDirection: 'row', gap: 8 }}>
         {[1, 7, 30, 90].map((n) => (
           <Button
@@ -43,7 +41,9 @@ export function ActivityScreen({ navigation }: Props) {
           />
         ))}
       </View>
-      <Text style={type.title}>{recent.length} active threads</Text>
+      <Text style={type.title}>
+        {recent.length} active {recent.length === 1 ? 'thread' : 'threads'}
+      </Text>
       <Text style={type.small}>
         {recent.filter((t) => t.needs_attention).length} need you ·{' '}
         {recent.filter((t) => t.unread).length} unread
@@ -73,19 +73,38 @@ export function ActivityScreen({ navigation }: Props) {
           </Pressable>
         ) : null;
       })}
-      {recent.map((t) => (
+    </View>
+  );
+  // Until the first list arrives there is nothing to count.
+  const loaded = listLive || spaces.length > 0;
+  const coming = connection.phase === 'connecting' || connection.phase === 'connected';
+  return (
+    <FlatList
+      contentInsetAdjustmentBehavior="automatic"
+      contentContainerStyle={{ padding: 16 }}
+      data={loaded ? recent : []}
+      keyExtractor={(thread) => thread.id}
+      ListHeaderComponent={
+        loaded ? (
+          top
+        ) : coming ? (
+          <ActivityIndicator color={colors.muted} />
+        ) : (
+          <Text style={type.body}>Nothing is saved on this phone yet.</Text>
+        )
+      }
+      renderItem={({ item }) => (
         <Pressable
-          key={t.id}
           accessibilityRole="button"
-          style={{ paddingVertical: 8 }}
-          onPress={() => navigation.navigate('Thread', { id: t.id })}
+          style={{ paddingVertical: 15 }}
+          onPress={() => navigation.navigate('Thread', { id: item.id })}
         >
-          <Text style={type.label}>{visible(t.title)}</Text>
+          <Text style={type.label}>{visible(item.title)}</Text>
           <Text style={type.small}>
-            {t.state} · {ago(t.active_ms, now)}
+            {stateLabel(item)} · {ago(item.active_ms, now)}
           </Text>
         </Pressable>
-      ))}
-    </ScrollView>
+      )}
+    />
   );
 }

@@ -351,7 +351,7 @@ fn stream_elsewhere() {
     let words: Vec<_> = text.split_inclusive(' ').collect();
     let chunks: Vec<_> = words.chunks(17).map(<[_]>::concat).collect();
     let chunks = chunks.iter().cycle().take(240);
-    super::elsewhere::tests::stream(&mut cx, &REPLY.repeat(3000 / REPLY.len()), chunks, |draw| {
+    super::host::elsewhere::stream(&mut cx, &REPLY.repeat(3000 / REPLY.len()), chunks, |draw| {
         samples.push(cost(draw).0);
     });
     report("stream_frame_elsewhere", &samples);

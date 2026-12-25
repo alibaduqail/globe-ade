@@ -440,6 +440,13 @@ impl Shell {
     }
 }
 
+/// The tests of `elsewhere.rs`. They are here because they make their own hosts
+/// and link to them, so `scripts/check.sh` leaves them out of its second run,
+/// where every engine that a test makes is that of a window.
+#[cfg(test)]
+#[path = "elsewhere/tests.rs"]
+pub(super) mod elsewhere;
+
 #[cfg(test)]
 pub(super) mod tests {
     use super::{At, Says, Step, question, reach};

@@ -2,7 +2,7 @@
 //! process, behind a road that a test can close.
 
 #[path = "../../../../globe-remote/tests/common/mod.rs"]
-pub(super) mod computer;
+pub(in crate::shell) mod computer;
 #[allow(dead_code, clippy::disallowed_methods)]
 #[path = "../../../../globe-engine/tests/far/road.rs"]
 mod road;

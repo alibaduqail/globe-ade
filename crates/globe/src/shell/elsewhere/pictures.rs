@@ -9,9 +9,14 @@
 #[path = "../../../../globe-host/tests/cloud/mod.rs"]
 mod cloud;
 
-use super::tests::computer::{ALLOW, Computer, TEXT, replay};
 use crate::{
-    shell::{Shell, Startup, host::At},
+    shell::{
+        Shell, Startup,
+        host::{
+            At,
+            elsewhere::computer::{ALLOW, Computer, TEXT, replay},
+        },
+    },
     spaces::{Project, Settings},
     theme::Theme,
 };

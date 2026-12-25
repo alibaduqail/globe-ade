@@ -14,6 +14,7 @@ use serde_json::Value;
 use std::{
     fs,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 const PERMISSION: &str = include_str!("../../../../../fixtures/claude-code/permission-deny.jsonl");
@@ -330,8 +331,11 @@ fn a_reply_to_a_withdrawn_request_survives_without_answering_the_next(cx: &mut T
     w.simulate_input("Use hello.md");
     // The first request is gone, but the window has not heard yet.
     run.pass("withdraw");
-    while !run.dir.path().join("withdrawn").exists() {
-        std::thread::sleep(std::time::Duration::from_millis(5));
+    let withdrawn = run.dir.path().join("withdrawn");
+    let deadline = Instant::now() + Duration::from_secs(75);
+    while !withdrawn.exists() {
+        assert!(Instant::now() < deadline, "the agent never withdrew it");
+        std::thread::sleep(Duration::from_millis(5));
     }
     w.simulate_keystrokes("enter");
     wait(&chat, w, |c| {

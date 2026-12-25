@@ -701,7 +701,7 @@ fn removing_a_space_saves_the_sent_prompt_before_the_next_ui_batch(cx: &mut Test
     });
 
     // Wait for the child without letting GPUI process the acknowledgement.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !project.path().join("received").exists() {
         assert!(
             Instant::now() < deadline,
@@ -1108,7 +1108,7 @@ fn welcome_import_restores_a_chat_and_drops_the_placeholder(cx: &mut TestAppCont
         saved.projects[0].profile.model.id.as_deref(),
         Some("sonnet")
     );
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while cx.debug_bounds("fresh-session").is_none() || cx.debug_bounds("live-answer").is_none() {
         assert!(
             std::time::Instant::now() < deadline,

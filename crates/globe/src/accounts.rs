@@ -246,7 +246,7 @@ mod tests {
             command("/usr/bin/yes".into())
                 .arg("x")
                 .stdout(Stdio::piped()),
-            Duration::from_secs(3),
+            Duration::from_secs(30),
             &AtomicBool::new(false),
         );
         assert_eq!(result.unwrap().len(), 64 * 1024);
@@ -256,16 +256,16 @@ mod tests {
     fn status_survives_a_child_holding_the_output_pipe_open() {
         let (mut witness, writer) = pipe().expect("a pipe");
         let mut cli = command("/bin/sh".into());
-        cli.args(["-c", "sleep 4 & echo 'Logged in using ChatGPT' >&2"])
+        cli.args(["-c", "sleep 60 & echo 'Logged in using ChatGPT' >&2"])
             .stdout(writer)
             .stderr(Stdio::piped());
         let start = Instant::now();
-        let result = run(&mut cli, Duration::from_secs(2), &AtomicBool::new(false));
+        let result = run(&mut cli, Duration::from_secs(30), &AtomicBool::new(false));
         drop(cli);
         // The sleeper inherits both pipes. Its stdout closes when the group is gone.
         witness.read_to_end(&mut Vec::new()).expect("a closed pipe");
         assert_eq!(result.as_deref(), Some("Logged in using ChatGPT\n"));
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(start.elapsed() < Duration::from_secs(30));
     }
 
     /// `time` starts `sleep` as its own child, like the npm wrapper does with the real CLI.

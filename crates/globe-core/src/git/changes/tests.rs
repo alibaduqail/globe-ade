@@ -369,10 +369,16 @@ fn background_work_from_a_commit_hook_outlives_the_commit() {
     };
     let (dir, target) = fixture();
     let hooks = dir.path().join("hooks");
-    let done = dir.path().join("done");
+    let [go, done] = ["go", "done"].map(|name| dir.path().join(name));
     fs::create_dir(&hooks).expect("hooks folder");
     let hook = hooks.join("post-commit");
-    let script = format!("#!/bin/sh\n(sleep 0.3; touch '{}') &\n", done.display());
+    // It works until the test says so, or until the test has gone.
+    let script = format!(
+        "#!/bin/sh\n(while [ -d '{}' ] && [ ! -e '{}' ]; do sleep 0.05; done; touch '{}') &\n",
+        dir.path().display(),
+        go.display(),
+        done.display()
+    );
     globe_testing::script(&hook, &script);
     let hooks = hooks.to_str().expect("path");
     git(&target.root, &["config", "core.hooksPath", hooks]);
@@ -380,7 +386,8 @@ fn background_work_from_a_commit_hook_outlives_the_commit() {
     stage(&target, &file(Area::Working, 'M', "shared")).expect("stage");
     commit(&target, "Run the hook").expect("commit");
     assert!(!done.exists());
-    let deadline = Instant::now() + Duration::from_secs(5);
+    fs::write(go, "").expect("let the hook finish");
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !done.exists() && Instant::now() < deadline {
         sleep(Duration::from_millis(20));
     }

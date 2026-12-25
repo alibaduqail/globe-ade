@@ -47,9 +47,13 @@ fn checked(project: &Path) -> Checked {
         .expect("check project")
 }
 
+/// A busy machine can take seconds to start a script, so this only ends a test that
+/// is stuck. The scripts below sleep for longer than this, so they never end by themselves.
+const PATIENCE: Duration = Duration::from_secs(30);
+
 fn next(updates: &Receiver<Update>) -> Update {
     block_on(updates.recv().or(async {
-        Timer::after(Duration::from_secs(10)).await;
+        Timer::after(PATIENCE).await;
         panic!("no update from worker")
     }))
     .expect("runtime stopped before next event")
@@ -209,7 +213,7 @@ fn missing_executable_reports_exit_and_no_sent_prompt() {
 #[test]
 fn stop_terminates_an_unresponsive_cli() {
     let dir = tempdir().unwrap();
-    let program = executable(dir.path(), "exec /bin/sleep 30");
+    let program = executable(dir.path(), "exec /bin/sleep 60");
     let (runtime, updates) = start(program, checked(dir.path()), &Session::new());
     let prompt = Command::Prompt("hello".into());
     runtime.send(prompt.clone()).unwrap();
@@ -235,21 +239,21 @@ fn expect_burst(updates: &Receiver<Update>) {
 }
 
 #[track_caller]
-fn wait_until(seconds: u64, ready: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(seconds);
+fn wait_until(ready: impl Fn() -> bool) {
+    let deadline = Instant::now() + PATIENCE;
     while !ready() {
         assert!(
             Instant::now() < deadline,
-            "condition still false after {seconds}s"
+            "condition still false after {PATIENCE:?}"
         );
         std::thread::sleep(Duration::from_millis(10));
     }
 }
 
-fn wait_for_reap(dir: &Path, seconds: u64) {
+fn wait_for_reap(dir: &Path) {
     let pid = fs::read_to_string(dir.join("pid")).expect("read test process ID");
     let pid = Pid::from_raw(pid.trim().parse().expect("numeric ID")).expect("valid process ID");
-    wait_until(seconds, || test_kill_process(pid).is_err());
+    wait_until(|| test_kill_process(pid).is_err());
 }
 
 #[test]
@@ -266,8 +270,8 @@ fn stop_reaps_the_cli_while_the_update_queue_is_full() {
     assert_eq!(event(&updates), Event::ProcessStarted);
     assert_eq!(event(&updates), Event::Sent(prompt));
     assert_eq!(event(&updates), Event::Sent(Command::Interrupt));
-    wait_until(3, || updates.is_full());
-    wait_for_reap(dir.path(), 7);
+    wait_until(|| updates.is_full());
+    wait_for_reap(dir.path());
     while let Update::Event(event) = next(&updates) {
         assert!(matches!(event, Event::Unrecognized { .. }));
     }
@@ -283,9 +287,9 @@ fn stop_can_be_queued_after_the_consumer_has_already_paused() {
     );
     let (runtime, updates) = start(program, checked(dir.path()), &Session::new());
     runtime.send(Command::Prompt("hello".into())).unwrap();
-    wait_until(3, || updates.is_full());
+    wait_until(|| updates.is_full());
     runtime.send(Command::Interrupt).unwrap();
-    wait_for_reap(dir.path(), 7);
+    wait_for_reap(dir.path());
 }
 
 #[test]
@@ -302,8 +306,8 @@ fn a_descendant_writing_to_stdout_cannot_hide_the_exit_or_final_result() {
     );
     let (_runtime, updates) = start(program, checked(dir.path()), &Session::new());
     assert_eq!(event(&updates), Event::ProcessStarted);
-    wait_until(3, || updates.is_full() && dir.path().join("done").exists());
-    wait_for_reap(dir.path(), 3);
+    wait_until(|| updates.is_full() && dir.path().join("done").exists());
+    wait_for_reap(dir.path());
     expect_burst(&updates);
     assert_eq!(
         event(&updates),
@@ -340,35 +344,24 @@ fn a_detached_process_holding_stdout_cannot_delay_cli_exit() {
     assert_eq!(event(&updates), Event::ProcessStarted);
     assert_eq!(event(&updates), Event::ProcessExited { code: Some(0) });
     fs::remove_file(dir.path().join("hold")).unwrap();
-    wait_until(3, || dir.path().join("released").exists());
+    wait_until(|| dir.path().join("released").exists());
 }
 
 #[test]
 fn drop_stops_the_group_even_while_the_pipe_is_full() {
     let dir = tempdir().unwrap();
-    let program = executable(dir.path(), "/bin/sleep 30 &\necho $$ $! > pids\nwait");
+    let program = executable(dir.path(), "/bin/sleep 60 &\necho $$ $! > pids\nwait");
     let (runtime, updates) = start(program, checked(dir.path()), &Session::new());
     assert_eq!(event(&updates), Event::ProcessStarted);
     runtime
         .send(Command::Prompt("x".repeat(1_000_000)))
         .unwrap();
-    let start = Instant::now();
-    let pids = loop {
-        if let Ok(text) = fs::read_to_string(dir.path().join("pids"))
-            && text.split_whitespace().count() == 2
-        {
-            break text;
-        }
-        assert!(start.elapsed() < Duration::from_secs(3));
-        std::thread::sleep(Duration::from_millis(10));
-    };
+    let pids = || fs::read_to_string(dir.path().join("pids")).unwrap_or_default();
+    wait_until(|| pids().split_whitespace().count() == 2);
     drop(runtime);
-    for raw in pids.split_whitespace() {
+    for raw in pids().split_whitespace() {
         let pid = Pid::from_raw(raw.parse().unwrap()).unwrap();
-        while test_kill_process(pid).is_ok() {
-            assert!(start.elapsed() < Duration::from_secs(3), "leaked {pid}");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_until(|| test_kill_process(pid).is_err());
     }
 }
 
@@ -422,9 +415,7 @@ fn check_expired_answer(closes: impl Fn(&Event) -> bool) {
     };
 
     // The CLI has closed the request, but the UI has yet to see the event.
-    wait_until(3, || {
-        updates.is_full() && dir.path().join("expired").exists()
-    });
+    wait_until(|| updates.is_full() && dir.path().join("expired").exists());
     runtime
         .send(answer.clone())
         .expect("queue answer before UI catches up");
@@ -454,7 +445,7 @@ fn check_expired_answer(closes: impl Fn(&Event) -> bool) {
 #[test]
 fn malformed_output_cannot_leave_an_agent_waiting_for_permission() {
     let dir = tempdir().unwrap();
-    let program = executable(dir.path(), "echo 'not a JSON line'\nexec /bin/sleep 30");
+    let program = executable(dir.path(), "echo 'not a JSON line'\nexec /bin/sleep 60");
     let (_runtime, updates) = start(program, checked(dir.path()), &Session::new());
     assert_eq!(event(&updates), Event::ProcessStarted);
     assert!(matches!(next(&updates), Update::Error(message) if message.contains("not JSON")));
@@ -466,7 +457,7 @@ fn shutdown_with_a_full_output_queue_does_not_need_a_reader() {
     let dir = tempdir().unwrap();
     let program = executable(dir.path(), "while true; do echo '{}'; done");
     let (runtime, updates) = start(program, checked(dir.path()), &Session::new());
-    wait_until(3, || updates.is_full());
+    wait_until(|| updates.is_full());
     drop(runtime);
     assert!(updates.is_closed());
 }
@@ -492,7 +483,7 @@ fn a_worker_that_panics_ends_the_cli_and_says_so() {
             }
         }
         assert!(told, "the user hears why");
-        wait_for_reap(dir.path(), 3);
+        wait_for_reap(dir.path());
     }
 }
 

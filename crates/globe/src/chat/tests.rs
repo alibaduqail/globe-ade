@@ -63,6 +63,21 @@ fn wait(chat: &Entity<Chat>, cx: &mut VisualTestContext, condition: impl Fn(&Cha
     cx.run_until_parked();
 }
 
+/// Waits for something outside the chat, such as a file that a shell writes.
+fn wait_for(
+    cx: &mut VisualTestContext,
+    what: &str,
+    mut ready: impl FnMut(&mut VisualTestContext) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(75);
+    while !ready(cx) {
+        assert!(Instant::now() < deadline, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+        cx.executor().advance_clock(Duration::from_millis(20));
+        cx.run_until_parked();
+    }
+}
+
 #[gpui::test]
 #[ignore = "uses the signed-in Claude Code account and a temporary project"]
 fn real_claude_approval_and_resume(cx: &mut TestAppContext) {

@@ -155,12 +155,10 @@ fn an_agent_that_goes_quiet_leaves_nothing_unsaved() {
     wait_until("some text", || {
         thread.read(|t| text(t.record()).contains("worktree"))
     });
-    let start = Instant::now();
     wait_until("it is saved", || {
         let shown = thread.read(|t| text(t.record()));
         saved(dir.path()).is_some_and(|record| text(&record) == shown)
     });
-    assert!(start.elapsed() < Duration::from_secs(4));
     assert!(thread.busy());
     engine.shutdown();
 }

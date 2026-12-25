@@ -1,4 +1,4 @@
-use super::{History, Record, Worker, click, open, pick, wait};
+use super::{History, Record, Worker, click, open, pick, wait, wait_for};
 use globe_core::process::{Leftovers, Limit, capture};
 use gpui::{TestAppContext, px, size};
 use std::{
@@ -445,17 +445,11 @@ fn terminal_opens_in_a_persistent_isolated_checkout(cx: &mut TestAppContext) {
 }
 
 fn run_and_exit(w: &mut gpui::VisualTestContext, command: &str) {
-    use std::time::{Duration, Instant};
-
     w.simulate_input(command);
     w.simulate_keystrokes("enter ctrl-d");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while w.debug_bounds("terminal-exited").is_none() {
-        assert!(Instant::now() < deadline, "shell did not exit after Ctrl+D");
-        std::thread::sleep(Duration::from_millis(10));
-        w.executor().advance_clock(Duration::from_millis(20));
-        w.run_until_parked();
-    }
+    wait_for(w, "the shell exits after Ctrl+D", |w| {
+        w.debug_bounds("terminal-exited").is_some()
+    });
 }
 
 #[gpui::test]
@@ -648,15 +642,11 @@ fn a_new_worktree_replaces_tools_opened_in_the_project_folder(cx: &mut TestAppCo
     wait(&chat, w, |c| !c.thread.busy());
     w.simulate_input("touch opened-here");
     w.simulate_keystrokes("enter");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while std::time::Instant::now() < deadline
-        && ![&root, &checkout]
+    wait_for(w, "the shell makes the file", |_| {
+        [&root, &checkout]
             .iter()
             .any(|dir| dir.join("opened-here").exists())
-    {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        w.run_until_parked();
-    }
+    });
     assert!(!root.join("opened-here").exists());
     assert!(checkout.join("opened-here").exists());
     chat.update(w, |c, _| c.shutdown());
@@ -676,13 +666,9 @@ fn terminal_is_a_login_shell_so_finder_launches_get_the_users_path(cx: &mut Test
     w.simulate_input("shopt login_shell > kind");
     w.simulate_keystrokes("enter");
     let file = temp.path().join("kind");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while fs::read_to_string(&file).unwrap_or_default().is_empty()
-        && std::time::Instant::now() < deadline
-    {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        w.run_until_parked();
-    }
+    wait_for(w, "the shell answers", |_| {
+        fs::read_to_string(&file).is_ok_and(|kind| !kind.is_empty())
+    });
     let kind = fs::read_to_string(file).unwrap();
     assert_eq!(kind.split_whitespace().last(), Some("on"));
     chat.update(w, |c, _| c.shutdown());

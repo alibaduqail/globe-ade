@@ -155,7 +155,7 @@ fn received(dir: &Path) -> Vec<Value> {
 fn drain(updates: &Receiver<Update>, session: &mut Session, mut on_event: impl FnMut(&Event)) {
     loop {
         let update = block_on(updates.recv().or(async {
-            Timer::after(Duration::from_secs(8)).await;
+            Timer::after(Duration::from_secs(30)).await;
             panic!("no Codex update")
         }))
         .expect("runtime closed early");

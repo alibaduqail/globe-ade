@@ -257,6 +257,7 @@ impl Connect {
             online: HashSet::new(),
             requests: Vec::new(),
             let_in: Vec::new(),
+            adding: None,
             reported: None,
             report: Box::new(report),
         };
@@ -357,6 +358,8 @@ struct Worker {
     requests: Vec<Request>,
     /// The ones that were approved, until the person closes them.
     let_in: Vec<Request>,
+    /// A device that was signed in here and is not on the list yet.
+    adding: Option<Listed>,
     reported: Option<Status>,
     report: Box<Report>,
 }

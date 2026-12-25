@@ -94,6 +94,7 @@ A device never signs two different entries for the same place. Otherwise the rel
 - After a lost connection it waits for the relay's list, and sends the saved entry again if the list doesn't have it.
 - Once its list has moved on, it forgets the saved entry, and signs anew if the change is still wanted.
 - `conflict` without a new entry is no reason to try again. The device says that it didn't work.
+- So a refused `add` can still come onto the list later, with the next connection. The device says that when it is refused, and tells the person when it happens.
 
 The relay can hold back an entry, such as a removal. So two devices also compare lists each time a channel opens, and the one that is behind gets the missing entries there. See [The channel](#the-channel).
 
@@ -306,7 +307,7 @@ A computer cuts the device off by itself at once, before the relay has the entry
 
 ## Being taken off
 
-The relay's `not_listed` and `gone` are only its word. A device then stops using Globe Connect, says so, and keeps its keys and its list. A computer tries again every 5 minutes, and a phone when the person asks. Both offer to join again. Only a signed entry that removes the device makes it delete its keys.
+The relay's `not_listed` and `gone` are only its word. A device then stops using Globe Connect, says so, and keeps its keys and its list. A computer tries again every 5 minutes, and a phone when the person asks. Both offer to join again. Only a signed entry that removes the device makes it delete its keys. So does the person who leaves with it. A computer then also deletes what an earlier run left in the folder: a damaged file, or half of one. It does the same when it joins anew.
 
 ## On the computer's screen
 

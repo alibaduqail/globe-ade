@@ -471,7 +471,9 @@ test('a relay that says no or nothing never gets two entries for one place', asy
     return what;
   };
   r.relay.instead = answer('conflict');
-  assert.equal((await r.actions.remove(computer.device.id, [], 3))?.code, 'conflict');
+  const refused = await r.actions.remove(computer.device.id, [], 3);
+  assert.equal(refused?.code, 'conflict');
+  assert.match(refused.message, /tries again/);
   assert.equal(got.length, 1, 'its word alone is no reason to try again');
   // The person tries something else, and the connection breaks before the answer.
   r.clock.advance(1_000);
@@ -479,7 +481,8 @@ test('a relay that says no or nothing never gets two entries for one place', asy
   const second = r.actions.remove(server.device.id, [], 3);
   await settle();
   await r.reconnect();
-  assert.equal((await second)?.code, 'lost');
+  // Only the first wish is kept, so nobody is told that this one is.
+  assert.deepEqual([(await second)?.code, /Try again/.test((await second)!.message)], ['lost', true]);
   assert.equal(got.length, 3);
   assert.deepEqual(new Set(got.map((entry) => entry.body)).size, 1);
 
@@ -491,6 +494,30 @@ test('a relay that says no or nothing never gets two entries for one place', asy
   assert.equal(again.reopened(), 1);
   assert.equal(r.relay.list.entries[3]!.body, got[0]!.body);
   assert.equal(JSON.parse(r.secrets.get(CONNECT_KEY)!).signed, undefined);
+});
+
+test('approving: a device that is added later than the approval is said', async () => {
+  for (const instead of ['conflict', 'silence'] as const) {
+    const r = await joined();
+    const { request } = await requestOf(r);
+    r.actions.openRequest(request.id);
+    await settle();
+    r.relay.instead = () => instead;
+    const approval = r.actions.approve(request.id);
+    await settle();
+    r.relay.instead = null;
+    await r.reconnect();
+    assert.match((await approval)!.message, /may still be added later/);
+    await settle();
+    const { requests, devices } = r.state('joined');
+    assert.deepEqual(devices.map((one) => one.name), ['This phone', 'Second phone']);
+    assert.deepEqual(
+      requests.map((one) => [one.device, one.code, one.approved]),
+      [[request.device, null, true]],
+    );
+    r.actions.closeRequest(requests[0]!.id);
+    assert.deepEqual(r.state('joined').requests, []);
+  }
 });
 
 test('what was wanted next follows after the entry that was signed before', async () => {

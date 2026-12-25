@@ -62,7 +62,7 @@ fn it_comes_back_as_it_was_and_only_its_owner_can_read_it() {
 }
 
 #[test]
-fn a_file_that_cannot_be_read_is_never_written_over() {
+fn a_file_that_cannot_be_read_stays_until_the_computer_joins_anew() {
     let dir = tempfile::tempdir().expect("folder");
     let folder = dir.path().to_owned();
     computer(&folder);
@@ -76,12 +76,36 @@ fn a_file_that_cannot_be_read_is_never_written_over() {
         assert!(Members::load(&folder).is_err());
         assert_eq!(fs::read_to_string(&file).expect("file"), bad);
         computer(&folder);
-        let kept = fs::read_dir(&folder).expect("folder").flatten();
-        let mut kept = kept.map(|entry| fs::read_to_string(entry.path()).expect("file"));
-        assert!(kept.any(|text| text == bad), "the damaged file is gone");
         assert!(Members::load(&folder).expect("readable").is_some());
-        thread::sleep(Duration::from_millis(2));
+        assert_eq!(files(&folder), [FILE]);
     }
+}
+
+fn files(folder: &Path) -> Vec<String> {
+    let files = fs::read_dir(folder).expect("folder").flatten();
+    files
+        .map(|file| file.file_name().into_string().expect("name"))
+        .collect()
+}
+
+#[test]
+fn no_old_file_with_keys_stays_after_leaving_or_joining_anew() {
+    let dir = tempfile::tempdir().expect("folder");
+    let old = || {
+        for name in [
+            "device.unreadable-1.json",
+            "device.unreadable-2.json",
+            ".tmpAbCdEf",
+        ] {
+            fs::write(dir.path().join(name), "keys").expect("write");
+        }
+    };
+    old();
+    let members = computer(dir.path());
+    assert_eq!(files(dir.path()), [FILE]);
+    old();
+    members.leave().expect("deleted");
+    assert_eq!(files(dir.path()), [""; 0]);
 }
 
 #[test]

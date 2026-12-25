@@ -26,6 +26,9 @@ const CLOCK: &str = "This computer’s clock is wrong. Set the right date and ti
 const NOT_REMOVED: &str = "The device has no access to this computer, but your other devices \
      don’t know it yet. Globe tries again when it connects the next time.";
 const NOT_ADDED: &str = "The device couldn’t be added. Try again.";
+/// The entry is signed, so the relay can still take it.
+const NOT_ADDED_YET: &str = "The device wasn’t added now, but it may still be added later. If you \
+     don’t want it, remove it from the list then.";
 const BUSY: &str = "Globe Connect can’t take this computer now. Globe goes on trying.";
 const JUNK: &str = "Globe Connect sent something that isn’t right. Globe goes on trying.";
 const NEWER: &str =
@@ -343,6 +346,7 @@ impl Worker {
                 return Ended::Look;
             }
             // Before the relay's list came, an entry would be for an old one.
+            self.added_late(members);
             if line.ready {
                 while let Err(why) = line.sign_next(members) {
                     self.unsigned(members, line, why);
@@ -352,6 +356,7 @@ impl Worker {
                     None => self.state = State::On,
                 }
             }
+            self.adding = members.adding();
             self.requests = line.requests();
             let said = match self.or(line.control.next()).await {
                 Woken::Done(Some(said)) => said,
@@ -368,6 +373,22 @@ impl Worker {
             if let Some(ended) = self.heard(joined, line, said) {
                 return ended;
             }
+        }
+    }
+
+    /// Says so when a device came onto the list after its approval was no longer
+    /// on the screen, whoever brought the entry.
+    fn added_late(&mut self, members: &Members) {
+        let Some(device) = self.adding.take() else {
+            return;
+        };
+        let shown = self.let_in.iter().any(|one| one.device == device.id);
+        if !shown && members.list().device(&device.id).is_some() {
+            self.notice = Some(format!(
+                "{} was added to your devices. You approved it earlier. If you don’t want it, \
+                 remove it from the list.",
+                one_line(&device.name)
+            ));
         }
     }
 
@@ -477,6 +498,9 @@ impl Worker {
                 line.unapprove(&device);
                 why = NOT_ADDED;
             }
+        }
+        if members.adding().is_some() {
+            why = NOT_ADDED_YET;
         }
         self.notice = Some(why.into());
     }

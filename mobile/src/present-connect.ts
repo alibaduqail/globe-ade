@@ -261,6 +261,12 @@ export function powers(kind: DeviceRow['kind']): string {
 
 export function requestText({ name, opened, code, approved }: RequestRow) {
   const shown = visible(name);
+  if (approved && !code) {
+    return {
+      title: `${shown} was added`,
+      text: `${shown} was added to your devices. You approved it earlier. If you don’t want it, remove it from the list.`,
+    };
+  }
   if (approved) {
     return {
       title: `${shown} is in`,

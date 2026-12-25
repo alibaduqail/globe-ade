@@ -59,7 +59,8 @@ export type RequestRow = {
   code: string | null;
   /**
    * It is on the list now. The person may still have to compare the code on
-   * the new device, so this stays until they close it.
+   * the new device, so this stays until they close it. Without a code it came
+   * onto the list later, when nobody looked at the approval any more.
    */
   approved: boolean;
 };
@@ -77,12 +78,26 @@ const WRONG_CLOCK = refusal(
   'The clock of this phone is wrong. Set the right date and time, then try again.',
 );
 
+/** For an entry that is signed and saved. The relay can still take it. */
+function notAppendedYet(code: string, change: Change): Refusal {
+  if ('add' in change) {
+    return refusal(
+      code,
+      "The device wasn't added now, but it may still be added later. If you don't want it, remove it from the list then.",
+    );
+  }
+  return refusal(code, "That didn't work now. This phone tries again when it connects the next time.");
+}
+
+const isSame = (a: Change, { add, remove }: Body) =>
+  'add' in a ? a.add.id === add?.id : String(a.remove) === String(remove);
+
 function notAppended(code: string): Refusal {
   switch (code) {
     case 'offline':
       return refusal(code, 'This phone is not connected to Globe Connect.');
     case 'lost':
-      return refusal(code, 'The connection was lost. This phone tries again once it is back.');
+      return refusal(code, 'The connection was lost. Try again once it is back.');
     case 'could_not_save':
       return refusal(code, "The phone couldn't save this, so nothing was changed. Try again.");
     case 'too_many_devices':
@@ -162,6 +177,8 @@ export function createMembership(
   let newer = false;
   /** What was approved here, until the person has seen enough of it. */
   let approved: RequestRow[] = [];
+  /** The device whose approval waits for its answer now. */
+  let approving: string | null = null;
   let ids = 0;
   const replies = new Map<number, (code: string) => void>();
   /** One merge at a time, each on top of the one before. */
@@ -279,12 +296,14 @@ export function createMembership(
       }
       if (over) return null;
       if (list !== saved.list) {
+        const added = saved.signed && (JSON.parse(saved.signed.body) as Body).add;
         keep({ ...saved, list, signed: undefined });
         if (!isListed(keys.id)) {
           stop();
           on.removed();
           return null;
         }
+        if (added && added.id !== approving && isListed(added.id)) approved = [...approved, late(added)];
         on.changed();
       }
       return problem;
@@ -292,6 +311,17 @@ export function createMembership(
     merging = merged;
     return merged;
   }
+
+  /** A device that came onto the list after its approval had failed or was lost. */
+  const late = ({ id, name, kind }: Device): RequestRow => ({
+    id: -++ids,
+    device: id,
+    name,
+    kind,
+    opened: false,
+    code: null,
+    approved: true,
+  });
 
   async function fromRelay(entries: unknown[]) {
     const problem = await merge(entries);
@@ -395,7 +425,9 @@ export function createMembership(
       // Somebody else was first, so it is signed anew after theirs. But the
       // relay's word alone, without their entry, is no reason to try again.
       const moved = saved.list.entries.length > length;
-      if (!moved || (code !== 'done' && code !== 'conflict')) return notAppended(code);
+      if (moved && (code === 'done' || code === 'conflict')) continue;
+      const kept = saved.signed && change && isSame(change, JSON.parse(saved.signed.body) as Body);
+      return kept ? notAppendedYet(code, change) : notAppended(code);
     }
   }
 
@@ -462,7 +494,9 @@ export function createMembership(
       const device = approver.approve(id);
       const row = live().find((one) => one.id === id);
       if (!device || !row) return notAppended('gone');
+      approving = device.id;
       const refused = await append(() => (isListed(device.id) ? null : { add: device }));
+      approving = null;
       if (refused) return refused;
       approved = [...approved, { ...row, approved: true }];
       on.changed();

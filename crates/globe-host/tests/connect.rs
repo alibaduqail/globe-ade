@@ -376,6 +376,35 @@ fn a_relay_that_says_no_or_nothing_never_gets_two_entries_for_one_place() {
 }
 
 #[test]
+fn a_device_that_is_added_late_is_said() {
+    let (script, mut globe) = Script::new();
+    let list = testing::household();
+    let mut line = script.line();
+    line.list(&list);
+    globe.until(|s| s.state == State::On);
+    globe.connect.shutdown();
+    // The connection broke right after the approval.
+    let add = Change::Add(testing::known("tablet").device);
+    let signed = globe.members().next_entry(Some(&add), 5).unwrap();
+    assert!(signed.is_some());
+    let relay = Relay::at(&format!("http://{}", script.0.local_addr().unwrap()));
+    globe.again(Arc::new(relay.unwrap()), Kind::Computer);
+    let mut line = script.line();
+    line.list(&list);
+    let first = line.hears("append");
+    line.conflict(&first);
+    globe.until(|s| notice(s, "it may still be added later"));
+    drop(line);
+    let mut line = script.line();
+    line.list(&list);
+    let again = line.hears("append");
+    assert_eq!(again["entry"], first["entry"]);
+    line.done(&again);
+    let status = globe.until(|s| notice(s, "was added to your devices"));
+    assert!(names(&status).contains(&"Test tablet"));
+}
+
+#[test]
 fn leaving_waits_for_the_answer_to_its_last_try() {
     let (script, mut globe) = Script::new();
     let mut list = testing::household();

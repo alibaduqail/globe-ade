@@ -237,6 +237,7 @@ test('a request says what the device will be able to do, and when a code is gone
   assert.match(requestText({ ...row, code: null }).text, /^Waiting for the code/);
   assert.match(requestText({ ...row, code: null, opened: false }).text, /^The connection was lost/);
   assert.equal(requestText({ ...row, approved: true }).title, 'Box is in');
+  assert.equal(requestText({ ...row, approved: true, code: null }).title, 'Box was added');
 });
 
 test('removing a device offers those it had let in, and never this phone', () => {

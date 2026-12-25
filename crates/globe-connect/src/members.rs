@@ -128,6 +128,20 @@ fn write(folder: &Path, file: &File) -> io::Result<()> {
     fs::File::open(folder)?.sync_all()
 }
 
+/// Deletes what an earlier run left beside the file: a damaged one that it had
+/// set aside, or one that it had only half written. Both can hold private keys.
+fn delete_old(folder: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("device.unreadable-") || name.starts_with(".tmp") {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 fn read(bytes: &[u8]) -> Option<(File, Keys, List)> {
     let file: File = serde_json::from_slice(bytes).ok()?;
     let keys = Keys::from_secrets(decode(&file.sign)?, decode(&file.channel)?);
@@ -163,7 +177,7 @@ impl Members {
     }
 
     /// Keeps what joining gave. It is on disk when this returns. A file that is
-    /// there already could not be read, so it is moved aside and kept.
+    /// there already could not be read, and its keys are of no more use.
     pub fn join(
         folder: &Path,
         keys: Keys,
@@ -171,11 +185,6 @@ impl Members {
         who: String,
         list: List,
     ) -> io::Result<Self> {
-        let old = folder.join(FILE);
-        if old.exists() {
-            let kept = format!("device.unreadable-{}.json", crate::relay::now());
-            fs::rename(&old, folder.join(kept))?;
-        }
         let members = Self {
             folder: folder.to_owned(),
             keys,
@@ -193,6 +202,8 @@ impl Members {
             hooks: Mutex::default(),
         };
         write(folder, &members.file(&members.read()))?;
+        // Leaving tries it again, and says if it can't.
+        let _ = delete_old(folder);
         Ok(members)
     }
 
@@ -386,6 +397,15 @@ impl Members {
         Ok(Some((entry, change.clone())))
     }
 
+    /// The device that this computer signed in, while its entry is not on the
+    /// list. The relay can still put it there.
+    pub fn adding(&self) -> Option<Device> {
+        match change_of(self.read().signed.as_ref()?) {
+            Ok(Change::Add(device)) => Some(device),
+            _ => None,
+        }
+    }
+
     /// The devices whose removal the relay does not have yet.
     pub fn removing(&self) -> Vec<String> {
         self.read().removing.clone()
@@ -398,9 +418,10 @@ impl Members {
             inner.on = false;
         });
         match fs::remove_file(self.folder.join(FILE)) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-            _ => fs::File::open(&self.folder)?.sync_all(),
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => delete_old(&self.folder)?,
         }
+        fs::File::open(&self.folder)?.sync_all()
     }
 
     /// Reads the first message of an opener, and answers it.

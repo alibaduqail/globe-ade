@@ -9,7 +9,7 @@ use crate::{
 use globe_core::session::RequestId;
 use globe_engine::{
     engine::{Engine, Heard, Notice, ThreadHandle},
-    thread::{Acted, Action, Done, Refusal, Thread},
+    thread::{Acted, Action, Done, Refusal, Thread, unsent},
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 mod allowed;
 mod answer_keys;
+mod attach;
 mod background;
 mod bring;
 mod checkout;
@@ -29,6 +30,7 @@ mod mentions;
 mod permissions;
 mod queue;
 mod requests;
+mod resend;
 pub(crate) mod scratch;
 mod selection;
 use checkout::Page;
@@ -116,6 +118,14 @@ pub(crate) struct Chat {
     unshown: Option<Instant>,
     shown: Option<Shown>,
     draft_save: Option<Task<()>>,
+    /// The prompt that has left the composer and that the agent doesn't have yet.
+    outgoing: Option<resend::Outgoing>,
+    /// How many replies were over when the user stopped one.
+    stopped: Option<usize>,
+    /// The reply whose prompt Up brought back.
+    recalled: Option<usize>,
+    /// The queued message that is being rewritten.
+    rewriting: Option<queue::Rewriting>,
     rename: Option<Entity<InputState>>,
     keys: answer_keys::AnswerKeys,
 }
@@ -157,6 +167,10 @@ impl Chat {
             unshown: None,
             shown: None,
             draft_save: None,
+            outgoing: None,
+            stopped: None,
+            recalled: None,
+            rewriting: None,
             rename: None,
             keys: Default::default(),
         }
@@ -352,7 +366,18 @@ impl Chat {
         }
     }
 
+    /// Back to the composer from something in it. A tool beside the chat has no
+    /// part in that, and the next words must not go to its shell.
+    fn focus_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tools.docked && self.picker.is_none() && !self.thread.archived() {
+            self.draft(window, cx).focus_handle(cx).focus(window, cx);
+        } else {
+            self.focus(window, cx);
+        }
+    }
+
     pub fn shutdown(&mut self) {
+        self.keep_rewriting();
         self.tools = Tools::default();
         self.listening = None;
         self.thread.close();
@@ -363,11 +388,14 @@ impl Chat {
         self.follow_quiet(cx);
     }
 
-    /// Copies the composer into the record. The file follows once typing
-    /// pauses, or when the chat shuts down.
+    /// Copies the composer into the record, after a prompt that is still on its
+    /// way. The file follows once typing pauses, or when the chat shuts down.
     fn keep_draft(&mut self, cx: &mut Context<Self>) {
-        let value = self.draft_value(cx);
-        let kept = self.thread.desk(Action::KeepDraft(value.to_string()));
+        let mut value = self.draft_value(cx).to_string();
+        if let Some(outgoing) = &self.outgoing {
+            value = unsent(&outgoing.text, &value);
+        }
+        let kept = self.thread.desk(Action::KeepDraft(value));
         if kept != Ok(Done::Yes) {
             return;
         }
@@ -408,11 +436,19 @@ impl Chat {
         send: fn(String) -> Action,
     ) -> Acted {
         loop {
-            let text = self.draft(window, cx).read(cx).value();
+            let field = self.draft(window, cx);
+            let text = field.read(cx).value();
             self.expect_same_models(cx);
             let sent = self.thread.desk_if_heard(send(text.to_string()));
+            if matches!(sent, Some(Ok(_))) {
+                field.update(cx, |field, cx| field.set_value("", window, cx));
+                self.outgoing = Some(resend::Outgoing::new(text.into(), cx));
+            }
             self.hear(window, cx);
             if let Some(sent) = sent {
+                if sent.is_ok() {
+                    self.keep_draft(cx);
+                }
                 return sent;
             }
         }
@@ -430,6 +466,7 @@ impl Chat {
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
+        self.stopped = Some(self.finished_turns().0);
         let _ = self.thread.desk(Action::Stop);
         self.follow_quiet(cx);
     }
@@ -454,8 +491,13 @@ impl Chat {
     /// part. Call it after every operation that can send, or move the thread to
     /// another folder. The engine calls it for what the agent says.
     fn hear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Asked first, so that whatever ended the wait is in the news.
+        let over = !self.thread.busy();
         let news = self.thread.take_news();
         if news.is_empty() {
+            if over {
+                self.take_back(window, cx);
+            }
             return;
         }
         // A frame is on its way already, or this chat isn't on screen.
@@ -471,7 +513,10 @@ impl Chat {
                 Notice::Taken { queued } => {
                     self.mentions = Default::default();
                     if queued {
-                        self.clear_draft(window, cx);
+                        // A decline can join the queue too, and it is still in the composer.
+                        if self.outgoing.take().is_none() {
+                            self.clear_draft(window, cx);
+                        }
                         self.track_reply(cx);
                         cx.notify();
                     } else {
@@ -479,7 +524,9 @@ impl Chat {
                     }
                 }
                 Notice::Sent(text) => {
-                    if self.draft_value(cx).as_ref() == text {
+                    if self.outgoing.take_if(|out| out.text == text).is_some() {
+                        self.keep_draft(cx);
+                    } else if self.draft_value(cx).as_ref() == text {
                         self.clear_draft(window, cx);
                     }
                 }
@@ -503,6 +550,9 @@ impl Chat {
                     }
                 }
             }
+        }
+        if over {
+            self.take_back(window, cx);
         }
         let request = self.thread.request_id();
         if self.asked != request {
@@ -579,7 +629,7 @@ impl Chat {
                 self.follow_quiet(cx);
             }
         }
-        self.focus(window, cx);
+        self.focus_draft(window, cx);
         cx.notify();
     }
 

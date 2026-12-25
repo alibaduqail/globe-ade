@@ -421,6 +421,7 @@ mod composer;
 mod follow;
 mod readable;
 mod replies;
+mod typing;
 mod worktrees;
 
 #[gpui::test]

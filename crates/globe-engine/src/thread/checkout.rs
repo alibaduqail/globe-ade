@@ -156,7 +156,7 @@ impl Thread {
 
     fn branch_for(&self, prompt: &str) -> String {
         let words = if self.record.untitled() {
-            prompt
+            super::opening(prompt)
         } else {
             &self.record.title
         };

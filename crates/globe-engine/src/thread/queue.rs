@@ -14,26 +14,37 @@ use std::collections::VecDeque;
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(from = "VecDeque<Submission>")]
 pub struct Queue {
-    messages: VecDeque<Submission>,
-    /// How many messages have left the front, which tells the first ones apart.
-    taken: usize,
+    messages: VecDeque<Waiting>,
+    /// The number of the next message to join.
+    next: usize,
     pub(super) sending: bool,
     pub(super) paused: bool,
+    /// The message being rewritten. The ones before it still go out, and it
+    /// waits for the new words.
+    held: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+struct Waiting {
+    /// Stays the same wherever the message moves in the queue.
+    number: usize,
+    prompt: Submission,
 }
 
 impl From<VecDeque<Submission>> for Queue {
     fn from(messages: VecDeque<Submission>) -> Self {
-        Self {
-            messages,
+        let mut queue = Self {
             paused: true,
             ..Self::default()
-        }
+        };
+        messages.into_iter().for_each(|prompt| queue.join(prompt));
+        queue
     }
 }
 
 impl Serialize for Queue {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.messages.serialize(serializer)
+        serializer.collect_seq(self.messages.iter().map(|waiting| &waiting.prompt))
     }
 }
 
@@ -44,6 +55,7 @@ impl Queue {
     pub(crate) fn release(&mut self, deliveries: &[Delivery]) {
         for message in &mut self.messages {
             message
+                .prompt
                 .id
                 .take_if(|(id, _)| deliveries.iter().any(|d| d.id == *id));
         }
@@ -57,10 +69,6 @@ impl Queue {
         self.messages.len()
     }
 
-    pub fn taken(&self) -> usize {
-        self.taken
-    }
-
     /// The first prompt is on its way to the agent.
     pub fn sending(&self) -> bool {
         self.sending
@@ -70,20 +78,34 @@ impl Queue {
         self.paused
     }
 
-    /// The first line of the next prompt.
-    pub fn preview(&self) -> Option<&str> {
-        self.messages.front().map(Submission::preview)
+    /// The number and the first words of every waiting prompt.
+    pub fn previews(&self) -> impl Iterator<Item = (usize, &str)> {
+        let messages = self.messages.iter();
+        messages.map(|waiting| (waiting.number, waiting.prompt.preview()))
+    }
+
+    /// All of the message with this number, while it waits.
+    pub fn text(&self, number: usize) -> Option<&str> {
+        let place = self.place(number)?;
+        Some(self.messages[place].prompt.entry().1)
     }
 
     /// Every waiting prompt, with the change id of a remote client's.
     pub fn prompts(&self) -> impl Iterator<Item = (Option<&str>, &str)> {
-        self.messages.iter().map(Submission::entry)
+        self.messages.iter().map(|waiting| waiting.prompt.entry())
     }
 
-    fn pop(&mut self) -> Option<Submission> {
-        let next = self.messages.pop_front()?;
-        self.taken += 1;
-        Some(next)
+    fn join(&mut self, prompt: Submission) {
+        let number = self.next;
+        self.next += 1;
+        self.messages.push_back(Waiting { number, prompt });
+    }
+
+    /// Where a message is that isn't on its way.
+    fn place(&self, number: usize) -> Option<usize> {
+        let mut messages = self.messages.iter();
+        let place = messages.position(|waiting| waiting.number == number)?;
+        (place > 0 || !self.sending).then_some(place)
     }
 }
 
@@ -143,7 +165,7 @@ impl Thread {
         }
         let mut next = Submission::new(self, catalog, text.to_owned());
         next.id = id;
-        self.record.queue.messages.push_back(next);
+        self.record.queue.join(next);
         // The same save takes the text out of the draft.
         if self.record.draft == text {
             self.record.draft.clear();
@@ -156,13 +178,34 @@ impl Thread {
     /// Whether the next queued prompt would still go where it was written to go.
     pub fn next_matches(&self, catalog: &Catalog) -> bool {
         let next = self.record.queue.messages.front();
-        next.is_some_and(|next| next.matches(self, catalog))
+        next.is_some_and(|next| next.prompt.matches(self, catalog))
     }
 
-    /// Lets a paused queue go on.
+    /// Whether [`Thread::resume_queue`] would do any good now.
+    pub fn can_resume(&self, catalog: &Catalog) -> bool {
+        self.record.queue.paused
+            && !self.record.queue.sending
+            && !self.stopping
+            && self.preparing.is_none()
+            && !self.archived()
+            && self.next_matches(catalog)
+    }
+
+    /// Lets a paused queue go on, now or when the running reply ends.
     pub fn resume_queue(&mut self, catalog: &Catalog) -> Result<(), Refusal> {
+        if !self.can_resume(catalog) {
+            return Err(Refusal::Busy);
+        }
         self.record.queue.paused = false;
         self.clear_error();
+        self.go_on(catalog)
+    }
+
+    /// Sends the next prompt, unless that has to wait for the running reply.
+    fn go_on(&mut self, catalog: &Catalog) -> Result<(), Refusal> {
+        if self.busy() || self.record.queue.paused {
+            return Ok(());
+        }
         self.advance(catalog)
     }
 
@@ -170,6 +213,11 @@ impl Thread {
         let Some(next) = self.record.queue.messages.front() else {
             return Err(Refusal::NothingQueued);
         };
+        // Its new words come soon, so this is no reason to pause.
+        if self.record.queue.held == Some(next.number) {
+            return Err(Refusal::Held);
+        }
+        let next = &next.prompt;
         let refusal = if self.record.queue.paused {
             Some(Refusal::Paused)
         } else if self.record.queue.sending {
@@ -214,32 +262,55 @@ impl Thread {
                 .queue
                 .messages
                 .front()
-                .is_some_and(|m| m.is(text))
+                .is_some_and(|waiting| waiting.prompt.is(text))
         {
-            self.record.queue.pop();
+            self.record.queue.messages.pop_front();
             self.record.queue.sending = false;
             return true;
         }
         false
     }
 
-    /// Takes the next prompt back, to be edited.
-    pub fn take_queued(&mut self) -> Result<String, Refusal> {
-        if self.record.queue.sending {
+    /// Keeps a message back while it is being rewritten, or lets it go on. The
+    /// rest of the queue doesn't pause.
+    pub fn hold_queued(&mut self, catalog: &Catalog, held: Option<usize>) -> Result<(), Refusal> {
+        if let Some(number) = held
+            && self.record.queue.place(number).is_none()
+        {
             return Err(Refusal::Sending);
         }
-        let next = self.record.queue.pop().ok_or(Refusal::NothingQueued)?;
-        self.record.queue.paused = true;
-        // The owner puts the text in the draft, and one save has to hold both.
-        self.dirty = true;
-        Ok(next.into_draft())
+        let queue = &mut self.record.queue;
+        if std::mem::replace(&mut queue.held, held) == held || queue.is_empty() {
+            return Ok(());
+        }
+        self.go_on(catalog)
     }
 
-    pub fn remove_queued(&mut self) -> Result<(), Refusal> {
-        if self.record.queue.sending {
-            return Err(Refusal::Sending);
+    /// Gives a message other words. It keeps its place, and goes to the model,
+    /// effort and permissions selected now, as if it had been written again.
+    pub fn rewrite_queued(
+        &mut self,
+        catalog: &Catalog,
+        number: usize,
+        text: &str,
+    ) -> Result<(), Refusal> {
+        if text.trim().is_empty() {
+            return Err(Refusal::Empty);
         }
-        self.record.queue.pop().ok_or(Refusal::NothingQueued)?;
+        let place = self.record.queue.place(number).ok_or(Refusal::Sending)?;
+        let mut prompt = Submission::new(self, catalog, text.to_owned());
+        let old = &mut self.record.queue.messages[place].prompt;
+        prompt.id = old.id.take();
+        *old = prompt;
+        self.save();
+        Ok(())
+    }
+
+    pub fn remove_queued(&mut self, number: usize) -> Result<(), Refusal> {
+        let queue = &mut self.record.queue;
+        let place = queue.place(number).ok_or(Refusal::Sending)?;
+        queue.messages.remove(place);
+        queue.held.take_if(|held| *held == number);
         self.save();
         Ok(())
     }
@@ -261,7 +332,7 @@ mod tests {
         for id in ["went", "waits"] {
             let mut next = Submission::new(&thread, &Catalog::loading(), format!("It {id}"));
             next.id = Some((id.into(), Delivered::Queued));
-            queue.messages.push_back(next);
+            queue.join(next);
         }
         let saved = serde_json::to_string(&queue).unwrap();
         let mut loaded: Queue = serde_json::from_str(&saved).unwrap();

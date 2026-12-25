@@ -1,5 +1,9 @@
 pub use crate::store::{History, Listing};
-use crate::{accounts::Provider, models::Model, thread::Queue};
+use crate::{
+    accounts::Provider,
+    models::Model,
+    thread::{Queue, opening},
+};
 use globe_core::{
     git::Worktree,
     runtime::Permissions,
@@ -352,14 +356,14 @@ impl Record {
     /// The title. A draft without one goes by its first words.
     pub fn heading(&self) -> Cow<'_, str> {
         if self.untitled() && self.drafted() {
-            summary(&self.draft).into()
+            summary(opening(&self.draft)).into()
         } else {
             self.title.as_str().into()
         }
     }
 
     pub fn name_after(&mut self, prompt: &str) {
-        self.title = summary(prompt);
+        self.title = summary(opening(prompt));
     }
 
     /// Records activity, which also reopens a settled thread.

@@ -34,17 +34,15 @@ pub enum Action {
         request: RequestId,
         reply: Reply,
     },
-    /// `first` is [`Queue::taken`](super::Queue::taken) as the button was drawn.
-    /// Once the queue has moved on, these three do nothing.
-    ResumeQueue {
-        first: usize,
+    ResumeQueue,
+    /// A message goes by its number in [`Queue::previews`](super::Queue::previews).
+    /// Once it has left the queue, these three refuse.
+    HoldQueued(Option<usize>),
+    RewriteQueued {
+        number: usize,
+        text: String,
     },
-    TakeQueued {
-        first: usize,
-    },
-    RemoveQueued {
-        first: usize,
-    },
+    RemoveQueued(usize),
     SetModel(Model),
     SetEffort(String),
     StartFresh(usize),
@@ -74,8 +72,6 @@ pub enum Done {
     Yes,
     /// There was nothing to do.
     No,
-    /// The queued prompt that came back to be edited.
-    Text(String),
 }
 
 pub type Acted = Result<Done, Refusal>;
@@ -112,16 +108,12 @@ impl Thread {
             Action::Answer { request, reply } => {
                 return self.answer(catalog, &request, reply).map(done);
             }
-            Action::ResumeQueue { first }
-            | Action::TakeQueued { first }
-            | Action::RemoveQueued { first }
-                if first != self.queue().taken() =>
-            {
-                return Ok(Done::No);
+            Action::ResumeQueue => return self.resume_queue(catalog).map(done),
+            Action::HoldQueued(held) => return self.hold_queued(catalog, held).map(done),
+            Action::RewriteQueued { number, text } => {
+                return self.rewrite_queued(catalog, number, &text).map(done);
             }
-            Action::ResumeQueue { .. } => return self.resume_queue(catalog).map(done),
-            Action::TakeQueued { .. } => return self.take_queued().map(Done::Text),
-            Action::RemoveQueued { .. } => return self.remove_queued().map(done),
+            Action::RemoveQueued(number) => return self.remove_queued(number).map(done),
             Action::StartFresh(turn) => return self.start_fresh(turn).map(done),
             Action::ChangePermissionsAtTheComputer(permissions) => {
                 return self

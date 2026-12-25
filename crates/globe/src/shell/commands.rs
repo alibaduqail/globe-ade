@@ -12,7 +12,7 @@ use crate::{
     press::{Fixed, Press},
 };
 use gpui::{prelude::*, *};
-use std::{path::PathBuf, time::SystemTime};
+use std::{cmp::Reverse, path::PathBuf, time::SystemTime};
 
 enum Destination {
     Space(PathBuf),
@@ -31,6 +31,9 @@ enum Destination {
     Settle,
     Back,
     Model,
+    ResumeQueue,
+    EditQueued(usize),
+    RemoveQueued(usize),
     Pin,
     Rename,
     Archive,
@@ -127,6 +130,19 @@ impl Shell {
             };
             add(title, &keys(&SettleThread), Destination::Settle);
         }
+        if current.can_resume_queue(cx) {
+            add(
+                "Resume queue",
+                "Action · Messages that wait",
+                Destination::ResumeQueue,
+            );
+        }
+        if let Some(number) = current.first_queued() {
+            let edit = Destination::EditQueued(number);
+            add("Edit queued message", "Action · The next one", edit);
+            let remove = Destination::RemoveQueued(number);
+            add("Remove queued message", "Action · The next one", remove);
+        }
         if current.can_open_tool(cx) {
             add("Choose model", "Action", Destination::Model);
         }
@@ -143,11 +159,12 @@ impl Shell {
             let title = if facts.archived { "Restore" } else { "Archive" };
             add(&format!("{title} thread"), "Action", Destination::Archive);
         }
-        // Among equal matches, the ones of the space on screen come first.
-        let (others, here) = (&self.spaces[..], &self.spaces[self.active]);
-        let others = others.iter().filter(|space| space.id() != here.id());
         let now = millis(SystemTime::now());
-        for space in std::iter::once(here).chain(others) {
+        // Equal matches keep this order: the space on screen, then the ones used last.
+        let mut spaces: Vec<_> = (0..self.spaces.len()).collect();
+        spaces.sort_by_key(|&i| (i != self.active, Reverse(self.spaces[i].project.used_ms)));
+        for &i in &spaces {
+            let space = &self.spaces[i];
             let twins = space.twins(cx);
             let name = space.project.name();
             add(
@@ -254,6 +271,11 @@ impl Shell {
                     (Some(Destination::Settle), _) => chat.toggle_settled(cx),
                     (Some(Destination::Back), _) => chat.leave_tool(w, cx),
                     (Some(Destination::Model), _) => chat.choose_model(w, cx),
+                    (Some(Destination::ResumeQueue), _) => chat.resume_queue(w, cx),
+                    (Some(&Destination::EditQueued(number)), _) => {
+                        chat.rewrite_queued(number, w, cx);
+                    }
+                    (Some(&Destination::RemoveQueued(number)), _) => chat.remove_queued(number, cx),
                     (Some(Destination::Pin), _) => chat.toggle_pin(cx),
                     (Some(Destination::Rename), _) => chat.start_rename(w, cx),
                     (Some(Destination::Archive), _) => chat.toggle_archive(w, cx),

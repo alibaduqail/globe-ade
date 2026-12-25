@@ -9,6 +9,9 @@ use globe_engine::thread::Thread;
 use gpui::{prelude::*, *};
 use gpui_component::input::Textarea;
 
+/// Where a file can be dropped, all of which leads to the composer.
+const CHAT: &str = "chat";
+
 impl Chat {
     fn welcome(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let heading = div()
@@ -57,8 +60,16 @@ impl Chat {
 
     fn composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let draft = self.draft(window, cx);
+        let focus = draft.focus_handle(cx);
         let root = div()
             .debug_selector(|| "composer".into())
+            .group_drag_over::<ExternalPaths>(CHAT, |s| s.border_color(ui::ACCENT))
+            // All of the box is the place to write. The buttons in it keep their
+            // presses, and the pane around it would take the focus.
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                focus.focus(window, cx);
+                window.prevent_default();
+            })
             .flex()
             .flex_col()
             .flex_shrink_0()
@@ -70,12 +81,18 @@ impl Chat {
             .py(px(12.))
             .gap(px(9.))
             .children(self.queue_bar(cx));
-        self.with_mentions(root, cx)
+        let root = self.with_recall(root, cx);
+        let chat = cx.entity().downgrade();
+        self.with_mentions(root, window, cx)
             .child(
                 Textarea::new(&draft)
                     .appearance(false)
                     .bordered(false)
                     .aria_label("Message agent")
+                    .on_paste(move |item, window, cx| {
+                        chat.update(cx, |chat, cx| chat.paste(item, window, cx))
+                            .unwrap_or_default()
+                    })
                     .w_full()
                     .text_size(px(15.)),
             )
@@ -180,8 +197,15 @@ impl Chat {
             .px(inset)
             .pb(inset)
             .gap(px(10.));
+        let outgoing = self.outgoing_view();
         if empty {
-            body = body.child(self.welcome(cx));
+            // Where the transcript is about to show it.
+            body = body.child(match outgoing {
+                Some(outgoing) => outgoing.flex_1().min_h_0().overflow_hidden().pt(px(26.)),
+                None => self.welcome(cx),
+            });
+        } else {
+            body = body.children(outgoing);
         }
         if let Some(error) = self.thread.error() {
             body = body.child(
@@ -250,6 +274,7 @@ impl Chat {
                 .children(self.background_bar(cx))
                 .children(self.bring_bar(cx))
                 .children(self.handoff_bar(cx))
+                .children(self.again_bar(cx))
                 .child(self.composer(window, cx));
         }
         body = body.children(self.checkout_line(cx));
@@ -258,6 +283,13 @@ impl Chat {
             .flex()
             .flex_col()
             .relative()
+            .when(!self.thread.archived(), |chat| {
+                chat.group(CHAT)
+                    .on_drag_move(super::attach::feel)
+                    .on_drop(cx.listener(|this, dropped: &ExternalPaths, window, cx| {
+                        this.attach(dropped.paths(), window, cx);
+                    }))
+            })
             .child(self.header(show_tools, window, cx))
             .child(
                 div()

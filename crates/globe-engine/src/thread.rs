@@ -48,6 +48,8 @@ pub use log::{Change, TurnHeader};
 pub use queue::Queue;
 pub use requests::{Reply, denial};
 use submission::Submission;
+pub(crate) use submission::opening;
+pub use submission::unsent;
 
 /// The longest that text an agent sent stays only in memory.
 const SAVE_EVERY: Duration = Duration::from_secs(2);
@@ -788,8 +790,8 @@ impl Thread {
                 self.record.name_after(text);
             }
             // Words written since then are still unsent.
-            if self.record.draft == *text {
-                self.record.draft.clear();
+            if let Some(typed) = submission::typed_since(text, &self.record.draft) {
+                self.record.draft = typed.to_owned();
             }
         }
         if matches!(

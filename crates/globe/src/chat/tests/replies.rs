@@ -268,10 +268,11 @@ fn a_followup_begun_elsewhere_never_answers_the_request(cx: &mut TestAppContext)
     assert!(w.debug_bounds("queue").is_some());
     w.simulate_keystrokes("enter");
     assert!(w.debug_bounds("queue-bar").is_some());
-    // Edit returns the queued message to the draft. It is still a follow-up.
-    click(w, "queue-edit");
-    assert!(w.debug_bounds("queue-bar").is_none());
-    click(w, "queue");
+    // Rewritten, it is still a follow-up.
+    click(w, "queue-edit-0");
+    w.simulate_keystrokes("secondary-a");
+    w.simulate_input("Then run the tests twice");
+    click(w, "queue-save");
     assert!(w.debug_bounds("queue-bar").is_some());
     assert_eq!(draft(&chat, w), "");
     assert_eq!(
@@ -284,7 +285,7 @@ fn a_followup_begun_elsewhere_never_answers_the_request(cx: &mut TestAppContext)
     run.pass("finish");
     wait(&chat, w, |c| !c.thread.busy() || run.lines().len() == 3);
     assert_eq!(run.denial(1).1, REPLY);
-    assert_eq!(run.prompt(2), "Then run the tests");
+    assert_eq!(run.prompt(2), "Then run the tests twice");
     chat.update(w, |c, _| c.shutdown());
 }
 

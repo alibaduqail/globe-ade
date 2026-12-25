@@ -58,7 +58,7 @@ impl Chat {
                 Picked::Done => {
                     this.picker = None;
                     this.hold();
-                    this.focus(w, cx);
+                    this.focus_draft(w, cx);
                     cx.notify();
                     return;
                 }
@@ -134,11 +134,11 @@ impl Chat {
                 .pr(px(11.))
                 .rounded_full()
                 .text_size(px(13.))
-                .bg(rgba(if picker.is_some() {
-                    0xffffff1a
+                .bg(if picker.is_some() {
+                    ui::SELECTED
                 } else {
-                    0xffffff0d
-                }))
+                    ui::HOVER
+                })
                 .children(picker.as_ref().map(popover))
                 .child(logo::mark(model.provider, px(14.)))
                 .child(
@@ -146,7 +146,7 @@ impl Chat {
                         .min_w_0()
                         .truncate()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(0xf0edf7))
+                        .text_color(ui::STRONG)
                         .child(title),
                 )
                 .when_some(gauge, |pill, gauge| {
@@ -156,7 +156,7 @@ impl Chat {
                             .w(px(1.))
                             .h(px(13.))
                             .flex_shrink_0()
-                            .bg(rgba(0xffffff26)),
+                            .bg(ui::BORDER),
                     )
                     .child(effort::glyph(&gauge))
                 })
@@ -165,13 +165,13 @@ impl Chat {
                         div()
                             .debug_selector(|| "effort-level".into())
                             .flex_shrink_0()
-                            .text_color(rgb(0xbdb8cb))
+                            .text_color(ui::MUTED)
                             .child(effort::name(&level)),
                     )
                 })
                 .when(enabled, |pill| {
                     pill.cursor_pointer()
-                        .hover(|pill| pill.bg(rgba(0xffffff1a)))
+                        .hover(|pill| pill.bg(ui::SELECTED))
                         .acts_on(Fixed)
                         .on_click(move |_, w, cx| {
                             chat.update(cx, |chat, cx| chat.open_picker(w, cx));
@@ -200,7 +200,7 @@ impl Chat {
             // That emits no change event.
             self.keep_draft(cx);
         }
-        self.focus(window, cx);
+        self.focus_draft(window, cx);
         cx.notify();
     }
 
@@ -241,7 +241,7 @@ impl Chat {
                                 let fresh = this.thread.desk(Action::StartFresh(index));
                                 if fresh.is_ok() {
                                     this.follow_quiet(cx);
-                                    this.focus(w, cx);
+                                    this.focus_draft(w, cx);
                                     cx.notify();
                                 }
                             })),

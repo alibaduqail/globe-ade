@@ -371,3 +371,63 @@ fn another_space_keeps_its_own_thread(cx: &mut TestAppContext) {
     w.run_until_parked();
     assert_eq!(shell.read_with(w, |s, _| s.active), 1, "stays in its space");
 }
+
+#[gpui::test]
+fn tab_stays_in_the_command_bar_and_in_the_list_of_spaces(cx: &mut TestAppContext) {
+    let (shell, w) = window(cx);
+    w.simulate_input("not ready");
+    w.simulate_keystrokes("secondary-k");
+    w.simulate_input("new");
+    w.simulate_keystrokes("tab shift-tab tab");
+    w.simulate_input(" thread");
+    assert_eq!(focused_text(w), "new thread");
+    w.simulate_keystrokes("escape");
+    assert!(w.debug_bounds("palette").is_none());
+
+    click(w, "space-menu");
+    w.simulate_keystrokes("tab");
+    w.simulate_input("zz");
+    assert_eq!(focused_text(w), "zz");
+    w.simulate_keystrokes("escape");
+    assert_eq!(focused_text(w), "not ready");
+    let chat = shell.read_with(w, |s, _| s.spaces[0].threads[0].clone());
+    assert!(chat.read_with(w, |chat, _| chat.turns().is_empty()));
+}
+
+#[gpui::test]
+fn the_pane_with_the_keyboard_stays_in_view_when_the_window_narrows(cx: &mut TestAppContext) {
+    let (_, w) = window(cx);
+    w.simulate_input("left");
+    w.simulate_keystrokes("secondary-n");
+    w.simulate_input("right");
+    drag(w, "thread-1", "thread-0");
+    let right = w.debug_bounds("thread-pane-1").unwrap();
+    w.simulate_click(right.center(), gpui::Modifiers::default());
+    let typed = focused_text(w);
+    w.simulate_resize(size(px(683.), px(700.)));
+    w.run_until_parked();
+    let card = w.debug_bounds("card").unwrap();
+    let pane = w.debug_bounds("thread-pane-1").unwrap();
+    assert!(pane.right() <= card.right() + px(1.), "{pane:?} {card:?}");
+    assert_eq!(focused_text(w), typed);
+}
+
+#[gpui::test]
+fn the_command_bar_lists_the_open_project_first(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    cx.executor().allow_parking();
+    let (shell, w) = window(cx);
+    list(&shell, w, &[("login page", |_| {})]);
+    let folder = folder.path().to_path_buf();
+    click(w, "space-menu");
+    click(w, "open-folder");
+    w.simulate_path_prompt_response(|_| Some(vec![folder]));
+    w.run_until_parked();
+    finish_slide(w);
+    w.simulate_input("login form");
+    w.run_until_parked();
+    assert_eq!(shell.read_with(w, |s, _| s.active), 1);
+    assert!(command(w, "login"));
+    assert_eq!(shell.read_with(w, |s, _| s.active), 1);
+    assert_eq!(selected(&shell, w), "login form");
+}

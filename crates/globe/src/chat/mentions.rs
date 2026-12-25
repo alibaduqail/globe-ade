@@ -1,17 +1,91 @@
 //! Mention completion inserts a relative path, never the contents of a file.
 use super::Chat;
-use crate::{files, press::Press, ui};
+use crate::{
+    files,
+    press::Press,
+    search::{self, Key},
+    ui,
+};
 use globe_engine::thread::Action;
 use gpui::{prelude::*, *};
-use gpui_component::input::{Enter, Escape, MoveDown, MoveUp};
-use std::{ops::Range, path::PathBuf};
+use gpui_component::input::{Enter, Escape, IndentInline, MoveDown, MoveUp};
+use std::{
+    collections::BTreeSet,
+    ops::Range,
+    path::{Path, PathBuf},
+};
+
+/// More rows than anyone scrolls through. Another letter finds the rest.
+const MOST: usize = 50;
 
 #[derive(Default)]
 pub(super) struct Mentions {
     task: Option<Task<()>>,
-    paths: Vec<PathBuf>,
+    /// The files and folders of the project, the ones near the top first.
+    places: Vec<Place>,
+    query: Key,
+    /// The best matches, from the text as it last changed. A frame only draws them.
+    pub(super) found: Vec<PathBuf>,
     selected: usize,
+    scroll: ScrollHandle,
     visible: bool,
+    /// Where the `@` is that Escape closed the list for.
+    closed: Option<usize>,
+}
+
+struct Place {
+    path: PathBuf,
+    name: Key,
+    whole: Key,
+}
+
+impl Place {
+    fn new(path: PathBuf) -> Self {
+        let name = path.file_name().unwrap_or_default();
+        Self {
+            name: Key::new(&name.to_string_lossy()),
+            whole: Key::new(&path.to_string_lossy()),
+            path,
+        }
+    }
+}
+
+/// The files and the folders they are in.
+fn places(files: Vec<PathBuf>) -> Vec<Place> {
+    let inside = files.iter().flat_map(|file| file.ancestors().skip(1));
+    let folders: BTreeSet<&Path> = inside.filter(|dir| *dir != Path::new("")).collect();
+    // The slash at the end tells a folder from a file, for the agent too.
+    let folders: Vec<_> = folders.iter().map(|folder| folder.join("")).collect();
+    let mut paths: Vec<_> = folders.into_iter().chain(files).collect();
+    paths.sort_by_cached_key(|path| (path.components().count(), path.clone()));
+    paths.into_iter().map(Place::new).collect()
+}
+
+impl Mentions {
+    fn find(&mut self) {
+        let ranked = self.places.iter().enumerate().filter_map(|(i, place)| {
+            let rank = search::rank(&self.query, &place.name, &place.whole)?;
+            Some((rank, i))
+        });
+        let mut ranked: Vec<_> = ranked.collect();
+        ranked.sort_unstable();
+        let best = ranked.into_iter().take(MOST);
+        self.found = best.map(|(_, i)| self.places[i].path.clone()).collect();
+        self.selected = 0;
+        self.scroll.scroll_to_item(0);
+    }
+
+    /// Whether the arrow keys belong to the list.
+    pub(super) fn listed(&self) -> bool {
+        self.visible && !self.found.is_empty()
+    }
+}
+
+/// Whether an `@` after this character starts a mention. It doesn't in an
+/// address, a package name or a path. Japanese has no spaces between words, so
+/// it does after any letter that isn't ASCII.
+fn starts_after(before: char) -> bool {
+    !before.is_ascii_alphanumeric() && !"._-/@".contains(before)
 }
 
 impl Chat {
@@ -20,143 +94,184 @@ impl Chat {
         let value = input.value();
         let end = input.cursor();
         let before = value.get(..end)?;
-        let start = before.rfind('@')?;
-        if start > 0 && !before[..start].ends_with(char::is_whitespace) {
+        // Japanese keyboards type the wide one.
+        let (start, sign) = before.rmatch_indices(['@', '＠']).next()?;
+        if before[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|before| !starts_after(before))
+        {
             return None;
         }
-        let query = &before[start + 1..];
+        let query = &before[start + sign.len()..];
         if query.contains(char::is_whitespace) || query.starts_with('"') {
             return None;
         }
-        Some((start..end, query.to_lowercase()))
+        Some((start..end, query.to_owned()))
     }
 
     pub(super) fn draft_changed(&mut self, cx: &mut Context<Self>) {
         self.track_reply(cx);
         self.keep_draft(cx);
-        let visible = self.mention_token(cx).is_some();
-        let menu = &mut self.mentions;
-        menu.selected = 0;
-        if visible && !menu.visible {
-            let root = self.working_directory();
-            self.mentions.task = Some(cx.spawn(async move |this, cx| {
-                let paths = cx.background_spawn(async move { files::scan(&root) }).await;
-                let _ = this.update(cx, |chat, cx| {
-                    chat.mentions.task = None;
-                    match paths {
-                        Ok(paths) => chat.mentions.paths = paths,
-                        Err(error) => {
-                            let _ = chat.thread.desk(Action::Report(error));
-                            chat.mentions.visible = false;
-                        }
-                    }
-                    cx.notify();
-                });
-            }));
-        } else if !visible {
-            *menu = Mentions::default();
-        }
-        self.mentions.visible = visible;
         cx.notify();
-    }
-
-    fn choose_mention(
-        &mut self,
-        path: &std::path::Path,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
         let Some((range, query)) = self.mention_token(cx) else {
+            self.mentions = Mentions::default();
             return;
         };
-        if !path.to_string_lossy().to_lowercase().contains(&query) {
+        if self.mentions.closed == Some(range.start) {
+            return;
+        }
+        self.mentions.closed = None;
+        self.mentions.query = Key::new(&query);
+        self.mentions.find();
+        if std::mem::replace(&mut self.mentions.visible, true) {
+            return;
+        }
+        let root = self.working_directory();
+        self.mentions.task = Some(cx.spawn(async move |this, cx| {
+            let scan = async move { files::scan(&root).map(places) };
+            let scanned = cx.background_spawn(scan).await;
+            let _ = this.update(cx, |chat, cx| {
+                chat.mentions.task = None;
+                match scanned {
+                    Ok(places) => {
+                        chat.mentions.places = places;
+                        chat.mentions.find();
+                    }
+                    Err(error) => {
+                        let _ = chat.thread.desk(Action::Report(error));
+                        chat.mentions.visible = false;
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn choose_mention(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((range, _)) = self.mention_token(cx) else {
+            return;
+        };
+        if !self.mentions.found.iter().any(|found| found == path) {
             return;
         }
         self.mentions = Mentions::default();
         self.draft(window, cx).update(cx, |input, cx| {
+            let before = input.value()[..range.start].chars().next_back();
+            // The agent looks for the `@` after a space.
+            let joined = before.is_some_and(|c| !c.is_ascii() && !c.is_whitespace());
+            let gap = if joined { " " } else { "" };
             input.set_selected_range(range, cx);
-            input.replace(format!("{} ", files::mention(path)), window, cx);
+            input.replace(format!("{gap}{} ", files::mention(path)), window, cx);
         });
-        self.focus(window, cx);
+        self.focus_draft(window, cx);
         cx.notify();
     }
 
-    pub(super) fn with_mentions(&self, mut root: Div, cx: &mut Context<Self>) -> Div {
-        if !self.mentions.visible {
+    fn step_mention(&mut self, forward: bool, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        let menu = &mut self.mentions;
+        let n = menu.found.len();
+        menu.selected = (menu.selected + if forward { 1 } else { n - 1 }) % n;
+        menu.scroll.scroll_to_item(menu.selected);
+        cx.notify();
+    }
+
+    fn take_mention(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        let menu = &self.mentions;
+        if let Some(path) = menu.found.get(menu.selected).cloned() {
+            self.choose_mention(&path, window, cx);
+        }
+    }
+
+    pub(super) fn with_mentions(
+        &self,
+        mut root: Div,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let menu = &self.mentions;
+        if !menu.visible {
             return root;
         }
-        let Some((_, query)) = self.mention_token(cx) else {
-            return root;
-        };
-        let matches: Vec<_> = self
-            .mentions
-            .paths
-            .iter()
-            .filter(|path| path.to_string_lossy().to_lowercase().contains(&query))
-            .take(4)
-            .cloned()
-            .collect();
-        let count = matches.len();
-        let selected = self.mentions.selected.min(count.saturating_sub(1));
         root = root.capture_action(cx.listener(|this, _: &Escape, _, cx| {
             cx.stop_propagation();
-            this.mentions = Mentions::default();
+            this.mentions = Mentions {
+                closed: this.mention_token(cx).map(|(range, _)| range.start),
+                ..Mentions::default()
+            };
             cx.notify();
         }));
-        let mut list = div()
+        if menu.listed() {
+            root = root
+                .capture_action(cx.listener(|this, _: &Enter, w, cx| this.take_mention(w, cx)))
+                .capture_action(
+                    cx.listener(|this, _: &IndentInline, w, cx| this.take_mention(w, cx)),
+                )
+                .capture_action(cx.listener(|this, _: &MoveUp, _, cx| this.step_mention(false, cx)))
+                .capture_action(
+                    cx.listener(|this, _: &MoveDown, _, cx| this.step_mention(true, cx)),
+                );
+        }
+        let rows = menu.found.iter().enumerate();
+        let rows = rows.map(|(i, path)| self.mention_row(i, path, cx));
+        let list = div()
             .id("mentions")
             .debug_selector(|| "mentions".into())
-            .max_h(px(110.))
+            .role(Role::ListBox)
+            .aria_label("Files and folders")
+            .flex_shrink_0()
+            // Eight rows, unless the window is low.
+            .max_h(px(200.).min(window.viewport_size().height * 0.35))
             .overflow_y_scroll()
+            .track_scroll(&menu.scroll)
             .text_size(px(12.))
-            .text_color(ui::TEXT);
-        if let Some(chosen) = matches.get(selected).cloned() {
-            root = root
-                .capture_action(cx.listener(move |this, _: &Enter, w, cx| {
-                    cx.stop_propagation();
-                    this.choose_mention(&chosen, w, cx)
-                }))
-                .capture_action(cx.listener(move |this, _: &MoveUp, _, cx| {
-                    cx.stop_propagation();
-                    this.mentions.selected = (selected + count - 1) % count;
-                    cx.notify();
-                }))
-                .capture_action(cx.listener(move |this, _: &MoveDown, _, cx| {
-                    cx.stop_propagation();
-                    this.mentions.selected = (selected + 1) % count;
-                    cx.notify();
-                }));
-            for (i, path) in matches.into_iter().enumerate() {
-                list = list.child(
-                    div()
-                        .id(("mention", i))
-                        .debug_selector(|| format!("mention-{i}"))
-                        .truncate()
-                        .px(px(8.))
-                        .py(px(4.))
-                        .rounded(px(5.))
-                        .cursor_pointer()
-                        .role(Role::ListBoxOption)
-                        .aria_label(path.display().to_string())
-                        .aria_selected(i == selected)
-                        .map(|row| match i == selected {
-                            true => row.bg(ui::SELECTED),
-                            false => row.hover(|s| s.bg(ui::HOVER)),
-                        })
-                        .child(path.display().to_string())
-                        .acts_on(path)
-                        .on_click(cx.listener(|this, path: &PathBuf, w, cx| {
-                            this.choose_mention(path, w, cx)
-                        })),
-                );
-            }
-        } else {
-            list = list.child(if self.mentions.task.is_some() {
-                "Finding files…"
-            } else {
-                "No matching files"
+            .text_color(ui::TEXT)
+            .children(rows)
+            .when(menu.found.is_empty(), |list| {
+                list.child(if menu.task.is_some() {
+                    "Finding files…"
+                } else {
+                    "No matching files"
+                })
             });
-        }
         root.child(list)
+    }
+
+    fn mention_row(&self, i: usize, path: &Path, cx: &mut Context<Self>) -> Stateful<Div> {
+        let selected = i == self.mentions.selected;
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let folder = path.to_string_lossy().ends_with('/');
+        let slash = if folder { "/" } else { "" };
+        let inside = path.parent().map(|parent| parent.display().to_string());
+        div()
+            .id(("mention", i))
+            .debug_selector(|| format!("mention-{i}"))
+            .flex()
+            .gap(px(8.))
+            .px(px(8.))
+            .py(px(3.))
+            .rounded(px(5.))
+            .cursor_pointer()
+            .role(Role::ListBoxOption)
+            .aria_label(path.display().to_string())
+            .aria_selected(selected)
+            .map(|row| match selected {
+                true => row.bg(ui::SELECTED),
+                false => row.hover(|s| s.bg(ui::HOVER)),
+            })
+            .child(div().min_w_0().truncate().child(format!("{name}{slash}")))
+            .children(inside.filter(|inside| !inside.is_empty()).map(|inside| {
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .text_ellipsis_start()
+                    .text_color(ui::MUTED)
+                    .child(inside)
+            }))
+            .acts_on(path.to_owned())
+            .on_click(cx.listener(|this, path: &PathBuf, w, cx| this.choose_mention(path, w, cx)))
     }
 }

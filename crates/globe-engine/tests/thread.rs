@@ -16,7 +16,7 @@ use globe_engine::{
     archive::Worker,
     history::{History, Record},
     models::{Catalog, Model},
-    thread::{Effect, Refusal, Reply, State, Thread},
+    thread::{Effect, Refusal, Reply, State, Thread, unsent},
 };
 use std::fs;
 
@@ -234,15 +234,84 @@ fn a_queued_prompt_survives_a_restart_and_waits_for_the_user() {
     owner.restart();
     owner.open();
     // The first one has its turn, so it does not wait any more.
-    assert_eq!(owner.thread.queue().preview(), Some("And a tag?"));
+    let waiting: Vec<_> = owner.thread.queue().previews().collect();
+    assert_eq!(waiting, [(0, "And a tag?")]);
     let turn = owner.thread.record().session.turns().last().unwrap();
     assert_eq!(turn.prompt.as_deref(), Some("And a branch?"));
 
-    assert_eq!(owner.thread.take_queued().unwrap(), "And a tag?");
-    owner.thread.keep_draft("And a tag?");
+    let catalog = owner.catalog.clone();
+    owner
+        .thread
+        .rewrite_queued(&catalog, 0, "And a note?")
+        .unwrap();
+    owner.restart();
+    let waiting: Vec<_> = owner.thread.queue().previews().collect();
+    assert_eq!(waiting, [(0, "And a note?")]);
+    owner.thread.remove_queued(0).unwrap();
     owner.restart();
     assert!(owner.thread.queue().is_empty());
-    assert_eq!(owner.thread.record().draft, "And a tag?");
+}
+
+#[test]
+fn a_queued_message_is_rewritten_in_its_place_while_the_others_go_on() {
+    let once = replay(TEXT, &[RESULT]);
+    let always = once.replacen("set -eu\n", "set -eu\nwhile :; do\n", 1) + "done\n";
+    let mut owner = Owner::new(&always);
+    owner.submit("first");
+    owner.run_until(Thread::can_queue);
+    for text in ["second", "\n  third", "fourth"] {
+        owner.submit(text);
+    }
+    let catalog = owner.catalog.clone();
+    let queue = |owner: &Owner| {
+        let previews = owner.thread.queue().previews();
+        previews
+            .map(|(n, text)| (n, text.to_owned()))
+            .collect::<Vec<_>>()
+    };
+    let as_text = |list: &[(usize, &str)]| {
+        let list = list.iter().map(|&(n, text)| (n, text.to_owned()));
+        list.collect::<Vec<_>>()
+    };
+    assert_eq!(
+        queue(&owner),
+        as_text(&[(0, "second"), (1, "third"), (2, "fourth")])
+    );
+    owner.thread.hold_queued(&catalog, Some(1)).unwrap();
+    assert!(!owner.thread.queue().paused());
+    fs::write(owner.dir.path().join("release"), "").unwrap();
+    // The second goes out, and then the queue waits for the new words.
+    owner.run_until(|thread| turns(thread) == 2 && !thread.busy());
+    assert!(!owner.thread.queue().paused());
+    assert_eq!(queue(&owner), as_text(&[(1, "third"), (2, "fourth")]));
+    assert_eq!(
+        owner.thread.rewrite_queued(&catalog, 1, " "),
+        Err(Refusal::Empty)
+    );
+    owner
+        .thread
+        .rewrite_queued(&catalog, 1, "third, but better")
+        .unwrap();
+    owner.thread.hold_queued(&catalog, None).unwrap();
+    owner.carry_out();
+    owner.run_until(|thread| turns(thread) == 4 && !thread.busy());
+    let turns = owner.thread.record().session.turns();
+    let sent: Vec<_> = turns.iter().filter_map(|t| t.prompt.as_deref()).collect();
+    assert_eq!(sent, ["first", "second", "third, but better", "fourth"]);
+}
+
+/// A crash while the worktree is made must lose neither the prompt nor what
+/// was typed meanwhile.
+#[test]
+fn words_typed_behind_a_prompt_on_its_way_are_still_the_draft() {
+    let mut owner = Owner::new(&replay(TEXT, &[RESULT]));
+    owner.thread.keep_draft(&unsent("first", "and more"));
+    owner.submit("first");
+    assert_eq!(owner.thread.record().draft, "first\n\nand more");
+    assert_eq!(owner.thread.summary().title, "first");
+    assert!(!owner.thread.default_branch().contains("more"));
+    owner.run_until(|thread| turns(thread) == 1);
+    assert_eq!(owner.thread.record().draft, "and more");
 }
 
 #[test]

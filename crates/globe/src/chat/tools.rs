@@ -103,7 +103,7 @@ impl Chat {
                         |chat, _, event: &crate::github::Address, w, cx| {
                             chat.append_draft(&event.0, w, cx);
                             if chat.tools.docked {
-                                chat.draft(w, cx).focus_handle(cx).focus(w, cx);
+                                chat.focus_draft(w, cx);
                             } else {
                                 chat.hide_tool(w, cx);
                             }
@@ -124,7 +124,7 @@ impl Chat {
                         |chat, _, event: &crate::explorer::Attach, w, cx| {
                             chat.append_draft(&crate::files::mention(&event.0), w, cx);
                             if chat.tools.docked {
-                                chat.draft(w, cx).focus_handle(cx).focus(w, cx);
+                                chat.focus_draft(w, cx);
                             } else {
                                 chat.hide_tool(w, cx);
                             }

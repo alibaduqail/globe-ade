@@ -165,10 +165,10 @@ fn queued_turns_wait_for_success_and_keep_the_new_draft(cx: &mut TestAppContext)
         });
         if pause {
             assert_eq!(lines.lines().count(), 1);
-            click(w, "queue-edit");
-            chat.read_with(w, |c, cx| {
-                assert!(c.draft_field().unwrap().read(cx).value().contains("second"))
-            });
+            send_queued_as_selected_now(w);
+            wait(&chat, w, |c| !c.thread.busy());
+            let lines = fs::read_to_string(tmp.path().join("prompts")).unwrap();
+            assert!(lines.lines().nth(1).unwrap().contains("second"));
         } else {
             assert_eq!(lines.lines().count(), 3);
             assert!(lines.lines().nth(1).unwrap().contains("second"));
@@ -207,7 +207,7 @@ fn failed_turn_leaves_followup_for_review(cx: &mut TestAppContext) {
             .count(),
         1
     );
-    click(w, "queue-remove");
+    click(w, "queue-remove-0");
     assert!(w.debug_bounds("queue-bar").is_none());
 }
 
@@ -272,14 +272,16 @@ fn check_submission(cx: &mut TestAppContext, queued: bool) {
     drop(change);
     let prompts = || fs::read_to_string(cwd.join("prompts")).unwrap();
     assert_eq!(prompts().lines().count(), 1);
-    if queued {
-        click(w, "queue-edit");
-    }
     chat.read_with(w, |c, cx| {
         assert_eq!(c.model(cx).id.as_deref(), Some("opus"));
-        assert_eq!(c.draft_value(cx).trim(), "private follow-up");
+        let back = if queued { "" } else { "private follow-up" };
+        assert_eq!(c.draft_value(cx).as_ref(), back);
     });
-    click(w, "send");
+    if queued {
+        send_queued_as_selected_now(w);
+    } else {
+        click(w, "send");
+    }
     wait(&chat, w, |c| !c.thread.busy());
     assert_eq!(prompts().lines().count(), 2);
     assert!(
@@ -290,6 +292,14 @@ fn check_submission(cx: &mut TestAppContext, queued: bool) {
             .contains("private follow-up")
     );
     chat.update(w, |c, _| c.shutdown());
+}
+
+/// A queued message waits when the selection moved on. Saving it again takes the new one.
+fn send_queued_as_selected_now(w: &mut VisualTestContext) {
+    assert!(w.debug_bounds("queue-resume").is_none());
+    click(w, "queue-edit-0");
+    w.simulate_keystrokes("enter");
+    click(w, "queue-resume");
 }
 
 fn queue_behind_a_running_turn<'a>(
@@ -758,8 +768,7 @@ fn a_new_mode_leaves_the_running_reply_alone_and_pauses_the_queue(cx: &mut TestA
     assert!(w.debug_bounds("queue-resume").is_none());
     chat.read_with(w, |c, _| assert!(c.thread.agent().is_none()));
 
-    click(w, "queue-edit");
-    click(w, "send");
+    send_queued_as_selected_now(w);
     wait(&chat, w, |c| !c.thread.busy());
     let expected = [("bypassPermissions", false), ("manual", true)];
     assert_eq!(

@@ -42,7 +42,7 @@ use std::{
 use steps::{Steps, is_step, speaks};
 
 /// The widest column of text.
-const COLUMN: f32 = 740.;
+pub(crate) const COLUMN: f32 = 740.;
 /// The least room beside the text. The map takes it up on the right.
 const GUTTER: f32 = 54.;
 /// The part of the gutter that reacts to the mouse.

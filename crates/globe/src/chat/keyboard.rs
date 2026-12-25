@@ -21,7 +21,7 @@ impl Chat {
             return false;
         }
         if self.tools.docked {
-            self.draft(window, cx).focus_handle(cx).focus(window, cx);
+            self.focus_draft(window, cx);
         } else {
             self.hide_tool(window, cx);
         }

@@ -3,7 +3,7 @@ use super::{Chat, requests::Verdict};
 use crate::{
     motion::reduce_motion,
     press::{Press, Serial},
-    ui::{ACCENT, ON_ACCENT, Tip},
+    ui::{self, ACCENT, ON_ACCENT, Tip},
 };
 use globe_core::session::{Status, Turn, TurnState};
 use globe_engine::thread::Thread;
@@ -84,7 +84,7 @@ impl Chat {
 
     /// Stop acts on one reply. This count stays the same from the moment its
     /// prompt is sent until it ends, and the next reply has another.
-    fn finished_turns(&self) -> Serial {
+    pub(super) fn finished_turns(&self) -> Serial {
         Serial(self.thread.read(finished))
     }
 
@@ -99,7 +99,7 @@ impl Chat {
         let square = if small { px(8.) } else { px(10.) };
         let name = if stopping { "Stopping" } else { "Stop" };
         round("stop", name, if small { px(26.) } else { px(32.) })
-            .bg(rgba(0xffffff14))
+            .bg(ui::HOVER)
             .when(!small && !stopping, |button| {
                 let moon = svg().data(MOON).absolute().size(px(46.)).text_color(accent);
                 button.child(
@@ -132,13 +132,13 @@ impl Chat {
                 div()
                     .size(square)
                     .rounded(px(2.5))
-                    .bg(rgb(0xf0edf7))
+                    .bg(ui::STRONG)
                     .when(stopping, |square| square.opacity(0.4)),
             )
             .when(!stopping, |button| {
                 button
                     .cursor_pointer()
-                    .hover(|button| button.bg(rgba(0xffffff26)))
+                    .hover(|button| button.bg(ui::SELECTED))
                     .acts_on(self.finished_turns())
                     .on_click(cx.listener(|this, &Serial(turn), _, cx| {
                         // The engine may have gone on to the next reply by now.

@@ -8,6 +8,31 @@ use crate::{
 use globe_core::runtime::{Permissions, Settings};
 use serde::{Deserialize, Serialize};
 
+/// What the draft is while a prompt from it is on its way: the prompt, then what
+/// was typed since. A crash or a failure before the agent has it loses neither.
+pub fn unsent(prompt: &str, typed: &str) -> String {
+    match typed.is_empty() {
+        true => prompt.to_owned(),
+        false => format!("{prompt}\n\n{typed}"),
+    }
+}
+
+/// The part that names a thread and its branch, up to the first empty line. What
+/// is typed behind a prompt on its way changes neither.
+pub(crate) fn opening(text: &str) -> &str {
+    let text = text.trim_start();
+    text.split_once("\n\n").map_or(text, |(opening, _)| opening)
+}
+
+/// What was typed since, once the agent has the prompt. The reverse of [`unsent`].
+pub(super) fn typed_since<'a>(prompt: &str, draft: &'a str) -> Option<&'a str> {
+    let rest = draft.strip_prefix(prompt)?;
+    if rest.is_empty() {
+        return Some(rest);
+    }
+    rest.strip_prefix("\n\n")
+}
+
 /// The fields stay private to this file: [`Submission::confirm`] is the only way
 /// to get the prompt out for sending. A queued one is saved with its thread.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -46,18 +71,14 @@ impl Submission {
         (self.id.as_ref().map(|(id, _)| id.as_str()), &self.text)
     }
 
-    /// The first line, for the queue.
+    /// The first line with words in it, for the queue.
     pub fn preview(&self) -> &str {
-        self.text.lines().next().unwrap_or_default()
+        let mut lines = self.text.lines().map(str::trim);
+        lines.find(|line| !line.is_empty()).unwrap_or_default()
     }
 
     pub fn is(&self, text: &str) -> bool {
         self.text == text
-    }
-
-    /// Gives the text back to the composer, where the user can see what it goes to.
-    pub fn into_draft(self) -> String {
-        self.text
     }
 
     // The choice alone can match, so a prompt sent before the model lists loaded still goes out.

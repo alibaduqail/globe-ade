@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Chats are saved in a new format.** Long ones save much faster, and a crash in the middle of a save loses nothing that was saved before. Your chats are copied into it in the background the first time you open Globe. The files of 0.1.0 stay as they are. If you go back to 0.1.0, it shows your chats as they were before the update, without the ones you started since.
+
 ## 0.1.0
 
 The first release of Globe, a native desktop app for running and supervising Claude Code and Codex agents.

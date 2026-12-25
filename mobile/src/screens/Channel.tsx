@@ -108,13 +108,19 @@ export function ChannelScreen({ navigation, route }: NativeStackScreenProps<Rout
   const shown = useRef<number | undefined>(undefined);
   /** The oldest post when a page was last asked for. If it stays, nothing came. */
   const askedFrom = useRef<number | undefined>(undefined);
+  const latest = useRef(lines);
+  latest.current = lines;
+  /** Looks for it each time, because the list may have become shorter meanwhile. */
+  function scrollToWanted() {
+    const index = latest.current.findIndex((line) => line.key === `${wanted}`);
+    // The newest is where the list starts.
+    if (index > 0) list.current?.scrollToIndex({ index, animated: false, viewPosition: 0.5 });
+  }
   useEffect(() => {
     if (wanted === undefined || shown.current === wanted || !live) return;
-    const at = lines.findIndex((line) => line.key === `${wanted}`);
-    if (at >= 0) {
+    if (lines.some((line) => line.key === `${wanted}`)) {
       shown.current = wanted;
-      // The newest is where the list starts.
-      if (at > 0) list.current?.scrollToIndex({ index: at, animated: false, viewPosition: 0.5 });
+      scrollToWanted();
     } else if (!loading && (posts[0]?.id ?? 0) > wanted && askedFrom.current !== posts[0]?.id) {
       askedFrom.current = posts[0]?.id;
       loadEarlier();
@@ -255,9 +261,7 @@ export function ChannelScreen({ navigation, route }: NativeStackScreenProps<Rout
             onScrollToIndexFailed={({ index, averageItemLength }) => {
               // Rows that far up were never measured. Go near, then try again.
               list.current?.scrollToOffset({ offset: index * averageItemLength, animated: false });
-              setTimeout(() => {
-                list.current?.scrollToIndex({ index, animated: false, viewPosition: 0.5 });
-              }, 100);
+              setTimeout(scrollToWanted, 100);
             }}
             onScroll={({ nativeEvent }) => setAway(nativeEvent.contentOffset.y > 600)}
             scrollEventThrottle={100}

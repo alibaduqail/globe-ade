@@ -391,15 +391,15 @@ impl TeamEditor {
     }
 
     fn stepper(
-        &self,
+        &mut self,
         id: &'static str,
         words: &'static str,
-        value: usize,
         step: usize,
         range: RangeInclusive<usize>,
-        set: fn(&mut Team, usize),
+        number: fn(&mut Team) -> &mut usize,
         cx: &mut Context<Self>,
     ) -> Div {
+        let value = *number(&mut self.team);
         let side = |name: &'static str, sign: &'static str, to: usize| {
             let to = to.clamp(*range.start(), *range.end());
             let stuck = to == value;
@@ -414,7 +414,7 @@ impl TeamEditor {
                 .when(stuck, |button| button.opacity(0.35).cursor_default())
                 .acts_on(Fixed)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    set(&mut this.team, to);
+                    *number(&mut this.team) = to;
                     cx.notify();
                 }))
         };
@@ -504,19 +504,17 @@ impl Render for TeamEditor {
             .child(self.stepper(
                 "at-once",
                 "Tasks that run at the same time",
-                self.team.at_once,
                 1,
                 AT_ONCE,
-                |team, value| team.at_once = value,
+                |team| &mut team.at_once,
                 cx,
             ))
             .child(self.stepper(
                 "turns",
                 "Turns main takes before it asks you to go on",
-                self.team.turns,
                 TURN_STEP,
                 TURNS,
-                |team, value| team.turns = value,
+                |team| &mut team.turns,
                 cx,
             ))
             .child(div().h(px(4.)))

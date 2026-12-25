@@ -339,7 +339,8 @@ pub(super) use needs::NeedsPage;
 pub(super) use rail::badge;
 pub(super) use side::Side;
 pub(super) use talk::Spot;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
+#[cfg(target_os = "macos")]
 mod film;
 #[cfg(test)]
 pub(super) mod tests;

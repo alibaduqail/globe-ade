@@ -676,15 +676,15 @@ fn a_memory_that_the_host_cannot_read_is_not_saved_over(cx: &mut TestAppContext)
 #[gpui::test]
 fn a_mention_leaves_once_the_user_answered_there(cx: &mut TestAppContext) {
     let (shell, mut script, cx) = open_talk(cx);
-    let task = Some(TaskId(script.assign("builder", "Health check")));
+    let task = TaskId(script.assign("builder", "Health check"));
     let within = |text: String, needs_user| Fact::Posted {
-        task,
+        task: Some(task),
         text,
         needs_user,
     };
     // A report as long as agents write them stays small in the list.
     let report = format!("@sam it is done.\n\n{}", "- One more line\n".repeat(40));
-    let by = By::Task(task.unwrap());
+    let by = By::Task(task);
     let mention = script.add(by, within(report, true));
     let options = vec!["Yes".to_owned()];
     let text = "Merge it?".into();

@@ -206,10 +206,8 @@ impl Settings {
             match read {
                 Ok(project) if project.root.is_absolute() => settings.projects.push(project),
                 unread => {
-                    let why = unread.err().map_or_else(
-                        || "its folder is not an absolute path".to_owned(),
-                        |error| error,
-                    );
+                    let relative = || "its folder is not an absolute path".to_owned();
+                    let why = unread.err().unwrap_or_else(relative);
                     eprintln!("Couldn’t load project {}: {why}", index + 1);
                     left_out += 1;
                     // The same space stays on screen.

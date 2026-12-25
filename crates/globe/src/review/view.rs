@@ -426,7 +426,8 @@ impl Review {
                     .child(self.command(
                         button("git-commit", "Commit staged").main(),
                         match (any_staged, message.trim().is_empty()) {
-                            (false, _) => Some("Stage a file and write a message first"),
+                            (false, true) => Some("Stage a file and write a message first"),
+                            (false, false) => Some("Stage a file first"),
                             (true, true) => Some("Write a message first"),
                             (true, false) => None,
                         },

@@ -9,19 +9,29 @@
     clippy::indexing_slicing
 )]
 
+mod log;
 mod mention;
 mod state;
 #[cfg(test)]
 mod tests;
 mod words;
 
-use crate::models::Model;
+use crate::{models::Model, saved_file};
 use globe_core::runtime::Permissions;
+use log::Log;
 use serde::{Deserialize, Serialize};
 pub use state::{
     Agent, By, End, Fact, Main, Post, Question, Refusal, State, Task, TaskId, TaskState,
 };
-use std::collections::HashSet;
+use state::{Entry, TEXT, fits};
+use std::{
+    collections::HashSet,
+    fs, io,
+    io::Write,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use uuid::Uuid;
 
 /// An agent that the user defined for a space.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,5 +85,133 @@ impl Team {
             }
         }
         Ok(())
+    }
+}
+
+/// The board of one space. One host at a time may have it open.
+pub struct Board {
+    folder: PathBuf,
+    log: Log,
+    state: State,
+    unreadable: usize,
+    team: Team,
+    /// The name that agents write after `@` to reach the user.
+    user: String,
+    /// Without Git, all agents share the project's folder.
+    git: bool,
+}
+
+impl Board {
+    /// Opens the board of a space in `boards`, which holds a folder for each
+    /// space. Nothing is written before the first entry. It has no seats until
+    /// [`Board::set_team`].
+    pub fn open(boards: &Path, space: &str) -> io::Result<Self> {
+        let plain = |c: char| c.is_ascii_alphanumeric() || c == '-';
+        if space.is_empty() || !space.chars().all(plain) {
+            return Err(io::Error::other("That space id can't name a folder."));
+        }
+        let folder = boards.join(space);
+        let (log, read) = Log::open(&folder)?;
+        let mut state = State::default();
+        for entry in &read.entries {
+            state.apply(entry);
+        }
+        state.last = read.last;
+        Ok(Self {
+            folder,
+            log,
+            state,
+            unreadable: read.unreadable,
+            team: Team::default(),
+            user: String::new(),
+            git: true,
+        })
+    }
+
+    /// Who works here, what the agents call the user, and whether the project
+    /// has Git. Call it again when one of them changes.
+    pub fn set_team(&mut self, team: Team, user: &str, git: bool) -> Result<(), String> {
+        team.check(user)?;
+        self.team = team;
+        self.user = user.into();
+        self.git = git;
+        Ok(())
+    }
+
+    /// The board as it is now, for the screen.
+    pub fn state(&self) -> &State {
+        &self.state
+    }
+
+    /// How many lines of the file this build can't read. They stay in it.
+    pub fn unreadable(&self) -> usize {
+        self.unreadable
+    }
+
+    /// What the user did: a post, an answer, a dropped task or a removed post.
+    /// The same `id` again does nothing.
+    pub fn user(&mut self, id: &str, fact: Fact) -> Result<(), String> {
+        if self.state.knows(id) {
+            return Ok(());
+        }
+        self.add_as(id, By::User, fact).map(drop)
+    }
+
+    fn add(&mut self, by: By, fact: Fact) -> Result<u64, String> {
+        self.add_as(&Uuid::new_v4().to_string(), by, fact)
+    }
+
+    /// Checks an entry, puts it on the disk, and only then counts it.
+    fn add_as(&mut self, id: &str, by: By, fact: Fact) -> Result<u64, String> {
+        self.state.allowed(by, &fact)?;
+        self.state.limits(&fact)?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let entry = Entry {
+            seq: self.state.last + 1,
+            at_ms: now.map_or(0, |now| now.as_millis() as u64),
+            id: id.into(),
+            by,
+            fact,
+        };
+        let saved = self.log.append(&entry);
+        saved.map_err(|_| words::UNSAVED.to_owned())?;
+        self.state.apply(&entry);
+        Ok(entry.seq)
+    }
+
+    /// The project memory. The user can edit the file, so it is read each time.
+    pub fn memory(&self) -> io::Result<String> {
+        match fs::read_to_string(self.folder.join("memory.md")) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+            read => read,
+        }
+    }
+
+    /// Replaces the project memory, for the user.
+    pub fn save_memory(&mut self, text: &str) -> Result<(), String> {
+        if text.len() > TEXT {
+            return Err(words::MEMORY_FULL.into());
+        }
+        let save = || {
+            let file = saved_file::prepare(&self.folder, |file| file.write_all(text.as_bytes()))?;
+            file.as_file().sync_all()?;
+            file.persist(self.folder.join("memory.md"))?;
+            io::Result::Ok(())
+        };
+        save().map_err(|_| words::MEMORY_UNSAVED.into())
+    }
+
+    fn remember(&mut self, note: &str) -> Result<(), String> {
+        fits(note)?;
+        let read = self.memory();
+        let mut memory = read.map_err(|_| words::MEMORY_UNREAD.to_owned())?;
+        if !memory.is_empty() && !memory.ends_with('\n') {
+            memory.push('\n');
+        }
+        // One list item, whatever lines the note has.
+        memory.push_str("- ");
+        memory.push_str(&note.trim().replace('\n', "\n  "));
+        memory.push('\n');
+        self.save_memory(&memory)
     }
 }

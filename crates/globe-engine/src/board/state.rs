@@ -440,7 +440,17 @@ impl State {
             Fact::Moved { text, .. } | Fact::Assigned { text, .. } => text,
             _ => return Ok(()),
         };
-        fits(text)?;
+        // The user drops a task with one click.
+        let silent = matches!(
+            fact,
+            Fact::Moved {
+                to: TaskState::Dropped,
+                ..
+            }
+        );
+        if !(silent && text.is_empty()) {
+            fits(text)?;
+        }
         match fact {
             Fact::Asked { options, .. } => {
                 let fits =

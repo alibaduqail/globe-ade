@@ -1,6 +1,7 @@
 //! The rules of the state, and what its file survives.
 
 use super::{
+    Board,
     By::{self, Globe, User},
     Seat,
     TaskState::{self, Assigned, Blocked, Done, Dropped, Ready, Working},
@@ -8,6 +9,8 @@ use super::{
     mention::mentions,
     state::*,
 };
+use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
+use tempfile::{TempDir, tempdir};
 
 const STATES: [TaskState; 6] = [Assigned, Working, Ready, Blocked, Done, Dropped];
 const MAIN: By = By::Main;
@@ -343,4 +346,149 @@ fn a_mention_reaches_another_sub_agent_without_a_turn() {
     assert_eq!(state.unread(Agent::Main).get(&post), Some(&true));
     let quiet = does(&mut state, By::Task(id), posted(Some(id), "Halfway."));
     assert_eq!(state.unread(Agent::Main).get(&quiet), Some(&false));
+}
+
+/// A saved board with a task and a few posts, its folder and its file.
+fn saved() -> (TempDir, Board, PathBuf) {
+    let folder = tempdir().expect("folder");
+    let mut board = Board::open(folder.path(), "space").expect("open");
+    board.add(MAIN, assigned("builder")).expect("task");
+    board.user("a", posted(None, "One.")).expect("post");
+    board.add(MAIN, posted(None, "Two. é")).expect("post");
+    let file = folder.path().join("space/log.jsonl");
+    (folder, board, file)
+}
+
+fn reopen(folder: &TempDir) -> Board {
+    Board::open(folder.path(), "space").expect("open again")
+}
+
+#[test]
+fn a_board_comes_back_as_it_was_and_only_its_owner_reads_it() {
+    let (folder, board, file) = saved();
+    assert_eq!(reopen(&folder).state, board.state);
+    let mode = fs::metadata(file).expect("file").permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[test]
+fn an_unused_board_leaves_no_file() {
+    let folder = tempdir().expect("folder");
+    let board = Board::open(folder.path(), "space").expect("open");
+    assert_eq!(board.state, State::default());
+    assert_eq!(fs::read_dir(folder.path()).expect("list").count(), 0);
+    for bad in ["", "..", "a/b"] {
+        assert!(Board::open(folder.path(), bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn the_same_id_adds_nothing_even_after_a_restart() {
+    let (folder, mut board, file) = saved();
+    let before = fs::read(&file).expect("log");
+    let again = || posted(None, "One.");
+    board.user("a", again()).expect("again");
+    reopen(&folder).user("a", again()).expect("again");
+    assert_eq!(fs::read(&file).expect("log"), before);
+}
+
+#[test]
+fn a_last_line_cut_anywhere_is_dropped_and_the_next_one_is_clean() {
+    let (folder, board, file) = saved();
+    let whole = fs::read(&file).expect("log");
+    let start = whole[..whole.len() - 1].iter().rposition(|b| *b == b'\n');
+    let start = start.expect("earlier lines") + 1;
+    let mut earlier = board.state.posts.clone();
+    earlier.remove(&3);
+    for cut in start..whole.len() {
+        fs::write(&file, &whole[..cut]).expect("cut");
+        let mut board = reopen(&folder);
+        assert_eq!(board.state.posts, earlier, "cut at {cut}");
+        assert_eq!((board.state.last, board.unreadable), (2, 0));
+        assert_eq!(board.add(MAIN, posted(None, "New.")), Ok(3));
+        let again = reopen(&folder);
+        assert_eq!(again.state, board.state);
+        assert_eq!(again.unreadable, 0);
+        let now = fs::read(&file).expect("log");
+        assert!(now.starts_with(&whole[..start]));
+    }
+}
+
+#[test]
+fn a_damaged_line_keeps_its_number_and_costs_no_other() {
+    let (folder, _, file) = saved();
+    let whole = fs::read_to_string(&file).expect("log");
+    let lines: Vec<&str> = whole.lines().collect();
+    let newer = r#"{"seq":2,"at_ms":1,"id":"n","by":"user","fact":"danced","with":7}"#;
+    let robot = r#"{"seq":2,"at_ms":1,"id":"n","by":"robot","fact":"posted","text":"x"}"#;
+    let lying = lines[1].replacen(r#""seq":2"#, r#""seq":9"#, 1);
+    let split = lines[1].replacen(',', "\n", 1);
+    let damages = ["", "{", "\0\0", "null", newer, robot, &lying, &split];
+    for middle in damages {
+        let damaged = format!("{}\n{middle}\n{}\n", lines[0], lines[2]);
+        fs::write(&file, &damaged).expect("damage");
+        let mut board = reopen(&folder);
+        assert_eq!(board.state.last, 3, "{middle}");
+        let posts: Vec<u64> = board.state.posts.keys().copied().collect();
+        assert_eq!(posts, [1, 3], "{middle}");
+        assert!(board.unreadable > 0);
+        assert_eq!(board.add(MAIN, posted(None, "New.")), Ok(4));
+        let now = fs::read_to_string(&file).expect("log");
+        assert!(now.starts_with(&damaged));
+        assert_eq!(reopen(&folder).state, board.state);
+    }
+    // At the end, a line that can't be read still has a number.
+    let end = format!("{}\n{newer}\n???\n", lines[0]);
+    fs::write(&file, end).expect("damage");
+    assert_eq!(reopen(&folder).state.last, 3);
+}
+
+#[test]
+fn a_failed_write_refuses_the_change() {
+    let (folder, _, file) = saved();
+    let mut board = reopen(&folder);
+    let (state, bytes) = (board.state.clone(), fs::read(&file).expect("log"));
+    let allow = |mode| fs::set_permissions(&file, fs::Permissions::from_mode(mode));
+    allow(0o400).expect("lock");
+    let why = board.add(MAIN, posted(None, "Lost."));
+    let why = why.expect_err("refused");
+    assert!(why.contains("couldn't save"), "{why}");
+    assert_eq!(board.state, state);
+    assert_eq!(fs::read(&file).expect("log"), bytes);
+    allow(0o600).expect("unlock");
+    assert_eq!(board.add(MAIN, posted(None, "Kept.")), Ok(4));
+    assert_eq!(reopen(&folder).state, board.state);
+}
+
+#[test]
+fn half_a_line_from_a_failed_write_is_cut_off_before_the_next() {
+    let (folder, mut board, file) = saved();
+    let mut bytes = fs::read(&file).expect("log");
+    bytes.extend(b"{\"seq\":4,");
+    fs::write(&file, bytes).expect("half a line");
+    assert_eq!(board.add(MAIN, posted(None, "Next.")), Ok(4));
+    let again = reopen(&folder);
+    assert_eq!((again.unreadable, &again.state), (0, &board.state));
+}
+
+#[test]
+fn the_memory_is_kept_whole_or_not_at_all() {
+    let (_folder, mut board, file) = saved();
+    let path = file.with_file_name("memory.md");
+    assert_eq!(board.memory().expect("none yet"), "");
+    board.remember("Ask first.\nAlways.").expect("note");
+    board.remember("Second.").expect("note");
+    let notes = "- Ask first.\n  Always.\n- Second.\n";
+    assert_eq!(board.memory().expect("memory"), notes);
+    let mode = fs::metadata(&path).expect("file").permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let full = "x".repeat(TEXT);
+    board.save_memory(&full).expect("the limit itself");
+    assert!(board.save_memory(&format!("{full}x")).is_err());
+    assert!(board.remember("More.").is_err());
+    assert_eq!(board.memory().expect("memory"), full);
+    // A file that can't be read is never written over.
+    fs::write(&path, b"\xff\xfe").expect("damage");
+    assert!(board.remember("More.").is_err());
+    assert_eq!(fs::read(&path).expect("bytes"), b"\xff\xfe");
 }

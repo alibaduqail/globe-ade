@@ -98,7 +98,7 @@ fn hold<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// The latest status of Globe Connect, and who hears the next one.
 #[derive(Default)]
 struct Told {
-    last: connect::Status,
+    last: Option<connect::Status>,
     followers: Vec<mpsc::Sender<connect::Status>>,
 }
 
@@ -232,7 +232,7 @@ impl Server {
     /// Keeps the newest status, and passes it on.
     pub fn tell(&self, status: &connect::Status) {
         let mut told = hold(&self.told);
-        told.last = status.clone();
+        told.last = Some(status.clone());
         told.followers
             .retain(|follower| follower.send(status.clone()).is_ok());
     }
@@ -243,7 +243,7 @@ impl Server {
             Ask::Status => Answer::Status(Status {
                 version: env!("CARGO_PKG_VERSION").into(),
                 working: self.engine.working(),
-                connect: hold(&self.told).last.clone(),
+                connect: hold(&self.told).last.clone().unwrap_or_default(),
             }),
             // Whoever looks may have signed in just now.
             Ask::Accounts => {
@@ -263,16 +263,16 @@ impl Server {
 
     fn follow(&self, tell: &mut dyn FnMut(Answer) -> bool) {
         let (sender, statuses) = mpsc::channel();
-        let now = {
+        {
             let mut told = hold(&self.told);
+            if let Some(status) = &told.last {
+                let _ = sender.send(status.clone());
+            }
             told.followers.push(sender);
-            told.last.clone()
-        };
-        if tell(Answer::Connect(now)) {
-            for status in statuses {
-                if !tell(Answer::Connect(status)) {
-                    break;
-                }
+        }
+        for status in statuses {
+            if !tell(Answer::Connect(status)) {
+                break;
             }
         }
     }
@@ -376,4 +376,47 @@ pub fn change_spaces(
 ) -> io::Result<Result<bool, String>> {
     let _lock = lock(data)?;
     Ok(Spaces::open(data).and_then(|mut spaces| change(&mut spaces)))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    fn idle_server() -> Server {
+        Server {
+            engine: Engine::new(None),
+            data: PathBuf::new(),
+            log: Log(PathBuf::new()),
+            spaces: Mutex::default(),
+            told: Mutex::default(),
+            reading: Mutex::default(),
+            catalog: Arc::new(Mutex::new(Catalog::loading())),
+        }
+    }
+
+    #[test]
+    fn the_first_follow_answer_is_the_actual_connect_status() {
+        let server = idle_server();
+        let (send, answers) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                server.follow(&mut |answer| {
+                    send.send(answer).unwrap();
+                    false
+                });
+            });
+            let early = answers.recv_timeout(Duration::from_millis(100));
+            server.tell(&connect::Status {
+                state: connect::State::Waiting,
+                ..connect::Status::default()
+            });
+            let first =
+                early.unwrap_or_else(|_| answers.recv_timeout(Duration::from_secs(5)).unwrap());
+            assert!(
+                matches!(first, Answer::Connect(status) if status.state == connect::State::Waiting)
+            );
+        });
+    }
 }

@@ -79,7 +79,7 @@ describe('signing in', { concurrency: true }, () => {
     assert.equal(response.status, 200);
     assert.ok(page.includes('&#60;script&#62;alert(&#34;x&#34;)&#60;/script&#62; &#38; &#39;co'));
     assert.ok(!page.includes('<script'));
-    assert.ok(page.includes('Only go on if you started this yourself.'));
+    assert.ok(page.includes('Only go on if you started this yourself on that device.'));
     assert.ok(page.includes('Continue with GitHub') && page.includes('Continue with Apple'));
     assert.ok(page.includes('name="viewport"') && page.includes('light dark'));
 

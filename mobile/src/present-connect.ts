@@ -235,13 +235,14 @@ export function joinTrouble({ connection, step }: Joining): string | null {
 /** Why the account's own connection is down, or `null`. */
 export function accountTrouble(connect: ConnectState): string | null {
   if (connect.phase !== 'joined' || connect.connection.phase === 'connected') return null;
+  const { connection } = connect;
   return {
     connecting: 'Connecting…',
     waiting: 'Can’t reach Globe Connect. Trying again.',
     offline: 'This phone is offline.',
     stopped: 'Not connected.',
-    refused: 'Not connected.',
-  }[connect.connection.phase];
+    refused: connection.phase === 'refused' ? connection.refusal.message : '',
+  }[connection.phase];
 }
 
 const KINDS = { phone: 'Phone', computer: 'Computer', server: 'Server' } as const;

@@ -468,7 +468,7 @@ test('a removed computer goes with its data, and the others hear of it', async (
   r.client.setDraft(id, 'gone');
   assert.equal(served.open.length, 1);
   // The relay keeps quiet towards the server, so the channel has to say it.
-  assert.equal(await r.client.connect.remove(computer.device.id), null);
+  assert.equal(await r.client.connect.remove(computer.device.id, [], 9), null);
   await settle();
   assert.deepEqual(titles(r), ['On Box']);
   assert.equal(r.client.draft(id), '');
@@ -484,7 +484,7 @@ test('a removal also reaches a computer that has the list and has not said hello
   await settle();
   assert.deepEqual([served.open.length, served.list.entries.length], [1, 3]);
   assert.equal(row(r, server).connection.phase, 'connecting');
-  assert.equal(await r.client.connect.remove(computer.device.id), null);
+  assert.equal(await r.client.connect.remove(computer.device.id, [], 9), null);
   await settle();
   assert.equal(served.list.entries.length, 4);
 });

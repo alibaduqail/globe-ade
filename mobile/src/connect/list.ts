@@ -9,14 +9,15 @@ export type Kind = 'phone' | 'computer' | 'server';
 export type Device = { id: string; channel: string; kind: Kind; name: string };
 /** The exact text that was signed, and the signature. */
 export type Entry = { body: string; sig: string };
-export type Change = { add: Device } | { remove: string };
+/** `remove` takes devices off in one entry, so that none can act before the next goes. */
+export type Change = { add: Device } | { remove: string[] };
 export type Body = {
   v: 1;
   n: number;
   prev: string | null;
   at: number;
   by: string;
-} & ({ add: Device; remove?: never } | { remove: string; add?: never });
+} & ({ add: Device; remove?: never } | { remove: string[]; add?: never });
 
 /** What the checks of a list leave behind. Plain JSON, to be saved with it. */
 export type ListState = {
@@ -49,7 +50,8 @@ export type Problem =
   | 'too_many_devices'
   | 'bad_signature';
 
-export const LIMITS = { bodyBytes: 1024, entries: 200, devices: 32, nameChars: 64 };
+/** `entries` counts the devices too, so that there is always room to remove everybody. */
+export const LIMITS = { bodyBytes: 2048, entries: 200, devices: 32, nameChars: 64 };
 
 const LABEL = 'globe-connect list v1\n';
 // Control characters, characters that change the direction of text or break a
@@ -77,6 +79,18 @@ function fields(value: unknown, names: string[]): Found<Fields> {
 function binary(value: unknown, length: number): Found<string> {
   if (typeof value !== 'string') return bad('malformed');
   return decode(value, length) ? good(value) : bad('encoding');
+}
+
+/** The devices that go: at least one, and nobody twice. */
+function readIds(value: unknown): Found<string[]> {
+  if (!Array.isArray(value) || value.length === 0 || value.length > LIMITS.devices) {
+    return bad('malformed');
+  }
+  for (const item of value) {
+    const id = binary(item, 32);
+    if (!id.ok) return id;
+  }
+  return new Set(value).size === value.length ? good(value) : bad('malformed');
 }
 
 /** Whether these bytes are a point of the group that keys and signatures come from. */
@@ -160,12 +174,12 @@ function readEntry(value: unknown): Found<Read> {
   const by = binary(found.value.by, 32);
   if (!by.ok) return by;
   if ((add === undefined) === (remove === undefined)) return bad('not_one_change');
-  const change = add !== undefined ? readDevice(add) : binary(remove, 32);
+  const change = add !== undefined ? readDevice(add) : readIds(remove);
   if (!change.ok) return change;
 
   const head = { v: 1 as const, n: n as number, prev: prev.value, at: at as number, by: by.value };
   const body: Body =
-    typeof change.value === 'string'
+    Array.isArray(change.value)
       ? { ...head, remove: change.value }
       : { ...head, add: change.value };
   return good({ entry: { body: text, sig }, body, hash: encode(hash(text)) });
@@ -190,7 +204,6 @@ export function checkEntry(state: ListState | null, entry: unknown): Checked {
   const { body } = read.value;
   const before = state ?? { hashes: [], devices: [], ids: [], channels: [] };
   const n = before.hashes.length;
-  if (n >= LIMITS.entries) return bad('too_many_entries');
   if (body.n !== n) return bad('wrong_number');
   if (body.prev !== (before.hashes[n - 1] ?? null)) return bad('wrong_prev');
 
@@ -199,13 +212,15 @@ export function checkEntry(state: ListState | null, entry: unknown): Checked {
   } else {
     const signer = before.devices.find((device) => device.id === body.by);
     if (!signer) return bad('signer_not_listed');
-    if (signer.kind === 'server' && body.remove !== signer.id) return bad('server_signer');
+    const leaves = body.remove?.length === 1 && body.remove[0] === signer.id;
+    if (signer.kind === 'server' && !leaves) return bad('server_signer');
   }
   const { add, remove } = body;
   if (add) {
     if (before.ids.includes(add.id) || before.channels.includes(add.channel)) return bad('used_key');
     if (before.devices.length >= LIMITS.devices) return bad('too_many_devices');
-  } else if (!before.devices.some((device) => device.id === remove)) {
+    if (n + 1 + before.devices.length + 1 > LIMITS.entries) return bad('too_many_entries');
+  } else if (!remove.every((id) => before.devices.some((device) => device.id === id))) {
     return bad('remove_not_listed');
   }
   if (!isSigned(read.value)) return bad('bad_signature');
@@ -216,7 +231,7 @@ export function checkEntry(state: ListState | null, entry: unknown): Checked {
       hashes: [...before.hashes, read.value.hash],
       devices: add
         ? [...before.devices, add]
-        : before.devices.filter((device) => device.id !== remove),
+        : before.devices.filter((device) => !remove.includes(device.id)),
       ids: add ? [...before.ids, add.id] : before.ids,
       channels: add ? [...before.channels, add.channel] : before.channels,
     },
@@ -303,7 +318,7 @@ export function signEntry(
     by: by.id,
     ...(added
       ? { add: { id: added.id, channel: added.channel, kind: added.kind, name: added.name } }
-      : { remove: (change as { remove: string }).remove }),
+      : { remove: (change as { remove: string[] }).remove }),
   });
   return { body, sig: encode(ed25519.sign(join(LABEL, body), by.signSecret)) };
 }

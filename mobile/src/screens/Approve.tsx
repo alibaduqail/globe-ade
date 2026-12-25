@@ -149,11 +149,12 @@ function RequestPage({
   }
 
   async function takeBack() {
-    const devices = connect.phase === 'joined' ? connect.devices : [];
+    const { devices, entries } =
+      connect.phase === 'joined' ? connect : { devices: [], entries: 0 };
     const listed = devices.find((one) => one.id === request.device);
     // Whoever it is may have let others in by now.
     const also = listed ? removal(listed, devices, false).also : [];
-    if (!listed || (await wait(client.connect.remove(listed.id, also)))) close();
+    if (!listed || (await wait(client.connect.remove(listed.id, also, entries)))) close();
   }
 
   function refuse() {

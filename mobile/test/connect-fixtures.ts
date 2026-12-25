@@ -72,7 +72,8 @@ export function list() {
       return self.put(signEntry(state, change, by.keys, AT + entries.length));
     },
     add: (who: Member, by: Member) => self.change({ add: who.device }, by),
-    remove: (who: Member, by: Member) => self.change({ remove: who.device.id }, by),
+    remove: (who: Member | Member[], by: Member) =>
+      self.change({ remove: [who].flat().map((one) => one.device.id) }, by),
   };
   return self;
 }
@@ -142,11 +143,30 @@ function lists() {
   const three = list().add(phone, phone).add(computer, phone).add(server, computer);
   const gone = list().add(computer, computer).add(phone, computer).add(server, phone);
   gone.remove(computer, phone).remove(server, server);
-
+  const several = list().add(phone, phone).add(computer, phone).add(server, computer);
+  several.add(tablet, computer).remove([computer, tablet], phone);
+  // 197 entries and one device, then the last add that fits, and all that go.
+  const packed = list().add(phone, phone);
+  while (packed.entries.length < 197) {
+    const passing = member(`Test server ${packed.entries.length}`, 'server');
+    packed.add(passing, phone).remove(passing, phone);
+  }
+  packed.add(tablet, phone);
+  const emptied = [
+    ...packed.entries,
+    signEntry(packed.state, { remove: [phone.device.id, tablet.device.id] }, phone.keys, AT),
+  ];
+  const crowd = list().add(phone, phone);
+  for (let n = 1; n < 32; n++) crowd.add(member(`Test computer ${n}`, 'computer'), phone);
+  const everybody = { remove: crowd.state.devices.map((device) => device.id) };
+  crowd.change(everybody, phone);
   const good = [
     { name: 'the first phone', entries: one.entries },
     { name: 'a phone, a computer and a server', entries: three.entries },
     { name: 'a computer first, and two that leave again', entries: gone.entries },
+    { name: 'a removal of two at once', entries: several.entries },
+    { name: 'the last add that leaves room to remove all', entries: emptied },
+    { name: 'a removal of all 32', entries: crowd.entries },
   ].map(({ name, entries }) => {
     const state = entries.reduce<ListState | null>((state, entry) => {
       const checked = checkEntry(state, entry);
@@ -202,10 +222,10 @@ function lists() {
   spoil('a hash with padding', 'encoding', { prev: `${fields.prev}=` });
   last('another spelling of a signature', 'encoding', { ...sound, sig: respelled(sound.sig) });
   spoil('a newer version', 'newer', { v: 2, shape: 'unknown' });
-  spoil('a body over 1024 bytes', 'too_long', (text) => text + ' '.repeat(1025 - text.length));
+  spoil('a body over 2048 bytes', 'too_long', (text) => text + ' '.repeat(2049 - text.length));
   spoil('the wrong place', 'wrong_number', { n: 4 });
   spoil('the hash of another entry', 'wrong_prev', { prev: next.state.hashes[1] });
-  spoil('both add and remove', 'not_one_change', { remove: computer.device.id });
+  spoil('both add and remove', 'not_one_change', { remove: [computer.device.id] });
   spoil('neither add nor remove', 'not_one_change', { add: undefined });
   spoil('a name that turns text around', 'bad_name', {
     add: { ...tablet.device, name: 'Test \u202etablet' },
@@ -218,14 +238,36 @@ function lists() {
   spoil(
     'a server that removes another',
     'server_signer',
-    { by: server.device.id, add: undefined, remove: computer.device.id },
+    { by: server.device.id, add: undefined, remove: [computer.device.id] },
+    server,
+  );
+  spoil(
+    'a server that removes itself and another',
+    'server_signer',
+    { by: server.device.id, add: undefined, remove: [server.device.id, computer.device.id] },
     server,
   );
   spoil('an id that was used', 'used_key', { add: { ...tablet.device, id: computer.device.id } });
   spoil('a channel key that was used', 'used_key', {
     add: { ...tablet.device, channel: computer.device.channel },
   });
-  spoil('removes a stranger', 'remove_not_listed', { add: undefined, remove: stranger.device.id });
+  const removes = (name: string, problem: Problem, remove: unknown) =>
+    spoil(name, problem, { add: undefined, remove });
+  removes('removes a stranger', 'remove_not_listed', [stranger.device.id]);
+  removes('removes a device and a stranger', 'remove_not_listed', [
+    computer.device.id,
+    stranger.device.id,
+  ]);
+  removes('removes a device twice', 'malformed', [computer.device.id, computer.device.id]);
+  removes('removes nobody', 'malformed', []);
+  removes('removes with a text and no list', 'malformed', computer.device.id);
+  removes('removes a number', 'malformed', [7]);
+  removes('removes another spelling of an id', 'encoding', [respelled(computer.device.id)]);
+  removes(
+    'removes more than 32',
+    'malformed',
+    Array.from({ length: 33 }, (_, n) => member(`Test computer ${n}`, 'computer').device.id),
+  );
   spoil('signed by another key than `by`', 'bad_signature', {}, computer);
   last('a signature with s not reduced', 'bad_signature', { ...sound, sig: malleable(sound.sig) });
   last(
@@ -267,16 +309,18 @@ function lists() {
     problem: 'too_many_devices',
     entries: [...full.entries, signEntry(full.state, { add: tablet.device }, phone.keys, AT)],
   });
-  const long = list().add(phone, phone);
-  for (let n = 1; long.entries.length < 199; n++) {
-    const passing = member(`Test server ${n}`, 'server');
+  // 197 entries and two devices after a removal of two: one more would make 201.
+  const long = list().add(phone, phone).add(tablet, phone).add(stranger, phone);
+  long.remove([tablet, stranger], phone);
+  while (long.entries.length < 196) {
+    const passing = member(`Test server ${long.entries.length}`, 'server');
     long.add(passing, phone).remove(passing, phone);
   }
   long.add(computer, phone);
   bad.push({
-    name: 'a 201st entry',
+    name: 'an add that leaves no room to remove all',
     problem: 'too_many_entries',
-    entries: [...long.entries, signEntry(long.state, { add: tablet.device }, phone.keys, AT)],
+    entries: [...long.entries, signEntry(long.state, { add: server.device }, phone.keys, AT)],
   });
   return { good, bad };
 }

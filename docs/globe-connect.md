@@ -40,6 +40,8 @@ A device makes two key pairs when it starts to join. It makes new ones each time
 
 A computer keeps them in the folder `connect` in Globe's data folder, readable by its user only. A phone keeps them in protected storage, out of backups. Nothing sends or logs a private key.
 
+A phone also keeps threads, drafts and unsent prompts. They are in a sealed database, and its key is in the same protected storage. So a backup, or a copy to a new phone, holds nothing that can be read. A database without its key is thrown away and made anew.
+
 ## The device list
 
 An entry is the exact text that was signed, and the signature:
@@ -58,7 +60,7 @@ An entry is the exact text that was signed, and the signature:
 | `at` | Milliseconds since 1970 by the signer's clock. Only for showing |
 | `by` | The `id` of the device that signed |
 | `add` | `{"id","channel","kind","name"}` of the device that comes in. Or: |
-| `remove` | The `id` of the device that goes |
+| `remove` | `["id",…]`, the devices that go. 1 to 32, all different |
 
 `v`, `n` and `at` are written in digits only, with no sign, point or exponent, and are below 2^53.
 
@@ -69,11 +71,12 @@ A device accepts a list only if every entry passes, from the first on:
 1. `n` counts up by one, and `prev` is the hash of the entry before.
 2. There is exactly one of `add` and `remove`, no unknown field, and no field twice.
 3. The first entry adds its own signer, which is a `phone` or a `computer`.
-4. In every later entry, `by` is on the list at that point and is a `phone` or a `computer`. A `server` may sign only its own removal.
+4. In every later entry, `by` is on the list at that point and is a `phone` or a `computer`. A `server` may sign only the removal of itself, and of nobody else in the same entry.
 5. `add` names an `id` and a `channel` that were never on the list before. A device that was removed comes back with new keys.
-6. `remove` names a device that is on the list.
+6. Every `id` in `remove` is on the list at that point.
 7. The signature is right. An `id` in `add` and the first half of a signature are points of the prime order group, and not its zero. Libraries differ about other points, and one signature must not be right for one device and wrong for another.
-8. The limits hold: 1024 bytes for `body`, 200 entries, 32 devices at a time, and a `name` of 1 to 64 Unicode code points. A name has no control character (U+0000 to U+001F, U+007F to U+009F), no line or paragraph separator (U+2028, U+2029), nothing that changes the direction of text (U+061C, U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069) and no half of a surrogate pair.
+8. The limits hold: 2048 bytes for `body`, 200 entries, 32 devices at a time, and a `name` of 1 to 64 Unicode code points. A name has no control character (U+0000 to U+001F, U+007F to U+009F), no line or paragraph separator (U+2028, U+2029), nothing that changes the direction of text (U+061C, U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069) and no half of a surrogate pair.
+9. An `add` leaves room to remove everybody: the number of entries after it and the number of devices after it are at most 200 together. A removal never makes that sum larger, so nobody can fill the list to stay on it.
 
 A device keeps the result of its checks with the list, so that it checks each entry once.
 
@@ -84,6 +87,13 @@ An entry with a higher `v` comes from a newer Globe. The device keeps what it ha
 The hash of the first entry names the whole list. A device saves it when it joins and never accepts another.
 
 The list only grows. A device that holds entry `n` refuses a list that is shorter, or that has another entry at a place it already knows. A shorter one is old news from the relay: keep the longer one and carry on. A different entry at a known place, rightly signed by a device that was on the list, means that somebody made two lists: stop using Globe Connect, say so, and offer to join again. Without such a signature it is junk from the relay and is only refused. A different first entry is another list, and is refused too.
+
+A device never signs two different entries for the same place. Otherwise the relay could give one of them to half of the devices and the other one to the rest, and all of them would stop. So:
+
+- A device saves an entry before it sends it. As long as its list ends where that entry begins, it sends that same entry and signs no other. If the person wants something else meanwhile, that follows after it.
+- After a lost connection it waits for the relay's list, and sends the saved entry again if the list doesn't have it.
+- Once its list has moved on, it forgets the saved entry, and signs anew if the change is still wanted.
+- `conflict` without a new entry is no reason to try again. The device says that it didn't work.
 
 The relay can hold back an entry, such as a removal. So two devices also compare lists each time a channel opens, and the one that is behind gets the missing entries there. See [The channel](#the-channel).
 
@@ -99,6 +109,8 @@ There is one way for every device, with or without a screen of its own.
 The relay asks GitHub and Apple for no email address and no access to anything. It uses the account number that they return and drops their token at once. The **account** is `HMAC-SHA256(key of the relay, "github:<number>")` as base64url, or with `apple:`. So the relay keeps no list of people, and an account can't be guessed.
 
 A ticket gives little: whoever holds one can see the device list, ask to join, and start the account again. It can't approve anything.
+
+Nothing stops a person from signing in on a link that a stranger sent them. The stranger then holds that ticket, so they get the names of the person's devices, can ask to join, and can start the account again, which cuts the devices off. They still can't open or read anything, unless the person also approves them. The page of the relay names the device that signs in and says to go on only for one's own.
 
 ## Joining
 
@@ -138,7 +150,7 @@ code   = the first 8 bytes of digest as a number, big end first, modulo 1000000,
 They show it as `123 456`.
 
 - On **N** the person confirms that the codes match. Without that N accepts no list, so the relay can't put it into a stranger's account.
-- On **A** the person approves. A signs an `add` entry with exactly the device it saw, and appends it. `join_ended` comes as soon as N is on the list, while the person may still have to compare the code on N, so A keeps showing it until they close it. **Refuse** sends `{"type":"refuse","join":7}`. A round that was already on its way does not bring the request back.
+- On **A** the person approves. A signs an `add` entry with exactly the device it saw, and appends it. `join_ended` comes as soon as N is on the list, while the person may still have to compare the code on N, so A keeps showing it until they close it. **Refuse** sends `{"type":"refuse","join":7}`. A round that was already on its way does not bring the request back. The relay also ends the ticket of the device that was refused, so it has to sign in again before it can ask once more.
 
 N accepts the list when all of this is true:
 
@@ -153,6 +165,7 @@ These rules keep the relay from trying many codes until two agree:
 
 - A answers once each time the person opens a request. A later `join` for a request that is open changes nothing on A's screen and gets no answer by itself.
 - N uses a round once. After a `reveal` it sends a new `join` with the next `round`, a new nonce and a new commit, so that another device can answer too. N shows the newest code and the name of the device it belongs to. Once the person has confirmed a code, N takes no more answers. The last `join` has `round` 20, and its code can still be confirmed.
+- An account passes on at most 20 requests to join in an hour. The next one gets the error `too_many`. The rounds of one request count as one.
 
 ### When no old device is left
 
@@ -191,6 +204,8 @@ signature = Ed25519 over "globe-connect relay v1\n" ‖ <host of the relay> ‖ 
 | 426 | `upgrade_required` | The request is in order, and has to come as a WebSocket |
 | 429 | `too_many` | A limit |
 
+After `clock` a device corrects its time by `now` and tries again. It believes the relay for at most 24 hours of difference. If there is more, the device says that its own clock is wrong, and signs nothing. Otherwise the relay could collect signatures for a time far ahead.
+
 A plain `GET` gets the same refusals, and 426 if there is none. An app that can't read why a WebSocket failed asks this way.
 
 ### Messages of a device
@@ -208,7 +223,7 @@ JSON text. The device sends the text `ping` every 30 seconds and gets `pong`. A 
 | Relay | `{"type":"stream","stream":"…","from":"id"}` | Somebody opens this device |
 | Relay | `{"type":"done","id":1}` or `{"type":"error","id":1,"code":"…","message":"…"}` | Reply to the message with that `id` |
 | Relay | `{"type":"gone"}` | The account was deleted or started again. The relay closes after it |
-| Device | `{"type":"append","id":1,"entry":{…}}` | Add an entry. `conflict` if somebody else was first: take the new entries, check again and sign anew |
+| Device | `{"type":"append","id":1,"entry":{…}}` | Add an entry. `conflict` if somebody else was first: take the new entries, check again and sign anew. See [Keeping it true](#keeping-it-true) |
 | Device | `answer`, `refuse` | See [Joining](#joining) |
 | Device | `{"type":"delete_account","id":1}` | Deletes everything that the relay has. Not from a server |
 
@@ -220,7 +235,7 @@ The relay closes a connection with 4401 (the device was removed, or the account 
 
 1. The opener connects to `/v1/open/<id>`. The relay sends `stream` to that device.
 2. That device connects to `/v1/accept/<stream>` within 10 seconds, or the opener gets the close code 4404.
-3. The relay sends the text `open` to the opener. From here on both ends send binary messages only, and the relay passes each on as it is. A text message or one over 65535 bytes ends the stream.
+3. The relay sends the text `open` to the opener. From here on both ends send binary messages, and the relay passes each on as it is. The text `ping` is answered with `pong` by the relay and not passed on. Any other text message, or one over 65535 bytes, ends the stream.
 4. When one end closes, the relay closes the other with the same code.
 
 When an entry removes a device, the relay closes all its connections. The computers do the same on their own.
@@ -231,16 +246,17 @@ When an entry removes a device, the relay closes all its connections. The comput
 | --- | --- |
 | Devices connected, for each account | 32, one connection for each device. A newer one replaces the older |
 | Devices that join at once | 3 |
+| Requests to join, for each account and hour | 20 |
 | Streams to one device | 8 |
 | Taken in, for each account and day | 2 GiB and 1,000,000 messages, of streams and of devices |
-| Sign-in pages, for each IPv4 address or IPv6 /64 | 30 a minute |
-| Connections, for each IPv4 address or IPv6 /64 | 120 a minute |
+| Sign-in pages, for each IPv4 address or IPv6 /64 | 30 a minute, and 120 for each IPv6 /48 |
+| Connections, for each IPv4 address or IPv6 /64 | 120 a minute, and 480 for each IPv6 /48 |
 
 Past the day's limit no stream opens, and a message closes its connection. Removing a device and deleting the account still work.
 
 ### What it keeps
 
-The device list: names, public keys and times. A count of what the day has used. For 15 minutes after a sign-in, the account and the GitHub user name. No email address, no content, no log of IP addresses. Deleting the account deletes the list. The day's count goes at midnight UTC.
+The device list: names, public keys and times. A count of what the day has used, and the times of the last hour's requests to join. For 15 minutes after a sign-in, the account and the GitHub user name. No email address, no content, no log of IP addresses. Deleting the account deletes the list. The two counts go at midnight UTC.
 
 ## The channel
 
@@ -280,11 +296,13 @@ A computer ends every channel of a device as soon as its list says that the devi
 
 ## Removing a device
 
-Any phone or computer can remove any device. It signs a `remove` entry and appends it. Then it opens its channels again, so that every computer it reaches hears of it even if the relay keeps quiet. A computer that is off hears of it from the first device or relay that reaches it.
+Any phone or computer can remove any device. It signs one `remove` entry for everybody who has to go, and appends it. Then it opens its channels again, so that every computer it reaches hears of it even if the relay keeps quiet. A computer that is off hears of it from the first device or relay that reaches it.
 
-If the device that goes had approved others, Globe names them and offers to remove them too.
+If the device that goes had approved others, Globe names them and offers to remove them too. Those that the person keeps stay.
 
-A computer cuts the device off by itself at once, before the relay has the entry, and remembers to send it. Whoever the device brings in meanwhile is cut off with it. A phone has nobody to cut off. If the relay doesn't take its entry, the phone says so, and the device stays on its list and keeps its access until the entry is there or a computer removes it.
+Whoever a removed device brings in after the person was asked goes with it. The question was made from a list with a certain number of entries. From there on, in order, each `add` that was signed by a device that goes adds one more that goes. Those of them that are still listed are in the one entry. The device works this out each time it signs. So a device can't stay by bringing in another one at the last moment.
+
+A computer cuts the device off by itself at once, before the relay has the entry, and remembers to send it. A phone has nobody to cut off. If the relay doesn't take its entry, the phone says so, and the device stays on its list and keeps its access until the entry is there or a computer removes it.
 
 ## Being taken off
 

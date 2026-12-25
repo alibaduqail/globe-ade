@@ -39,6 +39,7 @@ const joined = (extra: object = {}): ConnectState => ({
   who: 'octocat',
   connection: { phase: 'connected' },
   devices: [],
+  entries: 1,
   requests: [],
   ...extra,
 });

@@ -116,7 +116,7 @@ export function AccountBody({
       </>
     );
   }
-  const { devices } = connect;
+  const { devices, entries } = connect;
 
   async function wait(what: Promise<Refusal | null>) {
     setBusy(true);
@@ -135,7 +135,7 @@ export function AccountBody({
       devices,
       hasUnsent(state, keys, client.draft),
     );
-    const remove = (more: string[]) => () => void wait(client.connect.remove(device.id, more));
+    const remove = (more: string[]) => () => void wait(client.connect.remove(device.id, more, entries));
     Alert.alert(title, message, [
       { text: 'Cancel', style: 'cancel' },
       {

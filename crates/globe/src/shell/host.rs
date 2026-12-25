@@ -83,12 +83,16 @@ pub(super) enum Says {
 
 /// Opens a connection to another computer.
 pub(super) type Dial = Box<dyn FnMut() -> Carrier + Send>;
+/// What an [`Engine::far`] needs to get there.
+type Way = (Auth, Dial, PathBuf);
+#[cfg(test)]
+type Road = Box<dyn Fn(&str) -> Way>;
 
 pub(super) struct Host {
     at: Option<At>,
     /// Stands in for the host's way to other computers.
     #[cfg(test)]
-    pub road: Option<Box<dyn Fn(&str) -> (Auth, Dial, PathBuf)>>,
+    pub road: Option<Road>,
     pub claim: Option<Claim>,
     pub says: Says,
     deaths: Vec<Instant>,
@@ -203,7 +207,7 @@ impl Host {
     }
 
     /// The way to another computer, and the folder for what isn't sent there.
-    pub fn other(&self, device: &str) -> Option<(Auth, Dial, PathBuf)> {
+    pub fn other(&self, device: &str) -> Option<Way> {
         #[cfg(test)]
         if let Some(road) = &self.road {
             return Some(road(device));

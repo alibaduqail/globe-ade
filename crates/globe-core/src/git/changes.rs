@@ -2,7 +2,7 @@ use super::{
     Area, Change, Changes, Lines, Preview, Seen, Stop, Target,
     command::{error, git, git_long, lines, run, run_long, tail, text},
     validate,
-    worktree::{ancestor, name_files},
+    worktree::{ancestor, name_files, occupied},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -829,6 +829,13 @@ pub fn discard(target: &Target, change: &Change) -> Result<(), String> {
         ));
     }
     if let Some(from) = &change.from {
+        // Git would replace it, with all that is in it and that nobody was shown.
+        if let Some(other) = occupied(root, from) {
+            return Err(format!(
+                "Something else is at {0} now. Move {0} away first, so that nothing in it gets lost.",
+                other.display()
+            ));
+        }
         let args = ["restore", "--worktree", "--"];
         git(root, &with_paths(&args, &[from]))?;
     }

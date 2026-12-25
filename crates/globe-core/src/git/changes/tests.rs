@@ -187,6 +187,39 @@ fn restore_deleted_files_without_replacing_directories_or_leaving_the_checkout()
 }
 
 #[test]
+fn moving_a_file_back_never_replaces_what_took_its_place() {
+    let (_dir, target) = fixture();
+    let root = &target.root;
+    fs::create_dir(root.join("folder")).expect("folder");
+    fs::write(root.join("folder/code"), "original\n").expect("file");
+    save(root, "A folder");
+    fs::write(root.join(".gitignore"), "*.env\nfolder\n").expect("ignore");
+    save(root, "Ignore");
+    // `shared` is a folder now, with the old file and a secret in it.
+    fs::rename(root.join("shared"), root.join("old")).expect("move away");
+    fs::create_dir(root.join("shared")).expect("folder");
+    fs::rename(root.join("old"), root.join("shared/first")).expect("move in");
+    fs::write(root.join("shared/local.env"), "secret").expect("ignored file");
+    let (moved, _) = shown(&target, Area::Working, "shared/first");
+    assert_eq!(moved.from.as_deref(), Some(Path::new("shared")));
+    let why = discard(&target, &moved).expect_err("the folder is in the way");
+    assert!(why.contains("Move shared away first"), "{why}");
+    let read = |file: &str| fs::read_to_string(root.join(file)).expect(file);
+    assert_eq!(read("shared/local.env"), "secret");
+    assert_eq!(read("shared/first"), "start\n");
+
+    // An ignored file where the folder of the old file was.
+    fs::rename(root.join("folder/code"), root.join("code")).expect("move out");
+    fs::remove_dir(root.join("folder")).expect("empty folder");
+    fs::write(root.join("folder"), "mine").expect("ignored file");
+    let (moved, _) = shown(&target, Area::Working, "code");
+    assert_eq!(moved.from.as_deref(), Some(Path::new("folder/code")));
+    assert!(discard(&target, &moved).is_err());
+    assert_eq!(read("folder"), "mine");
+    assert_eq!(read("code"), "original\n");
+}
+
+#[test]
 fn a_link_is_shown_staged_and_discarded_as_a_link() {
     let (dir, target) = fixture();
     let outside = dir.path().join("outside");

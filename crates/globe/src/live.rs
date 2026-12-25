@@ -3,12 +3,12 @@ mod colours;
 mod drift;
 mod find;
 mod globe;
-mod links;
+pub(crate) mod links;
 mod moved;
 mod output;
 mod paging;
 mod reveal;
-mod shown;
+pub(crate) mod shown;
 mod steps;
 
 use crate::{

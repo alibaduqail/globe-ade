@@ -13,7 +13,7 @@ use crate::{
     theme::Theme,
 };
 use globe_core::runtime::Permissions;
-use globe_engine::board::{Agent, By, Fact, Seat, TaskId, TaskState, Team, Told};
+use globe_engine::board::{Agent, By, End, Fact, Seat, TaskId, TaskState, Team, Told};
 use gpui::{
     AnyWindowHandle, AppContext as _, Context, Entity, HeadlessAppContext, Window, px, size,
 };
@@ -37,19 +37,21 @@ fn seat(title: &str, provider: Provider, id: &str) -> Seat {
 }
 
 fn team() -> Team {
-    let mut team = Team {
+    Team {
+        main: Seat {
+            name: "main".into(),
+            ..seat("Orchestrator", Provider::Claude, "claude-opus-5-6")
+        },
         seats: vec![
-            seat("Sub-agent 1", Provider::Codex, "gpt-5.5-codex"),
-            seat("Sub-agent 1", Provider::Claude, "claude-sonnet-5-6"),
+            seat("Builder", Provider::Codex, "gpt-6.1-terra"),
+            seat("Tester", Provider::Claude, "claude-sonnet-5-6"),
             Seat {
                 permissions: Permissions::Bypass,
                 ..seat("PR tester", Provider::Codex, "gpt-6.1-terra")
             },
         ],
         ..Team::default()
-    };
-    team.main.model.id = Some("claude-opus-5-6".into());
-    team
+    }
 }
 
 fn moved(task: u64, to: TaskState, text: &str) -> Fact {
@@ -70,121 +72,168 @@ fn within(task: u64, text: &str) -> Fact {
     }
 }
 
-/// A day of work, and the task whose thread is worth a picture.
-fn story(script: &mut Script) -> u64 {
-    script.now = super::post::now_ms() - 25 * 60 * MINUTE;
+struct Scene {
+    task: TaskId,
+    hover: u64,
+    reply: u64,
+}
+
+/// A scripted review, with a second task running alongside it.
+fn story(script: &mut Script) -> Scene {
+    let start: jiff::civil::DateTime = "2026-12-25T15:00:00".parse().unwrap();
+    script.now = start
+        .to_zoned(jiff::tz::TimeZone::system())
+        .unwrap()
+        .timestamp()
+        .as_millisecond() as u64;
     script.team = team();
-    script.memory = "# Relay\n\n- Rust, axum and SQLite. No other services.\n- Run `cargo test` \
-and `cargo clippy` before you call work done.\n- Ask before anything reaches `main`.\n"
-        .into();
-    script.add(
-        By::User,
-        posted(
-            "The relay drops phones after 15 seconds on slow links. Fix that, then write a \
-             health check I can point my monitor at. Ask me before you merge.",
-            false,
-        ),
-    );
+    script.memory = "# Relay\n\n- Rust and SQLite.\n- Ask before anything reaches `main`.\n".into();
+    let request = script.add(By::User, posted(
+        "Yo @main the relay drops phones on slow links. Fix it, and add a health check. Ask me before you merge.",
+        false,
+    ));
     script.begin(Agent::Main, "main-chat");
     script.add(
         By::Main,
+        Fact::Read {
+            entries: vec![request],
+        },
+    );
+    for _ in 0..6 {
+        script.add(
+            By::Main,
+            Fact::Read {
+                entries: Vec::new(),
+            },
+        );
+        script.now -= MINUTE;
+    }
+    script.now -= 3 * MINUTE;
+    script.add(
+        By::Main,
         posted(
-            "Two separate jobs, so two tasks:\n\n1. **Slow links.** The write limit is fixed at \
-             10 s. It should grow with the size of the message.\n2. **Health check.** `GET \
-             /health` that also looks at the database.\n\nThey touch different files, so they can \
-             run at the same time.",
-            false,
+            "@sam Two jobs that touch different files, so both start now.",
+            true,
         ),
     );
     let slow = script.assign(
-        "codex-sub-agent-1",
-        "Let the write limit grow with the message",
+        "codex-builder",
+        "Let the write limit grow with the message. Branch from `main`.",
     );
     script.start(slow, "builder-chat");
     let health = script.assign(
-        "claude-sub-agent-1",
-        "Add a health check that looks at the database",
+        "claude-tester",
+        "Add a health check that looks at the database.",
     );
     script.start(health, "health-chat");
-    let place = Fact::Placed {
-        task: TaskId(health),
-        branch: "globe/health-check".into(),
-        folder: "/tmp/relay-health".into(),
-    };
-    script.add(By::Globe, place);
-    script.now += 30 * MINUTE;
+    script.add(
+        By::Globe,
+        Fact::Placed {
+            task: TaskId(health),
+            branch: "globe/health-check".into(),
+            folder: "/tmp/relay-health".into(),
+        },
+    );
     let (one, two) = (By::Task(TaskId(slow)), By::Task(TaskId(health)));
+    script.now += 10 * MINUTE;
+    let ready = script.add(one, moved(slow, TaskState::Ready,
+        "The limit is 10 s plus 1 s for each 32 KiB. 4 new tests, `cargo test` passes (212). Commit `4e1c09a` on `globe/write-limit`. [Review](https://example.org/review).",
+    ));
+    script.now += 2 * MINUTE;
+    let sent_back = script.add(By::Main, moved(slow, TaskState::Assigned,
+        "Right as far as it goes. Missing: `slow_link_keeps_the_phone` still fails 1 run in 10 (line 88, expected 4 frames, got 3). Wait for the frame, run it 20 times in a row, same branch.",
+    ));
+    let hover = script.add(
+        By::Main,
+        posted(
+            "@sam The health check is with the tester. Nothing for you to do yet.",
+            true,
+        ),
+    );
+    let reply = script.add(
+        By::User,
+        Fact::Posted {
+            task: None,
+            text: "Make it 30 s at most".into(),
+            needs_user: false,
+            reply: Some(ready),
+        },
+    );
+    script.add(
+        By::Main,
+        Fact::Read {
+            entries: vec![reply],
+        },
+    );
+    script.add(
+        By::Globe,
+        Fact::Ended {
+            who: Agent::Task(TaskId(slow)),
+            how: End::Done,
+            why: String::new(),
+        },
+    );
+    let agent = Agent::Task(TaskId(slow));
+    let step = script.add(
+        By::Globe,
+        Fact::Took {
+            to: agent,
+            seat: script.team.seats[0].clone(),
+            starts: false,
+            entries: vec![sent_back, reply],
+        },
+    );
+    script.add(
+        By::Globe,
+        Fact::Carried {
+            step,
+            thread: "builder-chat".into(),
+        },
+    );
+    script.add(
+        By::User,
+        Fact::Reacted {
+            post: reply,
+            emoji: "👍".into(),
+            on: true,
+        },
+    );
+    script.add(
+        By::User,
+        Fact::Pinned {
+            post: ready,
+            on: true,
+        },
+    );
+    script.add(
+        two,
+        within(health, "@main Should a locked database answer `503`?"),
+    );
+    script.add(
+        By::Main,
+        within(health, "Only when a read takes longer than 1 second."),
+    );
     script.add(
         one,
         moved(
             slow,
             TaskState::Ready,
-            "The limit is now 10 s plus 1 s for each 32 KiB. 4 new tests, all green.",
+            "Capped at 30 s. The slow-link test passed all 20 runs.",
         ),
     );
     script.add(
         By::Main,
-        moved(slow, TaskState::Done, "Read the diff. Good."),
+        moved(slow, TaskState::Done, "Reviewed it. Tests pass."),
     );
-    script.add(
-        two,
-        within(
-            health,
-            "Should it answer `503` when the database is locked, or only when it can't be \
-             opened? @main",
-        ),
-    );
-    script.now += 23 * 60 * MINUTE;
-    script.add(
-        By::Main,
-        within(
-            health,
-            "Only when a read takes longer than 1 second. A lock that clears is normal here.",
-        ),
-    );
-    script.add(
-        two,
-        within(
-            health,
-            "Done that way:\n\n```rust\nasync fn health(State(db): State<Db>) -> StatusCode {\n    \
-             match timeout(Duration::from_secs(1), db.ping()).await {\n        Ok(Ok(())) => \
-             StatusCode::OK,\n        _ => StatusCode::SERVICE_UNAVAILABLE,\n    }\n}\n```\n\n\
-             I still have to test it against a locked file.",
-        ),
-    );
-    script.assign("codex-pr-tester", "Describe the health check in the README");
-    script.add(
-        By::User,
-        posted("Nice. How far is the health check?", false),
-    );
-    script.add(
-        By::Main,
-        posted(
-            "Written, and being tested against a locked database.",
-            false,
-        ),
-    );
-    script.add(
-        By::Main,
-        posted(
-            "The slow-link fix is finished and waits on its branch.",
-            false,
-        ),
-    );
-    script.add(
-        By::Main,
-        posted("@sam I need a decision on that one:", true),
-    );
-    script.add(
-        By::Main,
-        Fact::Asked {
-            text: "Merge **Let the write limit grow with the message** into `main`? 3 files, 4 \
-                   new tests."
-                .into(),
-            options: vec!["Merge it".into(), "Show me the diff first".into()],
-        },
-    );
-    health
+    script.add(By::Main, Fact::Asked {
+        text: "@sam Merge **Let the write limit grow with the message** into `main`? 3 files, 5 new tests.".into(),
+        options: vec!["Merge it".into(), "Show me the diff first".into()],
+    });
+    Scene {
+        task: TaskId(health),
+        hover,
+        reply,
+    }
 }
 
 struct Film {
@@ -299,6 +348,14 @@ impl Film {
         });
     }
 
+    fn channel(&mut self, act: impl FnOnce(&mut super::Channel, &mut Context<super::Channel>)) {
+        let shell = self.shell.clone();
+        self.act(move |_, cx| {
+            let channel = shell.read(cx).open_channel().unwrap();
+            channel.update(cx, act);
+        });
+    }
+
     fn team(&mut self, act: impl FnOnce(&mut TeamEditor, &mut Window, &mut Context<TeamEditor>)) {
         let shell = self.shell.clone();
         self.act(move |window, cx| {
@@ -327,17 +384,33 @@ fn film() {
         return;
     };
     std::fs::create_dir_all(&out).unwrap();
-    for (size, width, height) in [("", 1200., 800.), ("-small", 720., 500.)] {
+    for (size, width, height) in [("", 1020., 1090.), ("-small", 720., 500.)] {
         let root = tempfile::tempdir().unwrap();
         let mut film = Film::open(root.path(), out.clone(), width, height);
         let mut empty = film.script(1);
         film.hear([empty.board()]);
         let mut script = film.script(0);
-        let task = story(&mut script);
+        let scene = story(&mut script);
         film.hear([script.board()]);
         film.show(Spot::At(Place::Main));
+        film.channel(|channel, cx| {
+            channel.actions.row_hover = Some(scene.hover);
+            cx.notify();
+        });
         film.take(&format!("main-chat{size}"));
-        film.show(Spot::At(Place::Task(TaskId(task))));
+        film.channel(|channel, cx| {
+            channel.actions.row_hover = None;
+            channel.actions.pins = true;
+            channel.actions.reply = Some(scene.reply);
+            cx.notify();
+        });
+        film.take(&format!("reply-and-pins{size}"));
+        film.channel(|channel, cx| {
+            channel.actions.pins = false;
+            channel.actions.reply = None;
+            cx.notify();
+        });
+        film.show(Spot::At(Place::Task(scene.task)));
         film.take(&format!("task{size}"));
         let mut other = film.script(2);
         other.now = super::post::now_ms() - 24 * 60 * MINUTE;
@@ -352,7 +425,7 @@ fn film() {
         film.side(None);
         film.side(Some(Side::Tasks));
         film.take(&format!("side{size}"));
-        film.side(Some(Side::Task(TaskId(task))));
+        film.side(Some(Side::Task(scene.task)));
         film.take(&format!("side-task{size}"));
         film.show(Spot::At(Place::Main));
         let shell = film.shell.clone();

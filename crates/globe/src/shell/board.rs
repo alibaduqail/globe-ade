@@ -361,6 +361,7 @@ impl Board {
     }
 }
 
+mod actions;
 mod channel;
 mod needs;
 mod post;
@@ -368,6 +369,7 @@ mod rail;
 mod rows;
 mod side;
 mod talk;
+mod words;
 pub(super) use channel::Channel;
 pub(super) use needs::NeedsPage;
 pub(super) use rail::badge;

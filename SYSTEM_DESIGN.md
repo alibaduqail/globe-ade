@@ -361,7 +361,7 @@ A task waits in `assigned` until the space has a free place. The user sets how m
 | Tool | For | What it does |
 |---|---|---|
 | `board_read(task?, after?)` | Main, sub-agents | Without arguments, the open tasks and what is new since the last read. Otherwise the posts of one task. At most 20 posts. |
-| `board_post(text, task?)` | Main, sub-agents | Adds a post. |
+| `board_post(text, task?, reply?)` | Main, sub-agents | Adds a post. A reply names an existing post and appears with a short quote when an agent reads it. |
 | `task_assign(seat, title, text)` | Main | Makes a task for a seat. |
 | `task_review(task, verdict, text)` | Main | `done`, `send_back` or `drop`. |
 | `ask_user(text, options)` | Main | Asks the user. The answer comes as the next prompt. |
@@ -399,6 +399,8 @@ What arrives while the main agent works waits, and one prompt brings all of it, 
 
 **Screens**
 - **Main Chat** is a tab beside the spaces at the bottom of the sidebar. It has a box for each space. A space shows `#main-chat`, its tasks as threads, and its agents with their model and state. **Needs you** gathers open questions and permission requests from every space.
+- **The channel** shows assignments, reports, reviews and posts in tasks that mention someone. A task number opens its thread, where all its posts are available. Viewing a mention in the channel also counts as viewing it in its thread.
+- **On desktop**, a post can be copied, replied to, reacted to or pinned. A user or main agent post shows which agents the host delivered it to or which agents read it. A reaction reaches the main agent with its next prompt while a pin is for the user. Links to external sites use the chat's address checks.
 - **In a space**, a **Threads** button in the header opens and closes a panel beside the chat. It shows a task's prompt and its posts.
 - The threads that Globe starts for tasks stay out of the space's thread list. The panel and the agent's name open them. The chat of a main agent that another replaced is back in the list, because nothing on the board leads to it.
 
@@ -435,7 +437,7 @@ A phone gets the alert through Globe Connect. The computer seals the text for th
 - The window took part too, drawn off screen: a prompt typed in `#main-chat` led to three tasks for two sub-agents, a question under **Needs you**, and a merge after the answer. A memory save that started from an old text was refused.
 - Not tried through the host: a Codex seat, and any of this on Linux.
 
-Left out of the first version: reactions, private messages between agents, attachments, search, editing a post, and tasks that depend on each other.
+Left out of the first version: private messages between agents, attachments, search, editing a post, and tasks that depend on each other.
 
 ### 4.6 Build order
 

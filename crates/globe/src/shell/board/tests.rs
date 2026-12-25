@@ -19,6 +19,7 @@ use gpui::{
     px, size,
 };
 
+mod actions;
 pub(in crate::shell) mod script;
 use super::Side;
 use script::{Script, posted};

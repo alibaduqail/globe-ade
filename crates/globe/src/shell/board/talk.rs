@@ -278,6 +278,11 @@ impl Shell {
             Go::Back => self.show_talk(Spot::At(Place::Main), window, cx),
             Go::To(place) => self.show_talk(Spot::At(*place), window, cx),
             Go::Thread(id) => self.open_agent(id, window, cx),
+            Go::Post(place, seq) => {
+                self.follow(&Go::To(*place), window, cx);
+                let channel = self.channel(self.active, *place, window, cx);
+                channel.update(cx, |channel, cx| channel.go_to_post(*seq, cx));
+            }
         }
     }
 

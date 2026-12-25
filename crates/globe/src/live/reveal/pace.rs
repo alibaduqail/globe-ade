@@ -15,9 +15,12 @@ pub(super) const NOTICE: Duration = Duration::from_millis(210);
 /// How long the last word waits for more letters.
 const PARTIAL: Duration = Duration::from_millis(200);
 
-/// The most words that wait for their time, which is about a third of a screen. When more arrive,
-/// the first ones show at once.
+/// The most words that wait for their time or are not sharp yet, which is about a third of a
+/// screen. When more arrive, the first ones show at once.
 const CROWD: usize = 120;
+/// The same for text with few words in each line, such as code, short points and
+/// tables.
+const LINES: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Timing {
@@ -45,6 +48,8 @@ pub(super) struct Word {
     pub text: String,
     /// Whether it belongs to a table, which shows at once.
     pub plain: bool,
+    /// Whether it is the first of its line.
+    first: bool,
     complete: bool,
     ready: Instant,
     pub timing: Option<Timing>,
@@ -62,6 +67,8 @@ pub(super) struct Pace {
     lead: usize,
     in_code: bool,
     line: Line,
+    /// Whether a line has started that has no word yet.
+    fresh: bool,
     /// The marks at the start of the line that could open or close a code block.
     marks: usize,
     fenced: bool,
@@ -96,6 +103,7 @@ impl Pace {
                 self.complete(now);
                 if c == '\n' {
                     (self.line, self.in_code) = (Line::Start, false);
+                    self.fresh = true;
                 }
                 continue;
             }
@@ -144,6 +152,7 @@ impl Pace {
                 lead: self.lead,
                 text: c.into(),
                 plain: self.line == Line::Plain,
+                first: std::mem::take(&mut self.fresh),
                 complete: false,
                 ready: now + PARTIAL,
                 timing: None,
@@ -175,13 +184,13 @@ impl Pace {
         {
             self.words.pop_front();
         }
-        let first = self.words.partition_point(|word| word.timing.is_some());
         // So much text would hide what is on screen until it is all sharp.
-        let crowd = (self.words.len() - first).saturating_sub(CROWD);
-        if crowd > 0 {
-            self.words.drain(..first + crowd);
-        }
-        let first = if crowd > 0 { 0 } else { first };
+        let lines = self.words.iter().enumerate().rev();
+        let mut lines = lines.filter(|(_, word)| word.first);
+        let line = lines.nth(LINES - 1).map_or(0, |(at, _)| at);
+        let crowd = self.words.len().saturating_sub(CROWD).max(line);
+        self.words.drain(..crowd);
+        let first = self.words.partition_point(|word| word.timing.is_some());
         let ids = self.words.get(first).map_or(self.next_id, |word| word.id);
         let mut end = ids;
         for i in first..self.words.len() {
@@ -245,7 +254,7 @@ impl Pace {
 
 #[cfg(test)]
 mod tests {
-    use super::{CROWD, NOTICE, Pace, SHARPEN, SWEEP};
+    use super::{CROWD, LINES, NOTICE, Pace, SHARPEN, SWEEP};
     use std::time::{Duration, Instant};
 
     const FRAME: Duration = Duration::from_millis(8);
@@ -327,6 +336,26 @@ mod tests {
             // Only the end of the text still comes.
             let last = pace.next_id() - 1;
             assert_eq!(hidden.last().unwrap().id, last);
+        }
+    }
+
+    #[test]
+    fn a_fast_reply_hides_less_than_half_a_screen() {
+        // About three hundred words each second, in lines of four words and of many.
+        for (text, most) in [("one two three four\n", LINES * 4), ("word ", CROWD)] {
+            let now = Instant::now();
+            let (mut pace, mut whole) = (Pace::new(0, None), String::new());
+            for frame in 0..400 {
+                let now = now + FRAME * frame;
+                if text.len() < 8 || frame % 2 == 0 {
+                    whole.push_str(&text.repeat(if text.len() < 8 { 3 } else { 1 }));
+                }
+                pace.extend(&whole, now);
+                pace.advance(now);
+                // None of these is sharp yet.
+                let count = pace.words().count();
+                assert!(count <= most, "{count} in frame {frame}");
+            }
         }
     }
 

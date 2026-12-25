@@ -87,6 +87,8 @@ impl Store {
 
 /// Opens the app on a data folder, with every thread already read.
 fn open<'a>(cx: &'a mut TestAppContext, file: &Path) -> (Entity<Shell>, &'a mut VisualTestContext) {
+    // Transcripts are read on threads of their own.
+    cx.executor().allow_parking();
     cx.update(crate::initialize);
     let mut startup = Startup::begin(Some(file.into()));
     startup.worker.as_mut().unwrap().finish();
@@ -192,7 +194,6 @@ fn a_thread_that_cannot_be_read_is_reported_in_its_space(cx: &mut TestAppContext
 
 #[gpui::test]
 fn a_thread_is_read_when_it_is_first_shown(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
     let store = Store::new();
     let history = History::new(store.dir.path().into());
     let records = ["On screen", "Elsewhere", "Broken"].map(|title| {

@@ -717,7 +717,17 @@ fn removing_a_space_saves_the_sent_prompt_before_the_next_ui_batch(cx: &mut Test
             s.engine.finish_saving();
         });
     });
+    let opened = |s: &Shell, cx: &gpui::App| {
+        let space = &s.spaces[s.active];
+        !space.threads[space.selected].read(cx).turns().is_empty()
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
     view.run_until_parked();
+    while !shell.read_with(view, opened) {
+        assert!(Instant::now() < deadline, "the thread never opened");
+        std::thread::sleep(Duration::from_millis(5));
+        view.run_until_parked();
+    }
     shell.read_with(view, |s, cx| {
         let space = &s.spaces[s.active];
         assert_eq!(space.threads.len(), 1);
@@ -1099,7 +1109,7 @@ fn welcome_import_restores_a_chat_and_drops_the_placeholder(cx: &mut TestAppCont
         Some("sonnet")
     );
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while cx.debug_bounds("fresh-session").is_none() {
+    while cx.debug_bounds("fresh-session").is_none() || cx.debug_bounds("live-answer").is_none() {
         assert!(
             std::time::Instant::now() < deadline,
             "The imported conversation did not open"
@@ -1107,7 +1117,6 @@ fn welcome_import_restores_a_chat_and_drops_the_placeholder(cx: &mut TestAppCont
         std::thread::sleep(Duration::from_millis(10));
         cx.run_until_parked();
     }
-    assert!(cx.debug_bounds("live-answer").is_some());
     let chats = History::new(home).load(&project).unwrap();
     assert_eq!(chats.len(), 1);
     assert_eq!(

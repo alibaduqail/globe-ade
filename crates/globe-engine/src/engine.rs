@@ -656,9 +656,12 @@ impl ThreadHandle {
     fn open(&self, archive: &Archive, transcript: Unopened) {
         let opened = catch_unwind(AssertUnwindSafe(|| archive.open(transcript)));
         let opened = opened.unwrap_or_else(|_| Err("Couldn’t read this conversation.".into()));
-        self.act(By::Engine, |inner| {
-            inner.thread.opened(&self.engine.catalog(), opened)
-        });
+        let mut inner = self.lock();
+        // Nobody is left to tell.
+        if !inner.closed {
+            inner.thread.opened(&self.engine.catalog(), opened);
+            self.carry_out(&mut inner, By::Engine);
+        }
     }
 
     /// Reads the transcript if need be. The channel closes once that is done,

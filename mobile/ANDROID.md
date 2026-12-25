@@ -53,7 +53,6 @@ pnpm exec expo run:android
 `expo run:android` generates the native Android project if needed, builds the
 development app and installs it on the available emulator or device. Use
 `pnpm start` to start the JavaScript development server separately when needed.
-These commands have not yet been verified on this machine.
 
 ## Exercise it against the practice host
 

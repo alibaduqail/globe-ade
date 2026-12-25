@@ -20,7 +20,6 @@
       }
     },
     "plugins": [
-      "./plugins/withBuildLimits.cjs",
       [
         "expo-font",
         {

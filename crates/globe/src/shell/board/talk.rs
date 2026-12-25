@@ -2,7 +2,7 @@
 //! Main Chat over the active space, and knows which place is on screen.
 use super::{
     Board, Place, Side,
-    channel::{Channel, Go},
+    channel::{Channel, Go, Typed},
 };
 use crate::{
     chat::instructions::Instruct,
@@ -92,7 +92,7 @@ impl Shell {
         }
     }
 
-    /// The view of a place, which keeps its draft for as long as the space is open.
+    /// The view of a place. Its unsent text is saved with the space.
     pub(in crate::shell) fn channel(
         &mut self,
         index: usize,
@@ -105,21 +105,40 @@ impl Shell {
             return channel.clone();
         }
         let board = space.board.clone();
-        let channel = cx.new(|cx| Channel::new(board, place, window, cx));
+        let key = match place {
+            Place::Main => 0,
+            Place::Task(id) => id.0,
+        };
+        let unsent = space.project.drafts.get(&key).cloned().unwrap_or_default();
+        let channel = cx.new(|cx| Channel::new(board, place, unsent, window, cx));
         cx.subscribe_in(&channel, window, |shell, _, go: &Go, window, cx| {
             shell.follow(go, window, cx);
         })
         .detach();
         cx.subscribe(&channel, |shell, channel, Instruct(answer), cx| {
-            let mut spaces = shell.spaces.iter();
-            let here = spaces.position(|space| space.places.values().any(|c| *c == channel));
-            if let Some(space) = here {
+            if let Some(space) = shell.space_of(&channel) {
                 shell.set_instructions(space, Some(*answer), cx);
+            }
+        })
+        .detach();
+        cx.subscribe(&channel, move |shell, channel, Typed(text), cx| {
+            if let Some(space) = shell.space_of(&channel) {
+                let drafts = &mut shell.spaces[space].project.drafts;
+                match text.is_empty() {
+                    true => drafts.remove(&key),
+                    false => drafts.insert(key, text.clone()),
+                };
+                shell.save_soon(cx);
             }
         })
         .detach();
         self.spaces[index].places.insert(place, channel.clone());
         channel
+    }
+
+    fn space_of(&self, channel: &Entity<Channel>) -> Option<usize> {
+        let mut spaces = self.spaces.iter();
+        spaces.position(|space| space.places.values().any(|c| c == channel))
     }
 
     /// The place of the active space that is on screen.

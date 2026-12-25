@@ -211,6 +211,7 @@ impl Film {
                 used_ms: 0,
                 seen: 0,
                 instructions: None,
+                drafts: Default::default(),
             }
         });
         let settings = Settings {

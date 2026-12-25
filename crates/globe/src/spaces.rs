@@ -6,6 +6,7 @@ use globe_engine::board::Team;
 use gpui::{BackgroundExecutor, Pixels, ScrollDelta, ScrollEvent, TouchPhase, px};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -46,6 +47,10 @@ pub struct Project {
     /// until the user has said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<bool>,
+    /// Unsent text for the message board, by the number of the task whose thread
+    /// it is in. 0 is Main Chat.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub drafts: BTreeMap<u64, String>,
 }
 
 impl Project {
@@ -655,6 +660,7 @@ mod tests {
                     used_ms: i as u64,
                     seen: 7,
                     instructions: None,
+                    drafts: [(0, "Half a thought".into())].into(),
                 })
                 .collect(),
             active: 1,

@@ -137,8 +137,8 @@ const SIDEBAR_TOP: Pixels = px(44.);
 const CARD_INSET: Pixels = px(8.);
 /// As many removed spaces as Globe remembers.
 const REMEMBERED: usize = 20;
-/// Moving a window tells of every step on the way.
-const WINDOW_RESTS: Duration = Duration::from_millis(500);
+/// Moving a window or typing changes something many times a second.
+const RESTS: Duration = Duration::from_millis(500);
 
 fn fit_sidebar(width: Pixels, viewport: Pixels) -> Pixels {
     let room = viewport - CARD_INSET - px(448.);
@@ -271,7 +271,8 @@ pub struct Shell {
     saver: Saver,
     /// Where the window is, for the next start.
     placement: Option<Placement>,
-    placement_rests: Option<Task<()>>,
+    /// Saves the spaces once nothing changed for a moment.
+    rests: Option<Task<()>>,
     removed: Vec<Project>,
     question: Option<leave::Question>,
     undo: Option<undo::Undo>,
@@ -360,7 +361,7 @@ impl Shell {
             covered: false,
             saver: Saver::new(cx.background_executor().clone()),
             placement: settings.window,
-            placement_rests: None,
+            rests: None,
             removed: settings.removed,
             question: None,
             undo: None,
@@ -514,8 +515,13 @@ impl Shell {
             return;
         }
         self.placement = place;
-        self.placement_rests = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(WINDOW_RESTS).await;
+        self.save_soon(cx);
+    }
+
+    /// Saves what changes many times a second, such as text while it is typed.
+    fn save_soon(&mut self, cx: &mut Context<Self>) {
+        self.rests = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(RESTS).await;
             let _ = this.update(cx, |shell, _| shell.save());
         }));
     }
@@ -529,7 +535,7 @@ impl Shell {
 
     fn shutdown(&mut self, cx: &mut App) {
         self.notify.closing = true;
-        if self.placement_rests.take().is_some() {
+        if self.rests.take().is_some() {
             self.save();
         }
         self.saver.finish();
@@ -784,6 +790,7 @@ impl Shell {
                         used_ms: 0,
                         seen: 0,
                         instructions: None,
+                        drafts: Default::default(),
                     },
                 };
                 if let Some(profile) = profile {

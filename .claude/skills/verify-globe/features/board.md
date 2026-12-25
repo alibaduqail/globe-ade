@@ -6,7 +6,7 @@ Open Main Chat with the button in front of the spaces at the bottom of the sideb
 
 ## Check the board
 
-1. Write to the main agent. The text stays in the box until the host has it. If the host refuses it, the reason shows above the box and the text is still there.
+1. Write to the main agent. The text stays in the box until the host has it. If the host refuses it, the reason shows above the box and the text is still there. Text you haven't sent is also there after a restart.
 2. Each agent shows the logo of its provider, its name such as **Claude Orchestrator** or **Codex PR tester**, and its model. Your posts show your first letter. The same logo and name stand on the cards, in the list of agents, in the panel and at the top of a thread. Posts by one author within 5 minutes stand under one logo and name. A new task shows as a card. Click it to open the thread of the task.
 3. A task that waits for an agent to start says **Starting**. The thread of a task names its branch.
 4. An agent asks a question. Its choices are buttons in Main Chat and under Needs you. After one click all of them are locked until the host answers.

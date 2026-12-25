@@ -34,6 +34,7 @@ fn open<'a>(
             used_ms: 0,
             seen: 0,
             instructions: None,
+            drafts: Default::default(),
         }],
         ..Default::default()
     }

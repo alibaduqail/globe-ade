@@ -463,7 +463,8 @@ Crash safety comes before the board, because a board that can wake agents unatte
 ```
 Settings(projects: [Project], active, icon, sidebar_width, sidebar_collapsed,
          window?, notify, removed: [Project])                                        file: spaces.json
-Project(root PK absolute path, theme, profile: Profile, last_thread -> Record.id, used_ms)
+Project(root PK absolute path, theme, profile: Profile, last_thread -> Record.id, used_ms, seen, instructions?,
+        drafts: {task number, or 0 for Main Chat -> unsent text for the message board})
 Profile(name, symbol, model: Model, environment: Environment)
 Environment(setup, build, launch, variables, setup_worktrees)     the commands of Run. Variables are plain text.
 Model(provider: Claude | Codex, id?, backend?)

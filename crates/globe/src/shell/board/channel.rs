@@ -38,6 +38,11 @@ pub(in crate::shell) enum Go {
 impl EventEmitter<Go> for Channel {}
 impl EventEmitter<Instruct> for Channel {}
 
+/// The unsent text, after each change of it.
+pub(super) struct Typed(pub String);
+
+impl EventEmitter<Typed> for Channel {}
+
 pub(in crate::shell) struct Channel {
     pub(super) place: Place,
     pub(super) board: Entity<Board>,
@@ -62,22 +67,26 @@ impl Channel {
     pub fn new(
         board: Entity<Board>,
         place: Place,
+        unsent: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let name = Self::reader(board.read(cx), place);
+        let end = unsent.len();
         let draft = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 8)
                 .submit_on_enter(true)
                 .placeholder(format!("Message {name}"))
+                .default_value(unsent)
         });
+        draft.update(cx, |draft, cx| draft.set_selected_range(end..end, cx));
         cx.subscribe_in(
             &draft,
             window,
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
-                InputEvent::Change => cx.notify(),
+                InputEvent::Change => this.typed(cx),
                 _ => {}
             },
         )
@@ -146,9 +155,15 @@ impl Channel {
                 let rest = rest.trim_start().to_owned();
                 self.draft
                     .update(cx, |draft, cx| draft.set_value(rest, window, cx));
+                self.typed(cx);
             }
             self.sending = None;
         }
+        cx.notify();
+    }
+
+    fn typed(&self, cx: &mut Context<Self>) {
+        cx.emit(Typed(self.draft.read(cx).value().to_string()));
         cx.notify();
     }
 

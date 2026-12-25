@@ -285,6 +285,39 @@ fn a_new_link_replaces_the_board_and_leaves_the_draft(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn unsent_text_is_saved_until_the_host_has_it(cx: &mut TestAppContext) {
+    let (shell, mut script, cx) = open_talk(cx);
+    let storage = tempfile::tempdir().unwrap();
+    let file = storage.path().join("spaces.json");
+    shell.update(cx, |shell, _| shell.preferences = Some(file.clone()));
+    let saved = |cx: &mut VisualTestContext| {
+        cx.executor().advance_clock(crate::shell::RESTS);
+        cx.run_until_parked();
+        let saved = crate::spaces::Settings::load(&file).unwrap();
+        saved.projects[1].drafts.clone()
+    };
+    cx.simulate_input("Half a thought");
+    assert_eq!(saved(cx), [(0, "Half a thought".to_owned())].into());
+
+    // The next window makes its views from what was saved.
+    shell.update(cx, |shell, _| shell.spaces[1].places.clear());
+    click(cx, "talk");
+    assert_eq!(draft(&shell, cx), "Half a thought");
+    cx.simulate_input(" more");
+    cx.simulate_keystrokes("enter");
+    let text = "Half a thought more";
+    assert_eq!(saved(cx), [(0, text.to_owned())].into());
+    let said = said(&shell, cx, 1);
+    let Some(Say::Did { id, .. }) = said.last() else {
+        panic!("{said:?}")
+    };
+    script.add_as(id, By::User, posted(text, false));
+    hear(&shell, cx, script.news());
+    assert_eq!(draft(&shell, cx), "");
+    assert_eq!(saved(cx), Default::default());
+}
+
+#[gpui::test]
 fn boxes_change_the_space_and_letters_leave_main_chat(cx: &mut TestAppContext) {
     let (shell, _, cx) = open_talk(cx);
     cx.simulate_input("For the second space");

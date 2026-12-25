@@ -113,6 +113,7 @@ impl Startup {
                 used_ms: 0,
                 seen: 0,
                 instructions: None,
+                drafts: Default::default(),
             });
         }
         let worker = preferences
@@ -225,6 +226,7 @@ mod tests {
                         used_ms: 0,
                         seen: 0,
                         instructions: None,
+                        drafts: Default::default(),
                     })
                     .collect(),
                 active: 2,

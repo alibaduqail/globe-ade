@@ -112,14 +112,12 @@ impl Review {
                     w.zoom_window();
                 }
             })
-            .child(
-                self.act(
-                    button("git-back", "‹ Chat").small().name("Back to chat"),
-                    self.busy().then_some("Wait until Git is done"),
-                    cx,
-                    |_, _, cx| cx.emit(Closed),
-                ),
-            )
+            .child(self.act(
+                button("git-back", "‹ Chat").small().name("Back to chat"),
+                self.busy().then_some("Wait until Git is done"),
+                cx,
+                |_, _, cx| cx.emit(Closed),
+            ))
             .child(div().font_weight(FontWeight::SEMIBOLD).child("Changes"))
             .child(label(branch).text_color(ui::ACCENT))
             .child(match &self.phase {
@@ -241,9 +239,7 @@ impl Review {
                     ));
                 }
                 let job = Job::Stage(vec![file.clone()]);
-                header.child(
-                    self.command(button("git-stage", "Stage").small(), None, job, cx),
-                )
+                header.child(self.command(button("git-stage", "Stage").small(), None, job, cx))
             }
             Area::Staged => header.child(self.command(
                 button("git-unstage", "Unstage").small(),
@@ -363,17 +359,15 @@ impl Review {
                                 this.set_phase(Phase::Ready, cx)
                             }),
                         )
-                        .child(
-                            self.act(
-                                button("git-confirm", *title).map(|confirm| match job {
-                                    Job::Discard(..) => confirm.danger(),
-                                    _ => confirm.main(),
-                                }),
-                                None,
-                                cx,
-                                move |this, w, cx| this.start(job.clone(), w, cx),
-                            ),
-                        ),
+                        .child(self.act(
+                            button("git-confirm", *title).map(|confirm| match job {
+                                Job::Discard(..) => confirm.danger(),
+                                _ => confirm.main(),
+                            }),
+                            None,
+                            cx,
+                            move |this, w, cx| this.start(job.clone(), w, cx),
+                        )),
                 );
         }
         let changes = &snapshot.changes;
@@ -426,18 +420,16 @@ impl Review {
                                     .disabled(self.busy()),
                             ),
                     )
-                    .child(
-                        self.command(
-                            button("git-commit", "Commit staged").main(),
-                            match (any_staged, message.trim().is_empty()) {
-                                (false, _) => Some("Stage a file and write a message first"),
-                                (true, true) => Some("Write a message first"),
-                                (true, false) => None,
-                            },
-                            Job::Commit(message, changes.clone()),
-                            cx,
-                        ),
-                    ),
+                    .child(self.command(
+                        button("git-commit", "Commit staged").main(),
+                        match (any_staged, message.trim().is_empty()) {
+                            (false, _) => Some("Stage a file and write a message first"),
+                            (true, true) => Some("Write a message first"),
+                            (true, false) => None,
+                        },
+                        Job::Commit(message, changes.clone()),
+                        cx,
+                    )),
             )
             .child(
                 bar()

@@ -487,10 +487,19 @@ fn app_icon_persists_across_spaces_and_theme_resets(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn github_account_is_available_without_a_repository(cx: &mut TestAppContext) {
-    let (_, cx) = setup(cx);
+    let project = tempfile::tempdir().unwrap();
+    let (shell, cx) = setup(cx);
+    cx.update(|window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.open_folders(vec![project.path().to_owned()], window, cx);
+        });
+    });
+    cx.run_until_parked();
+    finish_slide(cx);
     cx.simulate_resize(size(px(720.), px(500.)));
     cx.run_until_parked();
     click(cx, "github-shortcut");
+    cx.run_until_parked();
     assert!(cx.debug_bounds("github-account-panel").is_some());
     cx.simulate_keystrokes("escape");
     assert!(cx.debug_bounds("composer").is_some());

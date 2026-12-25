@@ -1076,6 +1076,8 @@ fn a_click_on_a_link_opens_the_web_or_a_file(cx: &mut TestAppContext) {
     let (view, cx) = selectable("[docs](https://x.dev/a) for you", cx);
     assert_eq!(click_start(&view, MouseButton::Right, cx), None);
     assert_eq!(cx.opened_url(), None);
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
     assert_eq!(click_start(&view, MouseButton::Left, cx), None);
     assert_eq!(cx.opened_url().as_deref(), Some("https://x.dev/a"));
 }

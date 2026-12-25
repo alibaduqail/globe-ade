@@ -1,4 +1,4 @@
-//! Colours the code blocks of a reply.
+//! Colours the code blocks of a reply, and the files that Files shows.
 //!
 //! It reads one line after the other and knows strings, comments, numbers and the words of a
 //! language, not its grammar. So a block that starts or ends in the middle of a function is
@@ -7,7 +7,8 @@
 use crate::ui::{self, Shade};
 use gpui::{App, HighlightStyle};
 use gpui_base::text::TextViewDefaults;
-use std::{ops::Range, sync::Mutex};
+use gpui_component::input::TextDecoration;
+use std::{ffi::OsStr, ops::Range, path::Path, sync::Mutex};
 
 /// Colours the code of every text view. Again after a change of contrast, because a block that is
 /// on screen keeps its colours otherwise.
@@ -19,16 +20,46 @@ pub(crate) fn install(cx: &mut App) {
                 return Vec::new();
             };
             let spans = colours.of(&language, &block.code());
-            let style = |ink: Ink| HighlightStyle {
-                color: Some(ink.shade().into()),
-                ..HighlightStyle::default()
-            };
             spans
                 .into_iter()
-                .map(|(at, ink)| (at, style(ink)))
+                .map(|(at, ink)| (at, ink.style()))
                 .collect()
         })
         .install(cx);
+}
+
+/// The most text of a file that is coloured. The editor goes through all the
+/// places for each frame.
+const FILE: usize = 256 * 1024;
+
+/// The coloured places of a file, found by its name.
+pub(crate) struct Coloured(Spans);
+
+impl Coloured {
+    pub fn new(path: &Path, code: &str) -> Self {
+        // A file such as `Makefile` has no ending.
+        let kind = path.extension().or_else(|| path.file_name());
+        let language = kind
+            .and_then(OsStr::to_str)
+            .and_then(Language::named)
+            .filter(|_| code.len() <= FILE);
+        let mut spans = Vec::new();
+        if let Some(language) = language {
+            let (mut at, mut state) = (0, State::Code);
+            for line in code.split_inclusive('\n') {
+                language.read(line, at, &mut state, &mut spans);
+                at += line.len();
+            }
+        }
+        Self(spans)
+    }
+
+    pub fn styles(&self) -> Vec<TextDecoration> {
+        let places = self.0.iter();
+        places
+            .map(|(at, ink)| TextDecoration::new(at.clone(), ink.style()))
+            .collect()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -47,6 +78,13 @@ enum Ink {
 }
 
 impl Ink {
+    fn style(self) -> HighlightStyle {
+        HighlightStyle {
+            color: Some(self.shade().into()),
+            ..HighlightStyle::default()
+        }
+    }
+
     fn shade(self) -> Shade {
         match self {
             Self::Word => ui::CODE_WORD,
@@ -505,7 +543,8 @@ fn quoted(line: &[u8], from: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Colours, Ink, Spans};
+    use super::{Coloured, Colours, FILE, Ink, Spans};
+    use std::path::Path;
 
     fn inks<'a>(code: &'a str, spans: &Spans) -> Vec<(&'a str, Ink)> {
         spans
@@ -516,6 +555,25 @@ mod tests {
 
     fn read<'a>(language: &str, code: &'a str) -> Vec<(&'a str, Ink)> {
         inks(code, &Colours::default().of(language, code))
+    }
+
+    #[test]
+    fn a_file_is_coloured_by_its_name_unless_it_is_long() {
+        let first = |name: &str, code: &str| {
+            let places = Coloured::new(Path::new(name), code).0;
+            places
+                .first()
+                .map(|(at, ink)| (code[at.clone()].to_owned(), *ink))
+        };
+        let code = "x\nfn run() {}\n";
+        assert_eq!(first("src/a.rs", code), Some(("fn".into(), Ink::Word)));
+        let rule = "# all\nall: a\n";
+        assert_eq!(
+            first("Makefile", rule),
+            Some(("# all".into(), Ink::Comment))
+        );
+        assert_eq!(first("notes", code), None);
+        assert_eq!(first("a.rs", &code.repeat(FILE / code.len() + 1)), None);
     }
 
     #[test]

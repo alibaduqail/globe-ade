@@ -4,6 +4,8 @@ use crate::{
         Edited, Folder, Listing,
         preview::{Content, Preview, preview},
     },
+    glyph,
+    live::Coloured,
     open::{self, Kind, Task as Handover},
     press::{Fixed, Press, Subject},
     search::Key,
@@ -238,13 +240,20 @@ impl Explorer {
                     ) => line_range(text, line),
                     _ => None,
                 };
-                (found, range)
+                let colours = match &found {
+                    Ok(Preview {
+                        content: Content::Text(text),
+                        ..
+                    }) => Some(Coloured::new(&relative, text)),
+                    _ => None,
+                };
+                (found, range, colours)
             };
-            let (found, range) = cx.background_spawn(read).await;
+            let (found, range, colours) = cx.background_spawn(read).await;
             let _ = window.update(cx, |_, window, cx| {
                 this.update(cx, |this, cx| {
                     let missing = line.filter(|_| range.is_none());
-                    this.show(found, range, window, cx);
+                    this.show(found, range, colours, window, cx);
                     if let (Some(line), Some(opened)) = (missing, &mut this.preview)
                         && matches!(opened.view, Some(View::Text(_)))
                     {
@@ -274,6 +283,7 @@ impl Explorer {
         &mut self,
         found: Result<Preview, String>,
         line: Option<Range<usize>>,
+        colours: Option<Coloured>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -305,12 +315,15 @@ impl Explorer {
                 return;
             }
         };
+        let styles = colours.map(|colours| colours.styles()).unwrap_or_default();
         if let Some(View::Text(editor)) = &opened.view {
             // The file changed while someone reads it. Stay at the same place.
             editor.update(cx, |editor, cx| {
                 if editor.value() != text {
                     let place = editor.scroll_offset();
                     editor.set_value(text, window, cx);
+                    // The old ones went with the old text.
+                    editor.create_decorations_collection(styles, cx);
                     editor.set_scroll_offset(place, cx);
                 }
             });
@@ -324,6 +337,7 @@ impl Explorer {
                 .searchable(true)
                 .placeholder("Empty file")
                 .default_value(text);
+            editor.create_decorations_collection(styles, cx);
             if let Some(line) = line {
                 editor.set_selected_range_with_direction(line, true, cx);
             }
@@ -469,14 +483,14 @@ impl Explorer {
                 false => s.hover(|s| s.bg(ui::HOVER)),
             })
             .child(
-                div()
-                    .w(ui::pt(14.))
-                    .text_color(ui::ACCENT)
-                    .child(match (entry.folder, link) {
-                        (true, _) => "▸",
-                        (_, Some(_)) => "↗",
-                        _ => "",
-                    }),
+                div().w(ui::pt(16.)).flex_shrink_0().children(
+                    match (entry.folder, link) {
+                        (true, _) => Some(glyph::FILES),
+                        (_, Some(_)) => Some(glyph::AWAY),
+                        _ => None,
+                    }
+                    .map(|icon| icon.draw(ui::pt(16.), ui::ACCENT)),
+                ),
             )
             .child(
                 div()
@@ -538,9 +552,9 @@ impl Explorer {
         let location = bar()
             .when(!searching && self.directory.parent().is_some(), |s| {
                 s.child(
-                    button("explorer-up", "↑ Up")
+                    button("explorer-up", "Up one folder")
+                        .icon(glyph::UP)
                         .small()
-                        .name("Up one folder")
                         .acts_on(self.directory.clone())
                         .on_click(cx.listener(|this, _, window, cx| {
                             let above = this.directory.parent().unwrap_or(Path::new(""));

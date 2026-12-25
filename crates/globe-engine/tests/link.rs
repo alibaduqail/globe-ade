@@ -770,7 +770,10 @@ fn background_work_shows_in_the_next_window_and_stops_from_there() {
     assert_eq!(copy.state(), State::Background);
     assert!(copy.read(|t| t.at_work() && !t.busy()));
     assert_eq!(copy.desk(Action::ToggleArchive), Err(Refusal::Busy));
+    let events = copy.read(|t| t.record().session.event_count());
     copy.desk(Action::Stop).unwrap();
+    // Stop returns before the runtime records sending the interrupt.
+    until(&copy, |t| t.record().session.event_count() > events);
     same(&copy, &owner);
     assert!(copy.stopping());
 }

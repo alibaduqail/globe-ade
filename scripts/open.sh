@@ -4,7 +4,17 @@
 # Bundles the build that `cargo run` starts. Set PROFILE=release for the shipped one.
 set -eu
 cd "$(dirname "$0")/.."
-if running=$(pgrep -x globe); then
+# The process that runs the agents has the same name, and may go on without a window.
+windows() {
+    for pid in $(pgrep -x globe); do
+        case $(ps -o command= -p "$pid") in
+        */globe\ host\ *) ;;
+        *) echo "$pid" ;;
+        esac
+    done
+}
+running=$(windows)
+if [ -n "$running" ]; then
     echo "Globe is already open. Two copies would save over the same threads." >&2
     ps -o pid=,comm= -p "$(echo "$running" | paste -sd, -)" >&2
     echo "Ask the owner to quit it with Command-Q, which saves their drafts, then run this again." >&2
@@ -17,7 +27,8 @@ env -i HOME="$HOME" USER="$USER" LOGNAME="$USER" SHELL="${SHELL:-/bin/zsh}" TMPD
     PATH=/usr/bin:/bin:/usr/sbin:/sbin /usr/bin/open -n "$app"
 pid=
 for _ in 1 2 3 4 5 6 7 8 9 10; do
-    pid=$(pgrep -n -x globe) && break
+    pid=$(windows | head -n 1)
+    [ -z "$pid" ] || break
     sleep 0.5
 done
 [ -n "$pid" ] || { echo "Globe did not start." >&2; exit 1; }

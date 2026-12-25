@@ -20,7 +20,10 @@ use globe_core::{
     login_shell,
     session::{Event, Status},
 };
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    io::retry_on_intr,
+};
 use std::{
     io::BufReader,
     os::unix::net::UnixStream,
@@ -124,7 +127,7 @@ impl Told {
 /// lines can still be here to read.
 fn there(stream: &UnixStream) -> bool {
     let mut end = [PollFd::new(stream, PollFlags::IN)];
-    let looked = poll(&mut end, Some(&Timespec::default()));
+    let looked = retry_on_intr(|| poll(&mut end, Some(&Timespec::default())));
     looked.is_ok() && !end.iter().any(|end| end.revents().contains(PollFlags::HUP))
 }
 

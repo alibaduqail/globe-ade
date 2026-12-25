@@ -268,7 +268,13 @@ fn read_within<T: Line>(
     let broken = |why: &str| LinkError::Broken(why.into());
     let mut line = Vec::new();
     loop {
-        let buffer = input.fill_buf()?;
+        let buffer = match input.fill_buf() {
+            Ok(buffer) => buffer,
+            // On Linux a signal ends a read that has a time limit, whatever the
+            // signal was for. A process that starts others gets many.
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
         if buffer.is_empty() {
             return match line.is_empty() {
                 true => Ok(None),
@@ -387,11 +393,42 @@ impl<T: Line> Wire<T> {
 mod tests {
     use super::{Down, Wire};
     use std::{
+        io::{self, BufReader, Read},
         os::unix::net::UnixStream,
         sync::{Arc, mpsc},
         thread,
         time::Duration,
     };
+
+    /// Fails like a socket that a signal interrupted, then goes on.
+    struct Interrupted<'a> {
+        times: usize,
+        input: &'a [u8],
+    }
+
+    impl Read for Interrupted<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if self.times > 0 {
+                self.times -= 1;
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            self.input.read(buffer)
+        }
+    }
+
+    #[test]
+    fn a_signal_does_not_end_the_link() {
+        let mut line = Vec::new();
+        let (ask, acted) = (7, None);
+        super::write(&mut line, &Down::Acted { ask, acted }).unwrap();
+        let input = Interrupted {
+            times: 3,
+            input: &line,
+        };
+        let mut input = BufReader::new(input);
+        let heard = super::read::<Down>(&mut input).unwrap();
+        assert!(matches!(heard, Some(Down::Acted { ask: 7, .. })));
+    }
 
     /// A window can quit while the engine waits for its writer to catch up.
     #[test]

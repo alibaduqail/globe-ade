@@ -34,6 +34,10 @@ export function Composer({
   settings: Settings | null;
   /** Opens the sheet with the models. */
   changeModel: () => void;
+  /**
+   * `press` reads the field and does nothing when it is empty. The screen can be
+   * drawn a moment behind the field, and must not swallow a tap for that.
+   */
   send: { label: string; disabled: boolean; press: () => void };
   /** The text field, for a screen that focuses it. */
   field?: Ref<TextInputInstance>;
@@ -42,6 +46,7 @@ export function Composer({
 }) {
   const [focused, setFocused] = useState(false);
   const open = focused || text.length > 0;
+  const empty = !text.trim();
   const model = settings && modelName(groups, settings.model);
   const effort = settings && effortName(groups, settings);
   return (
@@ -87,9 +92,10 @@ export function Composer({
             label={send.label}
             icon="arrow-up"
             size={20}
-            color={send.disabled ? colors.muted : '#ffffff'}
-            back={send.disabled ? colors.chosen : colors.tint}
+            color={send.disabled || empty ? colors.muted : '#ffffff'}
+            back={send.disabled || empty ? colors.chosen : colors.tint}
             disabled={send.disabled}
+            dimmed={empty}
             onPress={send.press}
           />
         ) : null}

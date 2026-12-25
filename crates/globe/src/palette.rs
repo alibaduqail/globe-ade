@@ -213,6 +213,8 @@ impl Palette {
                 div()
                     .max_w(relative(0.50))
                     .truncate()
+                    // The end of a path tells two spaces apart.
+                    .text_ellipsis_middle()
                     .text_size(px(12.))
                     .text_color(ui::MUTED)
                     .child(entry.detail.clone()),

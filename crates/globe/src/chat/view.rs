@@ -54,9 +54,10 @@ impl Chat {
                 column.child(
                     div()
                         .truncate()
+                        .text_ellipsis_start()
                         .text_size(px(12.))
                         .text_color(ui::MUTED)
-                        .child(self.working_directory().display().to_string()),
+                        .child(ui::path(&self.working_directory())),
                 )
             })
     }

@@ -11,7 +11,7 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 use gpui_component::ActiveTheme;
-use std::{cell::Cell, panic::Location, rc::Rc};
+use std::{cell::Cell, panic::Location, path::Path, rc::Rc};
 
 /// A colour by what it is for.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -141,6 +141,15 @@ pub(crate) fn look_again() -> bool {
 /// The theme's font for code, which is one that this computer has.
 pub(crate) fn code(cx: &App) -> SharedString {
     cx.theme().mono_font_family.clone()
+}
+
+/// A path as people write it, with `~` for their home folder. Its end tells it
+/// apart from others, so a line that is too short should cut the start.
+pub(crate) fn path(path: &Path) -> String {
+    match dirs::home_dir().and_then(|home| path.strip_prefix(home).ok().map(Path::to_owned)) {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]

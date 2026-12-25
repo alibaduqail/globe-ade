@@ -156,9 +156,10 @@ impl Chat {
             .child(
                 div()
                     .truncate()
+                    .text_ellipsis_start()
                     .text_size(px(12.))
                     .text_color(ui::MUTED)
-                    .child(repo.root.display().to_string()),
+                    .child(ui::path(&repo.root)),
             )
             .child("New branch")
             .child(

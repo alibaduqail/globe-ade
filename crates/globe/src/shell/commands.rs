@@ -121,7 +121,7 @@ impl Shell {
             let name = space.project.name();
             add(
                 &name,
-                &format!("Space · {}", space.project.root.display()),
+                &format!("Space · {}", crate::ui::path(&space.project.root)),
                 Destination::Space(space.project.root.clone()),
             );
             for thread in &space.threads {

@@ -1,7 +1,11 @@
 //! What Globe couldn’t read, and where it is, told in the sidebar. It also says
 //! when the last run ended without quitting.
 use super::Shell;
-use crate::{history::Listing, spaces::Damage, ui::button};
+use crate::{
+    history::Listing,
+    spaces::Damage,
+    ui::{self, button},
+};
 use gpui::{prelude::*, *};
 use std::{
     collections::HashMap,
@@ -42,14 +46,6 @@ impl Unread {
     }
 }
 
-/// A path as people write it, with `~` for their home folder.
-fn shown(path: &Path) -> String {
-    match dirs::home_dir().and_then(|home| path.strip_prefix(home).ok().map(Path::to_owned)) {
-        Some(rest) => format!("~/{}", rest.display()),
-        None => path.display().to_string(),
-    }
-}
-
 fn spaces_message(damage: &Damage) -> String {
     let what = match damage.left_out {
         None => "your saved spaces".to_owned(),
@@ -61,7 +57,7 @@ fn spaces_message(damage: &Damage) -> String {
         return format!(
             "Couldn’t read {what} or copy the file, so changes to spaces won’t be saved. \
              Check {}, then restart Globe.",
-            shown(&damage.file)
+            ui::path(&damage.file)
         );
     };
     let again = match damage.left_out {
@@ -72,7 +68,7 @@ fn spaces_message(damage: &Damage) -> String {
     };
     format!(
         "Couldn’t read {what}.{again} The earlier file is kept at {}",
-        shown(copy)
+        ui::path(copy)
     )
 }
 
@@ -83,7 +79,7 @@ fn threads_message(count: usize, folder: &Path) -> String {
     };
     format!(
         "Couldn’t read {threads}. {files} still in {}",
-        shown(folder)
+        ui::path(folder)
     )
 }
 

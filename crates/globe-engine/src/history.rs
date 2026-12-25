@@ -3,7 +3,7 @@ use crate::{accounts::Provider, models::Model, thread::Queue};
 use globe_core::{
     git::Worktree,
     runtime::Permissions,
-    session::{Session, SessionId},
+    session::{Outcome, Session, SessionId, TurnState},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -74,6 +74,33 @@ pub struct Origin {
     pub linked_root: Option<PathBuf>,
 }
 
+/// What a list needs of a transcript that is only on disk.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Outline {
+    turns: usize,
+    last: Option<TurnState>,
+}
+
+impl Outline {
+    pub fn of(session: &Session) -> Self {
+        let turns = session.turns();
+        Self {
+            turns: turns.len(),
+            last: turns.last().map(|turn| turn.state.clone()),
+        }
+    }
+
+    /// As it is once nothing runs any more.
+    pub fn settled(mut self) -> Self {
+        if let Some(last) = &mut self.last
+            && !matches!(last, TurnState::Finished(_))
+        {
+            *last = TurnState::Finished(Outcome::Abandoned);
+        }
+        self
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -99,9 +126,13 @@ pub struct Record {
     /// The prompts that wait for a reply to end.
     #[serde(default, skip_serializing_if = "Queue::is_empty")]
     pub(crate) queue: Queue,
-    /// The transcript, which is saved apart from the rest.
+    /// The transcript, which is saved apart from the rest. It is empty until
+    /// [`Record::opened`].
     #[serde(skip)]
     pub session: Session,
+    /// Stands in for the transcript while that is only on disk.
+    #[serde(default, skip_serializing)]
+    pub(crate) outline: Option<Outline>,
     #[serde(default)]
     pub model: Option<Model>,
     /// The effort level chosen for this thread. Without one, the model's own level applies.
@@ -134,6 +165,7 @@ impl Record {
             draft: String::new(),
             queue: Queue::default(),
             session: Session::new(),
+            outline: None,
             model: None,
             effort: None,
             permissions: Permissions::default(),
@@ -168,8 +200,29 @@ impl Record {
         Some(&found.id)
     }
 
+    /// Whether the transcript has been read from disk. A new thread has nothing
+    /// to read.
+    pub fn opened(&self) -> bool {
+        self.outline.is_none()
+    }
+
+    pub(crate) fn open_with(&mut self, session: Session) {
+        self.session = session;
+        self.outline = None;
+    }
+
     pub fn unsent(&self) -> bool {
-        self.session.turns().is_empty()
+        match &self.outline {
+            Some(outline) => outline.turns == 0,
+            None => self.session.turns().is_empty(),
+        }
+    }
+
+    pub(crate) fn last_turn(&self) -> Option<&TurnState> {
+        match &self.outline {
+            Some(outline) => outline.last.as_ref(),
+            None => self.session.turns().last().map(|turn| &turn.state),
+        }
     }
 
     pub fn untitled(&self) -> bool {

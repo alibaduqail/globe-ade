@@ -135,7 +135,9 @@ impl Saved {
 
     /// Waits until the worker has done everything asked of it so far.
     fn sync(&self, shell: &Entity<Shell>, w: &mut VisualTestContext) {
-        let last = shell.read_with(w, |s, _| s.engine.archive().unwrap().load("/none".into()));
+        let last = shell.read_with(w, |s, _| {
+            s.engine.archive().unwrap().load("/none".into(), None)
+        });
         last.recv_blocking().unwrap().unwrap();
         w.run_until_parked();
     }

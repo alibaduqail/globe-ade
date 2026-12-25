@@ -190,6 +190,64 @@ fn a_thread_that_cannot_be_read_is_reported_in_its_space(cx: &mut TestAppContext
     assert!(cx.debug_bounds("unread-threads").is_none());
 }
 
+#[gpui::test]
+fn a_thread_is_read_when_it_is_first_shown(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let store = Store::new();
+    let history = History::new(store.dir.path().into());
+    let records = ["On screen", "Elsewhere", "Broken"].map(|title| {
+        let mut record = Record::new(store.projects[2].clone());
+        record.title = title.into();
+        record.pinned = true;
+        let session = &mut record.session;
+        session.import_exchange(format!("Ask about {title}"), "An answer.".into());
+        history.save(&record).unwrap();
+        record
+    });
+    store.edit(|saved| saved["projects"][2]["last_thread"] = records[0].id.clone().into());
+    let folder = fs::read_dir(store.dir.path().join("threads/v2")).unwrap();
+    let folder = folder.last().unwrap().unwrap().path();
+    let broken = folder.join(&records[2].id).join("snapshot.json");
+    fs::write(&broken, "{").unwrap();
+
+    let (shell, cx) = open(cx, &store.file());
+    assert!(
+        cx.debug_bounds("unread-threads").is_none(),
+        "nobody read it yet"
+    );
+    // It came with the list, so the first frame has it.
+    let shows_reply = |cx: &mut VisualTestContext| cx.debug_bounds("live-answer").is_some();
+    assert!(shows_reply(cx));
+
+    let select = |title: &str, cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                let threads = &s.spaces[s.active].threads;
+                let wanted = threads
+                    .iter()
+                    .find(|chat| chat.read(cx).summary().title == title);
+                let id = wanted.unwrap().entity_id();
+                s.select_thread(id, window, cx);
+            })
+        });
+        cx.run_until_parked();
+    };
+    let wait = |cx: &mut VisualTestContext, done: &dyn Fn(&mut VisualTestContext) -> bool| {
+        let start = std::time::Instant::now();
+        while !done(cx) {
+            assert!(start.elapsed().as_secs() < 10, "the thread never opened");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            cx.run_until_parked();
+        }
+    };
+    select("Elsewhere", cx);
+    wait(cx, &shows_reply);
+    select("Broken", cx);
+    wait(cx, &|cx| cx.debug_bounds("thread-error").is_some());
+    assert!(!shows_reply(cx));
+    assert_eq!(fs::read_to_string(&broken).unwrap(), "{");
+}
+
 #[test]
 fn each_message_says_how_much_is_missing_and_where_it_is() {
     let damage = |left_out, copy: Option<&str>| Damage {

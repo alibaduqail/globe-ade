@@ -350,7 +350,8 @@ impl Shell {
         let Some(archive) = self.engine.archive() else {
             return;
         };
-        let reply = archive.load(self.spaces[index].project.root.clone());
+        let project = &self.spaces[index].project;
+        let reply = archive.load(project.root.clone(), project.last_thread.clone());
         self.await_threads(index, reply, window, cx);
     }
 

@@ -551,11 +551,18 @@ fn damaged_threads_do_not_hide_or_lose_the_others() {
     record.id = "../escape".into();
     assert!(history.save(&record).is_err());
 
-    let listing = disk.open().list(project).unwrap();
-    assert_eq!(listing.records.len(), 1);
-    assert_eq!(listing.records[0].project, project);
-    assert_eq!(listing.unreadable, 4);
+    let history = disk.open();
+    let mut listing = history.list(project).unwrap();
+    assert_eq!(listing.unreadable, 3);
     assert_eq!(listing.folder, directory);
+    // A list reads no transcript. The damage shows when that thread is opened.
+    assert_eq!(listing.records.len(), 2);
+    let opened = |record: &mut Record| {
+        assert_eq!(record.project, project);
+        history.open(record).is_ok()
+    };
+    let opened: Vec<_> = listing.records.iter_mut().map(opened).collect();
+    assert_eq!(opened.iter().filter(|opened| **opened).count(), 1);
     for path in damaged.iter().chain([&old]) {
         assert_eq!(fs::read_to_string(path).unwrap(), "{");
     }
@@ -603,6 +610,58 @@ fn what_was_allowed_for_a_session_is_never_on_disk() {
         assert!(!disk.log(&writer.record).contains("\"grants\":[{"));
     }
     assert!(offered > 0, "the recording offers a rule");
+}
+
+#[test]
+fn a_listed_thread_says_how_it_ended_without_its_transcript() {
+    for (fixture, ended) in [
+        (TEXT, Outcome::Completed),
+        (INTERRUPT, Outcome::Interrupted),
+    ] {
+        let disk = Disk::new();
+        let mut writer = Writer::new(&disk);
+        for event in events(fixture) {
+            writer.apply(std::slice::from_ref(&event));
+            let history = disk.open();
+            let mut record = history.list(Path::new("/a")).unwrap().records.remove(0);
+            assert!(!record.opened());
+            assert_eq!(record.session.event_count(), 0);
+            let listed = (record.unsent(), record.last_turn().cloned());
+            history.open(&mut record).unwrap();
+            assert!(record.opened());
+            assert_eq!((record.unsent(), record.last_turn().cloned()), listed);
+        }
+        let record = disk.open().list(Path::new("/a")).unwrap().records.remove(0);
+        assert_eq!(record.last_turn(), Some(&TurnState::Finished(ended)));
+    }
+}
+
+#[test]
+fn saving_a_listed_thread_leaves_its_transcript_alone() {
+    let disk = Disk::new();
+    let mut writer = Writer::new(&disk);
+    let events = events(TEXT);
+    writer.apply(&events[..4]);
+    writer.apply(&events[4..]);
+    let transcript =
+        || [SNAPSHOT, EVENTS].map(|name| fs::read(disk.file(&writer.record, name)).unwrap());
+    let before = transcript();
+    let history = disk.open();
+    let mut record = history.list(Path::new("/a")).unwrap().records.remove(0);
+    record.title = "Renamed".into();
+    history.save(&record).unwrap();
+    assert_eq!(transcript(), before);
+
+    // Opened later, it goes on from where the log ends.
+    history.open(&mut record).unwrap();
+    assert_eq!(record.title, "Renamed");
+    let event = Event::Sent(Command::Prompt("More".into()));
+    let seq = record.session.event_count();
+    record.session.apply(event.clone());
+    history.append(&record, &[Row::new(seq, event)]).unwrap();
+    let loaded = disk.only(&record);
+    assert_eq!(loaded.title, "Renamed");
+    same(&loaded.session, &restarted(&record.session));
 }
 
 #[test]

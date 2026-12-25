@@ -105,7 +105,13 @@ fn load(archive: &Archive, settings: &Settings) -> Vec<(usize, Threads)> {
     order.sort_by_key(|&i| i != settings.active);
     order
         .into_iter()
-        .map(|i| (i, archive.load(settings.projects[i].root.clone())))
+        .map(|i| {
+            let project = &settings.projects[i];
+            // Only one thread is on screen, and only that one has to be read.
+            let last = project.last_thread.clone();
+            let last = last.filter(|_| i == settings.active);
+            (i, archive.load(project.root.clone(), last))
+        })
         .collect()
 }
 

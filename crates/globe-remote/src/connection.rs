@@ -351,12 +351,25 @@ impl Connection<'_> {
             Some(device) if matches!(message.op, Op::Unpair) => {
                 return self.unpair(&device, message.id).await;
             }
-            Some(device) => self.act(&device, message)?,
+            Some(device) => {
+                self.opened(&message.op).await;
+                self.act(&device, message)?
+            }
         };
         for reply in &replies {
             self.send(reply).await?;
         }
         Ok(())
+    }
+
+    /// Waits for the transcript that a phone wants to see. Only this phone waits.
+    async fn opened(&self, op: &Op) {
+        if let Op::WatchThread { thread, .. } | Op::LoadEarlier { thread, .. } = op
+            && let Ok(handle) = self.thread(thread)
+        {
+            // It closes when there is nothing to wait for.
+            let _ = handle.opened().recv().await;
+        }
     }
 
     /// The only two things a phone can do before it has proved who it is.
@@ -585,7 +598,9 @@ impl Connection<'_> {
             run: after.run.as_str().to_owned(),
             seq: after.seq,
         });
-        let watch = handle.watch(after.as_ref());
+        let Some(watch) = handle.watch(after.as_ref()) else {
+            return refusal(id, ErrorCode::Failed);
+        };
         let Ok(cursor) = cursor(watch.cursor) else {
             return refusal(id, ErrorCode::NotFound);
         };

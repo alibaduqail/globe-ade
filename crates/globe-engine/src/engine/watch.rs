@@ -150,11 +150,15 @@ impl Engine {
 impl ThreadHandle {
     /// Watches this thread. With the cursor of an earlier watch, it starts with
     /// only what that one missed, if the engine still has it. A thread that was
-    /// shut down pushes nothing and its channel is closed.
-    pub fn watch(&self, after: Option<&Cursor>) -> ThreadWatch {
+    /// shut down pushes nothing and its channel is closed. There is nothing to
+    /// watch before [`ThreadHandle::opened`].
+    pub fn watch(&self, after: Option<&Cursor>) -> Option<ThreadWatch> {
         let (sender, pushes) = async_channel::bounded(THREAD_BACKLOG);
         let run = &self.engine.0.run;
         let mut inner = self.lock();
+        if !inner.thread.record().opened() {
+            return None;
+        }
         inner.thread.start_log();
         let record = inner.thread.record();
         let seq = record.session.event_count();
@@ -184,7 +188,7 @@ impl ThreadHandle {
             });
             watched.pushes.push(sender);
         }
-        ThreadWatch {
+        Some(ThreadWatch {
             cursor: Cursor {
                 run: run.clone(),
                 seq,
@@ -192,7 +196,7 @@ impl ThreadHandle {
             start,
             status,
             pushes,
-        }
+        })
     }
 
     /// Tells this thread's watchers what is new. Runs under its lock.

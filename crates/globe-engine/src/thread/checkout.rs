@@ -14,6 +14,8 @@ pub(super) enum Purpose {
 /// A step that takes time. It has no purpose once that was cancelled, or when
 /// the user only asked for a worktree.
 pub(super) enum Preparation {
+    /// Reading the transcript that a prompt goes on from.
+    Opening(Option<Submission>),
     /// Writing down a remote client's prompt before it goes anywhere.
     Recording(Option<Purpose>),
     Creating(Option<Purpose>),
@@ -23,6 +25,7 @@ pub(super) enum Preparation {
 impl Preparation {
     pub fn label(&self) -> &'static str {
         match self {
+            Self::Opening(_) => "Opening…",
             Self::Recording(_) => "Sending…",
             Self::Creating(None) | Self::Checking(None) => "Finishing setup…",
             Self::Creating(_) => "Creating worktree…",
@@ -30,10 +33,13 @@ impl Preparation {
         }
     }
 
-    pub fn cancel_prompt(&mut self) {
+    /// Returns the prompt if nothing was written down about it yet.
+    pub fn cancel_prompt(&mut self) -> Option<Submission> {
         match self {
+            Self::Opening(submission) => submission.take(),
             Self::Recording(purpose) | Self::Creating(purpose) | Self::Checking(purpose) => {
                 *purpose = None;
+                None
             }
         }
     }
@@ -84,7 +90,7 @@ impl Thread {
 
     /// Whether the thread may still move to its own worktree, if it is in Git.
     pub fn can_branch(&self) -> bool {
-        (self.record.session.turns().is_empty()
+        (self.record.unsent()
             || self.record.origin.as_ref().is_some_and(|origin| {
                 self.record
                     .sources

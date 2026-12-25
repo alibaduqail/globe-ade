@@ -18,6 +18,7 @@ use crate::{
     archive::{Archive, Created, Worker},
     history::Record,
     models::{Catalog, Model},
+    store::Unopened,
     thread::{Acted, Action, Effect, Queue, State, Summary, Thread},
 };
 use async_channel::{Receiver, Sender};
@@ -92,6 +93,8 @@ pub enum Notice {
     Sent(String),
     /// The agent has the desktop's decline.
     Declined(String),
+    /// The transcript is here now, or the thread has an error that says why not.
+    Opened,
     /// The thread changed folder.
     Moved,
     /// The folder the desktop asked to open is checked.
@@ -204,6 +207,8 @@ struct Inner {
     /// told of it, so that its composer keeps the same words.
     theirs: Option<String>,
     watched: Option<watch::Watched>,
+    /// Who waits for the transcript.
+    openers: Vec<Sender<()>>,
     #[cfg(feature = "test-support")]
     trip: bool,
 }
@@ -354,6 +359,7 @@ impl Engine {
                 closed: false,
                 theirs: None,
                 watched: None,
+                openers: Vec::new(),
                 #[cfg(feature = "test-support")]
                 trip: false,
             }),
@@ -481,6 +487,7 @@ reads! {
     record: Record = |t| t.record().clone();
     repository: bool = |t| t.repository();
     request_id: Option<RequestId> = |t| t.request_id();
+    opened_here: bool = |t| t.record().opened();
     settled: bool = |t| t.settled();
     state: State = |t| t.state();
     stopping: bool = |t| t.stopping();
@@ -560,6 +567,15 @@ impl ThreadHandle {
                 }
                 Effect::Sent(text) => Notice::Sent(text),
                 Effect::Declined(message) => Notice::Declined(message),
+                Effect::Opened => {
+                    inner.openers.clear();
+                    Notice::Opened
+                }
+                Effect::Open(archive, transcript) => {
+                    let handle = self.clone();
+                    thread::spawn(move || handle.open(&archive, transcript));
+                    continue;
+                }
                 Effect::Moved => Notice::Moved,
                 Effect::Ready(cwd) => Notice::Ready(cwd),
                 Effect::Agent(agent, updates) => {
@@ -635,6 +651,27 @@ impl ThreadHandle {
                 self.act(By::Engine, |inner| inner.thread.created(created));
             }
         }
+    }
+
+    fn open(&self, archive: &Archive, transcript: Unopened) {
+        let opened = catch_unwind(AssertUnwindSafe(|| archive.open(transcript)));
+        let opened = opened.unwrap_or_else(|_| Err("Couldn’t read this conversation.".into()));
+        self.act(By::Engine, |inner| {
+            inner.thread.opened(&self.engine.catalog(), opened)
+        });
+    }
+
+    /// Reads the transcript if need be. The channel closes once that is done,
+    /// or at once when the transcript is here.
+    pub fn opened(&self) -> Receiver<()> {
+        let (waiting, opened) = async_channel::bounded(1);
+        self.act(By::Client, |inner| {
+            if !inner.thread.record().opened() && !inner.closed {
+                inner.thread.open_transcript();
+                inner.openers.push(waiting);
+            }
+        });
+        opened
     }
 
     fn check(&self, workspace: Workspace) {
@@ -752,7 +789,9 @@ impl ThreadHandle {
             let _ = pump.join();
         }
         self.act(By::Engine, |inner| inner.thread.shutdown());
-        self.lock().watched = None;
+        let mut inner = self.lock();
+        inner.watched = None;
+        inner.openers.clear();
     }
 
     /// Shuts the thread down and takes it off every list.

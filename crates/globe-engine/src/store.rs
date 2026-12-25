@@ -7,9 +7,13 @@
 //! Builds before this one wrote a file for each thread, in `threads/v1`. Those
 //! are read, copied into a folder, and never changed.
 
-use crate::{history::Record, saved_file};
+use crate::{
+    history::{Outline, Record},
+    saved_file,
+};
 use globe_core::session::{Event, Process, Session};
 pub use log::Row;
+use serde::Serialize;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap, HashSet},
@@ -43,6 +47,24 @@ pub struct Listing {
     pub folder: PathBuf,
 }
 
+/// What `meta.json` holds.
+#[derive(Serialize)]
+struct Meta<'a> {
+    #[serde(flatten)]
+    record: &'a Record,
+    outline: Outline,
+}
+
+impl<'a> Meta<'a> {
+    fn new(record: &'a Record) -> Self {
+        let outline = record.outline.clone();
+        Self {
+            record,
+            outline: outline.unwrap_or_else(|| Outline::of(&record.session)),
+        }
+    }
+}
+
 /// What this left on disk for a thread.
 #[derive(Clone, Copy)]
 struct Stored {
@@ -72,6 +94,74 @@ fn digest(bytes: &[u8]) -> u64 {
     let mut hasher = DefaultHasher::new();
     hasher.write(bytes);
     hasher.finish()
+}
+
+/// How to go on saving a transcript that was read.
+#[derive(Clone, Copy)]
+enum Place {
+    At(Stored),
+    /// The log ends in the middle of a line, so nothing may follow it.
+    Cut,
+    /// The log holds lines that couldn't be read.
+    Damaged,
+}
+
+/// Reads a transcript. Slow for a long one.
+fn read_transcript(folder: &Path) -> io::Result<(Session, Place)> {
+    let snapshot = read(&folder.join(SNAPSHOT))?;
+    let mut session: Session = serde_json::from_slice(&snapshot)?;
+    let log = match read(&folder.join(EVENTS)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        log => log?,
+    };
+    let found = log::replay(&mut session, &log);
+    let place = if found.damaged {
+        eprintln!("Some saved events are unreadable in {}", folder.display());
+        Place::Damaged
+    } else if found.length < log.len() {
+        Place::Cut
+    } else {
+        Place::At(Stored {
+            meta: None,
+            snapshot: snapshot.len() as u64,
+            log: log.len() as u64,
+            next: session.event_count(),
+        })
+    };
+    settle(&mut session);
+    Ok((session, place))
+}
+
+/// A transcript that is only on disk. Reading it needs nothing else, so it
+/// waits for no save and no worktree.
+pub struct Unopened {
+    pub(crate) id: String,
+    folder: PathBuf,
+}
+
+/// What [`History::opened`] has to know before the thread is saved again.
+pub(crate) struct Opened {
+    id: String,
+    place: Place,
+}
+
+impl Unopened {
+    /// The transcript of a record in this data folder.
+    pub(crate) fn of(root: &Path, record: &Record) -> Self {
+        Self {
+            id: record.id.clone(),
+            folder: History::new(root.to_owned()).folder(record),
+        }
+    }
+
+    pub(crate) fn read(self) -> Result<(Session, Opened), String> {
+        let (session, place) = read_transcript(&self.folder).map_err(|error| {
+            let folder = self.folder.display();
+            format!("Couldn’t read this conversation. Its files are still in {folder}. {error}")
+        })?;
+        let id = self.id;
+        Ok((session, Opened { id, place }))
+    }
 }
 
 /// Reading changes nothing on disk, because another Globe may be writing there.
@@ -152,6 +242,33 @@ impl History {
         self.root.join(version).join(key.to_string())
     }
 
+    /// Takes note of a transcript that was read, so that saves can add to it.
+    pub(crate) fn opened(&self, Opened { id, place }: Opened) {
+        match place {
+            Place::At(stored) => {
+                self.stored.borrow_mut().insert(id, stored);
+            }
+            Place::Damaged => {
+                self.damaged.borrow_mut().insert(id);
+            }
+            Place::Cut => {}
+        }
+    }
+
+    /// Reads the transcript of a listed thread.
+    pub(crate) fn open(&self, record: &mut Record) -> Result<(), String> {
+        if !record.opened() {
+            let unopened = Unopened {
+                id: record.id.clone(),
+                folder: self.folder(record),
+            };
+            let (session, opened) = unopened.read()?;
+            self.opened(opened);
+            record.open_with(session);
+        }
+        Ok(())
+    }
+
     fn folder(&self, record: &Record) -> PathBuf {
         self.directory("v2", &record.project).join(&record.id)
     }
@@ -173,7 +290,9 @@ impl History {
         let stored = self
             .write(&folder, record, rows, stored)
             .map_err(|error| format!("Couldn’t save thread at {}: {error}", folder.display()))?;
-        self.stored.borrow_mut().insert(record.id.clone(), stored);
+        if let Some(stored) = stored {
+            self.stored.borrow_mut().insert(record.id.clone(), stored);
+        }
         Ok(())
     }
 
@@ -183,7 +302,7 @@ impl History {
         record: &Record,
         rows: &[Row],
         stored: Option<Stored>,
-    ) -> io::Result<Stored> {
+    ) -> io::Result<Option<Stored>> {
         // An earlier build has written this thread since, so its file won.
         if self.old.borrow_mut().remove(&record.id).is_some() && folder.exists() {
             saved_file::set_aside(folder)?;
@@ -191,13 +310,20 @@ impl History {
         let next = record.session.event_count();
         // Ready before the transcript changes, so that only a rename comes
         // between a turn and what goes with it, such as the queue it left.
-        let bytes = serde_json::to_vec(record)?;
+        let bytes = serde_json::to_vec(&Meta::new(record))?;
         let meta = Some(digest(&bytes));
         let new = if stored.is_some_and(|stored| stored.meta == meta) {
             None
         } else {
             Some(ready(&folder.join(META), |file| file.write_all(&bytes))?)
         };
+        // The transcript is on disk and nowhere else, so it stays as it is.
+        if !record.opened() {
+            if let Some(new) = new {
+                new.persist(folder.join(META))?;
+            }
+            return Ok(None);
+        }
         let known = stored.filter(|stored| stored.untouched(folder));
         let stored = match known {
             Some(stored) if stored.next == next => stored,
@@ -210,7 +336,7 @@ impl History {
         if let Some(new) = new {
             new.persist(folder.join(META))?;
         }
-        Ok(Stored { meta, ..stored })
+        Ok(Some(Stored { meta, ..stored }))
     }
 
     /// Adds to the log, if that brings it up to date and leaves it short enough.
@@ -280,7 +406,9 @@ impl History {
         }
         self.replace(&folder, record)?;
         let path = folder.join(META);
-        let meta = ready(&path, |file| Ok(serde_json::to_writer(file, record)?))?;
+        let meta = ready(&path, |file| {
+            Ok(serde_json::to_writer(file, &Meta::new(record))?)
+        })?;
         match meta.persist_noclobber(path) {
             Ok(_) => Ok(true),
             Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
@@ -288,7 +416,8 @@ impl History {
         }
     }
 
-    /// Reads every thread of a project, and counts what it left out.
+    /// Finds every thread of a project, and counts what it left out. It reads
+    /// no transcript, so its cost doesn't depend on how long they are.
     pub fn list(&self, project: &Path) -> Result<Listing, String> {
         let directory = self.directory("v2", project);
         let mut listing = Listing {
@@ -368,27 +497,7 @@ impl History {
         if record.updated_ms == 0 {
             record.updated_ms = v1::modified(&folder.join(META))?;
         }
-        let snapshot = read(&folder.join(SNAPSHOT))?;
-        record.session = serde_json::from_slice(&snapshot)?;
-        let log = match read(&folder.join(EVENTS)) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-            log => log?,
-        };
-        let found = log::replay(&mut record.session, &log);
-        // Only a whole log can grow. Otherwise the next save writes a snapshot.
-        if found.damaged {
-            eprintln!("Some saved events are unreadable in {}", folder.display());
-            self.damaged.borrow_mut().insert(record.id.clone());
-        } else if found.length == log.len() {
-            let stored = Stored {
-                meta: None,
-                snapshot: snapshot.len() as u64,
-                log: log.len() as u64,
-                next: record.session.event_count(),
-            };
-            self.stored.borrow_mut().insert(record.id.clone(), stored);
-        }
-        settle(&mut record.session);
+        record.outline = record.outline.map(Outline::settled);
         Ok(record)
     }
 
@@ -414,8 +523,12 @@ impl History {
 
 #[cfg(feature = "test-support")]
 impl History {
-    /// The threads alone.
+    /// The threads alone, with their transcripts.
     pub fn load(&self, project: &Path) -> Result<Vec<Record>, String> {
-        self.list(project).map(|listing| listing.records)
+        let mut records = self.list(project)?.records;
+        for record in &mut records {
+            self.open(record)?;
+        }
+        Ok(records)
     }
 }

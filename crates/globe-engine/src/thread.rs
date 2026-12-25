@@ -10,13 +10,13 @@ use crate::{
     archive::{Archive, Created},
     history::{Delivered, Record, Source},
     models::{Catalog, Model},
-    store::Row,
+    store::{Row, Unopened},
 };
 use checkout::Purpose;
 use globe_core::{
     git::{Checked, Workspace},
     runtime::{Runtime, Settings, Update},
-    session::{BlockId, Command, Decision, Event, Grant, Outcome, Status, TurnState},
+    session::{BlockId, Command, Decision, Event, Grant, Outcome, Session, Status, TurnState},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -43,6 +43,7 @@ pub use checkout::disk_lookups;
 pub use log::{Change, TurnHeader};
 pub use queue::Queue;
 pub use requests::{Reply, denial};
+use submission::Submission;
 
 /// The longest that text an agent sent stays only in memory.
 const SAVE_EVERY: Duration = Duration::from_secs(2);
@@ -171,6 +172,10 @@ pub enum Effect {
     /// A new agent. Feed what it says to [`Thread::receive`] while
     /// [`Thread::agent`] still returns this number, and drop the rest.
     Agent(u64, async_channel::Receiver<Update>),
+    /// Run [`Archive::open`] off the owner's thread, then call [`Thread::opened`].
+    Open(Archive, Unopened),
+    /// The transcript is here now, or an error says why not.
+    Opened,
     /// Run [`Workspace::check`] off the owner's thread, then call [`Thread::checked`].
     Check(Workspace),
     /// Wait for the new worktree, then call [`Thread::created`].
@@ -221,6 +226,8 @@ pub struct Thread {
     agents: u64,
     pending: Option<Command>,
     stopping: bool,
+    /// The transcript is being read.
+    opening: bool,
     preparing: Option<Preparation>,
     /// Whether the project was found in a Git repository.
     repository: bool,
@@ -257,6 +264,7 @@ impl Thread {
             agents: 0,
             pending: None,
             stopping: false,
+            opening: false,
             preparing: None,
             held: false,
             unread: false,
@@ -271,6 +279,54 @@ impl Thread {
             flight: None,
             delivered: None,
             log: None,
+        }
+    }
+
+    /// Reads the transcript, unless it is here already.
+    pub fn open_transcript(&mut self) {
+        if let Some(archive) = &self.archive
+            && !self.record.opened()
+            && !self.opening
+        {
+            self.opening = true;
+            let transcript = archive.unopened(&self.record);
+            self.effects.push(Effect::Open(archive.clone(), transcript));
+        }
+    }
+
+    /// The result of an [`Effect::Open`].
+    pub fn opened(&mut self, catalog: &Catalog, result: Result<Session, String>) {
+        self.opening = false;
+        let waiting = match self.preparing.take() {
+            Some(Preparation::Opening(waiting)) => waiting,
+            other => {
+                self.preparing = other;
+                None
+            }
+        };
+        match result {
+            Ok(session) => {
+                self.record.open_with(session);
+                if let Some(submission) = waiting {
+                    // A failure shows in `error`.
+                    let _ = self.send_prompt(catalog, submission);
+                }
+            }
+            Err(error) => {
+                if let Some(submission) = waiting {
+                    self.refuse(submission, Refusal::Failed(error.clone()));
+                }
+                self.fail_folder(error);
+            }
+        }
+        self.effects.push(Effect::Opened);
+        self.changed();
+    }
+
+    /// Tells a remote client that its prompt did not go.
+    fn refuse(&mut self, submission: Submission, why: Refusal) {
+        if let Some((id, _)) = submission.id {
+            self.delivered = Some((id, Err(why)));
         }
     }
 
@@ -416,7 +472,7 @@ impl Thread {
             Status::Working => State::Running,
             Status::Interrupting => State::Stopping,
             _ if self.error.is_some() || self.save_error => State::Error,
-            _ => match self.record.session.turns().last().map(|turn| &turn.state) {
+            _ => match self.record.last_turn() {
                 Some(TurnState::Finished(Outcome::Completed)) => State::Done,
                 Some(TurnState::Finished(Outcome::Failed { .. })) => State::Failed,
                 Some(_) => State::Stopped,
@@ -539,7 +595,7 @@ impl Thread {
     /// New threads have no history entry until the first save. A persistent
     /// group needs the thread ID even when the composer still holds a draft.
     pub fn remember(&mut self) {
-        if self.record.session.turns().is_empty() && self.preparing.is_none() {
+        if self.record.unsent() && self.preparing.is_none() {
             self.save();
         }
     }
@@ -918,7 +974,7 @@ impl Thread {
     #[cfg(feature = "test-support")]
     pub fn drain_saves(&self) {
         if let Some(archive) = &self.archive {
-            let _ = archive.load("/nowhere".into()).recv_blocking();
+            let _ = archive.load("/nowhere".into(), None).recv_blocking();
         }
     }
 }

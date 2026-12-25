@@ -142,7 +142,7 @@ These are Cloudflare's numbers as of December 2026. Check [Workers pricing](http
 
 **Anyone with a GitHub or Apple account can sign in to your relay.** There is no list of allowed people. Each account can pass on 2 GiB and 1,000,000 messages a day. Many accounts can still use up the free plan's day or add to a paid bill.
 
-**One person without an account can use up the free plan's day too.** Every request counts, also one that the relay turns away. 100,000 requests are little more than one a second. After that Cloudflare answers for the relay with error 1027 until midnight UTC. Devices that are not connected yet can't reach each other, and nobody can remove a device.
+**One person without an account can use up the free plan's day too.** Every request counts, also one that the relay turns away. 100,000 requests are little more than one a second. After that Cloudflare answers for the relay with error 1027 until midnight UTC. A device that is not connected by then can't reach the others, and can't remove one.
 
 The relay counts requests for each IPv4 address and each IPv6 /64, and those of an IPv6 /48 together, with a higher limit. The numbers are in `wrangler.jsonc`. They are approximate and apply separately at each Cloudflare location. They keep the sign-in pages and the accounts' objects from being flooded. They don't save requests, because the relay has to run to count.
 

@@ -535,7 +535,9 @@ async fn goodbye(relay: &Relay, members: &Members) -> Option<()> {
             }
             Said::Done { id } => {
                 let Some(sent) = sent(id) else { continue };
-                members.merge(&values(&[sent.entry.clone()])).ok()?;
+                members
+                    .merge(&values(std::slice::from_ref(&sent.entry)))
+                    .ok()?;
             }
             Said::Error { id: Some(id), code } => {
                 let Some(sent) = sent(id) else { continue };

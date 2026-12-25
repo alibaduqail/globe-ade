@@ -12,6 +12,7 @@ mod environment;
 mod explorer;
 mod files;
 mod flow;
+mod fonts;
 mod github;
 mod graph;
 mod groups;
@@ -50,6 +51,9 @@ use signal_hook::{
 const APP_ID: &str = "app.globe-ade.globe";
 
 fn initialize(cx: &mut App) {
+    if cfg!(target_os = "linux") {
+        fonts::add_missing(cx);
+    }
     gpui_component::init(cx);
     gpui_component::Theme::change(gpui_component::ThemeMode::Dark, None, cx);
     ui::look_again();

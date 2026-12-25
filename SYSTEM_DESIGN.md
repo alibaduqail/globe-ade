@@ -415,6 +415,13 @@ A phone gets the alert through Globe Connect. The computer seals the text for th
 - The rules that ask before a push held in Claude Code's auto mode for each form named above, and let `git commit -m "feat: push alerts"` through. A wider rule, `git * push *`, stopped that commit too.
 - Codex kept its own sub-agent tools with `features.multi_agent` off. With `agents.enabled = false` they were gone, in a new chat and in a resumed one.
 
+**What was tried with the whole host** on 2026-12-25, with a real main agent on Claude Sonnet and real sub-agents on Claude Haiku:
+- With Full access and "do it all on your own", a builder wrote a script, a tester checked it, and the main agent merged it into the project's branch. It took a minute and no word from the user. A rule the user gave went into the project memory, and a new chat knew it.
+- With "ask me first", the main agent asked with buttons, waited, went on with the answer, and asked again before it merged. It sent the work back once for a bug it found in review.
+- The host was killed while a sub-agent worked. The next host told the main agent, which had the sub-agent start again, and the work was merged. No prompt went out twice.
+- At first the main agent merged after a yes and said nothing, because it wasn't told that the user can't see how such a turn ends. Its instructions say so now.
+- Not tried through the host: a Codex seat, and any of this on Linux.
+
 Left out of the first version: reactions, private messages between agents, attachments, search, editing a post, and tasks that depend on each other.
 
 ### 4.6 Build order

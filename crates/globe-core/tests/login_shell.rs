@@ -5,7 +5,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use globe_core::{
-    git::{Target, Workspace, commit, create},
+    git::{Stop, Target, Workspace, changes, commit, create},
     login_shell,
     runtime::{Settings, Update, start_claude},
     session::{Event, Session},
@@ -109,7 +109,7 @@ fn an_agent_and_a_git_hook_find_the_tools_of_the_users_shell() {
     git(&project, &["add", "."]);
     git(&project, &["commit", "-q", "-m", "start"]);
     let root = home.join("thread");
-    let tree = create(&project, &root, "globe/task", None).expect("a worktree");
+    let tree = create(&project, &root, "globe/task", None, &Stop::default()).expect("a worktree");
     script(
         &project.join(".git/hooks/pre-commit"),
         "#!/bin/sh\nmy-tool hook\n",
@@ -121,7 +121,8 @@ fn an_agent_and_a_git_hook_find_the_tools_of_the_users_shell() {
         root,
         tree,
     };
-    commit(&target, "Use a hook").expect("the hook found the tool");
+    let reviewed = changes(&target).expect("review");
+    commit(&target, "Use a hook", &reviewed, &Stop::default()).expect("the hook found the tool");
     assert!(home.join("hook").exists());
 }
 

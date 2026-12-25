@@ -796,8 +796,8 @@ fn a_push_uses_the_repositorys_own_ssh_command() {
         git(&target.project, &["config", "core.sshCommand", &command]);
         let url = "ssh://git@example.invalid/project.git";
         git(&target.project, &["config", "remote.origin.url", url]);
-        let head = git(&target.root, &["rev-parse", "HEAD"]);
-        push(&target, &head).expect_err("nobody answers");
+        let reviewed = changes(&target).expect("review");
+        push(&target, &reviewed).expect_err("nobody answers");
         fs::read_to_string(&ran).expect("the command of the repository ran")
     };
     assert!(connect("ssh").starts_with("-i work-key -o BatchMode=yes"));

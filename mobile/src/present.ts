@@ -164,7 +164,7 @@ export function promptRows(
     if (message.op === 'start_thread') {
       return item.thread === thread ? firstPrompt(item, view) : [];
     }
-    if (message.thread !== thread) return [];
+    if (message.op !== 'send_prompt' || message.thread !== thread) return [];
     if (view?.turns.some((turn) => turn.prompt_id === item.id)) return [];
     const row = promptRow(item, connected);
     if (item.state !== 'queued' || !view?.live || !view.status) return [row];
@@ -227,7 +227,7 @@ export const TAKEN: Record<Answer['kind'], string> = {
 
 /** What to say while nobody knows yet whether it arrived. */
 export function lostNotice({ message }: Act): string {
-  const what = message.op === 'answer' ? 'your answer arrived' : 'the turn was stopped';
+  const what = message.op === 'stop' ? 'the turn was stopped' : 'your answer arrived';
   return `The connection dropped. Globe will check whether ${what}.`;
 }
 
@@ -361,8 +361,8 @@ export const PERMISSIONS = {
   manual: { label: 'Manual', meaning: 'You answer each request.' },
   auto: { label: 'Auto', meaning: 'The provider’s own reviewer answers.' },
   bypass: {
-    label: 'Bypass permissions',
-    meaning: 'Nothing is asked, even outside the project folder.',
+    label: 'Full access',
+    meaning: 'Never asks, and can do anything you can, even merge and push.',
   },
 } as const;
 

@@ -46,6 +46,10 @@ export type Pairing = {
 };
 
 export const PAIRING_KEY = 'globe.pairing';
+/** What the person said that agents should call them. */
+export const USERNAME_KEY = 'username.v1';
+/** The posts for the person that were on this screen, by space. */
+export const SEEN_KEY = 'seen.v1';
 /** The computers besides the first that have something saved. */
 export const COMPUTERS_KEY = 'computers.v1';
 

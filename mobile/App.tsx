@@ -12,6 +12,7 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { AccountScreen } from './src/screens/Account.tsx';
 import { Requests } from './src/screens/Approve.tsx';
 import { ChangeScreen, ChangesScreen } from './src/screens/Changes.tsx';
+import { ChannelScreen } from './src/screens/Channel.tsx';
 import { HomeScreen } from './src/screens/Home.tsx';
 import { JoinScreen } from './src/screens/Join.tsx';
 import { ModelScreen } from './src/screens/Model.tsx';
@@ -21,8 +22,13 @@ import { RenameScreen } from './src/screens/Rename.tsx';
 import type { Routes } from './src/screens/routes.ts';
 import { StartScreen } from './src/screens/Start.tsx';
 import { ThreadScreen } from './src/screens/Thread.tsx';
+import { UsernameScreen } from './src/screens/Username.tsx';
 import { useClient, useReduceMotion } from './src/ui/phone.ts';
 import { colors } from './src/ui/theme.ts';
+import type { AlertPlace } from './src/alert-place.ts';
+import { placeKey } from './src/boards.ts';
+import { notifications } from './src/platform.ts';
+import { alertRoute } from './src/present-connect.ts';
 
 const Stack = createNativeStackNavigator<Routes>();
 
@@ -62,7 +68,8 @@ function usePairingLink() {
 }
 
 export default function App() {
-  const { host, connect, connection } = useClient();
+  const state = useClient();
+  const { host, connect, connection } = state;
   const paired = host !== null;
   /** Without Globe Connect, pairing is all there is, and the first page. */
   const pairFirst = !paired && connect.phase === 'unavailable';
@@ -76,6 +83,17 @@ export default function App() {
   useEffect(() => {
     if (link && settled && !pairFirst) navigation.navigate('Pair');
   }, [link, settled, pairFirst, navigation]);
+  // A tap on an alert opens its place, also while its computer isn't connected yet.
+  const [tapped, setTapped] = useState<AlertPlace | null>(null);
+  useEffect(() => notifications?.onAlertTap(setTapped), []);
+  useEffect(() => {
+    if (!tapped || !ready || !paired) return;
+    const to = alertRoute(state, tapped);
+    // Without a route, its computer was removed from this phone.
+    if (to?.page === 'Thread') navigation.navigate('Thread', { id: to.id });
+    else if (to) navigation.navigate('Channel', { space: to.space, task: to.task, post: to.post });
+    setTapped(null);
+  }, [tapped, ready, paired, state, navigation]);
   return (
     <SafeAreaProvider>
       <Requests>
@@ -92,6 +110,12 @@ export default function App() {
               <>
                 <Stack.Screen name="Home" component={HomeScreen} options={{ headerShown: false }} />
                 <Stack.Screen name="Thread" component={ThreadScreen} />
+                <Stack.Screen
+                  name="Channel"
+                  component={ChannelScreen}
+                  getId={({ params }) => placeKey(params.space, params.task)}
+                />
+                <Stack.Screen name="Username" component={UsernameScreen} options={{ title: '' }} />
                 <Stack.Screen
                   name="Changes"
                   component={ChangesScreen}

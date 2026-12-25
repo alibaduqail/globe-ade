@@ -23,6 +23,7 @@ import { decode, encode } from '../src/connect/bytes.ts';
 import { createApprover, showCode } from '../src/connect/join.ts';
 import type { Change } from '../src/connect/list.ts';
 import { computerEnd } from '../test/connect-responder.ts';
+import { push, sealAlert } from './practice-alert.ts';
 
 const FRONT = 8797;
 const CONTROL = 8798;
@@ -195,7 +196,11 @@ function machine(kind: 'computer' | 'server', name: string, space: string) {
         message.spaces = message.spaces.filter((one: Json) => one.id === space);
         message.threads = message.threads.filter((one: Json) => one.space === space);
       }
+      if (message.type === 'boards') {
+        message.boards = message.boards.filter((one: Json) => one.space === space);
+      }
       if (message.type === 'put_thread' && message.thread.space !== space) return;
+      if (message.type === 'put_board' && message.board.space !== space) return;
       end.say(JSON.stringify(message));
     };
     ws.onclose = () => socket.ws.close();
@@ -225,6 +230,20 @@ async function practice(): Promise<{ ws: WebSocket; hello: Json }> {
   });
 }
 
+/** The board of the first space, as the practice host has it now. */
+async function firstBoard(): Promise<Json> {
+  const { ws } = await practice();
+  return new Promise((done) => {
+    ws.onmessage = ({ data }) => {
+      const message = JSON.parse(String(data)) as Json;
+      if (message.type !== 'boards') return;
+      ws.close();
+      done(message.boards[0]);
+    };
+    ws.send(JSON.stringify({ id: 'boards', op: 'watch_boards' }));
+  });
+}
+
 const laptop = machine('computer', 'Laptop', 'space-1');
 const box = machine('server', 'Box', 'space-2');
 
@@ -246,6 +265,8 @@ const lies = {
 const lines = { device: new Set<Line>(), join: new Set<Line>() };
 const held = new Set<Line>();
 let ticket: string | null = null;
+/** What alerts for the phone are sealed for. It told the relay. */
+let alertKey: string | null = null;
 
 const kindOf = (path = '') =>
   path.startsWith('/v1/device') ? 'device' : path.startsWith('/v1/join') ? 'join' : null;
@@ -265,6 +286,29 @@ function inject(line: Line, message: Json) {
   const text = Buffer.from(JSON.stringify(message));
   const head = Buffer.from([0x81, 126, text.length >> 8, text.length & 255]);
   line.write(text.length < 126 ? Buffer.from([0x81, text.length, ...text]) : Buffer.concat([head, text]));
+}
+
+/**
+ * Whether these bytes are the phone's wish for alerts. Nothing here can reach
+ * Apple, so this takes it from the line and says that all is well.
+ */
+function takesAlerts(line: Line, bytes: Buffer): boolean {
+  const size = bytes[1]! & 127;
+  const at = size === 126 ? 4 : 2;
+  const mask = bytes.subarray(at, at + 4);
+  const text = String(Buffer.from(bytes.subarray(at + 4).map((byte, i) => byte ^ mask[i % 4]!)));
+  if (bytes[0] !== 0x81 || !text.includes('"type":"alerts"')) return false;
+  const message = JSON.parse(text) as Json;
+  alertKey = message.key ?? null;
+  inject(line, { type: 'done', id: message.id });
+  return true;
+}
+
+/** An alert of Laptop, for `xcrun simctl push`. */
+function alert(about: object): string {
+  const phone = laptop.device.list.devices.findLast((one) => one.kind === 'phone');
+  if (!phone || !alertKey) throw new Error('turn alerts on in the app first');
+  return push(sealAlert(laptop.device.keys, phone.id, alertKey, { space: 'space-1', ...about }, random));
 }
 
 const NEWER = { type: 'entry', entry: { body: '{"v":2}', sig: encode(new Uint8Array(64)) } };
@@ -312,7 +356,10 @@ front.on('upgrade', (request: IncomingMessage, line: Line) => {
     line.write(`HTTP/1.1 101 Switching Protocols\r\n${headers}\r\n`);
     line.write(first);
     other.pipe(line);
-    line.pipe(other);
+    line.on('data', (bytes: Buffer) => {
+      if (kind !== 'device' || !takesAlerts(line, bytes)) other.write(bytes);
+    });
+    line.on('end', () => other.end());
     other.on('error', () => line.destroy());
     line.on('close', () => other.destroy());
     if (!kind) return;
@@ -391,6 +438,19 @@ const commands: Record<string, () => unknown> = {
     await laptop.off();
     await laptop.on();
   },
+
+  /** What Apple would bring: about a post in a task, about a chat that waits, and a damaged one. */
+  alert: async () => {
+    const { mentions } = await firstBoard();
+    const { id, task, by, text } = mentions[0] as Json;
+    return alert({ entry: id, task, title: `${by.name} mentioned you`, text });
+  },
+  'alert-chat': async () => {
+    const { tasks } = await firstBoard();
+    const { id, by, title, thread } = (tasks as Json[]).find((one) => one.needs_attention)!;
+    return alert({ thread, task: id, title: `${by.name} waits for you`, text: title });
+  },
+  'alert-bad': () => push('AAAA'),
 
   /** Laptop takes the phone off the list. */
   remove: () => {

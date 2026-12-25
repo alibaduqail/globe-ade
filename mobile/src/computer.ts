@@ -1,5 +1,5 @@
-// One computer: its connection, its thread list, the threads that are open and
-// the prompts on their way to it. Several of these are in `client.ts`, and none
+// One computer: its connection, its thread list and message boards, what is open
+// of both, and the prompts and posts on their way to it. Several of these are in `client.ts`, and none
 // waits for another. Ids here are the computer's own.
 
 import {
@@ -11,6 +11,17 @@ import {
   type Target,
 } from './connection.ts';
 import { createActs, type ActOp, type ActReply } from './acts.ts';
+import {
+  NO_POSTS,
+  applyBoardPush,
+  applyPostPush,
+  placeKey,
+  prependPosts,
+  type BoardList,
+  type BoardPush,
+  type PostPush,
+  type Posts,
+} from './boards.ts';
 import { createOutbox, type OutboxItem, type PromptOp } from './outbox.ts';
 import {
   LIMITS,
@@ -44,14 +55,31 @@ export type ThreadView = ThreadCopy & {
   error: HostError | null;
 };
 
+export type PlaceView = Posts & {
+  /** False while what is shown may be old. */
+  live: boolean;
+  /** Why the computer refused to show it. */
+  error: HostError | null;
+};
+
+type OpenPlace = {
+  space: string;
+  task?: number;
+  refs: number;
+  watch: string | null;
+  view: PlaceView;
+};
 type Open = { refs: number; watch: string | null; view: ThreadView; savedAt: number };
 
 /** How often a streaming reply is written to the cache. */
 const SAVE_EVERY = 2_000;
 
 const CONTACT_KEY = 'contact.v1';
+const BOARDS_KEY = 'boards.v1';
 
 const tooLarge: HostError = { code: 'too_large', message: 'That message is too large to send.' };
+
+const neverArrived: HostError = { code: 'outcome_unknown', message: 'It never arrived.' };
 
 const NO_LIST: ThreadList = { spaces: [], threads: [] };
 
@@ -64,6 +92,8 @@ export function createComputer(
     /** Throws if the key can't be saved. */
     paired(device: string, key: string): void;
     hello(host: { id: string; name: string }): void;
+    /** It has message boards, and nobody has told it what to call the user. */
+    unnamed(): void;
   },
 ) {
   const { clock, data } = deps;
@@ -75,11 +105,15 @@ export function createComputer(
   let listOpen = false;
   let listWatch: string | null = null;
   const open = new Map<string, Open>();
+  let boards = readJson<BoardList>(data, BOARDS_KEY);
+  let boardsWatch: string | null = null;
+  const places = new Map<string, OpenPlace>();
   const outbox = createOutbox(data, on.changed);
   const taken = createTaken(data, on.changed);
   const acts = createActs(on.changed, ({ message }, reply) => {
+    if (message.op !== 'answer' || reply.kind !== 'result') return;
     const thread = open.get(message.thread);
-    if (message.op !== 'answer' || reply.kind !== 'result' || !thread?.view.status) return;
+    if (!thread?.view.status) return;
     const { status } = thread.view;
     const requests = status.requests.filter((request) => request.id !== message.request);
     thread.view = { ...thread.view, status: { ...status, requests } };
@@ -105,6 +139,11 @@ export function createComputer(
           thread.watch = null;
           thread.view = { ...thread.view, live: false, statusLive: false };
         }
+        boardsWatch = null;
+        for (const place of places.values()) {
+          place.watch = null;
+          place.view = { ...place.view, live: false };
+        }
       }
       phase = next.phase;
       if (next.phase === 'refused') on.refused(next.refusal);
@@ -118,12 +157,14 @@ export function createComputer(
       on.connected();
       for (const item of outbox.items()) {
         if (item.state !== 'queued' && item.state !== 'unknown') continue;
+        // The computer can't say what became of a post. Its place shows it.
+        if (item.message.op === 'post') continue;
         connection.send(deps.newId(), { op: 'outcome', of: item.id }, (reply) =>
           outbox.answered(item.id, reply),
         );
       }
-      for (const { id, lost } of acts.all()) {
-        if (lost) connection.send(deps.newId(), { op: 'outcome', of: id }, (reply) => acts.outcome(id, reply));
+      for (const { id, lost, message } of acts.all()) {
+        if (lost && message.op !== 'choose') connection.send(deps.newId(), { op: 'outcome', of: id }, (reply) => acts.outcome(id, reply));
       }
       for (const { id, back } of taken.items()) {
         if (back) continue;
@@ -134,6 +175,12 @@ export function createComputer(
       // A listener may have opened a watch already, on hearing of the connection.
       for (const [id, thread] of open) if (!thread.watch) watchThread(id, thread);
       if (listOpen && !listWatch) watchList();
+      if (!hasBoards() && boards) {
+        keepBoards(null);
+        on.changed();
+      }
+      if (hasBoards() && listOpen && !boardsWatch) watchBoards();
+      for (const place of places.values()) if (!place.watch) watchPlace(place);
     },
     paired: on.paired,
     push(push) {
@@ -141,6 +188,10 @@ export function createComputer(
         for (const [id, thread] of open) {
           if (thread.watch === push.watch) return applyToThread(id, thread, push);
         }
+      } else if (push.type === 'posts' || push.type === 'put_post') {
+        for (const place of places.values()) if (place.watch === push.watch) applyToPlace(place, push);
+      } else if (push.type === 'boards' || push.type === 'put_board' || push.type === 'remove_board') {
+        if (push.watch === boardsWatch) applyToBoards(push);
       } else if (push.watch === listWatch) {
         applyToList(push);
       }
@@ -161,6 +212,8 @@ export function createComputer(
     for (const thread of open.values()) {
       thread.view = { ...emptyCopy, live: false, statusLive: false, error };
     }
+    for (const place of places.values()) place.view = { ...NO_POSTS, live: false, error };
+    keepBoards(null);
     try {
       cache.clear();
     } catch {}
@@ -198,6 +251,72 @@ export function createComputer(
     const watch = deps.newId();
     listWatch = watch;
     connection.send(watch, { op: 'watch_threads' });
+  }
+
+  // The message boards.
+
+  const hasBoards = () => features.includes('board');
+
+  function keepBoards(next: BoardList | null) {
+    if (next === boards) return;
+    boards = next;
+    try {
+      if (next) data.set(BOARDS_KEY, JSON.stringify(next));
+      else data.delete(BOARDS_KEY);
+    } catch {
+      // Only a slower start next time.
+    }
+  }
+
+  function watchBoards() {
+    boardsWatch = deps.newId();
+    connection.send(boardsWatch, { op: 'watch_boards' });
+  }
+
+  function applyToBoards(push: BoardPush) {
+    keepBoards(applyBoardPush(boards, push));
+    if (push.type === 'boards') checkChoices();
+    if (push.type === 'boards' && push.username === undefined) on.unnamed();
+    on.changed();
+  }
+
+  /** After a lost connection, a question that is still open never got its answer. */
+  function checkChoices() {
+    for (const { id, lost, message } of acts.all()) {
+      if (!lost || message.op !== 'choose') continue;
+      const board = boards?.boards.find(({ space }) => space === message.space);
+      const open = board?.questions.some((question) => question.id === message.question);
+      acts.outcome(id, open ? { kind: 'error', error: neverArrived } : { kind: 'result', result: { kind: 'outcome' } });
+    }
+  }
+
+  function watchPlace(place: OpenPlace) {
+    if (!hasBoards()) return;
+    const { space, task } = place;
+    const watch = deps.newId();
+    place.watch = watch;
+    place.view = { ...place.view, live: false, error: null };
+    connection.send(watch, { op: 'watch_posts', space, task }, (reply) => {
+      if (reply.kind !== 'error' || place.watch !== watch) return;
+      place.watch = null;
+      place.view = { ...place.view, error: reply.error };
+      on.changed();
+    });
+  }
+
+  function applyToPlace(place: OpenPlace, push: PostPush) {
+    place.view = { ...place.view, ...applyPostPush(place.view, push), live: true };
+    // A post that names a message proves that the computer has its text.
+    outbox.seen(place.view.posts.map((post) => post.post_id));
+    on.changed();
+  }
+
+  /** What the computer has taken needs no more care, unless its place is about to show it. */
+  function settlePosts() {
+    for (const { id, state, message } of outbox.items()) {
+      if (message.op !== 'post' || state !== 'started') continue;
+      if (!places.has(placeKey(message.space, message.task))) outbox.remove(id);
+    }
   }
 
   function watchThread(id: string, thread: Open) {
@@ -261,10 +380,14 @@ export function createComputer(
   function submit(message: PromptOp, id = deps.newId(), replacing?: string): string | null {
     if (!message.text.trim()) return null;
     outbox.add({ id, message, state: 'sending' }, replacing);
-    if (byteLength(message.text) > LIMITS.textBytes) {
+    const limit = message.op === 'post' ? LIMITS.postBytes : LIMITS.textBytes;
+    if (byteLength(message.text) > limit) {
       outbox.replied(id, { kind: 'error', error: tooLarge });
     } else {
-      connection.send(id, message, (reply) => outbox.replied(id, reply));
+      connection.send(id, message, (reply) => {
+        outbox.replied(id, reply);
+        settlePosts();
+      });
     }
     return id;
   }
@@ -297,6 +420,13 @@ export function createComputer(
     /** The threads that are open, with the computer's own ids. */
     get open(): [string, ThreadView][] {
       return [...open].map(([id, thread]) => [id, thread.view]);
+    },
+    get boards() {
+      return boards;
+    },
+    /** The places that are open, by `placeKey` of the computer's own ids. */
+    get places(): [string, PlaceView][] {
+      return [...places].map(([key, place]) => [key, place.view]);
     },
     get acts() {
       return acts.all();
@@ -332,9 +462,13 @@ export function createComputer(
       if (next === listOpen) return;
       listOpen = next;
       if (next) {
-        if (phase === 'connected') watchList();
+        if (phase !== 'connected') return;
+        watchList();
+        if (hasBoards()) watchBoards();
         return;
       }
+      if (boardsWatch) unwatch(boardsWatch);
+      boardsWatch = null;
       if (!listWatch) return;
       unwatch(listWatch);
       listWatch = null;
@@ -371,6 +505,45 @@ export function createComputer(
         on.changed();
       };
     },
+    /** Watches one place of a board until the returned function is called. */
+    openPlace(space: string, task?: number): () => void {
+      const key = placeKey(space, task);
+      let place = places.get(key);
+      if (!place) {
+        place = { space, task, refs: 0, watch: null, view: { ...NO_POSTS, live: false, error: null } };
+        places.set(key, place);
+        if (phase === 'connected') watchPlace(place);
+      }
+      const opened = place;
+      opened.refs += 1;
+      on.changed();
+      let closed = false;
+      return () => {
+        if (closed) return;
+        closed = true;
+        opened.refs -= 1;
+        if (opened.refs > 0) return;
+        places.delete(key);
+        if (opened.watch) unwatch(opened.watch);
+        settlePosts();
+        on.changed();
+      };
+    },
+    async loadEarlierPosts(space: string, task?: number): Promise<void> {
+      const place = places.get(placeKey(space, task));
+      const before = place?.view.posts[0]?.id;
+      if (!place?.view.earlier || before === undefined) return;
+      const reply = await request({ op: 'load_earlier_posts', space, task, before });
+      if (reply.kind !== 'result' || reply.result.kind !== 'earlier_posts') return;
+      place.view = { ...place.view, ...prependPosts(place.view, before, reply.result) };
+      outbox.seen(reply.result.posts.map((post) => post.post_id));
+      on.changed();
+    },
+    sendPost: (space: string, task: number | undefined, text: string) =>
+      submit({ op: 'post', space, task, text }),
+    choose: (space: string, question: number, choice: number) =>
+      act({ op: 'choose', space, question, choice }),
+
     async loadEarlier(id: string): Promise<void> {
       const thread = open.get(id);
       const before = thread?.view.turns[0]?.id;
@@ -397,7 +570,9 @@ export function createComputer(
       if (!item || (item.state !== 'not_sent' && item.state !== 'unknown')) return null;
       if (phase !== 'connected') return null;
       if (!item.error) return submit(item.message, item.id);
-      return submit({ ...item.message, ...update }, deps.newId(), item.id);
+      const { message } = item;
+      const next = message.op === 'post' ? message : { ...message, ...update };
+      return submit(next, deps.newId(), item.id);
     },
     discard: (id: string) => outbox.remove(id),
     answer(thread: string, requestId: string, answer: Answer): Promise<ActReply> | null {

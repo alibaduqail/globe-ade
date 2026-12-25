@@ -17,6 +17,8 @@ import type {
   Thread,
   Turn,
 } from '../src/protocol.ts';
+import { placeKey } from '../src/boards.ts';
+import { createBoards } from './practice-boards.ts';
 
 const PORT = Number(process.env.PORT ?? 8787);
 const CODE = 'ABCD2345EFGH';
@@ -178,7 +180,7 @@ let paired = false;
 let version = { min: 1, max: 1 };
 let lose = false;
 /** The optional parts the computer has. */
-const FEATURES = ['organize', 'changes'];
+const FEATURES = ['organize', 'changes', 'board'];
 let features = FEATURES;
 
 function add(id: string, spaceId: string, title: string, turns: Turn[], extra: Partial<Thread> = {}) {
@@ -249,6 +251,7 @@ function reset() {
 
 // ----- sending -----
 
+/** `thread` is `null` for the list, and `boards` or a place for what is on them. */
 type Watch = { id: string; thread: string | null };
 const clients = new Map<WebSocket, { signedIn: boolean; watches: Watch[] }>();
 
@@ -278,6 +281,16 @@ function update(state: State, fields: Partial<Thread> = {}) {
   watchers(null, (watch) => ({ type: 'put_thread', watch, thread: state.summary }));
   watchers(state.summary.id, (watch) => ({ type: 'status', watch, status: status(state) }));
 }
+
+// ----- the message boards -----
+
+const BOARDS = 'boards';
+const boards = createBoards(
+  (space) => watchers(BOARDS, (watch) => ({ type: 'put_board', watch, board: boards.get(space) })),
+  ({ space, task }, post) =>
+    watchers(placeKey(space, task), (watch) => ({ type: 'put_post', watch, post })),
+);
+let username = boards.username();
 
 // ----- operations -----
 
@@ -342,6 +355,38 @@ function handle(socket: WebSocket, message: Message) {
       return known
         ? reply({ kind: 'outcome', ...known })
         : fail('outcome_unknown', 'Globe can’t tell whether that happened.');
+    }
+  }
+  if (features.includes('board')) {
+    const { space, task } = message;
+    switch (op) {
+      case 'watch_boards':
+        client.watches.push({ id: message.id, thread: BOARDS });
+        reply({ kind: 'done' });
+        return send(socket, { type: 'boards', watch: message.id, username, boards: boards.list() });
+      case 'watch_posts':
+        if (!boards.get(space)) return fail('not_found', 'That space has no team any more.');
+        client.watches.push({ id: message.id, thread: placeKey(space, task) });
+        reply({ kind: 'done' });
+        return send(socket, { type: 'posts', watch: message.id, ...boards.page({ space, task }) });
+      case 'load_earlier_posts':
+        return reply({ kind: 'earlier_posts', ...boards.page({ space, task }, message.before) });
+      case 'post':
+        if (lose) {
+          lose = false;
+          return socket.terminate();
+        }
+        reply({ kind: 'done' });
+        return boards.post({ space, task }, message.text, message.id);
+      case 'choose':
+        return boards.choose(space, message.question, message.choice)
+          ? reply({ kind: 'done' })
+          : fail('request_closed', 'That question was already answered.');
+      case 'set_username':
+        if (message.username === 'builder') return fail('failed', 'An agent in paper-planes has that name.');
+        username = message.username;
+        reply({ kind: 'done' });
+        return watchers(BOARDS, (watch) => ({ type: 'boards', watch, username, boards: boards.list() }));
     }
   }
   if (!state) return fail('not_found', 'That thread is gone.');
@@ -430,7 +475,12 @@ const commands: Record<string, () => void> = {
   new: () => ((version = { min: 2, max: 2 }), drop()),
   /** The computer has none of the optional parts, or all of them again. */
   plain: () => ((features = features.length ? [] : FEATURES), drop()),
-  /** The next prompt gets no answer, so the phone can't tell what happened. */
+  /** On the board of the first project: a question, a mention, a pause, and a task that ends. */
+  ask: () => void boards.ask(),
+  mention: () => void boards.mention(),
+  pause: boards.pause,
+  finish: boards.finish,
+  /** The next prompt or post gets no answer, so the phone can't tell what happened. */
   lose: () => void (lose = true),
   /** Globe restarts and keeps the pairing. What it was told is forgotten. */
   restart: () => {
@@ -451,12 +501,13 @@ const commands: Record<string, () => void> = {
     for (const state of threads.values()) state.requests = [];
   },
   /** No projects and no threads. */
-  empty: () => ((threads = new Map()), (spaces.length = 0), drop()),
+  empty: () => ((threads = new Map()), (spaces.length = 0), (features = []), drop()),
   reset: () => {
     version = { min: 1, max: 1 };
     features = FEATURES;
     lose = false;
     outcomes.clear();
+    boards.reset();
     reset();
     drop();
   },

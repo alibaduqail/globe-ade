@@ -12,6 +12,7 @@ import type {
 import type { OutboxItem } from '../src/outbox.ts';
 import {
   accountTrouble,
+  alertRoute,
   canRetry,
   computerNames,
   computerStatus,
@@ -41,6 +42,7 @@ const joined = (extra: object = {}): ConnectState => ({
   devices: [],
   entries: 1,
   requests: [],
+  alerts: null,
   ...extra,
 });
 const cutOff: ConnectState = {
@@ -79,6 +81,10 @@ function client(computers: ComputerState[], extra: Partial<ClientState> = {}): C
     connect: joined(),
     spaces: [],
     threads: [],
+    boards: [],
+    places: {},
+    username: null,
+    seen: {},
     listLive: computers.some((one) => one.live),
     open: {},
     outbox: [],
@@ -186,6 +192,26 @@ test('unsent text is a draft or a prompt that has not arrived', () => {
   assert.equal(hasUnsent(state, ['a'], () => 'text'), true);
   assert.equal(hasUnsent(state, ['b'], () => ''), true);
   assert.equal(hasUnsent(client([], { outbox: [start('1', 'at:b/s', 'started')] }), ['b'], () => ''), false);
+});
+
+test('text for a board counts as unsent too', () => {
+  const board = { space: 'at:a/s', tasks: [{ id: 5 }] } as unknown as ClientState['boards'][number];
+  const draft = (key: string) => (key === 'at:a/s#5' ? 'text' : '');
+  assert.equal(hasUnsent(client([], { boards: [board] }), ['a'], draft), true);
+  assert.equal(hasUnsent(client([], { boards: [board] }), ['b'], draft), false);
+});
+
+test('a tap on an alert leads to its place, also on a computer that is off', () => {
+  const state = client([computer('c.laptop', { connection: { phase: 'offline' } })]);
+  const place = { by: 'laptop', space: 's', task: 5 };
+  assert.deepEqual(alertRoute(state, { ...place, entry: 9 }), {
+    page: 'Channel',
+    space: 'at:c.laptop/s',
+    task: 5,
+    post: 9,
+  });
+  assert.deepEqual(alertRoute(state, { ...place, thread: 't' }), { page: 'Thread', id: 'at:c.laptop/t' });
+  assert.equal(alertRoute(state, { ...place, by: 'box', entry: 9 }), null);
 });
 
 const joining = (extra: object): Extract<ConnectState, { phase: 'joining' }> =>

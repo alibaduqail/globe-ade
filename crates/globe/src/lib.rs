@@ -33,6 +33,7 @@ mod spaces;
 mod split;
 mod terminal;
 mod theme;
+mod ui;
 mod work;
 
 use globe_engine::{archive, history, saved_file};

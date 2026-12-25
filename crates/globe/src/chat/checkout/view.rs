@@ -1,7 +1,7 @@
 use super::{Chat, Page, Setup};
 use crate::{
-    chat::view::button,
     press::{Fixed, Press},
+    ui::{self, button},
 };
 use globe_engine::thread::{Action, Thread};
 use gpui::{prelude::*, *};
@@ -29,7 +29,7 @@ fn branch_icon(size: f32) -> impl IntoElement {
                 }
             }
             if let Ok(path) = path.build() {
-                window.paint_path(path, rgb(0xc6bafa));
+                window.paint_path(path, Rgba::from(ui::ACCENT));
             }
         },
     )
@@ -52,7 +52,7 @@ impl Chat {
             .gap(px(6.))
             .h(px(18.))
             .text_size(px(12.))
-            .text_color(rgb(0xaaa7b7))
+            .text_color(ui::MUTED)
             .child(branch_icon(14.));
         let name = |name: String| div().min_w_0().truncate().child(name);
         let can_edit = !self.thread.busy() && !self.thread.archived() && self.rename.is_none();
@@ -67,11 +67,12 @@ impl Chat {
                 .when(can_edit, |line| {
                     line.child(
                         button("git-setup", "Set up…")
-                            .h(px(18.))
+                            .quiet()
+                            .small()
+                            // The line is 18 high, and a pointer needs 24.
+                            .my(px(-4.))
                             .px(px(4.))
-                            .text_size(px(12.))
-                            .text_color(rgb(0xc6bafa))
-                            .bg(rgba(0x00000000))
+                            .text_color(ui::ACCENT)
                             .acts_on(Fixed)
                             .on_click(cx.listener(|this, _, w, cx| this.open_setup(w, cx))),
                     )
@@ -121,8 +122,8 @@ impl Chat {
             .overflow_hidden()
             .rounded(px(10.))
             .border_1()
-            .border_color(rgba(0xffffff19))
-            .bg(rgb(0x18181d))
+            .border_color(ui::BORDER)
+            .bg(ui::SUNKEN)
             .child(branches.size_full());
         let note = if repo.dirty {
             "Your project has uncommitted changes. They’ll stay in the original folder."
@@ -138,7 +139,7 @@ impl Chat {
             .max_w(px(560.))
             .gap(px(12.))
             .text_size(px(14.))
-            .text_color(rgb(0xeae7f2))
+            .text_color(ui::STRONG)
             .child(
                 div()
                     .flex()
@@ -156,7 +157,7 @@ impl Chat {
                 div()
                     .truncate()
                     .text_size(px(12.))
-                    .text_color(rgb(0xaaa7b7))
+                    .text_color(ui::MUTED)
                     .child(repo.root.display().to_string()),
             )
             .child("New branch")
@@ -171,7 +172,7 @@ impl Chat {
             .child(bases)
             .child(
                 div()
-                    .text_color(rgb(if repo.dirty { 0xe6bf89 } else { 0xaaa7b7 }))
+                    .text_color(if repo.dirty { ui::WARNING } else { ui::MUTED })
                     .text_size(px(13.))
                     .child(note),
             )
@@ -183,7 +184,7 @@ impl Chat {
                         .max_h(px(45.))
                         .overflow_y_scroll()
                         .text_size(px(13.))
-                        .text_color(rgb(0xffafa8))
+                        .text_color(ui::DANGER)
                         .child(err),
                 )
             })
@@ -219,8 +220,7 @@ impl Chat {
                                 "Create worktree"
                             },
                         )
-                        .bg(rgb(0xd5cafc))
-                        .text_color(rgb(0x231b34))
+                        .main()
                         .acts_on(Fixed)
                         .on_click(cx.listener(|this, _, w, cx| {
                             this.confirm_setup(w, cx);
@@ -269,12 +269,12 @@ impl Setup {
             .gap(px(8.))
             .px(px(12.))
             .cursor_pointer()
-            .when(selected, |s| s.bg(rgb(0x3b3550)))
-            .when(!selected, |s| s.hover(|s| s.bg(rgba(0xffffff0b))))
+            .when(selected, |s| s.bg(ui::SELECTED))
+            .when(!selected, |s| s.hover(|s| s.bg(ui::HOVER)))
             .child(
                 div()
                     .w(px(16.))
-                    .text_color(rgb(0xc6bafa))
+                    .text_color(ui::ACCENT)
                     .child(if selected { "✓" } else { "" }),
             )
             .child(div().min_w_0().flex_1().truncate().child(label))
@@ -282,7 +282,7 @@ impl Setup {
                 s.child(
                     div()
                         .text_size(px(12.))
-                        .text_color(rgb(0xbdb4d6))
+                        .text_color(ui::MUTED)
                         .child("Current"),
                 )
             })

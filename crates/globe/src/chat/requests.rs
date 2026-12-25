@@ -1,7 +1,10 @@
 //! Every button acts on the request it was drawn for. Recheck the id if the
 //! model changed before redraw.
-use super::{Chat, view::button};
-use crate::press::Press;
+use super::Chat;
+use crate::{
+    press::Press,
+    ui::{self, button},
+};
 use globe_core::session::{Ask, RequestId};
 use globe_engine::thread::{Action, Reply, Thread};
 use gpui::{prelude::*, *};
@@ -146,7 +149,7 @@ impl Chat {
                                 .rounded(px(6.))
                                 .px(px(9.))
                                 .py(px(6.))
-                                .bg(rgba(if selected { 0xbbacff44 } else { 0xffffff10 }))
+                                .bg(if selected { ui::SELECTED } else { ui::HOVER })
                                 .hover(|s| s.bg(rgba(0xffffff22)))
                                 .child(format!(
                                     "{} {}",
@@ -160,7 +163,7 @@ impl Chat {
                                     label
                                 ))
                                 .when_some(option.description.clone(), |s, d| {
-                                    s.child(div().text_color(rgb(0xc3c1cf)).child(d))
+                                    s.child(div().text_color(ui::MUTED).child(d))
                                 })
                                 .acts_on(request.id.clone())
                                 .on_click(cx.listener(move |this, id, _, cx| {
@@ -236,8 +239,10 @@ impl Chat {
                         ))
                         .child(
                             button("allow", label)
-                                .bg(rgb(0x615688))
-                                .when(!ready, |s| s.opacity(0.45))
+                                .main()
+                                .when(!ready, |allow| {
+                                    allow.off("Choose an answer to each question")
+                                })
                                 .acts_on(request.id.clone())
                                 .on_click(cx.listener(|this, id, w, cx| {
                                     this.answer(id, Verdict::Once, w, cx)

@@ -1,7 +1,8 @@
-use super::{Chat, view::button};
+use super::Chat;
 use crate::{
     models::Catalog,
-    press::{Press, Serial},
+    press::Serial,
+    ui::{self, button},
 };
 use globe_engine::thread::{Action, Done, Thread};
 use gpui::{prelude::*, *};
@@ -30,29 +31,33 @@ impl Chat {
             .items_center()
             .gap(px(5.))
             .text_size(px(12.))
-            .text_color(rgb(0xd6cdeb))
+            .text_color(ui::TEXT)
             .child(format!("{label} · {count}"))
             .child(div().min_w_0().flex_1().truncate().child(preview));
         if !sending {
             let catalog = cx.global::<Catalog>();
             let resumable = |thread: &Thread| !thread.busy() && thread.next_matches(catalog);
             if self.thread.read(resumable) {
-                row = row.child(button("queue-resume", "Resume").acts_on(first).on_click(
-                    cx.listener(|this, &Serial(first), w, cx| {
-                        this.hold();
-                        this.expect_same_models(cx);
-                        // The buttons act on the prompt they were drawn beside.
-                        if this.thread.desk(Action::ResumeQueue { first }).is_ok() {
-                            this.show_end(cx);
-                        }
-                        this.hear(w, cx);
-                        cx.notify();
-                    }),
-                ));
+                row = row.child(
+                    button("queue-resume", "Resume")
+                        .small()
+                        .acts_on(first)
+                        .on_click(cx.listener(|this, &Serial(first), w, cx| {
+                            this.hold();
+                            this.expect_same_models(cx);
+                            // The buttons act on the prompt they were drawn beside.
+                            if this.thread.desk(Action::ResumeQueue { first }).is_ok() {
+                                this.show_end(cx);
+                            }
+                            this.hear(w, cx);
+                            cx.notify();
+                        })),
+                );
             }
             row = row
                 .child(
                     button("queue-edit", "Edit")
+                        .small()
                         .acts_on(first)
                         .on_click(cx.listener(|this, &Serial(first), w, cx| {
                             let taken = this.thread.desk(Action::TakeQueued { first });
@@ -67,6 +72,7 @@ impl Chat {
                 )
                 .child(
                     button("queue-remove", "Remove")
+                        .small()
                         .acts_on(first)
                         .on_click(cx.listener(|this, &Serial(first), _, cx| {
                             let removed = this.thread.desk(Action::RemoveQueued { first });

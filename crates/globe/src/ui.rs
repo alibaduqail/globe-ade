@@ -1,0 +1,446 @@
+//! What every view shares: named colours, the code font and one button.
+//!
+//! Colours have names for what they are for, such as [`MUTED`], and go wherever
+//! GPUI takes a colour: `.text_color(ui::MUTED)`. They follow Increase Contrast,
+//! which a colour written as a number can't. The roles from [`STRONG`] to
+//! [`GOOD`] are for the solid card. Text on the space's colours takes the three
+//! that start with `SIDE`.
+use crate::press::{self, Subject};
+use gpui::{prelude::*, *};
+use gpui_component::ActiveTheme;
+use std::{cell::Cell, panic::Location, rc::Rc};
+
+/// A colour as RGBA, then the same with Increase Contrast on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Shade(u32, u32);
+
+/// Titles, and text that has to be read.
+pub(crate) const STRONG: Shade = Shade(0xf2f1f7ff, 0xffffffff);
+/// Everything else that is text.
+pub(crate) const TEXT: Shade = Shade(0xdddce5ff, 0xffffffff);
+/// Explanations, paths and other text beside what matters.
+pub(crate) const MUTED: Shade = Shade(0xb0adbdff, 0xd8d6e1ff);
+/// Text that may be overlooked, and what can't be pressed now.
+pub(crate) const FAINT: Shade = Shade(0x9f9badff, 0xc8c5d2ff);
+
+/// The card that holds a page.
+pub(crate) const CARD: Shade = Shade(0x1b1b1fff, 0x1b1b1fff);
+/// Lists, code and output, a little below the card.
+pub(crate) const SUNKEN: Shade = Shade(0x17171bff, 0x101013ff);
+/// Boxes on the card, such as the composer and a comment.
+pub(crate) const RAISED: Shade = Shade(0x26262cff, 0x26262cff);
+/// Lines between parts, and around boxes.
+pub(crate) const BORDER: Shade = Shade(0xffffff16, 0xffffff80);
+/// Behind the row under the pointer, unless it is selected.
+pub(crate) const HOVER: Shade = Shade(0xffffff12, 0xffffff30);
+/// Behind the selected row or tab.
+pub(crate) const SELECTED: Shade = Shade(0xb9a2ff30, 0xb9a2ff50);
+
+/// The main action, links and marks. Text on it is [`ON_ACCENT`].
+pub(crate) const ACCENT: Shade = Shade(0xd5cafcff, 0xe4dcffff);
+pub(crate) const ON_ACCENT: Shade = Shade(0x231b34ff, 0x000000ff);
+/// Errors, and what removes or ends something.
+pub(crate) const DANGER: Shade = Shade(0xffafa8ff, 0xffc9c4ff);
+/// What the user should know before going on.
+pub(crate) const WARNING: Shade = Shade(0xf0ce84ff, 0xffe0a0ff);
+/// Done, added or signed in.
+pub(crate) const GOOD: Shade = Shade(0x9fe3bdff, 0xc0f5d6ff);
+
+/// Second lines, headings and shortcuts in the sidebar.
+pub(crate) const SIDE_MUTED: Shade = Shade(0xffffffc4, 0xffffffff);
+/// Behind the sidebar row under the pointer, unless it is selected.
+pub(crate) const SIDE_HOVER: Shade = Shade(0xffffff19, 0xffffff33);
+/// Behind the selected sidebar row. Dark, because the text on it is light.
+pub(crate) const SIDE_SELECTED: Shade = Shade(0x00000047, 0x00000099);
+
+/// The line along the top of a pane. One height, so that lines meet in a split.
+pub(crate) const HEADER: Pixels = px(44.);
+
+impl From<Shade> for Rgba {
+    fn from(Shade(usual, clear): Shade) -> Self {
+        rgba(if sight().contrast { clear } else { usual })
+    }
+}
+
+impl From<Shade> for Hsla {
+    fn from(shade: Shade) -> Self {
+        Rgba::from(shade).into()
+    }
+}
+
+impl From<Shade> for Fill {
+    fn from(shade: Shade) -> Self {
+        Rgba::from(shade).into()
+    }
+}
+
+/// What the system was asked to do for people who see less well.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Sight {
+    /// Increase Contrast.
+    pub contrast: bool,
+    /// Reduce Transparency, which Increase Contrast turns on as well.
+    pub opaque: bool,
+}
+
+thread_local! {
+    // One thread draws every window. Colours are read there by helpers that
+    // have no context, so this isn't a GPUI global.
+    static SIGHT: Cell<Sight> = const { Cell::new(Sight { contrast: false, opaque: false }) };
+}
+
+pub(crate) fn sight() -> Sight {
+    SIGHT.get()
+}
+
+/// Asks the system again. True if the windows need to be drawn again.
+pub(crate) fn look_again() -> bool {
+    #[cfg(all(target_os = "macos", not(test)))]
+    let now = {
+        let system = objc2_app_kit::NSWorkspace::sharedWorkspace();
+        Sight {
+            contrast: system.accessibilityDisplayShouldIncreaseContrast(),
+            opaque: system.accessibilityDisplayShouldReduceTransparency(),
+        }
+    };
+    // Headless windows keep what a test set. GPUI doesn't say it on Linux.
+    #[cfg(not(all(target_os = "macos", not(test))))]
+    let now = sight();
+    SIGHT.replace(now) != now
+}
+
+/// The theme's font for code, which is one that this computer has.
+pub(crate) fn code(cx: &App) -> SharedString {
+    cx.theme().mono_font_family.clone()
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Plain,
+    Main,
+    Danger,
+    Quiet,
+}
+
+/// A push button. Every view uses this one.
+///
+/// ```ignore
+/// ui::button("git-commit", "Commit staged")
+///     .main()
+///     .when(!staged, |button| button.off("Stage a file first"))
+///     .acts_on(Serial(self.revision))
+///     .on_click(cx.listener(|this, _, window, cx| this.commit(window, cx)))
+/// ```
+///
+/// - The id is also the debug selector. `("remove", 2)` becomes `remove-2`.
+/// - The title is what a screen reader says. [`Button::name`] says more.
+/// - [`Button::main`] is the one thing a page is for, [`Button::danger`] removes
+///   or ends something, and [`Button::quiet`] is a way out beside other buttons.
+/// - [`Button::off`] dims it and takes the reason, which is its tooltip. It can't
+///   be clicked then, so keep the `on_click`.
+/// - [`Button::acts_on`] names what a click acts on, as in [`crate::press`].
+/// - Styles you add win over its own. Use them for layout, such as `.w_full()`
+///   or `.ml_auto()`, and leave the colours to the kinds.
+/// - `.child(…)` replaces the title on screen, not for a screen reader.
+///
+/// Tab reaches it, Enter and Space press it, and only then does it take the
+/// focus. A click leaves the focus where it was, so someone who writes a message
+/// and presses a button can go on writing.
+#[derive(IntoElement)]
+#[must_use]
+pub(crate) struct Button {
+    id: ElementId,
+    title: SharedString,
+    name: Option<SharedString>,
+    tip: Option<SharedString>,
+    off: Option<SharedString>,
+    kind: Kind,
+    small: bool,
+    selected: Option<bool>,
+    icon: Option<&'static [u8]>,
+    children: Vec<AnyElement>,
+    click: Option<Click>,
+    style: StyleRefinement,
+}
+
+struct Click {
+    /// The part of the id that says what the click acts on.
+    key: SharedString,
+    act: Rc<dyn Fn(&mut Window, &mut App)>,
+}
+
+pub(crate) fn button(id: impl Into<ElementId>, title: impl Into<SharedString>) -> Button {
+    Button {
+        id: id.into(),
+        title: title.into(),
+        name: None,
+        tip: None,
+        off: None,
+        kind: Kind::Plain,
+        small: false,
+        selected: None,
+        icon: None,
+        children: Vec::new(),
+        click: None,
+        style: StyleRefinement::default(),
+    }
+}
+
+impl Button {
+    /// The one thing a page is for.
+    pub fn main(mut self) -> Self {
+        self.kind = Kind::Main;
+        self
+    }
+
+    /// Removes, ends or throws away something.
+    pub fn danger(mut self) -> Self {
+        self.kind = Kind::Danger;
+        self
+    }
+
+    /// Has no background until the pointer is on it.
+    pub fn quiet(mut self) -> Self {
+        self.kind = Kind::Quiet;
+        self
+    }
+
+    /// For bars and rows.
+    pub fn small(mut self) -> Self {
+        self.small = true;
+        self
+    }
+
+    /// Shows an SVG in place of the title, which becomes the tooltip.
+    pub fn icon(mut self, svg: &'static [u8]) -> Self {
+        self.icon = Some(svg);
+        self
+    }
+
+    /// Marks the button of what is on screen now, such as a tab.
+    pub fn selected(mut self, selected: bool) -> Self {
+        self.selected = Some(selected);
+        self
+    }
+
+    /// What a screen reader says when the title needs more, as in "Remove bakery".
+    pub fn name(mut self, name: impl Into<SharedString>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    pub fn tip(mut self, tip: impl Into<SharedString>) -> Self {
+        self.tip = Some(tip.into());
+        self
+    }
+
+    /// It can't be pressed now, and why, in words that name the next step.
+    pub fn off(mut self, why: impl Into<SharedString>) -> Self {
+        self.off = Some(why.into());
+        self
+    }
+
+    /// Says what a click acts on. `on_click` comes next.
+    #[track_caller]
+    pub fn acts_on<S: Subject>(self, subject: S) -> Target<S> {
+        Target {
+            key: press::key(&subject, Location::caller()),
+            button: self,
+            subject,
+        }
+    }
+}
+
+/// A button that knows what a click on it acts on.
+#[must_use]
+pub(crate) struct Target<S> {
+    button: Button,
+    key: SharedString,
+    subject: S,
+}
+
+impl<S: Subject> Target<S> {
+    /// Calls `act` with the subject, as [`press::Target::on_click`] does.
+    pub fn on_click(self, act: impl Fn(&S, &mut Window, &mut App) + 'static) -> Button {
+        let Self {
+            mut button,
+            key,
+            subject,
+        } = self;
+        button.click = Some(Click {
+            key,
+            act: Rc::new(move |window, cx| act(&subject, window, cx)),
+        });
+        button
+    }
+}
+
+impl Styled for Button {
+    fn style(&mut self) -> &mut StyleRefinement {
+        &mut self.style
+    }
+}
+
+impl ParentElement for Button {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl RenderOnce for Button {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        // Under the plain id, so that the focus stays when the subject changes.
+        let focus = (self.id.clone(), "focus");
+        let focus = window.use_keyed_state(focus, cx, |_, cx| cx.focus_handle().tab_stop(true));
+        let focus = focus.read(cx).clone();
+        let ringed = focus.is_focused(window) && window.last_input_was_keyboard();
+
+        let ready = self.off.is_none();
+        let (rest, hover, pressed) = match self.kind {
+            _ if !ready => (Shade(0xffffff0a, 0xffffff14), HOVER, HOVER),
+            _ if self.selected == Some(true) => (SELECTED, SELECTED, SELECTED),
+            Kind::Plain => (
+                Shade(0xffffff12, 0xffffff1f),
+                Shade(0xffffff24, 0xffffff3d),
+                Shade(0xffffff0b, 0xffffff14),
+            ),
+            Kind::Main => (
+                ACCENT,
+                Shade(0xe4dcffff, 0xffffffff),
+                Shade(0xbfb2ecff, 0xcbbfffff),
+            ),
+            Kind::Danger => (
+                Shade(0xff8f8626, 0xff8f8640),
+                Shade(0xff8f8640, 0xff8f8666),
+                Shade(0xff8f8618, 0xff8f8626),
+            ),
+            Kind::Quiet => (
+                Shade(0x00000000, 0x00000000),
+                Shade(0xffffff18, 0xffffff30),
+                Shade(0xffffff0b, 0xffffff14),
+            ),
+        };
+        let ink = match self.kind {
+            _ if !ready => FAINT,
+            Kind::Main => ON_ACCENT,
+            Kind::Danger => DANGER,
+            Kind::Plain | Kind::Quiet => STRONG,
+        };
+        let (height, side, radius, size) = match self.small {
+            true => (25., 8., 7., 12.),
+            false => (30., 12., 8., 13.),
+        };
+
+        let selector = self.id.to_string();
+        // A tooltip that only repeats the title would cover the button for nothing.
+        let tip = self.off.clone().or(self.tip);
+        let tip = tip.or_else(|| self.icon.is_some().then(|| self.title.clone()));
+        let click = self.click.filter(|_| ready);
+        let id = match &click {
+            Some(click) => (self.id, click.key.clone()).into(),
+            None => self.id,
+        };
+        let mut body = div()
+            .id(id)
+            .debug_selector(move || selector)
+            .role(Role::Button)
+            .aria_label(self.name.unwrap_or_else(|| self.title.clone()))
+            .when_some(self.off, |s, why| s.aria_description(why))
+            .when_some(self.selected, |s, selected| s.aria_selected(selected))
+            .when_some(tip, |s, tip| s.tooltip(Tip::view(tip)))
+            .track_focus(&focus)
+            // Otherwise GPUI would give it the focus, and the composer lose it.
+            .on_any_mouse_down(|_, window, _| window.prevent_default())
+            // A double click on a header makes the window larger.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            // The page may have its own use for Enter.
+            .on_key_down(|event, _, cx| {
+                let key = &event.keystroke;
+                if matches!(key.key.as_str(), "enter" | "space") && !key.modifiers.modified() {
+                    cx.stop_propagation();
+                }
+            })
+            .relative()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .h(px(height))
+            // One of them is the border.
+            .px(px(side - 1.))
+            .rounded(px(radius))
+            .border_1()
+            .border_color(Shade(0x00000000, 0xffffffa0))
+            .whitespace_nowrap()
+            .text_size(px(size))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(ink)
+            .bg(rest)
+            .when(ready, |s| {
+                s.cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .active(move |s| s.bg(pressed))
+            })
+            .when(self.kind == Kind::Main, |s| {
+                s.font_weight(FontWeight::SEMIBOLD)
+            })
+            .when(self.icon.is_some(), |s| s.w(px(height)).px_0())
+            .when(ringed, |s| s.child(ring(radius)));
+        body = if !self.children.is_empty() {
+            body.children(self.children)
+        } else if let Some(icon) = self.icon {
+            let ink = self.style.text.color.unwrap_or(ink.into());
+            body.child(svg().data(icon).size(px(16.)).text_color(ink))
+        } else {
+            body.child(self.title)
+        };
+        body.style().refine(&self.style);
+        #[expect(clippy::disallowed_methods, reason = "the subject is in the id")]
+        body.when_some(click, |s, Click { act, .. }| {
+            s.on_click(move |_, window, cx| act(window, cx))
+        })
+    }
+}
+
+/// Shows where the keyboard is, around an element that is `relative` and has a
+/// border of one pixel.
+pub(crate) fn ring(radius: f32) -> Div {
+    div()
+        .debug_selector(|| "focus-ring".into())
+        .absolute()
+        .inset(px(-4.))
+        .rounded(px(radius + 3.))
+        .border_2()
+        .border_color(ACCENT)
+}
+
+/// The words that appear beside the pointer.
+pub(crate) struct Tip(SharedString);
+
+impl Tip {
+    /// For `.tooltip(…)`.
+    pub fn view(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView {
+        let text = text.into();
+        move |_, cx| cx.new(|_| Tip(text.clone())).into()
+    }
+}
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .rounded(px(8.))
+            .px(px(10.))
+            .py(px(6.))
+            .bg(rgb(0x292731))
+            .border_1()
+            .border_color(BORDER)
+            .max_w(px(320.))
+            .text_color(STRONG)
+            .font_family(".SystemUIFont")
+            .text_size(px(12.))
+            .child(self.0.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests;

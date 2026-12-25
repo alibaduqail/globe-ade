@@ -2,31 +2,12 @@ use super::{Chat, Page};
 use crate::{
     history::Source,
     live::{Live, Update},
-    press::{Fixed, Press},
+    press::Fixed,
+    ui::{self, button},
 };
 use globe_engine::thread::Thread;
 use gpui::{prelude::*, *};
 use gpui_component::input::Textarea;
-
-pub(super) fn button(name: &'static str, title: impl Into<SharedString>) -> Stateful<Div> {
-    div()
-        .id(name)
-        .debug_selector(move || name.into())
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .flex()
-        .items_center()
-        .justify_center()
-        .flex_shrink_0()
-        .h(px(29.))
-        .px(px(11.))
-        .rounded(px(8.))
-        .text_size(px(13.))
-        .cursor_pointer()
-        .text_color(rgb(0xdddce5))
-        .bg(rgba(0xffffff0c))
-        .hover(|s| s.opacity(0.8))
-        .child(title.into())
-}
 
 impl Chat {
     fn welcome(&self, cx: &mut Context<Self>) -> Div {
@@ -40,7 +21,7 @@ impl Chat {
             .gap(px(10.))
             .child(
                 div()
-                    .text_color(rgb(0xb6abdf))
+                    .text_color(ui::ACCENT)
                     .text_size(px(13.))
                     .font_weight(FontWeight::MEDIUM)
                     .child(self.thread.choice().provider.name()),
@@ -53,7 +34,7 @@ impl Chat {
             );
         let scratch = self.in_scratch(cx);
         heading
-            .child(div().text_size(px(13.)).text_color(rgb(0xaaa7b7)).child(
+            .child(div().text_size(px(13.)).text_color(ui::MUTED).child(
                 if self.thread.read(|thread| thread.record().worktree().is_some()) {
                     "The agent will work on this thread’s branch in its own folder."
                 } else if self.thread.repository() {
@@ -74,7 +55,7 @@ impl Chat {
                     div()
                         .truncate()
                         .text_size(px(12.))
-                        .text_color(rgb(0xaaa7b7))
+                        .text_color(ui::MUTED)
                         .child(self.working_directory().display().to_string()),
                 )
             })
@@ -88,9 +69,9 @@ impl Chat {
             .flex_col()
             .flex_shrink_0()
             .border_1()
-            .border_color(rgba(0xffffff22))
+            .border_color(ui::BORDER)
             .rounded(px(16.))
-            .bg(rgb(0x26262c))
+            .bg(ui::RAISED)
             .px(px(14.))
             .py(px(12.))
             .gap(px(9.))
@@ -122,7 +103,7 @@ impl Render for Chat {
                     .flex()
                     .justify_center()
                     .items_center()
-                    .text_color(rgb(0xaaa7b7))
+                    .text_color(ui::MUTED)
                     .gap(px(16.))
                     .child("Reading branches…")
                     .child(
@@ -216,7 +197,7 @@ impl Chat {
                     .max_h(px(65.))
                     .overflow_y_scroll()
                     .text_size(px(13.))
-                    .text_color(rgb(0xffafa8))
+                    .text_color(ui::DANGER)
                     .child(error),
             );
         }
@@ -230,7 +211,7 @@ impl Chat {
                     .items_center()
                     .gap(px(10.))
                     .text_size(px(13.))
-                    .text_color(rgb(0xffafa8))
+                    .text_color(ui::DANGER)
                     .child("Couldn’t save thread.")
                     .child(
                         button("retry", "Retry")
@@ -243,7 +224,7 @@ impl Chat {
             body = body.child(
                 div()
                     .text_center()
-                    .text_color(rgb(0xbab6ca))
+                    .text_color(ui::MUTED)
                     .text_size(px(13.))
                     .child("Archived · Restore this thread to continue."),
             );
@@ -257,7 +238,7 @@ impl Chat {
                     div()
                         .debug_selector(|| "settled-note".into())
                         .text_center()
-                        .text_color(rgb(0xbab6ca))
+                        .text_color(ui::MUTED)
                         .text_size(px(13.))
                         .child("Settled · Your next message reopens this thread."),
                 );

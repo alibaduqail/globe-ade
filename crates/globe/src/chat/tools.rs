@@ -1,7 +1,8 @@
-use super::{Chat, Page, view::button};
+use super::{Chat, Page};
 use crate::{
-    press::{Fixed, Press},
+    press::Fixed,
     terminal::{TerminalAction, TerminalPane},
+    ui::{self, button},
 };
 use globe_core::git::Checked;
 use globe_engine::thread::{Action, Thread};
@@ -258,13 +259,15 @@ impl Chat {
             .items_center()
             .flex_shrink_0()
             .px(px(14.))
-            .h(px(38.))
+            .h(ui::HEADER)
             .gap(px(4.))
             .border_b_1()
-            .border_color(rgba(0xffffff0e));
+            .border_color(ui::BORDER);
         if self.tools.active.is_some() {
             bar = bar.child(
                 button("tool-back", "‹ Chat")
+                    .small()
+                    .name("Back to chat")
                     .acts_on(Fixed)
                     .on_click(cx.listener(|this, _, w, cx| this.hide_tool(w, cx))),
             );
@@ -280,10 +283,8 @@ impl Chat {
             }
             bar = bar.child(
                 button(id, title)
-                    .px(px(8.))
-                    .text_size(px(12.))
-                    .h(px(25.))
-                    .when(self.tools.active == Some(tool), |b| b.bg(rgb(0x473e64)))
+                    .small()
+                    .selected(self.tools.active == Some(tool))
                     .acts_on(Fixed)
                     .on_click(cx.listener(move |this, _, w, cx| this.open_tool(tool, w, cx))),
             );
@@ -292,9 +293,7 @@ impl Chat {
             let title = if self.tools.docked { "Expand" } else { "Split" };
             bar = bar.child(div().flex_1()).child(
                 button("tool-split", title)
-                    .text_size(px(12.))
-                    .h(px(25.))
-                    .px(px(8.))
+                    .small()
                     .acts_on(title)
                     .on_click(cx.listener(|this, _, w, cx| {
                         this.tools.docked = !this.tools.docked;

@@ -1,10 +1,11 @@
-use super::{Chat, Model, ModelPicker, Page, Picker, permissions, view::button};
+use super::{Chat, Model, ModelPicker, Page, Picker, permissions};
 use crate::{
     effort::{self, Gauge},
     logo,
     model_picker::{Picked, popover},
     models::{self, Catalog},
     press::{Fixed, Press, Serial},
+    ui::{self, button},
 };
 use globe_engine::thread::{Action, Done, Thread};
 use gpui::{prelude::*, *};
@@ -224,11 +225,12 @@ impl Chat {
                     .items_center()
                     .gap(px(6.))
                     .text_size(px(12.))
-                    .text_color(rgb(0xc6badf))
+                    .text_color(ui::MUTED)
                     .flex_shrink_0()
                     .child(div().min_w_0().flex_1().child(says))
                     .child(
                         button("fresh-session", "Start fresh")
+                            .small()
                             .acts_on(Serial(index))
                             .on_click(cx.listener(|this, &Serial(index), w, cx| {
                                 let fresh = this.thread.desk(Action::StartFresh(index));
@@ -248,7 +250,7 @@ impl Chat {
                 .items_center()
                 .gap(px(6.))
                 .text_size(px(12.))
-                .text_color(rgb(0xc6badf))
+                .text_color(ui::MUTED)
                 .flex_shrink_0()
                 .child(
                     div()
@@ -258,6 +260,7 @@ impl Chat {
                 )
                 .child(
                     button("handoff", "Insert last exchange")
+                        .small()
                         .acts_on(Serial(index))
                         .on_click(cx.listener(|this, _, w, cx| this.handoff(w, cx))),
                 ),

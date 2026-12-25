@@ -2,15 +2,17 @@
 //! on screen. The engine keeps it with the running agent. This draws it and
 //! offers to give it.
 
-use super::{Chat, requests::Verdict, view::button};
-use crate::press::{Fixed, Press};
+use super::{Chat, requests::Verdict};
+use crate::{
+    press::Fixed,
+    ui::{self, Button, button},
+};
 use globe_core::{
     readable,
     session::{Grant, RequestId},
 };
 use globe_engine::thread::{Action, Thread};
 use gpui::{prelude::*, *};
-use gpui_component::tooltip::Tooltip;
 
 /// Each grant in words, with the command, path or host it applies to.
 fn lines(grants: &[Grant]) -> impl Iterator<Item = Div> {
@@ -35,7 +37,7 @@ fn lines(grants: &[Grant]) -> impl Iterator<Item = Div> {
                 true => el.items_baseline().gap(px(8.)),
                 false => el.flex_col(),
             })
-            .child(div().text_color(rgb(0xc3c1cf)).child(words))
+            .child(div().text_color(ui::MUTED).child(words))
             .children(value)
     })
 }
@@ -68,22 +70,20 @@ impl Chat {
         request: &RequestId,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> Button {
         let provider = self.thread.read(Thread::active_provider).name();
         let key = super::answer_keys::scroll_key(request);
         let scroll = crate::readable::scroll_handle(key, window, cx);
         let unread = crate::readable::more_below(&scroll);
-        let hint = if unread {
-            "Scroll to the end to read what it covers".to_owned()
-        } else {
-            format!(
-                "{provider} forgets this when it restarts, as when you settle or archive \
-                 the thread, change its model, effort or permissions, or quit Globe"
-            )
-        };
+        let hint = format!(
+            "{provider} forgets this when it restarts, as when you settle or archive \
+             the thread, change its model, effort or permissions, or quit Globe"
+        );
         button("allow-session", "Allow for session")
-            .when(unread, |s| s.opacity(0.45))
-            .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
+            .map(|allow| match unread {
+                true => allow.off("Scroll to the end to read what it covers"),
+                false => allow.tip(hint),
+            })
             .acts_on(request.clone())
             .on_click(cx.listener(move |this, id, w, cx| {
                 if !crate::readable::more_below(&scroll) {
@@ -111,11 +111,8 @@ impl Chat {
         }
         let provider = self.thread.read(Thread::active_provider).name();
         let working = self.thread.busy();
-        let hint = if working {
-            "Stop the reply or wait for it to end".to_owned()
-        } else {
-            format!("Restarts {provider} for your next message. Anything it left running stops")
-        };
+        let hint =
+            format!("Restarts {provider} for your next message. Anything it left running stops");
         let content = div()
             .id("grants")
             .min_h_0()
@@ -152,9 +149,9 @@ impl Chat {
                         )
                         .child(
                             button("ask-again", "Ask again")
-                                .when(working, |s| s.opacity(0.45))
-                                .tooltip(move |window, cx| {
-                                    Tooltip::new(hint.clone()).build(window, cx)
+                                .map(|ask| match working {
+                                    true => ask.off("Stop the reply or wait for it to end"),
+                                    false => ask.tip(hint),
                                 })
                                 .acts_on(Fixed)
                                 .on_click(cx.listener(|this, _, w, cx| this.ask_again(w, cx))),

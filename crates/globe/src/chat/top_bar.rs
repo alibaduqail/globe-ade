@@ -1,10 +1,11 @@
 //! The one line above a thread: its name, which opens a menu with everything
 //! that is seldom needed, and the few things that are needed often.
 
-use super::{Chat, Picker, tools::Tool, view::button};
+use super::{Chat, Picker, tools::Tool};
 use crate::{
     press::{Fixed, Press},
-    shell::{SpaceTip, settle_keys, terminal_keys},
+    shell::{settle_keys, terminal_keys},
+    ui::{self, Button, button},
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -12,7 +13,6 @@ use gpui_component::{
     menu::{PopupMenu, PopupMenuItem},
 };
 
-const HEIGHT: Pixels = px(44.);
 const MARGIN: Pixels = px(8.);
 
 const MORE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M4.5 6.5L8 10l3.5-3.5" fill="none" stroke="black" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
@@ -26,7 +26,7 @@ fn mark(icon: &'static [u8], size: f32) -> Svg {
         .data(icon)
         .size(px(size))
         .flex_shrink_0()
-        .text_color(rgb(0xaaa7b7))
+        .text_color(ui::MUTED)
 }
 
 /// What the name opens. A line that would do nothing now is dimmed or left out.
@@ -173,10 +173,10 @@ impl Chat {
         let bar = div()
             .id("thread-bar")
             .debug_selector(|| "thread-bar".into())
-            .h(HEIGHT)
+            .h(ui::HEADER)
             .flex_shrink_0()
             .border_b_1()
-            .border_color(rgba(0xffffff13))
+            .border_color(ui::BORDER)
             .flex()
             .items_center()
             .gap(px(4.))
@@ -204,6 +204,7 @@ impl Chat {
                 )
                 .child(
                     button("rename-save", "Save")
+                        .main()
                         .acts_on(Fixed)
                         .on_click(cx.listener(|this, _, w, cx| this.finish_rename(true, w, cx))),
                 );
@@ -231,9 +232,10 @@ impl Chat {
         })
         .children(self.changes_button(cx))
         .when(tools && !archived, |bar| {
-            bar.child(self.tool_icon("files", "Files".into(), FILES, Tool::Files, cx))
+            bar.child(self.tool_icon("files", "Files", "Files".into(), FILES, Tool::Files, cx))
                 .child(self.tool_icon(
                     "terminal",
+                    "Terminal",
                     format!("Terminal  {}", terminal_keys(cx)),
                     TERMINAL,
                     Tool::Terminal,
@@ -280,7 +282,7 @@ impl Chat {
             .on_click(cx.listener(|this, _, w, cx| this.open_thread_menu(w, cx)))
     }
 
-    fn changes_button(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+    fn changes_button(&self, cx: &mut Context<Self>) -> Option<Button> {
         let shown = self.thread.read(|thread| {
             thread.record().worktree().is_some() && !thread.busy() && !thread.archived()
         });
@@ -295,29 +297,17 @@ impl Chat {
     fn tool_icon(
         &self,
         id: &'static str,
+        title: &'static str,
         tip: String,
         icon: &'static [u8],
         tool: Tool,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let tip = SharedString::from(tip);
-        div()
-            .id(id)
-            .debug_selector(move || id.into())
-            .role(Role::Button)
-            .aria_label(tip.clone())
-            .tooltip(move |_, cx| cx.new(|_| SpaceTip(tip.clone())).into())
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .justify_center()
-            .w(px(30.))
-            .h(px(28.))
-            .rounded(px(7.))
-            .cursor_pointer()
-            .hover(|icon| icon.bg(rgba(0xffffff14)))
-            .child(mark(icon, 16.))
+    ) -> Button {
+        button(id, title)
+            .icon(icon)
+            .tip(tip)
+            .quiet()
+            .text_color(ui::MUTED)
             .acts_on(Fixed)
             .on_click(cx.listener(move |this, _, w, cx| this.open_tool(tool, w, cx)))
     }
@@ -344,7 +334,7 @@ fn row(id: &'static str, title: &'static str, keys: &str) -> Div {
         .py(px(3.))
         .text_size(px(13.))
         .child(title)
-        .child(div().text_color(rgb(0x918d9f)).child(keys.to_owned()))
+        .child(div().text_color(ui::MUTED).child(keys.to_owned()))
 }
 
 /// Opens `menu` under the element this is added to, which must be `relative`.

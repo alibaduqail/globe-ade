@@ -46,7 +46,7 @@ impl<T: Subject> Subject for Vec<T> {}
 impl<A: Subject, B: Subject> Subject for (A, B) {}
 
 /// The place in the source keeps two buttons apart that share a name.
-fn key(subject: &impl Subject, place: &Location) -> SharedString {
+pub(crate) fn key(subject: &impl Subject, place: &Location) -> SharedString {
     let mut hasher = DefaultHasher::new();
     (place, subject).hash(&mut hasher);
     format!("{:x}", hasher.finish()).into()

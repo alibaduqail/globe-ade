@@ -16,6 +16,7 @@ use crate::{
     },
     spaces::Settings,
 };
+use async_channel::Receiver;
 use computer::{ALLOW, Computer, INTERRUPT, TEXT, replay};
 use globe_engine::{
     engine::{Auth, ThreadHandle},
@@ -30,6 +31,9 @@ use gpui::{
 use road::Road;
 use serde_json::{Value, json};
 use std::{cell::RefCell, collections::HashMap, ops::Range, rc::Rc};
+
+mod organize;
+mod review;
 
 /// Another computer of the user, and the way there.
 struct There {
@@ -106,6 +110,12 @@ impl Desk {
 
     /// Adds a computer that says what the test wants.
     fn puppet(&self, shell: &Entity<Shell>, cx: &mut VisualTestContext) -> road::End {
+        let dials = self.puppets(shell, cx);
+        road::within(dials.recv()).unwrap().unwrap()
+    }
+
+    /// The same, for a test that needs more than one connection.
+    fn puppets(&self, shell: &Entity<Shell>, cx: &mut VisualTestContext) -> Receiver<road::End> {
         let (dial, dials) = road::puppet();
         let (dial, folder) = (RefCell::new(Some(dial)), self.here.path().join("laptop"));
         shell.update(cx, |shell, _| {
@@ -115,7 +125,7 @@ impl Desk {
             }));
         });
         self.join(shell, cx, &["laptop"]);
-        road::within(dials.recv()).unwrap().unwrap()
+        dials
     }
 
     /// A window with one other computer, whose space is on screen.

@@ -8,7 +8,15 @@
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { WebSocketServer, type WebSocket } from 'ws';
-import type { Item, Settings, Space, Thread, Turn } from '../src/protocol.ts';
+import type {
+  ChangeDiff,
+  ChangedFile,
+  Item,
+  Settings,
+  Space,
+  Thread,
+  Turn,
+} from '../src/protocol.ts';
 
 const PORT = Number(process.env.PORT ?? 8787);
 const CODE = 'ABCD2345EFGH';
@@ -22,6 +30,8 @@ type State = {
   queue: { paused: boolean; prompts: { id?: string; entry: string; text: string }[] };
   /** The turn whose session the agent can't resume. */
   lost?: string;
+  /** Of a thread with a worktree. */
+  changes?: [Omit<ChangedFile, 'id'>, ChangeDiff][];
 };
 
 const spaces: Space[] = [
@@ -98,6 +108,68 @@ const permission = (): Request => ({
   description: 'Rebuild the theme tables',
 });
 
+const header = (path: string, more = '') => `diff --git a/${path} b/${path}\n${more}`;
+const LARGE = Array.from(
+  { length: 9000 },
+  (_, i) => `+    { hue: ${(i * 7) % 360}, tone: ${i % 100} },`,
+).join('\n');
+
+/** One of each kind that the app has to show. */
+const CHANGES: NonNullable<State['changes']> = [
+  [
+    { path: 'src/settings/page.tsx', area: 'working', kind: 'modified', added: 5, removed: 3 },
+    {
+      diff: `${header('src/settings/page.tsx')}@@ -12,8 +12,9 @@ export function SettingsPage() {
+   const theme = useTheme();
+-  const toggles = [dark, grain, sounds];
+-  return <List items={toggles} />;
++  const groups = [
++    { title: 'Look', items: [dark, grain] },
++    { title: 'Sound', items: [sounds] },
++  ];
++  return groups.map((group) => <Group key={group.title} title={group.title} items={group.items} footer={group.title === 'Look' ? 'These follow the space you are in.' : undefined} />);
+ }
+@@ -40,4 +41,3 @@
+ // The end.
+-// Nothing else.
+\\ No newline at end of file
+`,
+    },
+  ],
+  [
+    { path: 'src/theme/tables.ts', area: 'working', kind: 'added', added: 60000, removed: 0 },
+    { diff: `${header('src/theme/tables.ts')}@@ -0,0 +1,60000 @@\n${LARGE}\n`, cut: true },
+  ],
+  [
+    { path: 'assets/moon.png', area: 'working', kind: 'added', binary: true },
+    { diff: '', binary: true },
+  ],
+  [
+    { path: 'src/settings/group.tsx', area: 'staged', kind: 'added', added: 3, removed: 0 },
+    {
+      diff: `${header('src/settings/group.tsx')}@@ -0,0 +1,3 @@
++export function Group({ title, items }: Props) {
++  return <Section title={title}>{items.map(row)}</Section>;
++}
+`,
+    },
+  ],
+  [
+    { path: 'scripts/build.sh', area: 'staged', kind: 'modified', added: 0, removed: 0 },
+    { diff: header('scripts/build.sh', 'old mode 100644\nnew mode 100755\n') },
+  ],
+  [
+    { path: 'dist/app.min.js', area: 'committed', kind: 'modified', added: 1, removed: 1 },
+    {
+      diff: `${header('dist/app.min.js')}@@ -1 +1 @@\n-${'a(1);'.repeat(8000)}\n+${'b(2);'.repeat(8000)}\n`,
+    },
+  ],
+  [
+    { path: 'src/settings/old-toggles.tsx', area: 'committed', kind: 'deleted', added: 0, removed: 2 },
+    { diff: `${header('src/settings/old-toggles.tsx')}@@ -1,2 +0,0 @@\n-export const toggles = [];\n-\n` },
+  ],
+];
+
 let run = `run-${randomUUID().slice(0, 4)}`;
 let threads = new Map<string, State>();
 const outcomes = new Map<string, object>();
@@ -106,7 +178,7 @@ let paired = false;
 let version = { min: 1, max: 1 };
 let lose = false;
 /** The optional parts the computer has. */
-const FEATURES = ['organize'];
+const FEATURES = ['organize', 'changes'];
 let features = FEATURES;
 
 function add(id: string, spaceId: string, title: string, turns: Turn[], extra: Partial<Thread> = {}) {
@@ -151,13 +223,14 @@ function reset() {
     { id: '1-2', kind: 'thinking', text: 'Read the file first.', state: 'done' },
     tool('1-3', 'test result: ok. 12 passed', true),
   );
-  add('t-guide', 'space-2', 'Explain how the theme works', [guide], { unread: true });
+  add('t-guide', 'space-2', 'Explain how the theme works', [guide], { unread: true }).changes = [];
   add('t-fail', 'space-2', 'Update the planting calendar', [
     { id: '1', prompt: 'Move the calendar to the new format.', state: 'failed', errors: ['The disk on your computer is full.'], items: [tool('1-1', 'error: No space left on device')] },
   ], { state: 'failed' });
   const queue = add('t-queue', 'space-1', 'Tidy the settings page', [
     { ...said('1', 'Move the toggles into groups.', 'Moving them now.'), state: 'interrupted' },
-  ], { state: 'stopped' });
+  ], { state: 'stopped', branch: 'globe/tidy-the-settings-page' });
+  queue.changes = CHANGES;
   queue.queue = {
     paused: true,
     prompts: [
@@ -278,6 +351,21 @@ function handle(socket: WebSocket, message: Message) {
     reply({ kind: 'done' });
     return update(state);
   }
+  if ((op === 'list_changes' || op === 'read_change') && features.includes('changes')) {
+    const { changes } = state;
+    if (!changes) {
+      return fail(
+        'failed',
+        "This thread works in the project's own folder. Globe shows the changes of threads that have a worktree.",
+      );
+    }
+    if (op === 'list_changes') {
+      const files = changes.map(([file], i) => ({ id: `change-${i}`, ...file }));
+      return reply({ kind: 'change_list', files, total: files.length });
+    }
+    const found = changes[Number(String(message.change).slice('change-'.length))];
+    return found ? reply({ kind: 'change_diff', ...found[1] }) : fail(...GONE);
+  }
   if (op === 'send_prompt') {
     if (lose) {
       lose = false;
@@ -356,6 +444,8 @@ const commands: Record<string, () => void> = {
     state.requests = [{ ...permission(), tool: 'Write', input: { path: 'palette.rs', content: 'new' } }];
     update(state, { state: 'waiting' });
   },
+  /** The files in the list are gone, so the next one that is opened is too. */
+  gone: () => void (threads.get('t-queue')!.changes = []),
   /** The next tap on an answer arrives too late. */
   forget: () => {
     for (const state of threads.values()) state.requests = [];

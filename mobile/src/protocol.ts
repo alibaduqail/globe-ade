@@ -201,6 +201,18 @@ const hostError = object({
   update: optional(oneOf('app', 'computer')),
 });
 
+const changedFile = object({
+  id: string,
+  path: string,
+  // Words and not a fixed set, so that a new one from a newer computer can be shown.
+  area: string,
+  kind: string,
+  added: optional(count),
+  removed: optional(count),
+  binary: optional(boolean),
+});
+const changeDiff = object({ diff: string, cut: optional(boolean), binary: optional(boolean) });
+
 const plainCases = {
   done: nothing,
   paired: object({ device: string, key: string }),
@@ -212,6 +224,8 @@ const plainCases = {
 };
 const result = union('kind', {
   ...plainCases,
+  change_list: object({ files: list(changedFile), total: count }),
+  change_diff: changeDiff,
   // The first reply to a change, which is never itself an outcome.
   outcome: object({ result: optional(union('kind', plainCases)), error: optional(hostError) }),
 });
@@ -262,6 +276,8 @@ export type Status = Infer<typeof status>;
 export type OpenRequest = Infer<typeof request>;
 export type Question = Infer<typeof question>;
 export type ModelGroup = Infer<typeof modelGroup>;
+export type ChangedFile = Infer<typeof changedFile>;
+export type ChangeDiff = Infer<typeof changeDiff>;
 
 export type Answer =
   | { kind: 'allow' }
@@ -290,6 +306,8 @@ export type Op =
   | { op: 'set_settled'; thread: string; settled: boolean }
   | { op: 'set_archived'; thread: string; archived: boolean }
   | { op: 'start_fresh'; thread: string; turn: string }
+  | { op: 'list_changes'; thread: string }
+  | { op: 'read_change'; thread: string; change: string }
   | { op: 'outcome'; of: string }
   | { op: 'ping' };
 
@@ -313,7 +331,7 @@ export type Organize = WithoutThread<
 >;
 
 /** The parts that a computer may have or not, as `hello` names them. */
-export type Feature = 'organize';
+export type Feature = 'organize' | 'changes';
 
 /** The protocol versions this app speaks. */
 export const PROTOCOL = { min: 1, max: 1 };

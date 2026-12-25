@@ -11,6 +11,7 @@ import { Linking } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { AccountScreen } from './src/screens/Account.tsx';
 import { Requests } from './src/screens/Approve.tsx';
+import { ChangeScreen, ChangesScreen } from './src/screens/Changes.tsx';
 import { HomeScreen } from './src/screens/Home.tsx';
 import { JoinScreen } from './src/screens/Join.tsx';
 import { ModelScreen } from './src/screens/Model.tsx';
@@ -91,6 +92,12 @@ export default function App() {
               <>
                 <Stack.Screen name="Home" component={HomeScreen} options={{ headerShown: false }} />
                 <Stack.Screen name="Thread" component={ThreadScreen} />
+                <Stack.Screen
+                  name="Changes"
+                  component={ChangesScreen}
+                  options={{ title: 'Changes' }}
+                />
+                <Stack.Screen name="Change" component={ChangeScreen} options={{ title: '' }} />
                 <Stack.Screen
                   name="NewThread"
                   component={NewThreadScreen}

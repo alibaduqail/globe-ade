@@ -687,6 +687,16 @@ export function createClient(deps: ClientDeps) {
     received(thread: string, item: string) {
       find(thread).member?.computer.received(item);
     },
+    /** Which files the agent changed. Only for a computer whose `features` have `changes`. */
+    async listChanges(thread: string): Promise<Reply> {
+      const { member, id } = find(thread);
+      return member?.computer.request({ op: 'list_changes', thread: id }) ?? notSent;
+    },
+    /** The diff of one of them, by its id in that list. */
+    async readChange(thread: string, change: string): Promise<Reply> {
+      const { member, id } = find(thread);
+      return member?.computer.request({ op: 'read_change', thread: id, change }) ?? notSent;
+    },
     /** The models of one computer, or without a `key` of the best connected one. */
     listModels: (key?: unknown): Promise<Reply> =>
       (named(key) ?? best()).computer.request({ op: 'list_models' }),

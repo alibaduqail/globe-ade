@@ -279,6 +279,7 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
   // ----- organizing, if the computer has that part -----
 
   const organizes = offers(computer, 'organize');
+  const reads = offers(computer, 'changes');
   /** The waiting prompt that an answer is still due for. */
   const [acting, setActing] = useState<string | null>(null);
 
@@ -395,6 +396,9 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
                   ? undefined
                   : () => (what ? void organize(what) : navigation.navigate('Rename', { id })),
             })),
+            ...(reads
+              ? [{ label: 'Changes', onPress: () => navigation.navigate('Changes', { id }) }]
+              : []),
             ...(branch
               ? [
                   {
@@ -417,7 +421,7 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
         },
       ]),
     });
-  }, [navigation, title, spaceName, on, branch, word, color, asks, coming, space?.id, acts, connected, organize, id]);
+  }, [navigation, title, spaceName, on, branch, word, color, asks, coming, space?.id, acts, connected, organize, reads, id]);
 
   return (
     <KeyboardAvoidingView behavior="padding" keyboardVerticalOffset={header} style={styles.screen}>

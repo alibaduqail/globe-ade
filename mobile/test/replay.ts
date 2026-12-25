@@ -67,6 +67,10 @@ export async function replay(rig: Rig, lines: Line[]) {
         const { id: _, thread: on, ...what } = line;
         return client.organize(on, what as Organize);
       }
+      case 'list_changes':
+        return client.listChanges(thread);
+      case 'read_change':
+        return client.readChange(thread, line.change);
       case 'unpair':
         return client.unpair();
       case 'ping':

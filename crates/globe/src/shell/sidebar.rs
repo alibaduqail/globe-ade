@@ -1,6 +1,6 @@
 use super::{
-    NewThread, OpenCommands, OpenSettings, Page, Shell, Theme, ToggleSidebar, fit_sidebar,
-    pane::reusable, shortcuts,
+    NewThread, OpenCommands, OpenSettings, Page, Shell, ToggleSidebar, fit_sidebar, pane::reusable,
+    shortcuts,
 };
 use crate::{
     press::{Fixed, Press},
@@ -226,7 +226,7 @@ impl Shell {
     pub(super) fn space_column(
         &mut self,
         pane: EntityId,
-        window: &mut Window,
+        _: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(index) = self
@@ -236,7 +236,6 @@ impl Shell {
         else {
             return Empty.into_any_element();
         };
-        let height = self.sidebar_size(window).height;
         let finder = self.finder.as_ref().filter(|_| index == self.active);
         let column = div()
             .size_full()
@@ -247,7 +246,7 @@ impl Shell {
         let Some(finder) = finder else {
             return column
                 .child(new_thread_row(self.on_new_thread(index, cx), cx))
-                .child(self.thread_scroll(index, height, cx))
+                .child(self.thread_scroll(index, cx))
                 .into_any_element();
         };
         column
@@ -303,7 +302,7 @@ impl Shell {
     }
 
     /// The part of the sidebar that scrolls.
-    fn thread_scroll(&self, index: usize, height: Pixels, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn thread_scroll(&self, index: usize, cx: &mut Context<Self>) -> Stateful<Div> {
         let space = &self.spaces[index];
         div()
             .id("thread-scroll")
@@ -312,9 +311,6 @@ impl Shell {
             .overflow_y_scroll()
             .track_scroll(&space.list_scroll)
             .child(self.thread_list(index, cx))
-            .when(space.page == Page::Graph, |s| {
-                s.child(graph_key(space.project.theme, height < px(590.)))
-            })
     }
 }
 
@@ -386,57 +382,4 @@ fn label(name: &'static str) -> Div {
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(ui::SIDE_MUTED)
         .child(name)
-}
-
-fn graph_key(theme: Theme, compact: bool) -> Div {
-    let warm = rgb(theme.top.colors().1);
-    let cool = rgb(theme.bottom.colors().1);
-    let entry = |glyph: Div, title: &'static str| {
-        div()
-            .flex()
-            .items_center()
-            .gap(px(9.))
-            .text_size(px(13.))
-            .text_color(rgba(0xffffffde))
-            .child(div().w(px(15.)).flex().justify_center().child(glyph))
-            .child(title)
-    };
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(if compact { 2. } else { 9. }))
-        .mt(px(if compact { 10. } else { 24. }))
-        .child(label("Graph key"))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(if compact { 5. } else { 12. }))
-                .pl(px(11.))
-                .child(entry(
-                    div().rounded_full().size(px(9.)).bg(warm),
-                    "Multiple links",
-                ))
-                .child(entry(
-                    div().rounded_full().size(px(7.)).bg(cool),
-                    "One link",
-                ))
-                .child(entry(
-                    div().rounded_full().size(px(6.)).bg(white()),
-                    "Unlinked file",
-                ))
-                .child(entry(
-                    div()
-                        .rounded_full()
-                        .size(px(9.))
-                        .border_2()
-                        .border_color(cool),
-                    "Folder",
-                ))
-                .child(entry(div().w_full().h(px(2.)).bg(cool), "File reference"))
-                .child(entry(
-                    div().w_full().h(px(1.)).bg(rgba(0xffffff87)),
-                    "Folder membership",
-                )),
-        )
 }

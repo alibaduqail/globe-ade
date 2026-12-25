@@ -29,6 +29,8 @@ struct Atlas {
     folders: Vec<(usize, usize)>,
     points: Vec<Position>,
     degree: Vec<usize>,
+    /// What to call each file and folder on the globe.
+    labels: Vec<SharedString>,
 }
 
 fn direction(path: &Path) -> Position {
@@ -52,6 +54,41 @@ fn direction(path: &Path) -> Position {
 /// The yaw and pitch that put a place near the middle of the globe.
 fn toward([x, y, z]: Position) -> [f32; 2] {
     [(-x).atan2(z) + 0.14, y.atan2(x.hypot(z)) + 0.12]
+}
+
+/// Whether this is a folder at the root of the project.
+fn is_top(folder: &Path) -> bool {
+    folder.components().count() == 1
+}
+
+/// Names a file with its folder if the globe has another one of that name.
+fn labels(paths: &[PathBuf], files: usize) -> Vec<SharedString> {
+    let mut alike = HashMap::<_, usize>::new();
+    for path in &paths[..files] {
+        *alike.entry(path.file_name()).or_default() += 1;
+    }
+    let label = |(i, path): (usize, &PathBuf)| {
+        let name = |path: &Path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let shown = name.chars().filter(|c| !c.is_control()).take(32);
+            shown.collect::<String>()
+        };
+        let own = name(path);
+        let folder = path.parent().map(name).unwrap_or_default();
+        match alike.get(&path.file_name()) {
+            _ if i >= files => format!("{own}/"),
+            Some(2..) if !folder.is_empty() => format!("{folder}/{own}"),
+            _ => own,
+        }
+        .into()
+    };
+    paths.iter().enumerate().map(label).collect()
+}
+
+/// The size of the names on a globe, so that they can be read from the back of
+/// a room when the globe fills a wall.
+fn label_size(radius: f32) -> f32 {
+    (radius / 22.).clamp(12., 24.).round()
 }
 
 impl Atlas {
@@ -80,11 +117,23 @@ impl Atlas {
             });
             folders.push((i, j));
         }
+        // The folders at the root say what the parts of a project are, also when
+        // all files lie deeper.
+        for path in &data.files {
+            if let Some(top) = path.ancestors().skip(1).filter(|p| is_top(p)).last() {
+                parents.entry(top).or_insert_with(|| {
+                    paths.push(top.to_owned());
+                    paths.len() - 1
+                });
+            }
+        }
         for (folder, &i) in &parents {
-            if let Some(j) = folder.parent().and_then(|parent| parents.get(parent)) {
+            let mut above = folder.ancestors().skip(1);
+            if let Some(j) = above.find_map(|parent| parents.get(parent)) {
                 folders.push((i, *j));
             }
         }
+        let labels = labels(&paths, data.files.len());
         let mut points: Vec<_> = paths.iter().map(|p| direction(p)).collect();
         let mut degree = vec![0; paths.len()];
         for &(i, j) in &data.links {
@@ -135,6 +184,7 @@ impl Atlas {
             paths,
             degree,
             folders,
+            labels,
         }
     }
 
@@ -715,38 +765,59 @@ impl Graph {
             if hub || bright || fresh {
                 dots.push(dot(p, r * 1.9, tint.opacity(0.13 * strength)));
             }
-            dots.push(dot(p, r, tint.opacity(strength)));
+            dots.push(if !folder && world.degree[i] == 0 {
+                // Another shape, for those who can't tell the colours apart.
+                dot(p, r * 0.9, tint.opacity(strength)).corner_radii(px(0.))
+            } else {
+                dot(p, r, tint.opacity(strength))
+            });
             if hub {
                 dots.push(dot(p, r * 0.36, white.opacity(strength * 0.85)));
             }
             if folder {
                 dots.push(dot(p, r * 0.55, Hsla::from(rgb(0x262231))));
             }
-            if label_opacity > 0.
-                && (bright || (self.hover.is_none() && !folder && (hub || world.paths.len() < 14)))
-            {
-                labels.push((i, p));
+            // Behind the globe, a folder's name would only hide one in front.
+            let top = folder && z > 0. && is_top(&world.paths[i]);
+            let named = if folder {
+                top
+            } else {
+                hub || world.paths.len() < 14
+            };
+            if label_opacity > 0. && (bright || self.hover.is_none() && named) {
+                labels.push((i, top, p));
             }
         }
         paint_dots(window, &mut dots);
         // Reserve room for the hovered file before placing other labels.
-        labels.sort_by_key(|(i, _)| (self.hover != Some(*i), std::cmp::Reverse(world.degree[*i])));
+        labels.sort_by_key(|(i, top, _)| {
+            let links = std::cmp::Reverse(world.degree[*i]);
+            (self.hover != Some(*i), !top, links)
+        });
+        let letters = label_size(self.radius());
+        let height = px(letters * 1.75);
         let mut occupied = Vec::new();
-        for (i, p) in labels.into_iter().take(20) {
-            let Some(text) = world.name(i) else {
+        for (i, top, p) in labels.into_iter().take(24) {
+            let text = world.labels[i].clone();
+            if text.is_empty() {
                 continue;
-            };
+            }
             let mut style = window.text_style();
             style.color = white.opacity(0.92 * label_opacity);
+            if top {
+                style.font_weight = FontWeight::BOLD;
+            }
             let run = style.to_run(text.len());
-            let line = window.text_system().shape_line(text, px(12.), &[run], None);
+            let line = window
+                .text_system()
+                .shape_line(text, px(letters), &[run], None);
             let width = line.width() + px(12.);
             let x = if p.x + width + px(12.) < self.bounds.right() {
                 p.x + px(10.)
             } else {
                 p.x - width - px(10.)
             };
-            let bounds = Bounds::new(point(x, p.y - px(10.)), size(width, px(21.)));
+            let bounds = Bounds::new(point(x, p.y - height / 2.), size(width, height));
             if !self.bounds.contains(&bounds.origin)
                 || !self.bounds.contains(&bounds.bottom_right())
                 || occupied.iter().any(|other| bounds.intersects(other))
@@ -760,7 +831,7 @@ impl Graph {
             );
             let _ = line.paint(
                 bounds.origin + point(px(6.), px(0.)),
-                px(21.),
+                height,
                 TextAlign::Left,
                 None,
                 window,
@@ -872,6 +943,7 @@ impl Render for Graph {
                 .min_h_0()
                 .w_full(),
             )
+            .child(key(self.theme))
             .child(
                 div()
                     .flex_shrink_0()
@@ -883,6 +955,41 @@ impl Render for Graph {
                     .child(detail),
             )
     }
+}
+
+/// Says what the dots and lines mean, beside the globe that has them.
+fn key(theme: Theme) -> Div {
+    let warm = rgb(theme.top.colors().1);
+    let cool = rgb(theme.bottom.colors().1);
+    let entry = |mark: Div, title: &'static str| {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(7.))
+            .child(mark.flex_shrink_0())
+            .child(title)
+    };
+    let round = |size: f32| div().rounded_full().size(px(size));
+    let line = |height: f32| div().w(px(15.)).h(px(height));
+    let folder = round(9.).border_2().border_color(cool);
+    div()
+        .debug_selector(|| "graph-key".into())
+        .flex()
+        .flex_wrap()
+        .flex_shrink_0()
+        .justify_center()
+        .gap_x(px(18.))
+        .gap_y(px(4.))
+        .px(px(16.))
+        .pb(px(8.))
+        .text_size(px(12.))
+        .text_color(ui::MUTED)
+        .child(entry(round(9.).bg(warm), "Several links"))
+        .child(entry(round(7.).bg(cool), "One link"))
+        .child(entry(div().size(px(6.)).bg(white()), "No links"))
+        .child(entry(folder, "Folder"))
+        .child(entry(line(2.).bg(cool), "One file names the other"))
+        .child(entry(line(1.).bg(rgba(0xffffff87)), "In this folder"))
 }
 
 #[cfg(test)]
@@ -974,9 +1081,10 @@ pub(crate) fn perf(root: &Path, sample: Sampler) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Atlas, Graph, Snapshot, Theme, visible_edges};
+    use super::{Atlas, Graph, Snapshot, Theme, label_size, visible_edges};
     use gpui::{AppContext as _, Modifiers, MouseButton, TestAppContext, point, px};
     use std::{
+        path::Path,
         sync::Arc,
         time::{Duration, Instant},
     };
@@ -1003,6 +1111,24 @@ mod tests {
         assert_eq!(sample, visible_edges(&edges, 10, None).collect::<Vec<_>>());
         assert_eq!(visible_edges(&edges[..3], 10, None).count(), 3);
         assert_eq!(visible_edges(&[], 10, None).count(), 0);
+    }
+
+    #[test]
+    fn labels_tell_files_and_parts_of_a_project_apart() {
+        let atlas = project(&["app/src/lib.rs", "app/src/main.rs", "core/src/lib.rs"]);
+        let labels: Vec<_> = atlas.labels.iter().map(|label| label.as_ref()).collect();
+        assert_eq!(&labels[..3], ["src/lib.rs", "main.rs", "src/lib.rs"]);
+        // All files lie deeper, and the two parts are still on the globe.
+        for part in ["app", "core"] {
+            let folder = atlas.paths.iter().position(|path| path == Path::new(part));
+            let folder = folder.unwrap();
+            assert_eq!(labels[folder], format!("{part}/"));
+            assert!(atlas.folders.iter().any(|(_, above)| *above == folder));
+        }
+        assert_eq!(
+            [100., 290., 440., 900.].map(label_size),
+            [12., 13., 20., 24.]
+        );
     }
 
     #[test]

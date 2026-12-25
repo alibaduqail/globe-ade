@@ -58,6 +58,8 @@ impl Chat {
                     "The agent will work on this thread’s branch in its own folder."
                 } else if self.thread.repository() {
                     "Sending or opening a tool creates an isolated branch from HEAD. Uncommitted edits stay here."
+                } else if self.thread.read(Thread::awaits_commit) {
+                    "This project has no commits yet, so the agent works directly in this folder. After the first commit, each new thread gets its own copy."
                 } else if scratch {
                     "This chat works in a scratch folder, not in one of your projects."
                 } else {
@@ -217,6 +219,9 @@ impl Chat {
                     .text_color(rgb(0xffafa8))
                     .child(error),
             );
+        }
+        if self.thread.read(Thread::folder_gone) {
+            body = body.child(self.recreate_button(cx));
         }
         if self.thread.read(Thread::save_error) {
             body = body.child(

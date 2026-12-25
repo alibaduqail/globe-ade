@@ -1,4 +1,5 @@
-use super::{Target, create, discover, merge, text, validate};
+use super::{Stop, Target, Unusable, Worktree, discover, recreate, text};
+use crate::git::{Workspace, changes, has_commit};
 use std::{
     ffi::OsStr,
     fs,
@@ -11,6 +12,19 @@ use tempfile::{TempDir, tempdir};
 fn git(dir: &Path, args: &[&str]) -> String {
     let args: Vec<_> = args.iter().map(OsStr::new).collect();
     text(dir, &args).expect("git fixture command")
+}
+
+fn create(project: &Path, root: &Path, name: &str, base: Option<&str>) -> Result<Worktree, String> {
+    super::create(project, root, name, base, &Stop::default())
+}
+
+fn validate(target: &Target) -> Result<PathBuf, Unusable> {
+    super::validate(target).map(|place| place.cwd)
+}
+
+/// Merges what Changes shows now.
+fn merge(target: &Target) -> Result<(), String> {
+    super::merge(target, &changes(target)?, &Stop::default())
 }
 
 fn commit(root: &Path, path: &str, contents: &str) {
@@ -58,9 +72,16 @@ fn discovery_distinguishes_plain_unborn_broken_and_detached() {
     assert!(discover(dir).is_err());
     git(dir, &["init", "-b", "main"]);
     assert!(discover(dir).is_err());
+    assert!(!has_commit(dir));
 
     let other = tempdir().expect("temp");
     let original = project(&other);
+    git(&original, &["switch", "--detach"]);
+    assert!(has_commit(&original));
+    git(&original, &["switch", "main"]);
+    assert!(has_commit(&original));
+    git(&original, &["pack-refs", "--all"]);
+    assert!(has_commit(&original));
     git(&original, &["switch", "--detach"]);
     let repo = discover(&original).expect("discovery").expect("Git");
     assert_eq!(repo.branch, None);
@@ -68,7 +89,7 @@ fn discovery_distinguishes_plain_unborn_broken_and_detached() {
     let detached = start(&original, "task");
     assert_eq!(detached.tree.base, None);
     assert_eq!(detached.tree.start, repo.head);
-    assert!(merge(&detached, &git(&detached.root, &["rev-parse", "HEAD"])).is_err());
+    assert!(merge(&detached).is_err());
 }
 
 #[test]
@@ -172,11 +193,13 @@ fn exact_local_base_and_project_subfolder_survive_reopen() {
         fs::read_to_string(cwd.join("file")).expect("read"),
         "initial"
     );
-    assert!(merge(&target, &git(&target.root, &["rev-parse", "HEAD"])).is_err());
+    assert!(merge(&target).is_err());
     target.tree.subdir = "../original project/src".into();
     assert!(validate(&target).is_err());
     target.tree.subdir = "src".into();
     fs::rename(&cwd, target.root.join("moved")).expect("move");
+    // The branch may have moved the folder, which leaves the whole checkout.
+    assert_eq!(validate(&target).expect("cwd"), target.root);
     symlink(&target.project, &cwd).expect("symlink");
     assert!(validate(&target).is_err());
 }
@@ -189,21 +212,30 @@ fn missing_swapped_or_unregistered_checkout_never_falls_back() {
     let other = tempdir().expect("temp");
     let foreign = start(&project(&other), "task");
     let intended = task.root.clone();
-    for wrong in [foreign.root, original.clone(), intended.join("src")] {
+    let copy = intended.with_file_name("copy");
+    fs::create_dir(&copy).expect("a copy of the folder");
+    fs::copy(intended.join(".git"), copy.join(".git")).expect("copy the link to the repository");
+    let link = intended.with_file_name("link");
+    symlink(&intended, &link).expect("symlink");
+    for wrong in [
+        foreign.root,
+        original.clone(),
+        intended.join("src"),
+        copy,
+        link,
+    ] {
         task.root = wrong;
-        assert!(validate(&task).is_err());
+        let refused = validate(&task).expect_err("the wrong folder");
+        assert!(matches!(refused, Unusable::Other(_)), "{refused}");
     }
     task.root = intended;
-    git(&task.root, &["switch", "-c", "unrelated"]);
-    assert!(validate(&task).is_err());
-    git(&task.root, &["switch", "task"]);
     let start = task.tree.start.clone();
     task.tree.start = "--help".into();
     assert!(validate(&task).is_err());
     task.tree.start = start;
     let moved = task.root.with_file_name("moved");
     fs::rename(&task.root, &moved).expect("move");
-    assert!(validate(&task).is_err());
+    assert!(matches!(validate(&task), Err(Unusable::Gone(_))));
     task.root = moved;
     assert!(validate(&task).is_err());
 }
@@ -214,19 +246,20 @@ fn merge_fast_forwards_only_after_both_checkouts_are_clean() {
     let original = project(&temp);
     let task = start(&original, "task");
     fs::write(task.root.join("src/file"), "pending").expect("edit");
-    assert!(merge(&task, &git(&task.root, &["rev-parse", "HEAD"])).is_err());
+    assert!(merge(&task).is_err());
+    let reviewed = changes(&task).expect("review");
     commit(&task.root, "src/file", "finished");
-    assert!(merge(&task, &task.tree.start).is_err());
+    assert!(super::merge(&task, &reviewed, &Stop::default()).is_err());
     assert_eq!(git(&original, &["rev-parse", "HEAD"]), task.tree.start);
     fs::write(original.join("local"), "keep").expect("edit");
-    assert!(merge(&task, &git(&task.root, &["rev-parse", "HEAD"])).is_err());
+    assert!(merge(&task).is_err());
     assert_eq!(git(&original, &["rev-parse", "HEAD"]), task.tree.start);
     assert_eq!(
         fs::read_to_string(original.join("local")).expect("read"),
         "keep"
     );
     fs::remove_file(original.join("local")).expect("clean");
-    merge(&task, &git(&task.root, &["rev-parse", "HEAD"])).expect("merge");
+    merge(&task).expect("merge");
     assert_eq!(
         git(&original, &["rev-parse", "HEAD"]),
         git(&task.root, &["rev-parse", "HEAD"])
@@ -246,8 +279,8 @@ fn concurrent_compatible_merges_keep_both_commits() {
     commit(&one.root, "first", "one");
     commit(&two.root, "second", "two");
     thread::scope(|s| {
-        let other = s.spawn(|| merge(&one, &git(&one.root, &["rev-parse", "HEAD"])));
-        merge(&two, &git(&two.root, &["rev-parse", "HEAD"])).expect("second merge");
+        let other = s.spawn(|| merge(&one));
+        merge(&two).expect("second merge");
         other.join().expect("thread").expect("first merge");
     });
     assert_eq!(git(&original, &["show", "HEAD:first"]), "one");
@@ -265,7 +298,11 @@ fn conflict_leaves_original_head_index_and_files_unchanged() {
     commit(&task.root, "src/file", "thread");
     commit(&original, "src/file", "original");
     let head = git(&original, &["rev-parse", "HEAD"]);
-    assert!(merge(&task, &git(&task.root, &["rev-parse", "HEAD"])).is_err());
+    assert_eq!(
+        merge(&task).expect_err("conflict"),
+        "main changed the same lines in src/file. Ask the agent to merge main into this thread \
+         and resolve that, then merge again."
+    );
     assert_eq!(git(&original, &["rev-parse", "HEAD"]), head);
     assert_eq!(
         fs::read_to_string(original.join("src/file")).expect("read"),
@@ -283,11 +320,267 @@ fn divergent_merge_cannot_replace_ignored_local_files() {
     commit(&original, ".gitignore", "local");
     fs::write(original.join("local"), "private").expect("ignored file");
     commit(&task.root, "local", "versioned");
-    assert!(merge(&task, &git(&task.root, &["rev-parse", "HEAD"])).is_err());
+    assert!(merge(&task).is_err());
     assert_eq!(
         fs::read_to_string(original.join("local")).expect("read"),
         "private"
     );
     assert!(git(&original, &["status", "--porcelain"]).is_empty());
     assert!(!original.join(".git/MERGE_HEAD").exists());
+}
+
+/// The branch a thread's folder is on, as every launch sees it.
+fn branch_at_launch(target: &Target) -> Option<String> {
+    let checked = Workspace::Worktree(target.clone()).check();
+    checked.expect("usable").branch().map(str::to_owned)
+}
+
+#[test]
+fn whatever_an_agent_does_to_its_branch_the_folder_stays_usable() {
+    let temp = tempdir().expect("temp");
+    let original = project(&temp);
+    let task = start(&original, "task");
+    assert_eq!(branch_at_launch(&task).as_deref(), Some("task"));
+    git(&task.root, &["switch", "-c", "feature/x"]);
+    assert_eq!(branch_at_launch(&task).as_deref(), Some("feature/x"));
+    git(&task.root, &["branch", "-m", "renamed"]);
+    assert_eq!(branch_at_launch(&task).as_deref(), Some("renamed"));
+    // The first commit of the thread rewrites the one it started from.
+    git(&task.root, &["commit", "--amend", "-m", "amended"]);
+    assert_eq!(branch_at_launch(&task).as_deref(), Some("renamed"));
+    commit(&task.root, "src/file", "thread");
+    commit(&original, "src/file", "original");
+    let args = ["rebase", "main"].map(OsStr::new);
+    assert!(super::git(&task.root, &args).is_err());
+    assert_eq!(branch_at_launch(&task), None);
+    assert_eq!(changes(&task).expect("changes").branch, None);
+    assert!(
+        merge(&task)
+            .expect_err("rebasing")
+            .contains("isn’t on a branch")
+    );
+    git(&task.root, &["rebase", "--abort"]);
+    git(&task.root, &["switch", "--orphan", "empty"]);
+    assert_eq!(branch_at_launch(&task).as_deref(), Some("empty"));
+    assert_eq!(changes(&task).expect("changes").commits, 0);
+}
+
+#[test]
+fn a_merge_takes_the_branch_the_thread_is_on_now() {
+    let temp = tempdir().expect("temp");
+    let original = project(&temp);
+    let task = start(&original, "task");
+    git(&task.root, &["switch", "-c", "feature/x"]);
+    commit(&task.root, "first", "one");
+    let reviewed = changes(&task).expect("review");
+    assert_eq!(reviewed.branch.as_deref(), Some("feature/x"));
+    // The same commit under another name is not what the user confirmed.
+    git(&task.root, &["switch", "-c", "other"]);
+    assert!(super::merge(&task, &reviewed, &Stop::default()).is_err());
+    git(&task.root, &["switch", "feature/x"]);
+    commit(&original, "second", "two");
+    super::merge(&task, &reviewed, &Stop::default()).expect("merge");
+    assert_eq!(
+        git(&original, &["log", "-1", "--format=%s"]),
+        "Merge branch 'feature/x'"
+    );
+}
+
+#[test]
+fn a_base_that_dropped_the_start_blocks_a_merge_only_until_a_rebase() {
+    let temp = tempdir().expect("temp");
+    let original = project(&temp);
+    commit(&original, "dropped", "dropped");
+    let task = start(&original, "task");
+    commit(&task.root, "first", "one");
+    git(&original, &["reset", "--hard", "HEAD~1"]);
+    // Nobody asked this thread to bring the commit back, or shows it as its own.
+    let shown = changes(&task).expect("changes");
+    assert_eq!((shown.commits, shown.files.len()), (1, 1));
+    assert!(
+        merge(&task)
+            .expect_err("dropped")
+            .contains("rebase this thread")
+    );
+    git(&task.root, &["rebase", "--onto", "main", "HEAD~1"]);
+    merge(&task).expect("merge");
+    assert!(!original.join("dropped").exists());
+}
+
+#[test]
+fn a_hook_that_refuses_a_merge_leaves_the_project_as_it_was() {
+    let temp = tempdir().expect("temp");
+    let original = project(&temp);
+    let task = start(&original, "task");
+    commit(&task.root, "first", "one");
+    commit(&original, "second", "two");
+    let head = git(&original, &["rev-parse", "HEAD"]);
+    let hooks = temp.path().join("hooks");
+    fs::create_dir(&hooks).expect("hooks");
+    globe_testing::script(
+        &hooks.join("pre-merge-commit"),
+        "#!/bin/sh\necho 'Tests failed'\nexit 1\n",
+    );
+    git(
+        &original,
+        &["config", "core.hooksPath", hooks.to_str().expect("path")],
+    );
+    let why = merge(&task).expect_err("refused");
+    assert!(
+        why.contains("Tests failed") && why.ends_with("Nothing was merged."),
+        "{why}"
+    );
+    assert_eq!(git(&original, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&original, &["status", "--porcelain"]), "");
+    assert!(!original.join(".git/MERGE_HEAD").exists());
+}
+
+#[test]
+fn a_deleted_folder_comes_back_on_its_branch() {
+    let temp = tempdir().expect("temp");
+    let original = project(&temp);
+    let task = start(&original, "task");
+    commit(&task.root, "first", "one");
+    fs::remove_dir_all(&task.root).expect("delete");
+    let Err(Unusable::Gone(why)) = validate(&task) else {
+        panic!("not gone");
+    };
+    assert!(
+        why.contains("Its branch task is still in the project"),
+        "{why}"
+    );
+    // Somebody may have the branch open elsewhere by now.
+    git(&original, &["worktree", "prune"]);
+    git(&original, &["switch", "task"]);
+    let busy = recreate(&task, &Stop::default()).expect_err("open elsewhere");
+    assert!(
+        busy.starts_with("task is open in another folder, /"),
+        "{busy}"
+    );
+    git(&original, &["switch", "main"]);
+    recreate(&task, &Stop::default()).expect("recreate");
+    assert_eq!(
+        fs::read_to_string(task.root.join("first")).expect("read"),
+        "one"
+    );
+    // A folder that is there is never replaced.
+    fs::write(task.root.join("first"), "newer").expect("edit");
+    assert!(recreate(&task, &Stop::default()).is_err());
+    assert_eq!(
+        fs::read_to_string(task.root.join("first")).expect("read"),
+        "newer"
+    );
+
+    fs::remove_dir_all(&task.root).expect("delete");
+    git(&original, &["worktree", "prune"]);
+    git(&original, &["branch", "-D", "task"]);
+    let Err(Unusable::Gone(why)) = validate(&task) else {
+        panic!("not gone");
+    };
+    assert!(why.contains("branch task were deleted"), "{why}");
+    recreate(&task, &Stop::default()).expect("recreate");
+    assert_eq!(branch_at_launch(&task).as_deref(), Some("task"));
+    assert_eq!(git(&task.root, &["rev-parse", "HEAD"]), task.tree.start);
+}
+
+#[test]
+fn a_project_with_a_branch_called_globe_can_have_threads() {
+    let temp = tempdir().expect("temp");
+    let original = project(&temp);
+    git(&original, &["branch", "globe"]);
+    assert_eq!(start(&original, "globe/one").tree.branch, "globe-one");
+    let root = original.with_file_name("two");
+    let clash = create(&original, &root, "main/two", None).expect_err("clash");
+    assert!(clash.contains("Choose another name"), "{clash}");
+}
+
+/// A project whose checkouts stop at one file until `release` is there. Returns
+/// the file that says one got that far.
+fn slow_checkout(original: &Path) -> PathBuf {
+    let started = original.with_file_name("started");
+    let release = original.with_file_name("release");
+    fs::write(original.join(".gitattributes"), "slow filter=slow\n").expect("attributes");
+    git(original, &["add", "."]);
+    commit(original, "slow", "slow");
+    let smudge = format!(
+        "touch '{}'; while ! test -e '{}'; do sleep 0.05; done; cat",
+        started.display(),
+        release.display()
+    );
+    git(original, &["config", "filter.slow.smudge", &smudge]);
+    git(original, &["config", "filter.slow.clean", "cat"]);
+    git(original, &["config", "filter.slow.required", "true"]);
+    started
+}
+
+fn wait_for(path: &Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !path.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no {}",
+            path.display()
+        );
+        thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_stopped_checkout_leaves_nothing_behind() {
+    let temp = tempdir().expect("temp");
+    let original = project(&temp);
+    let started = slow_checkout(&original);
+    let root = original.with_file_name("threads").join("task");
+    let stop = Stop::default();
+    let made = thread::scope(|s| {
+        let making = s.spawn(|| super::create(&original, &root, "task", None, &stop));
+        wait_for(&started);
+        stop.now();
+        making.join().expect("thread")
+    });
+    assert_eq!(made, Err("Stopped.".into()));
+    assert!(!root.exists());
+    assert_eq!(
+        git(&original, &["branch", "--format=%(refname:short)"]),
+        "main"
+    );
+    fs::write(original.with_file_name("release"), "").expect("release");
+    start(&original, "task");
+}
+
+#[test]
+fn a_checkout_that_was_killed_is_cleared_for_the_next_try() {
+    use std::os::unix::process::CommandExt;
+    let temp = tempdir().expect("temp");
+    let original = project(&temp);
+    let started = slow_checkout(&original);
+    let root = original.with_file_name("task");
+    let mut killed = std::process::Command::new("/usr/bin/git")
+        .current_dir(&original)
+        .args(["worktree", "add", "-b", "globe/old", "--"])
+        .args([root.as_os_str(), OsStr::new("main")])
+        .process_group(0)
+        .spawn()
+        .expect("git");
+    wait_for(&started);
+    crate::process::stop_group(&mut killed).expect("kill");
+    fs::write(original.with_file_name("release"), "").expect("release");
+    assert!(root.read_dir().expect("half a checkout").next().is_some());
+    let tree = create(&original, &root, "globe/new", None).expect("second try");
+    assert_eq!(
+        git(&original, &["branch", "--format=%(refname:short)"]),
+        "globe/new\nmain"
+    );
+
+    // One that finished before anyone noted it goes too, until it holds work.
+    create(&original, &root, "globe/newer", None).expect("third try");
+    fs::write(root.join("src/file"), "work").expect("edit");
+    assert!(create(&original, &root, "globe/newest", None).is_err());
+    assert_eq!(
+        fs::read_to_string(root.join("src/file")).expect("read"),
+        "work"
+    );
+    git(&root, &["commit", "-am", "work"]);
+    assert!(create(&original, &root, "globe/newest", None).is_err());
+    assert_eq!(tree.base.as_deref(), Some("main"));
 }

@@ -1,6 +1,6 @@
 use super::{
-    Repository, Target, Worktree,
-    command::{error, git, run, text},
+    Changes, Repository, Stop, Target, Unusable, Worktree,
+    command::{error, git, git_long, run, text},
 };
 use std::{
     ffi::OsStr,
@@ -17,6 +17,9 @@ struct Checkout {
     git_dir: PathBuf,
     common: PathBuf,
     subdir: PathBuf,
+    /// Nothing before the first commit.
+    head: Option<String>,
+    branch: Option<String>,
 }
 
 /// The closest potential checkout, including an unreadable or broken marker.
@@ -29,13 +32,35 @@ pub fn checkout_root(dir: &Path) -> Option<&Path> {
         })
 }
 
+/// Whether this checkout is on a commit, so that a branch can start there.
+/// Reads one or two small files, because the window waits for the answer. When
+/// it can't tell it says yes, and Git has the last word.
+pub fn has_commit(checkout: &Path) -> bool {
+    let git = checkout.join(".git");
+    let Ok(head) = fs::read_to_string(git.join("HEAD")) else {
+        return true;
+    };
+    let Some(name) = head.trim_end().strip_prefix("ref: ") else {
+        return true;
+    };
+    if git.join(name).exists() || git.join("reftable").exists() {
+        return true;
+    }
+    match fs::read_to_string(git.join("packed-refs")) {
+        Ok(refs) => refs
+            .lines()
+            .any(|line| line.split_once(' ').is_some_and(|(_, other)| other == name)),
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 impl Checkout {
     fn find(dir: &Path) -> Result<Option<Self>, String> {
         let dir = canonical(dir)?;
         let Some(marker) = checkout_root(&dir) else {
             return Ok(None);
         };
-        let output = git(
+        let output = run(
             &dir,
             &[
                 "rev-parse",
@@ -43,14 +68,28 @@ impl Checkout {
                 "--show-toplevel",
                 "--absolute-git-dir",
                 "--git-common-dir",
+                "HEAD",
+                "--symbolic-full-name",
+                "HEAD",
             ]
             .map(OsStr::new),
         )?;
-        let paths = std::str::from_utf8(&output).map_err(|_| "Invalid Git checkout path.")?;
-        let paths: Vec<_> = paths.split_terminator('\n').map(Path::new).collect();
-        let &[root, git_dir, common] = paths.as_slice() else {
-            return Err("Invalid Git checkout paths.".into());
+        let said = std::str::from_utf8(&output.stdout).map_err(|_| "Invalid Git checkout path.")?;
+        let said: Vec<_> = said.split_terminator('\n').collect();
+        // Before the first commit, Git answers what it can and then fails.
+        let (root, git_dir, common, head, branch) = match (output.status.success(), &said[..]) {
+            (true, &[root, git_dir, common, head, name]) => (
+                root,
+                git_dir,
+                common,
+                Some(head.to_owned()),
+                name.strip_prefix("refs/heads/").map(str::to_owned),
+            ),
+            (false, &[root, git_dir, common, ..]) => (root, git_dir, common, None, branch(&dir)?),
+            (true, _) => return Err("Invalid Git checkout paths.".into()),
+            (false, _) => return Err(error(&output)),
         };
+        let root = Path::new(root);
         if marker != root {
             return Err("The project's Git checkout is broken.".into());
         }
@@ -62,17 +101,32 @@ impl Checkout {
                 .strip_prefix(root)
                 .expect("marker is an ancestor")
                 .into(),
+            head,
+            branch,
         }))
     }
 
     fn open(dir: &Path) -> Result<Self, String> {
         Self::find(dir)?.ok_or_else(|| "The Git checkout is missing.".into())
     }
+
+    fn head(&self) -> Result<String, String> {
+        self.head.clone().ok_or_else(|| NO_COMMIT.into())
+    }
 }
 
+const NO_COMMIT: &str = "This project has no commits yet. Make the first one, then try again.";
+
 fn canonical(dir: &Path) -> Result<PathBuf, String> {
-    dir.canonicalize()
-        .map_err(|e| format!("Cannot open {}. {e}", dir.display()))
+    dir.canonicalize().map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            format!(
+                "{} is missing. Move it back, then try again.",
+                dir.display()
+            )
+        }
+        _ => format!("Globe can’t open {}. {e}", dir.display()),
+    })
 }
 
 fn branch(dir: &Path) -> Result<Option<String>, String> {
@@ -86,14 +140,6 @@ fn branch(dir: &Path) -> Result<Option<String>, String> {
         Some(1) => Ok(None),
         _ => Err(error(&output)),
     }
-}
-
-pub(super) fn head(dir: &Path) -> Result<String, String> {
-    text(
-        dir,
-        &["rev-parse", "--verify", "HEAD^{commit}"].map(OsStr::new),
-    )
-    .map_err(|_| "Git needs a valid HEAD. Make a first commit before starting a thread.".into())
 }
 
 fn dirty(dir: &Path) -> Result<bool, String> {
@@ -115,9 +161,9 @@ pub fn discover(project: &Path) -> Result<Option<Repository>, String> {
         return Ok(None);
     };
     Ok(Some(Repository {
+        head: checkout.head()?,
         root: checkout.root,
-        head: head(project)?,
-        branch: branch(project)?,
+        branch: checkout.branch,
         branches: text(
             project,
             &[
@@ -133,23 +179,17 @@ pub fn discover(project: &Path) -> Result<Option<Repository>, String> {
     }))
 }
 
+/// Makes the folder of a thread, on a new branch.
 pub fn create(
     project: &Path,
     root: &Path,
     branch_name: &str,
     base: Option<&str>,
+    stop: &Stop,
 ) -> Result<Worktree, String> {
-    let subdir = Checkout::open(project)?.subdir;
+    let checkout = Checkout::open(project)?;
     if !root.is_absolute() || root.is_symlink() {
         return Err("Expected an absolute worktree path without a symlink.".into());
-    }
-    // worktree add -b can leave a branch behind if the directory is occupied.
-    if root.try_exists().map_err(|e| e.to_string())?
-        && !root
-            .read_dir()
-            .is_ok_and(|mut entries| entries.next().is_none())
-    {
-        return Err("The worktree folder is occupied or inaccessible.".into());
     }
     // --branch can expand @{-1} to a different name.
     if text(
@@ -161,20 +201,12 @@ pub fn create(
     }
     let (base, start) = match base {
         Some(name) => {
-            let start = text(
-                project,
-                &[
-                    "show-ref".as_ref(),
-                    "--verify".as_ref(),
-                    "--hash".as_ref(),
-                    format!("refs/heads/{name}").as_ref(),
-                ],
-            )
-            .map_err(|_| "Select an existing local base branch.".to_string())?;
+            let start = tip(project, name)?.ok_or("Select an existing local base branch.")?;
             (Some(name.to_owned()), start)
         }
-        None => (branch(project)?, head(project)?),
+        None => (checkout.branch.clone(), checkout.head()?),
     };
+    let subdir = checkout.subdir;
     if !subdir.as_os_str().is_empty() {
         let mut object = std::ffi::OsString::from(format!("{start}:"));
         object.push(&subdir);
@@ -182,44 +214,53 @@ pub fn create(
             return Err("The project folder is missing from the selected commit.".into());
         }
     }
+    // worktree add -b can leave a branch behind if the directory is occupied.
+    if root.try_exists().map_err(|e| e.to_string())?
+        && !root
+            .read_dir()
+            .is_ok_and(|mut entries| entries.next().is_none())
+        && !clear_unused(project, root, &start)?
+    {
+        return Err(format!(
+            "Something is already in {}, where this thread’s copy goes. Move it away, then try again.",
+            root.display()
+        ));
+    }
     let parent = root.parent().ok_or("Missing worktree parent folder.")?;
     fs::create_dir_all(parent).map_err(|e| format!("Cannot create {}. {e}", parent.display()))?;
-    let reference = format!("refs/heads/{branch_name}");
-    let taken = git(
+    let branch_name = beside_globe(project, branch_name)?;
+    let taken = tip(project, &branch_name)?.is_some();
+    add(
         project,
-        &["show-ref", "--verify", &reference].map(OsStr::new),
-    )
-    .is_ok();
-    git(
-        project,
-        &[
-            "worktree".as_ref(),
-            "add".as_ref(),
-            // Its progress would be taken for the reason of a failure.
-            "--quiet".as_ref(),
-            "--no-track".as_ref(),
-            "-b".as_ref(),
-            branch_name.as_ref(),
-            "--".as_ref(),
-            root.as_os_str(),
-            start.as_ref(),
-        ],
+        root,
+        &["--no-track", "-b", &branch_name],
+        &start,
+        stop,
     )
     .inspect_err(|_| {
         // Git makes the branch before the folder, and a branch left behind
         // would fail every later try. This removes it only as Git made it.
         if !taken {
-            let _ = git(
-                project,
-                &["update-ref", "-d", &reference, &start].map(OsStr::new),
-            );
+            delete_branch(project, &branch_name, &start);
+        }
+    })
+    .map_err(|why| {
+        if why.contains("cannot lock ref") && why.contains("' exists") {
+            format!("The name {branch_name} clashes with a branch you have. Choose another name.")
+        } else if why.contains("Permission denied") || why.contains("Read-only file system") {
+            format!(
+                "Globe can’t add a branch to {}. Allow changes to that folder, then try again.",
+                checkout.common.display()
+            )
+        } else {
+            why
         }
     })?;
     let target = Target {
         project: project.to_owned(),
         root: root.to_owned(),
         tree: Worktree {
-            branch: branch_name.to_owned(),
+            branch: branch_name,
             base,
             start,
             subdir,
@@ -227,6 +268,155 @@ pub fn create(
     };
     validate(&target)?;
     Ok(target.tree)
+}
+
+/// Makes the folder of a thread again after somebody deleted it, on the branch
+/// it had. What was never committed is lost, and so says [`Unusable::Gone`].
+pub fn recreate(target: &Target, stop: &Stop) -> Result<Worktree, String> {
+    let Target {
+        project,
+        root,
+        tree,
+    } = target;
+    if root.symlink_metadata().is_ok() {
+        return Err("This thread’s folder is back. Send your message again.".into());
+    }
+    let commit = commit_id(&tree.start)?;
+    let parent = root.parent().ok_or("Missing worktree parent folder.")?;
+    fs::create_dir_all(parent).map_err(|e| format!("Cannot create {}. {e}", parent.display()))?;
+    // Git still lists the deleted folder, and refuses to add it twice.
+    unregister(project, root);
+    let made = if tip(project, &tree.branch)?.is_some() {
+        add(project, root, &[], &tree.branch, stop)
+    } else {
+        add(
+            project,
+            root,
+            &["--no-track", "-b", &tree.branch],
+            commit,
+            stop,
+        )
+    };
+    made.map_err(|why| {
+        let elsewhere = ["already used by worktree at ", "already checked out at "]
+            .iter()
+            .find_map(|said| why.split_once(said));
+        match elsewhere {
+            Some((_, path)) => format!(
+                "{} is open in another folder, {}. Switch that folder to a different branch, then try again.",
+                tree.branch,
+                path.trim_matches('\'')
+            ),
+            None => why,
+        }
+    })?;
+    validate(target)?;
+    Ok(tree.clone())
+}
+
+/// `git worktree add`, which leaves nothing behind when it fails. The caller has
+/// checked that nothing is at `root`.
+fn add(
+    project: &Path,
+    root: &Path,
+    options: &[&str],
+    from: &str,
+    stop: &Stop,
+) -> Result<(), String> {
+    // Its progress would be taken for the reason of a failure.
+    let mut args = ["worktree", "add", "--quiet"].map(OsStr::new).to_vec();
+    args.extend(options.iter().map(OsStr::new));
+    args.extend(["--".as_ref(), root.as_os_str(), from.as_ref()]);
+    git_long(project, &args, stop).map(drop).inspect_err(|_| {
+        // Git cleans up by itself, unless it was killed.
+        unregister(project, root)
+    })
+}
+
+/// Makes Git forget a worktree and deletes what is left of its folder. Only for
+/// a folder that holds nothing anybody made.
+fn unregister(project: &Path, root: &Path) {
+    // Twice, because Git locks a worktree while it fills it.
+    let args = ["worktree", "remove", "--force", "--force", "--"].map(OsStr::new);
+    let _ = git(project, &[&args[..], &[root.as_os_str()]].concat());
+}
+
+/// Clears a folder that [`add`] began or finished while Globe quit or crashed,
+/// before any thread knew of it. Returns false for anything else.
+fn clear_unused(project: &Path, root: &Path, start: &str) -> Result<bool, String> {
+    let root = canonical(root)?;
+    let list = text(
+        project,
+        &["worktree", "list", "--porcelain"].map(OsStr::new),
+    )?;
+    let Some(entry) = list.split("\n\n").find(|entry| {
+        let path = entry
+            .lines()
+            .find_map(|line| line.strip_prefix("worktree "));
+        path.is_some_and(|path| canonical(Path::new(path)).is_ok_and(|path| path == root))
+    }) else {
+        return Ok(false);
+    };
+    let field = |name| entry.lines().find_map(|line| line.strip_prefix(name));
+    let unfinished = field("locked ") == Some("initializing");
+    let head = field("HEAD ").unwrap_or_default();
+    let nothing_new = ancestor(project, head, start).unwrap_or(false);
+    if !nothing_new || !(unfinished || !dirty(&root)?) {
+        return Ok(false);
+    }
+    unregister(project, &root);
+    if let Some(name) = field("branch refs/heads/") {
+        delete_branch(project, name, head);
+    }
+    Ok(!root.exists())
+}
+
+/// Deletes a branch if it is still at this commit.
+fn delete_branch(project: &Path, name: &str, commit: &str) {
+    let reference = format!("refs/heads/{name}");
+    let _ = git(
+        project,
+        &["update-ref", "-d", &reference, commit].map(OsStr::new),
+    );
+}
+
+/// Git can't have both `globe` and `globe/task`, so a project with a branch
+/// called `globe` gets `globe-task`.
+fn beside_globe(project: &Path, name: &str) -> Result<String, String> {
+    let Some(rest) = name.strip_prefix("globe/") else {
+        return Ok(name.to_owned());
+    };
+    // On a disk that ignores case, `Globe` is in the way too.
+    let found = text(
+        project,
+        &[
+            "for-each-ref",
+            "--ignore-case",
+            "--format=%(refname:lstrip=2)",
+            "refs/heads/globe",
+        ]
+        .map(OsStr::new),
+    )?;
+    let clash = found.lines().any(|name| name.eq_ignore_ascii_case("globe"));
+    Ok(if clash {
+        format!("globe-{rest}")
+    } else {
+        name.to_owned()
+    })
+}
+
+/// The commit a local branch is at, if there is such a branch.
+fn tip(dir: &Path, name: &str) -> Result<Option<String>, String> {
+    let reference = format!("refs/heads/{name}");
+    let output = run(
+        dir,
+        &["show-ref", "--verify", "--hash", "--", &reference].map(OsStr::new),
+    )?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let hash = String::from_utf8(output.stdout).map_err(|_| "Invalid Git commit.")?;
+    Ok(Some(hash.trim_end().to_owned()))
 }
 
 pub(super) fn ancestor(dir: &Path, earlier: &str, later: &str) -> Result<bool, String> {
@@ -244,7 +434,8 @@ pub(super) fn ancestor(dir: &Path, earlier: &str, later: &str) -> Result<bool, S
 /// Recognize an existing linked checkout without creating or switching branches.
 pub fn linked_target(project: &Path, cwd: &Path, expected: Option<&str>) -> Result<Target, String> {
     let checkout = Checkout::open(cwd)?;
-    let branch = branch(&checkout.root)?.ok_or("Detached worktree")?;
+    let start = checkout.head()?;
+    let branch = checkout.branch.ok_or("Detached worktree")?;
     if expected.is_some_and(|name| name != branch) {
         return Err("Imported branch has changed.".into());
     }
@@ -254,58 +445,163 @@ pub fn linked_target(project: &Path, cwd: &Path, expected: Option<&str>) -> Resu
         tree: Worktree {
             branch,
             base: None,
-            start: head(cwd)?,
+            start,
             subdir: Checkout::open(project)?.subdir,
         },
     };
-    let verified = validate(&target)?;
+    let project = Checkout::open(project)?;
+    if project.branch.as_ref() == Some(&target.tree.branch) {
+        return Err("The project has this branch open itself.".into());
+    }
+    let verified = validate(&target)?.cwd;
     if verified != cwd && target.root != cwd {
         return Err("Imported folder does not match the project.".into());
     }
     Ok(target)
 }
 
-pub(super) fn validate(target: &Target) -> Result<PathBuf, String> {
-    let project = Checkout::open(&target.project)?;
-    let root = canonical(&target.root)?;
-    let worktree = Checkout::open(&root)?;
-    let tree = &target.tree;
-    if !target.root.is_absolute()
-        || target.root.is_symlink()
-        || worktree.root != root
-        || root == project.root
-        || worktree.common != project.common
-        || worktree.git_dir == project.git_dir
-        || worktree.git_dir.parent() != Some(project.common.join("worktrees").as_path())
-        || root.join(".git").is_symlink()
-    {
-        return Err("This is not a linked worktree of the project.".into());
-    }
-    let back_link = fs::read_to_string(worktree.git_dir.join("gitdir"))
-        .map_err(|_| "The worktree registration is missing.")?;
-    if canonical(&worktree.git_dir.join(back_link.trim_end_matches('\n')))? != root.join(".git") {
-        return Err("Git registered this worktree in another folder.".into());
-    }
-    if branch(&root)?.as_deref() != Some(&tree.branch)
-        || branch(&project.root)?.as_deref() == Some(&tree.branch)
-        || tree.base.as_ref() == Some(&tree.branch)
-    {
-        return Err("Switch the worktree back to its thread branch.".into());
-    }
-    if !matches!(tree.start.len(), 40 | 64)
-        || !tree.start.bytes().all(|b| b.is_ascii_hexdigit())
-        || !ancestor(&root, &tree.start, "HEAD")?
-    {
-        return Err("The thread branch no longer contains its starting commit.".into());
-    }
-    let cwd = root.join(&project.subdir);
-    if project.subdir != tree.subdir || !cwd.is_dir() || canonical(&cwd)? != cwd {
-        return Err("The thread's project folder is missing or has moved.".into());
-    }
-    Ok(cwd)
+/// A thread's folder that passed [`validate`].
+pub(super) struct Place {
+    pub root: PathBuf,
+    /// Where the thread works: the project's own folder within `root`.
+    pub cwd: PathBuf,
+    /// Nothing in the middle of a rebase.
+    pub branch: Option<String>,
+    head: Option<String>,
 }
 
-fn preflight(root: &Path, current: &str, incoming: &str) -> Result<(), String> {
+impl Place {
+    pub fn head(&self) -> Result<String, String> {
+        self.head
+            .clone()
+            .ok_or_else(|| "This branch has no commits yet. Make one, then try again.".into())
+    }
+
+    pub fn on_branch(&self) -> Result<&str, String> {
+        self.branch.as_deref().ok_or_else(|| {
+            "This thread isn’t on a branch right now. Ask the agent to finish its rebase or to switch to a branch.".into()
+        })
+    }
+}
+
+/// The commit a thread started at comes from a file, and goes into Git commands.
+fn commit_id(start: &str) -> Result<&str, String> {
+    if matches!(start.len(), 40 | 64) && start.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(start)
+    } else {
+        Err("This thread’s starting commit is damaged. Start a new thread to go on.".into())
+    }
+}
+
+/// Finds the folder of a thread and proves that it is the right one.
+///
+/// A thread owns a folder, not a branch. The agent may switch, rename, amend or
+/// rebase in it, and the user may too, so none of that is an error. What it is
+/// on now is in the [`Place`], and whoever publishes it compares that with what
+/// the user reviewed.
+pub(super) fn validate(target: &Target) -> Result<Place, Unusable> {
+    let tree = &target.tree;
+    commit_id(&tree.start)?;
+    let (project_root, common, subdir) = repository_of(&target.project)?;
+    if let Err(e) = target.root.symlink_metadata()
+        && e.kind() == std::io::ErrorKind::NotFound
+    {
+        return Err(Unusable::Gone(gone(target)?));
+    }
+    let foreign = || {
+        Unusable::Other(format!(
+            "{} is no longer this thread’s copy of the project. Move it away, and Globe can make the copy again.",
+            target.root.display()
+        ))
+    };
+    let root = canonical(&target.root)?;
+    let place = Checkout::open(&root).map_err(|why| {
+        if why.contains("not a git repository") {
+            foreign()
+        } else {
+            why.into()
+        }
+    })?;
+    // A link could be pointed at any folder at any time.
+    if !target.root.is_absolute() || target.root.is_symlink() || root.join(".git").is_symlink() {
+        return Err(foreign());
+    }
+    // The folder is a checkout itself. A plain folder inside some other checkout
+    // would let the agent work there.
+    if place.root != root {
+        return Err(foreign());
+    }
+    // It belongs to this project's repository and to no other.
+    if canonical(&place.common)? != common {
+        return Err(foreign());
+    }
+    // It is a linked worktree, never the folder the user works in.
+    if root == project_root
+        || canonical(&place.git_dir)?.parent() != Some(common.join("worktrees").as_path())
+    {
+        return Err(foreign());
+    }
+    // Git knows it at this place. A copy of a worktree's folder would share the
+    // index and the branch with the original.
+    let back_link = fs::read_to_string(place.git_dir.join("gitdir")).map_err(|_| foreign())?;
+    let back_link = place.git_dir.join(back_link.trim_end_matches('\n'));
+    if canonical(&back_link).ok() != Some(root.join(".git")) {
+        return Err(foreign());
+    }
+    // The record is about this folder of the project.
+    if subdir != tree.subdir {
+        return Err(foreign());
+    }
+    // The part the thread works in may not lead out of the checkout. A branch
+    // without that folder is no reason to stop, and leaves the whole checkout.
+    let mut cwd = root.join(&subdir);
+    match cwd.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => cwd = root.clone(),
+        _ if cwd.is_dir() && canonical(&cwd)? == cwd => {}
+        _ => {
+            return Err(Unusable::Other(format!(
+                "{} is a link or a file on this branch, and the thread works in that folder. Restore the folder, then try again.",
+                subdir.display()
+            )));
+        }
+    }
+    Ok(Place {
+        root,
+        cwd,
+        branch: place.branch,
+        head: place.head,
+    })
+}
+
+/// The root of a project's checkout, the repository it belongs to, and where
+/// the project is in it. The usual project has its repository in `.git`, which
+/// needs no Git process to find.
+fn repository_of(project: &Path) -> Result<(PathBuf, PathBuf, PathBuf), String> {
+    let dir = canonical(project)?;
+    let marker = checkout_root(&dir).ok_or("The project is no longer in a Git repository.")?;
+    let git = marker.join(".git");
+    if git.is_dir() {
+        let subdir = dir.strip_prefix(marker).expect("marker is an ancestor");
+        return Ok((marker.into(), canonical(&git)?, subdir.into()));
+    }
+    let checkout = Checkout::open(&dir)?;
+    Ok((checkout.root, canonical(&checkout.common)?, checkout.subdir))
+}
+
+fn gone(target: &Target) -> Result<String, String> {
+    let branch = &target.tree.branch;
+    Ok(if tip(&target.project, branch)?.is_some() {
+        format!(
+            "This thread’s folder was deleted or moved. Its branch {branch} is still in the project, without edits that were never committed."
+        )
+    } else {
+        format!(
+            "This thread’s folder and its branch {branch} were deleted. Globe can make both again, from the commit the thread started at."
+        )
+    })
+}
+
+fn preflight(root: &Path, base: &str, current: &str, incoming: &str) -> Result<(), String> {
     if ancestor(root, current, incoming)? {
         return Ok(());
     }
@@ -314,14 +610,23 @@ fn preflight(root: &Path, current: &str, incoming: &str) -> Result<(), String> {
         &[
             "merge-tree",
             "--write-tree",
+            "--name-only",
             "--no-messages",
+            "-z",
             current,
             incoming,
         ]
         .map(OsStr::new),
     )?;
+    // The merged tree, then the files in conflict.
+    let mut fields = result.stdout.split(|b| *b == 0).filter(|s| !s.is_empty());
+    let merged = fields.next().unwrap_or_default();
     if result.status.code() == Some(1) {
-        return Err("Merge conflicts detected. Resolve them in the thread before merging.".into());
+        let files: Vec<_> = fields.map(|f| Path::new(OsStr::from_bytes(f))).collect();
+        return Err(format!(
+            "{base} changed the same lines in {}. Ask the agent to merge {base} into this thread and resolve that, then merge again.",
+            name_files(&files)
+        ));
     }
     if !result.status.success() {
         return Err(error(&result));
@@ -329,9 +634,7 @@ fn preflight(root: &Path, current: &str, incoming: &str) -> Result<(), String> {
 
     // Unlike a fast-forward, Git's ort merge can overwrite ignored files even
     // with --no-overwrite-ignore. Inspect additions in the proposed tree.
-    let merged = std::str::from_utf8(&result.stdout)
-        .map_err(|_| "Invalid merge tree.")?
-        .trim();
+    let merged = std::str::from_utf8(merged).map_err(|_| "Invalid merge tree.")?;
     let added = git(
         root,
         &[
@@ -368,49 +671,74 @@ fn preflight(root: &Path, current: &str, incoming: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn clean_head(dir: &Path, expected: &str) -> Result<String, String> {
-    if branch(dir)?.as_deref() != Some(expected) {
-        return Err(format!(
-            "Check out {expected} in {} before merging.",
-            dir.display()
-        ));
+/// The first few files, for a sentence.
+pub(super) fn name_files(files: &[&Path]) -> String {
+    let shown = files.iter().take(3).map(|path| path.display().to_string());
+    let mut names: Vec<_> = shown.collect();
+    if files.len() > names.len() {
+        names.push(format!("{} more", files.len() - names.len()));
     }
-    if dirty(dir)? {
-        return Err(format!(
-            "Commit or stash changes on {expected} before merging."
-        ));
+    match names.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => names.concat(),
     }
-    head(dir)
 }
 
-pub fn merge(target: &Target, reviewed: &str) -> Result<(), String> {
-    let base = target
-        .tree
-        .base
-        .as_deref()
-        .ok_or("This thread started from a detached HEAD.")?;
+/// Merges the thread's branch into its base, in the project's own folder. That
+/// folder has no uncommitted work when this starts, and is as it was if this fails.
+pub fn merge(target: &Target, reviewed: &Changes, stop: &Stop) -> Result<(), String> {
+    let base = target.tree.base.as_deref().ok_or(
+        "This thread started from a commit without a branch, so there is no branch to merge into.",
+    )?;
     let original = Checkout::open(&target.project)?;
     // Serialize only merges into this checkout. Closing the directory releases the lock.
     let lock = fs::File::open(&original.git_dir).map_err(|e| e.to_string())?;
     lock.lock()
         .map_err(|e| format!("Cannot lock the project for merge. {e}"))?;
-    validate(target)?;
     let root = &original.root;
-    let current = clean_head(root, base)?;
-    let incoming = clean_head(&target.root, &target.tree.branch)?;
-    if incoming != reviewed {
-        return Err("Thread commits changed. Review the updated diff before merging.".into());
+    let ready = || -> Result<(String, String, String), String> {
+        let place = validate(target)?;
+        let branch = place.on_branch()?.to_owned();
+        if branch == base {
+            return Err(format!(
+                "This thread is on {base} itself, so there is nothing to merge."
+            ));
+        }
+        let incoming = place.head()?;
+        if incoming != reviewed.head || Some(&branch) != reviewed.branch.as_ref() {
+            return Err("Thread commits changed. Review the updated diff before merging.".into());
+        }
+        if dirty(&place.root)? {
+            return Err("This thread has changes that aren’t committed. Commit or discard them, then merge.".into());
+        }
+        let checkout = Checkout::open(root)?;
+        if checkout.branch.as_deref() != Some(base) {
+            return Err(format!(
+                "Check out {base} in {} before merging.",
+                root.display()
+            ));
+        }
+        if dirty(root)? {
+            return Err(format!(
+                "{} has changes that aren’t committed. Commit them or move them away, then merge.",
+                root.display()
+            ));
+        }
+        Ok((branch, incoming, checkout.head()?))
+    };
+    let (branch, incoming, current) = ready()?;
+    // The base dropped a commit that this branch would bring back.
+    let start = &target.tree.start;
+    if ancestor(root, start, &incoming).unwrap_or(false) && !ancestor(root, start, &current)? {
+        return Err(format!(
+            "{base} no longer has the commit this thread started at, and merging would bring it back. Ask the agent to rebase this thread onto {base}."
+        ));
     }
-    if !ancestor(root, &target.tree.start, &current)? {
-        return Err("The base branch no longer contains the starting commit.".into());
-    }
-    preflight(root, &current, &incoming)?;
-    if clean_head(&target.root, &target.tree.branch)? != incoming
-        || clean_head(root, base)? != current
-    {
+    preflight(root, base, &current, &incoming)?;
+    if ready()? != (branch.clone(), incoming.clone(), current.clone()) {
         return Err("A branch changed during the merge check. Try again.".into());
     }
-    git(
+    let merged = git_long(
         root,
         &[
             "merge".as_ref(),
@@ -421,12 +749,26 @@ pub fn merge(target: &Target, reviewed: &str) -> Result<(), String> {
             "--no-autostash".as_ref(),
             "--no-overwrite-ignore".as_ref(),
             "-m".as_ref(),
-            format!("Merge branch '{}'", target.tree.branch).as_ref(),
+            format!("Merge branch '{branch}'").as_ref(),
             incoming.as_ref(),
         ],
-    )
-    .map_err(|e| {
-        format!("{e}\nCheck git status in the original project. Finish or abort any pending merge.")
-    })?;
-    Ok(())
+        stop,
+    );
+    let Err(why) = merged else {
+        return Ok(());
+    };
+    if ancestor(root, &incoming, "HEAD")? {
+        // Only a hook that runs after the merge failed or was stopped.
+        return Ok(());
+    }
+    // A hook refused, or the merge was stopped. Nothing here was uncommitted.
+    let _ = git(root, &["merge", "--abort"].map(OsStr::new));
+    Err(if dirty(root)? {
+        format!(
+            "{why}\nNothing was merged, but {} has changes now. Look at them before you go on.",
+            root.display()
+        )
+    } else {
+        format!("{why}\nNothing was merged.")
+    })
 }

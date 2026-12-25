@@ -7,14 +7,14 @@
 
 use crate::history::Delivery;
 use crate::{
-    archive::{Archive, Created},
+    archive::Archive,
     history::{Delivered, Record, Source},
     models::{Catalog, Model},
     store::{Row, Unopened},
 };
 use checkout::Purpose;
 use globe_core::{
-    git::{Checked, Workspace},
+    git::{Checked, Workspace, Worktree},
     runtime::{Runtime, Settings, Update},
     session::{BlockId, Command, Decision, Event, Grant, Outcome, Session, Status, TurnState},
 };
@@ -178,8 +178,12 @@ pub enum Effect {
     Opened,
     /// Run [`Workspace::check`] off the owner's thread, then call [`Thread::checked`].
     Check(Workspace),
-    /// Wait for the new worktree, then call [`Thread::created`].
-    Create(async_channel::Receiver<Result<Created, String>>),
+    /// Run this off the owner's thread, however long it takes, then call
+    /// [`Thread::created`].
+    Create(Box<dyn FnOnce() -> Result<Worktree, String> + Send>),
+    /// Run [`Workspace::check`] off the owner's thread. If the folder is fine,
+    /// call [`Thread::looked`].
+    Look(Workspace),
     /// Wait for the save, then call [`Thread::saved`].
     Save(async_channel::Receiver<Result<(), String>>),
     /// Wait for the save, then call [`Thread::recorded`].
@@ -235,6 +239,10 @@ pub struct Thread {
     /// A turn ended since [`Thread::mark_read`].
     unread: bool,
     error: Option<String>,
+    /// The error that says the worktree is gone. See [`Thread::folder_gone`].
+    gone: Option<String>,
+    /// The project is a repository without a commit.
+    no_commit: bool,
     save_error: bool,
     dirty: bool,
     /// The events since the last save.
@@ -269,6 +277,8 @@ impl Thread {
             held: false,
             unread: false,
             error: None,
+            gone: None,
+            no_commit: false,
             save_error: false,
             dirty: false,
             unsaved: Vec::new(),
@@ -738,8 +748,10 @@ impl Thread {
 
     /// The result of an [`Effect::Record`].
     pub fn recorded(&mut self, catalog: &Catalog, result: Result<(), String>) {
-        let Some(Preparation::Recording(purpose)) = self.preparing.take() else {
-            return;
+        let purpose = match self.preparing.take() {
+            Some(Preparation::Recording(purpose)) => purpose,
+            Some(Preparation::Saving(purpose)) => return self.moved(purpose, result),
+            _ => return,
         };
         self.saved(result.is_ok());
         if let Err(error) = result {
@@ -914,6 +926,10 @@ impl Thread {
             // A queue that can't go on pauses, which is all there is to say.
             let _ = self.advance(catalog);
         }
+        if active && !self.agent_active() && self.preparing.is_none() {
+            // The agent may have changed the branch.
+            self.look();
+        }
         if active && !self.agent_active() {
             self.unread = true;
         }
@@ -927,7 +943,7 @@ impl Thread {
     /// Stops the agent and keeps everything it said. Nothing is left to carry out.
     pub fn shutdown(&mut self) {
         if let Some(mut preparing) = self.preparing.take()
-            && let Some(submission) = preparing.cancel_prompt()
+            && let Some(submission) = preparing.cancel()
         {
             self.refuse(submission, Refusal::Failed("Not sent.".into()));
         }

@@ -196,12 +196,13 @@ impl Thread {
     }
 
     /// Stops the running reply and holds the queue. A prompt that still waits for
-    /// its folder is dropped, and its text stays where it was.
+    /// its folder is dropped, and its text stays where it was. So does a checkout
+    /// that isn't finished.
     pub fn stop(&mut self) -> Result<(), Refusal> {
         self.record.queue.paused = true;
         let mut cancelled = false;
         if let Some(pending) = &mut self.preparing {
-            if let Some(submission) = pending.cancel_prompt() {
+            if let Some(submission) = pending.cancel() {
                 self.refuse(submission, Refusal::Failed("Not sent.".into()));
             }
             self.pause_queue();

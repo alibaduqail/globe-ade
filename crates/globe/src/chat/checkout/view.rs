@@ -93,6 +93,18 @@ impl Chat {
         }))
     }
 
+    /// The way on from a worktree that somebody deleted.
+    pub(in crate::chat) fn recreate_button(&self, cx: &mut Context<Self>) -> Div {
+        div().flex().child(
+            button("git-recreate", "Create it again")
+                .acts_on(Fixed)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let _ = this.thread.desk(Action::RecreateFolder);
+                    cx.notify();
+                })),
+        )
+    }
+
     pub(in crate::chat) fn setup_view(&self, form: &Setup, cx: &mut Context<Self>) -> Div {
         let creating = self.thread.preparing().is_some();
         let repo = &form.repo;
@@ -181,6 +193,13 @@ impl Chat {
                     .items_center()
                     .justify_end()
                     .gap(px(8.))
+                    .when(creating, |row| {
+                        row.child(
+                            button("git-stop-setup", "Stop")
+                                .acts_on(Fixed)
+                                .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
+                        )
+                    })
                     .when(!creating, |row| {
                         row.child(
                             button("git-cancel-setup", "Cancel")

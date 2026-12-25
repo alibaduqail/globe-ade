@@ -229,9 +229,7 @@ fn invalid_branch_keeps_setup_open_and_the_original_draft_intact(cx: &mut TestAp
 }
 
 #[gpui::test]
-fn cancelling_a_queued_prompt_keeps_the_checkout_and_never_starts_the_agent(
-    cx: &mut TestAppContext,
-) {
+fn cancelling_a_prompt_during_its_checkout_never_starts_the_agent(cx: &mut TestAppContext) {
     cx.update(crate::initialize);
     cx.executor().allow_parking();
     let temp = tempfile::tempdir().unwrap();
@@ -253,17 +251,13 @@ fn cancelling_a_queued_prompt_keeps_the_checkout_and_never_starts_the_agent(
     assert!(w.debug_bounds("preparing").is_none());
     chat.read_with(w, |chat, cx| {
         assert!(chat.thread.agent().is_none());
-        assert!(branch(chat).is_some());
+        assert_eq!(chat.thread.error(), None);
         assert_eq!(chat.draft_field().unwrap().read(cx).value(), "do not send");
-        assert_eq!(
-            fs::read_to_string(chat.working_directory().join("module")).unwrap(),
-            "base"
-        );
     });
     pick(w, "archive");
     worker.finish();
     let record = History::new(storage).load(&root).unwrap().remove(0);
-    assert!(record.archived && record.worktree().is_some());
+    assert!(record.archived);
     assert!(record.session.turns().is_empty());
 }
 
@@ -453,7 +447,7 @@ fn run_and_exit(w: &mut gpui::VisualTestContext, command: &str) {
 }
 
 #[gpui::test]
-fn terminal_restart_rejects_a_switched_worktree(cx: &mut TestAppContext) {
+fn a_terminal_restarts_on_the_branch_the_worktree_is_on(cx: &mut TestAppContext) {
     cx.update(crate::initialize);
     cx.executor().allow_parking();
     let temp = tempfile::tempdir().unwrap();
@@ -473,26 +467,54 @@ fn terminal_restart_rejects_a_switched_worktree(cx: &mut TestAppContext) {
     git(&cwd, &["switch", "alternative"]);
     click(w, "terminal-restart");
     wait(&chat, w, |chat| !chat.thread.busy());
-    if w.debug_bounds("terminal-pane").is_some() && w.debug_bounds("terminal-exited").is_none() {
-        run_and_exit(w, "git branch --show-current > restarted");
-        panic!(
-            "Restart ran a shell on branch {}",
-            fs::read_to_string(cwd.join("restarted")).unwrap().trim()
-        );
-    }
-    assert!(chat.read_with(w, |chat, _| chat.thread.error().is_some()));
+    assert_eq!(chat.read_with(w, |chat, _| chat.thread.error()), None);
+    run_and_exit(w, "git branch --show-current > restarted");
+    assert_eq!(
+        fs::read_to_string(cwd.join("restarted")).unwrap().trim(),
+        "alternative"
+    );
+    // And the line under the composer says so.
+    chat.read_with(w, |chat, _| {
+        let tree = chat.thread.record().worktree().cloned().unwrap();
+        assert_eq!(tree.branch, "alternative");
+    });
 
-    git(&cwd, &["switch", &branch]);
-    click(w, "terminal");
-    wait(&chat, w, |chat| !chat.thread.busy());
-    run_and_exit(w, "true");
+    // Another repository in its place is refused.
+    let mine = temp.path().join("mine");
+    fs::rename(&cwd, &mine).unwrap();
+    git(temp.path(), &["init", cwd.to_str().unwrap()]);
     click(w, "terminal-restart");
     wait(&chat, w, |chat| !chat.thread.busy());
-    run_and_exit(w, "git branch --show-current > restored");
-    assert_eq!(
-        fs::read_to_string(cwd.join("restored")).unwrap().trim(),
-        branch
-    );
+    assert!(w.debug_bounds("terminal-pane").is_none());
+    let error = chat.read_with(w, |chat, _| chat.thread.error()).unwrap();
+    assert!(error.contains("no longer this thread’s copy"), "{error}");
+}
+
+#[gpui::test]
+fn a_deleted_worktree_can_be_made_again(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let temp = tempfile::tempdir().unwrap();
+    let root = project(temp.path());
+    let worker = Worker::start(temp.path().join("support"));
+    let (chat, w) = open(cx, Record::new(root), &worker);
+    click(w, "terminal");
+    wait(&chat, w, |chat| !chat.thread.busy());
+    click(w, "terminal-end");
+    let cwd = chat.read_with(w, |chat, _| chat.working_directory());
+    fs::remove_dir_all(&cwd).unwrap();
+    assert!(w.debug_bounds("git-recreate").is_none());
+    w.simulate_input("keep this draft");
+    click(w, "terminal");
+    wait(&chat, w, |chat| !chat.thread.busy());
+    click(w, "git-recreate");
+    wait(&chat, w, |chat| !chat.thread.busy());
+    assert!(w.debug_bounds("git-recreate").is_none());
+    assert!(w.debug_bounds("thread-error").is_none());
+    assert_eq!(fs::read_to_string(cwd.join("module")).unwrap(), "base");
+    chat.read_with(w, |chat, cx| {
+        assert_eq!(chat.draft_value(cx), "keep this draft")
+    });
 }
 
 #[gpui::test]

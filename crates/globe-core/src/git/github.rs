@@ -3,7 +3,6 @@ use super::{
     Target,
     command::{bounded, text},
     validate,
-    worktree::head,
 };
 use crate::login_shell;
 use serde_json::Value;
@@ -95,7 +94,7 @@ fn repository(url: &str) -> Result<String, String> {
 }
 
 fn local(target: &Target) -> Result<Snapshot, String> {
-    validate(target)?;
+    let place = validate(target)?;
     let url = text(
         &target.root,
         &["remote", "get-url", "--all", "origin"].map(OsStr::new),
@@ -103,8 +102,8 @@ fn local(target: &Target) -> Result<Snapshot, String> {
     .map_err(|_| ORIGIN)?;
     Ok(Snapshot {
         repo: repository(&url)?,
-        head: head(&target.root)?,
-        branch: target.tree.branch.clone(),
+        head: place.head()?,
+        branch: place.on_branch()?.to_owned(),
         pr: None,
     })
 }

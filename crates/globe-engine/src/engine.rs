@@ -15,7 +15,7 @@ pub use remote::{Accepted, Answer, Pending, Rejection, Settings, Verdict};
 pub use watch::{Cursor, ListChange, ListWatch, Push, Start, Status, ThreadWatch};
 
 use crate::{
-    archive::{Archive, Created, Worker},
+    archive::{Archive, Worker},
     history::Record,
     models::{Catalog, Model},
     store::Unopened,
@@ -150,7 +150,6 @@ enum By {
 enum Reply {
     Save(Receiver<Result<(), String>>),
     Record(Receiver<Result<(), String>>),
-    Create(Receiver<Result<Created, String>>),
 }
 
 #[derive(Default)]
@@ -590,8 +589,23 @@ impl ThreadHandle {
                     thread::spawn(move || handle.check(workspace));
                     continue;
                 }
-                Effect::Create(reply) => {
-                    self.wait_for(Reply::Create(reply));
+                Effect::Create(make) => {
+                    let handle = self.clone();
+                    thread::spawn(move || {
+                        let made = make();
+                        handle.engine.wait_while_held();
+                        handle.act(By::Engine, |inner| inner.thread.created(made));
+                    });
+                    continue;
+                }
+                Effect::Look(workspace) => {
+                    let handle = self.clone();
+                    thread::spawn(move || {
+                        // Whatever is wrong with the folder is said when it is used.
+                        if let Ok(place) = workspace.check() {
+                            handle.act(By::Engine, |inner| inner.thread.looked(&place));
+                        }
+                    });
                     continue;
                 }
                 Effect::Save(reply) => {
@@ -646,11 +660,6 @@ impl ThreadHandle {
                 self.act(By::Engine, |inner| {
                     inner.thread.recorded(&self.engine.catalog(), saved)
                 });
-            }
-            Reply::Create(reply) => {
-                self.engine.wait_while_held();
-                let created = reply.recv_blocking().unwrap_or_else(stopped);
-                self.act(By::Engine, |inner| inner.thread.created(created));
             }
         }
     }

@@ -194,6 +194,18 @@ impl Record {
         self
     }
 
+    /// Notes the branch that this thread's folder is on. Returns whether it is
+    /// another one.
+    pub(crate) fn follow_branch(&mut self, name: &str) -> bool {
+        match &mut self.worktree {
+            Some(tree) if tree.branch != name => {
+                tree.branch = name.to_owned();
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// The change id of the remote message that started this turn.
     pub fn prompt_id(&self, turn: usize) -> Option<&str> {
         let found = self.deliveries.iter().find(|d| d.turn == Some(turn))?;

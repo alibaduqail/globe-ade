@@ -62,6 +62,7 @@ pub enum Action {
         branch: String,
         base: Option<String>,
     },
+    RecreateFolder,
     ClearError,
     Report(String),
     FailFolder(String),
@@ -135,6 +136,7 @@ impl Thread {
             Action::CreateWorktree { branch, base } => {
                 return self.create_worktree(branch, base).map(done);
             }
+            Action::RecreateFolder => return self.recreate_folder().map(done),
             Action::FailFolder(why) => return Err(self.fail_folder(why)),
         }
         Ok(Done::Yes)

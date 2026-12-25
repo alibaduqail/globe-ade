@@ -17,7 +17,7 @@ use globe_engine::{
     },
     history::{Delivered, Delivery, History, Record},
     models::{Catalog, Model},
-    thread::{Action, Change, Refusal, Reply, State},
+    thread::{Action, Change, Effect, Refusal, Reply, State, Thread},
 };
 use std::{
     fs,
@@ -1115,4 +1115,172 @@ fn git(path: &Path, args: &[&str]) {
         .status()
         .unwrap();
     assert!(status.success(), "{args:?}");
+}
+
+/// Waits until this holds for a thread that the desktop follows.
+fn until(thread: &ThreadHandle, done: impl Fn(&Thread) -> bool) {
+    let wake = thread.wake();
+    while !thread.read(&done) {
+        wake.recv_blocking().unwrap();
+    }
+}
+
+/// Waits for this many replies that ended well.
+fn replied(thread: &ThreadHandle, count: usize) {
+    until(thread, |t| {
+        assert_eq!(t.error(), None);
+        t.record().session.turns().len() == count && !t.busy()
+    });
+    assert_eq!(thread.state(), State::Done);
+}
+
+fn branch(thread: &ThreadHandle) -> String {
+    thread.read(|t| t.branch_name().unwrap().to_owned())
+}
+
+/// A project in Git, and an agent that first runs `work` in its folder.
+fn in_git(work: &str) -> Host {
+    let first = format!("#!/bin/sh\nset -eu\n{work}\n");
+    let host = Host::new(&replay(TEXT, &[]).replacen("#!/bin/sh\nset -eu\n", &first, 1));
+    git(&host.project(), &["init", "-b", "main"]);
+    git(&host.project(), &["config", "user.name", "Globe"]);
+    git(
+        &host.project(),
+        &["config", "user.email", "test@example.invalid"],
+    );
+    git(&host.project(), &["commit", "--allow-empty", "-m", "Base"]);
+    host
+}
+
+#[test]
+fn a_thread_goes_on_wherever_its_agent_took_the_branch() {
+    let mut host = in_git(
+        "[ -e ../moved ] || { git switch -q -c feature/x; git commit -q --amend --allow-empty -m New; }",
+    );
+    let thread = host.thread();
+    submit(&thread, "Fix the login timeout, please");
+    until(&thread, |t| t.branch_name().is_some());
+    let named = format!("globe/fix-the-login-timeout-please-{}", &thread.id()[..4]);
+    assert_eq!(branch(&thread), named);
+    // Told when the reply ends, without another prompt.
+    until(&thread, |t| t.branch_name() == Some("feature/x"));
+    replied(&thread, 1);
+    let root = thread.read(|t| t.working_directory());
+    git(&root, &["switch", "--detach"]);
+    fs::write(root.join("../moved"), "").unwrap();
+    submit(&thread, "And the logout");
+    replied(&thread, 2);
+    assert_eq!(branch(&thread), "feature/x");
+    drop(thread);
+    host.restart();
+    let saved = host.saved().remove(0);
+    assert_eq!(saved.worktree().unwrap().branch, "feature/x");
+}
+
+#[test]
+fn a_project_without_a_commit_is_worked_in_directly() {
+    let host = Host::new(&replay(TEXT, &[]));
+    git(&host.project(), &["init", "-b", "main"]);
+    let thread = host.thread();
+    thread.desk(Action::LookForRepository).unwrap();
+    assert!(thread.read(|t| t.awaits_commit() && !t.repository()));
+    submit(&thread, "Start a project");
+    replied(&thread, 1);
+    assert!(host.project().join("received").exists());
+    assert!(thread.record().worktree().is_none());
+
+    git(&host.project(), &["commit", "--allow-empty", "-m", "Base"]);
+    let next = host.thread();
+    submit(&next, "Go on");
+    replied(&next, 1);
+    assert!(next.record().worktree().is_some());
+    // The first thread keeps the folder it has worked in.
+    submit(&thread, "And here");
+    replied(&thread, 2);
+    assert!(thread.record().worktree().is_none());
+}
+
+#[test]
+fn a_thread_gets_its_deleted_folder_back() {
+    let host = in_git("");
+    let thread = host.thread();
+    submit(&thread, "修复登录");
+    replied(&thread, 1);
+    // No word of it fits a branch name, so the id stands alone.
+    assert_eq!(branch(&thread), format!("globe/{}", &thread.id()[..8]));
+    let root = thread.read(|t| t.working_directory());
+    fs::remove_dir_all(&root).unwrap();
+    submit(&thread, "Go on");
+    until(&thread, |t| t.error().is_some());
+    assert!(thread.read(|t| t.folder_gone()));
+    assert_eq!(thread.record().session.turns().len(), 1);
+    thread.desk(Action::RecreateFolder).unwrap();
+    until(&thread, |t| !t.busy());
+    assert!(thread.read(|t| !t.folder_gone() && t.error().is_none()));
+    submit(&thread, "Go on");
+    replied(&thread, 2);
+    assert!(root.join("received").exists());
+}
+
+#[test]
+fn stopping_a_checkout_sends_nothing_and_the_next_try_works() {
+    let host = in_git("");
+    let project = host.project();
+    let started = host.dir.path().join("started");
+    let release = host.dir.path().join("release");
+    fs::write(project.join(".gitattributes"), "slow filter=slow\n").unwrap();
+    fs::write(project.join("slow"), "slow\n").unwrap();
+    git(&project, &["add", "."]);
+    git(&project, &["commit", "-m", "Slow"]);
+    let smudge = format!(
+        "touch '{}'; while ! test -e '{}'; do sleep 0.05; done; cat",
+        started.display(),
+        release.display()
+    );
+    git(&project, &["config", "filter.slow.smudge", &smudge]);
+    let thread = host.thread();
+    let other = host.thread();
+    submit(&thread, "Try this");
+    while !started.exists() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // A slow checkout holds up nothing that another thread saves.
+    other
+        .desk(Action::Rename("Saved meanwhile".into()))
+        .unwrap();
+    while !host.saved().iter().any(|r| r.title == "Saved meanwhile") {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    thread.desk(Action::Stop).unwrap();
+    until(&thread, |t| !t.busy());
+    assert_eq!(thread.error(), None);
+    assert!(thread.record().worktree().is_none());
+    assert!(thread.record().session.turns().is_empty());
+    fs::write(&release, "").unwrap();
+    submit(&thread, "Try this");
+    replied(&thread, 1);
+}
+
+#[test]
+fn a_checkout_that_ends_before_the_stop_reaches_it_is_kept() {
+    let host = in_git("");
+    let archive = host.engine.archive();
+    let mut thread = Thread::new(Record::new(host.project()), archive, Model::default());
+    thread.use_program(host.dir.path().join("replay"));
+    let catalog = Catalog::loading();
+    thread.submit(&catalog, "Do not send").unwrap();
+    let make = thread.take_effects().into_iter().find_map(|e| match e {
+        Effect::Create(make) => Some(make),
+        _ => None,
+    });
+    let made = make.expect("a checkout")();
+    thread.stop().unwrap();
+    thread.created(made);
+    // It is on record before anything else may happen there.
+    let effects = thread.take_effects();
+    assert!(effects.iter().any(|e| matches!(e, Effect::Record(_))));
+    assert!(thread.busy());
+    thread.recorded(&catalog, Ok(()));
+    assert!(!thread.busy() && thread.agent().is_none());
+    assert!(thread.working_directory().join(".git").exists());
 }

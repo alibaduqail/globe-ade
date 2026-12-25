@@ -1,5 +1,5 @@
 //! One review belongs to one checkout for its whole lifetime.
-use globe_core::git::{self, Area, Change, Changes, Target};
+use globe_core::git::{self, Area, Change, Changes, Stop, Target};
 use gpui::{prelude::*, *};
 use gpui_component::input::{InputEvent, InputState};
 use std::sync::Arc;
@@ -18,7 +18,7 @@ pub(crate) struct Review {
     snapshot: Option<Snapshot>,
     phase: Phase,
     revision: usize,
-    notice: Option<Result<&'static str, String>>,
+    notice: Option<Result<String, String>>,
     notice_scroll: ScrollHandle,
 }
 
@@ -30,36 +30,34 @@ enum Phase {
         question: String,
     },
     Reading,
-    Writing,
+    Writing(Stop),
 }
 
 #[derive(Clone)]
 enum Job {
     Refresh,
     Select(Arc<Changes>, usize),
-    Stage(Change),
-    Unstage(Change),
-    Discard(Change, Arc<str>),
-    Commit(SharedString),
-    Merge(String),
-    Push(String),
+    Stage(Vec<Change>),
+    Unstage(Vec<Change>),
+    Discard(Change),
+    Commit(SharedString, Arc<Changes>),
+    Merge(Arc<Changes>),
+    Push(Arc<Changes>),
 }
 
 struct Snapshot {
     changes: Arc<Changes>,
-    staged: bool,
     index: usize,
     patch: Result<Patch, String>,
 }
 
 struct Patch {
-    text: Arc<str>,
     rows: Arc<[(char, SharedString)]>,
 }
 
 impl Patch {
     fn new(text: String) -> Self {
-        // Bound each layout even for a minified file. Keep the original for Git's discard check.
+        // Bound each layout even for a minified file.
         let mut rows = Vec::new();
         for mut line in text.lines() {
             // The file and its two paths are already shown. Omit the full blob IDs.
@@ -76,16 +74,13 @@ impl Patch {
                 line = &line[end..];
             }
         }
-        Self {
-            text: text.into(),
-            rows: rows.into(),
-        }
+        Self { rows: rows.into() }
     }
 }
 
 impl Snapshot {
     fn load(target: &Target, job: &Job, previous: Option<&Change>) -> Result<Self, String> {
-        let (changes, index) = if let Job::Select(changes, index) = job {
+        let (mut changes, index) = if let Job::Select(changes, index) = job {
             (changes.clone(), *index)
         } else {
             let changes = git::changes(target)?;
@@ -100,17 +95,29 @@ impl Snapshot {
                 .unwrap_or(0);
             (Arc::new(changes), index)
         };
-        let staged = changes.files.iter().any(|c| c.area == Area::Staged);
         let patch = match changes.files.get(index) {
-            Some(file) => git::diff(target, file).map(Patch::new),
+            Some(file) => git::diff(target, file).and_then(|preview| {
+                // What is on screen now is what Stage and Discard may touch.
+                Arc::make_mut(&mut changes).files[index] = preview.change;
+                preview.patch.map(Patch::new)
+            }),
             None => Ok(Patch::new(String::new())),
         };
         Ok(Self {
             changes,
-            staged,
             index,
             patch,
         })
+    }
+
+    /// The changes in this area that one button can stage or unstage. A conflict
+    /// is for the user to resolve first.
+    fn all(&self, area: Area) -> Vec<Change> {
+        let files = self.changes.files.iter();
+        files
+            .filter(|file| file.area == area && file.kind != 'U')
+            .cloned()
+            .collect()
     }
 
     fn file(&self) -> Option<&Change> {
@@ -118,42 +125,89 @@ impl Snapshot {
     }
 }
 
+fn count(files: usize) -> String {
+    match files {
+        1 => "1 file".into(),
+        _ => format!("{files} files"),
+    }
+}
+
+/// A warning for a question, when these files still hold conflict markers.
+fn marked(changes: &Changes, area: Area) -> String {
+    let marked = changes.markers.iter().filter(|(place, _)| *place == area);
+    let names: Vec<_> = marked.map(|(_, path)| path.display().to_string()).collect();
+    if names.is_empty() {
+        return String::new();
+    }
+    format!("Conflict markers are still in {}. ", names.join(", "))
+}
+
 impl Job {
-    fn apply(&self, target: &Target) -> Option<Result<&'static str, String>> {
+    fn apply(&self, target: &Target, stop: &Stop) -> Option<Result<String, String>> {
         Some(match self {
             Self::Refresh | Self::Select(..) => return None,
-            Self::Stage(file) => git::stage(target, file).map(|_| "Staged file."),
-            Self::Unstage(file) => git::unstage(target, file).map(|_| "Unstaged file."),
-            Self::Discard(file, patch) => {
-                git::discard(target, file, patch).map(|_| "Discarded unstaged changes.")
+            Self::Stage(files) => {
+                git::stage(target, files).map(|_| format!("Staged {}.", count(files.len())))
             }
-            Self::Commit(message) => {
-                git::commit(target, message).map(|_| "Committed staged changes.")
+            Self::Unstage(files) => {
+                git::unstage(target, files).map(|_| format!("Unstaged {}.", count(files.len())))
             }
-            Self::Merge(head) => git::merge(target, head).map(|_| "Merged into the base branch."),
-            Self::Push(head) => git::push(target, head).map(|_| "Pushed branch to origin."),
+            Self::Discard(file) => git::discard(target, file).map(|_| match file.kind {
+                '?' => "Deleted the file.".into(),
+                _ => "Discarded unstaged changes.".into(),
+            }),
+            Self::Commit(message, changes) => {
+                let staged = changes.files.iter().filter(|f| f.area == Area::Staged);
+                let staged = count(staged.count());
+                git::commit(target, message, changes, stop).map(|_| format!("Committed {staged}."))
+            }
+            Self::Merge(changes) => {
+                git::merge(target, changes, stop).map(|_| "Merged into the base branch.".into())
+            }
+            Self::Push(changes) => {
+                git::push(target, changes, stop).map(|_| "Pushed branch to origin.".into())
+            }
         })
     }
 
     fn confirmation(&self, target: &Target) -> Option<(&'static str, String)> {
-        let branch = &target.tree.branch;
         Some(match self {
-            Self::Discard(file, _) => (
+            Self::Discard(file) if file.kind == '?' => (
+                "Delete",
+                format!("Permanently delete the new file {:?}?", file.path),
+            ),
+            Self::Discard(file) => (
                 "Discard",
                 format!("Permanently discard unstaged changes to {:?}?", file.path),
             ),
-            Self::Merge(head) => (
+            Self::Commit(_, changes) => {
+                let warning = marked(changes, Area::Staged);
+                if warning.is_empty() {
+                    return None;
+                }
+                ("Commit", format!("{warning}Commit anyway?"))
+            }
+            Self::Merge(changes) => (
                 "Merge",
                 format!(
-                    "Merge {branch} at {} into {} in the original checkout?",
-                    &head[..8],
+                    "{}Merge {} at {} into {} in the original checkout?",
+                    marked(changes, Area::Committed),
+                    changes.branch.as_deref()?,
+                    &changes.head[..8],
                     target.tree.base.as_deref()?
                 ),
             ),
-            Self::Push(head) => (
-                "Push",
-                format!("Push {branch} at {} to origin/{branch}?", &head[..8]),
-            ),
+            Self::Push(changes) => {
+                let branch = changes.branch.as_deref()?;
+                (
+                    "Push",
+                    format!(
+                        "{}Push {branch} at {} to origin/{branch}?",
+                        marked(changes, Area::Committed),
+                        &changes.head[..8]
+                    ),
+                )
+            }
             _ => return None,
         })
     }
@@ -189,7 +243,7 @@ impl Review {
     }
 
     pub fn busy(&self) -> bool {
-        matches!(self.phase, Phase::Writing)
+        matches!(self.phase, Phase::Writing(_))
     }
 
     fn set_phase(&mut self, phase: Phase, cx: &mut Context<Self>) {
@@ -202,25 +256,26 @@ impl Review {
     fn start(&mut self, job: Job, window: &mut Window, cx: &mut Context<Self>) {
         let target = self.target.clone();
         let previous = self.snapshot.as_ref().and_then(Snapshot::file).cloned();
+        let stop = Stop::default();
         self.notice = None;
         self.set_phase(
             match job {
                 Job::Refresh | Job::Select(..) => Phase::Reading,
-                _ => Phase::Writing,
+                _ => Phase::Writing(stop.clone()),
             },
             cx,
         );
         cx.spawn_in(window, async move |this, cx| {
             let (notice, snapshot, job) = cx
                 .background_spawn(async move {
-                    let notice = job.apply(&target);
+                    let notice = job.apply(&target, &stop);
                     let snapshot = Snapshot::load(&target, &job, previous.as_ref());
                     (notice, snapshot, job)
                 })
                 .await;
             let _ = cx.update(|window, cx| {
                 this.update(cx, |review, cx| {
-                    if let Job::Commit(sent) = &job
+                    if let Job::Commit(sent, _) = &job
                         && matches!(notice, Some(Ok(_)))
                         && &review.message.read(cx).value() == sent
                     {

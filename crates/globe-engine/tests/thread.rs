@@ -76,7 +76,11 @@ impl Owner {
                     | Effect::Opened
                     | Effect::Taken { .. }
                     | Effect::Declined(_) => {}
-                    Effect::Check(_) | Effect::Create(_) | Effect::Moved | Effect::Ready(_) => {
+                    Effect::Check(_)
+                    | Effect::Create(_)
+                    | Effect::Look(_)
+                    | Effect::Moved
+                    | Effect::Ready(_) => {
                         panic!("a folder outside Git needs no step")
                     }
                 }

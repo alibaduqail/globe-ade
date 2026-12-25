@@ -4,11 +4,7 @@ use crate::{
     store::{Opened, Row, Unopened},
 };
 use async_channel::{Receiver, Sender, TryRecvError};
-use globe_core::{
-    git::{self, Worktree},
-    runtime::Started,
-    session::Session,
-};
+use globe_core::{runtime::Started, session::Session};
 use std::{path::PathBuf, thread};
 
 type Reply<T> = Sender<Result<T, String>>;
@@ -19,18 +15,6 @@ enum Job {
     Opened(Opened),
     /// The events are the ones since the last save.
     Save(Box<Record>, Vec<Row>, Reply<()>),
-    Create {
-        record: Box<Record>,
-        root: PathBuf,
-        branch: String,
-        base: Option<String>,
-        reply: Reply<Created>,
-    },
-}
-
-pub struct Created {
-    pub tree: Worktree,
-    pub save_error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -87,21 +71,6 @@ impl Worker {
                     Job::Save(record, rows, reply) => {
                         let _ = reply.try_send(history.append(&record, &rows));
                     }
-                    Job::Create {
-                        record,
-                        root,
-                        branch,
-                        base,
-                        reply,
-                    } => {
-                        // A space can close and reopen before the UI receives the checkout.
-                        let result = git::create(&record.project, &root, &branch, base.as_deref())
-                            .map(|tree| Created {
-                                save_error: history.save(&record.in_worktree(tree.clone())).err(),
-                                tree,
-                            });
-                        let _ = reply.try_send(result);
-                    }
                 }
             }
         });
@@ -148,23 +117,6 @@ impl Archive {
             .as_ref()
             .and_then(|o| o.linked_root.clone())
             .unwrap_or_else(|| self.root.join("worktrees").join(&record.id))
-    }
-
-    pub fn create(
-        &self,
-        record: &Record,
-        branch: String,
-        base: Option<String>,
-    ) -> Receiver<Result<Created, String>> {
-        let (reply, rx) = async_channel::bounded(1);
-        let _ = self.queue.try_send(Job::Create {
-            record: Box::new(record.clone()),
-            root: self.worktree_root(record),
-            branch,
-            base,
-            reply,
-        });
-        rx
     }
 
     /// Lists a project's threads. The one that will be on screen can come with

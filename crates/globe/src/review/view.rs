@@ -97,7 +97,7 @@ impl Review {
                         cx,
                     );
                 } else {
-                    if let Job::Commit(message) = &job
+                    if let Job::Commit(message, _) = &job
                         && message != &this.message.read(cx).value()
                     {
                         return;
@@ -109,6 +109,13 @@ impl Review {
     }
 
     fn header(&self, cx: &Context<Self>) -> Div {
+        let branch = match &self.snapshot {
+            Some(snapshot) => {
+                let branch = snapshot.changes.branch.clone();
+                branch.unwrap_or_else(|| "Not on a branch right now".into())
+            }
+            None => self.target.tree.branch.clone(),
+        };
         bar()
             .h(px(53.))
             .border_b_1()
@@ -123,24 +130,27 @@ impl Review {
                 }),
             )
             .child(div().font_weight(FontWeight::SEMIBOLD).child("Changes"))
-            .child(label(self.target.tree.branch.clone()).text_color(rgb(LAVENDER)))
-            .child(self.command(
-                "git-refresh",
-                match self.phase {
-                    Phase::Reading => "Loading…",
-                    Phase::Writing => "Working…",
-                    _ => "Refresh",
-                },
-                true,
-                Job::Refresh,
-                cx,
-            ))
+            .child(label(branch).text_color(rgb(LAVENDER)))
+            .child(match &self.phase {
+                Phase::Writing(stop) => {
+                    let stopping = stop.stopped();
+                    let title = if stopping { "Stopping…" } else { "Stop" };
+                    let stop = stop.clone();
+                    self.button("git-stop", title, !stopping, cx, move |_, _, cx| {
+                        stop.now();
+                        cx.notify();
+                    })
+                }
+                Phase::Reading => self.button("git-refresh", "Loading…", false, cx, |_, _, _| {}),
+                _ => self.command("git-refresh", "Refresh", true, Job::Refresh, cx),
+            })
     }
 
     fn file_row(&self, index: usize, view: Entity<Self>) -> Stateful<Div> {
         let snapshot = self.snapshot.as_ref().expect("loaded file list");
         let file = &snapshot.changes.files[index];
         let area = match file.area {
+            Area::Working if file.kind == 'U' => "Conflict",
             Area::Working if file.kind == '?' => "Untracked",
             Area::Working => "Unstaged",
             Area::Staged => "Staged",
@@ -148,7 +158,7 @@ impl Review {
         };
         let color = match file.kind {
             'A' | '?' => GREEN,
-            'D' => RED,
+            'D' | 'U' => RED,
             _ => 0xf4c779,
         };
         let name = path_label(file.path.file_name().unwrap_or_default());
@@ -205,40 +215,34 @@ impl Review {
             )
     }
 
-    fn patch_header(&self, file: &Change, snapshot: &Snapshot, cx: &Context<Self>) -> Div {
+    fn patch_header(&self, file: &Change, cx: &Context<Self>) -> Div {
         let mut header = bar()
             .h(px(46.))
             .border_b_1()
             .child(label(path_label(file.path.as_os_str())).font_weight(FontWeight::MEDIUM));
         match file.area {
             Area::Working => {
-                if matches!(file.kind, 'M' | 'D')
-                    && let Ok(patch) = &snapshot.patch
-                    && !patch.text.is_empty()
-                {
+                if matches!(file.kind, 'M' | 'D' | 'T' | '?') {
+                    let title = match file.kind {
+                        '?' => "Delete…",
+                        _ => "Discard…",
+                    };
+                    let job = Job::Discard(file.clone());
                     header = header.child(
-                        self.command(
-                            "git-discard",
-                            "Discard…",
-                            true,
-                            Job::Discard(file.clone(), patch.text.clone()),
-                            cx,
-                        )
-                        .text_color(rgb(RED)),
+                        self.command("git-discard", title, true, job, cx)
+                            .text_color(rgb(RED)),
                     );
                 }
+                let job = Job::Stage(vec![file.clone()]);
                 header.child(
-                    self.command("git-stage", "Stage", true, Job::Stage(file.clone()), cx)
+                    self.command("git-stage", "Stage", true, job, cx)
                         .text_color(rgb(GREEN)),
                 )
             }
-            Area::Staged => header.child(self.command(
-                "git-unstage",
-                "Unstage",
-                true,
-                Job::Unstage(file.clone()),
-                cx,
-            )),
+            Area::Staged => {
+                let job = Job::Unstage(vec![file.clone()]);
+                header.child(self.command("git-unstage", "Unstage", true, job, cx))
+            }
             Area::Committed => header.child(div().text_color(rgb(MUTED)).child("Committed")),
         }
     }
@@ -282,7 +286,7 @@ impl Review {
             .min_h_0()
             .flex()
             .flex_col()
-            .child(self.patch_header(file, snapshot, cx));
+            .child(self.patch_header(file, cx));
         let diff = match &snapshot.patch {
             Err(error) => diff.child(
                 div()
@@ -359,7 +363,12 @@ impl Review {
                         ),
                 );
         }
-        let count = snapshot.changes.commits;
+        let changes = &snapshot.changes;
+        let (working, staged) = (snapshot.all(Area::Working), snapshot.all(Area::Staged));
+        let left = changes.files.iter().filter(|f| f.area == Area::Working);
+        let uncommitted = format!("{} unstaged  ·  {} staged", left.count(), staged.len());
+        let any_staged = !staged.is_empty();
+        let count = changes.commits;
         let base = self.target.tree.base.as_deref();
         let summary = format!(
             "{count} {}  ·  {}",
@@ -368,6 +377,26 @@ impl Review {
         );
         let message = self.message.read(cx).value();
         footer
+            .when(any_staged || !working.is_empty(), |footer| {
+                footer.child(
+                    bar()
+                        .child(label(uncommitted).text_color(rgb(MUTED)))
+                        .child(self.command(
+                            "git-stage-all",
+                            "Stage all",
+                            !working.is_empty(),
+                            Job::Stage(working),
+                            cx,
+                        ))
+                        .child(self.command(
+                            "git-unstage-all",
+                            "Unstage all",
+                            any_staged,
+                            Job::Unstage(staged),
+                            cx,
+                        )),
+                )
+            })
             .child(
                 bar()
                     .child(
@@ -385,8 +414,8 @@ impl Review {
                         self.command(
                             "git-commit",
                             "Commit staged",
-                            snapshot.staged && !message.trim().is_empty(),
-                            Job::Commit(message),
+                            any_staged && !message.trim().is_empty(),
+                            Job::Commit(message, changes.clone()),
                             cx,
                         )
                         .bg(rgb(LAVENDER))
@@ -399,24 +428,20 @@ impl Review {
                     .child(label(summary).text_color(rgb(MUTED)))
                     .child(self.command(
                         "git-merge",
-                        if snapshot.changes.merged {
-                            "Merged"
-                        } else {
-                            "Merge…"
-                        },
-                        count > 0 && base.is_some() && !snapshot.changes.merged,
-                        Job::Merge(snapshot.changes.head.clone()),
+                        if changes.merged { "Merged" } else { "Merge…" },
+                        count > 0 && base.is_some() && changes.branch.is_some() && !changes.merged,
+                        Job::Merge(changes.clone()),
                         cx,
                     ))
                     .child(self.command(
                         "git-push",
-                        if snapshot.changes.has_origin {
+                        if changes.has_origin {
                             "Push…"
                         } else {
                             "No origin"
                         },
-                        count > 0 && snapshot.changes.has_origin,
-                        Job::Push(snapshot.changes.head.clone()),
+                        count > 0 && changes.has_origin && changes.branch.is_some(),
+                        Job::Push(changes.clone()),
                         cx,
                     )),
             )
@@ -457,7 +482,7 @@ impl Render for Review {
         }
         if let Some(notice) = &self.notice {
             let (id, color, message) = match notice {
-                Ok(text) => ("git-success", GREEN, *text),
+                Ok(text) => ("git-success", GREEN, text.as_str()),
                 Err(text) => ("git-error", RED, text.as_str()),
             };
             card = card.child(

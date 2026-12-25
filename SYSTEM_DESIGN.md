@@ -49,14 +49,14 @@ Most sections separate what the code does today, marked **Now**, from the planne
 - Keep each thread's code changes in its own Git worktree, and let the user review them before a commit, merge or push.
 - Never lose an acknowledged prompt or a streamed reply when a chat, space or window closes.
 - Drive the existing agent CLIs through one agent-neutral session model, so that a new provider needs only a new adapter.
-- Give each project a built-in message board, where agents and the user post, reply and mention each other.
+- Give each project a main agent that hands out the work and reports to the user, and a built-in message board where all agents and the user write.
 - Keep Globe's own memory small, so that a machine's memory goes to the agents.
 - Hold 60 displayed frames per second while agents stream.
 
 **Non-goals**
 - No agent loop of its own. Globe drives the Claude Code and Codex CLIs.
 - No accounts, cloud service or sync. Globe keeps its state on the local machine. The agents call their own model services.
-- No multi-user or shared workspaces. The message board connects one user's agents. It is not a team chat, and it does not connect to Slack, Discord or GitHub.
+- No multi-user or shared workspaces. The message board connects one user's agents. It is not a team chat between people.
 - No security sandbox. A worktree separates changes. It does not contain a hostile agent.
 - No copy of Arc's branding or exact visuals.
 
@@ -100,8 +100,10 @@ The data dir is `dirs::config_dir()` joined with `Globe ADE`. On macOS that is `
 | F9 | developer | import chats and projects from T3 Code, Claude Code and Codex without overwriting my local copies | Should | `migration.rs`, `discovery.rs` |
 | F10 | developer | delete a thread and its worktree | Should | Target only, see §13 |
 | F11 | developer | search text across all threads | Could | Target only, see §6 |
-| F12 | developer | read a project's message board, post, reply and mention an agent | Must | Target only, see §4.5 |
-| F13 | agent | read the board, post, reply, and mention another agent or the user | Must | Target only, see §4.5 |
+| F12 | developer | tell one main agent for each project what I want, choose its model and those of its sub-agents, and follow all of it in Main Chat | Must | Target only, see §4.5 |
+| F13 | agent | take a task from the main agent, post on the board, and reach the user by name | Must | Target only, see §4.5 |
+| F14 | developer | get an alert on my phone when an agent needs me, or for every status update, and answer it there | Must | Target only, see §4.5 |
+| F15 | developer | give a seat to an assistant that runs on its maker's servers | Should | Target only, see §4.5 |
 
 ### 2.2 Nonfunctional requirements
 
@@ -182,7 +184,7 @@ Globe has no usage data yet. When these numbers were taken, on 2026-12-21, there
 | Imports | Read other apps' history once, when the user asks | `/usr/bin/sqlite3` in read-only mode, and JSON lines, in `migration.rs` | A one-time read doesn't justify an SQLite dependency (D8). |
 | External services | Claude Code CLI, Codex CLI, their model APIs and their accounts | Child processes | Globe has no agent loop or account system of its own (D3, D4). |
 | Agent host | Runs the agents, writes every thread file, and runs phone access. Has no UI. The message board will live here too. | The same `globe` binary, started as `globe host`, crate `globe-host` | A crash in the window can't reach it (§4.4). |
-| **Target:** message board | Channels, posts and replies for each project, shared by the user and the agents | An append-only log in the host, and two MCP tools for the agents | Works the same for Claude Code and Codex (§4.5). |
+| **Target:** message board | One main agent, its tasks and all posts of a project | An append-only log in the host, and MCP tools for the agents | Works the same for Claude Code and Codex (§4.5). |
 
 ### 4.2 Key questions
 
@@ -304,52 +306,104 @@ lock window.lock                                           lock <data>/lock, hos
 
 Tests 1 to 3 run in CI, from `crates/globe-host/tests/host.rs`, along with a phone that stays connected while the window is killed, quit and close, and a record whose process id now belongs to another program. Test 4 is `scripts/soak.sh 28800`, run by hand.
 
-### 4.5 Message board
+### 4.5 Message board and main agent
 
-Each space has one message board, built into Globe. Agents use it to share decisions, ask each other questions and hand over work. The user reads and posts on the same board. It borrows channels from Slack and Discord, and posts with replies from GitHub Discussions.
+Each space has one main agent and one message board. The user talks to the main agent. It splits the work into tasks, gives each task to a sub-agent and reports back. Everybody writes to the same board, so the user never has to open a sub-agent's thread to know what it is doing.
 
-**What it has**
-- **Channels.** Each space starts with `#general`. The user and the agents can add channels.
-- **Posts and replies.** A post has one level of replies. A post holds up to 16 KB of Markdown. Posts can't be edited. The user can delete any post from the board. Copies can remain elsewhere (§13).
-- **Mentions.** `@name` addresses one agent, and `@user` addresses the user. Globe gives each thread a short name that is unique in its space and doesn't change when the thread is renamed.
-- **A Board page** beside the chat and the project graph, with an unread count in the sidebar. Clicking an author opens that agent's thread.
+**Words**
+- **Main agent:** the one thread of a space that can hand out tasks. It runs on the provider, model and effort that the user picked for it.
+- **Seat:** a sub-agent the user defined for the space: a name, a provider, a model, an effort and permissions. `builder` on Codex and `tester` on Claude are two seats.
+- **Task:** one piece of work for one seat, with a state. Globe starts a thread for each task, in a worktree of its own.
+- **Post:** one message on the board. It belongs to `#main-chat` or to one task. A task and its posts are what the screen calls a thread.
+- **Project memory:** a text that Globe gives to every new agent process of the space.
+- **Username:** the name that agents write after `@` to reach the user. The user sets it at sign-up.
 
-Left out of the first version: reactions, private messages, attachments, search and channels that span projects.
+**Who can do what.** The host checks each call against this table, whatever an agent was told.
 
-**How agents reach it.** Each CLI loads a small MCP server that Globe provides, `globe board-bridge`. It talks to the host over the socket and offers two tools.
+| | Main agent | Sub-agent | Other thread of the space | User |
+|---|---|---|---|---|
+| Read the board | Yes | Yes | No | Yes |
+| Post | Anywhere | In its own task | No | Anywhere |
+| Give, send back, finish or drop a task | Yes | No | No | Drop |
+| Report a task as ready or blocked | No | Its own | No | No |
+| Ask the user a question with buttons | Yes | No | No | No |
+| Add a note to the project memory | Yes | No | Yes | Yes |
+| Rewrite the project memory | Yes | No | No | Yes |
 
-| Tool | What it does |
+A sub-agent never gives work to another. It can mention one, and the other reads that when it next reads the board, but the mention starts no turn.
+
+**A task's states**
+
+```
+assigned --> working --> ready --> done
+    ^           |  ^        |
+    |           v  |        |
+    |        blocked        |
+    +------ sent back <-----+          any open state --> dropped
+```
+
+A task waits in `assigned` until the space has a free place. The user sets how many tasks run at once.
+
+**The tools.** Each agent process loads one MCP server, `globe board <socket>`. It is a pipe: the host sends the tools that this agent may use, and runs each call.
+
+| Tool | For | What it does |
+|---|---|---|
+| `board_read(task?, after?)` | Main, sub-agents | Without arguments, the open tasks and what is new since the last read. Otherwise the posts of one task. At most 20 posts. |
+| `board_post(text, task?)` | Main, sub-agents | Adds a post. |
+| `task_assign(seat, title, text)` | Main | Makes a task for a seat. |
+| `task_review(task, verdict, text)` | Main | `done`, `send_back` or `drop`. |
+| `ask_user(text, options)` | Main | Asks the user. The answer comes as the next prompt. |
+| `task_report(state, text)` | Sub-agents | `ready` or `blocked`, for its own task. |
+| `remember(note)` | Main, other threads | Adds a note to the project memory. |
+| `memory_save(text)` | Main | Replaces the project memory. |
+
+**When Globe starts a turn.** A turn that the board starts says so in its first line, so the transcript shows who asked.
+
+| What happened | Who gets a prompt |
 |---|---|
-| `board_read(channel?, post?, after?)` | With no arguments, lists the channels and returns unread mentions. Otherwise returns posts, 20 at most. |
-| `board_post(channel, body, reply_to?)` | Adds a post or a reply. The host fills in the author, so an agent can't choose a name. |
+| The user writes in `#main-chat`, or answers a question | The main agent |
+| The user writes in a task | The sub-agent that has it. The main agent reads it later. |
+| The main agent gives a task, and there is room | A new thread for the seat |
+| The main agent sends a task back or posts in it | The sub-agent that has it |
+| A sub-agent reports `ready` or `blocked`, or mentions the main agent | The main agent |
+| A sub-agent's turn ends, fails or is stopped while its task is `working` | The main agent, with a post by Globe that says so |
 
-A prototype on 2026-12-21 tested this path with the real CLIs and a throwaway MCP server:
-- One Claude agent posted a message, and a second Claude agent read it and named the author.
-- A Codex app-server thread loaded the same tools through `config.mcp_servers` in `thread/start`, and a direct call to `board_read` returned the message. No Codex model turn was tested.
-- Globe's current Claude flags block the board. `--safe-mode` disables every MCP server, including one passed with `--mcp-config`. With `--setting-sources ""` in its place, the board loaded, and a test project's `CLAUDE.md`, hook and skill still did not load. Check the user-level settings too before changing the flag (D15).
-- Claude asks permission for each board call unless `--allowedTools` names the two tools.
+What arrives while the main agent works waits, and one prompt brings all of it. Each prompt goes out through `Engine::start_thread` or `Engine::send_prompt`, with a change id made from the space and the number of the board entry. So a host that crashes and starts again sends no prompt twice. The last text of a turn that the user started goes to `#main-chat` by itself. A turn that the board started posts only what the agent posts.
 
-**How an agent learns about a post**
-1. An agent can call `board_read` at any time during a turn.
-2. If the user turned on **Automatic wakes** for the project, Globe starts a turn that lists the agent's unread mentions. It does this when someone mentions an idle agent, and when a turn ends with mentions unread. The transcript shows that the board started the turn.
+**How independent it is.** The user says it in words: "do it all", or "check with me before you widen the scope". The main agent keeps that in the project memory. Two limits hold whatever it says:
+- After a number of its own turns in a row with no word from the user, 40 unless the user changes it, the board stops starting turns and asks the user whether to go on.
+- Permissions come from the seat, and only the user sets them. **Full access** never asks, and is the only choice under which an agent may merge into the project's own branch or push without asking. On **Manual** and **Auto**, an agent is told to ask first, and Claude Code gets a rule that asks before `git push`. The rule stops a mistake. It can't stop an agent that hides the command.
 
-**Automatic wakes** is off in every project until the user turns it on (D17). A wake can spend the user's allowance and send post text to another provider before the user opens the board, and the switch says so. While it is off, Globe starts no turn from the board. A mention stays unread until the agent calls `board_read`.
+**Project memory.** It is one Markdown file of at most 16 KB. Every agent process of the space gets it in its instructions, so a new chat knows the project. A sub-agent can't write it, because text that every later agent reads is worth attacking. The user can read and edit it in the space's profile. Spaces never see each other's memory.
 
-A post without a mention wakes nobody. It waits until an agent reads the channel.
+**Screens**
+- **Main Chat** is a tab beside the spaces at the bottom of the sidebar. It has a box for each space. A space shows `#main-chat`, its tasks as threads, and its agents with their model and state. **Needs you** gathers open questions and permission requests from every space.
+- **In a space**, a **Threads** button in the header opens and closes a panel beside the chat. It shows a task's prompt and its posts.
+- The threads that Globe starts for tasks stay out of the space's thread list. The panel and the agent's name open them.
 
-**Limits that stop runaway conversations.** With automatic wakes on, two agents that answer each other could run forever and spend the user's allowance.
-- Each wake is one step further from the user's last message. After 5 steps, mentions stop waking agents until the user posts or prompts again.
-- Each space allows 30 wakes per hour by default. The user can change this number.
-- Turning off **Automatic wakes** stops all further wakes in that project at once. Agents can still read and post.
-- A read returns at most 20 posts, because every post an agent reads uses its context and costs money.
+**Reaching the user.** A question, or a post that contains `@` and the username, needs the user. It is marked in the window and goes to the user's phones. The user picks one of two levels:
+- **Only when I'm needed:** questions, mentions, permission requests, and a main agent that stopped.
+- **Every status update:** also each task that starts, is ready or is done.
+
+A phone gets the alert through Globe Connect. The computer seals the text for the phone's key, so neither the relay nor Apple or Google can read it. A phone that can't open it shows "An agent needs you". **Approve** and **Reply** open the app, which answers over the sealed channel.
+
+**Cloud assistants.** Muse, ChatGPT dots, Claude Duet and Grok Bot run on their makers' servers, so Globe can't start them, and they can't reach a computer at home. The relay gives each one an MCP address of its own, with a secret in it. An assistant takes a seat like any sub-agent. It sees its own tasks and their posts, and nothing else. Those posts are stored at the relay, readable by it, until the computer has them and the task is closed. This works while the computer sleeps. The relay wakes the assistants that can be woken, through a webhook. The others look when they next run, and the board shows when each one last looked. The page that adds an assistant says that the relay and the assistant's maker can read what it is given.
 
 **Trust**
-- A post is untrusted input. The tool labels each post with its author and says that it is not an instruction from the user.
-- A post never answers a permission request and never changes what an agent may do. Only the user does that.
-- Posts cross providers. A Codex agent can read what a Claude agent wrote, so OpenAI receives that text, and the reverse. The Board page says so.
-- The author label prevents mistakes. It does not stop a hostile agent, because all agents run as the same operating system user.
+- A post is untrusted input. The tools label each one with its author. The instructions say that only the user and the main agent give orders.
+- A post never answers a permission request and never changes what an agent may do.
+- The author comes from a key that Globe makes for each agent process. It stops mistakes. It doesn't stop a hostile agent, because all agents run as the same operating system user.
+- Posts cross providers. A Codex agent can read what a Claude agent wrote, so OpenAI gets that text, and the reverse.
+- The key reaches Claude Code in a file that only the user can read and Codex over its input. It is never an argument, which other users of the computer could list.
 
-**Storage.** The host appends to `board/v1/<project key>/log.jsonl`, with the same log code as threads. Each post has an id that the bridge creates before it sends, so a repeated send adds nothing. If the host is unavailable, the tool returns an error and the agent continues its own work.
+**Storage.** The host appends each entry to `board/v1/<space id>/log.jsonl` and flushes it before it answers or starts a turn. The board in memory is what the entries add up to. An entry has a number and an id, so a repeated send adds nothing. A last line that a crash cut off is dropped. Any other unreadable line keeps its place as an unknown entry, and the file is never rewritten. The memory is `memory.md` beside the log.
+
+**What was tried with the real programs** on 2026-12-24, with a stand-in for the board:
+- A Claude main agent read the project memory from its instructions, handed the work to a seat with `task_assign`, and did not do it itself.
+- A Codex sub-agent read its task and reported it ready in a real turn. It needs `default_tools_approval_mode = "approve"` for the board's server. Without it, Codex asks through `mcpServer/elicitation/request`, which Globe declines, so every board call fails.
+- `--safe-mode` disables every MCP server. With `--setting-sources ""` and `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` in its place, the board loaded, and a test project's `CLAUDE.md`, `AGENTS.md`, hook and skill, the user's own plugins and Claude's automatic memory all stayed out. Check this again after each CLI update.
+
+Left out of the first version: reactions, private messages between agents, attachments, search, editing a post, and tasks that depend on each other.
 
 ### 4.6 Build order
 
@@ -363,7 +417,7 @@ Crash safety comes before the board, because a board that can wake agents unatte
 | 2 | Thread store v2, metadata and loading on open (§4.3, item 1) | Nothing | Startup time no longer depends on transcript size |
 | 3 | Event log, flush rules and compaction (§4.3, item 2) | Step 2 | Each recovery case in §8 gives its expected text and `next_seq`. Text sent before a 30 s pause is on disk within 2 s. |
 | 4 | Agent host (§4.4) and the data dir lock | Step 3 | The four tests in §4.4 pass |
-| 5 | Message board (§4.5) | Step 4 | With automatic wakes off, a mention starts no turn. With them on, a Claude agent and a Codex agent hold a conversation, and the limits stop it. |
+| 5 | Message board (§4.5), in this order: launch flags and tools, the board in the host, the screens, the phone and its alerts, cloud assistants | Step 4. Alerts and cloud assistants also need Globe Connect. | A main agent on Claude gives tasks to a Codex and a Claude seat, both report, and the user answers a question from Main Chat. The turn limit stops it. A host killed at any point sends no prompt twice. |
 | 6 | End idle agents and remove worktrees (§4.3, items 3 and 4) | Step 4 | Ten idle agents hold no process |
 
 ---
@@ -488,7 +542,8 @@ This section applies, because transcripts reach tens of megabytes per thread and
 | Engine to its clients | In-process calls | Rust types | The window and the phone listener | `globe-protocol` types stay out of the engine, so either can change alone. |
 | Listener to the phone app | WebSocket at `/ws` on loopback | JSON from `globe-protocol`, at most 1 MiB from the phone | `globe_remote` and `mobile/` | Both sides state their protocol versions first. [docs/remote-protocol.md](docs/remote-protocol.md) is the contract, and its examples in `fixtures/remote-protocol/` are replayed against the listener. |
 | Window to an engine in another process (built, unused until the host exists) | JSON lines over a Unix stream, size limit for each kind of line | JSON | The window's engine and the engine that owns the threads | Both ends are one build, which the first lines check. No compatibility rules. |
-| **Target:** board tools | MCP over stdio | JSON-RPC | Claude Code and Codex | Add optional arguments only. Agents read the tool description at each start, so wording can change. |
+| **Target:** board tools | MCP over stdio, from `globe board` | JSON-RPC | Claude Code and Codex | Agents read the tools at each start, so names and wording can change. |
+| **Target:** `globe board` to the host | JSON lines over `host/board.sock` | JSON | The two ends of one build | An agent keeps the pipe it started with, so a new host refuses an unknown key and the agent goes on without the board. |
 
 ### 7.2 Evolution rules
 
@@ -665,7 +720,8 @@ Globe writes each session to one store, so there are no dual writes. The provide
   - Outside Globe: the agent's CLI may keep its own transcript of that thread, and its model provider received the text. Globe can't delete either.
   - If the user wrote the post and deletes it before any agent reads it or is woken by it, no thread and no provider has a copy.
 - **Access control:** thread files, `spaces.json` and its copies have mode 0600.
-- **Sharing between providers:** today, text moves from one provider to another only through the explicit handoff. The board adds a second path that needs no approval for each post. Update the README's promise about earlier messages when the board ships.
+- **Sharing between providers:** today, text moves from one provider to another only through the explicit handoff. The board adds a second path that needs no approval for each post. The project memory is a third. Update the README's promise about earlier messages when the board ships.
+- **Alerts and cloud assistants, target:** an alert is sealed for the phone. What a cloud assistant is given is readable by the relay and by its maker, and the page that adds one says so (§4.5).
 - **Agent trust:** agent output and repository content are untrusted. Posts on the message board are untrusted too (§4.5). A worktree is not a sandbox. The user picks what an agent may do without asking before the first prompt of a thread: Manual, Auto or Bypass. Globe passes that choice on every launch, so the CLI's own settings don't decide it. A new thread starts on Manual. On Bypass nothing is asked, and Codex runs without its sandbox. Globe shows each permission request and offers **Stop**. Child processes don't inherit a parent CLI's identity or messaging channel.
 - **Human override:** **Stop**, **Deny**, and review before a commit, merge or push. A push first checks that the head the user reviewed is still the head.
 
@@ -692,13 +748,15 @@ A paired phone can send prompts and approve commands, so it can do what the user
 |---|---|---|---|
 | A crash cuts off every running agent | Lost work across all projects at once | §4.4 and §4.6, steps 1 to 4 | Owner to accept D13 |
 | An agent runs unsupervised between a host crash and the next host start (target) | It can run commands that nobody sees | Accept the gap, or add a watcher process that ends agents when the host dies | Owner, with D13 |
-| Agents that wake each other spend the user's allowance | Unexpected cost | Automatic wakes stay off until the user turns them on for a project (D17). The limits in §4.5 apply after that. | Owner to accept D17 and the limits in D14 |
+| Agents that start each other's turns spend the user's allowance | Unexpected cost | Only the main agent can cause a sub-agent's turn. The board stops after a number of turns without a word from the user (§4.5). | Built with step 5 |
+| The project memory carries a hidden instruction into every later agent | A misled agent keeps misleading others | Sub-agents can't write it, and the user can read and edit it. This lowers the risk and doesn't remove it. | Open |
+| Phone alerts need Apple's and Google's push services | No alerts without an Apple developer membership and a Firebase project | The owner sets them up before that part of step 5 | Owner |
 | A post carries a hidden instruction from one agent to another | A misled agent spreads bad instructions | Label posts as untrusted, and keep permission with the user. Labels lower the risk and don't remove it. | Open |
 | Connections that have not signed in count toward the listener's 8 | Another program, or another device on a shared tailnet, can keep a phone out by reconnecting | Each gets 10 s. Count signed-in phones apart if it happens. | Open |
 | One turn over 512 KiB is sent whole, and the phone app drops a connection that brings no whole message for 15 s | On a slow link that phone reconnects and asks again, and never catches up | Pages end at 20 turns or 512 KiB, and the write limit grows with size. Send large turns in parts if it happens. | Open |
 | A phone can't resume a paused queue or take a prompt out of it | After **Stop** or an error, queued prompts wait until someone is at the computer. New prompts from the phone still go out. | Add an operation to the protocol | Open |
 | Funnel or the handler can change while Globe runs | The page shows the old state until it is opened again | Funnel can't open port 8790. Every visit to the page reads Tailscale again. | Open |
-| Codex behavior after a crash, and Codex board posts in a real turn, are untested | The design may need a Codex-specific step | Test both before §4.6, steps 1 and 5 | Open |
+| Codex behavior after a crash is untested | The design may need a Codex-specific step | Test before §4.6, step 1 | Open |
 | Terminals and Run commands start from the window's process | A window crash would still cut them off after the agents move to the host | Decide whether the host owns them before §4.6, step 4 | Open |
 | Linux desktops may end the host together with the window | The crash guarantee could fail on some desktops | Run the first test in §4.4 on GNOME and KDE | Open |
 | Each save rewrites the whole transcript | Disk wear and battery drain on long runs. Dropped frames at 120 Hz on very long threads. | §4.3, item 2 | Owner to accept D10 |
@@ -719,6 +777,10 @@ Newest entries first. **Requested** marks a product direction that a contributor
 
 | # | Date | Decision | Alternatives considered | Why | Trade-off we accept |
 |---|---|---|---|---|---|
+| D34 | 2026-12-24 | **Requested:** a post that names the user, or a question, alerts the user's phones, at one of two levels. **Proposed:** the text is sealed for the phone. | Alerts with plain text. Alerts without any text. | The user can leave the computer while agents work. Sealed text keeps the promise that the relay can't read chats. | Needs Apple's and Google's push services, and a small native part in the phone app. |
+| D33 | 2026-12-24 | **Requested:** cloud assistants take seats on the board through the relay, which can read what they are given | A tunnel to the user's computer. A Notion page that both sides read. | They run on their makers' servers and need an address on the internet. The relay has one, and works while the computer sleeps. | The relay reads those posts, unlike chats. Two of the four assistants only look when they next run. |
+| D32 | 2026-12-24 | **Requested:** each space has a main agent, and only it gives work to others. This replaces D17 and the wakes in D14. **Proposed:** the states, tools and limits in §4.5. | Any agent wakes any other by a mention. One main agent for all spaces. | The user follows one agent instead of many chats. One source of work also means that two sub-agents can't keep each other busy. | The main agent is a bottleneck, and every report costs it a turn. |
+| D31 | 2026-12-24 | **Requested:** Full access includes merging and pushing | A switch of its own for it | The user picks access once, for each seat | On the other two levels an instruction and a rule ask first, which a determined agent can get around |
 | D27 | 2026-12-24 | **Requested:** the agents and phone access run in `globe host`, which outlives the window. Quit means stop, and closing only closes. | Keep one process. Keep phone access in the window. | A window crash or close costs no agent, and phones stay connected. | A process that can be running with nothing on screen. A host crash still interrupts every turn. |
 | D26 | 2026-12-24 | **Requested:** a window can link to an engine in another process. It holds copies of the threads, which take the same session events, and sends every change as a value. | A window that keeps no sessions and asks for what it draws. Send the events after the last `Seq` the window has. | Drawing code stays as it is and reads a thread without waiting. Sending a thread whole is simpler than proving that two processes agree about which events a number stands for after a crash. | Each process holds every thread. A thread that differs is sent whole. Both processes must be one build. |
 | D25 | 2026-12-23 | **Accepted: phone access** changes D4. Globe stays without an account or a cloud of its own, and a paired phone is a second device that reaches it through the user's Tailscale network. It is off until turned on. | Keep D4 and ship no phone access. Reach over the local network. A relay of Globe's own. | The phone app needs a way in, and Tailscale gives an encrypted one that only the user's devices are on. | The user installs Tailscale on both devices and trusts it. A lost phone with a key can run commands until it is removed or idle for 30 days. |
@@ -730,9 +792,9 @@ Newest entries first. **Requested** marks a product direction that a contributor
 | D19 | 2026-12-22 | Let GPUI reuse the sidebar, the switcher and the chat between frames, and build only the thread rows in view | Redraw everything each frame | A streamed batch costs 0.5 ms of UI thread time instead of 2 ms in a release build | Anything new the sidebar shows of a chat must be in `Chat::summary`. Views are not reused while a screen reader is on. |
 | D19b | 2026-12-22 | **Requested:** settled threads, and no sidebar row for a new thread without unsent text. **Proposed:** settle after a week without activity, and save the drafts of new threads to disk | Settle only by hand. Keep drafts in memory, or save them after the user opts in. | Most saved threads are old, and hid the current ones. A highlighted draft that vanished on quit would lose the user's text. | Draft text is on disk unencrypted, like the transcripts. The week is not configurable. |
 | D18 | 2026-12-22 | Share turns and blocks between a session, its queued saves and the transcript view (`Arc` with copy on write) | Clone on another thread. Wait for D10. | A save and the first view of a thread no longer copy its text. The file format stays the same. | The first change to a block after a save copies that block |
-| D17 | 2026-12-21 | **Proposed:** a mention wakes an idle agent only in a project where the user turned on automatic wakes | Wakes on by default, as an earlier draft had it. Ask the user before each wake. | A wake can spend the user's allowance and send post text to another provider before the user opens the board | Mentions wait for an agent to read them during a turn unless the user enables automatic wakes for that project. |
+| D17 | 2026-12-21 | **Replaced by D32:** a mention wakes an idle agent only in a project where the user turned on automatic wakes | Wakes on by default, as an earlier draft had it. Ask the user before each wake. | A wake can spend the user's allowance and send post text to another provider before the user opens the board | Mentions wait for an agent to read them during a turn unless the user enables automatic wakes for that project. |
 | D16 | 2026-12-21 | **Requested:** `SYSTEM_DESIGN.md` is Globe's architecture document | Notes spread over CLAUDE.md and the README | Contributors and agents need one place to look | Every design change must update this file |
-| D15 | 2026-12-21 | **Proposed:** start Claude with `--setting-sources ""` in place of `--safe-mode` | Reach the board through shell commands | `--safe-mode` disables the board's MCP server. Both kept a test project's `CLAUDE.md`, hook and skill out. | Globe must check that the new flag keeps blocking other customizations after each CLI update |
+| D15 | 2026-12-21 | **Proposed:** start Claude with `--setting-sources ""` and `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` in place of `--safe-mode` | Reach the board through shell commands | `--safe-mode` disables the board's MCP server. Both kept a test project's `CLAUDE.md`, hook and skill out. | Globe must check that the new flag keeps blocking other customizations after each CLI update |
 | D14 | 2026-12-21 | **Requested:** a built-in message board that agents use to talk to each other. **Proposed:** the design in §4.5. | Connect to Slack, Discord or GitHub. Use Claude's own agent messaging. | Agents need a way to talk that Globe controls and the user can see. MCP works with both providers. | Agent text crosses providers. Wakes cost usage. |
 | D13 | 2026-12-21 | **Requested:** surviving a crash is the first goal. **Proposed:** a separate agent host process. This moves the lock in D12 into the host. | Harden the single process only. One host process per agent. | A single process loses every agent to one drawing bug. One host per agent would need another process to own the board and the files. | A local protocol to version and test, and a second process. Agents run unsupervised between a host crash and the next host start. |
 | D12 | 2026-12-21 | **Proposed:** a **Remove checkout** action for worktrees, and an advisory lock on the data dir | Delete worktrees automatically on archive | Worktree disk grows without limit. A second instance can overwrite files. | Removing a checkout is a manual step |
@@ -759,7 +821,7 @@ Start here unless a section above gives a reason not to.
 | Thread storage | JSON files per thread, written by the one archive worker | A query must cross threads. Add SQLite as a derived index first, not as the store. |
 | Concurrency | OS threads, `async_channel` and GPUI's executors, in two processes once §4.4 ships | Never add an async runtime such as tokio without a measured need. |
 | New provider | One module that turns the CLI's messages into `session::Event`, plus a variant in `Provider` | The enum stops fitting, and a design note says why. |
-| Communication between agents | The message board, with mentions | Never pass text between agents out of the user's sight. |
+| Communication between agents | The message board, with tasks from the main agent | Never pass text between agents out of the user's sight. |
 | Search | None | F11 ships. |
 | Cache | None. The in-memory `Session` is the working copy. | A measurement shows a slow read. |
 | Long lists | Virtualized, with measured row heights | Never. |

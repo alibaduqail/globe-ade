@@ -893,7 +893,7 @@ impl Thread {
         catalog: &Catalog,
         updates: impl IntoIterator<Item = Update>,
     ) -> Option<BlockId> {
-        let before = self.state();
+        let before = (self.state(), self.at_work());
         let active = self.replying();
         let model = self.active_choice().clone();
         let mut checkpoint = false;
@@ -1000,7 +1000,7 @@ impl Thread {
             }
             self.unread = true;
         }
-        if before != self.state() || checkpoint {
+        if before != (self.state(), self.at_work()) || checkpoint {
             self.changed();
             other = true;
         }

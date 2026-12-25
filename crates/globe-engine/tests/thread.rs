@@ -10,7 +10,7 @@ use common::{RESULT, replay};
 use globe_core::{
     claude,
     runtime::Update,
-    session::{Command, Decision, ItemContent, Outcome, TurnState},
+    session::{Command, Decision, Event, ItemContent, Outcome, Task, TurnState},
 };
 use globe_engine::{
     archive::Worker,
@@ -392,6 +392,32 @@ fn a_thread_is_not_done_while_its_agent_still_runs_something() {
     owner.run_until(|thread| turns(thread) == 2 && !thread.busy());
     assert_eq!(owner.thread.state(), State::Done);
     owner.thread.toggle_archive().unwrap();
+}
+
+/// The list puts a thread that is at work in another place than one that failed.
+#[test]
+fn the_end_of_background_work_is_news_also_after_a_failed_reply() {
+    let mut owner = Owner::new("#!/bin/sh\n");
+    let task = serde_json::json!([{ "id": "t", "description": "Build" }]);
+    let tasks: Vec<Task> = serde_json::from_value(task).unwrap();
+    let started = [
+        Event::Sent(Command::Prompt("Build it".into())),
+        Event::Background { tasks },
+        Event::TurnFinished {
+            outcome: Outcome::Failed { errors: Vec::new() },
+        },
+    ];
+    let _ = owner
+        .thread
+        .receive(&owner.catalog, started.map(Update::Event));
+    owner.carry_out();
+    let summary = owner.thread.summary();
+    assert!(summary.at_work && summary.state == State::Failed);
+    let ended = Event::Background { tasks: Vec::new() };
+    let _ = owner.thread.receive(&owner.catalog, [Update::Event(ended)]);
+    assert!(!owner.thread.at_work());
+    let effects = owner.thread.take_effects();
+    assert!(effects.iter().any(|e| matches!(e, Effect::Changed)));
 }
 
 #[test]

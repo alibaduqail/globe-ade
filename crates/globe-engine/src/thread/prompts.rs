@@ -6,7 +6,7 @@ use super::{
     submission::{Confirmed, Submission},
 };
 use crate::{accounts::Provider, history::Delivered, models::Catalog};
-use globe_core::{git::Checked, runtime, session::Command};
+use globe_core::{git::Checked, login_shell, runtime, session::Command};
 
 impl Thread {
     /// What pressing Send means. During a reply the text joins the queue.
@@ -159,7 +159,7 @@ impl Thread {
 
     /// Whether there is a CLI to start for this provider.
     pub(crate) fn can_launch(&self, provider: Provider) -> bool {
-        self.executable.is_some() || provider.program().is_some()
+        self.executable.is_some() || provider.program().is_some() || login_shell::asking()
     }
 
     fn missing_provider(&mut self) -> Refusal {

@@ -13,6 +13,9 @@ use std::{
 pub(crate) struct Catalog {
     lists: engine::Catalog,
     refreshing: HashSet<Provider>,
+    /// Every refresh asked for, since tests don't run the CLIs.
+    #[cfg(test)]
+    pub asked: usize,
 }
 
 impl Global for Catalog {}
@@ -48,12 +51,17 @@ pub(crate) fn initialize(cx: &mut App) {
     cx.set_global(Catalog {
         lists,
         refreshing: HashSet::new(),
+        #[cfg(test)]
+        asked: 0,
     });
-    refresh(cx);
 }
 
 /// Asks both CLIs again in the background. The current lists stay in use until they answer.
 pub(crate) fn refresh(cx: &mut App) {
+    #[cfg(test)]
+    {
+        cx.global_mut::<Catalog>().asked += 1;
+    }
     if cx.background_executor().is_test() {
         return;
     }

@@ -1,7 +1,10 @@
 //! The folder a thread works in. Nothing starts before it has been checked.
 use super::{Effect, Refusal, Thread, submission::Submission};
 use crate::{archive::Created, history::Record, models::Catalog};
-use globe_core::git::{self, Checked, Target, Workspace, Worktree};
+use globe_core::{
+    git::{self, Checked, Target, Workspace, Worktree},
+    login_shell,
+};
 use std::path::PathBuf;
 
 /// What a folder is being readied for.
@@ -166,7 +169,8 @@ impl Thread {
         &mut self,
         purpose: Purpose,
     ) -> Result<Option<(Checked, Purpose)>, Refusal> {
-        if self.record.worktree().is_some() {
+        // The check also waits for the user's PATH, off this thread.
+        if self.record.worktree().is_some() || login_shell::asking() && !self.needs_worktree() {
             self.check_workspace(purpose)?;
         } else if self.needs_worktree() {
             self.create_checkout(self.default_branch(), None, Some(purpose))?;

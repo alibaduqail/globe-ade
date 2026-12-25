@@ -1,7 +1,10 @@
 //! One foreground process group per thread. Only the Run panel starts commands.
 use crate::press::{Fixed, Press};
 use async_channel::{Sender, bounded};
-use globe_core::git::{Checked, Workspace};
+use globe_core::{
+    git::{Checked, Workspace},
+    login_shell,
+};
 use gpui::{prelude::*, *};
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 use std::{
@@ -53,20 +56,26 @@ fn execute(
         return Ok("Stopped".into());
     }
     let (mut input, output) = io::pipe()?;
-    let mut process = Command::new(if cfg!(target_os = "linux") {
-        "/bin/bash"
+    // The same shell as in Terminal. Once Globe has what its start files set up,
+    // it must not read them again: macOS would move its own folders to the front.
+    let known = login_shell::variables();
+    let mut process = Command::new(login_shell::program());
+    if let Some(known) = &known {
+        process.envs(known.iter().map(|(name, value)| (name, value)));
     } else {
-        "/bin/zsh"
-    })
-    .args(["-lc", &command])
-    .current_dir(&cwd)
-    .env("PWD", &cwd)
-    .envs(variables)
-    .process_group(0)
-    .stdin(Stdio::null())
-    .stdout(output.try_clone()?)
-    .stderr(output)
-    .spawn()?;
+        process.arg("-l");
+    }
+    let mut process = process
+        .args(["-c", &command])
+        .current_dir(&cwd)
+        .env("PWD", &cwd)
+        .env("PATH", login_shell::path())
+        .envs(variables)
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(output.try_clone()?)
+        .stderr(output)
+        .spawn()?;
     let pid = Pid::from_child(&process);
     control.pid = Some(pid);
     drop(control);
@@ -169,6 +178,7 @@ impl Runner {
         self.stop = Some(stop.clone());
         let (tx, rx) = bounded(32);
         thread::spawn(move || {
+            login_shell::wait();
             let status = workspace
                 .check()
                 .map_err(io::Error::other)
@@ -272,7 +282,8 @@ impl Render for Runner {
 
 #[cfg(test)]
 mod tests {
-    use super::{Checked, Runner, Stop, Update, Workspace, bounded, execute};
+    use super::{Checked, Runner, Stop, Update, Workspace, bounded, execute, login_shell};
+    use std::{env, fs, path::Path, process::Command};
 
     fn checked(project: &std::path::Path) -> Checked {
         Workspace::Project(project.to_owned()).check().unwrap()
@@ -302,6 +313,57 @@ mod tests {
         }
         assert!(String::from_utf8_lossy(&output).contains("one\ntwo\n"));
     }
+
+    const FOLDER: &str = "GLOBE_TEST_RUN_FOLDER";
+
+    /// Not a test by itself. The one below runs it in a process of its own,
+    /// because the answer of the user's shell belongs to the whole process.
+    #[test]
+    #[ignore = "run by the test below"]
+    fn run() {
+        let folder = env::var_os(FOLDER).expect("started by the test below");
+        login_shell::learn();
+        login_shell::wait();
+        let (tx, _rx) = bounded(8);
+        let command = "{ uname; printf %s \"$ANSWER $OWN\"; } > result".into();
+        let own = vec![("OWN".into(), "space".into())];
+        let status = execute(
+            checked(Path::new(&folder)),
+            command,
+            own,
+            tx,
+            Stop::default(),
+        );
+        assert_eq!(status.unwrap(), "Succeeded");
+    }
+
+    #[test]
+    fn a_command_finds_what_the_start_files_of_the_shell_set_up() {
+        let home = tempfile::tempdir().unwrap();
+        fs::create_dir(home.path().join("tools")).unwrap();
+        // It has to win over the system's own.
+        let tool = "#!/bin/sh\necho mine\n";
+        globe_testing::script(&home.path().join("tools/uname"), tool);
+        for file in [".zshrc", ".bashrc"] {
+            let setup = "echo Welcome\nexport PATH=\"$HOME/tools:$PATH\" ANSWER=42 OWN=shell\n";
+            fs::write(home.path().join(file), setup).unwrap();
+        }
+        let status = Command::new(env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "runner::tests::run"])
+            .env(FOLDER, home.path())
+            .env("HOME", home.path())
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env_remove("SHELL")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let result = fs::read_to_string(home.path().join("result")).unwrap();
+        assert_eq!(result, "mine\n42 space");
+    }
+
     #[test]
     fn stop_ends_the_process_group() {
         let tmp = tempfile::tempdir().unwrap();

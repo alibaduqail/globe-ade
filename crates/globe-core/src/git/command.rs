@@ -1,4 +1,7 @@
-use crate::process::{Leftovers, Limit, capture};
+use crate::{
+    login_shell,
+    process::{Leftovers, Limit, capture},
+};
 use std::{
     ffi::OsStr,
     path::Path,
@@ -9,6 +12,11 @@ use std::{
 const LIMIT: usize = 16 * 1024 * 1024;
 
 pub(super) fn run(dir: &Path, args: &[&OsStr]) -> Result<Output, String> {
+    let command = args.first().and_then(|name| name.to_str());
+    if runs_hooks(args) || matches!(command, Some("worktree" | "add" | "restore")) {
+        // Hooks, signing and filters such as Git LFS are the user's own programs.
+        login_shell::wait();
+    }
     let mut cmd = Command::new("/usr/bin/git");
     // An inherited Git environment can silently redirect the index or working tree.
     for (name, _) in std::env::vars_os() {
@@ -23,7 +31,8 @@ pub(super) fn run(dir: &Path, args: &[&OsStr]) -> Result<Output, String> {
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_MERGE_AUTOEDIT", "no")
         .env("GIT_EDITOR", "false")
-        .env("GIT_SSH_COMMAND", "/usr/bin/ssh -o BatchMode=yes")
+        .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
+        .env("PATH", login_shell::path())
         .args([
             "--no-pager",
             "--literal-pathspecs",

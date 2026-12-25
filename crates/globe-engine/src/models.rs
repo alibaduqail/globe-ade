@@ -1,7 +1,7 @@
 //! The models each provider offers. The provider's own CLI is the only source, so nothing here
 //! lists a model by name.
 use crate::accounts::{self, Provider};
-use globe_core::{claude, process::stop_group, runtime::CLAUDE_EFFORTS};
+use globe_core::{claude, login_shell, process::stop_group, runtime::CLAUDE_EFFORTS};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -291,6 +291,7 @@ fn ask(
     publish: &Lists,
     talk: impl FnOnce(ChildStdin, BufReader<ChildStdout>, &dyn Fn(Vec<Group>)) + Send + 'static,
 ) -> Result<(), &'static str> {
+    login_shell::wait();
     let program = provider
         .program()
         .ok_or("Not installed. Open Settings → AI subscriptions.")?;

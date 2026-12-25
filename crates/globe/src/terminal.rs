@@ -1,9 +1,9 @@
 //! The chat retains this pane while hidden. Dropping Rio's entity ends its PTY.
 use crate::press::{Fixed, Press};
-use globe_core::git::Checked;
+use globe_core::{git::Checked, login_shell};
 use gpui::{prelude::*, *};
 use gpui_rio::{TerminalColor, TerminalOptions, TerminalStyle, TerminalTheme};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 // Rio 0.1 uses GPUI's previous names for scroll events and handlers.
 #[allow(deprecated)]
@@ -49,16 +49,7 @@ impl TerminalPane {
         let shell = if cfg!(test) {
             "/bin/sh".into()
         } else {
-            std::env::var("SHELL")
-                .ok()
-                .filter(|shell| Path::new(shell).is_absolute())
-                .unwrap_or_else(|| {
-                    if cfg!(target_os = "linux") {
-                        "/bin/bash".into()
-                    } else {
-                        "/bin/zsh".into()
-                    }
-                })
+            login_shell::program().display().to_string()
         };
         let options = TerminalOptions::new(&shell, &cwd, style());
         let terminal = Terminal::spawn(options, cx).map_err(|error| error.to_string());

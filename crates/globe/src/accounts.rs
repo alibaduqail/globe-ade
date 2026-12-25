@@ -2,10 +2,14 @@
 //!
 //! Their output can hold an email address or part of a key. None of it leaves this file.
 
-use globe_core::process::{Leftovers, Limit, capture};
+use globe_core::{
+    login_shell,
+    process::{Leftovers, Limit, capture},
+};
 pub(crate) use globe_engine::accounts::{Provider, command};
 use serde::Deserialize;
 use std::{
+    path::PathBuf,
     process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
@@ -17,7 +21,7 @@ const OUTPUT_LIMIT: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Status {
-    /// The CLI is not in a trusted install location.
+    /// The CLI is in no folder that the user's shell or Globe looks in.
     Missing,
     SignedOut,
     /// Signed in with a subscription account. Holds the plan name when the CLI reports a known one.
@@ -28,9 +32,19 @@ pub(crate) enum Status {
     Unavailable,
 }
 
-/// Blocks for up to 10 seconds. Call it off the main thread.
+fn installed(provider: Provider) -> Option<PathBuf> {
+    login_shell::wait();
+    provider.program().or_else(|| {
+        // An installer can have added its folder to the user's PATH since.
+        login_shell::learn();
+        login_shell::wait();
+        provider.program()
+    })
+}
+
+/// Blocks for up to half a minute. Call it off the main thread.
 pub(crate) fn status(provider: Provider) -> Status {
-    let Some(program) = provider.program() else {
+    let Some(program) = installed(provider) else {
         return Status::Missing;
     };
     let mut command = command(program);

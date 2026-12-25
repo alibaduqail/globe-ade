@@ -11,6 +11,7 @@ use crate::{
 };
 use async_channel::{Receiver, Sender};
 use globe_core::{
+    login_shell,
     runtime::Permissions,
     session::{Ask, Question, RequestId, TurnState},
 };
@@ -275,7 +276,7 @@ impl Engine {
         if lock(&self.0.program).is_some() {
             return true;
         }
-        provider.program().is_some()
+        provider.program().is_some() || login_shell::asking()
     }
 
     /// Runs a change on a thread that is here.

@@ -26,6 +26,7 @@ use async_io::{Timer, block_on};
 use futures_lite::future::FutureExt;
 use globe_core::{
     git::{Checked, Workspace},
+    login_shell,
     runtime::Update,
     session::{BlockId, Event, RequestId},
 };
@@ -302,6 +303,7 @@ impl Engine {
 
     /// The desktop's spaces, in its order.
     pub fn set_spaces(&self, spaces: Vec<Space>) {
+        login_shell::set_projects(spaces.iter().map(|space| space.root.clone()).collect());
         let mut lists = lock(&self.0.lists);
         // One that comes back has its threads to load again.
         lists
@@ -679,6 +681,8 @@ impl ThreadHandle {
 
     fn check(&self, workspace: Workspace) {
         self.engine.wait_while_held();
+        // The agent may be in a folder that only the user's shell knows.
+        login_shell::wait();
         let result = workspace.check();
         self.act(By::Engine, |inner| {
             inner.thread.checked(&self.engine.catalog(), result)

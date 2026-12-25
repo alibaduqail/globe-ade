@@ -3,7 +3,6 @@
 
 use std::cell::Cell;
 use std::collections::HashSet;
-use std::env;
 use std::future::poll_fn;
 use std::io::{self, Error, ErrorKind};
 use std::os::unix::process::CommandExt;
@@ -27,6 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::claude::{self, Decoder};
 use crate::git::Checked;
+use crate::login_shell;
 use crate::session::{Command, Event, RequestExpiry, Session, SessionId};
 
 pub(crate) mod codex;
@@ -271,18 +271,11 @@ async fn run(
 }
 
 fn launch(executable: &Path, cwd: &Path, protocol: &Protocol) -> io::Result<Child> {
-    // Finder's PATH can omit Homebrew's Node interpreter. Never let a
-    // relative PATH entry resolve against the selected project.
-    let path = env::var_os("PATH").unwrap_or_default();
-    let folders = ["/opt/homebrew/bin", "/usr/local/bin"]
-        .into_iter()
-        .map(PathBuf::from)
-        .chain(env::split_paths(&path).filter(|dir| dir.is_absolute()));
     let mut process = Process::new(executable);
     process
         .current_dir(cwd)
         .env("PWD", cwd)
-        .env("PATH", env::join_paths(folders).map_err(Error::other)?)
+        .env("PATH", login_shell::agent_path())
         .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

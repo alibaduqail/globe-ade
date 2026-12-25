@@ -13,6 +13,7 @@ use crate::{
     theme::{self, Accent, Theme},
     work::{self, Part},
 };
+use globe_core::login_shell;
 use globe_engine::engine::{Engine, Feed};
 use gpui::{prelude::*, *};
 use pane::{Pane, reusable};
@@ -253,6 +254,11 @@ impl Shell {
             this.insert(project, window, cx);
         }
         this.share_spaces();
+        if !test {
+            // After the spaces, which can't supply an agent's program.
+            login_shell::learn();
+            crate::models::refresh(cx);
+        }
         for (index, reply) in threads {
             this.receive_threads(index, reply, window, cx);
         }

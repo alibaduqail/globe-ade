@@ -44,6 +44,10 @@ use signal_hook::{
     low_level,
 };
 
+/// A Linux desktop finds the launcher and icon of a window by this name. It is
+/// also the bundle identifier on macOS.
+const APP_ID: &str = "app.globe-ade.globe";
+
 fn initialize(cx: &mut App) {
     gpui_component::init(cx);
     gpui_component::Theme::change(gpui_component::ThemeMode::Dark, None, cx);
@@ -129,6 +133,7 @@ pub fn run() {
                     traffic_light_position: Some(point(px(10.), px(15.))),
                 }),
                 window_background: WindowBackgroundAppearance::Blurred,
+                app_id: Some(APP_ID.into()),
                 ..Default::default()
             },
             move |window, cx| {
@@ -140,4 +145,24 @@ pub fn run() {
         .detach_and_log_err(cx);
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::APP_ID;
+
+    #[test]
+    fn the_launcher_the_bundle_and_the_window_share_one_name() {
+        let launcher = include_str!("../../../assets/linux/app.globe-ade.globe.desktop");
+        for key in ["Icon", "StartupWMClass"] {
+            assert!(launcher.contains(&format!("\n{key}={APP_ID}\n")), "{key}");
+        }
+        for script in [
+            include_str!("../../../assets/linux/install.sh"),
+            include_str!("../../../scripts/bundle.sh"),
+            include_str!("../../../scripts/package.sh"),
+        ] {
+            assert!(script.contains(APP_ID));
+        }
+    }
 }

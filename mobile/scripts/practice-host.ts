@@ -385,7 +385,8 @@ function handle(socket: WebSocket, message: Message) {
       case 'set_username':
         if (message.username === 'builder') return fail('failed', 'An agent in paper-planes has that name.');
         username = message.username;
-        return reply({ kind: 'done' });
+        reply({ kind: 'done' });
+        return watchers(BOARDS, (watch) => ({ type: 'boards', watch, username, boards: boards.list() }));
     }
   }
   if (!state) return fail('not_found', 'That thread is gone.');

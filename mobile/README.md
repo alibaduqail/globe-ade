@@ -37,10 +37,13 @@ The practice computer's folder is new each time, so after you restart it the app
 | --- | --- |
 | `old`, `new` | The computer speaks an older or newer protocol |
 | `plain` | The computer is an older one that has none of the [optional parts](../docs/remote-protocol.md#connect). Again, and it has them |
-| `lose` | The next prompt gets no answer, so its outcome is unknown |
+| `lose` | The next prompt or post gets no answer, so its outcome is unknown |
 | `restart` | Globe restarts and keeps the pairing |
 | `swap` | The open request is replaced by another |
 | `forget` | The next answer arrives too late |
+| `ask`, `mention` | An agent asks a question, or mentions you, in `# main-chat` |
+| `pause` | The board is paused. Again, and it isn't |
+| `finish` | The task that was ready is done, so its page takes no more posts |
 | `gone` | The changed files are gone. A file that is still in the list can't be opened |
 | `empty` | No projects and no threads |
 | `reset` | Back to the start |
@@ -48,6 +51,8 @@ The practice computer's folder is new each time, so after you restart it the app
 It also has a thread with tables, a quote, links, raw HTML and shortened tool output, and a failed turn with an error. "Tidy the settings page" has a paused queue with three prompts, "Rename the color tables" has a lost session, and each project has an archived thread.
 
 "Tidy the settings page" also has changes, in the menu of the thread: an edited, a large, a binary and a new file, one with only new permissions, one that is a single long line, and a deleted one. "Explain how the theme works" has a worktree with no changes. The others have no worktree, so they show a reason.
+
+Each project has a [message board](../docs/remote-protocol.md) with invented agents, one of them from a provider that the app has no logo for. An agent answers what you post a moment later. The name `builder` is taken.
 
 ### Globe Connect
 
@@ -80,6 +85,8 @@ Call a command with `curl 127.0.0.1:8798/NAME`. Start with `first` or `empty`.
 | `laptop-off`, `laptop-on`, `box-off`, `box-on` | Globe stops or starts there |
 | `laptop-old` | Globe on Laptop is too old for the app. Again, and it is good |
 | `laptop-same` | Laptop says that it is the computer on port 8787. Pair with that one too |
+| `alert`, `alert-chat` | Prints a sealed alert of Laptop: about a post, or about a chat that waits. Turn alerts on in the app first |
+| `alert-bad` | Prints one that can't be opened |
 | `remove` | Laptop removes the phone |
 | `unlisted` | The relay says that the phone is not on the list |
 | `fork` | Laptop signs two lists, which must never be |
@@ -106,6 +113,22 @@ npx expo run:ios --configuration Release
 ```
 
 The camera, key storage, haptics and clipboard are native parts. The simulator has no camera, so scan a QR code on a real phone.
+
+### Alerts
+
+`plugins/alerts/` is a config plugin. `npx expo prebuild` puts it in `ios/` as a second target, `GlobeAlerts`, with the bundle id of the app and `.alerts` behind it. iOS starts it for each alert, and it opens what a computer sealed ("Alerts" in [docs/globe-connect.md](../docs/globe-connect.md)). The app leaves it a key of its own in a Keychain group that both share, `group.<bundle id>.alerts`. For an iPhone, both bundle ids need that App Group, and the app needs Push Notifications.
+
+`test/alert-opener.test.ts` runs the Swift that opens an alert, on a Mac. A simulator shows an alert like this:
+
+```sh
+curl -s 127.0.0.1:8798/alert | xcrun simctl push booted dev.globe.mobile -
+```
+
+`simctl push` doesn't start the extension, so this shows the words from outside the seal. Only an alert that came through Apple shows whether iOS starts it. To try where a tap leads, push what the extension hands on, with the id of a listed computer:
+
+```json
+{"aps":{"alert":{"title":"Codex PR tester","body":"Hello"}},"globe":{"by":"<device id>","space":"space-1","entry":72,"task":70}}
+```
 
 ### The sealed database
 

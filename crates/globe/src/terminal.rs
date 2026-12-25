@@ -336,18 +336,35 @@ mod tests {
             .detach();
         });
         cx.simulate_resize(size(px(700.), px(400.)));
-        cx.run_until_parked();
+        // Someone types once there is a prompt. What reads the start files of the
+        // shell could take the keys that come before.
+        wait_for(&pane, cx, "a prompt", |cx| {
+            !text(&pane, cx).trim().is_empty()
+        });
         (pane, actions, cx)
     }
 
+    /// What the terminal shows, and what has scrolled away.
+    fn text(pane: &Entity<TerminalPane>, cx: &mut VisualTestContext) -> String {
+        pane.read_with(cx, |pane, cx| {
+            let Ok((terminal, _)) = &pane.terminal else {
+                panic!("no shell")
+            };
+            terminal.read(cx).text()
+        })
+    }
+
     fn wait_for(
+        pane: &Entity<TerminalPane>,
         cx: &mut VisualTestContext,
         what: &str,
         ready: impl Fn(&mut VisualTestContext) -> bool,
     ) {
         let deadline = Instant::now() + Duration::from_secs(20);
         while !ready(cx) {
-            assert!(Instant::now() < deadline, "waited for {what}");
+            if Instant::now() > deadline {
+                panic!("waited for {what} in:\n{}", text(pane, cx).trim_end());
+            }
             std::thread::sleep(Duration::from_millis(10));
             cx.executor().advance_clock(Duration::from_millis(20));
             cx.run_until_parked();
@@ -361,18 +378,10 @@ mod tests {
 
     /// Waits until the program has written `text` at the start of a line, which
     /// the command that was typed doesn't.
-    fn wait_for_line(pane: &Entity<TerminalPane>, cx: &mut VisualTestContext, text: &str) {
-        wait_for(cx, text, |cx| {
-            pane.read_with(cx, |pane, cx| {
-                let Ok((terminal, _)) = &pane.terminal else {
-                    panic!("no shell")
-                };
-                terminal
-                    .read(cx)
-                    .text()
-                    .lines()
-                    .any(|line| line.starts_with(text))
-            })
+    fn wait_for_line(pane: &Entity<TerminalPane>, cx: &mut VisualTestContext, start: &str) {
+        wait_for(pane, cx, start, |cx| {
+            let text = text(pane, cx);
+            text.lines().any(|line| line.starts_with(start))
         });
     }
 
@@ -430,11 +439,8 @@ mod tests {
             delta: ScrollDelta::Lines(point(0., -2.)),
             ..Default::default()
         });
-        wait_for(cx, "two presses of Down", |cx| {
-            pane.read_with(cx, |pane, cx| {
-                let text = pane.terminal.as_ref().ok().unwrap().0.read(cx).text();
-                text.replace(' ', "").contains(r"033[B033[B")
-            })
+        wait_for(&pane, cx, "two presses of Down", |cx| {
+            text(&pane, cx).replace(' ', "").contains(r"033[B033[B")
         });
     }
 

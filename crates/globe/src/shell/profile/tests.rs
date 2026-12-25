@@ -228,7 +228,7 @@ fn overrides_stay_with_their_thread_and_pins_stay_with_their_space(cx: &mut Test
 
 #[gpui::test]
 fn swiping_the_rail_keeps_the_content_card_in_place(cx: &mut TestAppContext) {
-    use gpui::{ScrollDelta, ScrollEvent, TouchPhase, point};
+    use gpui::{ScrollEvent, TouchPhase, point};
     let (shell, w) = setup(cx);
     let dir = tempfile::tempdir().unwrap();
     click(w, "space-menu");
@@ -238,9 +238,10 @@ fn swiping_the_rail_keeps_the_content_card_in_place(cx: &mut TestAppContext) {
     w.update(|_, app| app.set_reduce_motion(false));
     let original = w.debug_bounds("card").unwrap();
     for (amount, phase) in [(50., TouchPhase::Started), (50., TouchPhase::Moved)] {
+        let delta = crate::shell::tests::touchpad(w, amount, 0.);
         w.simulate_event(ScrollEvent {
             position: point(px(80.), px(175.)),
-            delta: ScrollDelta::Pixels(point(px(amount), px(0.))),
+            delta,
             touch_phase: phase,
             ..Default::default()
         });

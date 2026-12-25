@@ -245,6 +245,14 @@ fn pick(cx: &mut VisualTestContext, name: &'static str) {
     click(cx, name);
 }
 
+/// What GPUI reports for fingers that move this far on a touchpad. On Linux it is
+/// three times as much. See `Swipe::distance`.
+pub(super) fn touchpad(cx: &mut VisualTestContext, x: f32, y: f32) -> ScrollDelta {
+    let linux = cx.update(|_, cx| cx.platform_info().os == gpui::OperatingSystem::Linux);
+    let by = point(px(x), px(y));
+    ScrollDelta::Pixels(if linux { by * 3. } else { by })
+}
+
 fn swipe(cx: &mut VisualTestContext, x: f32, y: f32, phase: TouchPhase) {
     let position = cx
         .debug_bounds("card")
@@ -252,9 +260,10 @@ fn swipe(cx: &mut VisualTestContext, x: f32, y: f32, phase: TouchPhase) {
         .unwrap()
         .center();
     cx.simulate_mouse_move(position, None, Modifiers::default());
+    let delta = touchpad(cx, x, y);
     cx.simulate_event(ScrollEvent {
         position,
-        delta: ScrollDelta::Pixels(point(px(x), px(y))),
+        delta,
         touch_phase: phase,
         ..Default::default()
     });
@@ -353,9 +362,10 @@ fn swiping_changes_space_but_vertical_scrolling_does_not(cx: &mut TestAppContext
     click(cx, "graph-toggle");
     assert_eq!(shell.read_with(cx, |s, _| s.active), 1);
     assert!(cx.debug_bounds("back").is_some());
+    let delta = touchpad(cx, 110., -1.);
     cx.simulate_event(ScrollEvent {
         position: point(px(100.), px(390.)),
-        delta: ScrollDelta::Pixels(point(px(110.), px(-1.))),
+        delta,
         touch_phase: TouchPhase::Started,
         ..Default::default()
     });
@@ -540,9 +550,10 @@ fn two_finger_rotation_owns_the_graph_but_the_sidebar_still_switches_spaces(
     assert_ne!(spun, direct);
     finish_slide(cx);
     assert_eq!(direct, orientation(cx));
+    let delta = touchpad(cx, 120., 0.);
     cx.simulate_event(ScrollEvent {
         position: point(px(90.), px(240.)),
-        delta: ScrollDelta::Pixels(point(px(120.), px(0.))),
+        delta,
         touch_phase: TouchPhase::Started,
         ..Default::default()
     });

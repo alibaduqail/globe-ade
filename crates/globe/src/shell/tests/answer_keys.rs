@@ -455,9 +455,7 @@ fn the_deny_key_declines_the_request_on_screen(cx: &mut TestAppContext) {
             is_held,
             prefer_character_input: false,
         });
-        if !is_held {
-            cx.simulate_event(KeyUpEvent { keystroke });
-        }
+        cx.simulate_event(KeyUpEvent { keystroke });
         cx.run_until_parked();
     };
     // The same rule as for the allow key: not at once, and not again while held.

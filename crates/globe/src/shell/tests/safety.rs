@@ -272,9 +272,15 @@ fn scrolling_sideways_in_a_tool_or_picker_stays_in_the_space(cx: &mut TestAppCon
 fn every_thread_and_tool_has_a_key_that_all_keyboards_have(cx: &mut TestAppContext) {
     let (shell, w) = window(cx);
     list(&shell, w, &["one", "two", "three"]);
-    w.simulate_keystrokes("secondary-alt-down");
+    // A desktop on Linux often uses the arrows with these keys itself.
+    let linux = w.update(|_, cx| cx.platform_info().os == OperatingSystem::Linux);
+    let (next, previous) = match linux {
+        true => ("ctrl-pagedown", "ctrl-pageup"),
+        false => ("secondary-alt-down", "secondary-alt-up"),
+    };
+    w.simulate_keystrokes(next);
     assert_eq!(title(&shell, w), "two");
-    w.simulate_keystrokes("secondary-alt-up");
+    w.simulate_keystrokes(previous);
     assert_eq!(title(&shell, w), "one");
     w.simulate_keystrokes("secondary-shift-e");
     assert!(w.debug_bounds("settings-panel").is_some());

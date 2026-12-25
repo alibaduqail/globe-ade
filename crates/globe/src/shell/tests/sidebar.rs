@@ -195,9 +195,10 @@ fn a_swipe_over_a_table_scrolls_it_and_stays_in_the_space(cx: &mut TestAppContex
     feed(&reader, w, vec![prompt(), reply, finished()]);
     let active = |w: &VisualTestContext| shell.read_with(w, |s, _| s.active);
     let swipe = |position, w: &mut VisualTestContext| {
+        let delta = super::touchpad(w, -100., 0.);
         w.simulate_event(gpui::ScrollEvent {
             position,
-            delta: gpui::ScrollDelta::Pixels(point(px(-100.), px(0.))),
+            delta,
             touch_phase: gpui::TouchPhase::Started,
             ..Default::default()
         });

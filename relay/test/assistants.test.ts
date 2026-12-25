@@ -615,7 +615,7 @@ describe('the protocol', { concurrency: true }, () => {
     assert.equal((await send('[]')).status, 400);
     assert.equal((await send('null')).status, 400);
     assert.equal((await send('{"jsonrpc":"2.0","id":null,"method":"ping"}')).status, 400);
-    assert.equal((await send(`"${'x'.repeat(130_000)}"`)).status, 413);
+    assert.equal((await send(`"${'x'.repeat(140_000)}"`)).status, 413);
     const ping = '{"jsonrpc":"2.0","id":"a","method":"ping"}';
     const note = '{"jsonrpc":"2.0","method":"notifications/initialized"}';
     assert.equal((await send(note)).status, 202);
@@ -660,4 +660,61 @@ test('the examples in the docs are what the relay takes and sends', async () => 
   await call(relay, key, 'board_read');
   const now = await computerSocket.pick((one) => one.type === 'assistants' && one.assistants[0]?.looked);
   assert.deepEqual(shape(now), shape(list));
+});
+
+test('a device can register only ten assistants in one account', async () => {
+  const { seat, computerSocket } = await seated(relay, 'grok');
+  for (let i = 0; i < 9; i++) await new Seat(relay, computerSocket).add('grok');
+  const extra = new Seat(relay, computerSocket);
+  assert.equal((await extra.ask('add', { maker: 'grok' })).code, 'limit');
+  await seat.done('remove');
+  await extra.add('grok');
+});
+
+test('an assistant can hold only fifty open tasks; a refused sequence can be reused', async () => {
+  const { seat } = await seated(relay);
+  for (let i = 0; i < 50; i++) await seat.assign(`task-${i}`);
+  const what = { type: 'assigned', project: 'Project', title: 'Extra', text: 'Do it.' };
+  assert.equal((await seat.ask('say', { seq: 51, task: 'extra', what })).code, 'limit');
+  await seat.say('task-0', { type: 'state', state: 'done' });
+  await seat.assign('extra');
+  const token = await seat.key();
+  const tasks = await call(relay, token, 'board_read');
+  assert.match(tasks, /50\./);
+  assert.match(tasks, /Task extra:/);
+  assert.doesNotMatch(tasks, /Task task-0:/);
+});
+
+test('assistant storage is bounded even while its computer has not heard its posts', async () => {
+  const { seat } = await seated(relay);
+  const text = 'x'.repeat(16_380);
+  await seat.assign('one');
+  for (let i = 0; i < 40; i++) await seat.assign(`bulk-${i}`, text);
+  const token = await seat.key();
+  for (let i = 0; i < 100; i++) {
+    const said = await result(rpc(relay, token, 'tools/call', {
+      name: 'board_post',
+      arguments: { task: 'one', text: `${i} ${text}` },
+    }));
+    if (said.isError) {
+      assert.match(said.content[0].text, /Nothing more fits/);
+      assert.ok(i >= 59, `Only ${i} posts fit`);
+      return;
+    }
+  }
+  assert.fail('The relay accepted more than 2 MiB');
+});
+
+test('a sixth wrong consent code at one address is refused', async () => {
+  const program = await new Program(relay).register();
+  const address = someAddress();
+  for (let i = 0; i < 5; i++) assert.equal((await program.type('wrong', {}, address)).status, 400);
+  assert.equal((await program.type('wrong', {}, address)).status, 429);
+});
+
+test('the same assistant cannot make more than 120 calls in a minute', async () => {
+  const { seat } = await seated(relay);
+  const token = await seat.key();
+  for (let i = 0; i < 120; i++) assert.equal(await status(token), 200);
+  assert.equal(await status(token), 429);
 });

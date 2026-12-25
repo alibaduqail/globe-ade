@@ -1,5 +1,5 @@
-// Runs the real relay for `connect.rs`, with the stand-in for GitHub from the
-// relay's own tests. Each line on standard input is a command, and each answer
+// Runs the real relay for `connect.rs` and `board.rs`, with the stand-ins for
+// GitHub and Apple from the relay's own tests. Each line on standard input is a command, and each answer
 // is a line. It ends, and the relay with it, when the input does.
 
 import assert from 'node:assert/strict';
@@ -14,7 +14,7 @@ import { createServer as createTlsServer } from 'node:tls';
 import { fileURLToPath } from 'node:url';
 import { createClient, type Client, type ClientState } from '../../../mobile/src/client.ts';
 import { memoryStore } from '../../../mobile/src/storage.ts';
-import { come, press, startRelay, type Relay } from '../../../relay/test/support.ts';
+import { come, press, pushVars, startRelay, type Relay } from '../../../relay/test/support.ts';
 
 const folder = fileURLToPath(new URL('../../../relay', import.meta.url));
 const data = mkdtempSync(join(tmpdir(), 'globe-relay-'));
@@ -43,6 +43,7 @@ async function start() {
     GITHUB_CLIENT_SECRET: 'github-secret',
     GITHUB_URL: providers.url,
     GITHUB_API_URL: providers.url,
+    ...pushVars(providers),
   };
   const wrangler = join(folder, 'node_modules/wrangler/bin/wrangler.js');
   const options = ['--ip=127.0.0.1', `--port=${port}`, '--inspector-port=0', `--persist-to=${data}`];
@@ -149,6 +150,16 @@ function shown<T>(look: (state: ClientState) => T | null | undefined | false): P
   });
 }
 
+/** The next alert that Apple got for this address and that nobody took yet. */
+async function pushed(token: string): Promise<string> {
+  for (const until = Date.now() + 20_000; Date.now() < until; ) {
+    const at = providers.pushed.findIndex((one) => one.token === token);
+    if (at >= 0) return JSON.stringify(providers.pushed.splice(at, 1)[0]!.body);
+    await new Promise((wake) => setTimeout(wake, 20));
+  }
+  return 'nothing';
+}
+
 const joining = ({ connect }: ClientState) => (connect.phase === 'joining' ? connect : null);
 
 async function onPhone(command: string, thing: string): Promise<string> {
@@ -199,6 +210,14 @@ for await (const line of createInterface({ input: process.stdin })) {
   const [command, link, person] = line.split(' ');
   if (command!.startsWith('phone-')) {
     console.log(await onPhone(command!, link!));
+    continue;
+  }
+  if (command === 'pushed') {
+    console.log(await pushed(link!));
+    continue;
+  }
+  if (command === 'waiting') {
+    console.log(providers.pushed.filter((one) => one.token === link).length);
     continue;
   }
   if (command === 'tls') {

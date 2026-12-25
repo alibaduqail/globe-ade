@@ -60,8 +60,8 @@ pub(crate) fn never_asks(size: Pixels) -> Svg {
 }
 
 impl Chat {
-    pub(crate) fn can_change_permissions(&self) -> bool {
-        self.can_open_tool() && self.thread.read(Thread::can_change_permissions)
+    pub(crate) fn can_change_permissions(&self, cx: &App) -> bool {
+        self.can_open_tool(cx) && self.thread.read(Thread::can_change_permissions)
     }
 
     /// Opens the menu from the command bar.

@@ -147,7 +147,7 @@ impl Shell {
         if current.can_open_tool(cx) {
             add("Choose model", "Action", Destination::Model);
         }
-        if current.can_change_permissions() {
+        if current.can_change_permissions(cx) {
             add("Choose permissions", "Action", Destination::Permissions);
         }
         // An empty new thread has no row to pin or archive.

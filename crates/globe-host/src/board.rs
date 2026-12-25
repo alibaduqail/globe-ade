@@ -258,7 +258,7 @@ impl Open {
     fn threads(&self) -> Agents {
         let state = self.board.state();
         let main = state.main.iter();
-        let main = main.map(|main| (main.thread.clone(), (Agent::Main, String::new())));
+        let main = main.map(|main| (main.thread.clone(), (Agent::Main, "main".into())));
         let tasks = state.tasks.iter().filter_map(|(id, task)| {
             let agent = (Agent::Task(*id), task.name.clone());
             Some((task.thread.clone()?, agent))

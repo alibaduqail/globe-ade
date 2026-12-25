@@ -48,7 +48,8 @@ impl Shell {
 
     pub(in crate::shell) fn hear_board(&mut self, told: Told, cx: &mut Context<Self>) {
         let id = match &told {
-            Told::Board { space, .. }
+            Told::Cloud { space, .. }
+            | Told::Board { space, .. }
             | Told::Entry { space, .. }
             | Told::Memory { space, .. }
             | Told::Refused { space, .. } => space,

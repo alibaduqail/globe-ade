@@ -180,6 +180,14 @@ fn in_task(board: &Board, id: TaskId, seq: u64, post: &Post) -> Option<Row> {
 
 /// What a task is doing. Its chat only exists once the first prompt is out.
 pub(super) fn doing(task: &Task) -> &'static str {
+    if task.cloud.is_some() && task.state == TaskState::Assigned {
+        if task.cloud_delayed {
+            return "Waiting for Globe Connect";
+        }
+        if task.cloud_started {
+            return "Waiting for it to look";
+        }
+    }
     match (task.state, &task.thread) {
         (TaskState::Working, None) => "Starting",
         (state, _) => state_name(state),

@@ -219,6 +219,13 @@ pub(super) fn signed(
     };
     let name = author(board, post);
     let seat = post.seat.as_deref().or_else(|| board.seat(agent?));
+    let picture = match agent {
+        Some(Agent::Task(id)) => board
+            .task(id)
+            .and_then(|task| task.cloud.as_ref())
+            .map(|seat| logo::cloud(seat.maker, px(AVATAR))),
+        _ => None,
+    };
     let quiet = |text: String| {
         div()
             .flex_shrink_0()
@@ -230,7 +237,11 @@ pub(super) fn signed(
         .flex()
         .gap(px(GAP))
         .pt(px(8.))
-        .child(avatar(&name, post.by, seat).mt(px(2.)))
+        .child(
+            picture
+                .unwrap_or_else(|| avatar(&name, post.by, seat))
+                .mt(px(2.)),
+        )
         .child(
             div()
                 .flex_1()

@@ -34,3 +34,22 @@ pub(crate) fn tile(provider: Provider, size: Pixels) -> Div {
         .bg(rgb(background))
         .child(shape(provider).size(size * 0.625).text_color(rgb(logo)))
 }
+
+/// Grok Bot uses a letter until the logo can be redistributed.
+pub(crate) fn cloud(maker: globe_engine::board::Maker, size: Pixels) -> Div {
+    match maker {
+        globe_engine::board::Maker::Chatgpt => tile(Provider::Codex, size),
+        globe_engine::board::Maker::Grok => div()
+            .size(size)
+            .flex_shrink_0()
+            .rounded(size * 0.3)
+            .bg(rgb(0xe9e6f2))
+            .text_color(rgb(0x0d0d0d))
+            .text_size(size * 0.55)
+            .font_weight(FontWeight::SEMIBOLD)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child("G"),
+    }
+}

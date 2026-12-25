@@ -13,7 +13,9 @@ use crate::{
     theme::Theme,
 };
 use globe_core::runtime::Permissions;
-use globe_engine::board::{Agent, By, Fact, Seat, TaskId, TaskState, Team, Told};
+use globe_engine::board::{
+    Agent, By, CloudSeat, CloudStatus, Fact, Maker, Seat, TaskId, TaskState, Team, Told,
+};
 use gpui::{
     AnyWindowHandle, AppContext as _, Context, Entity, HeadlessAppContext, Window, px, size,
 };
@@ -34,6 +36,26 @@ fn seat(title: &str, provider: Provider, id: &str) -> Seat {
     };
     seat.name = seat.handle();
     seat
+}
+
+fn cloud_seats() -> Vec<CloudSeat> {
+    [
+        (
+            Maker::Chatgpt,
+            "AAAAAAAAAAAAAAAAAAAAAA",
+            "research",
+            "Research",
+        ),
+        (Maker::Grok, "BBBBBBBBBBBBBBBBBBBBBA", "reviews", "Reviewer"),
+    ]
+    .into_iter()
+    .map(|(maker, assistant, name, title)| CloudSeat {
+        maker,
+        assistant: assistant.into(),
+        name: name.into(),
+        title: title.into(),
+    })
+    .collect()
 }
 
 fn team() -> Team {
@@ -393,4 +415,84 @@ fn film() {
         film.act(move |w, cx| shell.update(cx, |shell, cx| shell.turn_to(1, w, cx)));
         film.take(&format!("empty{size}"));
     }
+}
+
+#[test]
+#[ignore = "writes pictures"]
+fn cloud_assistants() {
+    let Ok(out) = std::env::var("FILM_OUT").map(PathBuf::from) else {
+        return;
+    };
+    std::fs::create_dir_all(&out).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut film = Film::open(root.path(), out, 1200., 1000.);
+    let mut script = film.script(0);
+    let cloud = cloud_seats();
+    script.team.cloud.clone_from(&cloud);
+    let now = super::post::now_ms();
+    let assistants = cloud
+        .iter()
+        .enumerate()
+        .map(|(index, seat)| CloudStatus {
+            assistant: seat.assistant.clone(),
+            maker: Some(seat.maker),
+            linked: index == 0,
+            looked: (index == 0).then_some(now),
+            code: (index == 1).then(|| ("KRX37WNQ".into(), now + 9 * MINUTE)),
+            ..CloudStatus::default()
+        })
+        .collect();
+    let cloud_news = Told::Cloud {
+        space: script.space.clone(),
+        address: Some("https://relay.example.com/mcp".into()),
+        online: true,
+        assistants,
+    };
+
+    script.add(
+        By::User,
+        posted("Compare the two rollout notes before we publish.", false),
+    );
+    for (index, seat) in cloud.into_iter().enumerate() {
+        let title = if index == 0 {
+            "Research release practices"
+        } else {
+            "Review the rollout notes"
+        };
+        let id = TaskId(script.add(
+            By::Main,
+            Fact::Assigned {
+                seat: seat.name.clone(),
+                cloud: Some(seat.clone()),
+                name: seat.name.clone(),
+                title: title.into(),
+                text: "Use the notes in this task.".into(),
+            },
+        ));
+        script.add(By::Globe, Fact::CloudTook { task: id });
+        let report = if index == 0 {
+            "The staged rollout makes the first-day comparisons easier."
+        } else {
+            "The rollback section is ready. Add a link to the status page."
+        };
+        script.add(By::Task(id), moved(id.0, TaskState::Ready, report));
+    }
+
+    let shell = film.shell.clone();
+    let team = script.team.clone();
+    film.act(move |_, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.spaces[0].project.profile.team = Some(team);
+            shell.share_teams(cx);
+        })
+    });
+    film.hear([script.board(), cloud_news]);
+    film.show(Spot::At(Place::Main));
+    film.take("cloud-reports");
+    let shell = film.shell.clone();
+    film.act(move |w, cx| shell.update(cx, |shell, cx| shell.open_profile(w, cx)));
+    film.scroll(680.);
+    film.take("cloud-team");
+    film.scroll(220.);
+    film.take("cloud-setup");
 }

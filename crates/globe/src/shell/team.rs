@@ -23,6 +23,7 @@ use gpui_component::{
 use memory::Memory;
 use std::ops::RangeInclusive;
 
+pub(super) mod cloud;
 mod memory;
 
 /// What a new seat is called, with the first free number.
@@ -60,6 +61,9 @@ pub(super) struct TeamEditor {
     follows: bool,
     team: Team,
     rows: Vec<Row>,
+    board: Entity<Board>,
+    cloud: Vec<cloud::Row>,
+    adding_cloud: bool,
     next: usize,
     open: Option<(Who, Open)>,
     memory: Entity<Memory>,
@@ -84,7 +88,8 @@ impl TeamEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let memory = cx.new(|cx| Memory::new(board, window, cx));
+        let memory = cx.new(|cx| Memory::new(board.clone(), window, cx));
+        cx.observe(&board, |_, _, cx| cx.notify()).detach();
         cx.observe(&memory, |this, memory, cx| {
             let memory = memory.read(cx);
             if this.leaving && !memory.saving(cx) {
@@ -103,6 +108,9 @@ impl TeamEditor {
             saved,
             team,
             rows: Vec::new(),
+            board,
+            cloud: Vec::new(),
+            adding_cloud: false,
             next: 0,
             open: None,
             memory,
@@ -111,6 +119,9 @@ impl TeamEditor {
         };
         for seat in std::mem::take(&mut this.team.seats) {
             this.add(seat, window, cx);
+        }
+        for seat in std::mem::take(&mut this.team.cloud) {
+            this.cloud.push(cloud::Row::new(seat, window, cx));
         }
         this
     }
@@ -167,6 +178,7 @@ impl TeamEditor {
             name => name.into(),
         };
         team.seats = self.rows.iter().map(|row| row.seat(cx)).collect();
+        team.cloud = self.cloud.iter().map(|row| row.seat(cx)).collect();
         team
     }
 
@@ -472,6 +484,10 @@ fn name_field(
         "" => &seat.name,
         title => title,
     };
+    name_input(name, window, cx)
+}
+
+fn name_input(name: &str, window: &mut Window, cx: &mut Context<TeamEditor>) -> Entity<InputState> {
     let field = cx.new(|cx| {
         InputState::new(window, cx)
             .placeholder("Name")
@@ -547,6 +563,7 @@ impl Render for TeamEditor {
                         .on_click(cx.listener(|this, _, w, cx| this.add_seat(w, cx))),
                 ),
             )
+            .child(self.cloud_controls(cx))
             .child(self.stepper(
                 "at-once",
                 "Tasks that run at the same time",

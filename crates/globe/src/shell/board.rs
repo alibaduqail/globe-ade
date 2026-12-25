@@ -2,7 +2,9 @@
 //! window adds what the host says to a [`State`] of its own and shows nothing as
 //! done before the host has said so.
 use globe_engine::{
-    board::{Agent, Entry, Fact, Say, Seat, State, Task, TaskId, Team, Told},
+    board::{
+        Agent, CloudAsk, CloudStatus, Entry, Fact, Say, Seat, State, Task, TaskId, Team, Told,
+    },
     engine::Engine,
 };
 use globe_host::Asked;
@@ -46,6 +48,9 @@ pub(super) struct Board {
     space: String,
     team: Team,
     user: String,
+    pub(super) cloud_address: Option<String>,
+    pub(super) cloud_online: bool,
+    pub(super) assistants: Vec<CloudStatus>,
     /// `None` until the host has sent the board.
     state: Option<State>,
     /// `None` while the host can't read it. Saving would replace what is there.
@@ -70,6 +75,9 @@ impl Board {
             space,
             team,
             user,
+            cloud_address: None,
+            cloud_online: false,
+            assistants: Vec::new(),
             state: None,
             memory: Some(String::new()),
             saving: None,
@@ -126,6 +134,19 @@ impl Board {
         &self.team
     }
 
+    pub fn ask_cloud(&mut self, ask: CloudAsk) {
+        self.say(Say::Cloud {
+            space: self.space.clone(),
+            ask,
+        });
+    }
+
+    pub fn cloud_status(&self, assistant: &str) -> Option<&CloudStatus> {
+        self.assistants
+            .iter()
+            .find(|status| status.assistant == assistant)
+    }
+
     pub fn user(&self) -> &str {
         &self.user
     }
@@ -154,6 +175,11 @@ impl Board {
 
     /// What an agent goes by.
     pub fn label(&self, who: Agent) -> String {
+        if let Agent::Task(id) = who
+            && let Some(seat) = self.task(id).and_then(|task| task.cloud.as_ref())
+        {
+            return seat.label();
+        }
         match (self.seat(who), self.state.as_ref(), who) {
             (Some(seat), Some(state), _) => state.label(who.into(), seat),
             (Some(seat), None, _) => seat.label(),
@@ -245,6 +271,16 @@ impl Board {
 
     pub fn hear(&mut self, told: Told, cx: &mut Context<Self>) {
         match told {
+            Told::Cloud {
+                address,
+                online,
+                assistants,
+                ..
+            } => {
+                self.cloud_address = address;
+                self.cloud_online = online;
+                self.assistants = assistants;
+            }
             Told::Board {
                 entries, memory, ..
             } => {

@@ -229,3 +229,40 @@ fn a_memory_too_long_or_unreadable_is_not_sent(cx: &mut TestAppContext) {
     edit(&shell, cx);
     assert!(shows(cx, "memory-unreadable") && !shows(cx, "memory-text"));
 }
+
+#[gpui::test]
+fn a_cloud_seat_is_saved_without_cli_settings(cx: &mut TestAppContext) {
+    use globe_engine::board::{CloudAsk, Maker, Told};
+
+    let (shell, script, cx) = profile("", cx);
+    click(cx, "add-cloud");
+    assert!(!shows(cx, "chatgpt"), "Globe Connect is needed");
+    hear(
+        &shell,
+        cx,
+        [Told::Cloud {
+            space: script.space.clone(),
+            address: Some("https://relay.example.com/mcp".into()),
+            online: true,
+            assistants: Vec::new(),
+        }],
+    );
+    click(cx, "chatgpt");
+    cx.simulate_input("Research");
+    let calls = said(&shell, cx, 1);
+    let Some(Say::Cloud {
+        ask: CloudAsk::Add {
+            assistant,
+            maker: Maker::Chatgpt,
+        },
+        ..
+    }) = calls.last()
+    else {
+        panic!("got {calls:?}");
+    };
+    click(cx, "profile-save");
+    let team = shell.read_with(cx, |shell, _| shell.spaces[1].project.team());
+    assert!(team.seats.is_empty());
+    assert_eq!(team.cloud[0].assistant, *assistant);
+    assert_eq!(team.cloud[0].title, "Research");
+}

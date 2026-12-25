@@ -6,6 +6,8 @@ Bug reports, ideas and pull requests are welcome. For a larger change, open an i
 
 Say what you did, what happened, and which system and Globe version you use. If Globe crashed, the sidebar offers to show `crash.log`. Read it before you paste it into an issue. It has places in Globe's code and leaves out your chats.
 
+For a security problem, follow [SECURITY.md](SECURITY.md) instead of opening an issue.
+
 ## Build and check
 
 1. Follow **Build it yourself** in the [README](README.md). The first build takes five to ten minutes and about 5 GB of disk space.

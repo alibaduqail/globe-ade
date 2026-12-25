@@ -77,6 +77,7 @@ impl Shell {
             (Panel::Import, keys(&ImportProjects)),
             (Panel::Subscriptions, "Action · Settings".to_owned()),
             (Panel::Phone, "Action · Settings".to_owned()),
+            (Panel::Notifications, "Action · Settings".to_owned()),
             (Panel::Shortcuts, keys(&ShowShortcuts)),
         ];
         for (panel, detail) in pages {

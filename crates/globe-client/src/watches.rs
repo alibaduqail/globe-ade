@@ -3,7 +3,7 @@
 
 use crate::{
     client::{Asked, Client, Told},
-    limits::{COPIES_BYTES, SPACES, THREAD_BYTES, THREADS},
+    limits::{COPIES_BYTES, ENTRIES, SPACES, THREAD_BYTES, THREAD_ENTRIES, THREADS, WAITING},
     words,
 };
 use globe_protocol::{
@@ -37,6 +37,7 @@ struct Copy {
     earlier: bool,
     loading: bool,
     bytes: usize,
+    entries: usize,
     /// Rises with every look, which tells the oldest copy.
     looked: u64,
 }
@@ -46,6 +47,10 @@ pub(crate) struct Copies {
     copies: HashMap<ThreadId, Copy>,
     watching: HashMap<MessageId, ThreadId>,
     looks: u64,
+}
+
+fn entries(turns: &[Turn]) -> usize {
+    turns.iter().map(|turn| 1 + turn.items.len()).sum()
 }
 
 impl Copies {
@@ -185,7 +190,11 @@ impl Client {
             return;
         }
         let (turns, earlier) = match body {
-            Body::Result(Response::EarlierTurns { turns, earlier }) => (turns, earlier),
+            Body::Result(Response::EarlierTurns { turns, earlier })
+                if entries(&turns) <= ENTRIES =>
+            {
+                (turns, earlier)
+            }
             // The window waits for an end of it, and may ask again.
             _ => (Vec::new(), copy.earlier),
         };
@@ -194,6 +203,7 @@ impl Client {
             copy.earlier = earlier;
         }
         copy.bytes = copy.bytes.saturating_add(bytes);
+        copy.entries = copy.entries.saturating_add(entries(&turns));
         let earlier = copy.earlier;
         self.seen(turns.iter().map(|turn| &turn.header));
         self.tell(Told::Earlier {
@@ -255,6 +265,8 @@ impl Client {
                 if let Some(thread) = self.copies.watching.get(&watch).cloned() {
                     words::status(&mut status);
                     self.seen_queue(&thread, &status);
+                    status.queue.prompts.truncate(WAITING);
+                    status.requests.truncate(WAITING);
                     self.tell(Told::Status { thread, status });
                 }
             }
@@ -328,7 +340,8 @@ impl Client {
         (cursor, turns, earlier): (Cursor, Vec<Turn>, bool),
         bytes: usize,
     ) {
-        if cursor.seq > MAX_SEQ {
+        let entries = entries(&turns);
+        if cursor.seq > MAX_SEQ || entries > ENTRIES {
             return self.nonsense(now);
         }
         if let Some(copy) = self.copies.copies.get_mut(&thread) {
@@ -337,6 +350,7 @@ impl Client {
             copy.earlier = earlier && copy.oldest.is_some();
             copy.loading = false;
             copy.bytes = bytes;
+            copy.entries = entries;
         }
         self.seen(turns.iter().map(|turn| &turn.header));
         self.tell(Told::Turns {
@@ -355,6 +369,9 @@ impl Client {
         changes: Vec<Change>,
         bytes: usize,
     ) {
+        if changes.len() > ENTRIES {
+            return self.nonsense(now);
+        }
         let Some(copy) = self.copies.copies.get_mut(&thread) else {
             return;
         };
@@ -371,13 +388,16 @@ impl Client {
         }
         copy.cursor = Some(cursor);
         copy.bytes = copy.bytes.saturating_add(bytes);
+        // Text that grows adds none.
+        let new = |change: &&Change| !matches!(change, Change::Append { .. });
+        copy.entries += changes.iter().filter(new).count();
         if copy.oldest.is_none() {
             copy.oldest = changes.iter().find_map(|change| match change {
                 Change::PutTurn { turn } => Some(turn.id.clone()),
                 _ => None,
             });
         }
-        let large = copy.bytes > THREAD_BYTES;
+        let large = copy.bytes > THREAD_BYTES || copy.entries > THREAD_ENTRIES;
         self.seen(changes.iter().filter_map(|change| match change {
             Change::PutTurn { turn } => Some(turn),
             _ => None,

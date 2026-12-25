@@ -7,10 +7,19 @@ use std::time::Duration;
 pub const MESSAGE_BYTES: usize = 16 << 20;
 /// What one open thread may be sent before it starts over from a snapshot.
 pub const THREAD_BYTES: usize = 64 << 20;
-/// The same for all copies. Past it, those that nobody looks at go.
+/// The turns and items, or the changes to them, in one message. The window waits
+/// while they are taken in, which is short for this many.
+pub const ENTRIES: usize = 50_000;
+/// How many of them one open thread may be sent before it starts over.
+pub const THREAD_ENTRIES: usize = 100_000;
+/// What all copies may be sent. Past it, those that nobody looks at go.
 pub const COPIES_BYTES: usize = 256 << 20;
 pub const SPACES: usize = 1_000;
 pub const THREADS: usize = 20_000;
+/// The prompts of one queue, and the requests of one thread, that are shown.
+pub const WAITING: usize = 1_000;
+/// The groups of models, the models of a group and the efforts of a model.
+pub const CHOICES: usize = 1_000;
 /// A name, a title or a branch, in characters.
 pub const NAME_CHARS: usize = 200;
 /// The path of a changed file, in characters.

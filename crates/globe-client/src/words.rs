@@ -1,7 +1,7 @@
 //! Text from the other computer that is drawn outside a reply. It can say
 //! anything, but it can't hide in it or fill the screen.
 
-use crate::limits::{ERROR_CHARS, NAME_CHARS, PATH_CHARS};
+use crate::limits::{CHOICES, ERROR_CHARS, NAME_CHARS, PATH_CHARS};
 use globe_protocol::{
     Error, Host, Listing, ModelGroup, Response, Space, State, Status, Thread,
     limits::{CHANGED_FILES, DIFF_BYTES},
@@ -59,13 +59,18 @@ pub fn status(status: &mut Status) {
     }
 }
 
-pub fn models(groups: &mut [ModelGroup]) {
+pub fn models(groups: &mut Vec<ModelGroup>) {
+    groups.truncate(CHOICES);
     for group in groups {
         name(&mut group.name);
         if let Listing::Failed { reason } = &mut group.listing {
             clean(reason, ERROR_CHARS, true);
         }
-        group.models.iter_mut().for_each(|m| name(&mut m.name));
+        group.models.truncate(CHOICES);
+        for model in &mut group.models {
+            name(&mut model.name);
+            model.efforts.truncate(CHOICES);
+        }
     }
 }
 

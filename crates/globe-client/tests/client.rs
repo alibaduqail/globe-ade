@@ -499,6 +499,116 @@ fn a_thread_without_end_starts_over() {
     panic!("it never started over");
 }
 
+fn turns(count: usize) -> Value {
+    (0..count).map(|n| turn(&n.to_string())).collect()
+}
+
+/// The window waits while they are taken in.
+#[test]
+fn a_message_has_only_so_many_turns_and_items() {
+    let put = |watch: &Value, count: usize| {
+        let change = json!({"change": "put_turn", "turn": turn("1")});
+        json!({"type": "changes", "watch": watch["id"], "cursor": {"run": "run-1", "seq": 2},
+            "changes": vec![change; count]})
+    };
+    let items = |watch: &Value, count: usize| {
+        let item = json!({"id": "1", "kind": "text", "text": "", "state": "done"});
+        let mut turn = turn("1");
+        turn["items"] = json!(vec![item; count - 1]);
+        snapshot(watch, 2, json!([turn]), false)
+    };
+    let of_turns = |watch: &Value, count| snapshot(watch, 2, turns(count), false);
+    type Message<'a> = &'a dyn Fn(&Value, usize) -> Value;
+    let messages: [Message; 3] = [&put, &items, &of_turns];
+    for message in messages {
+        let mut tested = Tested::connected();
+        let watch = open(&mut tested, "thread-1");
+        tested.hear(message(&watch, limits::ENTRIES));
+        assert_eq!(tested.reach, Reach::Connected);
+        let mut tested = Tested::connected();
+        let watch = open(&mut tested, "thread-1");
+        tested.hear(message(&watch, limits::ENTRIES + 1));
+        assert!(matches!(tested.reach, Reach::Waiting(_)));
+        assert_eq!(tested.copies[&text::<ThreadId>("thread-1")].len(), 1);
+    }
+
+    let mut tested = Tested::connected();
+    let watch = open(&mut tested, "thread-1");
+    tested.hear(snapshot(&watch, 2, json!([turn("last")]), true));
+    assert!(tested.client.load_earlier(&text("thread-1")));
+    let asked = tested.next_sent("load_earlier");
+    let turns = turns(limits::ENTRIES + 1);
+    tested.hear(json!({"type": "reply", "id": asked["id"],
+        "result": {"kind": "earlier_turns", "turns": turns, "earlier": false}}));
+    assert_eq!(tested.copies[&text::<ThreadId>("thread-1")].len(), 1);
+    assert!(tested.earlier, "it can ask again");
+}
+
+#[test]
+fn a_thread_with_too_many_turns_starts_over_and_a_long_reply_does_not() {
+    let mut tested = Tested::connected();
+    let watch = open(&mut tested, "thread-1");
+    let mut grown = append(&watch, 2, "a");
+    grown["changes"] = json!(vec![grown["changes"][0].clone(); limits::ENTRIES]);
+    for seq in 2..6 {
+        grown["cursor"]["seq"] = json!(seq);
+        tested.hear(grown.clone());
+    }
+    assert!(!tested.has_sent("unwatch"));
+    let change = json!({"change": "put_turn", "turn": turn("1")});
+    for seq in 6..=8 {
+        assert!(!tested.has_sent("unwatch"), "{seq}");
+        tested.hear(json!({"type": "changes", "watch": watch["id"],
+            "cursor": {"run": "run-1", "seq": seq},
+            "changes": vec![change.clone(); limits::ENTRIES]}));
+        if tested.has_sent("unwatch") {
+            break;
+        }
+    }
+    assert!(tested.next_sent("watch_thread").get("after").is_none());
+    assert_eq!(tested.reach, Reach::Connected);
+}
+
+#[test]
+fn a_queue_the_requests_and_the_models_have_an_end() {
+    let mut tested = Tested::connected();
+    let watch = open(&mut tested, "thread-1");
+    let more = limits::WAITING.max(limits::CHOICES) + 1;
+    let prompt = json!({"text": "Go."});
+    let request = json!({"id": "1", "kind": "question", "questions": [], "deny_text": "sent"});
+    tested.hear(
+        json!({"type": "status", "watch": watch["id"], "status": {"state": "running",
+        "queue": {"paused": true, "prompts": vec![prompt; more]},
+        "requests": vec![request; more], "unread": false,
+        "settings": {"model": {"provider": "claude"}, "permissions": "manual"}}}),
+    );
+    let status = &tested.status[&text::<ThreadId>("thread-1")];
+    assert_eq!(status.queue.prompts.len(), limits::WAITING);
+    assert_eq!(status.requests.len(), limits::WAITING);
+
+    tested.client.list_models();
+    let asked = tested.next_sent("list_models");
+    let model = |efforts| {
+        json!({"model": {"provider": "claude", "id": "opus"}, "name": "Opus",
+            "efforts": vec!["high"; efforts], "older": false})
+    };
+    let group =
+        |models: Vec<Value>| json!({"name": "Claude Code", "state": "ready", "models": models});
+    let mut groups = vec![group(vec![]); more];
+    groups[0] = group(vec![model(0); more]);
+    groups[1] = group(vec![model(more)]);
+    tested.hear(json!({"type": "reply", "id": asked["id"],
+        "result": {"kind": "models", "groups": groups}}));
+    let models = tested.others.iter().find_map(|told| match told {
+        Told::Models(groups) => Some(groups),
+        _ => None,
+    });
+    let groups = models.unwrap();
+    assert_eq!(groups.len(), limits::CHOICES);
+    assert_eq!(groups[0].models.len(), limits::CHOICES);
+    assert_eq!(groups[1].models[0].efforts.len(), limits::CHOICES);
+}
+
 #[test]
 fn copies_nobody_looks_at_go_first() {
     let mut tested = Tested::connected();

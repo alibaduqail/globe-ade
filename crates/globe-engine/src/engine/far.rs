@@ -379,12 +379,14 @@ struct Driver {
     by_name: HashMap<ThreadId, String>,
     /// Each space ever seen, by the project of its copies.
     spaces: HashMap<PathBuf, SpaceId>,
+    /// What a new thread of each runs with.
+    models: HashMap<PathBuf, Model>,
     awaited: HashMap<MessageId, Awaited>,
     reading: HashMap<MessageId, Reader>,
     /// The new threads whose first prompt is on its way.
     starting: HashSet<String>,
     /// Threads that may be one of those.
-    unclear: Vec<protocol::Thread>,
+    unclear: HashMap<ThreadId, protocol::Thread>,
     unsent: Unsent,
 }
 
@@ -436,10 +438,11 @@ impl Driver {
             copies: HashMap::new(),
             by_name: HashMap::new(),
             spaces: HashMap::new(),
+            models: HashMap::new(),
             awaited: HashMap::new(),
             reading: HashMap::new(),
             starting: HashSet::new(),
-            unclear: Vec::new(),
+            unclear: HashMap::new(),
             unsent,
         }
     }
@@ -767,7 +770,7 @@ impl Driver {
                 }
             }
             Told::ThreadGone(gone) => {
-                self.unclear.retain(|thread| thread.id != gone);
+                self.unclear.remove(&gone);
                 self.drop_copy(&gone);
             }
             Told::Models(groups) => {
@@ -876,12 +879,14 @@ impl Driver {
                 .unwrap_or(0x80_8080)
         };
         let [from, to] = &space.colors;
+        let model = far::model(&space.model).unwrap_or_default();
+        self.models.insert(root.clone(), model.clone());
         Space {
             root,
             name: space.name,
             symbol: space.symbol,
             colors: (color(from), color(to)),
-            model: far::model(&space.model).unwrap_or_default(),
+            model,
         }
     }
 
@@ -945,8 +950,7 @@ impl Driver {
         // It may be the one a new thread here is about to become.
         let starting = self.starting.iter().filter_map(|id| self.copies.get(id));
         if starting.into_iter().any(|copy| copy.space == listed.space) {
-            self.unclear.retain(|thread| thread.id != listed.id);
-            self.unclear.push(listed);
+            self.unclear.insert(listed.id.clone(), listed);
             return None;
         }
         let id = made_id(&self.computer.id, "thread", listed.id.as_str()).to_string();
@@ -955,9 +959,8 @@ impl Driver {
         if let Some(kept) = self.unsent.threads.get(&id) {
             record.draft.clone_from(&kept.draft);
         }
-        let spaces = self.engine.spaces();
-        let space = spaces.iter().find(|space| space.root == record.project);
-        let model = space.map(|space| space.model.clone()).unwrap_or_default();
+        let model = self.models.get(&record.project).cloned();
+        let model = model.unwrap_or_default();
         self.copy(&id, listed.space.clone(), Some(listed.id.clone()));
         // The results can come before the list.
         let unsure = self
@@ -1182,7 +1185,7 @@ impl Driver {
             self.give_back(&copy, &text);
         }
         if was_starting {
-            for thread in std::mem::take(&mut self.unclear) {
+            for thread in std::mem::take(&mut self.unclear).into_values() {
                 self.told(Told::Thread(thread));
             }
         }
@@ -1210,8 +1213,7 @@ impl Driver {
     /// The new thread has a name there, and is its copy from now on. Returns
     /// the id of the copy.
     fn become_copy(&mut self, id: String, there: ThreadId, text: &str) -> String {
-        let mut held = self.unclear.iter().position(|thread| thread.id == there);
-        let mut listed = held.take().map(|at| self.unclear.remove(at));
+        let mut listed = self.unclear.remove(&there);
         if self.engine.thread(&id).is_none() {
             // The window closed it. The list brings the thread.
             if let Some(kept) = self.unsent.threads.get_mut(&id) {

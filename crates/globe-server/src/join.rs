@@ -264,11 +264,7 @@ pub fn leave(data: &Path) -> Outcome {
                 }
                 println!(
                     "This server is not on Globe Connect{}.",
-                    if asked {
-                        " any more. Its keys are deleted"
-                    } else {
-                        ""
-                    }
+                    if asked { " any more" } else { "" }
                 );
                 return Ok(());
             }

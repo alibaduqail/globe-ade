@@ -165,7 +165,7 @@ fn without_a_network_it_says_so_and_a_sign_in_that_nobody_does_ends() {
     let mut up = machine.start(PROGRAM, &["up"]);
     let after = up.shows("to sign in:\n  http://127.0.0.1:9/sign-in?c=");
     assert!(after.contains("&name="), "{after}");
-    up.shows("can’t reach its relay");
+    up.shows("can’t reach Globe Connect");
     let said = up.ended();
     assert!(!said.worked);
     assert!(said.text.contains("ran out"), "{}", said.text);

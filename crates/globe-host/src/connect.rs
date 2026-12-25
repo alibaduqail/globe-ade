@@ -147,6 +147,8 @@ pub struct Device {
     pub online: bool,
     /// The name of the device that approved it, if that is still on the list.
     pub added_by: Option<String>,
+    /// The approver’s id, even if it has since been removed.
+    pub added_by_id: Option<String>,
     /// It was removed here and has no access. The others don't know yet.
     pub removing: bool,
 }
@@ -352,11 +354,11 @@ struct Worker {
     report: Box<Report>,
 }
 
-const CANNOT_REACH: &str =
-    "Globe can’t reach its relay. Check this computer’s internet connection. Globe goes on trying.";
+const CANNOT_REACH: &str = "Globe can’t reach Globe Connect. Check this computer’s internet \
+     connection. Globe goes on trying.";
 const UNSAVED: &str = "Globe couldn’t save its devices on this computer. Until it can, a restart \
      undoes the last change: a device that you removed could connect again.";
-const NOT_CONNECTED: &str = "Globe isn’t connected to its relay now. Try again in a moment.";
+const NOT_CONNECTED: &str = "Globe isn’t connected to Globe Connect now. Try again in a moment.";
 
 impl Worker {
     /// What an earlier run kept.
@@ -373,8 +375,8 @@ impl Worker {
             }
             Err(error) => {
                 self.notice = Some(format!(
-                    "Globe couldn’t read this computer’s keys for Globe Connect. Sign in again. \
-                     ({})",
+                    "Globe couldn’t read what this computer keeps for Globe Connect. Sign in \
+                     again. ({})",
                     error.kind()
                 ));
             }
@@ -475,8 +477,8 @@ impl Worker {
         if let Some(joined) = joined {
             if joined.members.leave().is_err() {
                 self.notice = Some(
-                    "Globe couldn’t delete this computer’s keys. Remove this computer on one of \
-                     your other devices."
+                    "Globe couldn’t delete what this computer keeps for Globe Connect. Remove this \
+                     computer on one of your other devices."
                         .into(),
                 );
             }
@@ -530,6 +532,7 @@ impl Worker {
                 connected: connected.contains(&device.id),
                 online: self.online.contains(&device.id),
                 added_by: by.and_then(|by| name_of(&list, by)),
+                added_by_id: by.map(str::to_owned),
                 removing: removing.contains(&device.id),
             }
         };

@@ -5,27 +5,6 @@
 use globe_connect::list::Kind;
 use globe_host::connect::{Ask, Device, Fix, Request, State};
 
-/// Says what the host says in words for a person.
-pub(super) fn plain(text: &str) -> String {
-    const WORDS: &[(&str, &str)] = &[
-        (" and its keys are deleted", ""),
-        (" Its keys are deleted.", ""),
-        ("keys for Globe Connect", "keys"),
-        (
-            "this computer’s keys",
-            "what this computer keeps for Globe Connect",
-        ),
-        ("Globe’s relay", "Globe Connect"),
-        ("its relay", "Globe Connect"),
-        ("The relay", "Globe Connect"),
-        ("the relay", "Globe Connect"),
-    ];
-    let start = text.to_owned();
-    WORDS
-        .iter()
-        .fold(start, |text, (from, to)| text.replace(from, to))
-}
-
 /// Whether the browser may open this address to sign in. `page` is where the
 /// sign-in of this build is.
 pub(super) fn may_open(link: &str, page: Option<&str>) -> bool {
@@ -179,7 +158,7 @@ pub(super) fn standing(state: &State) -> Option<Standing> {
         ),
         State::Trouble { why, fix } => Standing {
             on: true,
-            text: plain(why),
+            text: why.clone(),
             warning: true,
             next: match fix {
                 Fix::Wait => Some(("Try now", Ask::Retry)),
@@ -247,22 +226,17 @@ impl Removal {
 pub(super) fn removal(id: &str, devices: &[Device]) -> Option<Removal> {
     let device = devices.iter().find(|one| one.id == id && !one.this)?;
     let let_in = |one: &&Device| {
-        let by = one.added_by.as_deref() == Some(&device.name);
+        let by = one.added_by_id.as_deref() == Some(id);
         by && !one.this && !one.removing && one.id != id
     };
     let also = devices.iter().filter(let_in);
-    // Only the name says who let a device in, and two can have the same.
-    let namesakes = devices.iter().filter(|one| one.name == device.name).count();
     Some(Removal {
         name: name(&device.name, device.kind),
         text: match device.kind {
             Kind::Server => "Your phones and computers can’t open it any more.",
             Kind::Phone | Kind::Computer => "It can’t open your computers any more.",
         },
-        had: match namesakes {
-            1 => "It had let these in. If you don’t trust it, remove those too:",
-            _ => "A device of this name had let these in. If you don’t trust it, remove those too:",
-        },
+        had: "It had let these in. If you don’t trust it, remove those too:",
         also: also
             .map(|one| (one.id.clone(), name(&one.name, one.kind)))
             .collect(),

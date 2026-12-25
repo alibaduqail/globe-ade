@@ -107,7 +107,7 @@ pub fn show_accounts(data: &Path) -> Outcome {
             ),
         };
         let says = match account {
-            Account::SignedIn => "signed in.".into(),
+            Account::SignedIn(_) => "signed in.".into(),
             Account::ApiKey => "uses an API key, which is billed for what agents do.".into(),
             Account::SignedOut => format!("not signed in. To sign in: {sign_in}"),
             Account::Missing => {

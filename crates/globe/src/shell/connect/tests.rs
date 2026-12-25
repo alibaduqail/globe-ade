@@ -92,6 +92,7 @@ pub(super) fn device(id: &str, by: Option<&str>) -> Device {
         connected: false,
         online: true,
         added_by: by.map(str::to_owned),
+        added_by_id: by.map(str::to_owned),
         removing: false,
     }
 }
@@ -263,7 +264,7 @@ fn every_state_shows_its_next_step(cx: &mut TestAppContext) {
     show_page(cx);
     let trouble = |fix| {
         state(State::Trouble {
-            why: "Globe can’t reach its relay.".into(),
+            why: "Globe can’t reach Globe Connect.".into(),
             fix,
         })
     };

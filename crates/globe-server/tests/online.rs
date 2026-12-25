@@ -247,7 +247,12 @@ fn a_server_joins_works_and_has_everything_again_after_a_restart() {
 
     let said = machine.globe(&["leave"]);
     assert!(said.worked, "{}", said.text);
-    assert!(said.text.contains("Its keys are deleted"), "{}", said.text);
+    assert!(
+        said.text
+            .contains("This server is not on Globe Connect any more."),
+        "{}",
+        said.text
+    );
     assert!(!machine.data().join("connect/device.json").exists());
     owner.until(|s| s.devices.len() == 1);
 }

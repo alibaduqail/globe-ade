@@ -309,10 +309,10 @@ impl Asking {
         let says = text::request(request);
         let name = text::name(&request.name, request.kind);
         let trouble = match &connect.status.state {
-            State::Trouble { why, .. } => Some(text::plain(why)),
+            State::Trouble { why, .. } => Some(why.clone()),
             _ => None,
         };
-        let notice = connect.status.notice.as_deref().map(text::plain);
+        let notice = connect.status.notice.clone();
         let removal = text::removal(&request.device, &connect.status.devices);
         let had = removal.as_ref().filter(|removal| !removal.also.is_empty());
         let had = had.filter(|_| request.approved).map(|removal| {

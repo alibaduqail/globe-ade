@@ -239,27 +239,26 @@ async fn run(
             cwd.display()
         ))),
     };
-    let code =
-        match result {
-            Ok(status) => {
-                let code = status.exit_status();
-                if code != Some(0) {
-                    let reason = code
-                        .map(|n| format!("with code {n}"))
-                        .unwrap_or_else(|| "unexpectedly".into());
-                    let _ = output.send(Update::Error(format!(
-                    "{name} exited {reason}. Check the transcript and your sign-in in Settings."
+    let code = match result {
+        Ok(status) => {
+            let code = status.exit_status();
+            if code != Some(0) {
+                let reason = code
+                    .map(|n| format!("with code {n}"))
+                    .unwrap_or_else(|| "unexpectedly".into());
+                let _ = output.send(Update::Error(format!(
+                    "{name} exited {reason}. Check the transcript, and whether {name} is signed in."
                 ))).await;
-                }
-                code
             }
-            Err(error) => {
-                let _ = output
-                    .send(Update::Error(format!("{name} stopped. {error}")))
-                    .await;
-                None
-            }
-        };
+            code
+        }
+        Err(error) => {
+            let _ = output
+                .send(Update::Error(format!("{name} stopped. {error}")))
+                .await;
+            None
+        }
+    };
     let _ = emit(output, Event::ProcessExited { code }).await;
 }
 

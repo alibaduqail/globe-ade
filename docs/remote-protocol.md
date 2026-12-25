@@ -153,7 +153,7 @@ A closed connection ends all its watches. A disconnect never stops a turn.
 
 ```json
 {"id":"00000000-0000-4000-8000-000000000015","op":"list_models"}
-{"type":"reply","id":"00000000-0000-4000-8000-000000000015","result":{"kind":"models","groups":[{"name":"Claude","state":"ready","models":[{"model":{"provider":"claude","id":"opus"},"name":"Opus","efforts":["low","medium","high"],"effort_if_unset":"high","older":false}]},{"name":"Codex","state":"failed","reason":"Not installed. Open Settings → AI subscriptions.","models":[]}]}}
+{"type":"reply","id":"00000000-0000-4000-8000-000000000015","result":{"kind":"models","groups":[{"name":"Claude","state":"ready","models":[{"model":{"provider":"claude","id":"opus"},"name":"Opus","efforts":["low","medium","high"],"effort_if_unset":"high","older":false}]},{"name":"Codex","state":"failed","reason":"Not installed. Install its CLI on the computer where the agents run.","models":[]}]}}
 ```
 
 A group's `state` is `loading`, `ready` or `failed`. A failed group has a `reason`.

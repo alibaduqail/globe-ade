@@ -71,6 +71,7 @@ impl Startup {
                 last_thread: None,
                 groups: Default::default(),
                 used_ms: 0,
+                instructions: None,
             });
         }
         let worker = preferences
@@ -176,6 +177,7 @@ mod tests {
                         last_thread: None,
                         groups: Default::default(),
                         used_ms: 0,
+                        instructions: None,
                     })
                     .collect(),
                 active: 2,

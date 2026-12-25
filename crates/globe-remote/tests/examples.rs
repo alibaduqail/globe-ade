@@ -119,6 +119,7 @@ fn space(root: PathBuf, name: &str, symbol: &str, colors: (u32, u32), model: Mod
         symbol: symbol.into(),
         colors,
         model,
+        instructions: None,
     }
 }
 

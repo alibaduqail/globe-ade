@@ -2,10 +2,16 @@
 use super::{Shell, click};
 use crate::{
     accounts::{Provider, Status},
+    chat::Chat,
     shell::{Startup, welcome::Step},
     spaces::{Project, Settings},
     theme::Theme,
 };
+use globe_core::{
+    runtime::Update,
+    session::{Command, Event},
+};
+use globe_engine::thread::Thread;
 use gpui::{AppContext, Entity, TestAppContext, VisualTestContext, px, size};
 use std::path::{Path, PathBuf};
 
@@ -26,6 +32,7 @@ fn open<'a>(
             last_thread: None,
             groups: Default::default(),
             used_ms: 0,
+            instructions: None,
         }],
         ..Default::default()
     }
@@ -336,17 +343,11 @@ fn a_new_sign_in_lists_the_models_again(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_new_thread_says_what_shares_its_folder_and_what_claude_leaves_out(cx: &mut TestAppContext) {
-    use globe_core::{
-        runtime::Update,
-        session::{Command, Event},
-    };
+fn a_new_thread_says_what_shares_its_folder(cx: &mut TestAppContext) {
     let data = tempfile::tempdir().unwrap();
     let (shell, cx) = open(cx, data.path(), "Atlas");
     assert!(cx.debug_bounds("folder-note").is_some());
     assert!(cx.debug_bounds("shared-folder").is_none());
-    assert!(cx.debug_bounds("claude-rules").is_none());
-    std::fs::write(data.path().join("Atlas/CLAUDE.md"), "Use tabs").unwrap();
     shell.read_with(cx, |s, cx| {
         let id = s.spaces[0].threads[0].read(cx).id().to_owned();
         let prompt = Event::Sent(Command::Prompt("Go".into()));
@@ -356,5 +357,62 @@ fn a_new_thread_says_what_shares_its_folder_and_what_claude_leaves_out(cx: &mut 
     cx.update(|window, cx| shell.update(cx, |s, cx| s.new_thread(window, cx)));
     cx.run_until_parked();
     assert!(cx.debug_bounds("shared-folder").is_some());
-    assert!(cx.debug_bounds("claude-rules").is_some());
+}
+
+#[gpui::test]
+fn a_project_asks_once_whether_agents_follow_its_instructions(cx: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (shell, cx) = open(cx, data.path(), "Atlas");
+    let shown = |cx: &mut VisualTestContext, name| cx.debug_bounds(name).is_some();
+    let saved = || {
+        let file = Settings::load(&data.path().join("spaces.json")).unwrap();
+        file.projects[0].instructions
+    };
+    let agents = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
+        shell.read_with(cx, |s, cx| {
+            let answer = |chat: &Entity<Chat>| {
+                let thread = s.engine.thread(chat.read(cx).id()).unwrap();
+                thread.read(Thread::instructions)
+            };
+            s.spaces[0].threads.iter().map(answer).collect::<Vec<_>>()
+        })
+    };
+    let start = |cx: &mut VisualTestContext| {
+        shell.read_with(cx, |s, cx| {
+            let id = s.spaces[0].threads[0].read(cx).id().to_owned();
+            let prompt = Event::Sent(Command::Prompt("Go".into()));
+            s.engine.thread(&id).unwrap().feed([Update::Event(prompt)]);
+        });
+        cx.update(|window, cx| shell.update(cx, |s, cx| s.new_thread(window, cx)));
+        cx.run_until_parked();
+    };
+    assert!(!shown(cx, "instructions-bar"), "nothing to follow");
+
+    std::fs::write(data.path().join("Atlas/CLAUDE.md"), "Use tabs").unwrap();
+    start(cx);
+    assert!(shown(cx, "instructions-bar"));
+    assert!(!shown(cx, "instructions-note"));
+    assert_eq!(agents(&shell, cx), [None, None]);
+
+    click(cx, "instructions-yes");
+    cx.run_until_parked();
+    assert!(!shown(cx, "instructions-bar"));
+    assert!(shown(cx, "instructions-note"));
+    assert_eq!(saved(), Some(true));
+    start(cx);
+    assert!(!shown(cx, "instructions-bar"), "it asks once");
+    assert_eq!(agents(&shell, cx), [Some(true); 3]);
+
+    // Edit space takes it back, but only with Save.
+    for (button, answer) in [("profile-cancel", true), ("profile-save", false)] {
+        cx.simulate_keystrokes("secondary-shift-e");
+        cx.run_until_parked();
+        click(cx, "profile-instructions");
+        cx.run_until_parked();
+        click(cx, button);
+        cx.run_until_parked();
+        assert_eq!(saved(), Some(answer));
+        assert_eq!(agents(&shell, cx), [Some(answer); 3]);
+    }
+    assert!(!shown(cx, "instructions-bar"));
 }

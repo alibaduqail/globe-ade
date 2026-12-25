@@ -278,6 +278,9 @@ impl Server<'_> {
             "cwd":cwd,"sandbox":rules.sandbox,"approvalPolicy":rules.approval,"approvalsReviewer":rules.reviewer,
             "config":{"projects":untrusted(&launch.cwd)}
         });
+        if let Some(told) = &launch.told {
+            params["developerInstructions"] = json!(told);
+        }
         if let Some(model) = &launch.settings.model {
             params["model"] = json!(model);
         }

@@ -279,6 +279,7 @@ impl Chat {
             body = body
                 .children(self.background_bar(cx))
                 .children(self.bring_bar(cx))
+                .children(self.instructions_bar(cx))
                 .children(self.handoff_bar(cx))
                 .children(self.again_bar(cx))
                 .child(self.composer(window, cx));

@@ -435,7 +435,7 @@ impl Render for Subscriptions {
         let own_rules = (!matches!(self.claude, State::Ready(Status::Missing))).then(|| {
             note(
                 "What Claude Code leaves out here",
-                "Globe starts Claude Code without your CLAUDE.md files, skills, plugins, hooks, custom commands and MCP servers. Put what matters in your message, or ask Claude to read the file.",
+                "Globe starts Claude Code without your own CLAUDE.md, skills, plugins, hooks, custom commands and MCP servers. A project’s CLAUDE.md counts once you say so in that project.",
             )
             .debug_selector(|| "claude-leaves-out".into())
         });

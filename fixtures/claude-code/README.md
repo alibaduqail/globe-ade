@@ -179,6 +179,7 @@ The host writes `{"type": "control_request", "request_id": "<any>", "request": {
 - `applied.model` in the `get_settings` answer is what a session runs without `--model`. It follows `--model` when that is given, as here, and the `model` in the user's settings otherwise.
 - `applied.effort` is what that session runs without `--effort`. It depends on the model, so the host sends `set_model` with a `value` and asks for the settings again. This changes the process and not the user's settings file. It is `null` for a model without effort levels.
 - Without `--safe-mode`, starting a process this way ran the user's `SessionStart` hooks.
+- `initialize` also takes `appendSystemPrompt`. In 2.1.358 with `--safe-mode`, that text was at the end of the system prompt of each request, and the host can write the first prompt without waiting for the answer. No recording shows it, because it is only in what the CLI sends to the API. `hostile_repository.rs` checks it.
 
 ### A prompt sent during a turn
 

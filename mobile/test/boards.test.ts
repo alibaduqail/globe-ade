@@ -134,18 +134,26 @@ test('a post is kept until its place shows it', () => {
   assert.deepEqual(r.client.getState().outbox, []);
 });
 
-test('a post whose reply was lost is asked about, and only the person sends it again', () => {
+test('a post whose reply was lost goes again only if the person says so', () => {
   const r = open();
   const id = r.client.sendPost('space-1', 12, 'Go on.')!;
   reconnect(r);
   assert.equal(r.client.getState().outbox[0]?.state, 'unknown');
-  assert.equal(r.socket().last('outcome').of, id);
-  r.socket().refuse('outcome', 'outcome_unknown');
-  assert.ok(!r.socket().sent.some((one) => one.op === 'post'));
+  assert.ok(!r.socket().sent.some((one) => one.op === 'post' || one.op === 'outcome'));
   assert.equal(r.client.sendAgain(id), id);
   assert.deepEqual(r.socket().last('post'), { id, op: 'post', space: 'space-1', task: 12, text: 'Go on.' });
   // Nobody looks at the task, so there is nothing to wait for.
   r.socket().reply('post');
+  assert.deepEqual(r.client.getState().outbox, []);
+});
+
+test('a post whose reply was lost is settled when its place shows it', () => {
+  const r = open();
+  const id = r.client.sendPost('space-1', undefined, 'Go on.')!;
+  reconnect(r);
+  const watch = r.socket().last('watch_posts').id;
+  const posts = [post(1), post(2, { by: USER, text: 'Go on.', post_id: id })];
+  r.socket().receive({ type: 'posts', watch, posts, earlier: false });
   assert.deepEqual(r.client.getState().outbox, []);
 });
 
@@ -166,6 +174,23 @@ test('a question is answered once', async () => {
   const reply = await answer;
   assert.ok(reply?.kind === 'error' && reply.error.code === 'request_closed');
   assert.deepEqual(r.client.getState().acts, []);
+});
+
+test('a lost answer didn’t count if its question is still open', async () => {
+  for (const open of [true, false]) {
+    const r = rig();
+    r.client.start();
+    signIn(r);
+    r.client.openList();
+    const answer = r.client.choose('space-1', 41, 1);
+    reconnect(r);
+    const questions = open ? [{ id: 41, by: MAIN, text: 'Merge it?', options: ['Yes', 'No'], at_ms: 1 }] : [];
+    const watch = r.socket().last('watch_boards').id;
+    r.socket().receive({ type: 'boards', watch, username: 'sam', boards: [board({ questions })] });
+    assert.equal((await answer)?.kind, open ? 'error' : 'lost');
+    assert.deepEqual(r.client.getState().acts, []);
+    assert.ok(!r.socket().sent.some((one) => one.op === 'choose' || one.op === 'outcome'));
+  }
 });
 
 test('the name goes to each computer that has none, and not where it was skipped', async () => {

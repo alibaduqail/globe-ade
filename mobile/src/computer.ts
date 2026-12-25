@@ -79,6 +79,8 @@ const BOARDS_KEY = 'boards.v1';
 
 const tooLarge: HostError = { code: 'too_large', message: 'That message is too large to send.' };
 
+const neverArrived: HostError = { code: 'outcome_unknown', message: 'It never arrived.' };
+
 const NO_LIST: ThreadList = { spaces: [], threads: [] };
 
 export function createComputer(
@@ -155,13 +157,14 @@ export function createComputer(
       on.connected();
       for (const item of outbox.items()) {
         if (item.state !== 'queued' && item.state !== 'unknown') continue;
-        connection.send(deps.newId(), { op: 'outcome', of: item.id }, (reply) => {
-          outbox.answered(item.id, reply);
-          settlePosts();
-        });
+        // The computer can't say what became of a post. Its place shows it.
+        if (item.message.op === 'post') continue;
+        connection.send(deps.newId(), { op: 'outcome', of: item.id }, (reply) =>
+          outbox.answered(item.id, reply),
+        );
       }
-      for (const { id, lost } of acts.all()) {
-        if (lost) connection.send(deps.newId(), { op: 'outcome', of: id }, (reply) => acts.outcome(id, reply));
+      for (const { id, lost, message } of acts.all()) {
+        if (lost && message.op !== 'choose') connection.send(deps.newId(), { op: 'outcome', of: id }, (reply) => acts.outcome(id, reply));
       }
       for (const { id, back } of taken.items()) {
         if (back) continue;
@@ -272,8 +275,19 @@ export function createComputer(
 
   function applyToBoards(push: BoardPush) {
     keepBoards(applyBoardPush(boards, push));
+    if (push.type === 'boards') checkChoices();
     if (push.type === 'boards' && push.username === undefined) on.unnamed();
     on.changed();
+  }
+
+  /** After a lost connection, a question that is still open never got its answer. */
+  function checkChoices() {
+    for (const { id, lost, message } of acts.all()) {
+      if (!lost || message.op !== 'choose') continue;
+      const board = boards?.boards.find(({ space }) => space === message.space);
+      const open = board?.questions.some((question) => question.id === message.question);
+      acts.outcome(id, open ? { kind: 'error', error: neverArrived } : { kind: 'result', result: { kind: 'outcome' } });
+    }
   }
 
   function watchPlace(place: OpenPlace) {

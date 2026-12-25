@@ -63,6 +63,8 @@ pub(crate) struct Live {
     reveal: Reveal,
     /// Where this frame draws the row that waits for the reply.
     room: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Why the reply waits, beside the globe.
+    retry: Option<SharedString>,
     /// Where this frame draws the words that move.
     words: Words,
     /// When the small globe started to turn. It moves in the frames that the
@@ -451,6 +453,7 @@ impl Live {
             tail: None,
             reveal: Reveal::new(graph, cx.background_executor().now()),
             room: Rc::default(),
+            retry: None,
             words: Words::default(),
             born: cx.background_executor().now(),
             timer: None,
@@ -515,6 +518,10 @@ impl Live {
         let mut first_changed_row = self.waiting_row().unwrap_or(old);
         let mut next = self.finished_sections;
         let in_background = session.background_turn();
+        self.retry = session.retry().map(|retry| match retry.attempt {
+            Some((n, of)) => format!("{} Trying again ({n} of {of})…", retry.reason).into(),
+            None => format!("{} Trying again…", retry.reason).into(),
+        });
         for (i, turn) in session.turns().iter().enumerate().skip(self.finished_turns) {
             if let Some(prompt) = &turn.prompt {
                 let section = self.section(&mut next, Key::Prompt(i));
@@ -870,9 +877,25 @@ impl Live {
             Key::Wait => {
                 let room = self.room.clone();
                 let height = self.reveal.room(cx.background_executor().now());
-                row.h(px(height.unwrap_or_default())).child(
-                    canvas(|_, _, _| (), move |bounds, _, _, _| room.set(Some(bounds))).size_full(),
-                )
+                row.h(px(height.unwrap_or_default()))
+                    .relative()
+                    .child(
+                        canvas(|_, _, _| (), move |bounds, _, _, _| room.set(Some(bounds)))
+                            .size_full(),
+                    )
+                    .children(self.retry.clone().map(|text| {
+                        div()
+                            .debug_selector(|| "retry".into())
+                            .absolute()
+                            .inset_0()
+                            .left(px(ROOM + 4.))
+                            .flex()
+                            .items_center()
+                            .text_size(px(13.))
+                            .line_height(px(20.))
+                            .text_color(rgb(0xffbf9f))
+                            .child(text)
+                    }))
             }
             Key::Steps(_) => row.child(section.steps_row(section_ix, turn, cx)),
             Key::Item(_) => match &section.details {
@@ -987,7 +1010,7 @@ impl Live {
                 .id("waiting")
                 .debug_selector(|| "waiting".into())
                 .role(Role::Status)
-                .aria_label("Working")
+                .aria_label(self.retry.clone().unwrap_or_else(|| "Working".into()))
                 .into_any_element();
         }
         row.into_any_element()

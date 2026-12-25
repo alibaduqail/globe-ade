@@ -184,12 +184,13 @@ impl Work {
         })
     }
 
-    /// Whether a [`tally`] of what was done counts such a call.
+    /// Whether a [`tally`] of what was done counts such a call. After a reply, a
+    /// call that is under way runs in the background, and it was started.
     pub fn counts(self, went: Went) -> bool {
         match went {
-            Went::Done => true,
+            Went::Underway | Went::Done => true,
             Went::Failed => !matches!(self, Self::Edit | Self::Read | Self::Search),
-            Went::Underway | Went::Refused => false,
+            Went::Refused => false,
         }
     }
 

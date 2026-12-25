@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::session::{
     Ask, BlockContent, BlockId, BlockKind, Choice, Command, Decision, Event, Grant, Outcome,
-    Question, RequestId, Session, SessionId, Task, TaskId, ToolCallId,
+    Question, RequestId, Retry, Session, SessionId, Task, TaskId, ToolCallId,
 };
 
 /// One stdout line, parsed. A line of a type this module does not know still
@@ -139,6 +139,22 @@ impl Decoder {
                 model,
                 cwd,
             }],
+            Wire::System(System::ApiRetry {
+                attempt,
+                max_retries,
+                error_status,
+                error,
+            }) => vec![Event::Retrying(Retry {
+                reason: match (error.as_str(), error_status) {
+                    ("overloaded", _) => "Claude is overloaded.".to_owned(),
+                    ("authentication_failed", _) => {
+                        format!("Claude did not accept your sign-in. Check it under {SIGN_IN}.")
+                    }
+                    (_, Some(status)) => format!("Claude had a problem (error {status})."),
+                    (_, None) => "No connection to Claude.".to_owned(),
+                },
+                attempt: Some((attempt, max_retries)),
+            })],
             Wire::System(System::BackgroundTasksChanged { tasks }) => {
                 let known = std::mem::take(&mut self.tasks);
                 self.tasks = tasks
@@ -173,7 +189,8 @@ impl Decoder {
                         "stopped" => "Stopped.".to_owned(),
                         _ => summary,
                     },
-                    is_error: status != "completed",
+                    // The user stopping it is no failure.
+                    is_error: status == "failed",
                 }]
             }
             Wire::System(
@@ -855,6 +872,13 @@ enum System {
     Status,
     ThinkingTokens,
     UiInvalidate,
+    ApiRetry {
+        attempt: u32,
+        max_retries: u32,
+        /// Missing when no answer came at all.
+        error_status: Option<u16>,
+        error: String,
+    },
     BackgroundTasksChanged {
         tasks: Vec<ListedTask>,
     },

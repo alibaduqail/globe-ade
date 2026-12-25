@@ -160,6 +160,9 @@ pub enum Event {
     /// The turn that is about to finish was the agent's own, so a prompt that it
     /// seemed to answer still waits. The two can cross on their way.
     TurnUnprompted,
+    /// The model service did not answer as it should, and the agent is about to
+    /// ask again.
+    Retrying(Retry),
     /// Nothing the user stopped runs any more, and no turn was open to finish.
     Stopped,
     Unrecognized {
@@ -184,6 +187,16 @@ impl Event {
             _ => RequestExpiry::None,
         }
     }
+}
+
+/// Why a reply takes longer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Retry {
+    /// A sentence for the user.
+    pub reason: String,
+    /// Which try comes next, and how many there are, if the agent says so.
+    #[serde(default)]
+    pub attempt: Option<(u32, u32)>,
 }
 
 /// A command or a subagent that runs in the background.
@@ -617,6 +630,8 @@ pub struct Session {
     requests: Vec<Request>,
     #[serde(skip)]
     background: Vec<Task>,
+    #[serde(skip)]
+    retry: Option<Retry>,
     /// The call that each open request is about. These are saved, so that an
     /// answer replayed after a snapshot still finds its call.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -641,6 +656,16 @@ impl Session {
             if let Some(call) = self.asked_about(request) {
                 call.declined = true;
             }
+        }
+        if matches!(
+            event,
+            Event::BlockStarted { .. }
+                | Event::BlockDelta { .. }
+                | Event::BlockCompleted { .. }
+                | Event::TurnFinished { .. }
+                | Event::ProcessExited { .. }
+        ) {
+            self.retry = None;
         }
         match event.request_expiry() {
             RequestExpiry::One(id) => {
@@ -720,6 +745,7 @@ impl Session {
                 aborted,
             } => self.subagent_block(&parent, block, content, aborted),
             Event::Background { tasks } => self.background = tasks,
+            Event::Retrying(retry) => self.retry = Some(retry),
             Event::TurnUnprompted => self.take_back_prompt(),
             Event::ResumeFailed | Event::Stopped => {}
             Event::ProcessStarted => self.process = Process::Running,
@@ -792,6 +818,11 @@ impl Session {
     /// What still runs in the background, oldest first.
     pub fn background(&self) -> &[Task] {
         &self.background
+    }
+
+    /// Why the running reply waits. It ends with the next thing the agent says.
+    pub fn retry(&self) -> Option<&Retry> {
+        self.retry.as_ref()
     }
 
     /// The first turn with a call that still runs in the background. It can

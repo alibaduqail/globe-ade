@@ -28,4 +28,6 @@
 {"SubagentBlock":{"parent":"c","block":4,"content":{"Text":"Found it"},"aborted":false}}
 {"Background":{"tasks":[{"id":"t","description":"Build","call":"c"},{"id":"u","description":"","call":null}]}}
 "TurnUnprompted"
+{"Retrying":{"reason":"It is overloaded.","attempt":[4,10]}}
+{"Retrying":{"reason":"It is overloaded.","attempt":null}}
 "Stopped"

@@ -119,6 +119,13 @@ impl Replay {
     }
 }
 
+/// Whether the runtime writes such a line by itself, as when an interrupt leaves
+/// a command running or a request can't be answered. No event says so.
+pub fn by_itself(line: &str) -> bool {
+    let line: Value = serde_json::from_str(line).expect("a recorded line is JSON");
+    line["request"]["subtype"] == "stop_task" || line["response"]["subtype"] == "error"
+}
+
 /// Stdout lines go through `parse` and a `Decoder`, stdin lines become
 /// `Sent`, and the end of the process becomes `ProcessExited`.
 pub fn replay(lines: impl IntoIterator<Item = Line>) -> Replay {
@@ -135,8 +142,7 @@ pub fn replay(lines: impl IntoIterator<Item = Line>) -> Replay {
                     continue;
                 }
             },
-            // The runtime writes these for an interrupt. No event says so.
-            Line::In(text) if text.contains("stop_task") => continue,
+            Line::In(text) if by_itself(&text) => continue,
             Line::In(text) => {
                 let sent =
                     claude::parse_host_line(&text).expect("a recorded stdin line is a command");

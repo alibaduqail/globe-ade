@@ -483,6 +483,23 @@ fn replies(view: &Entity<Live>, cx: &VisualTestContext) -> Vec<String> {
 }
 
 #[gpui::test]
+fn a_reply_that_waits_for_another_try_says_why(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let recording = include_str!("../../../../fixtures/claude-code/retry.jsonl");
+    let last = recording.rfind(r#""subtype": "api_retry""#).unwrap();
+    let waits = last + recording[last..].find('\n').unwrap();
+    replay(&view, &recording[..waits], cx);
+    assert!(cx.debug_bounds("retry").is_some());
+    let says = view.read_with(cx, |live, _| live.retry.clone());
+    let says = says.unwrap();
+    assert_eq!(says, "Claude is overloaded. Trying again (3 of 10)…");
+
+    let (view, cx) = open(cx);
+    replay(&view, recording, cx);
+    assert!(cx.debug_bounds("retry").is_none());
+}
+
+#[gpui::test]
 fn what_a_subagent_says_is_in_its_step_and_not_in_the_reply(cx: &mut TestAppContext) {
     let (view, cx) = open(cx);
     let recording = include_str!("../../../../fixtures/claude-code/background-agents.jsonl");

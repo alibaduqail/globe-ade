@@ -56,6 +56,8 @@ One JSON object per line:
 | `usage-limit.jsonl` | The service refuses the prompt because the subscription's five-hour limit is reached. |
 | `api-error.jsonl` | The service calls the request invalid. |
 | `signed-out.jsonl` | The CLI has no sign-in. |
+| `retry.jsonl` | The service is overloaded for the first three tries, and then answers. |
+| `refused-request.jsonl` | The agent asks to run a command. The host answers with an error, as for a request that it doesn't know. |
 | `subagent.jsonl` | The agent starts a subagent and waits for it. The subagent asks to run a command. |
 | `background-agents.jsonl` | The agent starts two subagents and ends its turn. The second one asks to run a command and gets its answer only after the first one has ended and the agent has reported on it. |
 | `background-command.jsonl` | The agent starts a command in the background and ends its turn. The command ends, and the CLI starts a turn by itself. |
@@ -140,6 +142,8 @@ The scenarios without an account add `--permission-prompt-tool stdio --permissio
 - The tool result's `tool_result_meta` records the decision: `accept` after an allow, `reject` after a deny.
 - A question to the user uses the same request, with `tool_name: "AskUserQuestion"`, `requires_user_interaction: true`, and the questions and their options in `input`. The host answers with `allow` and an `updatedInput` that repeats the input and adds `answers`, a map from each question's text to the chosen option's label.
 
+- The host can also answer with `{"subtype": "error", "request_id": "<from the request>", "error": "<why>"}`. The tool call then fails with that text and the agent goes on. The CLI answers a request that it doesn't know in the same form.
+
 ### Allowing for the session
 
 - A request may carry `permission_suggestions`. To accept them, the host adds `updatedPermissions` to the allow answer, a list of the same objects.
@@ -209,6 +213,7 @@ The host writes `{"type": "control_request", "request_id": "<any>", "request": {
 - Without a sign-in the words are "Not logged in · Please run /login". That command exists only in the CLI's own terminal view.
 - The process stays alive and exits with 1 after stdin closes.
 - `system` `ui_invalidate` starts each of these files. It carries nothing about the session.
+- Before each new try the CLI writes `system` `api_retry` with `attempt`, `max_retries` (10), `retry_delay_ms`, `error_status` and `error`. For a status of 529 the `error` was `overloaded`. In tests that are not recorded here, a 401 gave `authentication_failed` and all ten tries took over three minutes, and a service that can't be reached gave `unknown` with a null status. Nothing else is written while the CLI waits.
 
 ## What this means for globe's model
 

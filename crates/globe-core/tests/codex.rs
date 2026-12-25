@@ -430,6 +430,7 @@ fn withdrawn_request_stop_then_failed_turn() {
         "test",
         r#"
 cat <<'JSON'
+{"method":"error","params":{"threadId":"thread","turnId":"t","willRetry":true,"error":{"message":"busy","codexErrorInfo":"serverOverloaded"}}}
 {"id":5,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread","turnId":"t","itemId":"cmd","command":"pwd"}}
 {"method":"serverRequest/resolved","params":{"threadId":"thread","requestId":5}}
 {"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"t","itemId":"a","delta":"partial"}}
@@ -442,7 +443,9 @@ echo '{"id":4,"result":{"turn":{"id":"next"}}}'
 echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"next","status":"failed","error":{"message":"local failure"}}}}'
 "#,
     );
+    let mut retries = Vec::new();
     drain(&updates, &mut session, |event| match event {
+        Event::Retrying(retry) => retries.push(retry.reason.clone()),
         Event::RequestWithdrawn { request } => runtime
             .send(Command::Answer {
                 request: request.clone(),
@@ -457,6 +460,7 @@ echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"nex
             .expect("continue"),
         _ => {}
     });
+    assert_eq!(retries, ["Codex is overloaded."]);
     let lines = received(dir.path());
     assert_eq!(lines[4]["method"], "turn/interrupt");
     assert_eq!(

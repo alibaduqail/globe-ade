@@ -533,6 +533,15 @@ fn background_stop() {
         panic!("expected a call: {calls:?}");
     };
     assert!(write.refused(), "it never got its answer");
+    let ends = turn.items.iter().filter_map(|item| match &item.content {
+        ItemContent::ToolCall(call) => call.result.clone(),
+        _ => None,
+    });
+    let stopped = ToolResult {
+        output: "Stopped.".to_owned(),
+        is_error: false,
+    };
+    assert!(ends.clone().count() == 2 && ends.clone().all(|end| end == stopped));
 }
 
 #[test]
@@ -550,4 +559,25 @@ fn a_saved_session_keeps_what_subagents_did() {
     loaded.import_exchange("Go on".into(), "Yes".into());
     assert_eq!(blocks(&loaded), before + 1);
     assert_eq!(loaded.diagnostics(), Diagnostics::default());
+}
+
+#[test]
+fn retry() {
+    let replay = replay(recording("retry"));
+    let waits = replay.steps.iter().filter_map(|step| step.after.retry());
+    let mut waits: Vec<_> = waits.map(|r| (r.reason.as_str(), r.attempt)).collect();
+    waits.dedup();
+    let overloaded = "Claude is overloaded.";
+    assert_eq!(
+        waits,
+        [
+            (overloaded, Some((1, 10))),
+            (overloaded, Some((2, 10))),
+            (overloaded, Some((3, 10)))
+        ]
+    );
+    let answers = replay.after_first(|e| matches!(e, Event::BlockStarted { .. }));
+    assert_eq!(answers.retry(), None);
+    let turn = only(replay.session.turns());
+    assert_eq!(texts(turn), ["Hello."]);
 }

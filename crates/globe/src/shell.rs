@@ -23,7 +23,9 @@ use phone::PhoneAccess;
 use settings::Panel;
 pub(crate) use startup::Startup;
 use std::{
+    cell::Cell,
     path::PathBuf,
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -120,6 +122,8 @@ struct Space {
     page: Page,
     threads: Vec<Entity<Chat>>,
     pane_scroll: ScrollHandle,
+    /// How wide the row of panes was when it last drew.
+    pane_room: Rc<Cell<Pixels>>,
     column: Entity<Pane>,
     list_scroll: ScrollHandle,
     selected: usize,
@@ -464,6 +468,7 @@ impl Shell {
             page: Page::Chat,
             threads: vec![chat],
             pane_scroll: ScrollHandle::new(),
+            pane_room: Rc::default(),
             column: Self::pane(Self::space_column, cx),
             list_scroll: ScrollHandle::new(),
             selected: 0,

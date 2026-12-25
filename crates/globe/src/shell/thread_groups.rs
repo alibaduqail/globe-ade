@@ -330,6 +330,7 @@ impl Shell {
             .w_full()
             .overflow_x_scroll()
             .track_scroll(&space.pane_scroll);
+        let selected = panes.iter().position(|i| *i == space.selected);
         for (pos, i) in panes.into_iter().enumerate() {
             let thread = &space.threads[i];
             let focus = thread.update(cx, |chat, cx| chat.pane_focus(window, cx));
@@ -355,7 +356,29 @@ impl Shell {
                     ),
             );
         }
-        div().size_full().flex().flex_col().child(bar).child(strip)
+        // A narrower window can leave the selected pane outside, and the keyboard
+        // with it. This runs before the strip takes its place.
+        let (scroll, room) = (space.pane_scroll.clone(), space.pane_room.clone());
+        let keep_in_view = canvas(
+            move |bounds, _, _| {
+                if room.replace(bounds.size.width) != bounds.size.width
+                    && let Some(at) = selected
+                {
+                    scroll.scroll_to_item(at);
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+        div()
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .child(keep_in_view)
+            .child(bar)
+            .child(strip)
     }
 
     pub(super) fn group_row(

@@ -9,7 +9,7 @@ use async_channel::Receiver;
 use common::{HALF, offering, replay, talker};
 use globe_core::{
     runtime::{Permissions, Update},
-    session::{Event, Picture, Retry, Task, TaskId},
+    session::{self, Event, Outcome, Picture, Retry, Status as SessionStatus, Task, TaskId},
 };
 use globe_engine::{
     archive::Worker,
@@ -17,7 +17,7 @@ use globe_engine::{
         Accepted, Engine, Feed, Left, LinkError, Notice, Settings, Space, Status, ThreadHandle,
     },
     history::{History, Record},
-    models::Model,
+    models::{Catalog, Model},
     thread::{Action, Done, Message, Refusal, Reply, State, Thread},
 };
 use std::{
@@ -413,6 +413,18 @@ fn an_engine_that_comes_back_with_less_replaces_the_copy() {
     assert_ne!(copy.read(view), kept, "the window says why");
     let typed = unsent.desk(Action::KeepDraft("Typed while lost".into()));
     assert_eq!(typed, Ok(Done::Yes));
+    assert!(window.engine.holds_unsaved());
+    // A window sets these as it opens, before it has a link.
+    let default = Model {
+        id: Some("sonnet".into()),
+        ..Model::default()
+    };
+    for action in [
+        Action::SetInstructions(Some(true)),
+        Action::SetDefault(default.clone()),
+    ] {
+        assert_eq!(unsent.desk(action), Ok(Done::Yes));
+    }
     assert_eq!(
         unsent.read(|t| t.record().draft.clone()),
         "Typed while lost"
@@ -436,6 +448,33 @@ fn an_engine_that_comes_back_with_less_replaces_the_copy() {
     let owner = host.engine.thread(unsent.id()).unwrap();
     same(&unsent, &owner);
     assert_eq!(owner.read(|t| t.record().draft.clone()), "Typed while lost");
+    assert_eq!(owner.read(Thread::instructions), Some(true));
+    assert_eq!(owner.read(|t| t.model(&Catalog::loading())), default);
+    assert!(!window.engine.holds_unsaved());
+    // It has a file by now, without another change.
+    owner.drain_saves();
+    let saved = host.saved();
+    let draft = saved.iter().find(|record| record.id == unsent.id());
+    assert_eq!(draft.unwrap().draft, "Typed while lost");
+}
+
+/// As after a host that died before the first save of a thread.
+#[test]
+fn a_thread_that_only_the_window_has_is_saved_as_the_engine_takes_it_up() {
+    let host = Host::new(None);
+    let window = Window::new(&host);
+    let mut record = Record::new(host.project());
+    record
+        .session
+        .apply(Event::Sent(session::Command::Prompt("Go".into())));
+    let outcome = Outcome::Completed;
+    record.session.apply(Event::TurnFinished { outcome });
+    let id = record.id.clone();
+    window.engine.adopt(record, Model::default()).drain_saves();
+    host.engine.thread(&id).unwrap().drain_saves();
+    let saved = host.saved();
+    let turns = saved.iter().find(|record| record.id == id).unwrap();
+    assert_eq!(turns.session.turns().len(), 1);
 }
 
 impl Host {
@@ -756,7 +795,10 @@ fn background_work_shows_in_the_next_window_and_stops_from_there() {
     assert_eq!(copy.state(), State::Background);
     assert!(copy.read(|t| t.at_work() && !t.busy()));
     assert_eq!(copy.desk(Action::ToggleArchive), Err(Refusal::Busy));
+    let events = copy.read(|t| t.record().session.event_count());
     copy.desk(Action::Stop).unwrap();
+    // Stop returns before the runtime records sending the interrupt.
+    until(&copy, |t| t.record().session.event_count() > events);
     same(&copy, &owner);
     assert!(copy.stopping());
 }
@@ -1092,7 +1134,7 @@ fn every_action_does_the_same_to_a_copy() {
         step(Action::HoldQueued(None), now);
         // The turn says so only once the agent was told.
         step(Action::Stop, &|t| {
-            t.record().session.status() == globe_core::session::Status::Interrupting
+            t.record().session.status() == SessionStatus::Interrupting
         });
         step(Action::Save, now);
         step(Action::SaveIfDirty, now);
@@ -1100,10 +1142,8 @@ fn every_action_does_the_same_to_a_copy() {
         until(&copy, |t| !t.busy());
         settle(&copy, &owner);
         step(Action::MarkRead, now);
-        step(Action::ResumeQueue, now);
         host.release("go");
-        until(&copy, |t| !t.busy() && t.queue().is_empty());
-        settle(&copy, &owner);
+        step(Action::ResumeQueue, &|t| !t.busy() && t.queue().is_empty());
         step(Action::MarkRead, now);
         step(Action::ToggleSettled, now);
         step(Action::ToggleSettled, now);

@@ -132,6 +132,8 @@ pub(super) struct Mirror {
     run: Option<String>,
     /// The unsent text this window typed.
     draft: Option<Message>,
+    /// Some of it was typed with no link, so nobody has saved it.
+    unsaved: bool,
     /// The window asked for the transcript.
     wants: bool,
 }
@@ -228,6 +230,16 @@ impl Engine {
             Left::Bye | Left::Lost => Up::Bye,
         });
         self.shutdown();
+    }
+
+    /// Whether text would be lost if the window went now: it was typed with no
+    /// link, and only the next one can save it.
+    pub fn holds_unsaved(&self) -> bool {
+        self.slots().iter().any(|slot| {
+            let inner = lock(&slot.inner);
+            let empty = |draft: &Message| draft.text.is_empty() && draft.pictures.is_empty();
+            inner.mirror.unsaved && !inner.mirror.draft.as_ref().is_none_or(empty)
+        })
     }
 
     fn conn(&self) -> Option<Arc<Conn>> {
@@ -401,6 +413,7 @@ impl ThreadHandle {
         let mut inner = self.lock();
         inner.mirror.got = 0;
         inner.mirror.actions = 0;
+        inner.mirror.unsaved = false;
         let other_run = inner.mirror.run.as_ref().is_some_and(|r| *r != conn.run);
         let record = inner.thread.record();
         let session = &record.session;
@@ -499,9 +512,17 @@ impl ThreadHandle {
         if let Action::KeepDraft(draft) = action {
             let kept = self.act(By::Desk, |inner| {
                 inner.mirror.draft = Some(draft.clone());
+                inner.mirror.unsaved = true;
                 inner.thread.keep_draft(draft.clone())
             });
             return Ok(if kept { Done::Yes } else { Done::No });
+        }
+        // So are the settings of the space, which a window sets before it has a link.
+        if matches!(action, Action::SetDefault(_) | Action::SetInstructions(_)) {
+            return self.act(By::Desk, |inner| {
+                let catalog = self.engine.catalog();
+                inner.thread.perform(&catalog, action.clone())
+            });
         }
         // So is what is on screen without its transcript, which says that it opens.
         if *action == Action::OpenTranscript {

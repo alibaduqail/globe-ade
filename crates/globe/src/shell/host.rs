@@ -248,8 +248,12 @@ impl Shell {
         for space in &self.spaces {
             space.board.update(cx, |board, _| board.link());
         }
-        // Those read before there was a link couldn't be settled yet.
+        // Those read before there was a link couldn't be settled yet, and the
+        // one on screen couldn't look at its project.
         self.settle_every_idle(cx);
+        for chat in self.spaces.iter().flat_map(|space| &space.threads) {
+            chat.update(cx, |chat, cx| chat.link_made(cx));
+        }
         self.mark_read(window, cx);
         match working {
             0 => Says::Nothing,
@@ -740,5 +744,50 @@ mod tests {
         cx.update(|_, cx| shell.update(cx, |shell, cx| shell.stop_old(cx)));
         assert_eq!(served.left(), Left::End { now: true });
         assert!(!served.engine.has_window());
+    }
+
+    #[gpui::test]
+    fn closing_with_text_that_no_host_has_asks_first(cx: &mut TestAppContext) {
+        let served = Served::new();
+        let (shell, cx) = served.launch(cx, "a newer build");
+        until(cx, |cx| {
+            cx.read(|cx| shell.read(cx).host.says == Says::Updating)
+        });
+        let stays = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| shell.update(cx, |shell, cx| shell.stays_open(window, cx)))
+        };
+        assert!(!stays(cx), "nothing to lose");
+        cx.update(|window, cx| shell.update(cx, |shell, cx| shell.focus_page(window, cx)));
+        cx.simulate_input("Typed meanwhile");
+        assert!(stays(cx));
+        answer(cx, "question-stay");
+    }
+
+    /// The window tells its threads both before it has a link.
+    #[gpui::test]
+    fn a_new_window_knows_the_repository_and_the_answer_about_instructions(
+        cx: &mut TestAppContext,
+    ) {
+        let served = Served::new();
+        for arguments in ["init -q", "commit -q --allow-empty -m First"] {
+            let done = std::process::Command::new("git")
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(arguments.split(' '))
+                .current_dir(served.dir.path().join("project"))
+                .status();
+            assert!(done.unwrap().success());
+        }
+        let preferences = served.dir.path().join("spaces.json");
+        let mut settings = Settings::load(&preferences).unwrap();
+        settings.projects[0].instructions = Some(true);
+        settings.save(&preferences).unwrap();
+        let (shell, cx) = served.open(cx);
+        let id = cx.read(|cx| shell.read(cx).spaces[0].threads[0].read(cx).id().to_owned());
+        until(cx, |_| served.engine.thread(&id).is_some());
+        for engine in [&served.engine, &cx.read(|cx| shell.read(cx).engine.clone())] {
+            let thread = engine.thread(&id).unwrap();
+            assert_eq!(thread.read(|t| t.instructions()), Some(true));
+            assert!(thread.read(|t| t.repository()));
+        }
     }
 }

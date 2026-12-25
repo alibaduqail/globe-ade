@@ -36,6 +36,13 @@ impl Chat {
         }
     }
 
+    /// A chat that opened before there was a link got no answer then.
+    pub(crate) fn link_made(&mut self, cx: &mut Context<Self>) {
+        if self.shown.is_some() {
+            self.look_for_repository(cx);
+        }
+    }
+
     pub fn working_directory(&self) -> PathBuf {
         self.thread.read(Thread::working_directory)
     }

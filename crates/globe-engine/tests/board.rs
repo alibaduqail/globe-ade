@@ -815,7 +815,8 @@ fn the_instructions_fit_the_role_and_end_with_the_memory() {
     for who in roles {
         assert!(
             host.board
-                .instructions(who)
+                .brief()
+                .instructions(who, "builder")
                 .ends_with(&format!("{head}\n\n(The project memory is empty.)"))
         );
     }
@@ -825,29 +826,96 @@ fn the_instructions_fit_the_role_and_end_with_the_memory() {
     for who in roles {
         assert!(
             host.board
-                .instructions(who)
+                .brief()
+                .instructions(who, "builder")
                 .ends_with(&format!("{head}\n\n> - Ask first."))
         );
     }
     assert_eq!(
-        host.board.memory_message(),
+        host.board.brief().memory_message(),
         "[Globe memory]\n\n> - Ask first."
     );
 
-    let main = host.board.instructions(roles[0]);
+    let main = host.board.brief().instructions(roles[0], "");
     assert!(main.contains("- builder: Claude Code") && main.contains("ask_user before anything"));
     assert!(main.contains("name that branch in the task") && main.contains("@Sam"));
     host.team.main.permissions = Permissions::Bypass;
     host.board
         .set_team(host.team.clone(), "Sam", false)
         .unwrap();
-    let main = host.board.instructions(roles[0]);
+    let main = host.board.brief().instructions(roles[0], "");
     assert!(
         main.contains("one task at a time") && !main.contains("worktree"),
         "{main}"
     );
     host.board.set_team(host.team.clone(), "Sam", true).unwrap();
-    assert!(host.board.instructions(roles[0]).contains("Full access"));
+    assert!(
+        host.board
+            .brief()
+            .instructions(roles[0], "")
+            .contains("Full access")
+    );
+}
+
+#[test]
+fn a_ready_task_names_its_branch_and_a_window_gets_every_entry_once() {
+    let mut host = Host::new(team(3, 40), true).with_main();
+    let id = host.assign("builder");
+    let step = host.step();
+    host.done(&step);
+    let task = TaskId(id);
+    let place = Seen::Placed {
+        task,
+        branch: "globe/one".into(),
+        folder: "/work/one".into(),
+    };
+    host.board.see(place).unwrap();
+    let said = json!({"state": "ready", "text": "Added it."});
+    host.does(sub(id), "task_report", said);
+    host.ends(MAIN, End::Done);
+    let Step::Prompt {
+        to: MAIN, prompt, ..
+    } = host.step()
+    else {
+        panic!("no prompt")
+    };
+    let place = "ready for review, on branch globe/one in /work/one:";
+    assert!(prompt.contains(place), "{prompt}");
+    let read = host.does(MAIN, "board_read", json!({}));
+    assert!(read.contains(place), "{read}");
+
+    // What was handed over as news and what the file has are the same.
+    let mut window = State::default();
+    for entry in host.board.news() {
+        window.apply(&entry);
+    }
+    assert_eq!(&window, host.board.state());
+    assert_eq!(host.board.news(), []);
+    let mut other = State::default();
+    for entry in host.board.entries().unwrap() {
+        other.apply(&entry);
+    }
+    assert_eq!(&other, host.board.state());
+}
+
+#[test]
+fn a_thread_that_was_started_for_a_task_dropped_before_a_crash_is_known() {
+    let mut host = Host::new(team(3, 40), true).with_main();
+    let id = host.assign("builder");
+    let (change, _) = target(&host.step());
+    let dropped = Fact::Moved {
+        task: TaskId(id),
+        to: TaskState::Dropped,
+        text: String::new(),
+        needs_user: false,
+    };
+    host.board.user("drop", dropped).unwrap();
+    host.restart();
+    host.board.found(&change, "thread-lost").unwrap();
+    assert!(host.board.steps().is_ok());
+    let task = &host.board.state().tasks[&TaskId(id)];
+    assert_eq!(task.thread.as_deref(), Some("thread-lost"));
+    assert!(!host.board.state().running.contains(&sub(id)));
 }
 
 /// Small, and the same on every machine.

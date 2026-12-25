@@ -3,7 +3,7 @@
 
 use super::{
     Board, By, Seat, Team,
-    state::{Agent, End, Fact, Refusal, State, TEXT, TaskState},
+    state::{Agent, End, Fact, Refusal, State, TEXT, TaskId, TaskState},
     words,
 };
 
@@ -53,6 +53,12 @@ pub enum Seen {
     /// The step was not carried out. After `Busy`, the step comes again once the
     /// host reports `Ended`, so report it when the thread is idle.
     Refused { change: String, why: Refusal },
+    /// The task's thread has a worktree.
+    Placed {
+        task: TaskId,
+        branch: String,
+        folder: String,
+    },
     /// The user's devices were told.
     Alerted { entry: u64 },
 }
@@ -190,6 +196,29 @@ impl Board {
         Ok(steps)
     }
 
+    /// Whether this change id is a step of a board's, and not a user's prompt.
+    pub fn is_step(change: &str) -> bool {
+        change.starts_with("board-")
+    }
+
+    /// Call it after opening a board, before anything else, for each thread that
+    /// a step may have started. The step of a task that closed meanwhile isn't
+    /// handed out again, so nobody else would tell the board of its thread.
+    pub fn found(&mut self, change: &str, thread: &str) -> Result<(), String> {
+        let Some(step) = self.step(change) else {
+            return Ok(());
+        };
+        let to = self.state.taken.get(&step).map(|taken| taken.to);
+        match to {
+            Some(Agent::Task(id)) if self.state.open_task(id).is_err() => {
+                let thread = thread.into();
+                self.add(By::Globe, Fact::Carried { step, thread })
+                    .map(drop)
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn change(&self, step: u64) -> String {
         format!("board-{}-{step}", self.space)
     }
@@ -272,6 +301,15 @@ impl Board {
                     None => return Ok(()),
                 }
             }
+            Seen::Placed {
+                task,
+                branch,
+                folder,
+            } => Fact::Placed {
+                task,
+                branch,
+                folder,
+            },
             Seen::Alerted { entry } if !self.state.alerts.contains_key(&entry) => return Ok(()),
             Seen::Alerted { entry } => Fact::Alerted { entry },
         };

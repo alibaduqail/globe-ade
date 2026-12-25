@@ -2,12 +2,13 @@
 //! told of it, and what a call may hold.
 
 use super::{
-    Board, By, TaskId,
+    Board, By, TaskId, Team,
     conductor::page,
     state::{Agent, Fact, State, TaskState},
     words,
 };
 use serde_json::{Map, Value, json};
+use uuid::Uuid;
 
 /// Who calls a tool. The host knows it from the agent's key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -430,27 +431,57 @@ impl Board {
         }
     }
 
-    /// What a chat of `who` is told when it begins: its role, and the project
-    /// memory as it is now.
-    pub fn instructions(&self, who: Who) -> String {
+    /// What new chats of the space are told, as it is now.
+    pub fn brief(&self) -> Brief {
+        Brief {
+            team: self.team.clone(),
+            user: self.user.clone(),
+            git: self.git,
+            memory: self.memory().ok(),
+        }
+    }
+}
+
+/// What the chats of a space are told of their role and the project memory. It
+/// stands apart from the board, so that nobody waits for the disk to start one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Brief {
+    team: Team,
+    user: String,
+    git: bool,
+    /// Absent when it couldn't be read.
+    memory: Option<String>,
+}
+
+impl Brief {
+    /// What a chat of `who` is told when it begins. `name` is what the board
+    /// calls a sub-agent.
+    pub fn instructions(&self, who: Who, name: &str) -> String {
         let role = match who {
             Who::Agent(Agent::Main) => words::Role::Main,
-            Who::Agent(Agent::Task(id)) => match self.state.tasks.get(&id) {
-                Some(task) => words::Role::Sub(id, task),
-                None => words::Role::Other,
-            },
+            Who::Agent(Agent::Task(id)) => words::Role::Sub(id, name),
             Who::Thread => words::Role::Other,
         };
-        words::instructions(role, &self.team, &self.user, self.git, &self.memory_text())
+        words::instructions(role, &self.team, &self.user, self.git, self.memory_text())
     }
 
-    /// The message that brings a running chat the project memory as it is now.
+    /// The message that brings a running chat the project memory.
     pub fn memory_message(&self) -> String {
-        words::memory_message(&self.memory_text())
+        words::memory_message(self.memory_text())
     }
 
-    fn memory_text(&self) -> String {
-        self.memory()
-            .unwrap_or_else(|_| words::MEMORY_UNREAD.into())
+    /// Tells one text of the memory from another. An empty one has an empty
+    /// version, like a chat that was never given any. One that couldn't be read
+    /// has none, and no chat hears of it.
+    pub fn version(&self) -> Option<String> {
+        let memory = self.memory.as_ref()?;
+        Some(match memory.trim().is_empty() {
+            true => String::new(),
+            false => Uuid::new_v5(&Uuid::NAMESPACE_OID, memory.as_bytes()).to_string(),
+        })
+    }
+
+    fn memory_text(&self) -> &str {
+        self.memory.as_deref().unwrap_or(words::MEMORY_UNREAD)
     }
 }

@@ -307,9 +307,29 @@ pub struct ToolCall {
     /// The user said no to it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub declined: bool,
+    /// It asked for permission, and the request closed without an answer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unanswered: bool,
 }
 
 impl ToolCall {
+    pub fn new(call: ToolCallId, name: String, input: ToolInput) -> Self {
+        Self {
+            call,
+            name,
+            input,
+            result: None,
+            declined: false,
+            unanswered: false,
+        }
+    }
+
+    /// Whether it was kept from running. A result that is no error proves that
+    /// it did run.
+    pub fn refused(&self) -> bool {
+        (self.declined || self.unanswered) && self.result.as_ref().is_none_or(|r| r.is_error)
+    }
+
     /// The files the call names, as the agent wrote them. None until its input is complete.
     pub fn files(&self) -> Vec<&str> {
         let ToolInput::Complete(input) = &self.input else {
@@ -472,6 +492,16 @@ impl Turns {
         })
     }
 
+    fn call_mut(&mut self, call: &ToolCallId) -> Option<&mut ToolCall> {
+        let is_it =
+            |item: &Item| matches!(&item.content, ItemContent::ToolCall(c) if c.call == *call);
+        let at = self.find(is_it)?;
+        match &mut self.item_mut(at).content {
+            ItemContent::ToolCall(call) => Some(call),
+            _ => None,
+        }
+    }
+
     fn item_mut(&mut self, (turn, item): (usize, usize)) -> &mut Item {
         Arc::make_mut(&mut self.turn_mut(turn).items[item])
     }
@@ -507,13 +537,26 @@ impl Session {
             decision: Decision::Deny { .. },
         }) = &event
         {
-            self.decline(request);
+            if let Some(call) = self.asked_about(request) {
+                call.declined = true;
+            }
         }
         match event.request_expiry() {
-            RequestExpiry::One(id) => self.close_request(id),
+            RequestExpiry::One(id) => {
+                if matches!(event, Event::RequestWithdrawn { .. })
+                    && let Some(call) = self.asked_about(id)
+                {
+                    call.unanswered = true;
+                }
+                self.close_request(id);
+            }
             RequestExpiry::All => {
                 self.requests.clear();
-                self.asked.clear();
+                for (_, call) in std::mem::take(&mut self.asked) {
+                    if let Some(call) = self.turns.call_mut(&call) {
+                        call.unanswered = true;
+                    }
+                }
             }
             RequestExpiry::None => {}
         }
@@ -689,19 +732,10 @@ impl Session {
         self.current_turn().items.push(Arc::new(item));
     }
 
-    /// A request that is not about a tool call of the transcript marks nothing.
-    fn decline(&mut self, id: &RequestId) {
-        let Some((_, call)) = self.asked.iter().find(|(asked, _)| asked == id).cloned() else {
-            return;
-        };
-        let found = self
-            .turns
-            .find(|item| matches!(&item.content, ItemContent::ToolCall(c) if c.call == call));
-        if let Some(at) = found
-            && let ItemContent::ToolCall(c) = &mut self.turns.item_mut(at).content
-        {
-            c.declined = true;
-        }
+    /// The call that an open request is about, if the transcript has it.
+    fn asked_about(&mut self, id: &RequestId) -> Option<&mut ToolCall> {
+        let (_, call) = self.asked.iter().find(|(asked, _)| asked == id)?;
+        self.turns.call_mut(call)
     }
 
     fn close_request(&mut self, id: &RequestId) {
@@ -724,13 +758,10 @@ impl Session {
         let content = match kind {
             BlockKind::Text => ItemContent::Text(String::new()),
             BlockKind::Thinking => ItemContent::Thinking(String::new()),
-            BlockKind::ToolCall { call, name } => ItemContent::ToolCall(ToolCall {
-                call,
-                name,
-                input: ToolInput::Partial(String::new()),
-                result: None,
-                declined: false,
-            }),
+            BlockKind::ToolCall { call, name } => {
+                let input = ToolInput::Partial(String::new());
+                ItemContent::ToolCall(ToolCall::new(call, name, input))
+            }
         };
         self.push_item(Item {
             block,
@@ -766,7 +797,7 @@ impl Session {
             BlockState::Completed
         };
         let Some(at) = self.turns.position(block) else {
-            let content = settle(content, None, false);
+            let content = settle(content, None);
             self.push_item(Item {
                 block,
                 state,
@@ -778,36 +809,36 @@ impl Session {
         if item.state != BlockState::Streaming || !streamed_matches(&item.content, &content) {
             self.diagnostics.discrepancies += 1;
         }
-        let (result, declined) = match &mut item.content {
-            ItemContent::ToolCall(call) => (call.result.take(), call.declined),
-            _ => (None, false),
-        };
-        item.content = settle(content, result, declined);
+        let streamed = std::mem::replace(&mut item.content, ItemContent::Text(String::new()));
+        item.content = settle(content, Some(streamed));
         item.state = state;
     }
 
     fn tool_finished(&mut self, call: &ToolCallId, result: ToolResult) {
-        let found = self
-            .turns
-            .find(|item| matches!(&item.content, ItemContent::ToolCall(c) if c.call == *call));
-        match found.map(|at| &mut self.turns.item_mut(at).content) {
-            Some(ItemContent::ToolCall(c)) => c.result = Some(result),
-            _ => self.diagnostics.unmatched += 1,
+        match self.turns.call_mut(call) {
+            Some(call) => call.result = Some(result),
+            None => self.diagnostics.unmatched += 1,
         }
     }
 }
 
-fn settle(content: BlockContent, result: Option<ToolResult>, declined: bool) -> ItemContent {
+/// The content a block ends with. A call keeps what happened to it meanwhile.
+fn settle(content: BlockContent, streamed: Option<ItemContent>) -> ItemContent {
     match content {
         BlockContent::Text(text) => ItemContent::Text(text),
         BlockContent::Thinking(text) => ItemContent::Thinking(text),
-        BlockContent::ToolCall { call, name, input } => ItemContent::ToolCall(ToolCall {
-            call,
-            name,
-            input: ToolInput::Complete(input),
-            result,
-            declined,
-        }),
+        BlockContent::ToolCall { call, name, input } => {
+            let input = ToolInput::Complete(input);
+            ItemContent::ToolCall(match streamed {
+                Some(ItemContent::ToolCall(old)) => ToolCall {
+                    call,
+                    name,
+                    input,
+                    ..old
+                },
+                _ => ToolCall::new(call, name, input),
+            })
+        }
     }
 }
 

@@ -137,6 +137,17 @@ pub enum Work {
     Other,
 }
 
+/// How a call went, as far as the words for it depend on that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Went {
+    Underway,
+    Done,
+    /// It ended in an error, or nobody knows how it ended.
+    Failed,
+    /// It was kept from running.
+    Refused,
+}
+
 impl Work {
     pub fn of(tool: &str) -> Self {
         match tool {
@@ -151,16 +162,35 @@ impl Work {
     }
 
     /// The verb before what one call works on, or `None` where the tool's own
-    /// name says more.
-    pub fn verb(self, finished: bool) -> Option<&'static str> {
-        let (doing, done) = match self {
-            Self::Edit => ("Editing", "Edited"),
-            Self::Command => ("Running", "Ran"),
-            Self::Read => ("Reading", "Read"),
-            Self::Search => ("Searching for", "Searched for"),
+    /// name says more. A command that failed did run.
+    pub fn verb(self, went: Went) -> Option<&'static str> {
+        let [doing, done, failed, refused] = match self {
+            Self::Edit => ["Editing", "Edited", "Tried to edit", "Didn’t edit"],
+            Self::Command => ["Running", "Ran", "Ran", "Didn’t run"],
+            Self::Read => ["Reading", "Read", "Tried to read", "Didn’t read"],
+            Self::Search => [
+                "Searching for",
+                "Searched for",
+                "Tried to search for",
+                "Didn’t search for",
+            ],
             Self::Web | Self::Agent | Self::Other => return None,
         };
-        Some(if finished { done } else { doing })
+        Some(match went {
+            Went::Underway => doing,
+            Went::Done => done,
+            Went::Failed => failed,
+            Went::Refused => refused,
+        })
+    }
+
+    /// Whether a [`tally`] of what was done counts such a call.
+    pub fn counts(self, went: Went) -> bool {
+        match went {
+            Went::Done => true,
+            Went::Failed => !matches!(self, Self::Edit | Self::Read | Self::Search),
+            Went::Underway | Went::Refused => false,
+        }
     }
 
     fn count(self, n: usize, alone: bool) -> String {

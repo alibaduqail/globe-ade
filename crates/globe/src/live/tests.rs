@@ -2,7 +2,8 @@ use super::{Key, Live, Section, Update};
 use crate::{graph::Graph, theme::Theme};
 use globe_core::claude::{self, Decoder};
 use globe_core::session::{
-    BlockContent, BlockId, BlockKind, Command, Event, Outcome, Session, ToolCallId,
+    Ask, BlockContent, BlockId, BlockKind, Command, Decision, Event, Outcome, RequestId, Session,
+    ToolCallId,
 };
 use gpui::{
     App, AppContext, Entity, Modifiers, MouseButton, Pixels, Point, ScrollDelta, ScrollEvent,
@@ -760,6 +761,65 @@ fn a_closed_line_says_what_failed_and_that_a_stopped_step_is_over(cx: &mut TestA
     assert!(turn.cx.debug_bounds("live-failed").is_some());
     press(turn.cx, "live-steps-2");
     assert_eq!(turn.lines()[1..], ["Ran false", "Ran sleep 100"]);
+}
+
+/// Someone who said no needs to read that nothing changed.
+#[gpui::test]
+fn an_edit_that_was_not_made_is_never_called_one(cx: &mut TestAppContext) {
+    let mut turn = Working::new(cx);
+    let edit = |file: &str| json!({ "file_path": file, "old_string": "a", "new_string": "b" });
+    let ask = |turn: &mut Working, call: &ToolCallId| {
+        let request = RequestId::new(call.as_str());
+        turn.session.apply(Event::RequestOpened {
+            request: request.clone(),
+            call: call.clone(),
+            ask: Ask::Permission {
+                tool: "Edit".into(),
+                input: json!({}),
+                description: None,
+                grants: Vec::new(),
+            },
+        });
+        request
+    };
+    turn.done("Read", json!({ "file_path": "/project/a.rs" }));
+    let declined = turn.call("Edit", edit("/project/a.rs"));
+    let request = ask(&mut turn, &declined);
+    turn.session.apply(Event::Sent(Command::Answer {
+        request,
+        decision: Decision::Deny {
+            message: "No".into(),
+        },
+    }));
+    turn.result(declined, true);
+    let failed = turn.call("Edit", edit("/project/b.rs"));
+    turn.result(failed, true);
+    let stopped = turn.call("Edit", edit("/project/c.rs"));
+    ask(&mut turn, &stopped);
+    // The process ends with it, and the call never gets a result.
+    turn.session.apply(Event::ProcessExited { code: None });
+    turn.sync();
+    assert_eq!(turn.lines(), ["Read 1 file"]);
+    press(turn.cx, "live-steps-2");
+    assert_eq!(
+        turn.lines()[1..],
+        [
+            "Read a.rs",
+            "Didn’t edit a.rs",
+            "Tried to edit b.rs",
+            "Didn’t edit c.rs"
+        ]
+    );
+}
+
+#[gpui::test]
+fn steps_that_did_nothing_name_the_last_one(cx: &mut TestAppContext) {
+    let mut turn = Working::new(cx);
+    turn.block(BlockContent::Thinking("Hm".into()));
+    let call = turn.call("Write", json!({ "file_path": "/project/a.rs" }));
+    turn.result(call, true);
+    turn.finish(Outcome::Completed);
+    assert_eq!(turn.lines(), ["Tried to edit a.rs"]);
 }
 
 #[gpui::test]

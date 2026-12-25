@@ -21,7 +21,8 @@ use drift::{Drift, Drifting, Frame, OVERSCAN, Page};
 use globe_core::{
     readable::{Work, blocks, summary, visible},
     session::{
-        BlockId, BlockState, Item, ItemContent, Outcome, Session, Status, ToolInput, TurnState,
+        BlockId, BlockState, Item, ItemContent, Outcome, Session, Status, ToolCall, ToolInput,
+        TurnState,
     },
 };
 use gpui::{prelude::*, *};
@@ -123,8 +124,36 @@ struct Section {
     author: Option<Source>,
     /// Who will write the reply, until the agent says who does.
     next: Option<Source>,
+    version: Option<Version>,
+}
+
+/// What of an item its section shows, apart from text that streams into it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Version {
+    state: BlockState,
     // Completing the block and receiving its tool result are separate events.
-    version: Option<(BlockState, bool)>,
+    finished: bool,
+    refused: bool,
+}
+
+impl Version {
+    const STREAMING: Self = Self {
+        state: BlockState::Streaming,
+        finished: false,
+        refused: false,
+    };
+
+    fn of(item: &Item) -> Self {
+        let call = match &item.content {
+            ItemContent::ToolCall(call) => Some(call),
+            _ => None,
+        };
+        Self {
+            state: item.state,
+            finished: call.is_some_and(|call| call.result.is_some()),
+            refused: call.is_some_and(ToolCall::refused),
+        }
+    }
 }
 
 struct Details {
@@ -145,6 +174,9 @@ struct Details {
     /// The agent has moved on, also when the step never finished.
     over: bool,
     error: bool,
+    /// It never ran.
+    refused: bool,
+    /// The user is why.
     declined: bool,
 }
 
@@ -263,11 +295,7 @@ impl Section {
     }
 
     fn update_item(&mut self, item: &Arc<Item>, folders: &[&Path]) -> Option<usize> {
-        let result = match &item.content {
-            ItemContent::ToolCall(tool) => tool.result.as_ref(),
-            _ => None,
-        };
-        let version = (item.state, result.is_some());
+        let version = Version::of(item);
         let settled = item.state != BlockState::Streaming;
         if settled && self.version == Some(version) {
             return None;
@@ -293,7 +321,7 @@ impl Section {
             ItemContent::Thinking(_) => "Thinking".into(),
             ItemContent::ToolCall(tool) => visible(&tool.name).into_owned().into(),
         };
-        let (mut did, mut declined) = (String::new(), false);
+        let (mut did, mut declined, mut error) = (String::new(), false, false);
         let (mut work, mut files) = (None, Vec::new());
         if let ItemContent::ToolCall(tool) = &item.content {
             work = Some(Work::of(&tool.name));
@@ -301,7 +329,8 @@ impl Section {
             if let ToolInput::Complete(input) = &tool.input {
                 did = summary(input, folders);
             }
-            declined = tool.declined && result.is_some_and(|r| r.is_error);
+            declined = tool.declined && version.refused;
+            error = tool.result.as_ref().is_some_and(|r| r.is_error) && !version.refused;
         }
         let expanded = self.details.as_ref().is_some_and(|d| d.expanded);
         // Keep settled blocks only. Holding a streaming one would make the
@@ -317,9 +346,10 @@ impl Section {
             expanded,
             unopened,
             output: None,
-            finished: result.is_some(),
+            finished: version.finished,
             over: false,
-            error: result.is_some_and(|r| r.is_error) && !declined,
+            error,
+            refused: version.refused,
             declined,
         });
         if fill {
@@ -504,7 +534,7 @@ impl Live {
                 }
                 let streamed = section
                     .version
-                    .is_none_or(|(state, _)| state == BlockState::Streaming);
+                    .is_none_or(|version| version.state == BlockState::Streaming);
                 let Some(row) = section.update_item(item, &folders) else {
                     continue;
                 };
@@ -597,8 +627,7 @@ impl Live {
                 _ => None,
             })
             .zip(self.sections.last_mut().filter(|section| {
-                section.key == Key::Item(block)
-                    && section.version == Some((BlockState::Streaming, false))
+                section.key == Key::Item(block) && section.version == Some(Version::STREAMING)
             }))
         else {
             return false;

@@ -149,12 +149,12 @@ fn a_tool_call_names_its_files_once_its_input_is_complete() {
 
 #[test]
 fn a_tool_call_without_files_names_none() {
-    let call = |input| ToolCall {
-        call: ToolCallId::new("t"),
-        name: "Tool".into(),
-        input: ToolInput::Complete(input),
-        result: None,
-        declined: false,
+    let call = |input| {
+        ToolCall::new(
+            ToolCallId::new("t"),
+            "Tool".into(),
+            ToolInput::Complete(input),
+        )
     };
     for input in [
         json!({ "command": "ls" }),
@@ -387,16 +387,23 @@ fn a_model_named_without_its_version_gets_it_from_the_description() {
 }
 
 #[test]
-fn a_call_the_user_declined_is_marked_and_an_allowed_one_is_not() {
-    for (name, declined) in [("permission-deny", true), ("permission-allow", false)] {
+fn a_call_that_was_kept_from_running_is_told_from_one_that_ran() {
+    for (name, declined, refused) in [
+        ("permission-allow", false, false),
+        ("permission-deny", true, true),
+        // The user pressed Stop in place of an answer.
+        ("permission-interrupt", false, true),
+        // The user pressed Stop while it ran.
+        ("interrupt-tool", false, false),
+    ] {
         let replay = replay(recording(name));
         let items = replay.session.turns().iter().flat_map(|turn| &turn.items);
         let marked: Vec<_> = items
             .filter_map(|item| match &item.content {
-                ItemContent::ToolCall(call) => Some(call.declined),
+                ItemContent::ToolCall(call) => Some((call.declined, call.refused())),
                 _ => None,
             })
             .collect();
-        assert_eq!(marked, [declined], "{name}");
+        assert_eq!(marked, [(declined, refused)], "{name}");
     }
 }

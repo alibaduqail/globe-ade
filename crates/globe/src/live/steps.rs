@@ -8,7 +8,7 @@ use crate::{
     theme::Accent,
 };
 use globe_core::{
-    readable::{Work, tally},
+    readable::{Went, Work, tally},
     session::{Item, ItemContent},
 };
 use gpui::{prelude::*, *};
@@ -113,13 +113,24 @@ impl Details {
         self.work.is_none() && !(self.finished || self.over)
     }
 
+    fn went(&self) -> Went {
+        if self.refused {
+            Went::Refused
+        } else if self.finished && !self.error {
+            Went::Done
+        } else if self.finished || self.over {
+            Went::Failed
+        } else {
+            Went::Underway
+        }
+    }
+
     /// The words before what this step works on.
     fn label(&self) -> SharedString {
-        let past = self.finished || self.over;
         match self.work {
-            None if past => "Thought".into(),
-            None => "Thinking".into(),
-            Some(work) => match work.verb(past) {
+            None if self.thinks() => "Thinking".into(),
+            None => "Thought".into(),
+            Some(work) => match work.verb(self.went()) {
                 Some(verb) => verb.into(),
                 None => self.title.clone(),
             },
@@ -159,15 +170,22 @@ impl Live {
                 declined: all().filter(|step| step.declined).count(),
             }
         } else {
-            let calls = || all().filter_map(|step| Some((step.work?, &step.files[..])));
-            let label = match tally(calls()) {
-                nothing if nothing.is_empty() => "Thought".to_owned(),
-                label => label,
-            };
+            let calls = || all().filter_map(|step| Some((step.work?, step)));
+            let done = || calls().filter(|(work, step)| work.counts(step.went()));
+            let label = tally(done().map(|(work, step)| (work, &step.files[..])));
+            // With nothing done, the last thing that was tried says more than a count.
+            let tried = calls().next_back().filter(|_| label.is_empty());
             Line {
-                work: calls().map(|(work, _)| work).min(),
-                label: label.into(),
-                subject: SharedString::default(),
+                work: match tried {
+                    Some((work, _)) => Some(work),
+                    None => done().map(|(work, _)| work).min(),
+                },
+                label: match tried {
+                    Some((_, step)) => step.label(),
+                    None if label.is_empty() => "Thought".into(),
+                    None => label.into(),
+                },
+                subject: tried.map_or_else(Default::default, |(_, step)| step.summary.clone()),
                 live,
                 thinking: live && all().next_back().is_some_and(Details::thinks),
                 failed: all().filter(|step| step.error).count(),

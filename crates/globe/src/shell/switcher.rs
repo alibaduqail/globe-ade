@@ -1,6 +1,11 @@
 //! The row of spaces under the sidebar. It holds the ones in use, in their
 //! saved order, so a long list of projects doesn't crowd out the current work.
-use super::{Shell, shortcuts, sidebar::SpaceTip};
+use super::{
+    Shell,
+    board::{Place, Spot, badge},
+    shortcuts,
+    sidebar::SpaceTip,
+};
 use crate::press::{Fixed, Press};
 use gpui::{prelude::*, *};
 use std::{
@@ -25,7 +30,8 @@ impl Shell {
     /// The spaces the switcher shows at this width.
     pub(super) fn shown_spaces(&self, width: Pixels, cx: &App) -> Vec<usize> {
         let count = self.spaces.len();
-        let room = f32::from(width) - 2. * INSET;
+        let tab = if self.host.apart() { CELL } else { 0. };
+        let room = f32::from(width) - 2. * INSET - tab;
         if count as f32 * CELL <= room {
             return (0..count).collect();
         }
@@ -58,7 +64,7 @@ impl Shell {
         let shown = self.shown_spaces(self.sidebar_size(window).width, cx);
         if let Some(at) = shown.iter().position(|&i| i == self.active) {
             let step = if forward { 1 } else { shown.len() - 1 };
-            self.switch(shown[(at + step) % shown.len()], window, cx);
+            self.turn_to(shown[(at + step) % shown.len()], window, cx);
         }
     }
 
@@ -80,6 +86,7 @@ impl Shell {
             .flex()
             .items_center()
             .when(hidden == 0, |s| s.justify_center())
+            .when(self.host.apart(), |s| s.child(self.talk_button(cx)))
             .children(buttons)
             .when(hidden > 0, |s| {
                 s.child(div().flex_1()).child(
@@ -107,9 +114,56 @@ impl Shell {
             .into_any_element()
     }
 
+    /// The tab of Main Chat, with how much waits for the user in all spaces.
+    fn talk_button(&self, cx: &Context<Self>) -> Stateful<Div> {
+        let selected = self.talk.is_some();
+        let needs: usize = self.spaces.iter().map(|space| space.needs(cx)).sum();
+        let mut tip = format!("Main Chat  {}", shortcuts::label(&super::OpenMainChat, cx));
+        if needs > 0 {
+            tip = format!("{tip} · {needs} for you");
+        }
+        let tip = SharedString::from(tip);
+        div()
+            .id("talk")
+            .debug_selector(|| "talk".into())
+            .role(Role::Button)
+            .aria_selected(selected)
+            .aria_label(tip.clone())
+            .tooltip(move |_, cx| cx.new(|_| SpaceTip(tip.clone())).into())
+            .w(px(CELL))
+            .h(px(32.))
+            .flex_shrink_0()
+            .relative()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(9.))
+            .cursor_pointer()
+            .when(selected, |s| s.bg(rgba(0xffffff26)))
+            .hover(|s| s.bg(rgba(0xffffff32)))
+            .child(
+                svg()
+                    .data(include_bytes!("../../../../assets/chat.svg"))
+                    .size(px(19.))
+                    .text_color(rgba(if selected { 0xffffffff } else { 0xffffffc9 })),
+            )
+            .when(needs > 0, |s| {
+                s.child(
+                    badge("talk-badge", needs)
+                        .absolute()
+                        .top(px(-4.))
+                        .right(px(-3.)),
+                )
+            })
+            .acts_on(Fixed)
+            .on_click(cx.listener(|this, _, w, cx| {
+                this.show_talk(Spot::At(Place::Main), w, cx);
+            }))
+    }
+
     fn space_button(&self, i: usize, cx: &Context<Self>) -> Stateful<Div> {
         let space = &self.spaces[i];
-        let selected = self.active == i;
+        let selected = self.active == i && self.talk.is_none();
         let symbol = space.project.symbol();
         let mark = self.space_mark(i, cx);
         let mut tip = space.project.name();

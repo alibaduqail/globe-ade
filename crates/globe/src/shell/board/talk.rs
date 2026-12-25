@@ -1,11 +1,33 @@
-//! What the shell does with the boards of its spaces.
-use super::Board;
+//! What the shell does with the boards of its spaces: it hears for them, opens
+//! Main Chat over the active space, and knows which place is on screen.
+use super::{Board, Place, channel::Channel, channel::Go};
 use crate::{
-    shell::{Shell, shared},
+    chat::State,
+    shell::{Shell, Space, Swipe, shared},
     spaces::Project,
 };
 use globe_engine::board::Told;
 use gpui::{prelude::*, *};
+
+/// What Main Chat shows of the active space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::shell) enum Spot {
+    /// What waits for the user, in every space.
+    Needs,
+    At(Place),
+}
+
+impl Space {
+    /// How many things in this space wait for the user.
+    pub(in crate::shell) fn needs(&self, cx: &App) -> usize {
+        let waiting = |thread: &&Entity<crate::chat::Chat>| {
+            thread
+                .read(cx)
+                .with_summary(|chat| chat.state == State::Waiting && !chat.archived)
+        };
+        self.glance.needs + self.threads.iter().filter(waiting).count()
+    }
+}
 
 impl Shell {
     pub(in crate::shell) fn board(
@@ -50,7 +72,7 @@ impl Shell {
         }
     }
 
-    fn board_changed(&mut self, board: Entity<Board>, _: &mut Window, cx: &mut Context<Self>) {
+    fn board_changed(&mut self, board: Entity<Board>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(i) = self.spaces.iter().position(|space| space.board == board) else {
             return;
         };
@@ -60,8 +82,121 @@ impl Shell {
         if was.main != now.main && i == self.active {
             cx.notify();
         } else if was != *now {
-            // Off screen, only the badge under the sidebar can change.
+            // Off screen, only the badges can change.
             self.switcher.update(cx, |_, cx| cx.notify());
+        }
+        if self.talk.is_some() && (was != *now || i == self.active) {
+            self.talk_side.update(cx, |_, cx| cx.notify());
+        }
+        if i == self.active {
+            self.look(window, cx);
+        }
+    }
+
+    /// The view of a place, which keeps its draft for as long as the space is open.
+    pub(in crate::shell) fn channel(
+        &mut self,
+        index: usize,
+        place: Place,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<Channel> {
+        let space = &self.spaces[index];
+        if let Some(channel) = space.places.get(&place) {
+            return channel.clone();
+        }
+        let board = space.board.clone();
+        let channel = cx.new(|cx| Channel::new(board, place, window, cx));
+        cx.subscribe_in(&channel, window, |shell, _, go: &Go, window, cx| {
+            shell.go(go, window, cx);
+        })
+        .detach();
+        self.spaces[index].places.insert(place, channel.clone());
+        channel
+    }
+
+    /// The place of the active space that is on screen.
+    fn place(&self) -> Option<Place> {
+        match self.talk {
+            Some(Spot::At(place)) => Some(place),
+            _ => None,
+        }
+    }
+
+    /// The view that takes what the user types while Main Chat is open.
+    pub(in crate::shell) fn open_channel(&self) -> Option<Entity<Channel>> {
+        self.spaces[self.active].places.get(&self.place()?).cloned()
+    }
+
+    /// Marks the mentions on screen as seen.
+    pub(in crate::shell) fn look(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.panel.is_some() || !window.is_window_active() {
+            return;
+        }
+        let Some(place) = self.place() else {
+            return;
+        };
+        let space = &mut self.spaces[self.active];
+        if let Some(seen) = space.board.update(cx, |board, cx| board.see(place, cx)) {
+            space.project.seen = seen;
+            self.save();
+        }
+    }
+
+    /// Opens Main Chat, or goes to another part of it.
+    pub(in crate::shell) fn show_talk(
+        &mut self,
+        spot: Spot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.host.apart() {
+            return;
+        }
+        self.finder = None;
+        self.slide = None;
+        self.swipe = Swipe::default();
+        self.spaces[self.active].graph.update(cx, |g, _| g.stop());
+        self.talk = Some(spot);
+        if let Spot::At(place) = spot {
+            self.channel(self.active, place, window, cx);
+        }
+        self.look(window, cx);
+        self.focus_page(window, cx);
+        cx.notify();
+    }
+
+    pub(in crate::shell) fn toggle_talk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.talk.take().is_some() {
+            self.activate(window, cx);
+            cx.notify();
+        } else {
+            self.show_talk(Spot::At(Place::Main), window, cx);
+        }
+    }
+
+    fn go(&mut self, go: &Go, window: &mut Window, cx: &mut Context<Self>) {
+        match go {
+            Go::Back => self.show_talk(Spot::At(Place::Main), window, cx),
+            Go::To(place) => self.show_talk(Spot::At(*place), window, cx),
+            Go::Thread(id) => self.open_agent(id, window, cx),
+        }
+    }
+
+    /// Opens the real chat of an agent, which the thread list doesn't show.
+    pub(in crate::shell) fn open_agent(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let threads = &self.spaces[self.active].threads;
+        match threads.iter().find(|chat| chat.read(cx).id() == id) {
+            Some(chat) => self.select_thread(chat.entity_id(), window, cx),
+            None => {
+                self.error = Some("That agent’s chat is gone");
+                cx.notify();
+            }
         }
     }
 }

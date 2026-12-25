@@ -1,0 +1,288 @@
+//! Pictures of the message board, drawn off screen with the real fonts and
+//! views. A made-up host writes what is on it. Run it with `scripts/film-board.sh`.
+use super::{
+    Place,
+    talk::Spot,
+    tests::script::{Script, posted},
+};
+use crate::{
+    accounts::Provider,
+    models::Model,
+    shell::{Shell, Startup, shared},
+    spaces::{Profile, Project, Settings},
+    theme::Theme,
+};
+use globe_core::runtime::Permissions;
+use globe_engine::board::{Agent, By, End, Fact, Seat, TaskId, TaskState, Team, Told};
+use gpui::{AnyWindowHandle, AppContext as _, Entity, HeadlessAppContext, Window, px, size};
+use std::{path::PathBuf, sync::Arc};
+
+const MINUTE: u64 = 60_000;
+
+fn seat(name: &str, provider: Provider, id: &str) -> Seat {
+    Seat {
+        name: name.into(),
+        model: Model {
+            provider,
+            id: Some(id.into()),
+            ..Default::default()
+        },
+        effort: None,
+        permissions: Permissions::Auto,
+    }
+}
+
+fn team() -> Team {
+    let mut team = Team {
+        seats: vec![
+            seat("builder", Provider::Codex, "gpt-5.5-codex"),
+            seat("reviewer", Provider::Claude, "claude-sonnet-5-6"),
+            seat("writer", Provider::Claude, "claude-haiku-5-5"),
+        ],
+        ..Team::default()
+    };
+    team.main.model.id = Some("claude-opus-5-6".into());
+    team
+}
+
+fn moved(task: u64, to: TaskState, text: &str) -> Fact {
+    Fact::Moved {
+        task: TaskId(task),
+        to,
+        text: text.into(),
+        needs_user: false,
+    }
+}
+
+fn within(task: u64, text: &str) -> Fact {
+    Fact::Posted {
+        task: Some(TaskId(task)),
+        text: text.into(),
+        needs_user: false,
+    }
+}
+
+/// A day of work, and the task whose thread is worth a picture.
+fn story(script: &mut Script) -> u64 {
+    script.now = super::post::now_ms() - 25 * 60 * MINUTE;
+    script.memory = "# Relay\n\n- Rust, axum and SQLite. No other services.\n- Run `cargo test` \
+and `cargo clippy` before you call work done.\n- Ask before anything reaches `main`.\n"
+        .into();
+    script.add(
+        By::User,
+        posted(
+            "The relay drops phones after 15 seconds on slow links. Fix that, then write a \
+             health check I can point my monitor at. Ask me before you merge.",
+            false,
+        ),
+    );
+    script.begin(Agent::Main, "main-chat");
+    script.add(
+        By::Main,
+        posted(
+            "Two separate jobs, so two tasks:\n\n1. **Slow links.** The write limit is fixed at \
+             10 s. It should grow with the size of the message.\n2. **Health check.** `GET \
+             /health` that also looks at the database.\n\nThey touch different files, so they can \
+             run at the same time.",
+            false,
+        ),
+    );
+    let slow = script.assign("builder", "Let the write limit grow with the message");
+    script.start(slow, "builder-chat");
+    let health = script.assign("builder-2", "Add a health check that looks at the database");
+    script.start(health, "health-chat");
+    script.now += 30 * MINUTE;
+    let (one, two) = (By::Task(TaskId(slow)), By::Task(TaskId(health)));
+    script.add(
+        one,
+        moved(
+            slow,
+            TaskState::Ready,
+            "The limit is now 10 s plus 1 s for each 32 KiB. 4 new tests, all green.",
+        ),
+    );
+    script.add(
+        By::Main,
+        moved(slow, TaskState::Done, "Read the diff. Good."),
+    );
+    script.add(
+        two,
+        within(
+            health,
+            "Should it answer `503` when the database is locked, or only when it can't be \
+             opened? @main",
+        ),
+    );
+    script.now += 23 * 60 * MINUTE;
+    script.add(
+        By::Main,
+        within(
+            health,
+            "Only when a read takes longer than 1 second. A lock that clears is normal here.",
+        ),
+    );
+    script.add(
+        two,
+        within(
+            health,
+            "Done that way:\n\n```rust\nasync fn health(State(db): State<Db>) -> StatusCode {\n    \
+             match timeout(Duration::from_secs(1), db.ping()).await {\n        Ok(Ok(())) => \
+             StatusCode::OK,\n        _ => StatusCode::SERVICE_UNAVAILABLE,\n    }\n}\n```\n\n\
+             I still have to test it against a locked file.",
+        ),
+    );
+    let docs = script.assign("writer", "Describe the health check in the README");
+    script.add(
+        By::User,
+        posted("Nice. How far is the health check?", false),
+    );
+    script.add(
+        By::Main,
+        posted(
+            "Written, and being tested against a locked database. The slow-link fix is finished \
+             and waits on its branch. @sam I need a decision on that one:",
+            true,
+        ),
+    );
+    let _ = docs;
+    script.add(
+        By::Main,
+        Fact::Asked {
+            text: "Merge **Let the write limit grow with the message** into `main`? 3 files, 4 \
+                   new tests."
+                .into(),
+            options: vec!["Merge it".into(), "Show me the diff first".into()],
+        },
+    );
+    health
+}
+
+struct Film {
+    cx: HeadlessAppContext,
+    shell: Entity<Shell>,
+    window: AnyWindowHandle,
+    out: PathBuf,
+}
+
+impl Film {
+    fn open(root: &std::path::Path, out: PathBuf, width: f32, height: f32) -> Self {
+        let names = ["Relay", "Globe ADE", "Notes"];
+        let projects = names.iter().enumerate().map(|(i, name)| {
+            let root = root.join(name);
+            std::fs::create_dir_all(&root).unwrap();
+            Project {
+                root: root.canonicalize().unwrap(),
+                theme: Theme::for_space(i),
+                profile: Profile {
+                    team: (i == 0).then(team),
+                    ..Default::default()
+                },
+                last_thread: None,
+                groups: Default::default(),
+                used_ms: 0,
+                seen: 0,
+            }
+        });
+        let settings = Settings {
+            projects: projects.collect(),
+            username: "sam".into(),
+            ..Default::default()
+        };
+        settings.save(&root.join("spaces.json")).unwrap();
+        let mut cx = HeadlessAppContext::with_platform(
+            Arc::new(gpui_platform_apple::AppleTextSystem::new()),
+            Arc::new(()),
+            gpui_platform::current_headless_renderer,
+        );
+        cx.allow_parking();
+        cx.update(crate::initialize);
+        let startup = Startup::begin(Some(root.join("spaces.json")));
+        let mut shell = None;
+        let window = cx
+            .open_window(size(px(width), px(height)), |window, cx| {
+                let made = cx.new(|cx| {
+                    let mut made = Shell::new(startup, window, cx);
+                    made.host.pretend();
+                    made
+                });
+                shell = Some(made.clone());
+                cx.new(|cx| gpui_component::Root::new(made, window, cx))
+            })
+            .unwrap()
+            .into();
+        cx.run_until_parked();
+        Self {
+            cx,
+            shell: shell.unwrap(),
+            window,
+            out,
+        }
+    }
+
+    fn script(&mut self, space: usize) -> Script {
+        let shell = self.shell.clone();
+        Script::new(
+            self.cx
+                .update(|cx| shared(&shell.read(cx).spaces[space].project).id()),
+        )
+    }
+
+    fn hear(&mut self, told: impl IntoIterator<Item = Told>) {
+        for told in told {
+            let shell = self.shell.clone();
+            self.act(move |_, cx| shell.update(cx, |shell, cx| shell.hear_board(told, cx)));
+        }
+    }
+
+    fn act(&mut self, act: impl FnOnce(&mut Window, &mut gpui::App)) {
+        self.cx
+            .update_window(self.window, |_, window, cx| act(window, cx))
+            .unwrap();
+        self.cx.run_until_parked();
+    }
+
+    fn show(&mut self, spot: Spot) {
+        let shell = self.shell.clone();
+        self.act(move |window, cx| {
+            shell.update(cx, |shell, cx| shell.show_talk(spot, window, cx));
+        });
+    }
+
+    fn take(&mut self, name: &str) {
+        // The first frame measures what the second one shows.
+        for _ in 0..3 {
+            self.act(|window, cx| {
+                window.refresh();
+                window.simulate_next_frame(cx);
+            });
+        }
+        let picture = self.cx.capture_screenshot(self.window).unwrap();
+        picture.save(self.out.join(format!("{name}.png"))).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "writes pictures"]
+fn film() {
+    let Ok(out) = std::env::var("FILM_OUT").map(PathBuf::from) else {
+        return;
+    };
+    std::fs::create_dir_all(&out).unwrap();
+    for (size, width, height) in [("", 1200., 800.), ("-small", 720., 500.)] {
+        let root = tempfile::tempdir().unwrap();
+        let mut film = Film::open(root.path(), out.clone(), width, height);
+        let mut empty = film.script(1);
+        film.hear([empty.board()]);
+        let mut script = film.script(0);
+        let task = story(&mut script);
+        film.hear([script.board()]);
+        film.show(Spot::At(Place::Main));
+        film.take(&format!("main-chat{size}"));
+        film.show(Spot::At(Place::Task(TaskId(task))));
+        film.take(&format!("task{size}"));
+        let shell = film.shell.clone();
+        film.act(move |w, cx| shell.update(cx, |shell, cx| shell.turn_to(1, w, cx)));
+        film.take(&format!("empty{size}"));
+        let _ = End::Done;
+    }
+}

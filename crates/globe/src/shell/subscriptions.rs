@@ -355,6 +355,7 @@ impl Shell {
     /// Someone who left to install a CLI or to sign in finds the rows up to date.
     pub(super) fn follow_return(window: &mut Window, cx: &mut Context<Self>) {
         cx.observe_window_activation(window, |shell, window, cx| {
+            shell.look(window, cx);
             let on_screen =
                 shell.welcome == Some(Step::Accounts) || shell.panel == Some(Panel::Subscriptions);
             if window.is_window_active() && on_screen {

@@ -21,13 +21,14 @@ use phone::PhoneAccess;
 use settings::Panel;
 pub(crate) use sidebar::SpaceTip;
 pub(crate) use startup::Startup;
-use std::{path::PathBuf, sync::Arc, time::Instant};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Instant};
 use subscriptions::Subscriptions;
 
 actions!(
     globe,
     [
         OpenCommands,
+        OpenMainChat,
         OpenSettings,
         ImportProjects,
         ShowWelcome,
@@ -54,6 +55,7 @@ pub(crate) fn register_menu(cx: &mut App) {
     cx.set_menus([Menu::new("globe").items([
         MenuItem::action("Command bar…", OpenCommands),
         MenuItem::action("New thread", NewThread),
+        MenuItem::action("Main Chat", OpenMainChat),
         MenuItem::action("Settle or reopen thread", SettleThread),
         MenuItem::action("Toggle terminal", ToggleTerminal),
         MenuItem::action("Import projects…", ImportProjects),
@@ -139,6 +141,8 @@ struct Space {
     board: Entity<board::Board>,
     /// What shows of the board while it is off screen.
     glance: board::Glance,
+    /// The places on the board that were opened, with their drafts.
+    places: BTreeMap<board::Place, Entity<board::Channel>>,
 }
 
 impl Space {
@@ -211,6 +215,12 @@ pub struct Shell {
     unread: unread::Unread,
     /// What agents write after `@` to reach the user.
     username: String,
+    /// Main Chat covers the active space.
+    talk: Option<board::Spot>,
+    /// The sidebar while Main Chat is open.
+    talk_side: Entity<Pane>,
+    /// The closed tasks show in it too.
+    older: bool,
 }
 
 impl Shell {
@@ -280,6 +290,9 @@ impl Shell {
             error: None,
             unread: unread::Unread::new(damage),
             username: settings.username,
+            talk: None,
+            talk_side: Self::pane(Self::talk_column, cx),
+            older: false,
         };
         for project in settings.projects {
             this.insert(project, window, cx);
@@ -431,6 +444,7 @@ impl Shell {
             show_archived: false,
             board,
             glance: Default::default(),
+            places: BTreeMap::new(),
         });
     }
 
@@ -500,12 +514,30 @@ impl Shell {
     }
 
     fn can_slide(&self, cx: &App) -> bool {
-        self.panel.is_none() && self.sidebar_drag_offset.is_none() && !reduce_motion(cx)
+        self.panel.is_none()
+            && self.talk.is_none()
+            && self.sidebar_drag_offset.is_none()
+            && !reduce_motion(cx)
     }
 
+    /// Opens a space, also from Main Chat.
     fn switch(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.talk.take().is_some() {
+            cx.notify();
+            if index == self.active {
+                return self.activate(window, cx);
+            }
+        }
+        self.turn_to(index, window, cx);
+    }
+
+    /// Makes another space active, and stays in Main Chat if that is open.
+    fn turn_to(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index == self.active || index >= self.spaces.len() {
             return;
+        }
+        if self.talk.is_some() {
+            self.talk = Some(board::Spot::At(board::Place::Main));
         }
         self.profile = None;
         self.finder = None;
@@ -514,7 +546,11 @@ impl Shell {
         self.touch_space(index);
         self.spaces[from].graph.update(cx, |g, _| g.stop());
         self.active = index;
+        if self.talk.is_some() {
+            self.channel(index, board::Place::Main, window, cx);
+        }
         self.activate(window, cx);
+        self.look(window, cx);
         self.slide = self.can_slide(cx).then(|| Slide {
             from,
             direction: if index > from { 1. } else { -1. },
@@ -646,10 +682,14 @@ impl Shell {
         }
         let over_peek = self.over_peek(e.position.x, window);
         let space = &self.spaces[self.active];
-        if self.spaces.len() < 2 && space.page != Page::Graph {
+        let page = match self.talk {
+            Some(_) => None,
+            None => Some(space.page),
+        };
+        if self.spaces.len() < 2 && page != Some(Page::Graph) {
             return;
         }
-        if space.page == Page::Chat
+        if page == Some(Page::Chat)
             && !over_peek
             && space.panes(cx).len() > 1
             && space.pane_scroll.max_offset().x > px(0.)
@@ -659,7 +699,7 @@ impl Shell {
         }
         let now = cx.background_executor().now();
         let over_globe =
-            space.page == Page::Graph && !over_peek && space.graph.read(cx).contains(e.position);
+            page == Some(Page::Graph) && !over_peek && space.graph.read(cx).contains(e.position);
         match self.swipe.feed(e, now, over_globe) {
             Intent::Rotate => space.graph.update(cx, |g, cx| g.scroll(e, now, cx)),
             Intent::Pass => return,
@@ -686,7 +726,7 @@ impl Shell {
                     .and_then(|s| s.offset_at(now))
                     .unwrap_or(0.);
                 if let Some(index) = self.neighbor(direction, window, cx) {
-                    self.switch(index, window, cx);
+                    self.turn_to(index, window, cx);
                     if let Some(slide) = self.slide.as_mut() {
                         slide.offset += offset.clamp(-84., 84.);
                     }
@@ -699,6 +739,7 @@ impl Shell {
 
     fn show(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         self.finder = None;
+        self.talk = None;
         let space = &mut self.spaces[self.active];
         self.swipe = Swipe::default();
         space.page = page;
@@ -718,8 +759,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn content(&self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let space = &self.spaces[index];
+    fn content(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let card = div()
             .debug_selector(|| "card".into())
             .size_full()
@@ -729,6 +769,10 @@ impl Shell {
             .rounded(px(12.))
             .shadow_lg()
             .overflow_hidden();
+        if let Some(spot) = self.talk {
+            return card.child(self.talk_content(spot, window, cx));
+        }
+        let space = &self.spaces[index];
         if space.page == Page::Chat {
             return card.child(self.thread_content(index, window, cx));
         }
@@ -853,7 +897,10 @@ impl Shell {
             .when_some(frame.other, |s, (index, x)| {
                 s.child(self.space_sidebar(index, x, sidebar, window))
             })
-            .child(self.space_sidebar(self.active, frame.active_x, sidebar, window));
+            .child(match self.talk {
+                Some(_) => self.talk_sidebar(sidebar, window),
+                None => self.space_sidebar(self.active, frame.active_x, sidebar, window),
+            });
         div()
             .h_full()
             .w(sidebar.width)
@@ -1051,7 +1098,7 @@ impl Render for Shell {
                 .on_action(cx.listener(|this, _: &ToggleSidebar, w, cx| this.toggle_sidebar(w, cx)))
                 .on_action(cx.listener(|this, _: &ToggleTerminal, w, cx| {
                     let chat = this.focused_chat(w, cx);
-                    if this.spaces[this.active].page != Page::Chat {
+                    if this.talk.is_some() || this.spaces[this.active].page != Page::Chat {
                         this.show(Page::Chat, w, cx);
                     }
                     chat.update(cx, |chat, cx| {
@@ -1059,6 +1106,7 @@ impl Render for Shell {
                     });
                 }))
                 .on_action(cx.listener(|this, _: &NewThread, w, cx| this.new_thread(w, cx)))
+                .on_action(cx.listener(|this, _: &OpenMainChat, w, cx| this.toggle_talk(w, cx)))
                 .on_action(cx.listener(|this, _: &SettleThread, w, cx| this.settle_current(w, cx)))
                 .on_action(cx.listener(|this, _: &EditSpace, w, cx| this.open_profile(w, cx)))
                 .on_action(cx.listener(|this, _: &NextSpace, w, cx| this.cycle(true, w, cx)))

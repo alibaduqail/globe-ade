@@ -56,8 +56,14 @@ impl Shell {
         if self.profile.is_some() || self.commands.is_some() || self.finder.is_some() {
             return;
         }
+        if self.panel.is_none()
+            && let Some(channel) = self.open_channel()
+        {
+            return channel.update(cx, |channel, cx| channel.focus(window, cx));
+        }
         let space = &self.spaces[self.active];
         if self.panel.is_none()
+            && self.talk.is_none()
             && space.page == Page::Chat
             && !space.threads[space.selected].read(cx).summary().archived
         {

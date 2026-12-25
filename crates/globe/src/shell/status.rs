@@ -99,6 +99,9 @@ impl Shell {
 impl Space {
     /// The most urgent thing going on in the space, if anything is.
     pub(super) fn mark(&self, cx: &App) -> Option<Mark> {
+        if self.glance.needs > 0 {
+            return Some(Mark::Waiting);
+        }
         let mark = |chat: Summary| {
             let shown = !chat.archived && (chat.busy || chat.unread);
             shown.then(|| Mark::of(&chat)).flatten()

@@ -1,4 +1,4 @@
-mod chunks;
+pub(crate) mod chunks;
 mod drift;
 mod reveal;
 

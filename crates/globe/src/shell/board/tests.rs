@@ -1,14 +1,17 @@
 //! These tests act as the host: they send what it would say and read what the
 //! window asked of it.
-use super::{Board, Need, Place};
+use super::{
+    Board, Need, Place,
+    rows::{Answer, Row},
+};
 use crate::shell::{
     Shell, shared,
     tests::{add_project, click, finish_slide, setup},
 };
-use globe_engine::board::{By, Entry, Fact, Say, TaskId, Told};
-use gpui::{Entity, TestAppContext, VisualTestContext, px, size};
+use globe_engine::board::{By, Entry, Fact, Say, TaskId, TaskState, Told};
+use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, px, size};
 
-mod script;
+pub(super) mod script;
 use script::{Script, posted};
 
 /// A window that is linked to a host, with two spaces.
@@ -157,4 +160,266 @@ fn an_answer_for_a_space_that_is_gone_is_ignored(cx: &mut TestAppContext) {
     hear(&shell, cx, [Told::Entry { space, entry }]);
     assert!(board(&shell, cx, 0).read_with(cx, |b, _| b.state().is_none()));
     click(cx, "space-0");
+}
+
+/// Main Chat over the second space, with a board that already has something in it.
+fn open_talk(cx: &mut TestAppContext) -> (Entity<Shell>, Script, &mut VisualTestContext) {
+    let (shell, cx) = open(cx);
+    let mut script = script(&shell, cx, 1);
+    script.add(By::User, posted("Add a health check.", false));
+    script.add(By::Main, posted("On it.", false));
+    hear(&shell, cx, [script.board()]);
+    click(cx, "talk");
+    (shell, script, cx)
+}
+
+fn draft(shell: &Entity<Shell>, cx: &VisualTestContext) -> String {
+    shell.read_with(cx, |shell, cx| {
+        shell.open_channel().unwrap().read(cx).draft(cx).to_string()
+    })
+}
+
+fn shows(cx: &mut VisualTestContext, selector: &str) -> bool {
+    let selector = Box::leak(selector.to_owned().into_boxed_str());
+    cx.debug_bounds(selector).is_some()
+}
+
+#[gpui::test]
+fn main_chat_is_there_only_with_a_host(cx: &mut TestAppContext) {
+    let (shell, cx) = setup(cx);
+    assert!(!shows(cx, "talk"));
+    cx.simulate_keystrokes("secondary-shift-m");
+    assert!(!shows(cx, "main-chat"));
+    shell.update(cx, |shell, cx| {
+        shell.host.pretend();
+        cx.notify();
+    });
+    cx.simulate_keystrokes("secondary-shift-m");
+    assert!(shows(cx, "main-chat") && shows(cx, "board-loading"));
+    let mut script = script(&shell, cx, 0);
+    hear(&shell, cx, [script.board()]);
+    assert!(shows(cx, "board-empty"));
+    cx.simulate_keystrokes("secondary-shift-m");
+    assert!(!shows(cx, "main-chat"));
+}
+
+#[gpui::test]
+fn a_message_stays_in_its_box_until_the_host_has_it(cx: &mut TestAppContext) {
+    let (shell, mut script, cx) = open_talk(cx);
+    said(&shell, cx, 1);
+    cx.simulate_input("Also a test");
+    cx.simulate_keystrokes("shift-enter");
+    cx.simulate_input("for it");
+    assert_eq!(said(&shell, cx, 1), []);
+    cx.simulate_keystrokes("enter");
+    let said_now = said(&shell, cx, 1);
+    let [Say::Did { id, fact, .. }] = &said_now[..] else {
+        panic!("{said_now:?}");
+    };
+    assert_eq!(*fact, posted("Also a test\nfor it", false));
+    assert_eq!(draft(&shell, cx), "Also a test\nfor it");
+    assert!(!shows(cx, "post-3"));
+
+    // What is typed meanwhile is the start of the next one.
+    cx.simulate_input(" and more");
+    script.add_as(id, By::User, fact.clone());
+    hear(&shell, cx, script.news());
+    assert!(shows(cx, "post-3"));
+    assert_eq!(draft(&shell, cx), "and more");
+}
+
+#[gpui::test]
+fn a_refused_message_comes_back_with_the_reason(cx: &mut TestAppContext) {
+    let (shell, script, cx) = open_talk(cx);
+    said(&shell, cx, 1);
+    cx.simulate_input("Hello");
+    cx.simulate_keystrokes("enter");
+    let Some(Say::Did { id, .. }) = said(&shell, cx, 1).pop() else {
+        panic!("nothing was sent");
+    };
+    hear(
+        &shell,
+        cx,
+        [script.refuse(Some(id), "The disk may be full.")],
+    );
+    assert!(shows(cx, "board-refused"));
+    assert_eq!(draft(&shell, cx), "Hello");
+    cx.simulate_keystrokes("enter");
+    assert!(!shows(cx, "board-refused"));
+    assert_eq!(said(&shell, cx, 1).len(), 1);
+}
+
+#[gpui::test]
+fn a_new_link_replaces_the_board_and_leaves_the_draft(cx: &mut TestAppContext) {
+    let (shell, mut script, cx) = open_talk(cx);
+    cx.simulate_input("Half a thought");
+    script.add(By::Main, posted("Done while you were away.", false));
+    hear(&shell, cx, [script.board()]);
+    assert!(shows(cx, "post-3"));
+    assert_eq!(draft(&shell, cx), "Half a thought");
+}
+
+#[gpui::test]
+fn boxes_change_the_space_and_letters_leave_main_chat(cx: &mut TestAppContext) {
+    let (shell, _, cx) = open_talk(cx);
+    cx.simulate_input("For the second space");
+    let at = |shell: &Entity<Shell>, cx: &VisualTestContext| {
+        shell.read_with(cx, |shell, _| (shell.active, shell.talk.is_some()))
+    };
+    click(cx, "space-box-0");
+    assert_eq!(at(&shell, cx), (0, true));
+    assert_eq!(draft(&shell, cx), "");
+    click(cx, "space-box-1");
+    assert_eq!(draft(&shell, cx), "For the second space");
+    // The letters of the space that is active leave too, and don't open its profile.
+    click(cx, "space-1");
+    assert_eq!(at(&shell, cx), (1, false));
+    assert!(shell.read_with(cx, |shell, _| shell.panel.is_none()));
+    click(cx, "talk");
+    click(cx, "space-0");
+    finish_slide(cx);
+    assert_eq!(at(&shell, cx), (0, false));
+}
+
+#[gpui::test]
+fn a_question_takes_one_answer_and_shows_it(cx: &mut TestAppContext) {
+    let (shell, mut script, cx) = open_talk(cx);
+    let ask = |script: &mut Script, text: &str| {
+        let options = ["Yes".to_owned(), "No".to_owned()].to_vec();
+        let text = text.into();
+        script.add(By::Main, Fact::Asked { text, options })
+    };
+    let first = ask(&mut script, "Merge it?");
+    hear(&shell, cx, script.news());
+    said(&shell, cx, 1);
+
+    // Another question takes the place of this one while the button is down.
+    let button = cx.debug_bounds("answer-3-1").unwrap().center();
+    cx.simulate_mouse_down(button, MouseButton::Left, Modifiers::default());
+    let answered = Fact::Answered {
+        question: first,
+        choice: 0,
+    };
+    script.add_as("phone", By::User, answered);
+    let second = ask(&mut script, "Push it?");
+    hear(&shell, cx, script.news());
+    let replacement = cx.debug_bounds("answer-5-1").unwrap();
+    cx.simulate_mouse_up(
+        replacement.center(),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    cx.simulate_mouse_up(button, MouseButton::Left, Modifiers::default());
+    assert_eq!(said(&shell, cx, 1), []);
+
+    click(cx, "answer-5-1");
+    click(cx, "answer-5-0");
+    let said_now = said(&shell, cx, 1);
+    let [Say::Did { fact, id, .. }] = &said_now[..] else {
+        panic!("{said_now:?}");
+    };
+    let answer = Fact::Answered {
+        question: second,
+        choice: 1,
+    };
+    assert_eq!(*fact, answer);
+    script.add_as(id, By::User, answer);
+    hear(&shell, cx, script.news());
+    let rows = shell.read_with(cx, |shell, cx| {
+        shell.open_channel().unwrap().read(cx).rows.clone()
+    });
+    let chosen = |seq, at| Row::Question {
+        seq,
+        answer: Answer::Chosen(at),
+    };
+    assert!(rows.contains(&chosen(first, 0)) && rows.contains(&chosen(second, 1)));
+}
+
+#[gpui::test]
+fn a_task_is_one_card_that_opens_its_thread(cx: &mut TestAppContext) {
+    let (shell, mut script, cx) = open_talk(cx);
+    let task = script.assign("builder", "Health check");
+    script.start(task, "no-such-chat");
+    let id = TaskId(task);
+    let report = |to, text: &str| Fact::Moved {
+        task: id,
+        to,
+        text: text.into(),
+        needs_user: false,
+    };
+    script.add(By::Task(id), report(TaskState::Ready, "Added GET /health."));
+    hear(&shell, cx, script.news());
+    let card = Row::Card {
+        id,
+        state: TaskState::Ready,
+        working: true,
+        replies: 1,
+    };
+    let rows = shell.read_with(cx, |shell, cx| {
+        shell.open_channel().unwrap().read(cx).rows.clone()
+    });
+    assert_eq!(rows.iter().filter(|row| **row == card).count(), 1);
+    assert_eq!(rows.len(), 4, "a day, two posts and the card: {rows:?}");
+
+    click(cx, "task-card-3");
+    assert!(shows(cx, "task-thread"));
+    assert!(shows(cx, "task-prompt"));
+    assert!(shows(cx, "open-task-chat"));
+    cx.simulate_input("Nice");
+    said(&shell, cx, 1);
+    cx.simulate_keystrokes("enter");
+    let said_now = said(&shell, cx, 1);
+    assert!(
+        matches!(&said_now[..], [Say::Did { fact: Fact::Posted { task: Some(to), .. }, .. }] if *to == id)
+    );
+
+    // Dropping asks once.
+    click(cx, "drop-task");
+    click(cx, "drop-no");
+    assert_eq!(said(&shell, cx, 1), []);
+    click(cx, "drop-task");
+    click(cx, "drop-yes");
+    let said_now = said(&shell, cx, 1);
+    let [Say::Did { fact, .. }] = &said_now[..] else {
+        panic!("{said_now:?}");
+    };
+    assert_eq!(*fact, report(TaskState::Dropped, ""));
+    script.add(By::User, fact.clone());
+    hear(&shell, cx, script.news());
+    assert!(shows(cx, "task-closed") && !shows(cx, "board-composer"));
+    click(cx, "task-back");
+    assert!(shows(cx, "main-chat"));
+}
+
+#[gpui::test]
+fn a_mention_is_seen_only_in_front_of_the_user(cx: &mut TestAppContext) {
+    let (shell, mut script, cx) = open_talk(cx);
+    let storage = tempfile::tempdir().unwrap();
+    let file = storage.path().join("spaces.json");
+    shell.update(cx, |shell, _| shell.preferences = Some(file.clone()));
+    cx.deactivate_window();
+    let seq = script.add(By::Main, posted("@sam it is ready", true));
+    hear(&shell, cx, script.news());
+    assert_eq!(needs(&shell, cx, 1), [Need::Mention(seq)]);
+    assert!(!file.exists());
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    assert_eq!(needs(&shell, cx, 1), []);
+    let saved = crate::spaces::Settings::load(&file).unwrap();
+    assert_eq!((saved.projects[0].seen, saved.projects[1].seen), (0, seq));
+}
+
+#[gpui::test]
+fn main_chat_and_its_box_fit_a_small_window(cx: &mut TestAppContext) {
+    let (shell, mut script, cx) = open_talk(cx);
+    cx.simulate_resize(size(px(720.), px(500.)));
+    script.add(By::Main, posted(&"word ".repeat(3_200), false));
+    let long = "a-very-long-name-for-an-agent".repeat(3);
+    script.assign(&long, &"An endless title ".repeat(7));
+    hear(&shell, cx, script.news());
+    let card = cx.debug_bounds("card").unwrap();
+    let composer = cx.debug_bounds("board-composer").unwrap();
+    assert!(card.contains(&composer.origin) && card.contains(&composer.bottom_right()));
+    let shown = cx.debug_bounds("task-card-4").unwrap();
+    assert!(shown.right() < card.right() && shown.bottom() < composer.top());
 }

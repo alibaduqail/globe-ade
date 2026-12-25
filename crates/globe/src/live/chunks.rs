@@ -6,7 +6,7 @@ const BYTES: usize = 3072;
 const LINES: usize = 64;
 
 /// The rows of one text, each short enough to draw alone.
-pub(super) enum Body {
+pub(crate) enum Body {
     /// Text that still grows, or that only exists here.
     Copied(Chunks),
     /// A settled Markdown reply. Its text stays in the session.
@@ -22,6 +22,12 @@ impl Default for Body {
 impl Body {
     pub fn plain(text: &str) -> Self {
         Self::Copied(Chunks::plain(text))
+    }
+
+    pub fn markdown(text: &str) -> Self {
+        let mut chunks = Chunks::default();
+        chunks.extend(text, true);
+        Self::Copied(chunks)
     }
 
     fn rows(&self) -> &[Row] {
@@ -77,7 +83,7 @@ fn start(rows: &[Row], index: usize) -> u32 {
 /// Where one row ends and how it looks. A Markdown row holds one block, such as
 /// a paragraph, a list or a code panel, so that blocks can move apart.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Row {
+pub(crate) struct Row {
     end: u32,
     /// Where the code fence that this row continues was opened.
     fence: Option<u32>,
@@ -101,7 +107,7 @@ impl Row {
 }
 
 /// The rows of a settled reply. A row's text is copied when it is drawn.
-pub(super) struct Rows {
+pub(crate) struct Rows {
     item: Arc<Item>,
     rows: Vec<Row>,
 }
@@ -128,7 +134,7 @@ fn reply(item: &Item) -> &str {
 }
 
 #[derive(Default)]
-pub(super) struct Chunks {
+pub(crate) struct Chunks {
     pub parts: Vec<SharedString>,
     rows: Vec<Row>,
     /// Where the last row starts. It is cut again when the text grows.

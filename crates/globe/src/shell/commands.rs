@@ -1,5 +1,7 @@
 use super::{
-    EditSpace, NewThread, OpenSettings, Page, SettleThread, Shell, ToggleSidebar, shortcuts,
+    EditSpace, NewThread, OpenMainChat, OpenSettings, Page, SettleThread, Shell, ToggleSidebar,
+    board::{Place, Spot},
+    shortcuts,
 };
 use crate::{
     chat::{Chat, Tool},
@@ -13,6 +15,7 @@ enum Destination {
     Space(PathBuf),
     Thread(Entity<Chat>),
     New,
+    Talk(Spot),
     Add,
     Settings,
     Profile,
@@ -52,6 +55,10 @@ impl Shell {
             actions.push(action);
         };
         add("New thread", &keys(&NewThread), Destination::New);
+        if self.host.apart() {
+            let main = Destination::Talk(Spot::At(Place::Main));
+            add("Main Chat", &keys(&OpenMainChat), main);
+        }
         add("Add project", "Action", Destination::Add);
         add("Space profile", &keys(&EditSpace), Destination::Profile);
         add("Settings", &keys(&OpenSettings), Destination::Settings);
@@ -102,7 +109,7 @@ impl Shell {
             );
             for thread in &space.threads {
                 let chat = thread.read(cx).summary();
-                if chat.vacant {
+                if chat.vacant || thread.read(cx).on_board() {
                     continue;
                 }
                 let kind = if chat.archived {
@@ -167,6 +174,7 @@ impl Shell {
         };
         match action {
             Some(Destination::New) => self.new_thread(w, cx),
+            Some(Destination::Talk(spot)) => self.show_talk(*spot, w, cx),
             Some(Destination::Add) => self.choose_folder(w, cx),
             Some(Destination::Settings) => self.open_settings(w, cx),
             Some(Destination::Profile) => self.open_profile(w, cx),

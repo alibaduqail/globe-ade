@@ -14,7 +14,11 @@ use std::time::{Duration, Instant};
 /// How often to ask the relay whether the person has signed in.
 const ASK_AGAIN: Duration = Duration::from_secs(2);
 /// A ticket ends 15 minutes after the sign-in starts, which may take a moment.
-const SIGN_IN: Duration = Duration::from_secs(20 * 60);
+const SIGN_IN: Duration = Duration::from_secs(if cfg!(feature = "test-support") {
+    15
+} else {
+    20 * 60
+});
 const ENDED: &str = "The sign-in ran out. Sign in again.";
 const NO_SERVER_FIRST: &str = "Sign in on your phone or your computer first.";
 

@@ -25,7 +25,11 @@ use std::{
 /// How old the models may be when a client lists them.
 const MODELS_OLD: Duration = Duration::from_secs(10 * 60);
 /// The same for a CLI that gave none. The person may just have signed in to it.
-const MODELS_FAILED: Duration = Duration::from_secs(30);
+const MODELS_FAILED: Duration = Duration::from_secs(if cfg!(feature = "test-support") {
+    1
+} else {
+    30
+});
 
 const PROVIDERS: [Provider; 2] = [Provider::Claude, Provider::Codex];
 const MISSING: &str = "Not installed on this server. `globe-server status` there says what to do.";
@@ -34,6 +38,8 @@ const MISSING: &str = "Not installed on this server. `globe-server status` there
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Ask {
     Status,
+    /// How the CLIs are signed in, with what the agents get from this host.
+    Accounts,
     /// A folder as [`Path::canonicalize`] gives it.
     Add(PathBuf),
     Remove {
@@ -49,6 +55,7 @@ pub enum Ask {
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Answer {
     Status(Status),
+    Accounts(Vec<(Provider, Account)>),
     /// Whether that changed anything.
     Done(bool),
     /// So many agents work in the space, which stays.
@@ -61,17 +68,14 @@ pub enum Answer {
 pub struct Status {
     /// The version that runs, which an update may have replaced on disk.
     pub version: String,
-    /// What other devices call this one.
-    pub name: String,
     /// The turns under way.
     pub working: usize,
-    pub accounts: Vec<(Provider, Account)>,
     pub connect: connect::Status,
 }
 
 /// Asks the host of this data folder. An error of [`io::ErrorKind::NotFound`]
 /// or [`io::ErrorKind::ConnectionRefused`] means that none runs.
-pub fn ask(data: &Path, ask: &Ask) -> io::Result<impl Iterator<Item = Answer>> {
+pub fn ask(data: &Path, ask: &Ask) -> io::Result<impl Iterator<Item = Answer> + use<>> {
     let stream = crate::connect(data)?;
     let answers = engine::command(stream, serde_json::to_value(ask)?);
     let answers = answers.map_err(|error| io::Error::other(format!("{error:?}")))?;
@@ -108,7 +112,6 @@ struct Reading {
 pub(crate) struct Server {
     engine: Engine,
     data: PathBuf,
-    name: String,
     log: Log,
     /// Held while the list of spaces changes, on disk and in the engine.
     spaces: Mutex<()>,
@@ -119,11 +122,10 @@ pub(crate) struct Server {
 
 impl Server {
     /// Reads what an earlier host saved. Clients may come once it returns.
-    pub fn start(engine: Engine, data: PathBuf, name: String, log: Log) -> Arc<Self> {
+    pub fn start(engine: Engine, data: PathBuf, log: Log) -> Arc<Self> {
         let server = Self {
             engine,
             data,
-            name,
             log,
             spaces: Mutex::default(),
             told: Mutex::default(),
@@ -239,15 +241,15 @@ impl Server {
     /// Carries out one ask. `tell` says whether the asker still listens.
     pub fn answer(&self, ask: Ask, connect: &Connect, tell: &mut dyn FnMut(Answer) -> bool) {
         let answer = match ask {
-            Ask::Status => {
+            Ask::Status => Answer::Status(Status {
+                version: env!("CARGO_PKG_VERSION").into(),
+                working: self.engine.working(),
+                connect: hold(&self.told).last.clone(),
+            }),
+            // Whoever looks may have signed in just now.
+            Ask::Accounts => {
                 self.refresh();
-                Answer::Status(Status {
-                    version: env!("CARGO_PKG_VERSION").into(),
-                    name: self.name.clone(),
-                    working: self.engine.working(),
-                    accounts: accounts(),
-                    connect: hold(&self.told).last.clone(),
-                })
+                Answer::Accounts(accounts())
             }
             Ask::Add(folder) => self.change(|spaces| spaces.add(&folder)),
             Ask::Remove { folder, stop } => self.remove(&folder, stop),

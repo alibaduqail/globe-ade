@@ -2,7 +2,7 @@ import { useIsFocused } from '@react-navigation/native';
 import Database from 'expo-sqlite/kv-store';
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Alert, Linking, StyleSheet, Switch, Text, TextInput, View } from 'react-native';
-import { beginGitHub, pollGitHub, verificationPage } from '../githubLogin.ts';
+import { beginGitHub, finishGitHub, verificationPage } from '../githubLogin.ts';
 import type { Result } from '../protocol.ts';
 import { Button } from './common.tsx';
 import { client, useAppActive, useClient } from './phone.ts';
@@ -123,7 +123,14 @@ export function AiSubscriptions() {
 
 // Settings and GitHub share one sign-in. Only the public client ID survives a restart.
 type Account = { login: string; token: string };
-type Snapshot = { account?: Account; code?: string; busy?: boolean; error?: string };
+type Snapshot = {
+  account?: Account;
+  code?: string;
+  /** The user approved the code, and the account isn't known yet. */
+  approved?: boolean;
+  busy?: boolean;
+  error?: string;
+};
 let current: Snapshot = {};
 let pending: AbortController | undefined;
 const listeners = new Set<() => void>();
@@ -172,28 +179,10 @@ async function authorize(client: string, privateRepos: boolean) {
       /* Keep the current session usable. */
     }
     publish({ busy: true, code: flow.code });
-    let seconds = flow.interval;
-    while (!signal.aborted && Date.now() < flow.expires) {
-      await new Promise<void>((resolve) => {
-        const wake = () => {
-          clearTimeout(timer);
-          signal.removeEventListener('abort', wake);
-          resolve();
-        };
-        const timer = setTimeout(wake, seconds * 1000);
-        signal.addEventListener('abort', wake);
-      });
-      if (signal.aborted) return;
-      if (Date.now() >= flow.expires) break;
-      const result = await pollGitHub({ client, signal }, flow.device);
-      if (signal.aborted) return;
-      if (result === 'slow') seconds += 5;
-      else if (result !== 'pending') {
-        publish({ account: result });
-        return;
-      }
-    }
-    if (!signal.aborted) publish({ error: 'The GitHub code expired. Start again.' });
+    const account = await finishGitHub({ client, signal }, flow, () =>
+      publish({ busy: true, approved: true }),
+    );
+    if (account) publish({ account });
   } catch (error) {
     if (!signal.aborted)
       publish({ error: error instanceof Error ? error.message : 'Couldn’t reach GitHub.' });
@@ -203,7 +192,7 @@ async function authorize(client: string, privateRepos: boolean) {
 }
 
 export function GitHubAccount() {
-  const { account, code, busy, error } = useSession();
+  const { account, code, approved, busy, error } = useSession();
   const [configure, setup] = useState(false);
   const [id, setId] = useState(clientId);
   const [privateRepos, enable] = useState(false);
@@ -231,7 +220,9 @@ export function GitHubAccount() {
             <Text style={type.small}>
               {code
                 ? 'Enter this code on GitHub and approve access. Return here after approval.'
-                : 'Requesting a GitHub code…'}
+                : approved
+                  ? 'GitHub approved this phone. Checking your account…'
+                  : 'Requesting a GitHub code…'}
             </Text>
             {code ? (
               <>

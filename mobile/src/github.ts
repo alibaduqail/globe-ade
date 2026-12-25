@@ -1,3 +1,5 @@
+import { fetchGitHub } from './githubFetch.ts';
+
 /** Repository-scoped requests. Never follow a URL supplied by an issue or a pull request. */
 export function repository(input: string) {
   const address = /^https:\/\/github\.com\//i;
@@ -69,15 +71,8 @@ export function matches(entry: Entry, search: string, draft: string, branch?: st
 export function github(input: string, token: string, signal: AbortSignal) {
   const repo = repository(input);
   async function request<T>(path: string, body?: object): Promise<T> {
-    const headers: Record<string, string> = { Accept: 'application/vnd.github+json' };
-    if (token) headers.Authorization = 'Bearer ' + token;
-    if (body) headers['Content-Type'] = 'application/json';
-    const response = await fetch('https://api.github.com/repos/' + repo + '/' + path, {
-      method: body ? 'POST' : 'GET',
-      headers,
-      body: body ? JSON.stringify(body) : undefined,
-      signal,
-    });
+    const url = 'https://api.github.com/repos/' + repo + '/' + path;
+    const response = await fetchGitHub(url, { signal, token, body });
     if (!response.ok) {
       switch (response.status) {
         case 401:

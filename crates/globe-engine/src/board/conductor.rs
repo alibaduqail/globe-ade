@@ -38,10 +38,7 @@ pub enum Step {
 pub enum Seen {
     /// The agent's thread began a turn. The host can leave out one that a step
     /// started. It must report one that the user started.
-    Began {
-        who: Agent,
-        by_user: bool,
-    },
+    Began { who: Agent, by_user: bool },
     /// The agent's turn ended. `text` is the last thing it said, or why it
     /// failed. A second report of the same end does nothing.
     Ended {
@@ -52,20 +49,12 @@ pub enum Seen {
     },
     /// The step was carried out, in this thread. If the thread is idle by then,
     /// report `Ended` next.
-    Done {
-        change: String,
-        thread: String,
-    },
+    Done { change: String, thread: String },
     /// The step was not carried out. After `Busy`, the step comes again once the
     /// host reports `Ended`, so report it when the thread is idle.
-    Refused {
-        change: String,
-        why: Refusal,
-    },
+    Refused { change: String, why: Refusal },
     /// The user's devices were told.
-    Alerted {
-        entry: u64,
-    },
+    Alerted { entry: u64 },
 }
 
 /// The most posts that one prompt or one read brings, and about how many bytes.

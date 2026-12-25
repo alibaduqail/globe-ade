@@ -187,6 +187,7 @@ impl Channel {
             },
             text: text.clone(),
             needs_user: false,
+            reply: None,
         };
         let id = self.board.update(cx, |board, cx| board.act(fact, cx));
         self.sending = Some((id, text));

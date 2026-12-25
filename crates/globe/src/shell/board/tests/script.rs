@@ -20,6 +20,7 @@ pub(in crate::shell) fn posted(text: &str, needs_user: bool) -> Fact {
         task: None,
         text: text.into(),
         needs_user,
+        reply: None,
     }
 }
 

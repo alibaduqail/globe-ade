@@ -66,6 +66,7 @@ fn within(task: u64, text: &str) -> Fact {
         task: Some(TaskId(task)),
         text: text.into(),
         needs_user: false,
+        reply: None,
     }
 }
 

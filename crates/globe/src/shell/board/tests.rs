@@ -129,6 +129,7 @@ fn a_mention_is_seen_where_it_was_written(cx: &mut TestAppContext) {
         task: Some(TaskId(task)),
         text: "@sam in the task".into(),
         needs_user: true,
+        reply: None,
     };
     let there = script.add(By::Task(TaskId(task)), there);
     let last = script.add(By::Main, posted("@sam once more", true));
@@ -542,6 +543,7 @@ fn needs_you_gathers_every_space_and_answers_there(cx: &mut TestAppContext) {
         task: Some(TaskId(task)),
         text: "@sam which port?".into(),
         needs_user: true,
+        reply: None,
     };
     one.add(By::Task(TaskId(task)), mention);
     hear(&shell, cx, [one.board()]);
@@ -786,6 +788,7 @@ fn a_mention_leaves_once_the_user_answered_there(cx: &mut TestAppContext) {
         task: Some(task),
         text,
         needs_user,
+        reply: None,
     };
     // A report as long as agents write them stays small in the list.
     let report = format!("@sam it is done.\n\n{}", "- One more line\n".repeat(40));

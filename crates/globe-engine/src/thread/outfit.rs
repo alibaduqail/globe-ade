@@ -27,6 +27,8 @@ impl Thread {
     /// The chat knows this version of the project memory without being told.
     pub(crate) fn knows_memory(&mut self, version: String) {
         self.record.memory = Some(version);
+        // An agent can write it before the start of its turn is heard here.
+        self.given = None;
         self.dirty = true;
     }
 }

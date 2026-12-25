@@ -7,7 +7,7 @@
 
 use crate::history::Delivery;
 use crate::{
-    archive::{Archive, Created},
+    archive::{Archive, Created, Saving},
     history::{Delivered, Record, Source},
     models::{Catalog, Model},
 };
@@ -585,13 +585,18 @@ impl Thread {
     }
 
     pub fn save(&mut self) {
+        if let Some(reply) = self.store() {
+            self.effects.push(Effect::Save(reply));
+        }
+    }
+
+    /// Saves, for a caller that has to know when it is on the disk.
+    pub(crate) fn store(&mut self) -> Option<Saving> {
         self.last_save = Instant::now();
         self.dirty = false;
         self.record.queued = self.queue.messages().clone();
-        if let Some(archive) = &self.archive {
-            let reply = archive.save(&self.record);
-            self.effects.push(Effect::Save(reply));
-        }
+        let archive = self.archive.as_ref()?;
+        Some(archive.save(&self.record))
     }
 
     pub fn save_if_dirty(&mut self) {

@@ -23,7 +23,7 @@ pub use watch::{Cursor, ListChange, ListWatch, Push, Start, Status, ThreadWatch}
 pub use window::{Greeted, greet};
 
 use crate::{
-    archive::{Archive, Created, Worker},
+    archive::{Archive, Created, Saving, Worker},
     history::Record,
     models::{Catalog, Model},
     thread::{Acted, Action, Done, Effect, Outfit, Queue, State, Summary, Thread},
@@ -897,6 +897,12 @@ impl ThreadHandle {
     /// message about it.
     pub fn knows_memory(&self, version: String) {
         self.act(By::Engine, |inner| inner.thread.knows_memory(version));
+    }
+
+    /// Saves the thread as it is now, for a caller that goes on only once that is
+    /// on the disk. Nothing without an archive.
+    pub fn store(&self) -> Option<Saving> {
+        self.lock().thread.store()
     }
 
     pub fn take_news(&self) -> News {

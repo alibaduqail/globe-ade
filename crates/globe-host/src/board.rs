@@ -12,10 +12,11 @@ use crate::{
 };
 use globe_core::{git::checkout_root, session};
 use globe_engine::{
+    archive::Saving,
     board::{
         Agent, Board, Brief, End, Fact, Refusal, Say, Seat, Seen, Step, TaskState, Team, Told,
     },
-    engine::{Accepted, Engine, Pending, Rejection, Settings, ThreadHandle, Verdict},
+    engine::{Accepted, Engine, Pending, Rejection, Settings, ThreadHandle},
     thread::{Action, Thread},
 };
 use kits::{Agents, Holder, Kits};
@@ -212,9 +213,21 @@ struct Carrying {
     sent: String,
     /// Known before for a prompt.
     thread: Option<String>,
-    pending: Option<Pending>,
+    stage: Stage,
+}
+
+/// How far a step is. The board notes it only once its prompt is in a saved
+/// turn. A crash before that brings the step again, and the engine knows by the
+/// change id whether the prompt went out.
+enum Stage {
+    Asked(Pending),
+    /// The thread is there, and its worktree may still be made.
+    Accepted(String),
+    Saving(String, Saving),
     /// What to note. It stays until that is on the disk.
-    result: Option<Result<String, Refusal>>,
+    Known(Result<String, Refusal>),
+    /// Nothing for this host. The step comes again in the next one.
+    Later,
 }
 
 /// How far the board was told of a thread.
@@ -404,7 +417,7 @@ impl Keeper {
         loop {
             let carrying = self.open.values().any(|open| {
                 let mut steps = open.carrying.iter();
-                steps.any(|step| step.pending.is_some())
+                steps.any(|step| !matches!(step.stage, Stage::Known(_) | Stage::Later))
             });
             let message = messages.recv_timeout(if carrying { SOON } else { LOOK });
             let (message, stop) = match message {
@@ -697,8 +710,7 @@ impl Keeper {
                     who,
                     starts: true,
                     thread: None,
-                    pending: None,
-                    result: None,
+                    stage: Stage::Later,
                 };
                 let title = match who {
                     Agent::Main => "Main agent".into(),
@@ -718,7 +730,7 @@ impl Keeper {
                 let brief = open.brief.clone();
                 self.kits
                     .set(&open.project, brief, open.threads(), starting);
-                step.pending = Some(match self.unsent(&step.change) {
+                step.stage = Stage::Asked(match self.unsent(&step.change) {
                     Some(thread) => {
                         // A crash came between the thread and its first prompt.
                         // It has no turn, so none of its agents read anything.
@@ -752,8 +764,7 @@ impl Keeper {
                     who: to,
                     starts: false,
                     thread,
-                    result: pending.is_none().then_some(Err(Refusal::Gone)),
-                    pending,
+                    stage: pending.map_or(Stage::Known(Err(Refusal::Gone)), Stage::Asked),
                 }
             }
         };
@@ -797,14 +808,14 @@ impl Keeper {
     fn collect(&self, open: &mut Open) -> Result<(), String> {
         let mut at = 0;
         while let Some(step) = open.carrying.get_mut(at) {
-            if let Some(verdict) = step.pending.as_ref().and_then(|p| p.try_recv().ok()) {
-                step.pending = None;
-                step.result = self.result(step, verdict);
+            while let Some(next) = self.further(step) {
+                step.stage = next;
             }
-            let Some(result) = step.result.clone() else {
+            let Stage::Known(result) = &step.stage else {
                 at += 1;
                 continue;
             };
+            let result = result.clone();
             self.point("verdict");
             let change = step.change.clone();
             open.board.see(match result.clone() {
@@ -820,14 +831,33 @@ impl Keeper {
         Ok(())
     }
 
-    /// Nothing for one that comes again in the next host.
-    fn result(&self, step: &Carrying, verdict: Verdict) -> Option<Result<String, Refusal>> {
-        match verdict {
-            Ok(Accepted::ThreadStarted(thread)) => Some(Ok(thread)),
-            Ok(_) => step.thread.clone().map(Ok),
-            // The engine takes no new prompt while it ends.
-            Err(Rejection::Busy) if self.front.draining.load(Ordering::SeqCst) => None,
-            Err(why) => Some(Err(refusal(why))),
+    /// The stage after this one, once it is reached.
+    fn further(&self, step: &Carrying) -> Option<Stage> {
+        match &step.stage {
+            Stage::Asked(pending) => Some(match pending.try_recv().ok()? {
+                Ok(Accepted::ThreadStarted(thread)) => Stage::Accepted(thread),
+                Ok(_) => step.thread.clone().map_or(Stage::Later, Stage::Accepted),
+                // The engine takes no new prompt while it ends.
+                Err(Rejection::Busy) if self.front.draining.load(Ordering::SeqCst) => Stage::Later,
+                Err(why) => Stage::Known(Err(refusal(why))),
+            }),
+            Stage::Accepted(id) => {
+                let done = || Stage::Known(Ok(id.clone()));
+                let Some(thread) = self.engine.thread(id) else {
+                    return Some(done());
+                };
+                if thread.read(|t| t.record().unsent() && t.busy()) {
+                    return None;
+                }
+                let saving = thread.store();
+                Some(saving.map_or_else(done, |saving| Stage::Saving(id.clone(), saving)))
+            }
+            // On a full disk the thread shows the error, and noting this fails too.
+            Stage::Saving(id, saving) => {
+                let waits = saving.is_empty() && !saving.is_closed();
+                (!waits).then(|| Stage::Known(Ok(id.clone())))
+            }
+            Stage::Known(_) | Stage::Later => None,
         }
     }
 

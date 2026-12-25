@@ -5,7 +5,7 @@ use crate::{
     history::{Listing, Record, millis},
     shell::{Shell, thread_groups::DROP_HINT},
 };
-use globe_core::session::{Ask, Command, Event, Outcome};
+use globe_core::session::{Ask, BlockContent, Command, Event, Outcome};
 use gpui::{
     Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px, rgb, size,
 };
@@ -173,6 +173,41 @@ fn the_switcher_keeps_recent_spaces_and_swipes_between_them(cx: &mut TestAppCont
     }
     super::swipe(w, 100., 0., gpui::TouchPhase::Started);
     assert_eq!(active(w), 0, "nothing comes before the first space");
+}
+
+#[gpui::test]
+fn a_swipe_over_a_table_scrolls_it_and_stays_in_the_space(cx: &mut TestAppContext) {
+    let (shell, w) = setup(cx);
+    let _dir = add_spaces(&shell, w, &["a", "b"]);
+    w.update(|_, cx| cx.set_reduce_motion(true));
+    let reader = chat(&shell, w, 0, 0);
+    let cells = "| a_long_heading_of_a_column ".repeat(12);
+    let table = format!("{cells}|\n{}|\n{cells}|", "|---".repeat(12));
+    let block = serde_json::from_value(1.into()).unwrap();
+    let content = BlockContent::Text(table);
+    let aborted = false;
+    let reply = Event::BlockCompleted {
+        block,
+        content,
+        aborted,
+    };
+    feed(&reader, w, vec![prompt(), reply, finished()]);
+    let active = |w: &VisualTestContext| shell.read_with(w, |s, _| s.active);
+    let swipe = |position, w: &mut VisualTestContext| {
+        w.simulate_event(gpui::ScrollEvent {
+            position,
+            delta: gpui::ScrollDelta::Pixels(point(px(-100.), px(0.))),
+            touch_phase: gpui::TouchPhase::Started,
+            ..Default::default()
+        });
+        w.run_until_parked();
+        active(w)
+    };
+    let row = w.debug_bounds("live-answer").unwrap();
+    assert_eq!(swipe(row.center(), w), 0);
+    // Below it, a swipe is one between spaces.
+    let below = point(row.center().x, row.bottom() + px(40.));
+    assert_eq!(swipe(below, w), 1);
 }
 
 #[gpui::test]

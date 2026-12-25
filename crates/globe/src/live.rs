@@ -83,6 +83,8 @@ pub(crate) struct Live {
     retry: Option<SharedString>,
     /// The turn that the agent works on, and when it began if this chat saw that.
     working: Option<(usize, Option<Instant>)>,
+    /// Where this frame draws tables, which scroll sideways themselves.
+    tables: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     /// Where this frame draws the words that move.
     words: Words,
     /// When the small globe started to turn. It moves in the frames that the
@@ -472,10 +474,19 @@ impl Live {
             room: Rc::default(),
             retry: None,
             working: None,
+            tables: Rc::default(),
             words: Words::default(),
             born: cx.background_executor().now(),
             timer: None,
         }
+    }
+
+    /// Whether a table is drawn at `place`.
+    pub(crate) fn has_table(&self, place: Point<Pixels>) -> bool {
+        self.tables
+            .borrow()
+            .iter()
+            .any(|table| table.contains(&place))
     }
 
     /// Whether the end of the conversation is out of view.
@@ -763,6 +774,7 @@ impl Live {
     fn advance(&mut self, window: &Window, cx: &mut Context<Self>) {
         let now = cx.background_executor().now();
         self.room.set(None);
+        self.tables.borrow_mut().clear();
         self.reveal
             .begin(reduce_motion(cx), window.scale_factor(), now, cx);
         let count = self.list.item_count();
@@ -1086,11 +1098,20 @@ impl Live {
                             move |address| links::picture(address, &folder, block)
                         })
                         .w_full();
-                    let view = match shape.table {
-                        true => view.style(table_style()),
-                        false => view,
-                    };
-                    row.debug_selector(|| "live-answer".into()).child(view)
+                    let row = row.debug_selector(|| "live-answer".into());
+                    match shape.table {
+                        true => {
+                            let tables = self.tables.clone();
+                            let place = canvas(
+                                |_, _, _| (),
+                                move |bounds, _, _, _| tables.borrow_mut().push(bounds),
+                            );
+                            row.relative()
+                                .child(place.absolute().size_full())
+                                .child(view.style(table_style()))
+                        }
+                        false => row.child(view),
+                    }
                 }
             },
         };

@@ -756,11 +756,16 @@ impl Shell {
             return;
         }
         // What is open in a chat scrolls sideways itself, or has nothing to do with spaces.
+        // So does a wide table in a reply.
         let over_page = self.sidebar_collapsed || e.position.x >= self.sidebar_size(window).width;
+        let scrolls_itself = |&chat: &usize| {
+            let chat = space.threads[chat].read(cx);
+            !chat.shows_only_chat(cx) || chat.has_table(e.position, cx)
+        };
         if space.page == Page::Chat
             && !over_peek
             && over_page
-            && (space.panes(cx).into_iter()).any(|i| !space.threads[i].read(cx).shows_only_chat(cx))
+            && space.panes(cx).iter().any(scrolls_itself)
         {
             return;
         }

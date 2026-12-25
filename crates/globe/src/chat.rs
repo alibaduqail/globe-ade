@@ -201,6 +201,15 @@ impl Chat {
         self.shown.as_ref().expect("built above")
     }
 
+    /// Whether a swipe at `place` scrolls a table, and so doesn't change the space.
+    pub fn has_table(&self, place: Point<Pixels>, cx: &App) -> bool {
+        let covered = self.tools.active.is_some() && !self.tools.docked;
+        let shown = self.shown.as_ref();
+        matches!(self.page, Page::Chat)
+            && !covered
+            && shown.is_some_and(|shown| shown.live.read(cx).has_table(place))
+    }
+
     fn build(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Shown {
         let text = self.thread.read(|thread| thread.record().draft.clone());
         let end = text.len();

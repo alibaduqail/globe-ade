@@ -107,6 +107,7 @@ fn agent_process() {
         "cwd": env::current_dir().unwrap(),
         "system": file("AGENT_SYSTEM"),
         "resumed": env::var("AGENT_RESUME").is_ok(),
+        "model": env::var("AGENT_MODEL").ok(),
         "delegates": env::var("AGENT_DELEGATES").is_ok(),
         "key": server.as_ref().map(|server| &server["env"]["GLOBE_BOARD_KEY"]),
         "tools": tools.map(|tools| tools["tools"].clone()),
@@ -333,6 +334,7 @@ for arg; do
     --append-system-prompt-file) export AGENT_SYSTEM="$arg" ;;
     --mcp-config) export AGENT_MCP="$arg" ;;
     --resume) export AGENT_RESUME="$arg" ;;
+    --model) export AGENT_MODEL="$arg" ;;
   esac
   case "$arg" in --disallowedTools=Task*) export AGENT_DELEGATES=1 ;; esac
   before="$arg"
@@ -1196,6 +1198,25 @@ fn what_the_user_does_in_a_main_agents_chat_reaches_its_board() {
         format!("{:?}", state.posts).contains("Hurry.")
     });
     assert_eq!(log().matches("an agent needs the user").count(), 1);
+}
+
+#[test]
+fn a_new_model_for_the_main_agent_holds_from_its_next_prompt() {
+    let mut fixture = Fixture::new();
+    fixture.host();
+    let mut window = Window::new(&fixture, &team(1));
+    window.post(None, "Go.");
+    fixture.turn("main").end("Bye.");
+    window.until("rest", |state| state.running.is_empty());
+    let mut other = team(1);
+    other.main.model.id = Some("other".into());
+    window.team(&other);
+    window.post(None, "Go on.");
+    let main = fixture.turn("main");
+    assert_eq!(main.agent.hello["model"], "other");
+    // It is the same chat, so nobody has to tell it again what it does.
+    assert_eq!(main.agent.hello["resumed"], true);
+    assert!(!main.prompt.contains("You take over"), "{}", main.prompt);
 }
 
 #[test]

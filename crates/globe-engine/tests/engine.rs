@@ -335,9 +335,10 @@ fn a_saved_thread_is_read_when_a_client_wants_it() {
     let thread = host.engine.thread(&id).unwrap();
     let sent = send(&host, "b", &thread, "And a branch?");
     assert_eq!(verdict(sent), Ok(Accepted::Started));
-    let client = Client::new(&thread);
+    let mut client = Client::new(&thread);
     assert_eq!(client.turns.len(), 2, "the first turn is still there");
     assert_eq!(client.turns[1].prompt_id.as_deref(), Some("b"));
+    client.until(Client::finished);
     assert_eq!(host.received(), 2);
 }
 

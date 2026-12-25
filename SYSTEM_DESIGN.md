@@ -138,7 +138,7 @@ Globe has no usage data yet. When these numbers were taken, on 2026-12-21, there
 | UI thread work per save, 38 MB thread | 0.02 ms, down from 3.6 ms when each save cloned the text | Thread CPU time of `Thread::save` on an Apple M2 with a release build, median of 5 saves, middle of 3 runs, on 2026-12-22. The thread had 600 turns of text. |
 | Disk writes while one large thread streams | the new text and about 60 bytes per chunk, with a new snapshot each time the log outgrows the last one | Before the log, every save rewrote the transcript: about 19 MB/s for a 38 MB thread. |
 | Archive worker load | 1.2 ms of CPU time per save of a 38 MB thread, down from 42 to 49 ms | Median of 5 saves of one new prompt on an Apple M2 with a release build, in two alternating runs of each build on 2026-12-24, while the machine did other work. The save took 10 to 12 ms from asking to done, down from 66 to 81 ms, and most of that is the sync. |
-| Startup parse | at least 0.4 s and 410 MB resident now, at least 5 s and 5 GB at the target | Parse ran at about 1 GB/s in the benchmark. Every space loads every thread at startup. Inferred lower bound. |
+| Listing threads at startup | 15 to 44 ms for 320 real threads in 28 projects | Reads only `meta.json`. Measured on an Apple M2 with the test profile, two runs on 2026-12-25. Reading every transcript, as before, takes at least 5 s and 5 GB at the target scale. |
 | Memory per agent process | 160 to 200 MB resident | Two `claude` processes on one Mac, sampled once with `ps` on 2026-12-21. This is a sample, not a profile. |
 | Ten idle agents | about 2 GB resident | 10 times 200 MB. Inferred. |
 | Memory of an agent host with no UI | 1.6 MiB with no agents, 4.6 MiB with 10, 12.4 MiB with 50 | Measured on an Apple M3 Pro with a release build, one run each. The test process used `globe_core::runtime` to supervise fake agents that only sleep. It held no transcripts, so a real host uses more. |
@@ -150,10 +150,10 @@ Globe has no usage data yet. When these numbers were taken, on 2026-12-21, there
 **Verdict:** One machine is enough at the target scale. The limits come from the storage design and the process lifecycle, not from hardware.
 
 1. A save adds only what is new (§4.3, item 2). Before that, its cost grew with thread length.
-2. Startup parses every transcript of every project and keeps all of them in memory.
+2. A list reads no transcript (§4.3, item 1). Before that, startup parsed all of them and kept them in memory. An opened one still stays in memory.
 3. Globe never reclaims agent processes or worktrees.
 
-§4.3 removes each limit without a database or a new dependency.
+§4.3 removes the last one too, without a database or a new dependency.
 
 **Where the memory goes.** Rust keeps Globe's own share small. It does not change the agents' share, because each agent is a separate CLI process that Globe doesn't write. With 10 agents, the CLIs use about 2 GB and Globe uses a small fraction of that. Ending idle agents (§4.3, item 3) saves more memory than any change to Globe's own code.
 
@@ -377,7 +377,7 @@ Origin(t3, native_ids: [(Provider, id)], updated_ms, turns, branch?, linked_root
 Worktree(branch, base?, start, subdir)               checkout at worktrees/<Record.id>, or at origin.linked_root
 Agents, one line each(process id, start time)     running/<UUIDv4>.agents, one per running Globe, locked while it runs
 
-Session(next_seq, info?: SessionInfo, process, turns: [Turn], diagnostics)      file: snapshot.json. Open requests are not stored.
+Session(next_seq, info?: SessionInfo, process, turns: [Turn], diagnostics)      file: snapshot.json. Of open requests, only the ids are stored.
 Row(seq, event: Event)                              one event since the snapshot       file: events.jsonl
 Turn(prompt?, state: Queued | Running | Finished(outcome), items: [Item])
 Item(block: BlockId, state: Streaming | Completed | Aborted, content: Text | Thinking | ToolCall)
@@ -414,7 +414,7 @@ Cursor(thread -> Record.id, last_seen: seq)                      which posts an 
 Code and tests enforce each of these rules. Do not weaken one without a decision log entry.
 
 - Only `Session::apply` changes a session. Each event it applies gets a strictly increasing `Seq`. Globe derives the status from turns, requests and process state, and never stores it apart.
-- The user can answer a request only while it is displayed and still open. `Event::request_expiry` closes a request when it is answered or withdrawn, when its turn ends and when the process exits. Loading a thread closes every request. The log notes that one was opened, but never what may be allowed for the session.
+- The user can answer a request only while it is displayed and still open. `Event::request_expiry` closes a request when it is answered or withdrawn, when its turn ends and when the process exits. Loading a thread closes every request. The snapshot keeps the ids of the open ones, so that an answer replayed after it still finds its call. The log notes that one was opened, but never what may be allowed for the session.
 - A thread id is a canonical UUID equal to the name of its folder. A record loads only from its own project's directory. A worktree `subdir` has only normal path components, and the project path ends with it.
 - Globe never saves over a file of its own that it couldn't read in full. Before anything replaces such a `spaces.json`, it copies it to `spaces-unreadable-<n>.json` beside it, never over an earlier copy. Without a copy it writes no `spaces.json`. Each project and each setting loads on its own, a thread that can't be read stays where it is, and the sidebar says what is missing and where. A log with lines that can't be read is renamed to `events.jsonl.kept-<n>` once a snapshot holds the rest.
 - Reading a thread changes nothing on disk. An import, or a second Globe, can read while another process writes.
@@ -447,7 +447,7 @@ Code and tests enforce each of these rules. Do not weaken one without a decision
 This section applies, because transcripts reach tens of megabytes per thread and gigabytes per user.
 
 - **Primary engine:** one folder per thread at `threads/v2/<UUIDv5 of the project path>/<thread id>/`, holding `meta.json`, `snapshot.json` and `events.jsonl` (§4.3). `meta.json` and the snapshot are written to a private temporary file in the same folder, synced with `sync_all`, then renamed over the old one. An append is synced before the save counts. `Settings::save` writes `spaces.json` with `fsync` in place of `sync_all`, because it runs on the UI thread. On a Mac, that leaves the file in the drive's cache, so a sudden loss of power can still lose it. All of them go through `saved_file`, so the mode is 0600.
-- **Threads of earlier builds:** one JSON file per thread in `threads/v1`. `store::v1` reads them and never changes them. The archive worker copies each into a folder when no other work waits, 320 threads in about 3 s on an M2 MacBook Air. If an earlier build changes its file after that, the newer one wins at the next start, and the folder it replaces is renamed to `<thread id>.kept-<n>`.
+- **Threads of earlier builds:** one JSON file per thread in `threads/v1`. `store::v1` reads them and never changes them. The archive worker copies each into a folder when no other work waits, 320 threads in about 3 s on an M2 MacBook Air. If an earlier build goes on with a thread after that, its file wins at the next start, and the folder it replaces is renamed to `<thread id>.kept-<n>`. A file wins only if the thread was last used there, so a newer file time alone changes nothing. It never stands in for a folder that can't be read, because that folder can hold turns the file lacks.
 - **Message board, target:** one append-only log per project at `board/v1/<project key>/log.jsonl`, mode 0600. Deleting a post rewrites this log without it. Copies of the text can remain elsewhere (§13).
 - **Paired phones:** `devices.json` and `host-id`, mode 0600, written with `saved_file::prepare` and an fsync of the file and its folder. A `devices.json` that can't be read is renamed to `devices.unreadable-<ms>.json`, and nobody gets in until they pair again. The time of last use is written at most once an hour.
 - **Phone access:** `phone-access.json` beside `spaces.json` holds whether it is on and which ports a Tailscale handler of Globe's may send to. A missing or unreadable file means off. The listener's files are in `phone/` beside it.
@@ -485,6 +485,7 @@ This section applies, because transcripts reach tens of megabytes per thread and
 - Events are on disk, so their format is public. Never rename a variant or a field. Add new ones with defaults. Replay never skips a row it can't read, because that would leave `next_seq` too low and replay later text twice (§8). It follows these rules:
   - If the row's `seq` is readable and its event is not, replay applies `Event::Unrecognized` in its place. That counts the row in `Diagnostics` and advances `next_seq`.
   - If the `seq` is unreadable too, replay works it out from the rows around it, because sequence numbers have no gaps. Before it applies a readable row, it applies one `Event::Unrecognized` for each missing number from `next_seq` up to that row. Unreadable rows at the end take the numbers after the last readable row. Numbers below `next_seq` are already in the snapshot, so replay does not count them again.
+  - A row further ahead than the unreadable rows before it explain does not belong to this snapshot. Replay stops there, and the log counts as damaged.
   - If no row is readable, nothing shows whether the snapshot already includes them. Load keeps the snapshot, and the next save keeps the log beside it.
 
 ---
@@ -516,7 +517,7 @@ This section applies, because transcripts reach tens of megabytes per thread and
 | `spaces.json` is damaged, can't be opened, or holds a value this build doesn't know | The sidebar says what couldn't be read and shows where the file is kept. The welcome screens don't appear. Projects that can be read load. If Globe couldn't copy the file, the sidebar says that changes to spaces won't be saved. | `Settings::open` loads each project and each setting on its own and copies the file before anything can save over it. Without a copy, Globe writes no `spaces.json`. |
 | Git hangs, for example on a push over the network | An error after 90 s | The timeout kills the Git process group. Git never prompts. |
 | Globe creates a worktree, then the record save fails | An error on the chat | The worktree path follows from the thread id, so the next save reconnects them. |
-| A second Globe instance runs | Lost updates and a doubly resumed provider session | **Now:** not handled. **Target:** the host holds the data dir lock, and a second window connects to the same host. |
+| A second Globe instance runs | Lost updates and a doubly resumed provider session | **Now:** mostly not handled. A save that finds a file changed writes a whole snapshot, so a transcript is one instance's or the other's and never a mix. **Target:** the host holds the data dir lock, and a second window connects to the same host. |
 | The user moves or renames a project folder | The project's threads disappear from its space | **Now:** not handled, because the store key is a UUIDv5 of the path. See §14. |
 | A release is bad | Depends on the bug | Install an earlier one from the releases page. §7.2 keeps the data readable. |
 
@@ -538,6 +539,7 @@ Recovery restores both the text and `next_seq`. The tests in `store/log.rs` use 
 | B's event is unreadable, and its `seq` is readable | `AC` | 6 | 1 | Set aside |
 | B's whole row is unreadable | `AC` | 6 | 1 | Set aside |
 | C's whole row is unreadable, but its line is complete | `AB` | 6 | 1 | Set aside |
+| B is missing | `A` | 4 | 0 | Set aside |
 | No row is readable | None from the log | 3 | 0 | Set aside |
 
 Each test then replays the same log over its own result, as after a crash between the rename and the truncate. The result must not change. An earlier draft merged A and B into one row, and that log gave `ABCC`.

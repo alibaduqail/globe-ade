@@ -102,7 +102,7 @@ mod tests {
     #[allow(clippy::unwrap_used, clippy::disallowed_methods)]
     fn a_prompt_saved_before_prompts_had_names_gets_one() {
         let thread = Thread::new(Record::new("/nowhere".into()), None, Model::default());
-        let next = Submission::new(&thread, &Catalog::default(), "Next.".into());
+        let next = Submission::new(&thread, &Catalog::loading(), "Next.".into());
         let mut old = serde_json::to_value(&next).unwrap();
         old.as_object_mut().unwrap().remove("name").unwrap();
         let read: Submission = serde_json::from_value(old).unwrap();

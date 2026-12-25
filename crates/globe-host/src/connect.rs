@@ -6,6 +6,7 @@
 //! screen only shows the [`Status`] this reports, and sends [`Ask`]s.
 
 mod arrival;
+pub(crate) mod cloud;
 mod opened;
 mod serve;
 
@@ -239,12 +240,22 @@ type Report = dyn Fn(&Status) + Send;
 impl Connect {
     /// Starts it, on again when it was left on. `report` hears each change.
     pub fn start(engine: Engine, setup: Setup, report: impl Fn(&Status) + Send + 'static) -> Self {
+        Self::with_cloud(engine, setup, None, report)
+    }
+
+    pub(crate) fn with_cloud(
+        engine: Engine,
+        setup: Setup,
+        cloud: Option<Arc<cloud::CloudLink>>,
+        report: impl Fn(&Status) + Send + 'static,
+    ) -> Self {
         let (jobs, asked) = async_channel::unbounded();
         let kept = Arc::<Kept>::default();
         let (changed, changes) = async_channel::bounded(1);
         let mut worker = Worker {
             engine,
             setup,
+            cloud,
             kept: kept.clone(),
             asked,
             changed,
@@ -343,6 +354,7 @@ impl<T> Woken<T> {
 
 struct Worker {
     engine: Engine,
+    cloud: Option<Arc<cloud::CloudLink>>,
     setup: Setup,
     kept: Arc<Kept>,
     asked: async_channel::Receiver<Job>,

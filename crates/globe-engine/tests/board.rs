@@ -1274,3 +1274,96 @@ fn a_refused_step_does_not_tell_what_was_taken_back() {
     host.say(None, "Again.");
     assert!(!host.runs(MAIN).contains("reacted"));
 }
+
+#[test]
+fn a_cloud_task_is_carried_without_a_thread_and_its_report_survives_restart_once() {
+    use globe_engine::board::{CloudSeat, Maker};
+    let seat = CloudSeat {
+        assistant: "AAAAAAAAAAAAAAAAAAAAAA".into(),
+        maker: Maker::Chatgpt,
+        name: "research".into(),
+        title: "Research".into(),
+    };
+    let team = Team {
+        cloud: vec![seat.clone()],
+        ..team(1, 40)
+    };
+    let mut host = Host::new(team, true).with_main();
+    host.board.save_memory("PRIVATE MEMORY", None).unwrap();
+    let task = TaskId(host.assign(&seat.name));
+    host.say(None, "PRIVATE CHAT");
+    host.say(Some(task), "Here is the context.");
+    for step in host.steps() {
+        assert_eq!(target(&step).1, MAIN);
+        host.done(&step);
+        host.ends(MAIN, End::Done);
+    }
+    let steps = host.board.cloud_steps().cloned().collect::<Vec<_>>();
+    assert_eq!(steps.len(), 2);
+    assert!(matches!(steps[0].fact, Fact::Assigned { .. }));
+    assert!(matches!(steps[1].fact, Fact::Posted { .. }));
+    assert!(!format!("{steps:?}").contains("PRIVATE"));
+    assert!(host.board.state().tasks[&task].thread.is_none());
+    assert_eq!(host.board.state().tasks[&task].state, TaskState::Assigned);
+
+    host.restart();
+    assert_eq!(host.board.cloud_steps().cloned().collect::<Vec<_>>(), steps);
+    host.board.cloud_carried(steps[0].entry, 10).unwrap();
+    host.board.cloud_carried(steps[1].entry, 11).unwrap();
+    assert!(host.board.cloud_said(
+        "someone-else",
+        task,
+        1,
+        Some(TaskState::Ready),
+        "Wrong seat"
+    ));
+    assert!(
+        host.board
+            .cloud_said(&seat.assistant, task, 1, None, &"x".repeat(16_385))
+    );
+    assert_eq!(host.board.state().tasks[&task].state, TaskState::Assigned);
+    assert!(
+        host.board
+            .cloud_said(&seat.assistant, task, 1, Some(TaskState::Ready), "Found it")
+    );
+    assert_eq!(host.board.state().tasks[&task].state, TaskState::Ready);
+    let count = host.board.state().posts.len();
+    host.restart();
+    assert!(
+        host.board
+            .cloud_said(&seat.assistant, task, 1, Some(TaskState::Ready), "Found it")
+    );
+    assert_eq!(host.board.state().posts.len(), count);
+
+    host.does(
+        MAIN,
+        "task_review",
+        json!({"task": task.0, "verdict": "done", "text": "Thanks"}),
+    );
+    assert!(
+        host.board
+            .cloud_said(&seat.assistant, task, 2, None, "Too late")
+    );
+    assert!(
+        host.board
+            .state()
+            .posts
+            .values()
+            .all(|post| post.fact.words() != Some("Too late"))
+    );
+    assert!(host.board.cloud_steps().any(|step| matches!(
+        step.fact,
+        Fact::Moved {
+            to: TaskState::Done,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn old_teams_load_without_cloud_seats() {
+    let mut team = serde_json::to_value(team(1, 40)).unwrap();
+    assert!(!team.as_object_mut().unwrap().contains_key("cloud"));
+    let read: Team = serde_json::from_value(team).unwrap();
+    assert!(read.cloud.is_empty());
+}

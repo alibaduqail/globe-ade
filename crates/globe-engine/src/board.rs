@@ -9,6 +9,7 @@
     clippy::indexing_slicing
 )]
 
+mod cloud;
 mod conductor;
 mod fact;
 mod log;
@@ -26,6 +27,7 @@ mod wire;
 mod words;
 
 use crate::{models::Model, saved_file};
+pub use cloud::{CloudAsk, CloudSeat, CloudStatus, CloudStep, Maker};
 pub use conductor::{Seen, Step};
 pub use fact::{Agent, By, End, Entry, Fact, Refusal, TaskId, TaskState};
 use globe_core::runtime::Permissions;
@@ -87,6 +89,8 @@ impl Seat {
 pub struct Team {
     pub main: Seat,
     pub seats: Vec<Seat>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cloud: Vec<CloudSeat>,
     /// How many tasks run at once.
     pub at_once: usize,
     /// How many turns the main agent takes without a word from the user.
@@ -102,6 +106,7 @@ impl Default for Team {
                 ..Seat::default()
             },
             seats: Vec::new(),
+            cloud: Vec::new(),
             at_once: 3,
             turns: 40,
         }
@@ -113,19 +118,41 @@ impl Team {
     pub fn check(&self, user: &str) -> Result<(), String> {
         let mut names = HashSet::from(["main", "globe", "user", "all"]);
         let user = user.to_lowercase();
-        for Seat { title, .. } in self.seats.iter().chain([&self.main]) {
+        for title in self
+            .seats
+            .iter()
+            .chain([&self.main])
+            .map(|seat| &seat.title)
+            .chain(self.cloud.iter().map(|seat| &seat.title))
+        {
             let plain = |c: char| !c.is_control() && !words::breaks_line(c);
             if title.chars().count() > 24 || !title.chars().all(plain) {
                 return Err("A name is one line of at most 24 characters.".into());
             }
         }
-        for Seat { name, .. } in &self.seats {
+        for name in self
+            .seats
+            .iter()
+            .map(|seat| &seat.name)
+            .chain(self.cloud.iter().map(|seat| &seat.name))
+        {
             let fits = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || "-_".contains(c);
             if !(1..=32).contains(&name.len()) || !name.chars().all(fits) {
                 return Err("Name a seat with 1 to 32 characters: a to z, 0 to 9, - and _.".into());
             }
             if *name == user || !names.insert(name) {
                 return Err(format!("The name {name} is taken. Choose another."));
+            }
+        }
+        let mut assistants = HashSet::new();
+        for seat in &self.cloud {
+            let valid = |c: char| c.is_ascii_alphanumeric() || "-_".contains(c);
+            if seat.assistant.len() != 22
+                || !seat.assistant.chars().all(valid)
+                || !assistants.insert(&seat.assistant)
+                || seat.title.trim().is_empty()
+            {
+                return Err("Choose a distinct cloud assistant and give it a name.".into());
             }
         }
         Ok(())

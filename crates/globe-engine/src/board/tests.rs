@@ -69,6 +69,7 @@ fn posted(task: Option<TaskId>, text: &str) -> Fact {
 
 fn assigned(name: &str) -> Fact {
     Fact::Assigned {
+        cloud: None,
         seat: "builder".into(),
         name: name.into(),
         title: "A title".into(),
@@ -247,6 +248,7 @@ fn what_is_too_long_or_empty_is_refused_with_advice() {
     assert!(refuse(&state, posted(None, &format!("{long}x"))).contains("Shorten"));
     refuse(&state, posted(None, " \n"));
     let titled = |title: &str| Fact::Assigned {
+        cloud: None,
         seat: "builder".into(),
         name: "builder".into(),
         title: title.into(),

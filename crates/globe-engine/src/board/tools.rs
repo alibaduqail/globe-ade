@@ -227,6 +227,16 @@ impl<'a> Arguments<'a> {
 impl Board {
     /// Runs a tool for an agent. Either result is text for that agent.
     pub fn call(&mut self, who: Who, tool: &str, arguments: &Value) -> Result<String, String> {
+        self.call_as(who, tool, arguments, None)
+    }
+
+    pub(super) fn call_as(
+        &mut self,
+        who: Who,
+        tool: &str,
+        arguments: &Value,
+        id: Option<&str>,
+    ) -> Result<String, String> {
         if let Who::Agent(Agent::Task(id)) = who
             && self.state.open_task(id).is_err()
         {
@@ -274,7 +284,8 @@ impl Board {
                     Agent::Task(own) => Some(task.unwrap_or(own)),
                     Agent::Main => task,
                 };
-                let seq = self.add(by, self.post(task, text, given.number("reply")))?;
+                let fact = self.post(task, text, given.number("reply"));
+                let seq = self.add_call(id, by, fact)?;
                 Ok(format!("Posted as #{seq}."))
             }
             "task_assign" => self.assign(by, given.text("seat"), given.text("title"), text),
@@ -285,7 +296,7 @@ impl Board {
                     "send_back" => TaskState::Assigned,
                     _ => TaskState::Dropped,
                 };
-                self.move_task(by, task, to, text)?;
+                self.move_task(id, by, task, to, text)?;
                 Ok(format!("Task {task} is now {}.", words::state(to)))
             }
             "ask_user" => {
@@ -301,7 +312,7 @@ impl Board {
                     "ready" => TaskState::Ready,
                     _ => TaskState::Blocked,
                 };
-                self.move_task(by, own, to, text)?;
+                self.move_task(id, by, own, to, text)?;
                 Ok(words::REPORTED.into())
             }
             "remember" => {
@@ -315,8 +326,16 @@ impl Board {
         }
     }
 
+    fn add_call(&mut self, id: Option<&str>, by: By, fact: Fact) -> Result<u64, String> {
+        match id {
+            Some(id) => self.add_as(id, by, fact),
+            None => self.add(by, fact),
+        }
+    }
+
     fn move_task(
         &mut self,
+        id: Option<&str>,
         by: By,
         task: TaskId,
         to: TaskState,
@@ -329,15 +348,22 @@ impl Board {
             text,
             needs_user,
         };
-        self.add(by, fact)
+        self.add_call(id, by, fact)
     }
 
     fn assign(&mut self, by: By, seat: &str, title: &str, text: String) -> Result<String, String> {
-        if !self.team.seats.iter().any(|known| known.name == seat) {
+        let cloud = self
+            .team
+            .cloud
+            .iter()
+            .find(|known| known.name == seat)
+            .cloned();
+        if cloud.is_none() && !self.team.seats.iter().any(|known| known.name == seat) {
             return Err(words::no_seat(seat, &self.team));
         }
         let name = self.free_name(seat);
         let fact = Fact::Assigned {
+            cloud,
             seat: seat.into(),
             name: name.clone(),
             title: title.trim().into(),
@@ -354,7 +380,12 @@ impl Board {
             .open_tasks()
             .map(|(_, task)| task.name.as_str())
             .collect();
-        let others = self.team.seats.iter().map(|other| other.name.as_str());
+        let others = self
+            .team
+            .seats
+            .iter()
+            .map(|other| other.name.as_str())
+            .chain(self.team.cloud.iter().map(|other| other.name.as_str()));
         let others: Vec<&str> = others.filter(|other| *other != seat).collect();
         let mut name = seat.to_owned();
         let mut n = 1;

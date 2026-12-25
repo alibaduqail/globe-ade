@@ -212,14 +212,19 @@ fn serve(options: Options) -> io::Result<()> {
         alerts: Some(boards.alerts.clone()),
     };
     let tells = server.clone();
-    let connect = Connect::start(engine.clone(), setup, move |status| {
-        if let Some(server) = &tells {
-            server.tell(status);
-        }
-        if let Ok(said) = serde_json::to_value(Said::Connect(status.clone())) {
-            window.tell_window_of_host(said);
-        }
-    });
+    let connect = Connect::with_cloud(
+        engine.clone(),
+        setup,
+        Some(boards.cloud.clone()),
+        move |status| {
+            if let Some(server) = &tells {
+                server.tell(status);
+            }
+            if let Ok(said) = serde_json::to_value(Said::Connect(status.clone())) {
+                window.tell_window_of_host(said);
+            }
+        },
+    );
     let connect = Arc::new(connect);
     let asked = (phone.clone(), connect.clone(), boards.clone());
     engine.on_window_ask(move |ask| match serde_json::from_value(ask) {

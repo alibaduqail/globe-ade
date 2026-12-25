@@ -25,7 +25,10 @@ use globe_connect::{
 use globe_core::runtime::Permissions;
 use globe_engine::{
     archive::Worker,
-    board::{Agent as Who, Board, By, Fact, Say, Seat, State, TaskId, TaskState, Team, Told},
+    board::{
+        Agent as Who, Board, By, CloudAsk, CloudSeat, CloudStatus, Fact, Maker, Say, Seat, State,
+        TaskId, TaskState, Team, Told,
+    },
     engine::{Engine, Feed, Left, Space, ThreadHandle},
     history::{History, Record},
     models::Model,
@@ -546,6 +549,8 @@ struct Window {
     /// The username as the host tells it, and why it took no other.
     named: Option<(Option<String>, Option<String>)>,
     connect: Status,
+    cloud: Vec<CloudStatus>,
+    cloud_online: bool,
 }
 
 impl Window {
@@ -578,6 +583,8 @@ impl Window {
             refused: Vec::new(),
             named: None,
             connect: Status::default(),
+            cloud: Vec::new(),
+            cloud_online: false,
         };
         if window.name(None).0.is_none() {
             window.name(Some("sam"));
@@ -653,6 +660,15 @@ impl Window {
                 Said::Phone(_) => continue,
             };
             match told {
+                Told::Cloud {
+                    space,
+                    online,
+                    assistants,
+                    ..
+                } if space == self.space => {
+                    self.cloud = assistants;
+                    self.cloud_online = online;
+                }
                 Told::Board {
                     space,
                     entries,
@@ -1745,4 +1761,112 @@ fn a_phone_reads_and_writes_on_the_board_of_a_host() {
         board["board"]["mentions"][0]["text"], "@alex Hello.",
         "{board}"
     );
+}
+
+#[test]
+#[ignore = "needs Node and the relay's packages"]
+fn a_cloud_report_is_heard_once_even_if_the_host_dies_before_acknowledging() {
+    let cloud = Cloud::start();
+    let mut fixture = Fixture::new();
+    fixture.relay = cloud.origin.clone();
+    fixture.host();
+    let mut team = team(1);
+    let mut window = Window::new(&fixture, &team);
+    window.connect(Ask::SignIn);
+    let page = window.online(|status| match &status.state {
+        Online::SigningIn { link } => Some(link.clone()),
+        _ => None,
+    });
+    cloud.tell(&format!("sign-in {page} {}", person()));
+    until("assistant connection", || {
+        window.hear();
+        window.cloud_online
+    });
+
+    let assistant = globe_connect::assistant::new_id().unwrap();
+    let seat = CloudSeat {
+        assistant: assistant.clone(),
+        maker: Maker::Chatgpt,
+        name: "research".into(),
+        title: "Research".into(),
+    };
+    let request = |ask| Say::Cloud {
+        space: window.space.clone(),
+        ask,
+    };
+    window.say(request(CloudAsk::Add {
+        assistant: assistant.clone(),
+        maker: seat.maker,
+    }));
+    window.say(request(CloudAsk::Code {
+        assistant: assistant.clone(),
+    }));
+    let mut code = None;
+    until("consent code", || {
+        window.hear();
+        code = window
+            .cloud
+            .iter()
+            .find(|status| status.assistant == assistant)
+            .and_then(|status| status.code.clone());
+        code.is_some()
+    });
+    cloud.tell(&format!("assistant-connect {} research", code.unwrap().0));
+    until("assistant signed in", || {
+        window.hear();
+        window.cloud.iter().any(|status| status.linked)
+    });
+
+    team.cloud.push(seat);
+    window.team(&team);
+    window.post(None, "Read this private main-chat post.");
+    let main = fixture.turn("main");
+    main.assign("research", "Read the provided article");
+    main.end("Bye.");
+    window.until("assignment", |state| {
+        state.tasks.values().any(|task| task.cloud_started)
+    });
+    let task = *window.state.tasks.keys().next().unwrap();
+    let id = format!("{}-{task}", window.space);
+    until("task delivery", || {
+        cloud.tell("assistant-read research").contains(&id)
+    });
+    let read = cloud.tell(&format!("assistant-read research {id}"));
+    assert!(read.contains("Read the provided article"));
+    assert!(!read.contains("private main-chat"));
+    assert!(window.state.tasks[&task].thread.is_none());
+
+    let kill = fixture.data.join("board/v1/die-at");
+    fs::write(&kill, "cloud_before_heard").unwrap();
+    cloud.tell(&format!("assistant-report research {id}"));
+    fixture.ended();
+    fs::remove_file(kill).unwrap();
+    window.engine.shutdown();
+    fixture.host();
+    let mut window = Window::new(&fixture, &team);
+    window.until("saved report", |state| {
+        state
+            .tasks
+            .get(&task)
+            .is_some_and(|task| task.state == TaskState::Ready)
+    });
+    assert_eq!(
+        window
+            .state
+            .posts
+            .values()
+            .filter(|post| post
+                .fact
+                .words()
+                .is_some_and(|text| text == "Here is the research."))
+            .count(),
+        1
+    );
+    window.say(Say::Cloud {
+        space: window.space.clone(),
+        ask: CloudAsk::Remove { assistant },
+    });
+    until("removed assistant", || {
+        cloud.tell("assistant-status research") == "401"
+    });
 }

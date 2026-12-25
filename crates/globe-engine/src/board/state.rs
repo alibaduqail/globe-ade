@@ -46,6 +46,9 @@ type Unread = BTreeMap<u64, bool>;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Task {
+    pub cloud: Option<super::CloudSeat>,
+    pub cloud_started: bool,
+    pub cloud_delayed: bool,
     pub seat: String,
     pub name: String,
     pub title: String,
@@ -96,6 +99,8 @@ pub struct State {
     /// What each agent runs as, once it has had a turn.
     seats: BTreeMap<Agent, Arc<Seat>>,
     pub(super) last: u64,
+    pub(super) cloud_pending: BTreeMap<u64, super::CloudStep>,
+    pub(super) cloud_sent: BTreeMap<u64, u64>,
     /// The ids of what the user did.
     ids: HashSet<String>,
     unread: Unread,
@@ -204,7 +209,7 @@ impl State {
     /// Adds an entry. One that isn't allowed keeps its number and changes nothing.
     pub fn apply(&mut self, entry: &Entry) {
         self.last = self.last.max(entry.seq);
-        if entry.by == By::User {
+        if entry.by == By::User || entry.id.starts_with("cloud-") {
             self.ids.insert(entry.id.clone());
         }
         if self.allowed(entry.by, &entry.fact).is_err() {
@@ -221,6 +226,9 @@ impl State {
                 let main = by == By::User && task.is_none()
                     || matches!(by, By::Task(_)) && mention::mentions(text, "main");
                 self.show(entry, *task, main, matches!(by, By::User | By::Main));
+                if let Some(task) = task.filter(|_| matches!(by, By::User | By::Main)) {
+                    self.queue_cloud(seq, task, &entry.fact);
+                }
                 if *needs_user && by != By::User {
                     self.alerts.insert(seq, true);
                 }
@@ -245,11 +253,15 @@ impl State {
             }
             Fact::Assigned {
                 seat,
+                cloud,
                 name,
                 title,
                 text,
             } => {
                 let task = Task {
+                    cloud: cloud.clone(),
+                    cloud_started: false,
+                    cloud_delayed: false,
                     seat: seat.clone(),
                     name: name.clone(),
                     title: title.clone(),
@@ -274,6 +286,9 @@ impl State {
                 let report = matches!(by, By::Task(_) | By::Globe);
                 self.show(entry, Some(*task), report, *to == TaskState::Assigned);
                 self.set_state(*task, *to);
+                if matches!(by, By::User | By::Main) {
+                    self.queue_cloud(seq, *task, &entry.fact);
+                }
                 if *needs_user || matches!(to, TaskState::Ready | TaskState::Done) {
                     self.alerts.insert(seq, *needs_user);
                 }
@@ -329,6 +344,31 @@ impl State {
                     self.set_state(*id, TaskState::Working);
                 }
             }
+            Fact::CloudTook { task } => {
+                if let Some(work) = self.tasks.get_mut(task) {
+                    work.cloud_started = true;
+                }
+                let assigned = self.posts.get(&task.0).map(|post| post.fact.clone());
+                if let Some(assigned) = assigned {
+                    self.queue_cloud(task.0, *task, &assigned);
+                }
+            }
+            Fact::CloudCarried { entry, sequence } => {
+                if let Some(step) = self.cloud_pending.remove(entry) {
+                    if matches!(step.fact, Fact::Posted { .. }) {
+                        self.cloud_sent.insert(*entry, *sequence);
+                    }
+                    if let Some(task) = self.tasks.get_mut(&step.task) {
+                        task.cloud_delayed = false;
+                    }
+                }
+            }
+            Fact::CloudDelayed { task } => {
+                if let Some(task) = self.tasks.get_mut(task) {
+                    task.cloud_delayed = true;
+                }
+                self.post(entry, Some(*task), false);
+            }
             Fact::Carried { step, thread } => self.carried(entry, *step, thread),
             Fact::Refused { step, why } => self.refused(entry, *step, why),
             Fact::Read { entries } => {
@@ -363,6 +403,9 @@ impl State {
                     post.removed = true;
                     post.marks.pinned = false;
                 }
+                if let Some(task) = self.posts.get(post).and_then(|post| post.task) {
+                    self.queue_cloud(seq, task, &entry.fact);
+                }
                 self.reactions.retain(|(on, _)| on != post);
                 self.alerts.remove(post);
                 self.unread.remove(post);
@@ -393,6 +436,9 @@ impl State {
         if let Some(task) = self.tasks.get_mut(&id) {
             task.state = state;
             if !state.open() {
+                if !task.cloud_started {
+                    self.cloud_pending.retain(|_, step| step.task != id);
+                }
                 task.unread.clear();
             }
         }

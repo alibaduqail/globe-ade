@@ -117,11 +117,34 @@ fn next(state: &State, team: &Team, git: bool) -> Option<Fact> {
     }
     let running = |id| state.running.contains(&Agent::Task(id));
     let busy = state.tasks.iter();
-    let busy = busy.filter(|(id, task)| task.state == TaskState::Working || running(**id));
+    let busy = busy.filter(|(id, task)| {
+        task.state == TaskState::Working
+            || running(**id)
+            || task.cloud_started && task.state == TaskState::Assigned
+    });
     let busy = busy.count();
     // Without Git, two agents would edit the same files.
     let places = if git { team.at_once.max(1) } else { 1 };
     for (id, task) in state.open_tasks().filter(|(id, _)| !running(*id)) {
+        if let Some(cloud) = &task.cloud {
+            if !team
+                .cloud
+                .iter()
+                .any(|seat| seat.assistant == cloud.assistant)
+                && task.state == TaskState::Assigned
+            {
+                return Some(Fact::Moved {
+                    task: id,
+                    to: TaskState::Blocked,
+                    text: words::seat_gone(&task.seat),
+                    needs_user: false,
+                });
+            }
+            if !task.cloud_started && task.state == TaskState::Assigned && busy < places {
+                return Some(Fact::CloudTook { task: id });
+            }
+            continue;
+        }
         let waits = matches!(task.state, TaskState::Assigned | TaskState::Blocked);
         if waits && busy >= places {
             continue;

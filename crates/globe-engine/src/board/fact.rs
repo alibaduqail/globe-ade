@@ -1,6 +1,6 @@
 //! What the file of a board holds: who said what, in entries that are only added.
 
-use super::{Seat, words};
+use super::{CloudSeat, Seat, words};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -135,6 +135,8 @@ pub enum Fact {
     Assigned {
         /// The seat it is for.
         seat: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cloud: Option<CloudSeat>,
         /// What its agent is called while it is open.
         name: String,
         title: String,
@@ -167,6 +169,19 @@ pub enum Fact {
         starts: bool,
         /// The posts it brings.
         entries: Vec<u64>,
+    },
+    /// A cloud task starts without a local thread.
+    CloudTook {
+        task: TaskId,
+    },
+    /// The relay answered for an outgoing board entry.
+    CloudCarried {
+        entry: u64,
+        sequence: u64,
+    },
+    /// Its connection has been unavailable for a minute.
+    CloudDelayed {
+        task: TaskId,
     },
     /// The step was carried out in this thread. For the main agent's start,
     /// that thread is the main agent from now on.

@@ -73,7 +73,15 @@ impl State {
                 {
                     return Err(words::own_task(own));
                 }
-                let from = self.open_task(*task)?.state;
+                let work = self.open_task(*task)?;
+                let from = work.state;
+                if by == By::Task(*task)
+                    && work.cloud_started
+                    && from == TaskState::Assigned
+                    && matches!(to, TaskState::Ready | TaskState::Blocked)
+                {
+                    return Ok(());
+                }
                 match from.may_move(*to, by) {
                     true => Ok(()),
                     false => Err(words::illegal(*task, from, *to, by)),
@@ -99,6 +107,27 @@ impl State {
                     Agent::Main => Ok(()),
                     Agent::Task(id) => self.open_task(*id).map(drop),
                 }
+            }
+            Fact::CloudTook { task } => {
+                only(By::Globe, "take cloud steps")?;
+                let task = self.open_task(*task)?;
+                if task.cloud.is_some() && !task.cloud_started {
+                    Ok(())
+                } else {
+                    no("That cloud task has already started.")
+                }
+            }
+            Fact::CloudCarried { entry, .. } => {
+                only(By::Globe, "carry cloud steps")?;
+                if self.cloud_pending.contains_key(entry) {
+                    Ok(())
+                } else {
+                    no("That cloud step is no longer waiting.")
+                }
+            }
+            Fact::CloudDelayed { task } => {
+                only(By::Globe, "note a cloud delay")?;
+                self.open_task(*task).map(drop)
             }
             Fact::Carried { step, .. } | Fact::Refused { step, .. } => {
                 only(By::Globe, "take steps")?;

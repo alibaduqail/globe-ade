@@ -1,10 +1,11 @@
-use super::{Chat, Model, ModelPicker, Page, Picker, permissions, view::button};
+use super::{Chat, Model, ModelPicker, Page, Picker, permissions, scratch::OpenAccounts};
 use crate::{
     effort::{self, Gauge},
     logo,
     model_picker::{Picked, popover},
     models::{self, Catalog},
     press::{Fixed, Press, Serial},
+    ui::{self, button},
 };
 use globe_engine::thread::{Action, Done, Thread};
 use gpui::{prelude::*, *};
@@ -49,10 +50,15 @@ impl Chat {
                 Picked::Effort(level) => {
                     let _ = this.thread.desk(Action::SetEffort(level.clone()));
                 }
+                Picked::Accounts => {
+                    this.close_picker(cx);
+                    cx.emit(OpenAccounts);
+                    return;
+                }
                 Picked::Done => {
                     this.picker = None;
                     this.hold();
-                    this.focus(w, cx);
+                    this.focus_draft(w, cx);
                     cx.notify();
                     return;
                 }
@@ -102,17 +108,19 @@ impl Chat {
         let permissions = self.permissions_button(cx);
         let enabled = self.thread.preparing().is_none();
         let chat = cx.entity();
-        container_query(move |room, window, cx| {
+        container_query(move |room, window, _| {
             let label = match &level {
                 Some(level) => format!("{title}, {} effort", effort::name(level)),
                 None => title.clone(),
             };
             // The level's name is the first thing to go. The small slider still shows it.
+            let rem = window.rem_size();
+            let sized = |size: f32| ui::pt(size).to_pixels(rem);
             let taken = match &permissions {
-                Some(_) => permissions::SMALL + GAP,
+                Some(_) => sized(permissions::SMALL) + GAP,
                 None => Pixels::ZERO,
             };
-            let named = level.filter(|_| room.width - taken >= px(250.));
+            let named = level.filter(|_| room.width - taken >= sized(250.));
             let pill = div()
                 .id("choose-model")
                 .debug_selector(|| "choose-model".into())
@@ -120,27 +128,27 @@ impl Chat {
                 .aria_label(label)
                 .relative()
                 .min_w_0()
-                .h(px(30.))
+                .h(ui::pt(30.))
                 .flex()
                 .items_center()
                 .gap(px(7.))
                 .pl(px(9.))
                 .pr(px(11.))
                 .rounded_full()
-                .text_size(px(13.))
-                .bg(rgba(if picker.is_some() {
-                    0xffffff1a
+                .text_size(ui::pt(13.))
+                .bg(if picker.is_some() {
+                    ui::SELECTED
                 } else {
-                    0xffffff0d
-                }))
+                    ui::HOVER
+                })
                 .children(picker.as_ref().map(popover))
-                .child(logo::mark(model.provider, px(14.)))
+                .child(logo::mark(model.provider, ui::pt(14.)))
                 .child(
                     div()
                         .min_w_0()
                         .truncate()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(0xf0edf7))
+                        .text_color(ui::STRONG)
                         .child(title),
                 )
                 .when_some(gauge, |pill, gauge| {
@@ -148,31 +156,31 @@ impl Chat {
                         div()
                             .mx(px(2.))
                             .w(px(1.))
-                            .h(px(13.))
+                            .h(ui::pt(13.))
                             .flex_shrink_0()
-                            .bg(rgba(0xffffff26)),
+                            .bg(ui::BORDER),
                     )
-                    .child(effort::glyph(&gauge, cx))
+                    .child(effort::glyph(&gauge))
                 })
                 .when_some(named, |pill, level| {
                     pill.child(
                         div()
                             .debug_selector(|| "effort-level".into())
                             .flex_shrink_0()
-                            .text_color(rgb(0xbdb8cb))
+                            .text_color(ui::MUTED)
                             .child(effort::name(&level)),
                     )
                 })
                 .when(enabled, |pill| {
                     pill.cursor_pointer()
-                        .hover(|pill| pill.bg(rgba(0xffffff1a)))
+                        .hover(|pill| pill.bg(ui::SELECTED))
                         .acts_on(Fixed)
                         .on_click(move |_, w, cx| {
                             chat.update(cx, |chat, cx| chat.open_picker(w, cx));
                         })
                 });
             // The model keeps its room, so the permissions show their icon alone in a narrow pane.
-            let permissions = permissions.map(|button| button(room.width >= px(420.), window));
+            let permissions = permissions.map(|button| button(room.width >= sized(420.), window));
             div()
                 .size_full()
                 .flex()
@@ -194,7 +202,7 @@ impl Chat {
             // That emits no change event.
             self.keep_draft(cx);
         }
-        self.focus(window, cx);
+        self.focus_draft(window, cx);
         cx.notify();
     }
 
@@ -204,7 +212,7 @@ impl Chat {
             let (&index, last) = record.sources.last_key_value()?;
             let origin = record.origin.as_ref();
             let imported = origin.is_some_and(|origin| index < origin.turns);
-            (!thread.busy()).then(|| (index, last.clone(), thread.session_lost(), imported))
+            (!thread.at_work()).then(|| (index, last.clone(), thread.session_lost(), imported))
         })?;
         let choice = self.thread.choice();
         if last.session.is_some() && last.model.same_provider(&choice) {
@@ -223,18 +231,19 @@ impl Chat {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .text_size(px(12.))
-                    .text_color(rgb(0xc6badf))
+                    .text_size(ui::pt(12.))
+                    .text_color(ui::MUTED)
                     .flex_shrink_0()
                     .child(div().min_w_0().flex_1().child(says))
                     .child(
                         button("fresh-session", "Start fresh")
+                            .small()
                             .acts_on(Serial(index))
                             .on_click(cx.listener(|this, &Serial(index), w, cx| {
                                 let fresh = this.thread.desk(Action::StartFresh(index));
                                 if fresh.is_ok() {
                                     this.follow_quiet(cx);
-                                    this.focus(w, cx);
+                                    this.focus_draft(w, cx);
                                     cx.notify();
                                 }
                             })),
@@ -247,8 +256,8 @@ impl Chat {
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .text_size(px(12.))
-                .text_color(rgb(0xc6badf))
+                .text_size(ui::pt(12.))
+                .text_color(ui::MUTED)
                 .flex_shrink_0()
                 .child(
                     div()
@@ -258,6 +267,7 @@ impl Chat {
                 )
                 .child(
                     button("handoff", "Insert last exchange")
+                        .small()
                         .acts_on(Serial(index))
                         .on_click(cx.listener(|this, _, w, cx| this.handoff(w, cx))),
                 ),

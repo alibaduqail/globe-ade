@@ -186,3 +186,110 @@ fn claude_checks_cwd_and_skips_tools_thinking_and_sidechains() {
     assert_eq!(t.turns[0].model.id.as_deref(), Some("claude-test"));
     assert_eq!(t.turns[0].model.provider, Provider::Claude);
 }
+
+/// Saves one session of a project in the folder of this name, and reads it.
+fn read_session(home: &Path, root: &Path, folder: &str, lines: &[String]) -> Data {
+    let dir = home.join(".claude/projects").join(folder);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(format!("{SESSION}.jsonl")), lines.join("\n")).unwrap();
+    let mut data = Data::default();
+    read(home, &[root.to_owned()], &mut data);
+    data
+}
+
+fn said(cwd: &Path, role: &str, text: &str) -> String {
+    json!({"sessionId":SESSION,"type":role,"cwd":cwd,"message":{"content":text}}).to_string()
+}
+
+fn dashes(path: &Path) -> String {
+    let path = path.to_str().unwrap();
+    path.replace(|c: char| !c.is_ascii_alphanumeric(), "-")
+}
+
+#[test]
+fn a_claude_chat_keeps_what_was_said_after_the_agent_changed_folder() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let root = home.join("project");
+    let inside = root.join("crates/x");
+    fs::create_dir_all(&inside).unwrap();
+    let data = read_session(
+        &home,
+        &root,
+        &dashes(&root),
+        &[
+            said(&root, "user", "first"),
+            said(&inside, "assistant", "from a subfolder"),
+            said(&home.join("deleted since"), "user", "second"),
+            said(&home, "assistant", "from outside"),
+        ],
+    );
+    assert!(data.errors.is_empty());
+    let turns: Vec<_> = data.threads[0]
+        .turns
+        .iter()
+        .map(|turn| (turn.prompt.as_str(), turn.reply.as_str()))
+        .collect();
+    assert_eq!(
+        turns,
+        [("first", "from a subfolder"), ("second", "from outside")]
+    );
+}
+
+#[test]
+fn claude_chats_are_found_for_folders_with_accents_emoji_and_long_names() {
+    // The name on disk, the path as Claude Code writes it, and its folder.
+    let long = "a".repeat(120);
+    let long_folder = |home: &Path| {
+        let name = dashes(&home.join(&long).join(&long));
+        format!("{}-1x2y3z", &name[..200])
+    };
+    for (disk, composed, folder) in [
+        ("Mu\u{308}ller", "M\u{fc}ller", None),
+        ("👩🏽‍🍳", "👩🏽‍🍳", Some("-------")),
+        (&*format!("{long}/{long}"), &*format!("{long}/{long}"), None),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let root = home.join(disk);
+        fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        // Only a Mac takes both spellings for the same folder.
+        let cwd = if cfg!(target_os = "macos") {
+            home.join(composed)
+        } else {
+            root.clone()
+        };
+        let folder = match folder {
+            Some(name) => format!("{}-{name}", dashes(&home)),
+            None if disk.len() > 200 => long_folder(&home),
+            None => dashes(&home.join(composed)),
+        };
+        let data = read_session(&home, &root, &folder, &[said(&cwd, "user", "hello")]);
+        assert!(data.errors.is_empty());
+        assert_eq!(data.threads.len(), 1, "{disk}");
+    }
+}
+
+#[test]
+fn damaged_lines_are_reported_and_commands_read_as_typed() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let root = home.join("project");
+    fs::create_dir(&root).unwrap();
+    let command = "<command-message>review</command-message>\n<command-name>/review</command-name>\n<command-args>the login</command-args>";
+    let data = read_session(
+        &home,
+        &root,
+        &dashes(&root),
+        &[
+            said(&root, "user", command),
+            "{\"sessionId\":".into(),
+            said(&root, "user", "<bash-input>ls -a</bash-input>"),
+        ],
+    );
+    assert_eq!(data.errors, ["Claude Code"]);
+    let thread = &data.threads[0];
+    assert_eq!(thread.title, "/review the login");
+    assert_eq!(thread.turns[1].prompt, "! ls -a");
+}

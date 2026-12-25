@@ -1,6 +1,7 @@
 //! What the keyboard reaches without the pointer: the next thread, the next
 //! pane and the way back to the prompt.
-use super::{NextThread, Page, PaneLeft, PaneRight, PreviousThread, Shell};
+use super::{NextThread, NextWaiting, Page, PaneLeft, PaneRight, PreviousThread, Shell};
+use crate::chat::Chat;
 use gpui::{prelude::*, *};
 
 impl Shell {
@@ -9,6 +10,7 @@ impl Shell {
             .on_action(
                 cx.listener(|this, _: &PreviousThread, w, cx| this.step_thread(false, w, cx)),
             )
+            .on_action(cx.listener(|this, _: &NextWaiting, w, cx| this.next_waiting(w, cx)))
             .on_action(cx.listener(|this, _: &PaneRight, w, cx| this.step_pane(true, w, cx)))
             .on_action(cx.listener(|this, _: &PaneLeft, w, cx| this.step_pane(false, w, cx)))
             // Whatever is smaller than a tool takes Escape first and keeps it.
@@ -34,6 +36,51 @@ impl Shell {
             None => last,
         };
         self.go_to(listed[next], window, cx);
+    }
+
+    /// Opens the next thread that needs the user: first those below the open one,
+    /// then those of the other spaces, and last those above it.
+    pub(super) fn next_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.spaces.len();
+        let mut waiting = Vec::new();
+        for index in (0..count).map(|step| (self.active + step) % count) {
+            let space = &self.spaces[index];
+            let threads = space.waiting(cx).into_iter();
+            waiting.extend(threads.map(|i| space.threads[i].clone()));
+        }
+        let space = &self.spaces[self.active];
+        let open = &space.threads[space.selected];
+        if space.page == Page::Chat
+            && let Some(at) = waiting.iter().position(|thread| thread == open)
+        {
+            waiting.rotate_left(at + 1);
+        }
+        if let Some(next) = waiting.first() {
+            self.open_thread(next, window, cx);
+        }
+    }
+
+    /// Goes to a thread of any space, wherever the user is.
+    pub(super) fn open_thread(
+        &mut self,
+        thread: &Entity<Chat>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut spaces = self.spaces.iter();
+        let Some(index) = spaces.position(|space| space.threads.contains(thread)) else {
+            return;
+        };
+        if self.welcome.is_some() {
+            return;
+        }
+        self.commands = None;
+        if self.panel.is_some() {
+            self.close_settings(window, cx);
+        }
+        self.switch(index, window, cx);
+        self.spaces[index].reveal = true;
+        self.select_thread(thread.entity_id(), window, cx);
     }
 
     fn step_pane(&mut self, right: bool, window: &mut Window, cx: &mut Context<Self>) {

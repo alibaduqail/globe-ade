@@ -1,15 +1,20 @@
-use super::{Key, Live, Section, Update};
-use crate::{graph::Graph, theme::Theme};
+use super::{Key, Live, OpenFile, Section, Update};
+use crate::{
+    graph::Graph,
+    theme::Theme,
+    work::{Part, count},
+};
 use globe_core::claude::{self, Decoder};
 use globe_core::session::{
-    BlockContent, BlockId, BlockKind, Command, Event, Outcome, Session, ToolCallId,
+    Ask, BlockContent, BlockId, BlockKind, Command, Decision, Event, Outcome, RequestId, Session,
+    ToolCallId,
 };
 use gpui::{
     App, AppContext, Entity, Modifiers, MouseButton, Pixels, Point, ScrollDelta, ScrollEvent,
     TestAppContext, VisualTestContext, point, px, size,
 };
 use serde_json::json;
-use std::{path::Path, time::Duration};
+use std::{cell::RefCell, path::Path, rc::Rc, time::Duration};
 
 impl Live {
     /// The Markdown the last row has parsed, if that row is in view.
@@ -24,7 +29,7 @@ fn empty_graph(cx: &mut App) -> Entity<Graph> {
     cx.new(|_| Graph::new(Theme::for_space(0)))
 }
 
-fn open(cx: &mut TestAppContext) -> (Entity<Live>, &mut VisualTestContext) {
+pub(super) fn open(cx: &mut TestAppContext) -> (Entity<Live>, &mut VisualTestContext) {
     cx.update(crate::initialize);
     let (live, cx) = cx.add_window_view(|_, cx| Live::new(empty_graph(cx), cx));
     cx.simulate_resize(size(px(820.), px(620.)));
@@ -45,6 +50,7 @@ pub(super) fn sync(view: &Entity<Live>, session: &Session, cx: &mut VisualTestCo
         sources: &Default::default(),
         next: None,
         folder: Path::new("/project"),
+        pictures: None,
         arrived: None,
     };
     view.update(cx, |live, cx| live.sync(update, cx));
@@ -469,6 +475,78 @@ fn a_call_the_user_declined_says_so(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("live-failed").is_none());
 }
 
+/// The words on screen that count as the agent's reply.
+fn replies(view: &Entity<Live>, cx: &VisualTestContext) -> Vec<String> {
+    view.read_with(cx, |live, _| {
+        let text = live
+            .sections
+            .iter()
+            .filter(|section| matches!(section.key, Key::Item(_)) && section.details.is_none());
+        text.map(|section| section.body.part(0).to_string())
+            .collect()
+    })
+}
+
+#[gpui::test]
+fn a_reply_that_waits_for_another_try_says_why(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let recording = include_str!("../../../../fixtures/claude-code/retry.jsonl");
+    let last = recording.rfind(r#""subtype": "api_retry""#).unwrap();
+    let waits = last + recording[last..].find('\n').unwrap();
+    replay(&view, &recording[..waits], cx);
+    assert!(cx.debug_bounds("retry").is_some());
+    let says = view.read_with(cx, |live, _| live.retry.clone());
+    let says = says.unwrap();
+    assert_eq!(says, "Claude is overloaded. Trying again (3 of 10)…");
+
+    let (view, cx) = open(cx);
+    replay(&view, recording, cx);
+    assert!(cx.debug_bounds("retry").is_none());
+}
+
+#[gpui::test]
+fn what_a_subagent_says_is_in_its_step_and_not_in_the_reply(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let recording = include_str!("../../../../fixtures/claude-code/background-agents.jsonl");
+    replay(&view, recording, cx);
+    let helpers = "The helpers are at work.";
+    let one = "One helper is done.";
+    assert_eq!(replies(&view, cx), [helpers, one, one]);
+    press(cx, "live-steps-2");
+    press(cx, "live-disclosure-4");
+    view.read_with(cx, |live, _| {
+        let body = &live.sections[4].body;
+        let steps: String = (0..body.len()).map(|i| body.part(i).to_string()).collect();
+        assert_eq!(
+            steps,
+            "I will write the date.\nRan date > second.txt\nThe date is written."
+        );
+    });
+}
+
+/// The turn that started it has long ended when the command does.
+#[gpui::test]
+fn a_command_in_the_background_runs_until_it_ends(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let recording = include_str!("../../../../fixtures/claude-code/background-command.jsonl");
+    let end = recording.find(r#""subtype": "task_updated""#).unwrap();
+    let end = recording[..end].rfind('\n').unwrap();
+    let step = |live: &Live| {
+        let mut shown = live.sections.iter().filter(|section| section.len() > 0);
+        shown.find_map(Section::spoken).unwrap()
+    };
+    replay(&view, &recording[..end], cx);
+    let running = view.read_with(cx, |live, _| step(live));
+    assert_eq!(running, "Running sleep 1; echo built");
+    assert!(cx.debug_bounds("live-background").is_some());
+
+    let (view, cx) = open(cx);
+    replay(&view, recording, cx);
+    let ran = view.read_with(cx, |live, _| step(live));
+    assert_eq!(ran, "Ran sleep 1; echo built");
+    assert!(cx.debug_bounds("live-background").is_none());
+}
+
 #[gpui::test]
 fn a_closed_row_says_what_the_call_did(cx: &mut TestAppContext) {
     let (view, cx) = open(cx);
@@ -762,6 +840,160 @@ fn a_closed_line_says_what_failed_and_that_a_stopped_step_is_over(cx: &mut TestA
     assert_eq!(turn.lines()[1..], ["Ran false", "Ran sleep 100"]);
 }
 
+/// Someone who said no needs to read that nothing changed.
+#[gpui::test]
+fn an_edit_that_was_not_made_is_never_called_one(cx: &mut TestAppContext) {
+    let mut turn = Working::new(cx);
+    let edit = |file: &str| json!({ "file_path": file, "old_string": "a", "new_string": "b" });
+    let ask = |turn: &mut Working, call: &ToolCallId| {
+        let request = RequestId::new(call.as_str());
+        turn.session.apply(Event::RequestOpened {
+            request: request.clone(),
+            call: call.clone(),
+            ask: Ask::Permission {
+                tool: "Edit".into(),
+                input: json!({}),
+                description: None,
+                grants: Vec::new(),
+                why: Default::default(),
+            },
+        });
+        request
+    };
+    turn.done("Read", json!({ "file_path": "/project/a.rs" }));
+    let declined = turn.call("Edit", edit("/project/a.rs"));
+    let request = ask(&mut turn, &declined);
+    turn.session.apply(Event::Sent(Command::Answer {
+        request,
+        decision: Decision::Deny {
+            message: "No".into(),
+        },
+    }));
+    turn.result(declined, true);
+    let failed = turn.call("Edit", edit("/project/b.rs"));
+    turn.result(failed, true);
+    let stopped = turn.call("Edit", edit("/project/c.rs"));
+    ask(&mut turn, &stopped);
+    // The process ends with it, and the call never gets a result.
+    turn.session.apply(Event::ProcessExited { code: None });
+    turn.sync();
+    assert_eq!(turn.lines(), ["Read 1 file"]);
+    press(turn.cx, "live-steps-2");
+    assert_eq!(
+        turn.lines()[1..],
+        [
+            "Read a.rs",
+            "Didn’t edit a.rs",
+            "Tried to edit b.rs",
+            "Didn’t edit c.rs"
+        ]
+    );
+}
+
+/// With three commands waiting, the line above the card said "Ran" or "Running",
+/// and named another command than the card.
+#[gpui::test]
+fn a_command_that_waits_is_never_said_to_run(cx: &mut TestAppContext) {
+    let mut turn = Working::new(cx);
+    let commands = ["git status", "git push --force", "rm -rf src"];
+    let calls: Vec<_> = commands
+        .iter()
+        .map(|command| turn.call("Bash", json!({ "command": command })))
+        .collect();
+    for (command, call) in commands.iter().zip(&calls) {
+        turn.session.apply(Event::RequestOpened {
+            request: RequestId::new(*command),
+            call: call.clone(),
+            ask: Ask::Permission {
+                tool: "Bash".into(),
+                input: json!({ "command": command }),
+                description: None,
+                grants: Vec::new(),
+                why: Default::default(),
+            },
+        });
+    }
+    turn.sync();
+    assert_eq!(turn.lines()[0], "Wants to run git status");
+    let answer = |turn: &mut Working, command: &str, decision: Decision| {
+        let request = RequestId::new(command);
+        turn.session
+            .apply(Event::Sent(Command::Answer { request, decision }));
+        turn.sync();
+    };
+    let input = json!({ "command": "git status" });
+    answer(&mut turn, "git status", Decision::Allow { input });
+    assert_eq!(turn.lines()[0], "Wants to run git push --force");
+    press(turn.cx, "live-steps-2");
+    assert_eq!(
+        turn.lines()[1..],
+        [
+            "Running git status",
+            "Wants to run git push --force",
+            "Wants to run rm -rf src"
+        ]
+    );
+    // Quitting with the last one open leaves it as it is: it never ran.
+    let message = "No".into();
+    answer(&mut turn, "git push --force", Decision::Deny { message });
+    turn.session.apply(Event::ProcessExited { code: None });
+    turn.sync();
+    assert_eq!(
+        turn.lines()[2..],
+        ["Didn’t run git push --force", "Didn’t run rm -rf src"]
+    );
+}
+
+#[gpui::test]
+fn an_answered_question_stays_readable(cx: &mut TestAppContext) {
+    let mut turn = Working::new(cx);
+    turn.done("Read", json!({ "file_path": "/project/a.rs" }));
+    let input = json!({ "questions": [
+        { "question": "When to close?", "options": [{"label": "16:00"}, {"label": "18:00"}] },
+        { "question": "Bags?", "options": [{"label": "Paper"}] },
+    ]});
+    let call = turn.call("AskUserQuestion", input.clone());
+    let request = RequestId::new("1");
+    turn.session.apply(Event::RequestOpened {
+        request: request.clone(),
+        call: call.clone(),
+        ask: Ask::Question {
+            questions: Vec::new(),
+            input: input.clone(),
+        },
+    });
+    turn.sync();
+    // The card shows the rest while it is open.
+    assert_eq!(turn.lines(), ["Read a.rs", "Asks you When to close? Bags?"]);
+    assert!(turn.cx.debug_bounds("readable-question").is_none());
+
+    let chosen = [("When to close?", "16:00"), ("Bags?", "Paper")];
+    let decision = claude::answer_questions(&input, &chosen);
+    turn.session
+        .apply(Event::Sent(Command::Answer { request, decision }));
+    turn.result(call, false);
+    turn.done("Read", json!({ "file_path": "/project/b.rs" }));
+    turn.finish(Outcome::Completed);
+    // Its own line, open, between the steps before and after it.
+    assert_eq!(
+        turn.lines(),
+        ["Read a.rs", "You answered 16:00 · Paper", "Read b.rs"]
+    );
+    for part in ["readable-question", "readable-answer"] {
+        assert!(turn.cx.debug_bounds(part).is_some(), "{part}");
+    }
+}
+
+#[gpui::test]
+fn steps_that_did_nothing_name_the_last_one(cx: &mut TestAppContext) {
+    let mut turn = Working::new(cx);
+    turn.block(BlockContent::Thinking("Hm".into()));
+    let call = turn.call("Write", json!({ "file_path": "/project/a.rs" }));
+    turn.result(call, true);
+    turn.finish(Outcome::Completed);
+    assert_eq!(turn.lines(), ["Tried to edit a.rs"]);
+}
+
 #[gpui::test]
 fn the_small_globe_turns_only_while_the_agent_thinks(cx: &mut TestAppContext) {
     let mut turn = Working::new(cx);
@@ -782,4 +1014,189 @@ fn the_small_globe_turns_only_while_the_agent_thinks(cx: &mut TestAppContext) {
         (turn.lines(), thinks(&turn)),
         (vec!["Ran 1 command".into()], 0)
     );
+}
+
+/// Clicks what stands at the start of the reply, and says which file it asked for.
+fn click_start(
+    view: &Entity<Live>,
+    button: MouseButton,
+    cx: &mut VisualTestContext,
+) -> Option<OpenFile> {
+    let asked = Rc::new(RefCell::new(None));
+    let heard = asked.clone();
+    let _listen = cx.update(|_, cx| {
+        cx.subscribe(view, move |_, file: &OpenFile, _| {
+            *heard.borrow_mut() = Some(file.clone())
+        })
+    });
+    let row = view.read_with(cx, |live, _| live.list.bounds_for_item(2).unwrap());
+    let at = row.bottom_left() + point(px(50.), px(-12.));
+    cx.simulate_mouse_move(at, None, Modifiers::default());
+    cx.simulate_mouse_down(at, button, Modifiers::default());
+    cx.simulate_mouse_up(at, button, Modifiers::default());
+    cx.run_until_parked();
+    asked.take()
+}
+
+#[gpui::test]
+fn a_click_on_a_link_opens_the_web_or_a_file(cx: &mut TestAppContext) {
+    let (view, cx) = selectable("[docs](https://x.dev/a) for you", cx);
+    assert_eq!(click_start(&view, MouseButton::Right, cx), None);
+    assert_eq!(cx.opened_url(), None);
+    assert_eq!(click_start(&view, MouseButton::Left, cx), None);
+    assert_eq!(cx.opened_url().as_deref(), Some("https://x.dev/a"));
+}
+
+#[gpui::test]
+fn a_click_on_a_path_asks_for_the_file(cx: &mut TestAppContext) {
+    for reply in [
+        "`src/a.ts:12` has it",
+        "[here](/project/src/a.ts#L12) it is",
+    ] {
+        let (view, cx) = selectable(reply, cx);
+        let file = click_start(&view, MouseButton::Left, cx).expect(reply);
+        assert_eq!(
+            (file.path.to_str(), file.line),
+            (Some("src/a.ts"), Some(12))
+        );
+        assert_eq!(cx.opened_url(), None);
+    }
+}
+
+#[gpui::test]
+fn a_link_that_shows_another_address_asks_first(cx: &mut TestAppContext) {
+    let (view, cx) = selectable("[https://x.dev](https://y.dev/b) is safe", cx);
+    click_start(&view, MouseButton::Left, cx);
+    assert_eq!(cx.opened_url(), None);
+    press(cx, "link-cancel");
+    assert!(cx.debug_bounds("link-asked").is_none());
+    assert_eq!(cx.opened_url(), None);
+    click_start(&view, MouseButton::Left, cx);
+    assert!(cx.debug_bounds("link-address").is_some());
+    press(cx, "link-open");
+    assert_eq!(cx.opened_url().as_deref(), Some("https://y.dev/b"));
+}
+
+#[gpui::test]
+fn a_link_that_moves_under_the_pointer_does_not_open(cx: &mut TestAppContext) {
+    let reply = "[docs](https://x.dev/a) for you\n\n".repeat(60);
+    let (view, cx) = selectable(&reply, cx);
+    let row = view.read_with(cx, |live, _| {
+        let last = live.list.item_count() - 4;
+        live.list.bounds_for_item(last).unwrap()
+    });
+    let at = row.bottom_left() + point(px(50.), px(-12.));
+    cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+    let step = row.size.height;
+    view.update(cx, |live, cx| {
+        live.list.scroll_by(-step);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+    assert_eq!(cx.opened_url(), None);
+    // The next click there is meant for it.
+    cx.simulate_click(at, Modifiers::default());
+    assert_eq!(cx.opened_url().as_deref(), Some("https://x.dev/a"));
+}
+
+#[gpui::test]
+fn tags_and_hidden_characters_can_be_read_and_copied(cx: &mut TestAppContext) {
+    let (view, cx) = selectable("Take a Vec<String> or\u{202e} <Form /> of `Box<T>`.", cx);
+    let shown = "Take a Vec<String> or\\u{202e} <Form /> of Box<T>.";
+    let drawn = view.read_with(cx, |live, cx| live.drawn_tail(cx));
+    assert_eq!(drawn.as_deref().map(str::trim_end), Some(shown));
+    let row = view.read_with(cx, |live, _| live.list.bounds_for_item(2).unwrap());
+    let from = row.bottom_left() + point(px(39.), px(-12.));
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(row.bottom_right(), MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_mouse_up(row.bottom_right(), MouseButton::Left, Modifiers::default());
+    assert_eq!(copy(cx), shown);
+}
+
+#[gpui::test]
+fn text_for_a_closed_step_draws_nothing_and_is_there_later(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let mut session = Session::new();
+    let block: BlockId = serde_json::from_str("5").unwrap();
+    session.apply(Event::Sent(Command::Prompt("Why?".into())));
+    let kind = BlockKind::Thinking;
+    session.apply(Event::BlockStarted { block, kind });
+    session.apply(Event::BlockDelta {
+        block,
+        text: "First. ".into(),
+    });
+    sync(&view, &session, cx);
+    let drawn = count(Part::MessageRow, || {
+        for _ in 0..20 {
+            session.apply(Event::BlockDelta {
+                block,
+                text: "More. ".into(),
+            });
+            assert!(view.update(cx, |live, cx| live.stream(&session, block, cx)));
+            cx.run_until_parked();
+        }
+    });
+    assert_eq!(drawn, 0);
+    press(cx, "live-disclosure-3");
+    view.read_with(cx, |live, _| {
+        let text = live.sections[3].body.part(0);
+        assert_eq!(text.as_str(), format!("First. {}", "More. ".repeat(20)));
+    });
+    // Open, it shows what comes.
+    session.apply(Event::BlockDelta {
+        block,
+        text: "End.".into(),
+    });
+    assert!(!view.update(cx, |live, cx| live.stream(&session, block, cx)));
+}
+
+#[gpui::test]
+fn the_button_for_the_end_hides_when_all_of_it_shows(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let mut session = Session::new();
+    session.apply(Event::Sent(Command::Prompt("Go".into())));
+    for id in 1..=2 {
+        session.apply(Event::BlockCompleted {
+            block: serde_json::from_value(id.into()).unwrap(),
+            content: BlockContent::ToolCall {
+                call: ToolCallId::new(id.to_string()),
+                name: "Bash".into(),
+                input: json!({ "command": "ls" }),
+            },
+            aborted: false,
+        });
+    }
+    sync(&view, &session, cx);
+    press(cx, "live-steps-2");
+    assert!(cx.debug_bounds("live-disclosure-3").is_some());
+    assert!(cx.debug_bounds("latest").is_none());
+}
+
+#[gpui::test]
+fn the_next_paragraph_never_shows_in_the_row_of_the_last_one(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let mut session = Session::new();
+    let block: BlockId = serde_json::from_str("5").unwrap();
+    session.apply(Event::Sent(Command::Prompt("Go".into())));
+    let kind = BlockKind::Text;
+    session.apply(Event::BlockStarted { block, kind });
+    let text = "First.".into();
+    session.apply(Event::BlockDelta { block, text });
+    sync(&view, &session, cx);
+    let row = view.read_with(cx, |live, _| live.tail.as_ref().unwrap().upgrade().unwrap());
+    // Both pieces come before the next frame.
+    view.update(cx, |live, cx| {
+        for text in ["\n\nSecond", " one."] {
+            let text = text.into();
+            session.apply(Event::BlockDelta { block, text });
+            assert!(live.stream(&session, block, cx));
+            let drawn = row.read(cx).rendered_text();
+            assert_eq!(drawn.source().trim_end(), "First.");
+        }
+    });
+    cx.run_until_parked();
+    let tail = view.read_with(cx, |live, cx| live.drawn_tail(cx));
+    assert_eq!(tail.as_deref().map(str::trim_end), Some("Second one."));
 }

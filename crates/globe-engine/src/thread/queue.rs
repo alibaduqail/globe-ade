@@ -1,11 +1,11 @@
 //! Prompts written during a reply. They go out one at a time, while each reply ends well.
 
-use super::{Effect, Refusal, Thread, submission::Submission};
+use super::{Effect, Message, Refusal, Thread, checkout::Preparation, submission::Submission};
 use crate::{
     history::{Delivered, Delivery},
     models::Catalog,
 };
-use globe_core::session::{Command, Decision, Status};
+use globe_core::session::{Command, Decision, Picture, Status};
 use serde::{Deserialize, Serialize, Serializer};
 use std::collections::VecDeque;
 
@@ -14,34 +14,47 @@ use std::collections::VecDeque;
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(from = "VecDeque<Submission>")]
 pub struct Queue {
-    messages: VecDeque<Submission>,
-    /// How many messages have left the front, which tells the first ones apart.
-    taken: usize,
+    messages: VecDeque<Waiting>,
+    /// The number of the next message to join.
+    next: usize,
     pub(super) sending: bool,
     pub(super) paused: bool,
+    /// The message being rewritten. The ones before it still go out, and it
+    /// waits for the new words.
+    held: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+struct Waiting {
+    /// Stays the same wherever the message moves in the queue.
+    number: usize,
+    prompt: Submission,
 }
 
 /// The part of a [`Queue`] that isn't saved, as a copy of the thread needs it.
-#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Course {
-    taken: usize,
+    /// The number of each message.
+    numbers: Vec<usize>,
     sending: bool,
     paused: bool,
+    held: Option<usize>,
 }
 
 impl From<VecDeque<Submission>> for Queue {
     fn from(messages: VecDeque<Submission>) -> Self {
-        Self {
-            messages,
+        let mut queue = Self {
             paused: true,
             ..Self::default()
-        }
+        };
+        messages.into_iter().for_each(|prompt| queue.join(prompt));
+        queue
     }
 }
 
 impl Serialize for Queue {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.messages.serialize(serializer)
+        serializer.collect_seq(self.messages.iter().map(|waiting| &waiting.prompt))
     }
 }
 
@@ -52,6 +65,7 @@ impl Queue {
     pub(crate) fn release(&mut self, deliveries: &[Delivery]) {
         for message in &mut self.messages {
             message
+                .prompt
                 .id
                 .take_if(|(id, _)| deliveries.iter().any(|d| d.id == *id));
         }
@@ -59,20 +73,25 @@ impl Queue {
 
     pub(super) fn course(&self) -> Course {
         Course {
-            taken: self.taken,
+            numbers: self.messages.iter().map(|waiting| waiting.number).collect(),
             sending: self.sending,
             paused: self.paused,
+            held: self.held,
         }
     }
 
     pub(super) fn set_course(&mut self, course: Course) {
-        self.taken = course.taken;
+        for (waiting, number) in self.messages.iter_mut().zip(course.numbers) {
+            waiting.number = number;
+        }
         self.sending = course.sending;
         self.paused = course.paused;
+        self.held = course.held;
     }
 
     pub(crate) fn same_prompts(&self, other: &Self) -> bool {
-        self.messages == other.messages
+        let mine = self.messages.iter().map(|waiting| &waiting.prompt);
+        mine.eq(other.messages.iter().map(|waiting| &waiting.prompt))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -81,10 +100,6 @@ impl Queue {
 
     pub fn len(&self) -> usize {
         self.messages.len()
-    }
-
-    pub fn taken(&self) -> usize {
-        self.taken
     }
 
     /// The first prompt is on its way to the agent.
@@ -98,23 +113,43 @@ impl Queue {
 
     /// Globe stopped as the next prompt went out, so the agent may have it.
     pub fn may_have_gone(&self) -> bool {
-        !self.sending && self.messages.front().is_some_and(|next| next.leaving)
+        !self.sending
+            && self
+                .messages
+                .front()
+                .is_some_and(|next| next.prompt.leaving)
     }
 
-    /// The first line of the next prompt.
-    pub fn preview(&self) -> Option<&str> {
-        self.messages.front().map(Submission::preview)
+    /// The number and the first words of every waiting prompt, and what it shows.
+    pub fn previews(&self) -> impl Iterator<Item = (usize, &str, &[Picture])> {
+        self.messages.iter().map(|Waiting { number, prompt }| {
+            let pictures = &*prompt.entry().1.pictures;
+            (*number, prompt.preview(), pictures)
+        })
+    }
+
+    /// All of the message with this number, while it waits.
+    pub fn message(&self, number: usize) -> Option<&Message> {
+        let place = self.place(number)?;
+        Some(self.messages[place].prompt.entry().1)
     }
 
     /// Every waiting prompt, with the change id of a remote client's.
-    pub fn prompts(&self) -> impl Iterator<Item = (Option<&str>, &str)> {
-        self.messages.iter().map(Submission::entry)
+    pub fn prompts(&self) -> impl Iterator<Item = (Option<&str>, &Message)> {
+        self.messages.iter().map(|waiting| waiting.prompt.entry())
     }
 
-    fn pop(&mut self) -> Option<Submission> {
-        let next = self.messages.pop_front()?;
-        self.taken = self.taken.saturating_add(1);
-        Some(next)
+    fn join(&mut self, prompt: Submission) {
+        let number = self.next;
+        self.next += 1;
+        self.messages.push_back(Waiting { number, prompt });
+    }
+
+    /// Where a message is that isn't on its way.
+    fn place(&self, number: usize) -> Option<usize> {
+        let mut messages = self.messages.iter();
+        let place = messages.position(|waiting| waiting.number == number)?;
+        (place > 0 || !self.sending).then_some(place)
     }
 }
 
@@ -128,12 +163,18 @@ impl Thread {
     }
 
     fn queue_refusal(&self) -> Option<Refusal> {
-        if self.preparing.is_some() {
-            Some(Refusal::Busy)
-        } else if self.stopping {
+        let step = self.preparing.as_ref();
+        if self.stopping {
             Some(Refusal::Stopping)
         } else if self.record.queue.sending {
             Some(Refusal::Sending)
+        } else if step.is_some_and(Preparation::has_prompt)
+            || matches!(self.pending, Some(Command::Prompt(_)))
+        {
+            // Its reply is still to come. If it never goes out, the queue pauses.
+            None
+        } else if step.is_some() {
+            Some(Refusal::Busy)
         } else if matches!(
             // The draft may be on its way to the agent as the reason for this decline.
             self.pending,
@@ -143,10 +184,9 @@ impl Thread {
             })
         ) {
             Some(Refusal::Answering)
-        } else if !matches!(
-            self.record.session.status(),
-            Status::Working | Status::WaitingOnUser
-        ) {
+        } else if !self.record.session.turn_open()
+            || self.record.session.status() == Status::Interrupting
+        {
             Some(Refusal::Idle)
         } else {
             None
@@ -154,14 +194,18 @@ impl Thread {
     }
 
     /// Adds a follow-up to the running reply.
-    pub fn enqueue(&mut self, catalog: &Catalog, text: &str) -> Result<(), Refusal> {
-        self.enqueue_as(catalog, text, None)
+    pub fn enqueue(
+        &mut self,
+        catalog: &Catalog,
+        message: impl Into<Message>,
+    ) -> Result<(), Refusal> {
+        self.enqueue_as(catalog, message.into(), None)
     }
 
     pub(super) fn enqueue_as(
         &mut self,
         catalog: &Catalog,
-        text: &str,
+        message: Message,
         id: Option<(String, Delivered)>,
     ) -> Result<(), Refusal> {
         if self.retiring {
@@ -170,19 +214,21 @@ impl Thread {
         if let Some(refusal) = self.queue_refusal() {
             return Err(refusal);
         }
-        if text.trim().is_empty() {
+        if message.is_blank() {
             return Err(Refusal::Empty);
         }
         if self.record.queue.messages.is_empty() {
             self.record.queue.paused = false;
         }
-        let mut next = Submission::new(self, catalog, text.to_owned());
-        next.id = id;
-        self.record.queue.messages.push_back(next);
-        // The same save takes the text out of the draft.
-        if self.record.draft == text {
+        // The same save takes the message out of the draft.
+        if self.record.draft == message.text {
             self.record.draft.clear();
+            let sent = |picture: &Picture| message.pictures.contains(picture);
+            self.record.draft_pictures.retain(|picture| !sent(picture));
         }
+        let mut next = Submission::new(self, catalog, message);
+        next.id = id;
+        self.record.queue.join(next);
         self.save();
         self.effects.push(Effect::Taken { queued: true });
         Ok(())
@@ -191,13 +237,34 @@ impl Thread {
     /// Whether the next queued prompt would still go where it was written to go.
     pub fn next_matches(&self, catalog: &Catalog) -> bool {
         let next = self.record.queue.messages.front();
-        next.is_some_and(|next| next.matches(self, catalog))
+        next.is_some_and(|next| next.prompt.matches(self, catalog))
     }
 
-    /// Lets a paused queue go on.
+    /// Whether [`Thread::resume_queue`] would do any good now.
+    pub fn can_resume(&self, catalog: &Catalog) -> bool {
+        self.record.queue.paused
+            && !self.record.queue.sending
+            && !self.stopping
+            && self.preparing.is_none()
+            && !self.archived()
+            && self.next_matches(catalog)
+    }
+
+    /// Lets a paused queue go on, now or when the running reply ends.
     pub fn resume_queue(&mut self, catalog: &Catalog) -> Result<(), Refusal> {
+        if !self.can_resume(catalog) {
+            return Err(Refusal::Busy);
+        }
         self.record.queue.paused = false;
-        self.error = None;
+        self.clear_error();
+        self.go_on(catalog)
+    }
+
+    /// Sends the next prompt, unless that has to wait for the running reply.
+    pub(super) fn go_on(&mut self, catalog: &Catalog) -> Result<(), Refusal> {
+        if self.busy() || self.record.queue.paused {
+            return Ok(());
+        }
         self.advance(catalog)
     }
 
@@ -205,6 +272,11 @@ impl Thread {
         let Some(next) = self.record.queue.messages.front() else {
             return Err(Refusal::NothingQueued);
         };
+        // Its new words come soon, so this is no reason to pause.
+        if self.record.queue.held == Some(next.number) {
+            return Err(Refusal::Held);
+        }
+        let next = &next.prompt;
         let refusal = if self.record.queue.paused {
             Some(Refusal::Paused)
         } else if self.record.queue.sending {
@@ -231,7 +303,7 @@ impl Thread {
         let next = next.clone();
         self.record.queue.sending = true;
         if let Some(next) = self.record.queue.messages.front_mut() {
-            next.leaving = true;
+            next.prompt.leaving = true;
         }
         let sent = self.send_prompt(catalog, next);
         if !self.busy() {
@@ -247,21 +319,21 @@ impl Thread {
         if std::mem::take(&mut queue.sending)
             && let Some(next) = queue.messages.front_mut()
         {
-            next.leaving = false;
+            next.prompt.leaving = false;
             self.dirty = true;
         }
     }
 
-    pub(super) fn acknowledge_queued(&mut self, text: &str) -> bool {
+    pub(super) fn acknowledge_queued(&mut self, message: &Message) -> bool {
         if self.record.queue.sending
             && self
                 .record
                 .queue
                 .messages
                 .front()
-                .is_some_and(|m| m.is(text))
+                .is_some_and(|waiting| waiting.prompt.is(message))
         {
-            self.record.queue.pop();
+            self.record.queue.messages.pop_front();
             self.record.queue.sending = false;
             self.dirty = true;
             return true;
@@ -269,31 +341,65 @@ impl Thread {
         false
     }
 
-    /// Takes the next prompt back, to be edited.
-    pub fn take_queued(&mut self) -> Result<String, Refusal> {
-        if self.record.queue.sending {
+    /// Keeps a message back while it is being rewritten, or lets it go on. The
+    /// rest of the queue doesn't pause. Whether the next one can go out now is no
+    /// matter of this message, and shows in the queue.
+    pub fn hold_queued(&mut self, catalog: &Catalog, held: Option<usize>) -> Result<(), Refusal> {
+        if let Some(number) = held
+            && self.record.queue.place(number).is_none()
+        {
             return Err(Refusal::Sending);
         }
-        let next = self.record.queue.pop().ok_or(Refusal::NothingQueued)?;
-        self.record.queue.paused = true;
-        let text = next.into_draft();
-        // The owner puts the text where the cursor is and keeps that draft. Until
-        // then this one has it, because the owner can be a process that dies.
-        let draft = &mut self.record.draft;
-        if !draft.is_empty() && !draft.ends_with(char::is_whitespace) {
-            draft.push(' ');
+        let queue = &mut self.record.queue;
+        if std::mem::replace(&mut queue.held, held) == held || queue.is_empty() {
+            return Ok(());
         }
-        draft.push_str(&text);
-        self.dirty = true;
-        Ok(text)
+        let _ = self.go_on(catalog);
+        Ok(())
     }
 
-    pub fn remove_queued(&mut self) -> Result<(), Refusal> {
-        if self.record.queue.sending {
-            return Err(Refusal::Sending);
+    /// The window that was rewriting a message is gone. Its old words must not go
+    /// out by themselves.
+    pub(super) fn release_queued(&mut self) {
+        if self.record.queue.held.take().is_some() {
+            self.pause_queue();
         }
-        self.record.queue.pop().ok_or(Refusal::NothingQueued)?;
+    }
+
+    /// Gives a message other words. It keeps its pictures and its place, and goes to the model,
+    /// effort and permissions selected now, as if it had been written again.
+    pub fn rewrite_queued(
+        &mut self,
+        catalog: &Catalog,
+        number: usize,
+        text: &str,
+    ) -> Result<(), Refusal> {
+        let place = self.record.queue.place(number).ok_or(Refusal::Sending)?;
+        let mut message = Message::from(text);
+        let (_, old) = self.record.queue.messages[place].prompt.entry();
+        message.pictures.clone_from(&old.pictures);
+        if message.is_blank() {
+            return Err(Refusal::Empty);
+        }
+        let mut prompt = Submission::new(self, catalog, message);
+        let old = &mut self.record.queue.messages[place].prompt;
+        prompt.id = old.id.take();
+        *old = prompt;
         self.save();
+        Ok(())
+    }
+
+    /// The next message may have waited for this one.
+    pub fn remove_queued(&mut self, catalog: &Catalog, number: usize) -> Result<(), Refusal> {
+        let queue = &mut self.record.queue;
+        let place = queue.place(number).ok_or(Refusal::Sending)?;
+        let gone = queue.messages.remove(place);
+        queue.held.take_if(|held| *held == number);
+        self.save();
+        for picture in gone.iter().flat_map(|gone| &gone.prompt.entry().1.pictures) {
+            self.discard(picture);
+        }
+        let _ = self.go_on(catalog);
         Ok(())
     }
 }
@@ -312,9 +418,9 @@ mod tests {
         let thread = Thread::new(record, None, Model::default());
         let mut queue = Queue::default();
         for id in ["went", "waits"] {
-            let mut next = Submission::new(&thread, &Catalog::loading(), format!("It {id}"));
+            let mut next = Submission::new(&thread, &Catalog::loading(), format!("It {id}").into());
             next.id = Some((id.into(), Delivered::Queued));
-            queue.messages.push_back(next);
+            queue.join(next);
         }
         let saved = serde_json::to_string(&queue).unwrap();
         let mut loaded: Queue = serde_json::from_str(&saved).unwrap();
@@ -324,7 +430,8 @@ mod tests {
             asked: Delivered::Queued,
         }]);
         assert!(loaded.paused());
-        let prompts: Vec<_> = loaded.prompts().collect();
+        let prompts = loaded.prompts().map(|(id, message)| (id, &*message.text));
+        let prompts: Vec<_> = prompts.collect();
         assert_eq!(prompts, [(None, "It went"), (Some("waits"), "It waits")]);
     }
 }

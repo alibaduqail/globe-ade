@@ -108,6 +108,9 @@ pub struct TurnHeader {
     /// The id of the message that sent the prompt, if a phone sent it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_id: Option<MessageId>,
+    /// How many pictures the prompt shows. A phone gets the number alone.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pictures: usize,
     #[serde(flatten)]
     pub state: TurnState,
 }
@@ -231,6 +234,13 @@ pub struct Queued {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<MessageId>,
     pub text: String,
+    /// See [`TurnHeader::pictures`].
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pictures: usize,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

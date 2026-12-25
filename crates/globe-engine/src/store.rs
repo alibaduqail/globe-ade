@@ -4,6 +4,8 @@
 //! - `snapshot.json`: the transcript as of some event
 //! - `events.jsonl`: the events since, which most saves only add to
 //!
+//! What its prompts show is in `pictures`, a file for each.
+//!
 //! Builds before this one wrote a file for each thread, in `threads/v1`. Those
 //! are read, copied into a folder, and never changed.
 
@@ -274,6 +276,11 @@ impl History {
         self.directory("v2", &record.project).join(&record.id)
     }
 
+    /// Where the files of a thread's pictures are. The transcript only names them.
+    pub(crate) fn pictures_folder(&self, record: &Record) -> PathBuf {
+        self.folder(record).join("pictures")
+    }
+
     /// Saves the whole thread.
     pub fn save(&self, record: &Record) -> Result<(), String> {
         self.append(record, &[])
@@ -517,6 +524,8 @@ impl History {
         }
         // Without one, an empty transcript could be saved over the real one.
         let outline = record.outline.take().ok_or_else(|| invalid("No outline"))?;
+        // Nobody has seen how that ended.
+        record.unread |= outline.cut_off();
         record.outline = Some(outline.settled());
         // A new thread has no events. A crash can leave it with its first ones
         // before `meta.json` says so, and an empty thread is not listed.

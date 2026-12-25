@@ -50,13 +50,13 @@ impl Thread {
         }
     }
 
-    /// Ends the idle agent, and what it was allowed with it. The next prompt
-    /// starts a new one, which asks again.
+    /// Ends the idle agent, with what it was allowed and what it left running.
+    /// The next prompt starts a new one, which asks again.
     pub(super) fn ask_again(&mut self) -> Result<(), Refusal> {
-        if self.agent_active() {
+        if self.replying() {
             return Err(Refusal::Busy);
         }
-        self.agent = None;
+        self.end_agent();
         self.changed();
         Ok(())
     }

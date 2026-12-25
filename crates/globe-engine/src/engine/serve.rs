@@ -12,10 +12,14 @@ use super::link::{self, Down, Has, Hold, LinkError, Noted, Sent, Up, Update, Wir
 use super::{By, Engine, Heard, Inner, Notice, ThreadHandle, lock};
 use crate::{
     history::Record,
+    models::{Group, State},
     store,
-    thread::{Acted, Action, Live, Refusal},
+    thread::{Acted, Action, Done, Live, Refusal},
 };
-use globe_core::session::{Event, Status};
+use globe_core::{
+    login_shell,
+    session::{Event, Status},
+};
 use std::{
     io::BufReader,
     os::unix::net::UnixStream,
@@ -181,7 +185,18 @@ impl Engine {
                 }
                 Up::Bye => return Ok(Left::Bye),
                 Up::End { now } => return Ok(Left::End { now }),
-                Up::Models(catalog) => self.set_models(catalog),
+                Up::Models(catalog) => {
+                    // The user installed a CLI since this process asked their
+                    // shell where to look.
+                    let here = login_shell::variables().is_some();
+                    let lacks = |group: &Group| {
+                        group.state == State::Ready && group.provider.program().is_none()
+                    };
+                    if here && catalog.groups().iter().any(lacks) {
+                        login_shell::learn();
+                    }
+                    self.set_models(catalog);
+                }
                 Up::Spaces(spaces) => {
                     self.set_spaces(spaces.clone());
                     for space in spaces {
@@ -208,13 +223,33 @@ impl Engine {
                         port.push(Down::Acted { ask, acted });
                     }
                 }
+                Up::Picture {
+                    thread,
+                    ask,
+                    file,
+                    data,
+                } => {
+                    // The disk can take a while, and the window's next action
+                    // waits for no picture.
+                    let (handle, port) = (self.thread(&thread), port.clone());
+                    std::thread::spawn(move || {
+                        let acted = Some(match handle {
+                            Some(handle) => handle
+                                .save_picture(&file, data)
+                                .map(|()| Done::Yes)
+                                .map_err(Refusal::Failed),
+                            None => Err(gone()),
+                        });
+                        port.push(Down::Acted { ask, acted });
+                    });
+                }
                 Up::Close { thread } => {
                     if let Some(handle) = self.thread(&thread) {
                         handle.close();
                     }
                 }
                 Up::Ping { ask } => {
-                    let acted = Some(Ok(crate::thread::Done::Yes));
+                    let acted = Some(Ok(Done::Yes));
                     port.push(Down::Acted { ask, acted });
                 }
             }
@@ -318,12 +353,15 @@ impl ThreadHandle {
             return;
         }
         inner.thread.set_default(hold.default_model);
-        // Those from before this link were for another window.
+        // Those from before this link were for another window. Only what readies
+        // a new worktree still has to happen, and no window has done it yet.
+        let moved = |notice: &Notice| matches!(notice, Notice::Moved);
+        let moved = inner.news.notices.iter().any(moved);
         inner.news = Default::default();
+        inner.news.notices.extend(moved.then_some(Notice::Moved));
         inner.link = None;
         if let Some(draft) = hold.draft
-            && draft != inner.thread.record().draft
-            && inner.thread.keep_draft(&draft)
+            && inner.thread.keep_draft(draft)
         {
             inner.thread.save_if_dirty();
         }
@@ -384,7 +422,7 @@ impl ThreadHandle {
         // The whole one has them already.
         let events = if whole.is_some() { Vec::new() } else { events };
         let outline = (again && told.has == Has::Outline).then(|| record.outlined());
-        let requests = (again || whole.is_some()).then(|| record.session.requests().to_vec());
+        let passing = (again || whole.is_some()).then(|| record.session.passing());
         let live = inner.thread.live();
         let live = (again || live != told.live).then(|| {
             told.live = live.clone();
@@ -407,7 +445,7 @@ impl ThreadHandle {
             .into_iter()
             .map(|notice| match notice {
                 Notice::Taken { queued } => Noted::Taken { queued },
-                Notice::Sent(text) => Noted::Sent(text),
+                Notice::Sent(message) => Noted::Sent(message),
                 Notice::Declined(text) => Noted::Declined(text),
                 Notice::Opened => Noted::Opened,
                 Notice::Moved => Noted::Moved,
@@ -421,7 +459,7 @@ impl ThreadHandle {
             head,
             outline,
             events,
-            requests,
+            passing,
             live,
             // A copy that differs after the window's own action has to be drawn.
             changed: news.changed || again,

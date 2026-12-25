@@ -8,6 +8,7 @@ mod flight;
 mod pace;
 mod pixels;
 
+use super::shown::Shown;
 use crate::graph::{Graph, small::Small};
 pub(super) use cover::Words;
 use flight::{Follow, Label, Swarm, Tag};
@@ -104,8 +105,10 @@ pub(super) struct Row {
     pub state: Entity<TextViewState>,
     /// Its bytes in the reply.
     pub range: Range<usize>,
-    /// The length of the code fence repeated before them.
-    pub fence: usize,
+    /// How much is repeated before them.
+    pub repeated: usize,
+    /// What the text view shows of them.
+    pub shown: Shown,
     pub code: bool,
 }
 
@@ -383,13 +386,19 @@ impl Reveal {
             .is_some_and(|reply| reply.block == block && reply.pace.words().next().is_some())
     }
 
+    /// For rows that were measured and not drawn.
+    pub fn forget_rows(&mut self) {
+        self.rows.clear();
+    }
+
     pub fn add_row(&mut self, row: Row) {
         self.rows.retain(|other| other.part != row.part);
         self.rows.push(row);
     }
 
-    /// When to draw again.
-    pub fn next(&self) -> Option<Next> {
+    /// When to draw again. `away` is when the user is in another app. The words beside the globe
+    /// change after `second`.
+    pub fn next(&self, away: bool, second: Option<Duration>) -> Option<Next> {
         let now = self.now;
         if self.swarm.is_some() || self.floor.is_some() {
             return Some(Next::Frame);
@@ -402,12 +411,14 @@ impl Reveal {
                 .is_some_and(|follow| follow.is_busy(now));
             if now < wait.from {
                 Some(wait.from)
-            } else if self.still {
-                None
-            } else if wait.leaving.is_some() || since(wait.from, now) < APPEAR {
+            } else if !self.still && (wait.leaving.is_some() || since(wait.from, now) < APPEAR) {
                 Some(now)
             } else if self.center.is_none() {
                 None
+            } else if self.still {
+                second.map(|second| now + second)
+            } else if away {
+                Some(now + second.unwrap_or(Duration::from_secs(1)))
             } else if busy {
                 Some(now)
             } else {
@@ -499,7 +510,7 @@ fn paint_name(
     bounds: Bounds<Pixels>,
     inset: f32,
     (background, text): (Hsla, Hsla),
-    (family, text_size): (Option<&'static str>, f32),
+    (family, text_size): (Option<SharedString>, f32),
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -518,14 +529,14 @@ fn paint_name(
 fn shape_name(
     name: SharedString,
     color: Hsla,
-    family: Option<&'static str>,
+    family: Option<SharedString>,
     text_size: f32,
     window: &Window,
 ) -> gpui::ShapedLine {
     let mut style = window.text_style();
     style.color = color;
     if let Some(family) = family {
-        style.font_family = family.into();
+        style.font_family = family;
     }
     let run = style.to_run(name.len());
     let text = window.text_system();
@@ -595,7 +606,7 @@ fn paint_tag(tag: Tag, window: &mut Window, cx: &mut App) {
         white().opacity(0.92 * tag.opacity),
     );
     let look = if close > 0.5 {
-        (Some("Menlo"), 13.)
+        (Some(crate::ui::code(cx)), 13.)
     } else {
         (None, NAME_SIZE)
     };

@@ -181,7 +181,8 @@ fn restoring_a_group_resolves_persisted_ids_and_archiving_detaches_one_member(
     let saved = Settings::load(&file).unwrap().projects.remove(1);
     w.update(|window, cx| {
         shell.update(cx, |s, cx| {
-            s.remove(window, cx);
+            let space = s.spaces[s.active].id();
+            s.remove(space, window, cx);
             s.insert(saved, window, cx);
             s.load_threads(1, window, cx);
             s.switch(1, window, cx);

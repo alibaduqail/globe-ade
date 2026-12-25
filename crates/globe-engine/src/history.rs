@@ -1,9 +1,13 @@
 pub use crate::store::{History, Listing};
-use crate::{accounts::Provider, models::Model, thread::Queue};
+use crate::{
+    accounts::Provider,
+    models::Model,
+    thread::{Message, Queue, opening},
+};
 use globe_core::{
     git::Worktree,
     runtime::Permissions,
-    session::{Outcome, Session, SessionId, TurnState},
+    session::{Outcome, Picture, Session, SessionId, TurnState},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -15,6 +19,8 @@ use std::{
 use uuid::Uuid;
 
 const UNTITLED: &str = "New thread";
+/// Names a thread whose first prompt only shows something.
+const WORDLESS: &str = "About a picture";
 const SETTLE_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 pub fn millis(time: SystemTime) -> u64 {
@@ -22,16 +28,78 @@ pub fn millis(time: SystemTime) -> u64 {
         .map_or(0, |age| age.as_millis() as u64)
 }
 
-/// Names a thread after the first words of its prompt.
+/// The longest name a prompt gives a thread, in characters.
+const LONGEST_NAME: usize = 64;
+
+/// How people start a request. The words after them tell two threads apart.
+const OPENERS: [&[&str]; 19] = [
+    &["can", "you"],
+    &["could", "you"],
+    &["would", "you"],
+    &["will", "you"],
+    &["i", "want", "you", "to"],
+    &["i", "need", "you", "to"],
+    &["i'd", "like", "you", "to"],
+    &["i", "would", "like", "you", "to"],
+    &["please"],
+    &["pls"],
+    &["ok"],
+    &["okay"],
+    &["so"],
+    &["hey"],
+    &["hi"],
+    &["hello"],
+    &["claude"],
+    &["codex"],
+    &["now"],
+];
+
+/// `words` without what people start a request with, unless that is all there is.
+fn past_openers<'a>(words: &'a [&'a str]) -> &'a [&'a str] {
+    let plain = |word: &str| {
+        let word = word.trim_end_matches([',', '.', '!', ':']);
+        word.to_lowercase().replace('’', "'")
+    };
+    let mut rest = words;
+    while let Some(opener) = OPENERS.iter().find(|opener| {
+        rest.len() > opener.len() && opener.iter().zip(rest).all(|(a, b)| *a == plain(b))
+    }) {
+        rest = &rest[opener.len()..];
+    }
+    rest
+}
+
+/// Names a thread after the first words of its prompt that say something.
 fn summary(prompt: &str) -> String {
-    prompt
-        .split_whitespace()
-        .take(12)
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(64)
-        .collect()
+    let words: Vec<_> = prompt.split_whitespace().take(32).collect();
+    let rest = past_openers(&words);
+    let mut name = String::new();
+    for word in rest.iter().take(12) {
+        let length = name.chars().count() + 1 + word.chars().count();
+        if !name.is_empty() && length > LONGEST_NAME {
+            break;
+        }
+        if !name.is_empty() {
+            name.push(' ');
+        }
+        name.extend(word.chars().take(LONGEST_NAME));
+    }
+    let capital = |word: &&str| word.starts_with(char::is_uppercase);
+    match name.chars().next() {
+        // The capital goes with the sentence.
+        Some(first) if words.first().is_some_and(capital) => {
+            let start = first.len_utf8();
+            first.to_uppercase().chain(name[start..].chars()).collect()
+        }
+        _ => name,
+    }
+}
+
+fn named_after(prompt: &str) -> String {
+    match summary(opening(prompt)) {
+        name if name.is_empty() => WORDLESS.into(),
+        name => name,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -79,6 +147,9 @@ pub struct Origin {
 pub(crate) struct Outline {
     turns: usize,
     last: Option<TurnState>,
+    /// Why the last turn was cut off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
 }
 
 impl Outline {
@@ -87,15 +158,21 @@ impl Outline {
         Self {
             turns: turns.len(),
             last: turns.last().map(|turn| turn.state.clone()),
+            reason: turns.last().and_then(|turn| turn.reason.clone()),
         }
+    }
+
+    /// Globe went away in the middle of the last turn.
+    pub fn cut_off(&self) -> bool {
+        self.last.as_ref().is_some_and(|last| {
+            !matches!(last, TurnState::Finished(_)) && last.without_process() == Outcome::Abandoned
+        })
     }
 
     /// As it is once nothing runs any more.
     pub fn settled(mut self) -> Self {
-        if let Some(last) = &mut self.last
-            && !matches!(last, TurnState::Finished(_))
-        {
-            *last = TurnState::Finished(Outcome::Abandoned);
+        if let Some(last) = &mut self.last {
+            *last = TurnState::Finished(last.without_process());
         }
         self
     }
@@ -116,6 +193,9 @@ pub struct Record {
     /// Done for now. The next prompt reopens the thread.
     #[serde(default)]
     pub settled: bool,
+    /// Something ended that the user has not seen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) unread: bool,
     /// When the thread last sent a prompt, finished a turn or was reopened.
     /// Zero means unknown, and loading replaces it with the file's time.
     #[serde(default)]
@@ -123,6 +203,9 @@ pub struct Record {
     /// The text in the composer, not sent yet.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub draft: String,
+    /// The pictures beside it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub draft_pictures: Vec<Picture>,
     /// The prompts that wait for a reply to end. A build that was never released
     /// called them `queued`.
     #[serde(default, alias = "queued", skip_serializing_if = "Queue::is_empty")]
@@ -165,8 +248,10 @@ impl Record {
             archived: false,
             pinned: false,
             settled: false,
+            unread: false,
             updated_ms: 0,
             draft: String::new(),
+            draft_pictures: Vec::new(),
             queue: Queue::default(),
             session: Session::new(),
             outline: None,
@@ -197,6 +282,18 @@ impl Record {
     pub fn in_worktree(mut self, tree: Worktree) -> Self {
         self.worktree = Some(tree);
         self
+    }
+
+    /// Notes the branch that this thread's folder is on. Returns whether it is
+    /// another one.
+    pub(crate) fn follow_branch(&mut self, name: &str) -> bool {
+        match &mut self.worktree {
+            Some(tree) if tree.branch != name => {
+                tree.branch = name.to_owned();
+                true
+            }
+            _ => false,
+        }
     }
 
     /// The change id of the remote message that started this turn.
@@ -236,12 +333,48 @@ impl Record {
         }
     }
 
+    /// Why the last turn was cut off, if it was and somebody knew.
+    pub(crate) fn cut_off_reason(&self) -> Option<&str> {
+        match &self.outline {
+            Some(outline) => outline.reason.as_deref(),
+            None => self.session.turns().last()?.reason.as_deref(),
+        }
+    }
+
+    /// The last turn did not get to its end, so there is something left to do.
+    pub(crate) fn unfinished(&self) -> bool {
+        matches!(
+            self.last_turn(),
+            Some(TurnState::Finished(
+                Outcome::Abandoned | Outcome::Failed { .. }
+            ))
+        )
+    }
+
     pub fn untitled(&self) -> bool {
         self.title == UNTITLED
     }
 
     pub fn drafted(&self) -> bool {
-        self.unsent() && !self.draft.trim().is_empty()
+        self.unsent() && self.has_draft()
+    }
+
+    /// Something in the composer waits to be sent.
+    pub(crate) fn has_draft(&self) -> bool {
+        !(self.draft.trim().is_empty() && self.draft_pictures.is_empty())
+    }
+
+    /// All that is in the composer.
+    pub fn draft_message(&self) -> Message {
+        Message {
+            text: self.draft.clone(),
+            pictures: self.draft_pictures.clone(),
+        }
+    }
+
+    pub(crate) fn set_draft(&mut self, Message { text, pictures }: Message) {
+        self.draft = text;
+        self.draft_pictures = pictures;
     }
 
     /// A new thread the user has not written in, named or pinned. Choosing a
@@ -249,6 +382,7 @@ impl Record {
     pub fn bare(&self) -> bool {
         self.unsent()
             && !self.drafted()
+            && self.queue.is_empty()
             && self.untitled()
             && self.origin.is_none()
             && !self.pinned
@@ -265,14 +399,14 @@ impl Record {
     /// The title. A draft without one goes by its first words.
     pub fn heading(&self) -> Cow<'_, str> {
         if self.untitled() && self.drafted() {
-            summary(&self.draft).into()
+            named_after(&self.draft).into()
         } else {
             self.title.as_str().into()
         }
     }
 
     pub fn name_after(&mut self, prompt: &str) {
-        self.title = summary(prompt);
+        self.title = named_after(prompt);
     }
 
     /// Records activity, which also reopens a settled thread.
@@ -310,7 +444,9 @@ impl Record {
             pinned,
             settled,
             updated_ms,
+            unread,
             draft,
+            draft_pictures,
             queue,
             session: _,
             outline: _,
@@ -331,7 +467,9 @@ impl Record {
             && *pinned == other.pinned
             && *settled == other.settled
             && *updated_ms == other.updated_ms
+            && *unread == other.unread
             && *draft == other.draft
+            && *draft_pictures == other.draft_pictures
             && queue.same_prompts(&other.queue)
             && *model == other.model
             && *effort == other.effort
@@ -343,5 +481,32 @@ impl Record {
 
     pub(crate) fn valid_id(&self) -> bool {
         Uuid::try_parse(&self.id).is_ok_and(|id| id.to_string() == self.id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::summary;
+
+    #[test]
+    fn a_name_starts_where_the_prompt_says_something_and_ends_with_a_word() {
+        for (prompt, name) in [
+            ("can you look at saturday again", "look at saturday again"),
+            ("ok so, mum called and said the", "mum called and said the"),
+            ("Please run the tests", "Run the tests"),
+            ("Could you please explain é", "Explain é"),
+            ("I’d like you to add élan", "Add élan"),
+            ("Fix the footer", "Fix the footer"),
+            // Nothing else to go by.
+            ("can you", "can you"),
+            ("please", "please"),
+        ] {
+            assert_eq!(summary(prompt), name);
+        }
+        let long =
+            "Rename every configuration parameter throughout the documentation, then translate";
+        let name = summary(long);
+        assert_eq!(name, "Rename every configuration parameter throughout the");
+        assert_eq!(summary(&"é".repeat(200)).chars().count(), 64);
     }
 }

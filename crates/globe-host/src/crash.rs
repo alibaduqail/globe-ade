@@ -68,6 +68,7 @@ fn add(file: &Path, entry: &str) -> io::Result<()> {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, clippy::panic)]
 mod tests {
     use super::{FILE, HEADING, KEPT, add, log_to};
     use globe_core::process::{Leftovers, Limit, capture};

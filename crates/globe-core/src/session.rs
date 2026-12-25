@@ -6,7 +6,10 @@
 use crate::{claude, runtime::codex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::Arc;
+use std::{
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+};
 
 /// The number globe gives an event when it applies it. Strictly increasing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -42,6 +45,10 @@ string_id! {
     /// Names one tool call. The agent assigns it.
     ToolCallId
 }
+string_id! {
+    /// Names one thing that runs in the background. The agent assigns it.
+    TaskId
+}
 
 /// Names one block of a reply. Opaque: the decoder assigns it, unique within
 /// one process.
@@ -69,6 +76,31 @@ pub enum Command {
     Interrupt,
 }
 
+/// A picture that goes with a prompt. Globe makes the file, and an event only
+/// names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Picture {
+    /// The file's name in the thread's folder of pictures.
+    pub file: String,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+}
+
+impl Picture {
+    /// Where its file is. A name that a saved thread gives must not lead out of
+    /// the folder, or an agent would be sent some other file.
+    pub fn path(&self, folder: &Path) -> Option<PathBuf> {
+        let mut parts = Path::new(&self.file).components();
+        let plain = matches!(
+            (parts.next(), parts.next()),
+            (Some(Component::Normal(name)), None) if name == self.file.as_str()
+        );
+        plain.then(|| folder.join(&self.file))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Decision {
     /// Run the tool with this input.
@@ -93,6 +125,11 @@ pub enum Decision {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Event {
     Sent(Command),
+    /// The prompt that comes next shows these. It has an event of its own, so
+    /// that a build which doesn't know it still reads the prompt.
+    Attached {
+        pictures: Vec<Picture>,
+    },
     TurnStarted {
         session: SessionId,
         model: String,
@@ -135,6 +172,32 @@ pub enum Event {
     ProcessExited {
         code: Option<i32>,
     },
+    /// Why the process is about to end before its turn does, in words for the
+    /// user.
+    CutOff {
+        reason: String,
+    },
+    /// A subagent said or did something. `parent` is the call that started it.
+    /// Its own calls end with [`Event::ToolFinished`], like any other.
+    SubagentBlock {
+        parent: ToolCallId,
+        block: BlockId,
+        content: BlockContent,
+        aborted: bool,
+    },
+    /// Everything that the agent runs in the background now. It can outlive the
+    /// turn that started it, and the agent may start a turn when it ends.
+    Background {
+        tasks: Vec<Task>,
+    },
+    /// The turn that is about to finish was the agent's own, so a prompt that it
+    /// seemed to answer still waits. The two can cross on their way.
+    TurnUnprompted,
+    /// The model service did not answer as it should, and the agent is about to
+    /// ask again.
+    Retrying(Retry),
+    /// Nothing the user stopped runs any more, and no turn was open to finish.
+    Stopped,
     Unrecognized {
         kind: String,
     },
@@ -152,10 +215,40 @@ impl Event {
             Self::Sent(Command::Answer { request, .. }) | Self::RequestWithdrawn { request } => {
                 RequestExpiry::One(request)
             }
-            Self::TurnFinished { .. } | Self::ProcessExited { .. } => RequestExpiry::All,
+            // Not with a turn: a subagent's request outlives the turn that started it.
+            Self::ProcessExited { .. } => RequestExpiry::All,
             _ => RequestExpiry::None,
         }
     }
+}
+
+/// Why a reply takes longer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Retry {
+    /// A sentence for the user.
+    pub reason: String,
+    /// Which try comes next, and how many there are, if the agent says so.
+    #[serde(default)]
+    pub attempt: Option<(u32, u32)>,
+}
+
+/// A command or a subagent that runs in the background.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Task {
+    pub id: TaskId,
+    /// What it is for, in the agent's words.
+    pub description: String,
+    /// The call that started it, once the agent has said which.
+    #[serde(default)]
+    pub call: Option<ToolCallId>,
+}
+
+/// The part of a session that ends with the agent's process. It is not saved.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Passing {
+    requests: Vec<Request>,
+    background: Vec<Task>,
+    retry: Option<Retry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,6 +281,9 @@ pub enum Ask {
         /// What allowing for the session would cover. Empty when the agent
         /// offers no such thing.
         grants: Vec<Grant>,
+        /// Boxed, because it is rarely there and every event would be longer.
+        #[serde(default, skip_serializing_if = "Why::unsaid")]
+        why: Box<Why>,
     },
     /// The agent's questions, and the tool input they came in, which an answer
     /// builds on.
@@ -196,6 +292,20 @@ pub enum Ask {
         #[serde(deserialize_with = "deserialize_tool_input")]
         input: Value,
     },
+}
+
+/// Why the agent has to ask, as far as it says.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Why {
+    pub reason: Option<String>,
+    /// The path that stopped it, as when a command writes outside the folder.
+    pub path: Option<String>,
+}
+
+impl Why {
+    fn unsaid(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// Something an agent offers to stop asking about until its process ends.
@@ -261,7 +371,13 @@ pub enum Process {
 pub struct Turn {
     /// What the user sent. `None` for a turn the agent started unprompted.
     pub prompt: Option<String>,
+    /// What the user showed with it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<Picture>,
     pub state: TurnState,
+    /// Why it was cut off, if anything said so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// Shared, so a delta that follows a snapshot copies only the block it extends.
     #[serde(with = "shared")]
     pub items: Vec<Arc<Item>>,
@@ -272,6 +388,20 @@ pub enum TurnState {
     Queued,
     Running { interrupt_requested: bool },
     Finished(Outcome),
+}
+
+impl TurnState {
+    /// How an open turn ends when its process does. The user may have stopped it,
+    /// and an agent that ignores Stop is ended with its process.
+    pub fn without_process(&self) -> Outcome {
+        match self {
+            Self::Finished(outcome) => outcome.clone(),
+            Self::Running {
+                interrupt_requested: true,
+            } => Outcome::Interrupted,
+            Self::Queued | Self::Running { .. } => Outcome::Abandoned,
+        }
+    }
 }
 
 /// One block of a turn's transcript.
@@ -307,9 +437,37 @@ pub struct ToolCall {
     /// The user said no to it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub declined: bool,
+    /// It asked for permission, and the request closed without an answer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unanswered: bool,
+    /// What the user chose for each question that it asked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<String>,
+    /// What the subagent that it started said and did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "shared")]
+    pub work: Vec<Arc<Item>>,
 }
 
 impl ToolCall {
+    pub fn new(call: ToolCallId, name: String, input: ToolInput) -> Self {
+        Self {
+            call,
+            name,
+            input,
+            result: None,
+            declined: false,
+            unanswered: false,
+            answers: Vec::new(),
+            work: Vec::new(),
+        }
+    }
+
+    /// Whether it was kept from running. A result that is no error proves that
+    /// it did run.
+    pub fn refused(&self) -> bool {
+        (self.declined || self.unanswered) && self.result.as_ref().is_none_or(|r| r.is_error)
+    }
+
     /// The files the call names, as the agent wrote them. None until its input is complete.
     pub fn files(&self) -> Vec<&str> {
         let ToolInput::Complete(input) = &self.input else {
@@ -354,6 +512,8 @@ pub enum Status {
     Working,
     WaitingOnUser,
     Interrupting,
+    /// No turn is open, and something still runs in the background.
+    Background,
     Exited,
 }
 
@@ -408,8 +568,7 @@ impl Serialize for Turns {
 impl<'de> Deserialize<'de> for Turns {
     fn deserialize<D: serde::Deserializer<'de>>(data: D) -> Result<Self, D::Error> {
         let list: Vec<Arc<Turn>> = shared::deserialize(data)?;
-        let blocks = list.iter().flat_map(|turn| &turn.items);
-        let last_block = blocks.map(|item| item.block).max();
+        let last_block = list.iter().filter_map(|turn| last_block(&turn.items)).max();
         let mut turns = Self {
             list,
             first_open: 0,
@@ -420,15 +579,42 @@ impl<'de> Deserialize<'de> for Turns {
     }
 }
 
+/// The largest block id in these items and in the work of their subagents.
+fn last_block(items: &[Arc<Item>]) -> Option<BlockId> {
+    let largest = |item: &Arc<Item>| match &item.content {
+        ItemContent::ToolCall(call) => last_block(&call.work).max(Some(item.block)),
+        _ => Some(item.block),
+    };
+    items.iter().filter_map(largest).max()
+}
+
+/// The way down to a call: its place among these items, or the place of the
+/// call whose subagent made it, and so on.
+fn path_to(items: &[Arc<Item>], wanted: &ToolCallId) -> Option<Vec<usize>> {
+    items.iter().enumerate().rev().find_map(|(i, item)| {
+        let ItemContent::ToolCall(call) = &item.content else {
+            return None;
+        };
+        if call.call == *wanted {
+            return Some(vec![i]);
+        }
+        let mut path = path_to(&call.work, wanted)?;
+        path.insert(0, i);
+        Some(path)
+    })
+}
+
 impl Turns {
     fn turn_mut(&mut self, index: usize) -> &mut Turn {
         Arc::make_mut(&mut self.list[index])
     }
 
-    fn push(&mut self, prompt: Option<String>) {
+    fn push(&mut self, prompt: Option<String>, pictures: Vec<Picture>) {
         self.list.push(Arc::new(Turn {
             prompt,
+            pictures,
             state: TurnState::Queued,
+            reason: None,
             items: Vec::new(),
         }));
     }
@@ -472,6 +658,28 @@ impl Turns {
         })
     }
 
+    /// The turn with this call in it, or in the work of a subagent.
+    fn turn_of(&self, call: &ToolCallId) -> Option<(usize, Vec<usize>)> {
+        let mut turns = self.list.iter().enumerate().rev();
+        turns.find_map(|(t, turn)| Some((t, path_to(&turn.items, call)?)))
+    }
+
+    fn call_mut(&mut self, call: &ToolCallId) -> Option<&mut ToolCall> {
+        let (turn, path) = self.turn_of(call)?;
+        let mut items = &mut self.turn_mut(turn).items;
+        let (last, above) = path.split_last()?;
+        for i in above {
+            let ItemContent::ToolCall(parent) = &mut Arc::make_mut(&mut items[*i]).content else {
+                return None;
+            };
+            items = &mut parent.work;
+        }
+        match &mut Arc::make_mut(&mut items[*last]).content {
+            ItemContent::ToolCall(call) => Some(call),
+            _ => None,
+        }
+    }
+
     fn item_mut(&mut self, (turn, item): (usize, usize)) -> &mut Item {
         Arc::make_mut(&mut self.turn_mut(turn).items[item])
     }
@@ -483,13 +691,20 @@ pub struct Session {
     info: Option<SessionInfo>,
     process: Process,
     turns: Turns,
-    // Requests can only be answered during the turn that opened them.
+    // These end with the process, so a loaded session has none.
     #[serde(skip)]
     requests: Vec<Request>,
+    #[serde(skip)]
+    background: Vec<Task>,
+    #[serde(skip)]
+    retry: Option<Retry>,
     /// The call that each open request is about. These are saved, so that an
     /// answer replayed after a snapshot still finds its call.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     asked: Vec<(RequestId, ToolCallId)>,
+    /// The pictures of a prompt whose own event has not come yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    attached: Vec<Picture>,
     diagnostics: Diagnostics,
 }
 
@@ -502,23 +717,52 @@ impl Session {
         let seq = Seq(self.next_seq);
         self.next_seq = self.next_seq.saturating_add(1);
         // Before the request closes, while it still names its call.
-        if let Event::Sent(Command::Answer {
-            request,
-            decision: Decision::Deny { .. },
-        }) = &event
+        if let Event::Sent(Command::Answer { request, decision }) = &event
+            && let Some(call) = self.asked_about(request)
         {
-            self.decline(request);
+            match decision {
+                Decision::Deny { .. } => call.declined = true,
+                Decision::Allow { input } => {
+                    call.answers = claude::answers(input).unwrap_or_default();
+                }
+                Decision::AllowForSession { .. } => {}
+            }
+        }
+        if matches!(
+            event,
+            Event::BlockStarted { .. }
+                | Event::BlockDelta { .. }
+                | Event::BlockCompleted { .. }
+                | Event::TurnFinished { .. }
+                | Event::ProcessExited { .. }
+        ) {
+            self.retry = None;
         }
         match event.request_expiry() {
-            RequestExpiry::One(id) => self.close_request(id),
+            RequestExpiry::One(id) => {
+                if matches!(event, Event::RequestWithdrawn { .. })
+                    && let Some(call) = self.asked_about(id)
+                {
+                    call.unanswered = true;
+                }
+                self.close_request(id);
+            }
             RequestExpiry::All => {
                 self.requests.clear();
-                self.asked.clear();
+                for (_, call) in std::mem::take(&mut self.asked) {
+                    if let Some(call) = self.turns.call_mut(&call) {
+                        call.unanswered = true;
+                    }
+                }
             }
             RequestExpiry::None => {}
         }
         match event {
-            Event::Sent(Command::Prompt(text)) => self.turns.push(Some(text)),
+            Event::Attached { pictures } => self.attached = pictures,
+            Event::Sent(Command::Prompt(text)) => {
+                let pictures = std::mem::take(&mut self.attached);
+                self.turns.push(Some(text), pictures);
+            }
             Event::Sent(Command::Answer { .. }) | Event::RequestWithdrawn { .. } => {}
             Event::Sent(Command::Interrupt) => {
                 if let Some(TurnState::Running {
@@ -569,23 +813,54 @@ impl Session {
                     None => self.diagnostics.unmatched += 1,
                 }
             }
-            Event::ResumeFailed => {}
-            Event::ProcessStarted => self.process = Process::Running,
+            Event::SubagentBlock {
+                parent,
+                block,
+                content,
+                aborted,
+            } => self.subagent_block(&parent, block, content, aborted),
+            Event::Background { tasks } => self.background = tasks,
+            Event::Retrying(retry) => self.retry = Some(retry),
+            Event::TurnUnprompted => self.take_back_prompt(),
+            Event::ResumeFailed | Event::Stopped => {}
+            Event::ProcessStarted => {
+                self.process = Process::Running;
+                // The last one can end between these and their prompt.
+                self.attached.clear();
+            }
             Event::ProcessExited { code } => {
                 self.process = Process::Exited { code };
-                while self.turns.first_open < self.turns.list.len() {
-                    self.turns.finish(self.turns.first_open, Outcome::Abandoned);
+                self.background.clear();
+                while let Some(turn) = self.turns.list.get(self.turns.first_open) {
+                    let outcome = turn.state.without_process();
+                    self.turns.finish(self.turns.first_open, outcome);
                 }
             }
+            Event::CutOff { reason } => match self.turn_open() {
+                true => self.turns.turn_mut(self.turns.first_open).reason = Some(reason),
+                false => self.diagnostics.unmatched += 1,
+            },
             Event::Unrecognized { .. } => self.diagnostics.unrecognized += 1,
         }
         seq
     }
 
-    /// Gives a copy the open requests of the session it was made from. They
-    /// are not saved, so a serialized session arrives without them.
-    pub fn with_requests(mut self, requests: Vec<Request>) -> Self {
-        self.requests = requests;
+    /// What a copy of this session needs beside the serialized one.
+    pub fn passing(&self) -> Passing {
+        Passing {
+            requests: self.requests.clone(),
+            background: self.background.clone(),
+            retry: self.retry.clone(),
+        }
+    }
+
+    /// Gives a copy what the session it was made from has beside its turns.
+    pub fn with_passing(mut self, passing: Passing) -> Self {
+        Passing {
+            requests: self.requests,
+            background: self.background,
+            retry: self.retry,
+        } = passing;
         self
     }
 
@@ -603,6 +878,11 @@ impl Session {
         self.apply(Event::TurnFinished {
             outcome: Outcome::Completed,
         });
+    }
+
+    /// The pictures of the prompt whose event comes next.
+    pub fn attached(&self) -> &[Picture] {
+        &self.attached
     }
 
     /// How many events this session has taken in. It only grows.
@@ -632,14 +912,38 @@ impl Session {
         &self.requests
     }
 
-    /// A request closes when it is answered, withdrawn or its turn ends.
+    /// A request closes when it is answered or withdrawn, or the process ends.
     /// The host must not answer a closed request.
     pub fn request(&self, id: &RequestId) -> Option<&Request> {
         self.requests.iter().find(|r| r.id == *id)
     }
 
+    /// What still runs in the background, oldest first.
+    pub fn background(&self) -> &[Task] {
+        &self.background
+    }
+
+    /// Why the running reply waits. It ends with the next thing the agent says.
+    pub fn retry(&self) -> Option<&Retry> {
+        self.retry.as_ref()
+    }
+
+    /// The first turn with a call that still runs in the background. It can
+    /// change, although it has finished.
+    pub fn background_turn(&self) -> Option<usize> {
+        let calls = self.background.iter().filter_map(|task| task.call.as_ref());
+        calls
+            .filter_map(|call| Some(self.turns.turn_of(call)?.0))
+            .min()
+    }
+
     pub fn diagnostics(&self) -> Diagnostics {
         self.diagnostics
+    }
+
+    /// Whether a turn runs or waits to.
+    pub fn turn_open(&self) -> bool {
+        self.turns.first_open < self.turns.list.len()
     }
 
     pub fn status(&self) -> Status {
@@ -657,7 +961,9 @@ impl Session {
             Some(true) => Status::Interrupting,
             Some(false) if !self.requests.is_empty() => Status::WaitingOnUser,
             Some(false) => Status::Working,
+            None if !self.requests.is_empty() => Status::WaitingOnUser,
             None if self.oldest_queued().is_some() => Status::Working,
+            None if !self.background.is_empty() => Status::Background,
             None => Status::Idle,
         }
     }
@@ -678,7 +984,7 @@ impl Session {
         let index = match self.running_index().or_else(|| self.oldest_queued()) {
             Some(i) => i,
             None => {
-                self.turns.push(None);
+                self.turns.push(None, Vec::new());
                 self.turns.list.len() - 1
             }
         };
@@ -691,24 +997,63 @@ impl Session {
         turn
     }
 
+    /// Leaves the running turn without its prompt, and lets that wait behind it.
+    fn take_back_prompt(&mut self) {
+        let Some(running) = self.running_index() else {
+            return;
+        };
+        let turn = self.turns.turn_mut(running);
+        let mut pictures = std::mem::take(&mut turn.pictures);
+        let mut prompt = turn.prompt.take();
+        if prompt.is_none() {
+            return;
+        }
+        for i in running + 1..self.turns.list.len() {
+            let turn = self.turns.turn_mut(i);
+            std::mem::swap(&mut turn.prompt, &mut prompt);
+            std::mem::swap(&mut turn.pictures, &mut pictures);
+        }
+        self.turns.push(prompt, pictures);
+    }
+
+    /// Goes under the call that started the subagent, in whichever turn that is.
+    /// It must not pass for the main agent's words, or start a turn.
+    fn subagent_block(
+        &mut self,
+        parent: &ToolCallId,
+        block: BlockId,
+        content: BlockContent,
+        aborted: bool,
+    ) {
+        self.turns.last_block = self.turns.last_block.max(Some(block));
+        let Some(call) = self.turns.call_mut(parent) else {
+            self.diagnostics.unmatched += 1;
+            return;
+        };
+        call.work.push(Arc::new(Item {
+            block,
+            state: match aborted {
+                true => BlockState::Aborted,
+                false => BlockState::Completed,
+            },
+            content: settle(content, None),
+        }));
+    }
+
     fn push_item(&mut self, item: Item) {
         self.turns.last_block = self.turns.last_block.max(Some(item.block));
         self.current_turn().items.push(Arc::new(item));
     }
 
-    /// A request that is not about a tool call of the transcript marks nothing.
-    fn decline(&mut self, id: &RequestId) {
-        let Some((_, call)) = self.asked.iter().find(|(asked, _)| asked == id).cloned() else {
-            return;
-        };
-        let found = self
-            .turns
-            .find(|item| matches!(&item.content, ItemContent::ToolCall(c) if c.call == call));
-        if let Some(at) = found
-            && let ItemContent::ToolCall(c) = &mut self.turns.item_mut(at).content
-        {
-            c.declined = true;
-        }
+    /// The calls that wait for the user to allow them.
+    pub fn asking(&self) -> impl Iterator<Item = &ToolCallId> {
+        self.asked.iter().map(|(_, call)| call)
+    }
+
+    /// The call that an open request is about, if the transcript has it.
+    fn asked_about(&mut self, id: &RequestId) -> Option<&mut ToolCall> {
+        let (_, call) = self.asked.iter().find(|(asked, _)| asked == id)?;
+        self.turns.call_mut(call)
     }
 
     fn close_request(&mut self, id: &RequestId) {
@@ -731,13 +1076,10 @@ impl Session {
         let content = match kind {
             BlockKind::Text => ItemContent::Text(String::new()),
             BlockKind::Thinking => ItemContent::Thinking(String::new()),
-            BlockKind::ToolCall { call, name } => ItemContent::ToolCall(ToolCall {
-                call,
-                name,
-                input: ToolInput::Partial(String::new()),
-                result: None,
-                declined: false,
-            }),
+            BlockKind::ToolCall { call, name } => {
+                let input = ToolInput::Partial(String::new());
+                ItemContent::ToolCall(ToolCall::new(call, name, input))
+            }
         };
         self.push_item(Item {
             block,
@@ -773,7 +1115,7 @@ impl Session {
             BlockState::Completed
         };
         let Some(at) = self.turns.position(block) else {
-            let content = settle(content, None, false);
+            let content = settle(content, None);
             self.push_item(Item {
                 block,
                 state,
@@ -785,36 +1127,36 @@ impl Session {
         if item.state != BlockState::Streaming || !streamed_matches(&item.content, &content) {
             self.diagnostics.discrepancies += 1;
         }
-        let (result, declined) = match &mut item.content {
-            ItemContent::ToolCall(call) => (call.result.take(), call.declined),
-            _ => (None, false),
-        };
-        item.content = settle(content, result, declined);
+        let streamed = std::mem::replace(&mut item.content, ItemContent::Text(String::new()));
+        item.content = settle(content, Some(streamed));
         item.state = state;
     }
 
     fn tool_finished(&mut self, call: &ToolCallId, result: ToolResult) {
-        let found = self
-            .turns
-            .find(|item| matches!(&item.content, ItemContent::ToolCall(c) if c.call == *call));
-        match found.map(|at| &mut self.turns.item_mut(at).content) {
-            Some(ItemContent::ToolCall(c)) => c.result = Some(result),
-            _ => self.diagnostics.unmatched += 1,
+        match self.turns.call_mut(call) {
+            Some(call) => call.result = Some(result),
+            None => self.diagnostics.unmatched += 1,
         }
     }
 }
 
-fn settle(content: BlockContent, result: Option<ToolResult>, declined: bool) -> ItemContent {
+/// The content a block ends with. A call keeps what happened to it meanwhile.
+fn settle(content: BlockContent, streamed: Option<ItemContent>) -> ItemContent {
     match content {
         BlockContent::Text(text) => ItemContent::Text(text),
         BlockContent::Thinking(text) => ItemContent::Thinking(text),
-        BlockContent::ToolCall { call, name, input } => ItemContent::ToolCall(ToolCall {
-            call,
-            name,
-            input: ToolInput::Complete(input),
-            result,
-            declined,
-        }),
+        BlockContent::ToolCall { call, name, input } => {
+            let input = ToolInput::Complete(input);
+            ItemContent::ToolCall(match streamed {
+                Some(ItemContent::ToolCall(old)) => ToolCall {
+                    call,
+                    name,
+                    input,
+                    ..old
+                },
+                _ => ToolCall::new(call, name, input),
+            })
+        }
     }
 }
 

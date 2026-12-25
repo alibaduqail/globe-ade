@@ -25,7 +25,7 @@ use std::{
 /// The port on the Tailscale network, and the one the listener prefers here.
 /// Funnel can't open it to the internet.
 pub const PORT: u16 = 8790;
-/// How soon to look again while Tailscale is not running, as after a restart
+/// How soon to look again after a trouble that can pass by itself, as after a restart
 /// of the computer when it comes up later than Globe.
 const AGAIN: Duration = Duration::from_secs(30);
 /// The longest that quitting waits for Tailscale.
@@ -101,7 +101,7 @@ pub struct Setup {
     pub program: Option<PathBuf>,
     /// The port the listener prefers.
     pub port: u16,
-    /// How soon to look again while Tailscale is not running.
+    /// How soon to look again after a trouble that can pass by itself.
     pub again: Duration,
 }
 
@@ -203,6 +203,7 @@ impl Phone {
             status: Status::default(),
             reported: Status::default(),
             again: None,
+            doubted: false,
             report: Box::new(report),
         };
         // Without its thread nothing listens, which is the safe way to fail.
@@ -276,6 +277,8 @@ struct Worker {
     reported: Status,
     /// When to look for Tailscale again.
     again: Option<Instant>,
+    /// The last check of a link that worked failed, so the next one decides.
+    doubted: bool,
     report: Box<dyn Fn(&Status) + Send>,
 }
 
@@ -417,6 +420,7 @@ impl Worker {
     /// Lets go of everything that belongs to a running listener.
     fn forget(&mut self) {
         self.again = None;
+        self.doubted = false;
         self.status.pairing = Pairing::None;
         let listener = lock(&self.listening).take();
         if let Some(listener) = listener {
@@ -492,6 +496,19 @@ impl Worker {
         if !self.store.on() {
             return;
         }
+        let passing = matches!(
+            published,
+            Err(Problem::NotRunning | Problem::NotSignedIn | Problem::Failed)
+        );
+        self.again = passing.then(|| Instant::now() + self.setup.again);
+        // One slow answer from Tailscale must not shut out a phone that got in
+        // until now. Nobody may be at the computer to try again.
+        self.doubted = matches!(published, Err(Problem::Failed))
+            && matches!(self.status.link, Link::Ready(_))
+            && !self.doubted;
+        if self.doubted {
+            return;
+        }
         match published {
             Ok(name) => {
                 listener.set_public_name(Some(&name));
@@ -502,9 +519,6 @@ impl Worker {
                 listener.cancel_code();
                 self.status.pairing = Pairing::None;
                 self.status.link = Link::Problem(problem);
-                if problem == Problem::NotRunning {
-                    self.again = Some(Instant::now() + self.setup.again);
-                }
             }
         }
     }

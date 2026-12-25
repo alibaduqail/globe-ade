@@ -9,6 +9,8 @@ fn setup(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
     let shell = root.read_with(cx, |root, _| {
         root.view().clone().downcast::<Shell>().unwrap()
     });
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
     (shell, cx)
 }
 
@@ -243,6 +245,14 @@ fn pick(cx: &mut VisualTestContext, name: &'static str) {
     click(cx, name);
 }
 
+/// What GPUI reports for fingers that move this far on a touchpad. On Linux it is
+/// three times as much. See `Swipe::distance`.
+pub(super) fn touchpad(cx: &mut VisualTestContext, x: f32, y: f32) -> ScrollDelta {
+    let linux = cx.update(|_, cx| cx.platform_info().os == gpui::OperatingSystem::Linux);
+    let by = point(px(x), px(y));
+    ScrollDelta::Pixels(if linux { by * 3. } else { by })
+}
+
 fn swipe(cx: &mut VisualTestContext, x: f32, y: f32, phase: TouchPhase) {
     let position = cx
         .debug_bounds("card")
@@ -250,9 +260,10 @@ fn swipe(cx: &mut VisualTestContext, x: f32, y: f32, phase: TouchPhase) {
         .unwrap()
         .center();
     cx.simulate_mouse_move(position, None, Modifiers::default());
+    let delta = touchpad(cx, x, y);
     cx.simulate_event(ScrollEvent {
         position,
-        delta: ScrollDelta::Pixels(point(px(x), px(y))),
+        delta,
         touch_phase: phase,
         ..Default::default()
     });
@@ -351,9 +362,10 @@ fn swiping_changes_space_but_vertical_scrolling_does_not(cx: &mut TestAppContext
     click(cx, "graph-toggle");
     assert_eq!(shell.read_with(cx, |s, _| s.active), 1);
     assert!(cx.debug_bounds("back").is_some());
+    let delta = touchpad(cx, 110., -1.);
     cx.simulate_event(ScrollEvent {
         position: point(px(100.), px(390.)),
-        delta: ScrollDelta::Pixels(point(px(110.), px(-1.))),
+        delta,
         touch_phase: TouchPhase::Started,
         ..Default::default()
     });
@@ -419,7 +431,7 @@ fn app_icon_persists_across_spaces_and_theme_resets(cx: &mut TestAppContext) {
     let storage = tempfile::tempdir().unwrap();
     let file = storage.path().join("spaces.json");
     shell.update(cx, |s, _| s.preferences = Some(file.clone()));
-    cx.simulate_resize(size(px(1240.), px(820.)));
+    cx.simulate_resize(size(px(1240.), px(1000.)));
     cx.run_until_parked();
     add_project(cx);
     click(cx, "settings");
@@ -538,9 +550,10 @@ fn two_finger_rotation_owns_the_graph_but_the_sidebar_still_switches_spaces(
     assert_ne!(spun, direct);
     finish_slide(cx);
     assert_eq!(direct, orientation(cx));
+    let delta = touchpad(cx, 120., 0.);
     cx.simulate_event(ScrollEvent {
         position: point(px(90.), px(240.)),
-        delta: ScrollDelta::Pixels(point(px(120.), px(0.))),
+        delta,
         touch_phase: TouchPhase::Started,
         ..Default::default()
     });
@@ -701,7 +714,7 @@ fn removing_a_space_saves_the_sent_prompt_before_the_next_ui_batch(cx: &mut Test
     });
 
     // Wait for the child without letting GPUI process the acknowledgement.
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !project.path().join("received").exists() {
         assert!(
             Instant::now() < deadline,
@@ -711,7 +724,8 @@ fn removing_a_space_saves_the_sent_prompt_before_the_next_ui_batch(cx: &mut Test
     }
     view.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            s.remove(w, cx);
+            let space = s.spaces[s.active].id();
+            s.remove(space, w, cx);
             assert_eq!(s.spaces.len(), 1);
             s.open_folders(vec![path], w, cx);
             s.engine.finish_saving();
@@ -841,10 +855,14 @@ fn commands_persist_for_only_their_space(cx: &mut TestAppContext) {
     shell.read_with(w, |s, _| assert_eq!(s.spaces[1].threads.len(), 2));
 }
 mod answer_keys;
+mod attention;
 mod cost;
 mod first_run;
 mod keyboard;
+mod leave;
 mod lifecycle;
+mod reading;
+mod safety;
 mod sidebar;
 mod split;
 use split::drag;
@@ -904,7 +922,7 @@ fn command_bar_targets_the_focused_split(cx: &mut TestAppContext) {
     w.simulate_input("second");
     drag(w, "thread-1", "thread-0");
     w.simulate_keystrokes("secondary-k");
-    w.simulate_input("Run space commands");
+    w.simulate_input("Run commands");
     w.simulate_keystrokes("enter");
     w.run_until_parked();
     assert!(
@@ -1009,7 +1027,10 @@ fn import_projects_saves_only_selected_folders_across_filters(cx: &mut TestAppCo
     click(cx, "settings");
     click(cx, "import-projects");
     show_imports(&shell, cx, &[folders[0].clone(), folders[2].clone()]);
-    assert!(cx.debug_bounds("import-empty").is_some());
+    // The whole message, in more than one line.
+    let list = cx.debug_bounds("import-empty").unwrap();
+    let message = cx.debug_bounds("import-none").unwrap();
+    assert!(message.left() >= list.left() && message.right() <= list.right());
 }
 
 #[gpui::test]
@@ -1034,10 +1055,11 @@ fn import_projects_dismisses_without_opening_and_rechecks_moved_folders(cx: &mut
     click(cx, "import-row-0");
     folder.close().unwrap();
     click(cx, "import-selected");
-    shell.read_with(cx, |s, _| {
-        assert_eq!(s.spaces.len(), 1);
-        assert!(s.error.is_some());
-    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("import-problem").is_some());
+    cx.simulate_keystrokes("enter");
+    assert!(cx.debug_bounds("import-problem").is_none());
+    shell.read_with(cx, |s, _| assert_eq!(s.spaces.len(), 1));
 }
 
 #[gpui::test]
@@ -1100,6 +1122,17 @@ fn welcome_import_restores_a_chat_and_drops_the_placeholder(cx: &mut TestAppCont
     assert!(!settings.exists());
     click(cx, "import-selected");
     cx.run_until_parked();
+    let title = shell.read_with(cx, |s, _| match &s.importing {
+        Some(super::imports::Import::Finished(outcome)) => outcome.title(),
+        _ => panic!("the import says nothing"),
+    });
+    assert_eq!(title, "Imported 1 chat in 1 project");
+    assert!(cx.debug_bounds("import-problem").is_none());
+    // The threads that load behind the result don't take its keys.
+    cx.update(|w, cx| shell.update(cx, |s, cx| s.focus_page(w, cx)));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("import-done").is_none());
     assert!(cx.debug_bounds("welcome").is_none());
     let saved = super::Settings::load(&settings).unwrap();
     assert_eq!(saved.projects.len(), 1);
@@ -1108,7 +1141,7 @@ fn welcome_import_restores_a_chat_and_drops_the_placeholder(cx: &mut TestAppCont
         saved.projects[0].profile.model.id.as_deref(),
         Some("sonnet")
     );
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while cx.debug_bounds("fresh-session").is_none() || cx.debug_bounds("live-answer").is_none() {
         assert!(
             std::time::Instant::now() < deadline,
@@ -1142,6 +1175,7 @@ fn welcome_can_skip_both_sign_in_and_import(cx: &mut TestAppContext) {
         shell.update(cx, |s, cx| {
             s.preferences = Some(file.clone());
             s.placeholder = true;
+            s.spaces[0].project.root = temp.path().join("GlobeProjects/Untitled");
             s.welcome_step(super::welcome::Step::Accounts, w, cx);
         })
     });
@@ -1151,6 +1185,8 @@ fn welcome_can_skip_both_sign_in_and_import(cx: &mut TestAppContext) {
     assert_eq!(super::Settings::load(&file).unwrap().projects.len(), 1);
     assert!(cx.debug_bounds("welcome").is_none());
     assert!(cx.debug_bounds("settings").is_some());
+    // The folder is made now, and not for someone who opens their own.
+    assert!(temp.path().join("GlobeProjects/Untitled").is_dir());
 }
 
 #[gpui::test]

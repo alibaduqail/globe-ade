@@ -1,14 +1,23 @@
-use super::{Page, Shell, Space, startup::Threads, thread_groups::Row};
+use super::{Page, Shell, Space, startup::Threads, status::Twins, thread_groups::Row};
 use crate::{
-    chat::{Changed, Chat, Focused, Settled, Summary, scratch::OpenProject},
+    chat::{
+        Changed, Chat, Closing, Focused, Settled, Summary,
+        scratch::{OpenAccounts, OpenProject, StartProject},
+    },
+    glyph,
     history::{Listing, Record, millis},
     press::Press,
+    ui,
 };
 use globe_engine::engine::ThreadHandle;
 use gpui::{prelude::*, *};
-use std::time::{Duration, SystemTime};
+use std::{
+    rc::Rc,
+    time::{Duration, SystemTime},
+};
 
-const IDLE_CHECK: Duration = Duration::from_secs(60 * 60);
+/// Also how far behind the ages in the sidebar can be.
+const IDLE_CHECK: Duration = Duration::from_secs(10 * 60);
 const ROW_GAP: Pixels = px(3.);
 
 /// The parts of the thread list, from top to bottom.
@@ -39,7 +48,7 @@ impl Section {
             Self::Archived
         } else if chat.needs_attention {
             Self::Waiting
-        } else if chat.busy {
+        } else if chat.at_work {
             Self::Running
         } else if chat.settled {
             Self::Settled
@@ -118,16 +127,22 @@ fn fold(
         .role(Role::Button)
         .aria_label(format!("{title}, {count}"))
         .aria_expanded(open)
-        .text_color(rgba(0xffffffba))
+        .text_color(ui::SIDE_MUTED)
         .text_size(px(12.))
         .px(px(10.))
         .py(px(5.))
         .cursor_pointer()
         .hover(|s| s.text_color(white()))
-        .child(format!(
-            "{}  {title} ({count})",
-            if open { "⌄" } else { "›" }
-        ))
+        .flex()
+        .items_center()
+        .gap(px(2.))
+        .child(
+            if open { glyph::OPEN } else { glyph::CLOSED }
+                .draw(px(14.), ui::SIDE_MUTED)
+                // So that its lines start where the other headings do.
+                .ml(px(-4.)),
+        )
+        .child(format!("{title} ({count})"))
         .acts_on(space)
         .on_click(cx.listener(move |this, space, _, cx| {
             if let Some(i) = this.find(*space) {
@@ -204,9 +219,19 @@ impl Space {
         }
     }
 
-    /// Unfolds the section that holds a thread.
-    pub(super) fn uncover(&mut self, thread: &Entity<Chat>, cx: &App) {
-        self.unfold(Section::of(&thread.read(cx).summary()), true);
+    /// The threads that need the user, from top to bottom.
+    pub(super) fn waiting(&self, cx: &App) -> Vec<usize> {
+        let [(_, rows), ..] = self.sections(cx);
+        let rows = rows.into_iter().flat_map(|row| match row {
+            Row::Thread(i) => vec![i],
+            Row::Group(items) => items,
+        });
+        let waits = |i: &usize| {
+            self.threads[*i]
+                .read(cx)
+                .with_summary(|c| c.needs_attention)
+        };
+        rows.filter(waits).collect()
     }
 
     fn grouped(&self, chat: &Chat) -> bool {
@@ -241,7 +266,7 @@ impl Space {
         let mut moved = false;
         for (i, thread) in self.threads.iter().enumerate() {
             if i != self.selected && !self.grouped(thread.read(cx)) {
-                moved |= thread.update(cx, |chat, _| chat.settle_if_idle(now));
+                moved |= thread.update(cx, |chat, cx| chat.settle_if_idle(now, cx));
             }
         }
         moved
@@ -281,12 +306,30 @@ impl Shell {
         })
         .detach();
         cx.subscribe_in(&chat, window, |shell, chat, _: &Changed, window, cx| {
-            if !chat.read(cx).summary().open() {
+            let chat_state = chat.read(cx).summary();
+            if !chat_state.open() {
                 shell.remove_closed_member(chat, window, cx);
             }
-            shell.mark_read(cx);
+            let space = &mut shell.spaces[shell.active];
+            if space.threads[space.selected] == *chat {
+                let last = Some(chat.read(cx).id().to_owned());
+                // A new thread was selected before there was anything to return to.
+                if chat_state.open() && !chat_state.vacant && space.project.last_thread != last {
+                    space.project.last_thread = last;
+                    shell.save();
+                }
+                if chat_state.archived {
+                    // Its composer is gone, and the focus with it.
+                    shell.focus_page(window, cx);
+                }
+            }
+            shell.mark_read(window, cx);
             shell.watch_selected(cx);
             cx.notify();
+        })
+        .detach();
+        cx.subscribe(&chat, |shell, chat, closing: &Closing, cx| {
+            shell.offer_thread(&chat, closing.archived, cx);
         })
         .detach();
         cx.subscribe_in(&chat, window, |shell, chat, _: &Settled, window, cx| {
@@ -297,13 +340,23 @@ impl Shell {
             shell.choose_folder(window, cx);
         })
         .detach();
+        cx.subscribe_in(&chat, window, |shell, _, _: &StartProject, window, cx| {
+            shell.welcome_step(super::welcome::Step::New, window, cx);
+        })
+        .detach();
+        cx.subscribe_in(&chat, window, |shell, _, _: &OpenAccounts, window, cx| {
+            shell.open_settings(window, cx);
+            shell.select_panel(super::Panel::Subscriptions, window, cx);
+        })
+        .detach();
         // A streaming reply notifies the chat all the time. The sidebar only
         // draws again for what it shows.
         let mut shown = chat.read(cx).summary().into_owned();
-        cx.observe(&chat, move |_, chat, cx| {
+        cx.observe_in(&chat, window, move |shell, chat, window, cx| {
             let summary = chat.read(cx).summary();
             if shown != summary {
-                shown = summary.into_owned();
+                shell.tell(&chat, &shown, &summary, window, cx);
+                shown = summary;
                 cx.notify();
             }
         })
@@ -405,12 +458,18 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Ok(listing) = result else {
-            self.error = Some("Couldn’t load threads");
-            cx.notify();
-            return;
-        };
         let root = &self.spaces[i].project.root;
+        let listing = match result {
+            Ok(listing) => listing,
+            Err(error) => {
+                self.unread.unlisted.insert(root.clone(), error);
+                cx.notify();
+                return;
+            }
+        };
+        if self.unread.unlisted.remove(root).is_some() {
+            cx.notify();
+        }
         if self.unread.threads(root, &listing) && i == self.active {
             cx.notify();
         }
@@ -553,7 +612,7 @@ impl Shell {
     }
 
     pub(super) fn settle_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.spaces[self.active].page == Page::Chat {
+        if self.spaces[self.active].page == Page::Chat && !self.just_took(cx) {
             self.focused_chat(window, cx)
                 .update(cx, |chat, cx| chat.toggle_settled(cx));
         }
@@ -573,11 +632,11 @@ impl Shell {
     }
 
     pub(super) fn settle_every_idle(&mut self, cx: &mut Context<Self>) {
-        for (i, space) in self.spaces.iter().enumerate() {
-            if space.settle_idle(cx) && i == self.active {
-                cx.notify();
-            }
+        for space in &self.spaces {
+            let _ = space.settle_idle(cx);
         }
+        // The rows say how long ago each thread was used.
+        cx.notify();
     }
 
     /// An empty new thread has no row of its own, so the button stands for it.
@@ -587,10 +646,11 @@ impl Shell {
         space.page == Page::Chat && chat.summary().vacant && !space.grouped(chat)
     }
 
-    /// Marks the replies on screen as seen.
-    pub(super) fn mark_read(&self, cx: &mut Context<Self>) {
+    /// Marks the replies on screen as seen, if anybody is looking.
+    pub(super) fn mark_read(&self, window: &Window, cx: &mut Context<Self>) {
         let space = &self.spaces[self.active];
-        if self.panel.is_none() && space.page == Page::Chat {
+        let looking = window.is_window_active() && self.welcome.is_none();
+        if looking && self.panel.is_none() && space.page == Page::Chat {
             for i in space.panes(cx) {
                 space.threads[i].update(cx, |chat, cx| chat.mark_read(cx));
             }
@@ -601,6 +661,7 @@ impl Shell {
         let space = &self.spaces[index];
         let mut list = div().flex().flex_col().gap(ROW_GAP).pb(px(10.));
         let mut first = true;
+        let twins = Rc::new(space.twins(cx));
         for (section, mut rows) in space.sections(cx) {
             if rows.is_empty() {
                 continue;
@@ -618,11 +679,8 @@ impl Shell {
             if rows.is_empty() {
                 continue;
             }
-            let rows = rows
-                .into_iter()
-                .map(|row| (space.row_height(&row, cx), row))
-                .collect();
-            list = list.child(self.thread_rows(index, rows, cx));
+            let rows = rows.into_iter().map(|row| (row.height(), row)).collect();
+            list = list.child(self.thread_rows(index, rows, twins.clone(), cx));
         }
         list
     }
@@ -632,6 +690,7 @@ impl Shell {
         &self,
         index: usize,
         rows: Vec<(Pixels, Row)>,
+        twins: Rc<Twins>,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let shell = cx.entity();
@@ -655,13 +714,18 @@ impl Shell {
                         continue;
                     }
                     let mut row = shell.update(cx, |shell, cx| match row {
-                        Row::Thread(i) => shell.thread_row(index, i, false, cx).into_any_element(),
-                        Row::Group(items) => shell.group_row(index, &items, cx).into_any_element(),
+                        Row::Thread(i) => {
+                            let row = shell.thread_row(index, i, false, &twins, cx);
+                            row.into_any_element()
+                        }
+                        Row::Group(items) => shell
+                            .group_row(index, &items, &twins, cx)
+                            .into_any_element(),
                     });
                     let room = size(bounds.size.width, height).map(AvailableSpace::Definite);
                     if cfg!(test) {
                         let drawn = row.layout_as_root(room, window, cx).height;
-                        assert_eq!(drawn, height, "`Space::row_height` must match the row");
+                        assert_eq!(drawn, height, "`Row::height` must match the row");
                     }
                     row.prepaint_as_root(origin, room, window, cx);
                     drawn.push(row);

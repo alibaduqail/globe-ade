@@ -108,7 +108,9 @@ fn ten(window: &Engine, data: &Path) -> Vec<ThreadHandle> {
     let threads: Vec<_> = (0..10)
         .map(|i| {
             let thread = window.adopt(Record::new(project(data)), Model::default());
-            thread.desk(Action::Submit(format!("Prompt {i}"))).unwrap();
+            thread
+                .desk(Action::Submit(format!("Prompt {i}").into()))
+                .unwrap();
             thread
         })
         .collect();
@@ -427,7 +429,11 @@ fn one_adapter_that_panics_ends_its_own_agent_only() {
     let threads = ten(&window, &data);
     let failed = &threads[3];
     until("the broken agent to stop", || {
-        failed.read(|t| !t.busy() && t.error().is_some())
+        failed.read(|t| {
+            let turns = t.record().session.turns();
+            let reason = turns.last().and_then(|turn| turn.reason.as_deref());
+            !t.busy() && reason.is_some_and(|why| why.contains("lost track"))
+        })
     });
     fixture.release();
     for (i, thread) in threads.iter().enumerate() {
@@ -555,7 +561,11 @@ fn a_replaced_host_waits_for_no_answer_and_keeps_what_was_queued() {
     thread.drain_saves();
     thread.read(|t| {
         assert!(!t.busy());
-        let queued: Vec<_> = t.queue().prompts().map(|(_, text)| text).collect();
+        let queued: Vec<_> = t
+            .queue()
+            .prompts()
+            .map(|(_, prompt)| &*prompt.text)
+            .collect();
         assert_eq!((queued, t.queue().paused()), (vec!["Then this"], true));
     });
     next.leave(Left::End { now: true });

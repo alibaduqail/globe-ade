@@ -122,6 +122,11 @@ export function PairScreen({ link, onLinkUsed }: { link: string | null; onLinkUs
                 tone="quiet"
                 onPress={() => {
                   start();
+                  if (client.cancelPairing()) {
+                    setProblem(
+                      'Your computer may already list this phone. If it does, remove it there.',
+                    );
+                  }
                   setStep({ name: 'form' });
                 }}
               />

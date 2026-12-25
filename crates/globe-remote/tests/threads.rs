@@ -90,6 +90,32 @@ fn the_list_follows_the_threads() {
     entry(&mut phone, &|m| m["thread"]["unread"] == false);
 }
 
+/// The desk shows each step of an agent. A phone on a slow link is only told what
+/// it can show.
+#[test]
+fn a_phone_is_not_told_the_same_about_a_thread_twice() {
+    let computer = Computer::new(&replay(ALLOW, &[]));
+    let (mut phone, _) = computer.pair();
+    let watch = phone.send("watch_threads", Value::Null);
+    phone.reply(&watch);
+    let space = phone.next()["spaces"][0]["id"].clone();
+    let fields = json!({"space": space, "text": "Create hello.txt", "settings": settings()});
+    let started = phone.result("start_thread", fields);
+    let thread = started["thread"].as_str().unwrap().to_owned();
+    let mut told = Vec::new();
+    while told.last().is_none_or(|t: &Value| t["state"] != "done") {
+        let entry = phone.find(|m| m["type"] == "put_thread")["thread"].clone();
+        if entry["state"] == "waiting" && entry != *told.last().unwrap_or(&Value::Null) {
+            let mut watched = phone.watch_thread(&thread, None);
+            let request = watched.request(&mut phone);
+            let allow = answer(&thread, &request, json!({"kind": "allow"}));
+            phone.result("answer", allow);
+        }
+        told.push(entry);
+    }
+    assert!(told.windows(2).all(|pair| pair[0] != pair[1]), "{told:#?}");
+}
+
 #[test]
 fn a_permission_shows_its_exact_input_and_only_the_first_answer_counts() {
     let computer = Computer::new(&replay(ALLOW, &[]));
@@ -122,6 +148,65 @@ fn a_permission_shows_its_exact_input_and_only_the_first_answer_counts() {
     assert_eq!(tool["state"], "done");
     assert_eq!(tool["input"], command);
     assert!(computer.received().contains(r#""behavior":"allow""#));
+}
+
+#[test]
+fn an_open_request_comes_ahead_of_the_transcript() {
+    let computer = Computer::new(&replay(ALLOW, &[]));
+    let (mut phone, thread, mut watched) = watching(&computer);
+    assert_eq!(watched.kinds, ["snapshot", "status"]);
+    phone.result("send_prompt", prompt(&thread, "Create a file"));
+    let request = watched.request(&mut phone);
+    let id = phone.send("watch_thread", json!({"thread": thread}));
+    phone.reply(&id);
+    let early = phone.find(|m| m["watch"] == id.as_str());
+    assert_eq!(early["type"], "early_status", "{early}");
+    assert_eq!(early["status"]["requests"][0], request);
+    let whole = phone.find(|m| m["watch"] == id.as_str());
+    assert_eq!(whole["type"], "snapshot", "{whole}");
+    // An app that doesn't know the early one ignores it, and gets it here.
+    let status = phone.find(|m| m["watch"] == id.as_str());
+    assert_eq!(status["type"], "status", "{status}");
+    assert_eq!(status["status"], early["status"]);
+}
+
+#[test]
+fn what_became_of_a_change_comes_before_a_transcript() {
+    let computer = Computer::new(&replay(TEXT, &[]));
+    let (mut phone, thread, _) = watching(&computer);
+    let lost = phone.send("mark_read", json!({"thread": thread}));
+    phone.reply(&lost);
+    let asked = "33333333-3333-4333-8333-333333333333";
+    let watch = "44444444-4444-4444-8444-444444444444";
+    phone.send_together(&[
+        (asked, "outcome", json!({"of": lost})),
+        (watch, "watch_thread", json!({"thread": thread})),
+    ]);
+    let first = phone.next();
+    assert_eq!(first["id"], asked, "{first}");
+    assert_eq!(first["result"]["result"]["kind"], "done", "{first}");
+}
+
+#[test]
+fn a_new_list_leaves_out_archived_threads() {
+    let computer = Computer::new(&replay(TEXT, &[]));
+    let mut ids = Vec::new();
+    for archived in [false, true] {
+        let mut record = Record::new(computer.project());
+        record
+            .session
+            .import_exchange("Question".into(), "Answer".into());
+        record.archived = archived;
+        let thread = computer.engine.adopt(record, Default::default());
+        ids.push(thread.id().to_owned());
+    }
+    let (mut phone, _) = computer.pair();
+    let watch = phone.send("watch_threads", Value::Null);
+    phone.reply(&watch);
+    let list = phone.next();
+    let threads = list["threads"].as_array().unwrap();
+    assert_eq!(threads.len(), 1, "{list}");
+    assert_eq!(threads[0]["id"], ids[0].as_str());
 }
 
 /// A CLI that asks to run the tests and offers to stop asking about them.
@@ -264,15 +349,18 @@ fn one_prompt_id_reaches_the_agent_once_even_after_a_restart() {
     assert_eq!(computer.received(), sent);
 }
 
-/// The text recording, with `extra` more pieces of reply before its third one.
-fn long_reply(extra: usize) -> String {
+/// The text recording, with `extra` more pieces of reply before its third one,
+/// each of them this many bytes longer.
+fn long_reply(extra: usize, longer: usize) -> String {
     let third = TEXT
         .lines()
         .find(|line| line.contains(" second ("))
         .unwrap();
     // The agent numbers its messages, and a number it has used before is skipped.
-    let pieces: String = (0..=extra)
-        .map(|i| third.replace("000000000009", &format!("1{i:011}")) + "\n")
+    let padded = third.replace(" second (", &format!(" second ({}", "x".repeat(longer)));
+    let pieces: String = (0..extra)
+        .map(|i| padded.replace("000000000009", &format!("1{i:011}")) + "\n")
+        .chain([third.replace("000000000009", &format!("1{extra:011}")) + "\n"])
         .collect();
     TEXT.replacen(&format!("{third}\n"), &pieces, 1)
 }
@@ -309,8 +397,114 @@ fn a_phone_that_comes_back_catches_up() {
 }
 
 #[test]
+fn a_phone_that_was_away_for_a_long_stream_catches_up() {
+    let computer = Computer::new(&replay(&long_reply(2500, 0), &[(" second (", "go")]));
+    let (mut phone, keys) = computer.pair();
+    let thread = computer.thread();
+    let mut watched = phone.watch_thread(thread.id(), None);
+    phone.result(
+        "send_prompt",
+        prompt(thread.id(), "What is a git worktree?"),
+    );
+    watched.until(&mut phone, |w| w.text().contains("lets you"));
+    drop(phone);
+    computer.release("go");
+    finish(&thread);
+    let mut phone = computer.sign_in(&keys);
+    let back = resumed(&mut phone, thread.id(), &watched);
+    assert_eq!(back.kinds[0], "changes");
+    assert_eq!(back.turns, phone.watch_thread(thread.id(), None).turns);
+}
+
+/// The phone's copy after it watches again from where it was.
+fn resumed(phone: &mut Phone, thread: &str, before: &Watched) -> Watched {
+    let fields = json!({"thread": thread, "after": before.cursor});
+    let id = phone.send("watch_thread", fields);
+    phone.reply(&id);
+    let mut watched = Watched {
+        id,
+        kinds: Vec::new(),
+        status: Value::Null,
+        ..before.clone()
+    };
+    watched.until(phone, |w| !w.status.is_null());
+    watched
+}
+
+/// A Claude that makes one call, waits for `go`, makes the rest and finishes.
+/// Each call has an input and an output of this many bytes.
+fn calls(sizes: &[usize]) -> String {
+    let say = |line: Value| format!("printf '%s\\n' '{line}'\n");
+    let init =
+        json!({"type": "system", "subtype": "init", "session_id": "s", "model": "m", "cwd": "/"});
+    let mut script = String::from("#!/bin/sh\nset -eu\nIFS= read -r line\n") + &say(init);
+    for (index, size) in sizes.iter().enumerate() {
+        if index == 1 {
+            script += "while [ ! -f go ]; do sleep 0.01; done\n";
+        }
+        let (id, text) = (format!("call-{index}"), "x".repeat(*size));
+        let call = json!({"type": "tool_use", "id": id, "name": "Bash"});
+        script += &say(
+            json!({"type": "stream_event", "api_message_id": "message-1", "event":
+            {"type": "content_block_start", "index": index, "content_block": call}}),
+        );
+        let whole = json!({"type": "tool_use", "id": id, "name": "Bash",
+            "input": {"command": text}});
+        script += &say(json!({"type": "assistant",
+            "message": {"id": "message-1", "content": [whole]}}));
+        let result = json!({"type": "tool_result", "tool_use_id": id, "content": text,
+            "is_error": false});
+        script += &say(json!({"type": "user", "message": {"content": [result]}}));
+    }
+    script + &say(json!({"type": "result", "subtype": "success", "is_error": false}))
+}
+
+/// What a phone gets that left after the first of these calls and came back
+/// after the last, and what a new watch gets.
+fn away_during(sizes: &[usize]) -> (Watched, Watched) {
+    let computer = Computer::new(&calls(sizes));
+    let (mut phone, keys) = computer.pair();
+    let thread = computer.thread();
+    let mut watched = phone.watch_thread(thread.id(), None);
+    phone.result("send_prompt", prompt(thread.id(), "Run them"));
+    watched.until(&mut phone, |w| w.items().any(|i| i["state"] == "done"));
+    drop(phone);
+    computer.release("go");
+    finish(&thread);
+    let mut phone = computer.sign_in(&keys);
+    let back = resumed(&mut phone, thread.id(), &watched);
+    (back, phone.watch_thread(thread.id(), None))
+}
+
+#[test]
+fn one_long_output_does_not_make_a_phone_start_over() {
+    let (back, fresh) = away_during(&[10, 2 << 20]);
+    assert_eq!(back.kinds[0], "changes");
+    assert_eq!(back.turns, fresh.turns);
+}
+
+#[test]
+fn a_phone_that_missed_more_than_a_page_gets_the_page() {
+    let (back, fresh) = away_during(&[3000; 60]);
+    assert_eq!(back.kinds[0], "snapshot");
+    assert_eq!(back.turns, fresh.turns);
+    // The turn is over a page on its own, so its older calls are shortened.
+    let calls: Vec<_> = back.items().collect();
+    assert_eq!(calls.len(), 60);
+    let text = |call: &Value, field: &str| call[field].as_str().unwrap().len();
+    assert_eq!(text(calls[59], "input"), 3000);
+    assert_eq!(text(calls[59], "output"), 3000);
+    assert_eq!(calls[59]["shortened"], false);
+    assert!(text(calls[0], "input") <= 256);
+    assert!(text(calls[0], "output") <= 256);
+    assert_eq!(calls[0]["shortened"], true);
+    let size = Value::from(back.turns.clone()).to_string().len();
+    assert!(size < 100 * 1024, "{size}");
+}
+
+#[test]
 fn a_phone_that_comes_back_too_late_gets_the_thread_again() {
-    let computer = Computer::new(&replay(&long_reply(2500), &[(" second (", "go")]));
+    let computer = Computer::new(&replay(&long_reply(2500, 500), &[(" second (", "go")]));
     let (mut phone, keys) = computer.pair();
     let thread = computer.thread();
     let mut watched = phone.watch_thread(thread.id(), None);
@@ -324,7 +518,7 @@ fn a_phone_that_comes_back_too_late_gets_the_thread_again() {
     finish(&thread);
     let mut phone = computer.sign_in(&keys);
     let back = phone.watch_thread(thread.id(), Some(&watched.cursor));
-    // 2500 events passed meanwhile, more than the host keeps.
+    // More text passed meanwhile than the host keeps.
     assert_eq!(back.kinds[0], "snapshot");
     assert!(back.text().starts_with("A git worktree is a feature"));
     assert!(back.finished(1), "{:?}", back.turns);
@@ -462,8 +656,8 @@ fn a_long_thread_comes_in_pages() {
 fn a_page_ends_at_its_size_but_always_has_a_turn() {
     let computer = Computer::new(&replay(TEXT, &[]));
     let mut record = Record::new(computer.project());
-    // Two of the small ones fit in a page of 512 KiB. The last is over it alone.
-    for (i, kib) in [200, 200, 200, 200, 600].into_iter().enumerate() {
+    // Two of the small ones fit in a page of 64 KiB. The last is over it alone.
+    for (i, kib) in [25, 25, 25, 25, 75].into_iter().enumerate() {
         let question = format!("Question {}", i + 1);
         record
             .session

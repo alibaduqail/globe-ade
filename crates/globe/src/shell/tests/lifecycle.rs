@@ -147,7 +147,10 @@ impl Saved {
     /// Closes the project and opens it again from disk.
     fn reopen(&self, shell: &Entity<Shell>, w: &mut VisualTestContext) {
         w.update(|window, cx| {
-            shell.update(cx, |s, cx| s.remove(window, cx));
+            shell.update(cx, |s, cx| {
+                let space = s.spaces[s.active].id();
+                s.remove(space, window, cx);
+            });
         });
         w.run_until_parked();
         // Nobody can open it again before the engine has let go of it.

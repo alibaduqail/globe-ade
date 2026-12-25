@@ -1,7 +1,14 @@
-//! What Globe couldn’t read, and where it is, told in the sidebar. It also says
-//! when the window or its engine ended without quitting.
+//! What Globe couldn’t read or save, told in the sidebar until the user puts it
+//! away. It also says when the window or its engine ended without quitting.
 use super::Shell;
-use crate::{history::Listing, press::Press, shell::settings::button, spaces::Damage};
+use crate::{
+    glyph,
+    history::Listing,
+    open,
+    press::Fixed,
+    spaces::Damage,
+    ui::{self, Button, button},
+};
 use gpui::{prelude::*, *};
 use std::{
     collections::HashMap,
@@ -13,6 +20,12 @@ pub(super) struct Unread {
     spaces: Option<Damage>,
     /// By project folder: how many thread files were left out, and where they are.
     threads: HashMap<PathBuf, (usize, PathBuf)>,
+    /// By project folder: why its threads couldn’t be listed at all.
+    pub unlisted: HashMap<PathBuf, String>,
+    /// Why the last save of the spaces failed.
+    pub unsaved: Option<String>,
+    /// The user put away the note about the spaces. The damage is still there.
+    spaces_seen: bool,
 }
 
 impl Unread {
@@ -42,14 +55,6 @@ impl Unread {
     }
 }
 
-/// A path as people write it, with `~` for their home folder.
-fn shown(path: &Path) -> String {
-    match dirs::home_dir().and_then(|home| path.strip_prefix(home).ok().map(Path::to_owned)) {
-        Some(rest) => format!("~/{}", rest.display()),
-        None => path.display().to_string(),
-    }
-}
-
 fn spaces_message(damage: &Damage) -> String {
     let what = match damage.left_out {
         None => "your saved spaces".to_owned(),
@@ -61,7 +66,7 @@ fn spaces_message(damage: &Damage) -> String {
         return format!(
             "Couldn’t read {what} or copy the file, so changes to spaces won’t be saved. \
              Check {}, then restart Globe.",
-            shown(&damage.file)
+            ui::path(&damage.file)
         );
     };
     let again = match damage.left_out {
@@ -72,7 +77,7 @@ fn spaces_message(damage: &Damage) -> String {
     };
     format!(
         "Couldn’t read {what}.{again} The earlier file is kept at {}",
-        shown(copy)
+        ui::path(copy)
     )
 }
 
@@ -83,17 +88,18 @@ fn threads_message(count: usize, folder: &Path) -> String {
     };
     format!(
         "Couldn’t read {threads}. {files} still in {}",
-        shown(folder)
+        ui::path(folder)
     )
 }
 
-/// A warning. The button shows the file or folder it is about, if there is one.
-fn note(name: &'static str, message: String, path: Option<PathBuf>) -> Div {
-    let show = if cfg!(target_os = "linux") {
-        "Show folder"
-    } else {
-        "Show in Finder"
-    };
+/// A warning, with what the user can do about it. `close` puts it away.
+pub(super) fn note(
+    name: &'static str,
+    message: impl Into<SharedString>,
+    close: Option<Button>,
+    actions: impl IntoIterator<Item = Button>,
+) -> Div {
+    let actions: Vec<_> = actions.into_iter().collect();
     div()
         .debug_selector(move || name.into())
         .flex_shrink_0()
@@ -104,55 +110,130 @@ fn note(name: &'static str, message: String, path: Option<PathBuf>) -> Div {
         .mb(px(9.))
         .p(px(10.))
         .rounded(px(9.))
-        .bg(rgba(0x00000052))
+        .bg(ui::SIDE_SELECTED)
         .text_size(px(12.))
-        .text_color(rgb(0xffd2c2))
-        .child(div().w_full().child(message))
-        .children(path.map(|path| {
-            button(name, show)
-                .debug_selector(move || format!("show-{name}"))
-                .role(Role::Button)
-                .aria_label(show)
-                .acts_on(path)
-                .on_click(|path, _, cx| cx.reveal_path(path))
+        .text_color(ui::STRONG)
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_start()
+                .gap(px(4.))
+                .child(div().flex_1().min_w_0().child(message.into()))
+                .children(close),
+        )
+        .when(!actions.is_empty(), |note| {
+            note.child(div().flex().flex_wrap().gap(px(6.)).children(actions))
+        })
+}
+
+/// Shows the file or folder that a note is about.
+fn show(name: &'static str, path: PathBuf) -> Button {
+    button(format!("show-{name}"), open::SHOW)
+        .small()
+        .acts_on(path)
+        .on_click(|path, _, cx| {
+            let _ = open::start(open::Task::Show(path.clone()), cx);
+        })
+}
+
+pub(super) fn close(
+    name: &'static str,
+    cx: &Context<Shell>,
+    act: impl Fn(&mut Shell, &mut Context<Shell>) + 'static,
+) -> Button {
+    button(format!("close-{name}"), "Close")
+        .icon(glyph::CLOSE)
+        .name("Close this message")
+        .quiet()
+        .small()
+        .size(px(20.))
+        .acts_on(Fixed)
+        .on_click(cx.listener(move |shell, _, _, cx| {
+            act(shell, cx);
+            cx.notify();
         }))
 }
 
 impl Shell {
-    /// What the sidebar of a space has to say about files it couldn’t read, and
-    /// about a crash.
-    pub(super) fn unread_notes(&self, index: usize) -> Option<Stateful<Div>> {
-        let spaces = self.unread.spaces.as_ref().map(|damage| {
-            let path = damage.copy.as_ref().unwrap_or(&damage.file);
-            note("unread-spaces", spaces_message(damage), Some(path.clone()))
+    /// What went wrong and isn’t about one space.
+    pub(super) fn error_notes(&self, cx: &Context<Self>) -> Vec<Div> {
+        let error = self.error.map(|message| {
+            let close = close("error", cx, |shell, _| shell.error = None);
+            note("error", message, Some(close), [])
         });
-        let threads = self
+        let unsaved = self.unread.unsaved.as_ref().map(|why| {
+            let close = close("unsaved", cx, |shell, _| shell.unread.unsaved = None);
+            let again = button("save-again", "Try again")
+                .small()
+                .acts_on(Fixed)
+                .on_click(cx.listener(|shell, _, _, _| shell.save()));
+            let message = format!(
+                "Couldn’t save your spaces and settings: {why}. Globe tries again with the next \
+                 change."
+            );
+            let folder = self.preferences.as_deref().and_then(Path::parent);
+            let show = folder.map(|folder| show("unsaved", folder.to_owned()));
+            note(
+                "unsaved",
+                message,
+                Some(close),
+                [again].into_iter().chain(show),
+            )
+        });
+        error.into_iter().chain(unsaved).collect()
+    }
+
+    /// What the sidebar of a space has to say about errors, about files it
+    /// couldn’t read, and about a crash.
+    pub(super) fn unread_notes(&self, index: usize, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let space = &self.spaces[index];
+        let root = &space.project.root;
+        let mut notes = self.error_notes(cx);
+        notes.extend(self.crash_note(cx));
+        if let Some(damage) = self
             .unread
-            .threads
-            .get(&self.spaces[index].project.root)
-            .map(|(count, folder)| {
-                let message = threads_message(*count, folder);
-                note("unread-threads", message, Some(folder.clone()))
+            .spaces
+            .as_ref()
+            .filter(|_| !self.unread.spaces_seen)
+        {
+            let path = damage.copy.as_ref().unwrap_or(&damage.file).clone();
+            // Without a copy nothing is saved, which has to stay in sight.
+            let close = damage.copy.is_some().then(|| {
+                close("unread-spaces", cx, |shell, _| {
+                    shell.unread.spaces_seen = true
+                })
             });
-        let crash = self.crashed.as_ref().map(|crash| {
-            let message = match (crash.window, crash.host) {
-                (true, true) => {
-                    "Globe didn’t quit properly last time, so it opened without your last \
-                     thread. Replies that were running are cut off."
-                }
-                (true, false) => {
-                    "Globe’s window didn’t close properly last time, so it opened without your \
-                     last thread. No reply was cut off."
-                }
-                (false, _) => {
-                    "Globe’s engine stopped unexpectedly and was started again. Replies that \
-                     were running are cut off."
-                }
-            };
-            note("crashed", message.into(), crash.log.clone())
-        });
+            let show = show("unread-spaces", path);
+            notes.push(note("unread-spaces", spaces_message(damage), close, [show]));
+        }
+        if let Some((count, folder)) = self.unread.threads.get(root) {
+            let project = root.clone();
+            let close = close("unread-threads", cx, move |shell, _| {
+                shell.unread.threads.remove(&project);
+            });
+            let show = show("unread-threads", folder.clone());
+            let message = threads_message(*count, folder);
+            notes.push(note("unread-threads", message, Some(close), [show]));
+        }
+        if let Some(why) = self.unread.unlisted.get(root) {
+            let project = root.clone();
+            let close = close("unlisted-threads", cx, move |shell, _| {
+                shell.unread.unlisted.remove(&project);
+            });
+            let again = button("load-again", "Try again")
+                .small()
+                .acts_on(space.id())
+                .on_click(cx.listener(|shell, space, window, cx| {
+                    if let Some(index) = shell.find(*space) {
+                        shell.load_threads(index, window, cx);
+                    }
+                }));
+            let message = format!("Couldn’t load the threads of this space. {why}");
+            notes.push(note("unlisted-threads", message, Some(close), [again]));
+        }
         // In a short window the notes scroll, so that threads stay in sight.
-        (crash.is_some() || spaces.is_some() || threads.is_some()).then(|| {
+        (!notes.is_empty()).then(|| {
             div()
                 .id("unread")
                 .flex()
@@ -160,10 +241,55 @@ impl Shell {
                 .flex_shrink_0()
                 .max_h(relative(0.45))
                 .overflow_y_scroll()
-                .children(crash)
-                .children(spaces)
-                .children(threads)
+                .children(notes)
         })
+    }
+
+    fn crash_note(&self, cx: &Context<Self>) -> Option<Div> {
+        let crash = self.crashed.as_ref()?;
+        let last = crash.thread.as_ref().and_then(|last| {
+            let threads = self.spaces.iter().flat_map(|space| &space.threads);
+            let mut threads = threads.map(|thread| (thread.entity_id(), thread.read(cx)));
+            threads.find(|(_, chat)| chat.id() == last)
+        });
+        let last_thread = match &last {
+            Some((_, chat)) => format!(
+                ", so it didn’t open your last thread, “{}”",
+                chat.summary().title
+            ),
+            None => String::new(),
+        };
+        let message = match (crash.window, crash.host) {
+            (true, true) => format!(
+                "Globe didn’t quit properly last time{last_thread}. Replies that were running are \
+                 cut off."
+            ),
+            (true, false) => format!(
+                "Globe’s window didn’t close properly last time{last_thread}. No reply was cut off."
+            ),
+            (false, _) => "Globe’s engine stopped unexpectedly and was started again. Replies \
+                           that were running are cut off."
+                .to_owned(),
+        };
+        let open = last.map(|(thread, _)| {
+            button("open-crashed", "Open last thread")
+                .small()
+                .acts_on(thread)
+                .on_click(cx.listener(|shell, thread, window, cx| {
+                    shell.crashed = None;
+                    let holds = |space: &super::Space| {
+                        space.threads.iter().any(|t| t.entity_id() == *thread)
+                    };
+                    if let Some(index) = shell.spaces.iter().position(holds) {
+                        shell.switch(index, window, cx);
+                        shell.select_thread(*thread, window, cx);
+                    }
+                }))
+        });
+        let log = crash.log.clone().map(|log| show("crashed", log));
+        let close = close("crashed", cx, |shell, _| shell.crashed = None);
+        let actions = open.into_iter().chain(log);
+        Some(note("crashed", message, Some(close), actions))
     }
 }
 

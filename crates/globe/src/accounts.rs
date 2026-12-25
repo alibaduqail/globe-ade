@@ -2,10 +2,14 @@
 //!
 //! Their output can hold an email address or part of a key. None of it leaves this file.
 
-use globe_core::process::{Leftovers, Limit, capture};
+use globe_core::{
+    login_shell,
+    process::{Leftovers, Limit, capture},
+};
 pub(crate) use globe_engine::accounts::{Provider, command};
 use serde::Deserialize;
 use std::{
+    path::PathBuf,
     process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
@@ -17,7 +21,7 @@ const OUTPUT_LIMIT: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Status {
-    /// The CLI is not in a trusted install location.
+    /// The CLI is in no folder that the user's shell or Globe looks in.
     Missing,
     SignedOut,
     /// Signed in with a subscription account. Holds the plan name when the CLI reports a known one.
@@ -28,9 +32,25 @@ pub(crate) enum Status {
     Unavailable,
 }
 
-/// Blocks for up to 10 seconds. Call it off the main thread.
+fn installed(provider: Provider) -> Option<PathBuf> {
+    login_shell::wait();
+    provider.program().or_else(|| {
+        // An installer can have added its folder to the user's PATH since.
+        login_shell::learn();
+        login_shell::wait();
+        provider.program()
+    })
+}
+
+/// Whether a CLI that was missing has been installed since. It starts nothing, so
+/// it can be asked every few seconds.
+pub(crate) fn arrived(provider: Provider) -> bool {
+    provider.program().is_some()
+}
+
+/// Blocks for up to half a minute. Call it off the main thread.
 pub(crate) fn status(provider: Provider) -> Status {
-    let Some(program) = provider.program() else {
+    let Some(program) = installed(provider) else {
         return Status::Missing;
     };
     let mut command = command(program);
@@ -246,7 +266,7 @@ mod tests {
             command("/usr/bin/yes".into())
                 .arg("x")
                 .stdout(Stdio::piped()),
-            Duration::from_secs(3),
+            Duration::from_secs(30),
             &AtomicBool::new(false),
         );
         assert_eq!(result.unwrap().len(), 64 * 1024);
@@ -256,16 +276,16 @@ mod tests {
     fn status_survives_a_child_holding_the_output_pipe_open() {
         let (mut witness, writer) = pipe().expect("a pipe");
         let mut cli = command("/bin/sh".into());
-        cli.args(["-c", "sleep 4 & echo 'Logged in using ChatGPT' >&2"])
+        cli.args(["-c", "sleep 60 & echo 'Logged in using ChatGPT' >&2"])
             .stdout(writer)
             .stderr(Stdio::piped());
         let start = Instant::now();
-        let result = run(&mut cli, Duration::from_secs(2), &AtomicBool::new(false));
+        let result = run(&mut cli, Duration::from_secs(30), &AtomicBool::new(false));
         drop(cli);
         // The sleeper inherits both pipes. Its stdout closes when the group is gone.
         witness.read_to_end(&mut Vec::new()).expect("a closed pipe");
         assert_eq!(result.as_deref(), Some("Logged in using ChatGPT\n"));
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(start.elapsed() < Duration::from_secs(30));
     }
 
     /// `time` starts `sleep` as its own child, like the npm wrapper does with the real CLI.

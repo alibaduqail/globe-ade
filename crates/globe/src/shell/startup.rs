@@ -2,6 +2,7 @@ use super::host;
 use crate::{
     archive::{Archive, Worker},
     history::Listing,
+    placement::Placement,
     spaces::{Damage, Opened, Project, Settings},
     theme::Theme,
 };
@@ -36,15 +37,23 @@ pub(super) struct Crash {
     /// Where panics are written down. Not every crash can write one, such as a
     /// loss of power.
     pub log: Option<PathBuf>,
+    /// The thread that was on screen as the window went.
+    pub thread: Option<String>,
 }
 
 impl Crash {
-    pub fn new(window: bool, host: bool, preferences: Option<&Path>) -> Self {
+    pub fn new(
+        window: bool,
+        host: bool,
+        thread: Option<String>,
+        preferences: Option<&Path>,
+    ) -> Self {
         let log = preferences.map(|p| p.with_file_name(crash::FILE));
         Self {
             window,
             host,
             log: log.filter(|log| log.exists()),
+            thread,
         }
     }
 }
@@ -52,6 +61,11 @@ impl Crash {
 pub(super) type Threads = Receiver<Result<Listing, String>>;
 
 impl Startup {
+    /// Where the window was.
+    pub fn placement(&self) -> Option<&Placement> {
+        self.settings.window.as_ref()
+    }
+
     /// Everything in this process.
     pub fn begin(preferences: Option<PathBuf>) -> Self {
         Self::read(preferences, None, None)
@@ -81,15 +95,15 @@ impl Startup {
             .map(Settings::open)
             .unwrap_or_default();
         if settings.projects.is_empty() {
-            let root = std::env::current_dir()
-                .ok()
-                .filter(|p| p.parent().is_some() && Some(p) != dirs::home_dir().as_ref())
-                .or_else(|| {
-                    let scratch = scratch_folder(preferences.as_ref()?);
-                    std::fs::create_dir_all(&scratch).ok()?;
-                    Some(scratch)
-                })
-                .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
+            let root = match &preferences {
+                Some(file) => projects_folder(file).join("Untitled"),
+                None => std::env::current_dir().unwrap_or_default(),
+            };
+            // On the first run the welcome asks for a project first. Then only
+            // skipping it makes this folder.
+            if !first_run {
+                let _ = std::fs::create_dir_all(&root);
+            }
             settings.projects.push(Project {
                 root: root.canonicalize().unwrap_or(root),
                 theme: Theme::for_space(0),
@@ -109,7 +123,11 @@ impl Startup {
         // A host says by itself how the one before it ended.
         let both = worker.as_ref().is_some_and(|worker| worker.crashed);
         let window = both || claim.as_ref().is_some_and(|claim| claim.unclean);
-        let crashed = window.then(|| Crash::new(window, both, preferences.as_deref()));
+        let crashed = window.then(|| {
+            let shown = settings.projects.get(settings.active);
+            let last = shown.and_then(|project| project.last_thread.clone());
+            Crash::new(window, both, last, preferences.as_deref())
+        });
         let threads = worker
             .as_ref()
             .map(|worker| load(&worker.archive, &settings))
@@ -133,10 +151,25 @@ impl Startup {
     }
 }
 
-/// Where the first chat works when the user has not chosen a project.
-pub(super) fn scratch_folder(preferences: &std::path::Path) -> PathBuf {
-    let folder = preferences.with_file_name("Workspace");
-    folder.canonicalize().unwrap_or(folder)
+/// Where Globe makes the folders of projects it is asked to start. The user's
+/// work belongs in plain sight, not beside Globe's own files.
+pub(super) fn projects_folder(preferences: &Path) -> PathBuf {
+    let home = dirs::home_dir()
+        // A test keeps to its own folder.
+        .filter(|home| !cfg!(test) || preferences.starts_with(home))
+        .or_else(|| Some(preferences.parent()?.to_owned()))
+        .unwrap_or_default();
+    home.canonicalize().unwrap_or(home).join("GlobeProjects")
+}
+
+/// The folders for someone who has not chosen a project. Earlier versions
+/// kept theirs beside the settings.
+pub(super) fn scratch_folders(preferences: &Path) -> [PathBuf; 2] {
+    let before = preferences.with_file_name("Workspace");
+    [
+        projects_folder(preferences).join("Untitled"),
+        before.canonicalize().unwrap_or(before),
+    ]
 }
 
 /// The archive reads one project at a time, so the space on screen goes first.

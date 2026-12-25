@@ -7,6 +7,7 @@ use crate::{
     phone::{Ask, Phone, Setup},
     socket::{same_user, socket_path},
 };
+use globe_core::login_shell;
 use globe_engine::{
     archive::Worker,
     engine::{Engine, Left},
@@ -57,6 +58,9 @@ pub struct Options {
 
 /// `globe host <data>`: a host of this build over that data folder.
 pub fn main(data: PathBuf) -> ExitCode {
+    // The agents start here, so the host has to find what the user's terminal
+    // finds.
+    login_shell::learn();
     run(Options {
         data,
         build: crate::build_id(),

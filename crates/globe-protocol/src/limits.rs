@@ -29,8 +29,13 @@ pub const TOOL_TEXT_BYTES: usize = 4 * 1024;
 /// Binds the host: the turns in a snapshot, and in one `load_earlier`.
 pub const SNAPSHOT_TURNS: usize = 20;
 /// Binds the host: a snapshot or a `load_earlier` also ends once its turns reach
-/// this much JSON. It always has at least the newest turn, however large.
-pub const SNAPSHOT_BYTES: usize = 512 * 1024;
+/// this much JSON. It always has at least the newest turn, however large. An app
+/// drops a connection that brings no whole message for [`SILENCE_LIMIT`], so a
+/// page has to fit through a weak link in less.
+pub const SNAPSHOT_BYTES: usize = 64 * 1024;
+/// Binds the host: what an older tool call keeps of its input, and of its output,
+/// in a turn that is larger than a page.
+pub const OLDER_TOOL_TEXT_BYTES: usize = 256;
 
 /// Binds the host: the wrong tries, over all connections, that end a code.
 pub const PAIRING_ATTEMPTS: u32 = 5;

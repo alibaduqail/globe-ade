@@ -1,15 +1,24 @@
 //! Git operations for a single thread. Run these on a background thread.
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 mod changes;
 mod command;
+mod files;
 pub mod github;
+mod project;
 mod worktree;
 
-pub use changes::{changes, commit, diff, discard, push, stage, unstage};
+pub use changes::{changes, commit, diff, discard, push, recheck, stage, unstage};
+pub use command::Stop;
+pub use files::{Tracked, Untracked, tracked, untracked};
+pub use project::{Standing, bring_home, init, installed, standing};
 use worktree::validate;
-pub use worktree::{checkout_root, create, discover, linked_target, merge};
+pub use worktree::{checkout_root, create, discover, has_commit, linked_target, merge, recreate};
 
 // An origin URL can include credentials. Callers only need equality.
 #[derive(PartialEq, Eq, Hash)]
@@ -46,6 +55,8 @@ pub struct Repository {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Worktree {
+    /// The branch the folder was on when Globe last looked. The agent may
+    /// rename it or switch to another one.
     pub branch: String,
     pub base: Option<String>,
     pub start: String,
@@ -76,28 +87,74 @@ impl Workspace {
     }
 
     /// Checking a worktree runs Git, so do that on a background thread.
-    pub fn check(&self) -> Result<Checked, String> {
-        match self {
-            Self::Project(path) => Ok(path.clone()),
-            Self::Worktree(target) => validate(target),
-        }
-        .map(Checked)
+    pub fn check(&self) -> Result<Checked, Unusable> {
+        Ok(match self {
+            Self::Project(path) => Checked {
+                folder: path.clone(),
+                branch: None,
+            },
+            Self::Worktree(target) => {
+                let place = validate(target)?;
+                Checked {
+                    folder: place.cwd,
+                    branch: place.branch,
+                }
+            }
+        })
     }
 }
 
 /// A folder that passed [`Workspace::check`] just now. Everything that starts a
-/// process takes one, and starting uses it up: the branch can change while the
-/// process runs, so a restart checks again. Keep it without `Clone`.
+/// process takes one, and starting uses it up: the folder can be moved or
+/// replaced while the process runs, so a restart checks again. Keep it without
+/// `Clone`.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Checked(PathBuf);
+pub struct Checked {
+    folder: PathBuf,
+    branch: Option<String>,
+}
 
 impl Checked {
     pub fn into_path(self) -> PathBuf {
-        self.0
+        self.folder
+    }
+
+    /// The branch a worktree is on. Nothing in the middle of a rebase.
+    pub fn branch(&self) -> Option<&str> {
+        self.branch.as_deref()
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Why a thread's folder can't be used, in words for the user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unusable {
+    /// Nothing is there any more. [`recreate`] brings it back.
+    Gone(String),
+    Other(String),
+}
+
+impl fmt::Display for Unusable {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let (Self::Gone(why) | Self::Other(why)) = self;
+        f.write_str(why)
+    }
+}
+
+impl std::error::Error for Unusable {}
+
+impl From<String> for Unusable {
+    fn from(why: String) -> Self {
+        Self::Other(why)
+    }
+}
+
+impl From<Unusable> for String {
+    fn from(why: Unusable) -> Self {
+        why.to_string()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Area {
     Working,
     Staged,
@@ -107,15 +164,72 @@ pub enum Area {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
     pub path: PathBuf,
+    /// Where a renamed file was before.
+    pub from: Option<PathBuf>,
     pub area: Area,
+    /// Git's letter for it, `?` for a new file or `U` for one in conflict.
     pub kind: char,
+    /// Nothing for a binary file, or one that is too large to count.
+    pub lines: Option<Lines>,
+    seen: Seen,
+}
+
+impl Change {
+    /// Every path that Git has to be told about.
+    fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.from.iter().chain([&self.path]).map(PathBuf::as_path)
+    }
+}
+
+/// How many lines a change adds and removes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Lines {
+    pub added: usize,
+    pub removed: usize,
+}
+
+/// Which content a [`Change`] stands for, so that nobody stages, commits or
+/// discards something newer than what was on screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Seen {
+    /// The file on disk, as far as its size, times and identity tell.
+    File {
+        size: u64,
+        inode: u64,
+        mode: u32,
+        written: (i64, i64),
+        changed: (i64, i64),
+    },
+    Missing,
+    /// The commit a submodule is at.
+    Module(String),
+    /// The mode and content in the index.
+    Index(String, String),
+    /// The two commits that differ.
+    Commits(Arc<(String, String)>),
+}
+
+/// A change as it is now, with its text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Preview {
+    pub change: Change,
+    /// A unified diff, or why there is none to show.
+    pub patch: Result<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Changes {
     pub head: String,
+    /// Nothing while the worktree is on no branch, as in a rebase.
+    pub branch: Option<String>,
+    /// The base branch has all of the thread's commits.
     pub merged: bool,
+    /// Files in conflict come first, then the other unstaged ones, the staged
+    /// ones and the committed ones. Each part is sorted by path.
     pub files: Vec<Change>,
+    /// The thread's own commits, without what it took in from its base.
     pub commits: usize,
     pub has_origin: bool,
+    /// Staged and committed files that still hold conflict markers.
+    pub markers: Vec<(Area, PathBuf)>,
 }

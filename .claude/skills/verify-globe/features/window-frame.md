@@ -9,6 +9,7 @@ The window has a tinted, translucent sidebar beside a rounded dark content card.
 - With the sidebar hidden, move the pointer to the left edge below the title bar. The sidebar slides over the card and leaves shortly after the pointer does. An open list, menu or drag keeps it out. With Reduce Motion it appears at once. Try it in a full-screen window too.
 - With the sidebar hidden, the card fills the window below the 44-point title bar. **Settings** still opens with its navigation visible.
 - The striped icon and **globe** stay centered as a group. Their size and spacing stay fixed while you resize the sidebar. Below 264 points only the icon fits beside the three buttons. Both follow the active space's theme. The Dock icon keeps its own palette.
+- With the sidebar hidden, a small button counts the threads that need you and goes to the next one.
 - Double-click the title bar to zoom the window. Double-click again to restore its size.
 
 ## How to get to it (user POV)
@@ -26,4 +27,5 @@ Start the app. It is the first thing shown.
 ## Gotchas
 
 - The sidebar's translucency shows whatever is behind the window, so two screenshots will not match pixel for pixel.
-- The window cannot be made narrower than 720 points.
+- The window cannot be made smaller than 640 by 480 points.
+- Globe saves the size, the place, the screen, and whether the window was maximized or in full screen, and opens it inside a screen that is there. `cargo test -p globe --lib placement` covers the choice.

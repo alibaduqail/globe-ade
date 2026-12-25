@@ -1,7 +1,9 @@
 //! Where the transcript is after the user sends something while reading further up.
-use super::{Chat, Record, Worker, click, composer::program, open, wait};
-use globe_core::session::{Command, Event, Outcome};
-use gpui::{Entity, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px};
+use super::{Chat, Record, Worker, begun, click, composer::program, open, wait, wait_for};
+use globe_core::session::{BlockContent, Command, Event, Outcome};
+use gpui::{
+    Entity, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px,
+};
 use std::fs;
 
 /// A finished turn that is longer than the window.
@@ -71,7 +73,7 @@ fn only_what_the_user_sends_now_moves_the_transcript(cx: &mut TestAppContext) {
     long_history(&chat, w);
     w.simulate_input("first");
     w.simulate_keystrokes("enter");
-    wait(&chat, w, |c| c.thread.can_queue());
+    wait(&chat, w, begun);
 
     // A queued follow-up shows above the composer, so the reader stays put, also when it is sent.
     scroll_up(w);
@@ -87,7 +89,7 @@ fn only_what_the_user_sends_now_moves_the_transcript(cx: &mut TestAppContext) {
     fs::remove_file(&release).unwrap();
     w.simulate_input("third");
     w.simulate_keystrokes("enter");
-    wait(&chat, w, |c| c.thread.can_queue());
+    wait(&chat, w, begun);
     w.simulate_input("fourth");
     w.simulate_keystrokes("enter");
     // The queue waits while the model picker is open, and stays paused after it.
@@ -99,5 +101,37 @@ fn only_what_the_user_sends_now_moves_the_transcript(cx: &mut TestAppContext) {
     click(w, "queue-resume");
     assert!(at_end(w), "resume");
     wait(&chat, w, |c| c.turns().len() == 5 && !c.thread.busy());
+    chat.update(w, |c, _| c.shutdown());
+}
+
+#[gpui::test]
+fn a_path_in_a_reply_opens_in_files(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("shelf.rs"), "one\ntwo\n").unwrap();
+    let worker = Worker::start(tmp.path().join("support"));
+    let (chat, w) = open(cx, Record::new(tmp.path().into()), &worker);
+    let block = serde_json::from_value(1.into()).unwrap();
+    let events = vec![
+        Event::Sent(Command::Prompt("Where?".into())),
+        Event::BlockCompleted {
+            block,
+            content: BlockContent::Text("`shelf.rs:2` has it".into()),
+            aborted: false,
+        },
+        Event::TurnFinished {
+            outcome: Outcome::Completed,
+        },
+    ];
+    w.update(|window, cx| chat.update(cx, |chat, cx| chat.feed(events, window, cx)));
+    w.run_until_parked();
+    let path = w.debug_bounds("live-answer").unwrap();
+    let at = path.bottom_left() + point(px(20.), px(-12.));
+    w.simulate_click(at, Modifiers::default());
+    wait_for(w, "the file", |w| {
+        w.run_until_parked();
+        w.debug_bounds("explorer-preview").is_some()
+    });
     chat.update(w, |c, _| c.shutdown());
 }

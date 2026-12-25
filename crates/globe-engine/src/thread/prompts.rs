@@ -1,30 +1,48 @@
 //! Sending a prompt to an agent, starting one if need be, and stopping it.
 
 use super::{
-    Agent, Effect, Refusal, Thread,
+    Agent, Effect, Message, Refusal, Thread,
     checkout::{Preparation, Purpose},
     submission::{Confirmed, Submission},
 };
 use crate::{accounts::Provider, history::Delivered, models::Catalog};
-use globe_core::{git::Checked, runtime, session::Command};
+use globe_core::{
+    git::Checked,
+    login_shell,
+    runtime::{self, ACCOUNTS, Order},
+    session::Command,
+};
+
+/// A prompt that needs a new agent waits for what the old one left running.
+pub(super) const LEFT_RUNNING: &str = "Something still runs in the background with the model, \
+    effort or permissions you had before. Stop it, or pick those again, to send this.";
+
+fn not_installed(provider: Provider) -> String {
+    let name = provider.name();
+    format!("{name} isn’t installed. You can set it up under {ACCOUNTS}.")
+}
 
 impl Thread {
     /// What pressing Send means. During a reply the text joins the queue.
     /// Otherwise it goes to the model, effort and permissions selected now.
-    pub fn submit(&mut self, catalog: &Catalog, text: &str) -> Result<(), Refusal> {
-        self.submit_as(catalog, text, None)
+    pub fn submit(
+        &mut self,
+        catalog: &Catalog,
+        message: impl Into<Message>,
+    ) -> Result<(), Refusal> {
+        self.submit_as(catalog, message.into(), None)
     }
 
     /// [`Thread::submit`] with the change id of the remote client that asked.
     pub(crate) fn submit_as(
         &mut self,
         catalog: &Catalog,
-        text: &str,
+        message: Message,
         id: Option<(String, Delivered)>,
     ) -> Result<(), Refusal> {
         if self.can_queue() && !self.archived() && !self.held() {
             let id = id.map(|(id, _)| (id, Delivered::Queued));
-            return self.enqueue_as(catalog, text, id);
+            return self.enqueue_as(catalog, message, id);
         }
         if self.archived() {
             return Err(Refusal::Archived);
@@ -35,10 +53,10 @@ impl Thread {
         if self.held() {
             return Err(Refusal::Held);
         }
-        if text.trim().is_empty() {
+        if message.is_blank() {
             return Err(Refusal::Empty);
         }
-        self.error = None;
+        self.clear_error();
         let model = self.model(catalog);
         if let Err(error) = model.validate() {
             self.error = Some(error.clone());
@@ -52,7 +70,7 @@ impl Thread {
             self.record.model = Some(model);
         }
         self.effects.push(Effect::Taken { queued: false });
-        let mut submission = Submission::new(self, catalog, text.to_owned());
+        let mut submission = Submission::new(self, catalog, message);
         submission.id = id;
         self.send_prompt(catalog, submission)
     }
@@ -90,7 +108,7 @@ impl Thread {
         submission: Submission,
     ) -> Result<(), Refusal> {
         let Some(Confirmed {
-            text,
+            message,
             model,
             settings,
         }) = submission.confirm(self, catalog)
@@ -111,6 +129,10 @@ impl Thread {
             .as_ref()
             .is_some_and(|agent| agent.model != model || agent.settings != settings)
         {
+            // A new agent takes the place of this one, and all it runs ends with it.
+            if self.left_running() {
+                return Err(self.fail_folder(LEFT_RUNNING.into()));
+            }
             self.agent = None;
         }
         if self.agent.is_none() {
@@ -155,7 +177,11 @@ impl Thread {
                 updates,
             });
         }
-        self.send(Command::Prompt(text))?;
+        self.send(Order {
+            command: Command::Prompt(message.text),
+            pictures: message.pictures,
+            folder: self.pictures_folder().unwrap_or_default(),
+        })?;
         if let Some(flight) = &mut self.flight {
             flight.handed = true;
         }
@@ -164,24 +190,36 @@ impl Thread {
 
     /// Whether there is a CLI to start for this provider.
     pub(crate) fn can_launch(&self, provider: Provider) -> bool {
-        self.executable.is_some() || provider.program().is_some()
+        self.executable.is_some() || provider.program().is_some() || login_shell::asking()
+    }
+
+    /// Takes back that a CLI isn't installed, once it is. Returns whether it did.
+    pub(crate) fn look_for_provider(&mut self) -> bool {
+        let arrived = |provider: &Provider| {
+            self.error.as_ref() == Some(&not_installed(*provider)) && self.can_launch(*provider)
+        };
+        let arrived = [Provider::Claude, Provider::Codex].iter().any(arrived);
+        if arrived {
+            self.error = None;
+            self.changed();
+        }
+        arrived
     }
 
     fn missing_provider(&mut self) -> Refusal {
-        let error = format!(
-            "{} is missing. Open Settings → AI subscriptions to install it.",
-            self.choice().provider.name()
-        );
+        let error = not_installed(self.choice().provider);
         self.error = Some(error.clone());
         self.changed();
         Refusal::Failed(error)
     }
 
-    pub(super) fn send(&mut self, command: Command) -> Result<(), Refusal> {
+    pub(super) fn send(&mut self, order: impl Into<Order>) -> Result<(), Refusal> {
         let Some(runtime) = self.agent.as_ref().and_then(|a| a.runtime.as_ref()) else {
             return Err(Refusal::Idle);
         };
-        let sent = match runtime.send(command.clone()) {
+        let order = order.into();
+        let command = order.command.clone();
+        let sent = match runtime.send(order) {
             Ok(()) => {
                 if command == Command::Interrupt {
                     self.stopping = true;
@@ -200,13 +238,15 @@ impl Thread {
         sent
     }
 
-    /// Stops the running reply and holds the queue. A prompt that still waits for
-    /// its folder is dropped, and its text stays where it was.
+    /// Stops the running reply and holds the queue. With no reply, stops what
+    /// runs in the background. A prompt that still waits for its folder is
+    /// dropped, and its text stays where it was. So does a checkout that isn't
+    /// finished.
     pub fn stop(&mut self) -> Result<(), Refusal> {
         self.record.queue.paused = true;
         let mut cancelled = false;
         if let Some(pending) = &mut self.preparing {
-            if let Some(submission) = pending.cancel_prompt() {
+            if let Some(submission) = pending.cancel() {
                 self.refuse(submission, Refusal::Failed("Not sent.".into()));
             }
             self.pause_queue();
@@ -214,7 +254,7 @@ impl Thread {
             cancelled = true;
         }
         // A tool can open during a turn, so the agent may need stopping too.
-        if self.agent_active() && !self.stopping {
+        if (self.replying() || self.left_running()) && !self.stopping {
             self.send(Command::Interrupt)
         } else if cancelled {
             Ok(())

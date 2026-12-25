@@ -1,6 +1,6 @@
 //! A prompt on its way to the agent. The worktree check runs in between, and the
 //! user can pick another model while it does.
-use super::Thread;
+use super::{Message, Thread};
 use crate::{
     history::Delivered,
     models::{Catalog, Model},
@@ -21,7 +21,8 @@ pub(super) struct Submission {
     pub id: Option<(String, Delivered)>,
     /// The level the user picked, if any. `effort` is the one that runs.
     chosen: Option<String>,
-    text: String,
+    #[serde(flatten)]
+    message: Message,
     model: Model,
     effort: Option<String>,
     permissions: Permissions,
@@ -29,17 +30,17 @@ pub(super) struct Submission {
 
 /// A prompt that still goes to the model, effort and permissions shown when it was submitted.
 pub(super) struct Confirmed {
-    pub text: String,
+    pub message: Message,
     pub model: Model,
     pub settings: Settings,
 }
 
 impl Submission {
-    pub fn new(thread: &Thread, catalog: &Catalog, text: String) -> Self {
+    pub fn new(thread: &Thread, catalog: &Catalog, message: Message) -> Self {
         Self {
             leaving: false,
             id: None,
-            text,
+            message,
             model: thread.model(catalog),
             chosen: thread.record.effort.clone(),
             effort: thread.level(catalog),
@@ -47,22 +48,18 @@ impl Submission {
         }
     }
 
-    pub fn entry(&self) -> (Option<&str>, &str) {
-        (self.id.as_ref().map(|(id, _)| id.as_str()), &self.text)
+    pub fn entry(&self) -> (Option<&str>, &Message) {
+        (self.id.as_ref().map(|(id, _)| id.as_str()), &self.message)
     }
 
-    /// The first line, for the queue.
+    /// The first line with words in it, for the queue.
     pub fn preview(&self) -> &str {
-        self.text.lines().next().unwrap_or_default()
+        let mut lines = self.message.text.lines().map(str::trim);
+        lines.find(|line| !line.is_empty()).unwrap_or_default()
     }
 
-    pub fn is(&self, text: &str) -> bool {
-        self.text == text
-    }
-
-    /// Gives the text back to the composer, where the user can see what it goes to.
-    pub fn into_draft(self) -> String {
-        self.text
+    pub fn is(&self, message: &Message) -> bool {
+        self.message == *message
     }
 
     // The choice alone can match, so a prompt sent before the model lists loaded still goes out.
@@ -74,7 +71,7 @@ impl Submission {
 
     pub(super) fn confirm(self, thread: &Thread, catalog: &Catalog) -> Option<Confirmed> {
         self.matches(thread, catalog).then_some(Confirmed {
-            text: self.text,
+            message: self.message,
             settings: Settings {
                 model: self.model.id.clone(),
                 effort: self.effort,

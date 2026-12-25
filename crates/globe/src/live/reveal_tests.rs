@@ -40,6 +40,7 @@ impl<'a> Stage<'a> {
             gpui_component::Root::new(view, window, cx)
         });
         cx.simulate_resize(size(px(820.), px(620.)));
+        cx.update(|window, _| window.activate_window());
         cx.run_until_parked();
         Self {
             live: live.unwrap(),
@@ -59,6 +60,7 @@ impl<'a> Stage<'a> {
                 sources: &Default::default(),
                 next: None,
                 folder: Path::new("/project"),
+                pictures: None,
                 arrived: ago.map(|ago| now - Duration::from_millis(ago)),
             };
             live.sync(update, cx);
@@ -117,6 +119,11 @@ impl<'a> Stage<'a> {
             },
             aborted: false,
         }]);
+    }
+
+    /// The words beside the globe.
+    fn status(&self) -> String {
+        self.live.read_with(self.cx, |live, cx| live.status(cx))
     }
 
     /// Draws one frame.
@@ -240,6 +247,7 @@ fn the_globe_leaves_when_the_agent_waits_or_stops(cx: &mut TestAppContext) {
             input: serde_json::json!({}),
             description: None,
             grants: Vec::new(),
+            why: Default::default(),
         },
     }]);
     stage.play(200);
@@ -416,7 +424,10 @@ fn reduced_motion_shows_text_at_once_and_holds_the_globe_still(cx: &mut TestAppC
             .read_with(stage.cx, |live, _| live.reveal.camera())
     };
     let before = camera(&stage);
-    assert_eq!(stage.draws(2000), 0);
+    // Words say that the agent works, and they change once a second.
+    assert_eq!(stage.status(), "Working");
+    assert_eq!(stage.draws(3000), 3);
+    assert_eq!(stage.status(), "Working · 3 s");
     assert_eq!(camera(&stage), before);
     stage.write(2, "All of it is here. ");
     assert_eq!(stage.unfinished(), 0);
@@ -491,6 +502,21 @@ fn the_globe_turns_to_the_newest_file_and_then_spins_slowly(cx: &mut TestAppCont
     // A spin asks for a frame every 30 ms, which a display rounds up to 30 frames per second.
     let draws = stage.draws(1600);
     assert!((40..=54).contains(&draws), "{draws} frames in 1.6 seconds");
+}
+
+#[gpui::test]
+fn the_globe_hardly_draws_while_the_user_is_in_another_app(cx: &mut TestAppContext) {
+    let mut stage = Stage::open(cx);
+    stage.ask();
+    stage.play(1600);
+    stage.cx.deactivate_window();
+    // The one that waited, and then one a second for the words.
+    let draws = stage.draws(3000);
+    assert!((3..=4).contains(&draws), "{draws} frames in 3 seconds");
+    assert_eq!(stage.status(), "Working · 4 s");
+    stage.cx.update(|window, _| window.activate_window());
+    stage.play(100);
+    assert!(stage.draws(1600) >= 40);
 }
 
 #[gpui::test]

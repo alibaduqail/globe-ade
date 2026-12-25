@@ -19,7 +19,7 @@ type Push<T extends HostMessage['type']> = Extract<HostMessage, { type: T }>;
 export type ListPush = Push<
   'list' | 'put_space' | 'remove_space' | 'put_thread' | 'remove_thread'
 >;
-export type ThreadPush = Push<'snapshot' | 'changes' | 'status'>;
+export type ThreadPush = Push<'early_status' | 'snapshot' | 'changes' | 'status'>;
 
 export type ThreadList = { spaces: Space[]; threads: Thread[] };
 
@@ -81,7 +81,9 @@ function applyChange(turns: Turn[], change: Change): Turn[] {
  * and the thread has to be watched again from a new snapshot.
  */
 export function applyPush(held: ThreadCopy, push: ThreadPush): ThreadCopy | 'rewatch' {
-  if (push.type === 'status') return { ...held, status: push.status };
+  if (push.type === 'status' || push.type === 'early_status') {
+    return { ...held, status: push.status };
+  }
   if (push.type === 'snapshot') {
     return { ...held, turns: push.turns, earlier: push.earlier, cursor: push.cursor };
   }

@@ -5,7 +5,7 @@
 use super::{Engine, Inner, Listed, Space, ThreadHandle, lock};
 use crate::{
     models::{Catalog, Model},
-    thread::{Change, State, Thread},
+    thread::{Change, Message, State, Thread},
 };
 use async_channel::{Receiver, Sender};
 use globe_core::{
@@ -62,7 +62,7 @@ pub struct Status {
     /// A paused queue waits for the person at the computer.
     pub paused: bool,
     /// Each waiting prompt, with the change id of a remote client's.
-    pub queue: Vec<(Option<String>, String)>,
+    pub queue: Vec<(Option<String>, Message)>,
     /// The one request that can be answered now.
     pub request: Option<Request>,
     /// Whether a decline takes its reason to the agent. Otherwise the reason is
@@ -92,7 +92,7 @@ impl Status {
             queue: thread
                 .queue()
                 .prompts()
-                .map(|(id, text)| (id.map(str::to_owned), text.to_owned()))
+                .map(|(id, message)| (id.map(str::to_owned), message.clone()))
                 .collect(),
             request: waiting
                 .then(|| record.session.requests().first().cloned())

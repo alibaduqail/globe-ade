@@ -1,4 +1,4 @@
-use super::{Chat, Record, Worker, click, open, wait};
+use super::{Chat, Record, Worker, begun, click, open, wait};
 use crate::{
     accounts::Provider,
     chat::Changed,
@@ -94,7 +94,7 @@ fn one_button_sends_stops_or_queues(cx: &mut TestAppContext) {
     w.simulate_input("first");
     let place = w.debug_bounds("send").unwrap();
     click(w, "send");
-    wait(&chat, w, |c| c.thread.can_queue() || !c.thread.busy());
+    wait(&chat, w, begun);
     assert_eq!(buttons(w), [false, true, false]);
     assert_eq!(w.debug_bounds("stop").unwrap(), place);
     w.simulate_input("second");
@@ -144,7 +144,7 @@ fn queued_turns_wait_for_success_and_keep_the_new_draft(cx: &mut TestAppContext)
         chat.update(w, |c, _| c.thread.use_program(program(tmp.path())));
         w.simulate_input("first");
         click(w, "send");
-        wait(&chat, w, |c| c.thread.can_queue() || !c.thread.busy());
+        wait(&chat, w, begun);
         w.simulate_input("second");
         click(w, "queue");
         assert!(w.debug_bounds("queue-bar").is_some());
@@ -165,10 +165,10 @@ fn queued_turns_wait_for_success_and_keep_the_new_draft(cx: &mut TestAppContext)
         });
         if pause {
             assert_eq!(lines.lines().count(), 1);
-            click(w, "queue-edit");
-            chat.read_with(w, |c, cx| {
-                assert!(c.draft_field().unwrap().read(cx).value().contains("second"))
-            });
+            send_queued_as_selected_now(w);
+            wait(&chat, w, |c| !c.thread.busy());
+            let lines = fs::read_to_string(tmp.path().join("prompts")).unwrap();
+            assert!(lines.lines().nth(1).unwrap().contains("second"));
         } else {
             assert_eq!(lines.lines().count(), 3);
             assert!(lines.lines().nth(1).unwrap().contains("second"));
@@ -194,7 +194,7 @@ fn failed_turn_leaves_followup_for_review(cx: &mut TestAppContext) {
     chat.update(w, |c, _| c.thread.use_program(script));
     w.simulate_input("first");
     click(w, "send");
-    wait(&chat, w, |c| c.thread.can_queue() || !c.thread.busy());
+    wait(&chat, w, begun);
     w.simulate_input("follow-up");
     click(w, "queue");
     fs::write(tmp.path().join("release"), "").unwrap();
@@ -207,7 +207,7 @@ fn failed_turn_leaves_followup_for_review(cx: &mut TestAppContext) {
             .count(),
         1
     );
-    click(w, "queue-remove");
+    click(w, "queue-remove-0");
     assert!(w.debug_bounds("queue-bar").is_none());
 }
 
@@ -233,7 +233,7 @@ fn check_submission(cx: &mut TestAppContext, queued: bool) {
     chat.update(w, |c, _| c.thread.use_program(program(tmp.path())));
     w.simulate_input("first");
     click(w, "send");
-    wait(&chat, w, |c| c.thread.can_queue() || !c.thread.busy());
+    wait(&chat, w, begun);
     let cwd = chat.read_with(w, |c, _| c.working_directory());
     if !queued {
         fs::write(cwd.join("release"), "").unwrap();
@@ -272,14 +272,16 @@ fn check_submission(cx: &mut TestAppContext, queued: bool) {
     drop(change);
     let prompts = || fs::read_to_string(cwd.join("prompts")).unwrap();
     assert_eq!(prompts().lines().count(), 1);
-    if queued {
-        click(w, "queue-edit");
-    }
     chat.read_with(w, |c, cx| {
         assert_eq!(c.model(cx).id.as_deref(), Some("opus"));
-        assert_eq!(c.draft_value(cx).trim(), "private follow-up");
+        let back = if queued { "" } else { "private follow-up" };
+        assert_eq!(c.draft_value(cx).as_ref(), back);
     });
-    click(w, "send");
+    if queued {
+        send_queued_as_selected_now(w);
+    } else {
+        click(w, "send");
+    }
     wait(&chat, w, |c| !c.thread.busy());
     assert_eq!(prompts().lines().count(), 2);
     assert!(
@@ -292,6 +294,14 @@ fn check_submission(cx: &mut TestAppContext, queued: bool) {
     chat.update(w, |c, _| c.shutdown());
 }
 
+/// A queued message waits when the selection moved on. Saving it again takes the new one.
+fn send_queued_as_selected_now(w: &mut VisualTestContext) {
+    assert!(w.debug_bounds("queue-resume").is_none());
+    click(w, "queue-edit-0");
+    w.simulate_keystrokes("enter");
+    click(w, "queue-resume");
+}
+
 fn queue_behind_a_running_turn<'a>(
     cx: &'a mut TestAppContext,
     temp: &Path,
@@ -302,7 +312,7 @@ fn queue_behind_a_running_turn<'a>(
     chat.update(w, |c, _| c.thread.use_program(program(temp)));
     w.simulate_input("first");
     click(w, "send");
-    wait(&chat, w, |c| c.thread.can_queue() || !c.thread.busy());
+    wait(&chat, w, begun);
     w.simulate_input("deploy once");
     click(w, "queue");
     (chat, w)
@@ -582,7 +592,7 @@ fn a_level_reported_late_does_not_hold_back_a_queued_prompt(cx: &mut TestAppCont
     chat.update(w, |c, _| c.thread.use_program(program(tmp.path())));
     w.simulate_input("first");
     click(w, "send");
-    wait(&chat, w, |c| c.thread.can_queue() || !c.thread.busy());
+    wait(&chat, w, begun);
     w.simulate_input("second");
     click(w, "queue");
     set(w, Some("high"));
@@ -682,6 +692,11 @@ fn launches(dir: &Path) -> Vec<(String, bool)> {
 fn choose(w: &mut VisualTestContext, row: &'static str) {
     click(w, "choose-permissions");
     click(w, row);
+    w.run_until_parked();
+    // Asked once in each thread.
+    if w.debug_bounds("bypass-yes").is_some() {
+        click(w, "bypass-yes");
+    }
     assert!(w.debug_bounds("permissions-menu").is_none());
 }
 
@@ -755,7 +770,7 @@ fn a_new_mode_leaves_the_running_reply_alone_and_pauses_the_queue(cx: &mut TestA
     choose(w, "permissions-bypass");
     w.simulate_input("first");
     click(w, "send");
-    wait(&chat, w, |c| c.thread.can_queue() || !c.thread.busy());
+    wait(&chat, w, begun);
     w.simulate_input("second");
     click(w, "queue");
     assert!(w.debug_bounds("permissions-next").is_none());
@@ -785,8 +800,7 @@ fn a_new_mode_leaves_the_running_reply_alone_and_pauses_the_queue(cx: &mut TestA
     assert!(w.debug_bounds("queue-resume").is_none());
     chat.read_with(w, |c, _| assert!(c.thread.agent().is_none()));
 
-    click(w, "queue-edit");
-    click(w, "send");
+    send_queued_as_selected_now(w);
     wait(&chat, w, |c| !c.thread.busy());
     let expected = [("bypassPermissions", false), ("manual", true)];
     assert_eq!(
@@ -816,8 +830,7 @@ fn codex_receives_the_permissions_of_the_thread(cx: &mut TestAppContext) {
         .replace("on-request", "never");
     globe_testing::script(&program, &script);
     chat.update(w, |c, _| c.thread.use_program(program));
-    click(w, "choose-permissions");
-    click(w, "permissions-bypass");
+    choose(w, "permissions-bypass");
     w.simulate_input("go");
     click(w, "send");
     wait(&chat, w, |c| !c.thread.busy());
@@ -884,6 +897,60 @@ fn the_permissions_menu_closes_without_a_choice_and_works_from_the_keyboard(
         assert_eq!(c.draft_value(cx).as_ref(), "typed");
         assert!(!c.untouched());
     });
+}
+
+#[gpui::test]
+fn bypass_asks_once_in_each_thread_before_it_turns_on(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let tmp = tempfile::tempdir().unwrap();
+    let worker = Worker::start(tmp.path().join("support"));
+    let (chat, w) = open(cx, Record::new(tmp.path().into()), &worker);
+    let marked = |w: &mut VisualTestContext| chat.read_with(w, |c, _| c.summary().bypass);
+
+    // Neither closing the question nor its first answer turns it on.
+    for no in ["escape", "enter", "down down enter"] {
+        click(w, "choose-permissions");
+        click(w, "permissions-bypass");
+        w.run_until_parked();
+        assert!(w.debug_bounds("bypass-warning").is_some());
+        assert_eq!(permissions(&chat, w), Permissions::Manual);
+        w.simulate_keystrokes(no);
+        w.run_until_parked();
+        // Enter alone answers nothing.
+        w.simulate_keystrokes("escape");
+        assert!(w.debug_bounds("permissions-menu").is_none(), "{no}");
+        assert_eq!(permissions(&chat, w), Permissions::Manual, "{no}");
+    }
+    // The second click of a double click lands on nothing that says yes.
+    click(w, "choose-permissions");
+    let row = w.debug_bounds("permissions-bypass").unwrap().center();
+    w.simulate_click(row, Modifiers::default());
+    w.run_until_parked();
+    w.simulate_click(row, Modifiers::default());
+    w.run_until_parked();
+    assert_eq!(permissions(&chat, w), Permissions::Manual);
+    w.simulate_keystrokes("escape");
+    assert!(!marked(w));
+
+    click(w, "choose-permissions");
+    w.simulate_keystrokes("down down down enter");
+    w.run_until_parked();
+    w.simulate_keystrokes("down enter");
+    w.run_until_parked();
+    assert_eq!(permissions(&chat, w), Permissions::Bypass);
+    assert!(marked(w));
+    // The keyboard is back in the draft, and the same thread doesn't ask again.
+    w.simulate_input("typed");
+    assert_eq!(
+        chat.read_with(w, |c, cx| c.draft_value(cx).to_string()),
+        "typed"
+    );
+    choose(w, "permissions-manual");
+    click(w, "choose-permissions");
+    click(w, "permissions-bypass");
+    w.run_until_parked();
+    assert_eq!(permissions(&chat, w), Permissions::Bypass);
 }
 
 #[gpui::test]

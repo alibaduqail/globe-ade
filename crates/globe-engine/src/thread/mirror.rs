@@ -10,7 +10,7 @@ use crate::{
 };
 use globe_core::{
     runtime::Settings,
-    session::{Command, Event, Grant, Request},
+    session::{Command, Event, Grant, Passing},
 };
 use serde::{Deserialize, Serialize};
 
@@ -25,8 +25,10 @@ pub(crate) struct Live {
     preparing: Option<Step>,
     repository: bool,
     held: bool,
-    unread: bool,
     error: Option<String>,
+    gone: Option<String>,
+    no_commit: bool,
+    notice: Option<String>,
     save_error: bool,
     lost: bool,
     default_model: Model,
@@ -60,8 +62,10 @@ impl Thread {
             preparing,
             repository,
             held,
-            unread,
             error,
+            gone,
+            no_commit,
+            notice,
             save_error,
             dirty: _,
             unsaved: _,
@@ -87,8 +91,10 @@ impl Thread {
             preparing: preparing.as_ref().map(Preparation::step),
             repository: *repository,
             held: *held,
-            unread: *unread,
             error: error.clone(),
+            gone: gone.clone(),
+            no_commit: *no_commit,
+            notice: notice.clone(),
             save_error: *save_error,
             lost: *lost,
             default_model: default_model.clone(),
@@ -111,11 +117,13 @@ impl Thread {
         self.pending = live.pending;
         self.stopping = live.stopping;
         self.opening = live.opening;
-        self.preparing = live.preparing.map(Preparation::of);
+        self.preparing = live.preparing.map(Preparation::Elsewhere);
         self.repository = live.repository;
         self.held = live.held;
-        self.unread = live.unread;
         self.error = live.error;
+        self.gone = live.gone;
+        self.no_commit = live.no_commit;
+        self.notice = live.notice;
         self.save_error = live.save_error;
         self.lost = live.lost;
         self.default_model = live.default_model;
@@ -141,11 +149,16 @@ impl Thread {
         self.mirror_whole(head);
     }
 
-    /// The queue's course comes with the rest of what is live.
+    /// The queue's course comes with the rest of what is live, or first by itself.
     pub(crate) fn mirror_whole(&mut self, mut record: Record) {
         record.saved = self.record.saved;
         record.queue.set_course(self.record.queue.course());
         self.record = record;
+    }
+
+    /// A message goes by its number, so the prompts must never be here without theirs.
+    pub(crate) fn mirror_queue(&mut self, live: &Live) {
+        self.record.queue.set_course(live.queue.clone());
     }
 
     /// Takes the outline of a transcript that the copy doesn't have. Returns
@@ -158,13 +171,14 @@ impl Thread {
         new
     }
 
-    pub(crate) fn mirror_requests(&mut self, requests: Vec<Request>) {
+    pub(crate) fn mirror_passing(&mut self, passing: Passing) {
         let session = std::mem::take(&mut self.record.session);
-        self.record.session = session.with_requests(requests);
+        self.record.session = session.with_passing(passing);
     }
 
     /// Writes out what a gone window left unsaved.
     pub(crate) fn release_window(&mut self) {
+        self.release_queued();
         self.set_held(false);
         self.tap(false);
         self.save_if_dirty();

@@ -14,10 +14,10 @@ use super::{Heard, Space};
 use crate::{
     history::{Outline, Record},
     models::{Catalog, Model},
-    thread::{Acted, Action, Live},
+    thread::{Acted, Action, Live, Message},
 };
 use async_channel::Sender;
-use globe_core::session::{Event, Process, Request, Session};
+use globe_core::session::{Event, Passing, Process, Session};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     io::{self, BufRead, BufWriter, Write},
@@ -77,6 +77,14 @@ pub(super) enum Up {
         ask: Option<u64>,
         heard: Option<u64>,
         action: Action,
+    },
+    /// The file of a picture for this thread, made ready by the window. A prompt
+    /// or a draft names it after this has been answered.
+    Picture {
+        thread: String,
+        ask: u64,
+        file: String,
+        data: Vec<u8>,
     },
     /// Nothing comes back: what follows is read after the thread is closed.
     Close {
@@ -140,7 +148,7 @@ pub(super) struct Hold {
     /// For a thread that the engine may not find on disk.
     pub record: Option<Box<Sent>>,
     /// The unsent text this window typed.
-    pub draft: Option<String>,
+    pub draft: Option<Message>,
 }
 
 /// What the engine says.
@@ -178,8 +186,8 @@ pub(super) struct Update {
     /// For a copy without the transcript.
     pub outline: Option<Outline>,
     pub events: Vec<Event>,
-    /// The open requests, which a serialized record lacks.
-    pub requests: Option<Vec<Request>>,
+    /// What a serialized record lacks.
+    pub passing: Option<Passing>,
     pub live: Option<Box<Live>>,
     pub changed: bool,
     pub notices: Vec<Noted>,
@@ -193,7 +201,7 @@ pub(super) struct Update {
 #[derive(Serialize, Deserialize)]
 pub(super) enum Noted {
     Taken { queued: bool },
-    Sent(String),
+    Sent(Message),
     Declined(String),
     Opened,
     Moved,
@@ -211,7 +219,7 @@ impl Line for Up {
     fn limit(tag: &str) -> usize {
         match tag {
             "Hold" => 512 * MIB,
-            "Do" => 32 * MIB,
+            "Do" | "Picture" => 32 * MIB,
             "Models" | "Spaces" => 8 * MIB,
             "Loaded" | "Close" | "Host" => 64 * KIB,
             _ => 4 * KIB,

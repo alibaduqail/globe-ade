@@ -1116,10 +1116,8 @@ fn every_action_does_the_same_to_a_copy() {
         until(&copy, |t| !t.busy());
         settle(&copy, &owner);
         step(Action::MarkRead, now);
-        step(Action::ResumeQueue, &half(1));
         host.release("go");
-        until(&copy, |t| !t.busy() && t.queue().is_empty());
-        settle(&copy, &owner);
+        step(Action::ResumeQueue, &|t| !t.busy() && t.queue().is_empty());
         step(Action::MarkRead, now);
         step(Action::ToggleSettled, now);
         step(Action::ToggleSettled, now);

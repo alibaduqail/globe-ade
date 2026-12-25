@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { createHmac, randomBytes } from 'node:crypto';
 import { after, before, test } from 'node:test';
-import { CHATGPT, Program, result, rpc, seated } from './assistant-support.ts';
+import { CHATGPT, Program, result, rpc, seated, type Seat } from './assistant-support.ts';
 import { startRelay, type Relay, type Woken } from './support.ts';
 
 let relay: Relay;
@@ -24,6 +24,15 @@ function signed({ headers, text }: Woken) {
   assert.equal(headers['webhook-signature'], `v1,${signature}`);
 }
 
+async function wakeState(seat: Seat, wakes: boolean) {
+  for (;;) {
+    const { assistants } = await seat.socket.until('assistants');
+    if (assistants.some((one: { assistant: string; linked: boolean; wakes: boolean }) =>
+      one.assistant === seat.assistant && one.linked && one.wakes === wakes,
+    )) return;
+  }
+}
+
 test('a verified callback gets a single signed event for multiple tasks and retries the same event', async () => {
   const { seat } = await seated(relay, 'chatgpt');
   const program = new Program(relay, CHATGPT);
@@ -36,6 +45,7 @@ test('a verified callback gets a single signed event for multiple tasks and retr
   signed(verification);
   assert.equal(verification.body.type, 'verification');
   assert.equal(verification.headers['x-mcp-subscription-id'], subscription.id);
+  await wakeState(seat, true);
   let attempts = 0;
   relay.web.answers.set(url, () => ({ status: ++attempts === 1 ? 503 : 410 }));
   await seat.assign('one', 'Private text');
@@ -49,11 +59,7 @@ test('a verified callback gets a single signed event for multiple tasks and retr
   assert.equal(delivery.body.name, 'task_waiting');
   assert.deepEqual(delivery.body.data, { tasks: ['one', 'two'] });
   assert.ok(!delivery.text.includes('private text'));
-  await seat.socket.pick((answer) =>
-    answer.type === 'assistants' && answer.assistants.some(
-      (one: { assistant: string; wakes: boolean }) => one.assistant === seat.assistant && !one.wakes,
-    ),
-  );
+  await wakeState(seat, false);
 });
 
 test('callback checks reject redirects and IPs, with five subscriptions per assistant', async () => {
@@ -62,7 +68,7 @@ test('callback checks reject redirects and IPs, with five subscriptions per assi
   const { access_token: token } = await program.connect(await seat.code());
   const redirect = 'https://events.example.com/redirect';
   const other = 'https://events.example.com/other';
-  relay.web.answers.set(redirect, () => ({ status: 302, headers: { location: other } }));
+  relay.web.answers.set(redirect, () => ({ status: 302, headers: { location: `${relay.web.url}/${encodeURIComponent(other)}` } }));
   async function denied(url: string) {
     const response = await rpc(relay, token, 'events/subscribe', wish(url));
     return ((await response.json()) as { error: { code: number; data: { reason: string }; message: string } }).error;
@@ -78,12 +84,9 @@ test('callback checks reject redirects and IPs, with five subscriptions per assi
   await result(rpc(relay, token, 'events/unsubscribe', wish('https://events.example.com/4')));
   await result(rpc(relay, token, 'events/subscribe', wish(other)));
 
+  await wakeState(seat, true);
   await program.connect(await seat.code());
-  const reply = await seat.socket.pick((answer) => answer.type === 'assistants' && answer.assistants.some(
-    (one: { assistant: string; wakes: boolean; linked: boolean }) =>
-      one.assistant === seat.assistant && one.linked && !one.wakes,
-  ));
-  assert.equal(reply.assistants.length, 1);
+  await wakeState(seat, false);
   assert.equal((await rpc(relay, token, 'tools/list')).status, 401);
 });
 

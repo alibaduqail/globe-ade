@@ -115,7 +115,7 @@ The scale target is about 10 times a heavy user today: 1,500 threads, 5 GB of tr
 | **UI thread work per save** | Under 1 ms, whatever the thread length | A save shares the turns with the archive worker instead of copying them. It takes 0.02 ms of UI thread time for a 38 MB thread (§3). |
 | **Startup to a usable sidebar** | Under 500 ms, whatever the total transcript size | Each space parses every one of its threads at startup, archived threads included. The space on screen loads first, so with 1,500 generated threads (about 140 MB) its sidebar is ready after 31 ms of the headless benchmark. Starting the window adds a few hundred ms (§3). |
 | **Open a thread** | p95 under 300 ms for a 50 MB thread | Every thread is already in memory, because startup paid for it. |
-| **Durability** | No loss of acknowledged prompts or finished turns. At most 2 s of streamed text lost on a crash or power loss. | Not met. A crash loses everything since the last successful save. A save is asked for within 2 s of the first unsaved text, also when the agent then goes quiet. A checkpoint (prompt queued or sent, turn started, request opened, turn finished, process exited) queues a save at once, but that save waits behind other archive jobs, including worktree creation. A crash can therefore lose an acknowledged prompt or a finished turn. Text that an agent writes after Globe crashes never reaches Globe's transcript. |
+| **Durability** | No loss of acknowledged prompts or finished turns. At most 2 s of streamed text lost on a crash or power loss. | Not met. A save is asked for within 2 s of the first unsaved text, also when the agent then goes quiet, and adds only what is new. A checkpoint (prompt queued or sent, turn started, request opened, turn finished, process exited) queues a save at once. But a save waits behind other archive jobs, including worktree creation, so a crash during a slow checkout can lose an acknowledged prompt or a finished turn. Text that an agent writes after Globe crashes never reaches Globe's transcript. |
 | **Disk writes while streaming** | Proportional to the bytes streamed | Proportional to the thread size times the save count: about 19 MB/s for a 38 MB thread (§3). |
 | **Concurrent agents** | 10 running at once without UI slowdown. An idle agent holds no process. | A chat keeps its CLI process until the process exits, the chat is settled or archived, or Globe quits. There is no limit. |
 | **Availability** | Globe works offline, except for the agents' own model calls. | Met. |
@@ -136,8 +136,8 @@ Globe has no usage data yet. When these numbers were taken, on 2026-12-21, there
 | Snapshot cost, 38 MB thread | serialize 37 ms, write and fsync 24 to 32 ms, parse 39 ms | Measured on an Apple M3 Pro with a release build, median of 7 runs, in two runs. The benchmark built a `Session` with `Session::import_exchange` and timed `serde_json::to_vec`, a write with `sync_all`, and `serde_json::from_slice`. The session held text only. Real sessions hold many small JSON values for tool input, so real parse costs are higher. |
 | Snapshot cost, 5 MB thread | serialize 5 ms, write and fsync 8 to 10 ms, parse 5 ms | Same benchmark. |
 | UI thread work per save, 38 MB thread | 0.02 ms, down from 3.6 ms when each save cloned the text | Thread CPU time of `Thread::save` on an Apple M2 with a release build, median of 5 saves, middle of 3 runs, on 2026-12-22. The thread had 600 turns of text. |
-| Disk writes while one large thread streams | about 19 MB/s, or 68 GB per hour | `Thread::receive` rewrites the 38 MB snapshot about every 2 s while text keeps arriving. Inferred from the measured size and the code. |
-| Archive worker load | about 65 ms per save of a 38 MB thread, or 3% of one core for each large streaming thread | Serialize plus write, every 2 s. All saves share the one archive thread. Its queue is unbounded. Queued saves share every turn and block that has not changed since. |
+| Disk writes while one large thread streams | the new text and about 60 bytes per chunk, with a new snapshot each time the log outgrows the last one | Before the log, every save rewrote the transcript: about 19 MB/s for a 38 MB thread. |
+| Archive worker load | 1.2 ms of CPU time per save of a 38 MB thread, down from 42 to 49 ms | Median of 5 saves of one new prompt on an Apple M2 with a release build, in two alternating runs of each build on 2026-12-24, while the machine did other work. The save took 10 to 12 ms from asking to done, down from 66 to 81 ms, and most of that is the sync. |
 | Startup parse | at least 0.4 s and 410 MB resident now, at least 5 s and 5 GB at the target | Parse ran at about 1 GB/s in the benchmark. Every space loads every thread at startup. Inferred lower bound. |
 | Memory per agent process | 160 to 200 MB resident | Two `claude` processes on one Mac, sampled once with `ps` on 2026-12-21. This is a sample, not a profile. |
 | Ten idle agents | about 2 GB resident | 10 times 200 MB. Inferred. |
@@ -149,7 +149,7 @@ Globe has no usage data yet. When these numbers were taken, on 2026-12-21, there
 
 **Verdict:** One machine is enough at the target scale. The limits come from the storage design and the process lifecycle, not from hardware.
 
-1. Each save rewrites the whole transcript, so the cost grows with thread length.
+1. A save adds only what is new (§4.3, item 2). Before that, its cost grew with thread length.
 2. Startup parses every transcript of every project and keeps all of them in memory.
 3. Globe never reclaims agent processes or worktrees.
 

@@ -4,14 +4,68 @@ use crate::{
 };
 use std::{
     ffi::OsStr,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Output, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
 const LIMIT: usize = 16 * 1024 * 1024;
 
+/// For the steps nobody watches.
+const QUICK: Duration = Duration::from_secs(90);
+
+/// For a large checkout, a first push, or a hook that runs a test suite. The
+/// person who waits has a Stop button, so this only ends what they forgot.
+const LONG: Duration = Duration::from_secs(60 * 60);
+
+/// Lets one thread end the Git command that another one waits for.
+#[derive(Clone, Debug, Default)]
+pub struct Stop(Arc<AtomicBool>);
+
+impl Stop {
+    pub fn now(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// On macOS `/usr/bin/git` looks for the real program on every call, which
+/// takes longer than most of the commands themselves. This looks once.
+fn program() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        static REAL: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+        let real = REAL.get_or_init(|| {
+            let mut find = Command::new("/usr/bin/xcrun");
+            let found = bounded(find.args(["-f", "git"]), "xcrun", Duration::from_secs(10)).ok()?;
+            let path = String::from_utf8(found.stdout).ok()?;
+            found.status.success().then(|| path.trim_end().into())
+        });
+        // An update of the developer tools can move it while Globe runs.
+        if let Some(real) = real.as_ref().filter(|real| real.is_file()) {
+            return real.clone();
+        }
+    }
+    "/usr/bin/git".into()
+}
+
 pub(super) fn run(dir: &Path, args: &[&OsStr]) -> Result<Output, String> {
+    run_until(dir, args, None)
+}
+
+/// [`run`] for a command that can take minutes, until it ends or is stopped.
+pub(super) fn run_long(dir: &Path, args: &[&OsStr], stop: &Stop) -> Result<Output, String> {
+    run_until(dir, args, Some(stop))
+}
+
+fn run_until(dir: &Path, args: &[&OsStr], stop: Option<&Stop>) -> Result<Output, String> {
     let command = args.first().and_then(|name| name.to_str());
     if runs_hooks(args) || matches!(command, Some("worktree" | "add" | "restore")) {
         // Hooks, signing and filters such as Git LFS are the user's own programs.
@@ -20,7 +74,7 @@ pub(super) fn run(dir: &Path, args: &[&OsStr]) -> Result<Output, String> {
     let own_ssh = (command == Some("push"))
         .then(|| text(dir, &["config", "--get", "core.sshCommand"].map(OsStr::new)).ok())
         .flatten();
-    let mut cmd = Command::new("/usr/bin/git");
+    let mut cmd = Command::new(program());
     // An inherited Git environment can silently redirect the index or working tree.
     for (name, _) in std::env::vars_os() {
         if name.as_encoded_bytes().starts_with(b"GIT_") {
@@ -47,7 +101,11 @@ pub(super) fn run(dir: &Path, args: &[&OsStr]) -> Result<Output, String> {
     if !runs_hooks(args) {
         cmd.args(["-c", "core.hooksPath=/dev/null"]);
     }
-    bounded(cmd.args(args), "Git", Duration::from_secs(90))
+    cmd.args(args);
+    match stop {
+        None => bounded(&mut cmd, "Git", QUICK),
+        Some(stop) => stoppable(&mut cmd, "Git", LONG, stop),
+    }
 }
 
 /// The repository's own SSH command, which can name a key. Nobody could answer
@@ -73,6 +131,15 @@ fn runs_hooks(args: &[&OsStr]) -> bool {
 }
 
 pub(super) fn bounded(cmd: &mut Command, name: &str, timeout: Duration) -> Result<Output, String> {
+    stoppable(cmd, name, timeout, &Stop::default())
+}
+
+fn stoppable(
+    cmd: &mut Command,
+    name: &str,
+    timeout: Duration,
+    stop: &Stop,
+) -> Result<Output, String> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -81,9 +148,12 @@ pub(super) fn bounded(cmd: &mut Command, name: &str, timeout: Duration) -> Resul
         timeout,
         Limit::Complete(LIMIT),
         Leftovers::Keep,
-        || false,
+        || stop.stopped(),
     )
-    .map_err(|e| format!("{name} failed. {e}"))
+    .map_err(|e| match stop.stopped() {
+        true => "Stopped.".into(),
+        false => format!("{name} failed. {e}"),
+    })
 }
 
 // A hook can print megabytes, and its reason is at the end.
@@ -186,7 +256,15 @@ fn hide_url(line: String) -> String {
 }
 
 pub(super) fn git(dir: &Path, args: &[&OsStr]) -> Result<Vec<u8>, String> {
-    let output = run(dir, args)?;
+    succeeded(run(dir, args)?, args)
+}
+
+/// [`git`] for a command that can take minutes.
+pub(super) fn git_long(dir: &Path, args: &[&OsStr], stop: &Stop) -> Result<Vec<u8>, String> {
+    succeeded(run_long(dir, args, stop)?, args)
+}
+
+fn succeeded(output: Output, args: &[&OsStr]) -> Result<Vec<u8>, String> {
     if !output.status.success() {
         return Err(if runs_hooks(args) {
             transcript(&output)

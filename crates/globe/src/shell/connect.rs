@@ -712,4 +712,4 @@ impl Render for GlobeConnect {
 #[cfg(target_os = "macos")]
 mod pictures;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

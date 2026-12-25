@@ -83,7 +83,7 @@ pub(super) fn state(state: State) -> Status {
     }
 }
 
-pub(super) fn device(id: &str, by: Option<&str>) -> Device {
+pub(in crate::shell) fn device(id: &str, by: Option<&str>) -> Device {
     Device {
         id: id.into(),
         name: id.into(),
@@ -96,7 +96,7 @@ pub(super) fn device(id: &str, by: Option<&str>) -> Device {
     }
 }
 
-pub(super) fn joined(devices: Vec<Device>) -> Status {
+pub(in crate::shell) fn joined(devices: Vec<Device>) -> Status {
     let mac = Device {
         this: true,
         ..device("mac", None)

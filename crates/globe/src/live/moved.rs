@@ -128,3 +128,26 @@ impl Live {
         });
     }
 }
+
+#[cfg(test)]
+impl Live {
+    fn text_of(section: &super::Section) -> String {
+        let parts = (0..section.body.len()).map(|part| section.body.part(part).to_string());
+        parts.collect()
+    }
+
+    pub(crate) fn text(&self) -> String {
+        let texts = self.sections.iter().map(Self::text_of);
+        texts.map(|text| text + "\n").collect()
+    }
+
+    pub(crate) fn reading_now(&self) -> (String, Pixels) {
+        let top = self.list.logical_scroll_top();
+        let at = self.sections.partition_point(|s| s.end() <= top.item_ix);
+        let above = if top.item_ix == 0 { OVERSCAN } else { 0. };
+        (
+            Self::text_of(&self.sections[at]),
+            top.offset_in_item - px(above),
+        )
+    }
+}

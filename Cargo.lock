@@ -2240,13 +2240,16 @@ name = "globe"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "async-io",
  "async-tungstenite",
  "dirs",
  "euclid",
+ "futures-lite",
  "globe-connect",
  "globe-core",
  "globe-engine",
  "globe-host",
+ "globe-protocol",
  "globe-remote",
  "globe-testing",
  "gpui",

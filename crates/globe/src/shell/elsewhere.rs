@@ -522,3 +522,6 @@ fn profile(space: &engine::Space) -> Profile {
         environment: Default::default(),
     }
 }
+
+#[cfg(test)]
+mod tests;

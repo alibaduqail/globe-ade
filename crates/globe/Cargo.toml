@@ -46,6 +46,10 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSWo
 gpui_platform = { workspace = true, features = ["wayland", "x11"] }
 
 [dev-dependencies]
+# The computers and the phones of the tests.
+async-io = "2"
+futures-lite = "2"
+globe-protocol = { path = "../globe-protocol" }
 # A test acts as a phone, and another reads the code on screen back.
 async-tungstenite = { version = "0.35", default-features = false, features = ["handshake"] }
 globe-remote = { path = "../globe-remote", features = ["test-support"] }

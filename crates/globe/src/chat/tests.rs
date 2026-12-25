@@ -221,6 +221,27 @@ impl Chat {
         (words(reply), drawn.as_deref().map(words))
     }
 
+    /// Every text of the transcript as it is drawn, a line each.
+    pub(crate) fn transcript(&self, cx: &gpui::App) -> String {
+        let live = self.shown.as_ref().map(|shown| shown.live.read(cx));
+        live.map(|live| live.text()).unwrap_or_default()
+    }
+
+    /// What is at the top of the transcript, and how far above it that starts.
+    pub(crate) fn reading_now(&self, cx: &gpui::App) -> (String, gpui::Pixels) {
+        self.shown.as_ref().unwrap().live.read(cx).reading_now()
+    }
+
+    /// Whether the other computer keeps what is shown up to date.
+    pub(crate) fn is_current(&self) -> bool {
+        self.thread.read(globe_engine::thread::Thread::current)
+    }
+
+    /// What the chat says went wrong.
+    pub(crate) fn problem(&self) -> Option<String> {
+        self.thread.error()
+    }
+
     pub(crate) fn draft_text(&self, cx: &gpui::App) -> Option<String> {
         Some(self.draft_field()?.read(cx).value().to_string())
     }

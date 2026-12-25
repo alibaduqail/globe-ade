@@ -2031,7 +2031,7 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "globe"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-channel",
  "async-tungstenite",
@@ -2070,7 +2070,7 @@ dependencies = [
 
 [[package]]
 name = "globe-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-channel",
  "async-io",
@@ -2085,7 +2085,7 @@ dependencies = [
 
 [[package]]
 name = "globe-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-channel",
  "async-io",
@@ -2102,7 +2102,7 @@ dependencies = [
 
 [[package]]
 name = "globe-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2110,7 +2110,7 @@ dependencies = [
 
 [[package]]
 name = "globe-remote"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-channel",
  "async-io",
@@ -2132,7 +2132,7 @@ dependencies = [
 
 [[package]]
 name = "globe-testing"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "tempfile",
 ]

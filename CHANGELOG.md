@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
 - **Agents can follow a project's instructions.** If a project has a `CLAUDE.md` or an `AGENTS.md`, Globe asks once whether agents there should follow it. They get only the text, so a project still can't run a command by itself. An agent without a file of its own gets the other one's. Change your answer in **Edit space…**. A Codex thread keeps what it started with.
 

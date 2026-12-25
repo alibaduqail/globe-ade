@@ -5,9 +5,13 @@ use std::path::{Path, PathBuf};
 mod changes;
 mod command;
 pub mod github;
+mod guard;
 mod worktree;
 
-pub use changes::{changes, commit, diff, discard, push, stage, unstage};
+pub use changes::{
+    Lines, Preview, changes, commit, count, diff, discard, preview, push, stage, unstage,
+};
+pub use guard::guarded;
 use worktree::validate;
 pub use worktree::{checkout_root, create, discover, linked_target, merge};
 

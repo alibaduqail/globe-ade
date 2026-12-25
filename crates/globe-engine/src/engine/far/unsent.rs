@@ -49,6 +49,9 @@ pub(super) struct Sent {
     /// It waits in the queue there.
     #[serde(default)]
     pub queued: bool,
+    /// Not sent, but taken out of the queue there, to be edited here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub taken: bool,
 }
 
 pub(super) struct Unsent {

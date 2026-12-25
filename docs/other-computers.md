@@ -63,11 +63,16 @@ A new thread exists only here until its first prompt goes out. The reply names t
 | `KeepDraft`, `SaveIfDirty`, `Save` | Kept in the file of unsent text |
 | `Hold`, `ClearError`, `Report`, `FailFolder` | On the copy only |
 | `LookForRepository`, `Remember`, `SettleIfIdle` | Nothing. The answer is `Done::No` |
-| `TogglePin`, `Rename`, `ToggleArchive`, `ToggleSettled` | Refused with `Refusal::Elsewhere` |
-| `ResumeQueue`, `TakeQueued`, `RemoveQueued`, `StartFresh` | Refused with `Refusal::Elsewhere` |
+| `TogglePin`, `ToggleArchive`, `ToggleSettled` | `set_pinned`, `set_archived` or `set_settled`, with the opposite of what the copy shows |
+| `Rename` | `rename` |
+| `ResumeQueue`, `RemoveQueued` | `resume_queue` or `remove_queued`, with the name of the first prompt |
+| `TakeQueued` | `remove_queued`. The text comes back through `News::returned`, not in the answer |
+| `StartFresh` | `start_fresh`, with the turn whose session is lost. The number in the action is not used |
 | `OpenFolder`, `CreateWorktree` | Refused with `Refusal::Elsewhere` |
 
-`OpenFolder` stands for the terminal, the files, the changes and the run commands, which all need a folder.
+The five rows from `TogglePin` to `StartFresh` need a computer whose `hello` lists `organize`, and a thread that is there already. Otherwise they are refused with `Refusal::Elsewhere` too, and `allows` says so. Ask `allows` again after `Far::Reach`, because the Globe there may have been updated. The copy changes when the computer says that it did. If it refuses, `Thread::error` has the reason. A queue that has moved on is no error.
+
+`OpenFolder` stands for the terminal, the files and the run commands, which all need a folder.
 
 `Submit` answers `Done::Yes`, which means "on its way". The thread then says "Sending…". What follows comes as news:
 
@@ -78,12 +83,31 @@ A new thread exists only here until its first prompt goes out. The reply names t
 | Nobody can tell | An error that says so. Sending the same text again uses the same id, so that it can't run twice |
 | No connection | Refused at once. Nothing waits to be sent later |
 
+## What an agent changed
+
+The window can read the changes of a far thread. It can't stage, commit, push or discard them.
+
+```rust
+if thread.shows_changes() {
+    let list = thread.list_changes(); // both return at once
+    let diff = thread.read_change(id); // `id` of a file in the list
+}
+```
+
+- Each returns a channel that brings one answer: the list, the diff, or an `Error` whose `message` can be shown. It closes without one only when the engine shuts down.
+- `shows_changes` is false for a new thread and for a computer whose `hello` doesn't list `changes`. Ask it again after `Far::Reach`.
+- A connection that ends first is an answer too: "... can't be reached." Nothing is asked again by itself.
+- Nobody has to look at the thread for it. The types are in `engine::changes`, and the [protocol](remote-protocol.md#read-changes) says what the fields mean.
+- The host answers a phone with the same two functions on its own threads. There they run Git on an OS thread of their own, for at most 20 seconds, never under a thread's lock.
+
 ## A prompt is never sent twice
 
 1. The far engine saves the prompt with its id, then sends it. If the save fails, nothing goes out.
 2. A connection that ends before the reply leaves the result open. After the next sign-in the client asks `outcome`. It never repeats a prompt by itself.
-3. A queued prompt stays in the file until a turn has its id, or until it has left the queue there. A restart there keeps the queue, but it waits until somebody resumes it at that computer. If the computer has no record of the prompt, nobody can tell, and its text comes back.
+3. A queued prompt stays in the file until a turn has its id, or until it has left the queue there. A restart there keeps the queue, but it waits until somebody resumes it. If the computer has no record of the prompt, nobody can tell, and its text comes back.
 4. A window that closes in between reads the file at the next start and asks then.
+
+A prompt taken back with `TakeQueued` is saved in the same file before `remove_queued` goes out. The next sign-in, or the next start, asks what became of it. If nobody can tell, the text comes back all the same. Then it may be in the queue too, and the thread's error says to look.
 
 Text that comes back without a composer that has it is the thread's `draft`, and `News::returned` tells an open chat.
 
@@ -92,7 +116,8 @@ Text that comes back without a composer that has it is the thread's `draft`, and
 - One message is at most 16 MiB. A message that is larger, can't be read or doesn't follow what came before ends the connection, or starts the watch over. It never ends the window.
 - The client counts what each open thread was sent. Past 64 MiB it asks for a new snapshot, which replaces the copy. Past 256 MiB for all, it lets go of the copies that nobody looks at, oldest first.
 - At most 1,000 spaces and 20,000 threads.
-- Names, titles and branches lose control characters and marks that change the direction of text, and are cut at 200 characters. An error is cut at 2,000.
+- Names, titles and branches lose control characters and marks that change the direction of text, and are cut at 200 characters. An error is cut at 2,000. The path of a changed file is cut at 4,096.
+- A list of changes ends after 500 files and a diff after 256 KiB, whatever that computer sends.
 - Request input stays exact, because the user decides on it.
 - A model from there is checked by the same rule as one typed here. It never reaches a program on this computer.
 

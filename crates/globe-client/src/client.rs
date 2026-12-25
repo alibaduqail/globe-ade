@@ -11,9 +11,9 @@ use crate::{
     words,
 };
 use globe_protocol::{
-    Body, ClientMessage, DeviceId, DeviceKey, Error, ErrorCode, Hello, Host, HostId, HostMessage,
-    Listing, MessageId, ModelGroup, Op, PairingCode, Response, Side, Space, SpaceId, Status,
-    Thread, ThreadId, Turn, TurnId, VERSIONS,
+    Body, ChangeId, ClientMessage, DeviceId, DeviceKey, Error, ErrorCode, FEATURES, Hello, Host,
+    HostId, HostMessage, Listing, MessageId, ModelGroup, Op, PairingCode, Response, Side, Space,
+    SpaceId, Status, Thread, ThreadId, Turn, TurnId, VERSIONS,
     limits::{CLIENT_MESSAGE_BYTES, PING_INTERVAL, SILENCE_LIMIT},
 };
 use std::{
@@ -138,6 +138,12 @@ pub enum Told {
         id: MessageId,
         outcome: Outcome,
     },
+    /// The answer to [`Client::list_changes`] or [`Client::read_change`]. None
+    /// comes once the connection is lost.
+    Read {
+        id: MessageId,
+        result: Result<Response, Error>,
+    },
 }
 
 enum Phase {
@@ -173,6 +179,8 @@ pub(crate) enum Asked {
         before: TurnId,
     },
     Models,
+    /// What the agent of a thread changed.
+    Read,
     /// What became of this change.
     Outcome(MessageId),
 }
@@ -185,6 +193,8 @@ pub struct Client {
     pub(crate) changes: HashMap<MessageId, Change>,
     pub(crate) copies: Copies,
     pub(crate) list: List,
+    /// The parts that the computer named in its last `hello`, of those known here.
+    features: Vec<&'static str>,
     /// The computer still reads its model lists, so ask again.
     models_loading: bool,
     /// How far up the ladder the next wait is.
@@ -224,6 +234,7 @@ impl Client {
             changes: HashMap::new(),
             copies: Copies::default(),
             list: List::default(),
+            features: Vec::new(),
             models_loading: false,
             rung: 0,
             quick_retry_used: false,
@@ -253,6 +264,12 @@ impl Client {
 
     pub fn connected(&self) -> bool {
         matches!(self.phase, Phase::On(_))
+    }
+
+    /// Whether the computer has this optional part of the protocol. It keeps
+    /// what the last connection said.
+    pub fn offers(&self, feature: &str) -> bool {
+        self.features.contains(&feature)
     }
 
     /// Connects now, also after a refusal. If it is connected, it makes sure
@@ -436,6 +453,8 @@ impl Client {
             Ok(version) => version,
             Err(side) => return self.refuse(Why::Update(side)),
         };
+        let offers = |feature: &&str| hello.features.iter().any(|named| named == feature);
+        self.features = FEATURES.into_iter().filter(offers).collect();
         let op = match &self.auth {
             Auth::Channel | Auth::Look => return self.begin(now),
             Auth::Key { device, key, .. } => Op::SignIn {
@@ -509,6 +528,15 @@ impl Client {
                 self.models_loading = groups.iter().any(|g| g.listing == Listing::Loading);
                 self.tell(Told::Models(groups));
             }
+            (Some(Asked::Read), Body::Result(mut result)) => {
+                words::read(&mut result);
+                let result = Ok(result);
+                self.tell(Told::Read { id, result });
+            }
+            (Some(Asked::Read), Body::Error(error)) => {
+                let result = Err(error);
+                self.tell(Told::Read { id, result });
+            }
             // A reply to nothing that was asked changes nothing.
             _ => {}
         }
@@ -519,6 +547,19 @@ impl Client {
     pub fn list_models(&mut self) {
         self.models_loading = false;
         self.ask(Op::ListModels, Asked::Models);
+    }
+
+    /// Asks which files the agent of this thread changed. `None` without a
+    /// connection. The computer has to offer `changes`.
+    pub fn list_changes(&mut self, thread: &ThreadId) -> Option<MessageId> {
+        let thread = thread.clone();
+        self.ask(Op::ListChanges { thread }, Asked::Read)
+    }
+
+    /// Asks for the diff of one of them, as [`Client::list_changes`] does.
+    pub fn read_change(&mut self, thread: &ThreadId, change: ChangeId) -> Option<MessageId> {
+        let thread = thread.clone();
+        self.ask(Op::ReadChange { thread, change }, Asked::Read)
     }
 
     /// Asks something new, if there is a connection. Nothing is held for a

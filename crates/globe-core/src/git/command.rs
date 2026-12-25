@@ -1,3 +1,4 @@
+use super::guard;
 use crate::process::{Leftovers, Limit, capture};
 use std::{
     ffi::OsStr,
@@ -6,9 +7,13 @@ use std::{
     time::Duration,
 };
 
-const LIMIT: usize = 16 * 1024 * 1024;
+pub(super) const LIMIT: usize = 16 * 1024 * 1024;
 
 pub(super) fn run(dir: &Path, args: &[&OsStr]) -> Result<Output, String> {
+    run_to(dir, args, Limit::Complete(LIMIT))
+}
+
+pub(super) fn run_to(dir: &Path, args: &[&OsStr], limit: Limit) -> Result<Output, String> {
     let mut cmd = Command::new("/usr/bin/git");
     // An inherited Git environment can silently redirect the index or working tree.
     for (name, _) in std::env::vars_os() {
@@ -35,7 +40,17 @@ pub(super) fn run(dir: &Path, args: &[&OsStr]) -> Result<Output, String> {
     if !runs_hooks(args) {
         cmd.args(["-c", "core.hooksPath=/dev/null"]);
     }
-    bounded(cmd.args(args), "Git", Duration::from_secs(90))
+    let mut time = Duration::from_secs(90);
+    if let Some(left) = guard::left()
+        && let [command, rest @ ..] = args
+    {
+        guard::secure(&mut cmd, dir, args)?;
+        cmd.arg(command).args(guard::arguments(command)).args(rest);
+        time = time.min(left);
+    } else {
+        cmd.args(args);
+    }
+    bounded_to(&mut cmd, "Git", time, limit)
 }
 
 fn runs_hooks(args: &[&OsStr]) -> bool {
@@ -46,17 +61,20 @@ fn runs_hooks(args: &[&OsStr]) -> bool {
 }
 
 pub(super) fn bounded(cmd: &mut Command, name: &str, timeout: Duration) -> Result<Output, String> {
+    bounded_to(cmd, name, timeout, Limit::Complete(LIMIT))
+}
+
+fn bounded_to(
+    cmd: &mut Command,
+    name: &str,
+    timeout: Duration,
+    limit: Limit,
+) -> Result<Output, String> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    capture(
-        cmd,
-        timeout,
-        Limit::Complete(LIMIT),
-        Leftovers::Keep,
-        || false,
-    )
-    .map_err(|e| format!("{name} failed. {e}"))
+    capture(cmd, timeout, limit, Leftovers::Keep, || false)
+        .map_err(|e| format!("{name} failed. {e}"))
 }
 
 // A hook can print megabytes, and its reason is at the end.

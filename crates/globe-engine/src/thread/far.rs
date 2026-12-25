@@ -23,7 +23,9 @@ use globe_core::{
     runtime::Permissions,
     session::{Ask, Choice, Command, Decision, Question, Request, RequestId, ToolCallId},
 };
-use globe_protocol::{self as protocol, MessageId, Op, SpaceId, ThreadId, TurnId};
+use globe_protocol::{
+    self as protocol, MessageId, Op, SpaceId, ThreadId, TurnId, limits::TITLE_CHARS,
+};
 use serde_json::Value;
 
 /// What a copy knows besides its record.
@@ -37,6 +39,8 @@ pub(crate) struct Far {
     pub decline_carries_reply: bool,
     /// The turn that runs, as the computer names it.
     pub turn: Option<TurnId>,
+    /// The turn whose session can't be resumed.
+    lost: Option<TurnId>,
     /// There are turns before the first one of the copy.
     pub earlier: bool,
     /// The copy is what the computer shows now.
@@ -62,6 +66,8 @@ pub(crate) struct Far {
 /// What an action needs to know about the computer.
 pub(crate) struct Line<'a> {
     pub connected: bool,
+    /// It can organize its threads for others.
+    pub organize: bool,
     /// The computer's name for the thread's space, while it has one.
     pub space: Option<SpaceId>,
     pub name: &'a str,
@@ -77,6 +83,10 @@ pub(crate) enum Asks {
         declined: Option<String>,
     },
     Read,
+    /// A mark, a title, or the queue. The computer shows what it did.
+    Organize,
+    /// A queued prompt with this text, to be edited here.
+    Take(String),
 }
 
 /// What the owner of a copy does after an action.
@@ -101,6 +111,7 @@ impl Far {
             attention: false,
             decline_carries_reply: true,
             turn: None,
+            lost: None,
             earlier: false,
             current: false,
             looks: 0,
@@ -122,22 +133,21 @@ impl Far {
 }
 
 impl Action {
-    /// Whether only the computer that has a thread can do this. The protocol
-    /// has no operation for it.
-    pub(crate) fn elsewhere(&self) -> bool {
-        matches!(
-            self,
+    /// Whether only the computer that has a thread can do this. `organize` says
+    /// whether it lets others organize this thread.
+    pub(crate) fn elsewhere(&self, organize: bool) -> bool {
+        match self {
             Self::TogglePin
-                | Self::Rename(_)
-                | Self::ToggleArchive
-                | Self::ToggleSettled
-                | Self::ResumeQueue { .. }
-                | Self::TakeQueued { .. }
-                | Self::RemoveQueued { .. }
-                | Self::StartFresh(_)
-                | Self::OpenFolder
-                | Self::CreateWorktree { .. }
-        )
+            | Self::Rename(_)
+            | Self::ToggleArchive
+            | Self::ToggleSettled
+            | Self::ResumeQueue { .. }
+            | Self::TakeQueued { .. }
+            | Self::RemoveQueued { .. }
+            | Self::StartFresh(_) => !organize,
+            Self::OpenFolder | Self::CreateWorktree { .. } => true,
+            _ => false,
+        }
     }
 }
 
@@ -155,7 +165,7 @@ impl Thread {
     }
 
     /// Whether another computer has this thread.
-    pub(super) fn exists_elsewhere(&self) -> bool {
+    pub(crate) fn exists_elsewhere(&self) -> bool {
         self.far.as_ref().is_some_and(|far| far.there.is_some())
     }
 
@@ -254,10 +264,98 @@ impl Thread {
             | Action::ResumeQueue { .. }
             | Action::TakeQueued { .. }
             | Action::RemoveQueued { .. }
-            | Action::StartFresh(_)
-            | Action::OpenFolder
-            | Action::CreateWorktree { .. } => return Err(Refusal::Elsewhere),
+            | Action::StartFresh(_) => return self.organize_far(action, line, wishes),
+            Action::OpenFolder | Action::CreateWorktree { .. } => return Err(Refusal::Elsewhere),
         }
+        Ok(Done::Yes)
+    }
+
+    /// Asks the computer for what [`Thread::perform`] would do there, with the
+    /// same refusals. The copy changes once the computer says that it did.
+    fn organize_far(&mut self, action: Action, line: &Line, wishes: &mut Vec<Wish>) -> Acted {
+        let there = self.far().and_then(|far| far.there.clone());
+        let Some(thread) = there.filter(|_| line.organize) else {
+            return Err(Refusal::Elsewhere);
+        };
+        let next = || {
+            let name = self.queue.names().next().map(str::to_owned);
+            name.and_then(|name| name.try_into().ok())
+                .ok_or(Refusal::NothingQueued)
+        };
+        let mut asks = Asks::Organize;
+        let op = match action {
+            Action::ResumeQueue { first }
+            | Action::TakeQueued { first }
+            | Action::RemoveQueued { first }
+                if first != self.queue.taken() =>
+            {
+                return Ok(Done::No);
+            }
+            Action::ResumeQueue { .. } => Op::ResumeQueue {
+                entry: next()?,
+                thread,
+            },
+            Action::RemoveQueued { .. } => Op::RemoveQueued {
+                entry: next()?,
+                thread,
+            },
+            Action::TakeQueued { .. } => {
+                let entry = next()?;
+                if let Some((_, text)) = self.queue.prompts().next() {
+                    asks = Asks::Take(text.into());
+                }
+                Op::RemoveQueued { entry, thread }
+            }
+            Action::Rename(title) => {
+                // A name is one line.
+                let title = title.replace(char::is_control, " ");
+                let title: String = title.trim().chars().take(TITLE_CHARS).collect();
+                if title.is_empty() {
+                    return Err(Refusal::Empty);
+                }
+                Op::Rename { thread, title }
+            }
+            Action::TogglePin if self.archived() => return Err(Refusal::Archived),
+            Action::TogglePin if self.settled() => return Err(Refusal::Settled),
+            Action::TogglePin => Op::SetPinned {
+                thread,
+                pinned: !self.record.pinned,
+            },
+            Action::ToggleSettled if self.archived() => return Err(Refusal::Archived),
+            Action::ToggleSettled | Action::ToggleArchive | Action::StartFresh(_)
+                if self.busy() =>
+            {
+                return Err(Refusal::Busy);
+            }
+            Action::ToggleSettled => Op::SetSettled {
+                thread,
+                settled: !self.settled(),
+            },
+            Action::ToggleArchive => Op::SetArchived {
+                thread,
+                archived: !self.archived(),
+            },
+            Action::StartFresh(_) => Op::StartFresh {
+                thread,
+                turn: self
+                    .far()
+                    .and_then(|far| far.lost.clone())
+                    .ok_or(Refusal::Outdated)?,
+            },
+            _ => return Err(Refusal::Elsewhere),
+        };
+        if !line.connected {
+            return Err(self.fail_far(format!(
+                "{} can’t be reached. Nothing was changed.",
+                line.name
+            )));
+        }
+        wishes.push(Wish::Send {
+            id: new_id(),
+            op: Box::new(op),
+            asks,
+            instead_of: None,
+        });
         Ok(Done::Yes)
     }
 
@@ -550,8 +648,13 @@ impl Thread {
             protocol::Permissions::Bypass => Permissions::Bypass,
         };
         far.seen = Some(status.settings);
+        self.lost = status.lost_session.is_some();
+        far.lost = status.lost_session;
         self.unread = status.unread;
-        let prompts = status.queue.prompts.into_iter().map(|p| p.text).collect();
+        let prompts = status.queue.prompts.into_iter();
+        let prompts = prompts
+            .map(|next| (next.entry.map(|entry| entry.as_str().to_owned()), next.text))
+            .collect();
         self.show_queue(catalog, status.queue.paused, prompts);
         let requests = status.requests.into_iter().map(request).collect();
         self.mirror_requests(requests);

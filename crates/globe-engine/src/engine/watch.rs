@@ -59,10 +59,9 @@ pub enum Start {
 pub struct Status {
     pub state: State,
     pub error: Option<String>,
-    /// A paused queue waits for the person at the computer.
+    /// A paused queue waits until somebody resumes it.
     pub paused: bool,
-    /// Each waiting prompt, with the change id of a remote client's.
-    pub queue: Vec<(Option<String>, String)>,
+    pub queue: Vec<Waiting>,
     /// The one request that can be answered now.
     pub request: Option<Request>,
     /// Whether a decline takes its reason to the agent. Otherwise the reason is
@@ -73,6 +72,19 @@ pub struct Status {
     pub effort: Option<String>,
     pub permissions: Permissions,
     pub unread: bool,
+    /// The turn to name in [`Organize::StartFresh`](super::Organize::StartFresh),
+    /// once the agent can't resume its session.
+    pub lost: Option<usize>,
+}
+
+/// One prompt in the queue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Waiting {
+    /// See [`Queue::names`](crate::thread::Queue::names).
+    pub name: String,
+    /// The change id of a remote client's.
+    pub change: Option<String>,
+    pub text: String,
 }
 
 impl Status {
@@ -86,8 +98,13 @@ impl Status {
             paused: thread.queue().paused(),
             queue: thread
                 .queue()
-                .prompts()
-                .map(|(id, text)| (id.map(str::to_owned), text.to_owned()))
+                .names()
+                .zip(thread.queue().prompts())
+                .map(|(name, (change, text))| Waiting {
+                    name: name.to_owned(),
+                    change: change.map(str::to_owned),
+                    text: text.to_owned(),
+                })
                 .collect(),
             request: waiting
                 .then(|| record.session.requests().first().cloned())
@@ -97,6 +114,11 @@ impl Status {
             effort: thread.level(catalog),
             permissions: record.permissions,
             unread: summary.unread,
+            lost: record
+                .sources
+                .last_key_value()
+                .filter(|_| thread.session_lost())
+                .map(|(turn, _)| *turn),
         }
     }
 }

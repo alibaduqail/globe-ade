@@ -17,10 +17,12 @@ import {
   type Answer,
   type HostError,
   type Op,
+  type Organize,
   type Settings,
   type Turn,
 } from './protocol.ts';
 import { createCache, readJson, type Store } from './storage.ts';
+import { createTaken, type Taken } from './taken.ts';
 import {
   applyListPush,
   applyPush,
@@ -71,6 +73,9 @@ export function createComputer(
   let listWatch: string | null = null;
   const open = new Map<string, Open>();
   const outbox = createOutbox(data, on.changed);
+  const taken = createTaken(data, on.changed);
+  /** What the computer offered when it last said hello. */
+  let features: readonly string[] = [];
 
   /** Remembers now as the last time the computer was known to be there. */
   function touch() {
@@ -95,7 +100,10 @@ export function createComputer(
       if (next.phase === 'refused') on.refused(next.refusal);
       on.changed();
     },
-    hello: on.hello,
+    hello(hello) {
+      features = hello.features;
+      on.hello(hello.host);
+    },
     connected() {
       on.connected();
       // A listener may have opened a watch already, on hearing of the connection.
@@ -105,6 +113,12 @@ export function createComputer(
         if (item.state !== 'queued' && item.state !== 'unknown') continue;
         connection.send(deps.newId(), { op: 'outcome', of: item.id }, (reply) =>
           outbox.answered(item.id, reply),
+        );
+      }
+      for (const { id, back } of taken.items()) {
+        if (back) continue;
+        connection.send(deps.newId(), { op: 'outcome', of: id }, (reply) =>
+          cameBack(taken.answered(id, reply)),
         );
       }
     },
@@ -144,7 +158,7 @@ export function createComputer(
     lastContact = null;
     forgetChats(error);
     // One store that fails must not keep the others from being emptied.
-    for (const erase of [() => data.delete(CONTACT_KEY), outbox.clear]) {
+    for (const erase of [() => data.delete(CONTACT_KEY), outbox.clear, taken.clear]) {
       try {
         erase();
       } catch {}
@@ -233,6 +247,18 @@ export function createComputer(
     return id;
   }
 
+  /** The `send_prompt` of a waiting prompt, if this phone sent it. */
+  function promptOf(thread: string, entry: string): string | undefined {
+    const prompts = open.get(thread)?.view.status?.queue.prompts;
+    const id = prompts?.find((one) => one.entry === entry)?.id;
+    return outbox.items().some((item) => item.id === id) ? id : undefined;
+  }
+
+  /** The text is kept in `taken` now, so the outbox can let go of it. */
+  function cameBack(item: Taken | null) {
+    if (item?.prompt !== undefined) outbox.remove(item.prompt);
+  }
+
   return {
     get connection() {
       return connection.state();
@@ -252,6 +278,12 @@ export function createComputer(
     },
     get outbox(): readonly OutboxItem[] {
       return outbox.items();
+    },
+    get features() {
+      return features;
+    },
+    get taken() {
+      return taken.items();
     },
 
     connect: (target: Target) => connection.connect(target),
@@ -352,6 +384,30 @@ export function createComputer(
     /** `turn` is the running turn that the user sees. */
     stopTurn: (thread: string, turn: string) => request({ op: 'stop', thread, turn }),
     markRead: (thread: string) => request({ op: 'mark_read', thread }),
+
+    async organize(thread: string, what: Organize): Promise<Reply> {
+      const prompt = what.op === 'remove_queued' ? promptOf(thread, what.entry) : undefined;
+      const reply = await request({ ...what, thread });
+      if (prompt !== undefined && reply.kind === 'result') outbox.remove(prompt);
+      return reply;
+    },
+    /**
+     * Takes a waiting prompt out of the queue to edit it. Its text is in
+     * `taken` until `received`. Throws if the text can't be saved.
+     */
+    async takeBack(thread: string, entry: string, text: string): Promise<Reply> {
+      if (phase !== 'connected') return { kind: 'not_sent' };
+      const id = deps.newId();
+      const prompt = promptOf(thread, entry);
+      taken.add({ id, thread, entry, text, prompt, back: false });
+      return new Promise((resolve) =>
+        connection.send(id, { op: 'remove_queued', thread, entry }, (reply) => {
+          cameBack(taken.replied(id, reply));
+          resolve(reply);
+        }),
+      );
+    },
+    received: taken.remove,
   };
 }
 

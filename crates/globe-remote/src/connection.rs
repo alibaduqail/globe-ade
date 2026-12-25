@@ -16,19 +16,23 @@ use async_tungstenite::{
     },
 };
 use futures_lite::{
-    AsyncReadExt, AsyncWriteExt, FutureExt, Stream as _, StreamExt, future::poll_fn,
+    AsyncReadExt, AsyncWriteExt, FutureExt, Stream as _, StreamExt,
+    future::{Boxed, poll_fn},
 };
 use globe_connect::{Broken, Sealed};
 use globe_core::session::RequestId;
-use globe_engine::engine::{self, ListChange, Push, Start, Verdict};
+use globe_engine::engine::{
+    self, ListChange, Organize, Push, Start, ThreadHandle, Verdict, changes,
+};
 use globe_protocol::{
     self as protocol, Body, ClientMessage, ErrorCode, HostMessage, MessageId, Op, Response,
     limits::{
-        CLIENT_MESSAGE_BYTES, PENDING_CHANGES, SILENCE_LIMIT, WATCHES, WRITE_BYTES_PER_SECOND,
-        WRITE_LIMIT,
+        CLIENT_MESSAGE_BYTES, PENDING_CHANGES, PENDING_READS, SILENCE_LIMIT, WATCHES,
+        WRITE_BYTES_PER_SECOND, WRITE_LIMIT,
     },
 };
 use std::{
+    collections::VecDeque,
     convert::Infallible,
     net::{Shutdown, TcpStream},
     pin::Pin,
@@ -115,6 +119,8 @@ enum Event {
     Ended(Option<End>),
     Frame(Result<Message, Close>),
     Answered(usize, Option<Verdict>),
+    /// The answer to the first of `reading`.
+    Read(Body),
     Listed(usize, Option<ListChange>),
     Pushed(usize, Option<Push>),
     /// The time to sign in, or to say something, has passed.
@@ -145,6 +151,9 @@ pub(crate) struct Connection<'a> {
     lists: Vec<Watch<ListChange>>,
     threads: Vec<Watch<Push>>,
     waiting: Vec<Waiting>,
+    /// The lists and diffs that the phone waits for. Only the first one is
+    /// being made: the others start once they are polled.
+    reading: VecDeque<(MessageId, Boxed<Body>)>,
 }
 
 /// Stops sending, then reads what is left for a moment. Closing with unread
@@ -232,6 +241,7 @@ impl<'a> Connection<'a> {
             lists: Vec::new(),
             threads: Vec::new(),
             waiting: Vec::new(),
+            reading: VecDeque::new(),
         }
     }
 
@@ -279,6 +289,11 @@ impl<'a> Connection<'a> {
                     }
                     self.push(HostMessage::Reply { id, body }).await?;
                 }
+                Event::Read(body) => {
+                    if let Some((id, _)) = self.reading.pop_front() {
+                        self.push(HostMessage::Reply { id, body }).await?;
+                    }
+                }
                 // A watch that ends has fallen behind, or the engine stops.
                 // The phone reconnects and catches up.
                 Event::Listed(index, change) => {
@@ -316,6 +331,7 @@ impl<'a> Connection<'a> {
             lists,
             threads,
             waiting,
+            reading,
             ..
         } = self;
         poll_fn(|context| {
@@ -329,6 +345,11 @@ impl<'a> Connection<'a> {
                 if let Poll::Ready(verdict) = one.result.as_mut().poll_next(context) {
                     return Poll::Ready(Event::Answered(index, verdict));
                 }
+            }
+            if let Some((_, first)) = reading.front_mut()
+                && let Poll::Ready(body) = first.as_mut().poll(context)
+            {
+                return Poll::Ready(Event::Read(body));
             }
             for (index, watch) in lists.iter_mut().enumerate() {
                 if let Poll::Ready(change) = watch.pushes.as_mut().poll_next(context) {
@@ -499,6 +520,14 @@ impl<'a> Connection<'a> {
                 let groups = convert::models(&engine.models());
                 vec![HostMessage::reply(id, Response::Models { groups })]
             }
+            Op::ListChanges { thread } => {
+                let list = |handle: &ThreadHandle| handle.list_changes();
+                self.read(id, &thread, list, Response::ChangeList)
+            }
+            Op::ReadChange { thread, change } => {
+                let diff = |handle: &ThreadHandle| handle.read_change(change);
+                self.read(id, &thread, diff, Response::ChangeDiff)
+            }
             _ if self.waiting.len() >= PENDING_CHANGES => refusal(id, ErrorCode::Busy),
             Op::Outcome { of } => match engine.outcome(of.as_str()) {
                 Some(result) => self.wait(id, true, result),
@@ -566,6 +595,32 @@ impl<'a> Connection<'a> {
                 engine.stop(change, thread.as_str(), position)
             }
             Op::MarkRead { thread } => engine.mark_read(change, thread.as_str()),
+            Op::ResumeQueue { thread, entry } => {
+                let what = Organize::ResumeQueue(entry.as_str().into());
+                engine.organize(change, thread.as_str(), what)
+            }
+            Op::RemoveQueued { thread, entry } => {
+                let what = Organize::RemoveQueued(entry.as_str().into());
+                engine.organize(change, thread.as_str(), what)
+            }
+            Op::Rename { thread, title } => {
+                engine.organize(change, thread.as_str(), Organize::Rename(title))
+            }
+            Op::SetPinned { thread, pinned } => {
+                engine.organize(change, thread.as_str(), Organize::Pin(pinned))
+            }
+            Op::SetSettled { thread, settled } => {
+                engine.organize(change, thread.as_str(), Organize::Settle(settled))
+            }
+            Op::SetArchived { thread, archived } => {
+                engine.organize(change, thread.as_str(), Organize::Archive(archived))
+            }
+            Op::StartFresh { thread, turn } => {
+                let Some(position) = convert::position(&turn) else {
+                    return refusal(id, ErrorCode::NotFound);
+                };
+                engine.organize(change, thread.as_str(), Organize::StartFresh(position))
+            }
             // Signing in again on a connection that has, or unpairing a device of
             // Globe Connect, which leaves by its list.
             _ => return refusal(id, ErrorCode::InvalidMessage),
@@ -627,7 +682,7 @@ impl<'a> Connection<'a> {
     }
 
     /// The thread, or the refusal to send for it.
-    fn thread(&self, id: &protocol::ThreadId) -> Result<engine::ThreadHandle, ErrorCode> {
+    fn thread(&self, id: &protocol::ThreadId) -> Result<ThreadHandle, ErrorCode> {
         let engine = &self.shared.engine;
         engine
             .thread(id.as_str())
@@ -728,6 +783,32 @@ impl<'a> Connection<'a> {
             turns,
         };
         vec![HostMessage::reply(id, result)]
+    }
+
+    /// Has the engine read something of a thread, after what was asked before.
+    fn read<T: Send + 'static>(
+        &mut self,
+        id: MessageId,
+        thread: &protocol::ThreadId,
+        ask: impl FnOnce(&ThreadHandle) -> changes::Answer<T> + Send + 'static,
+        result: fn(T) -> Response,
+    ) -> Vec<HostMessage> {
+        if self.reading.len() >= PENDING_READS {
+            return refusal(id, ErrorCode::Busy);
+        }
+        let handle = match self.thread(thread) {
+            Ok(handle) => handle,
+            Err(code) => return refusal(id, code),
+        };
+        let answer = async move {
+            match ask(&handle).recv().await {
+                Ok(Ok(found)) => Body::Result(result(found)),
+                Ok(Err(error)) => Body::Error(error),
+                Err(_) => Body::Error(ErrorCode::Failed.into()),
+            }
+        };
+        self.reading.push_back((id, Box::pin(answer)));
+        Vec::new()
     }
 
     async fn close(mut self, why: Close) {

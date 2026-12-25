@@ -15,7 +15,7 @@ pnpm install
 pnpm start
 ```
 
-It prints a pairing link and a code. On the phone app, choose to type them in, with the address `127.0.0.1:8787`. A prompt that says `permission`, `question` or `slow` makes the reply do that.
+It prints a pairing link and a code. On the phone app, choose to type them in, with the address `127.0.0.1:8787`. A prompt that says `permission`, `question` or `slow` makes the reply do that. One that says `changes`, in a new thread, leaves changed files in its worktree.
 
 A development build may talk to this computer over plain `ws`. A release build only talks to a `ts.net` name over `wss`, so it can't pair with the practice computer.
 
@@ -36,14 +36,18 @@ The practice computer's folder is new each time, so after you restart it the app
 | Name | What the app sees |
 | --- | --- |
 | `old`, `new` | The computer speaks an older or newer protocol |
+| `plain` | The computer is an older one that has none of the [optional parts](../docs/remote-protocol.md#connect). Again, and it has them |
 | `lose` | The next prompt gets no answer, so its outcome is unknown |
 | `restart` | Globe restarts and keeps the pairing |
 | `swap` | The open request is replaced by another |
 | `forget` | The next answer arrives too late |
+| `gone` | The changed files are gone. A file that is still in the list can't be opened |
 | `empty` | No projects and no threads |
 | `reset` | Back to the start |
 
-It also has a thread with tables, a quote, links, raw HTML and shortened tool output, and a failed turn with an error.
+It also has a thread with tables, a quote, links, raw HTML and shortened tool output, and a failed turn with an error. "Tidy the settings page" has a paused queue with three prompts, "Rename the color tables" has a lost session, and each project has an archived thread.
+
+"Tidy the settings page" also has changes, in the menu of the thread: an edited, a large, a binary and a new file, one with only new permissions, one that is a single long line, and a deleted one. "Explain how the theme works" has a worktree with no changes. The others have no worktree, so they show a reason.
 
 ### Globe Connect
 

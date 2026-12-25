@@ -1,4 +1,4 @@
-{"from":"host","message":{"type":"hello","protocol":{"min":1,"max":1},"host":{"id":"host-7f3a9c","name":"Studio computer"},"globe":"0.1.0","features":[]}}
+{"from":"host","message":{"type":"hello","protocol":{"min":1,"max":1},"host":{"id":"host-7f3a9c","name":"Studio computer"},"globe":"0.1.0","features":["organize","changes"]}}
 {"from":"app","message":{"id":"00000000-0000-4000-8000-000000000001","op":"sign_in","protocol":1,"device":"device-1","key":"example-device-key-not-real"}}
 {"from":"host","message":{"type":"reply","id":"00000000-0000-4000-8000-000000000001","result":{"kind":"done"}}}
 {"from":"app","message":{"id":"00000000-0000-4000-8000-000000000002","op":"watch_threads"}}

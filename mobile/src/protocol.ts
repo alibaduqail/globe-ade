@@ -172,11 +172,12 @@ const status = object({
   error: optional(string),
   queue: object({
     paused: boolean,
-    prompts: list(object({ id: optional(string), text: string })),
+    prompts: list(object({ id: optional(string), entry: optional(string), text: string })),
   }),
   requests: list(request),
   settings,
   unread: boolean,
+  lost_session: optional(string),
 });
 
 const modelGroup = object({
@@ -200,6 +201,18 @@ const hostError = object({
   update: optional(oneOf('app', 'computer')),
 });
 
+const changedFile = object({
+  id: string,
+  path: string,
+  // Words and not a fixed set, so that a new one from a newer computer can be shown.
+  area: string,
+  kind: string,
+  added: optional(count),
+  removed: optional(count),
+  binary: optional(boolean),
+});
+const changeDiff = object({ diff: string, cut: optional(boolean), binary: optional(boolean) });
+
 const plainCases = {
   done: nothing,
   paired: object({ device: string, key: string }),
@@ -211,6 +224,8 @@ const plainCases = {
 };
 const result = union('kind', {
   ...plainCases,
+  change_list: object({ files: list(changedFile), total: count }),
+  change_diff: changeDiff,
   // The first reply to a change, which is never itself an outcome.
   outcome: object({ result: optional(union('kind', plainCases)), error: optional(hostError) }),
 });
@@ -261,6 +276,8 @@ export type Status = Infer<typeof status>;
 export type OpenRequest = Infer<typeof request>;
 export type Question = Infer<typeof question>;
 export type ModelGroup = Infer<typeof modelGroup>;
+export type ChangedFile = Infer<typeof changedFile>;
+export type ChangeDiff = Infer<typeof changeDiff>;
 
 export type Answer =
   | { kind: 'allow' }
@@ -282,8 +299,39 @@ export type Op =
   | { op: 'answer'; thread: string; request: string; answer: Answer }
   | { op: 'stop'; thread: string; turn: string }
   | { op: 'mark_read'; thread: string }
+  | { op: 'resume_queue'; thread: string; entry: string }
+  | { op: 'remove_queued'; thread: string; entry: string }
+  | { op: 'rename'; thread: string; title: string }
+  | { op: 'set_pinned'; thread: string; pinned: boolean }
+  | { op: 'set_settled'; thread: string; settled: boolean }
+  | { op: 'set_archived'; thread: string; archived: boolean }
+  | { op: 'start_fresh'; thread: string; turn: string }
+  | { op: 'list_changes'; thread: string }
+  | { op: 'read_change'; thread: string; change: string }
   | { op: 'outcome'; of: string }
   | { op: 'ping' };
+
+type WithoutThread<O> = O extends { thread: string } ? Omit<O, 'thread'> : never;
+
+/** What a computer that offers `organize` does with a thread. */
+export type Organize = WithoutThread<
+  Extract<
+    Op,
+    {
+      op:
+        | 'resume_queue'
+        | 'remove_queued'
+        | 'rename'
+        | 'set_pinned'
+        | 'set_settled'
+        | 'set_archived'
+        | 'start_fresh';
+    }
+  >
+>;
+
+/** The parts that a computer may have or not, as `hello` names them. */
+export type Feature = 'organize' | 'changes';
 
 /** The protocol versions this app speaks. */
 export const PROTOCOL = { min: 1, max: 1 };
@@ -293,6 +341,7 @@ export const LIMITS = {
   /** A prompt, or the text that goes with a denial. */
   textBytes: 200 * 1024,
   deviceNameChars: 64,
+  titleChars: 120,
 };
 
 export function byteLength(text: string): number {

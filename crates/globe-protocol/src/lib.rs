@@ -4,12 +4,14 @@
 //! The host reads what a phone sends only with [`ClientMessage::parse`], which
 //! refuses what it must before any of it is used.
 
+mod changes;
 mod client;
 mod error;
 mod host;
 pub mod limits;
 mod thread;
 
+pub use changes::{Area, ChangeDiff, ChangeKind, ChangeList, ChangedFile};
 pub use client::{Answer, ClientMessage, Op, Rejected};
 pub use error::{Error, ErrorCode, Side};
 pub use host::{Body, Hello, Host, HostMessage, Response};
@@ -31,6 +33,14 @@ pub struct Versions {
 
 /// What this host speaks.
 pub const VERSIONS: Versions = Versions { min: 1, max: 1 };
+
+/// A part that a host names in `hello.features`: it can organize threads and
+/// their queues.
+pub const ORGANIZE: &str = "organize";
+/// Another such part: it shows what an agent changed.
+pub const CHANGES: &str = "changes";
+/// Every part that this host has.
+pub const FEATURES: [&str; 2] = [ORGANIZE, CHANGES];
 
 impl Versions {
     /// Whether an app may use `version`, or else which side has to be updated.
@@ -112,6 +122,14 @@ text! { SpaceId, opaque }
 text! { ThreadId, opaque }
 text! { TurnId, opaque }
 text! { ItemId, opaque }
+text! {
+    /// Names one prompt that waits in a queue, whoever wrote it.
+    QueuedId, opaque
+}
+text! {
+    /// Names one changed file, as it was in a list. It is no path.
+    ChangeId, opaque
+}
 text! {
     /// Names one request to the user. An answer has to name it exactly.
     RequestId, opaque

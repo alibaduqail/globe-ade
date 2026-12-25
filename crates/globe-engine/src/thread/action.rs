@@ -160,7 +160,11 @@ impl Thread {
             }
             Action::ResumeQueue { .. } => return self.resume_queue(catalog).map(done),
             Action::TakeQueued { .. } => return self.take_queued().map(Done::Text),
-            Action::RemoveQueued { .. } => return self.remove_queued().map(done),
+            Action::RemoveQueued { .. } => {
+                let first = self.queue().names().next().map(str::to_owned);
+                let first = first.ok_or(Refusal::NothingQueued)?;
+                return self.remove_queued(&first).map(done);
+            }
             Action::StartFresh(turn) => return self.start_fresh(turn).map(done),
             Action::SetPermissions(permissions) => {
                 return self.set_permissions(permissions).map(done);

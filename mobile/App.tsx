@@ -2,17 +2,22 @@
 // `src/ui/phone.ts`.
 
 import { DarkTheme, NavigationContainer, useNavigationContainerRef } from '@react-navigation/native';
-import { createNativeStackNavigator } from '@react-navigation/native-stack';
+import {
+  createNativeStackNavigator,
+  type NativeStackNavigationOptions,
+} from '@react-navigation/native-stack';
 import { useCallback, useEffect, useState } from 'react';
 import { Linking } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { AccountScreen } from './src/screens/Account.tsx';
 import { Requests } from './src/screens/Approve.tsx';
+import { ChangeScreen, ChangesScreen } from './src/screens/Changes.tsx';
 import { HomeScreen } from './src/screens/Home.tsx';
 import { JoinScreen } from './src/screens/Join.tsx';
 import { ModelScreen } from './src/screens/Model.tsx';
 import { NewThreadScreen } from './src/screens/NewThread.tsx';
 import { PairScreen } from './src/screens/Pair.tsx';
+import { RenameScreen } from './src/screens/Rename.tsx';
 import type { Routes } from './src/screens/routes.ts';
 import { StartScreen } from './src/screens/Start.tsx';
 import { ThreadScreen } from './src/screens/Thread.tsx';
@@ -31,6 +36,14 @@ const theme = {
     primary: colors.tint,
     border: colors.line,
   },
+};
+
+const sheet: NativeStackNavigationOptions = {
+  headerShown: false,
+  presentation: 'formSheet',
+  sheetAllowedDetents: [0.72, 1],
+  sheetGrabberVisible: true,
+  contentStyle: { backgroundColor: colors.background },
 };
 
 /** A pairing link that opened the app, until the pairing screen takes it. */
@@ -80,6 +93,12 @@ export default function App() {
                 <Stack.Screen name="Home" component={HomeScreen} options={{ headerShown: false }} />
                 <Stack.Screen name="Thread" component={ThreadScreen} />
                 <Stack.Screen
+                  name="Changes"
+                  component={ChangesScreen}
+                  options={{ title: 'Changes' }}
+                />
+                <Stack.Screen name="Change" component={ChangeScreen} options={{ title: '' }} />
+                <Stack.Screen
                   name="NewThread"
                   component={NewThreadScreen}
                   options={{ title: 'New thread' }}
@@ -87,14 +106,12 @@ export default function App() {
                 <Stack.Screen
                   name="Model"
                   component={ModelScreen}
-                  options={{
-                    title: 'Model and effort',
-                    headerShown: false,
-                    presentation: 'formSheet',
-                    sheetAllowedDetents: [0.72, 1],
-                    sheetGrabberVisible: true,
-                    contentStyle: { backgroundColor: colors.background },
-                  }}
+                  options={{ title: 'Model and effort', ...sheet }}
+                />
+                <Stack.Screen
+                  name="Rename"
+                  component={RenameScreen}
+                  options={{ title: 'Rename', ...sheet }}
                 />
               </>
             ) : pairFirst ? null : (

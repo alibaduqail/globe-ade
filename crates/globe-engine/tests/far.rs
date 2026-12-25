@@ -10,7 +10,7 @@ mod road;
 
 use computer::{ALLOW, Computer, DENY, INTERRUPT, Keys, QUESTION, TEXT, finish, replay};
 use globe_core::{
-    runtime::Permissions,
+    runtime::{Permissions, Update},
     session::{BlockState, ItemContent, Outcome, TurnState},
 };
 use globe_engine::{
@@ -405,6 +405,140 @@ fn settings_chosen_here_go_with_the_next_prompt() {
     thread.desk(Action::Submit("Again.".into())).unwrap();
     until(&thread, "sent", |t| t.preparing().is_none());
     assert_eq!(pair.there().choice(), opus, "{:?}", thread.error());
+}
+
+#[test]
+fn a_thread_is_organized_from_here() {
+    let pair = Pair::new(&replay(TEXT, &[]));
+    let (thread, _look) = pair.started("Hello.");
+    until(&thread, "finished", |t| finished(t, 1));
+    let there = pair.there();
+    let marks = |t: &ThreadHandle| t.read(|t| (t.summary().pinned, t.settled(), t.archived()));
+    let act = |action: Action, wanted: (bool, bool, bool)| {
+        assert!(thread.allows(&action));
+        assert_eq!(thread.desk(action), Ok(Done::Yes));
+        until(&thread, "organized", |t| marks(t) == wanted);
+        assert_eq!(marks(&there), wanted);
+    };
+    act(Action::TogglePin, (true, false, false));
+    assert!(thread.read(|t| t.can_settle()));
+    act(Action::ToggleSettled, (true, true, false));
+    assert_eq!(thread.desk(Action::TogglePin), Err(Refusal::Settled));
+    act(Action::ToggleSettled, (true, false, false));
+    act(Action::ToggleArchive, (true, false, true));
+    assert_eq!(thread.desk(Action::TogglePin), Err(Refusal::Archived));
+    act(Action::ToggleArchive, (true, false, false));
+    let title = |t: &ThreadHandle| t.read(|t| t.summary().title.to_string());
+    let rename = |name: &str| thread.desk(Action::Rename(name.into()));
+    assert_eq!(rename(" \n "), Err(Refusal::Empty));
+    assert_eq!(rename(" Two\nlines "), Ok(Done::Yes));
+    until(&thread, "renamed", |t| title(t) == "Two lines");
+    assert_eq!(title(&there), "Two lines");
+    // The buttons stay without a connection, and say why they do nothing.
+    pair.road.close();
+    until(&thread, "offline", |t| !t.read(|t| t.current()));
+    assert!(thread.allows(&Action::TogglePin));
+    let refused = thread.desk(Action::TogglePin);
+    let why = "Studio can’t be reached. Nothing was changed.";
+    assert_eq!(refused, Err(Refusal::Failed(why.into())));
+}
+
+#[test]
+fn a_lost_session_is_left_from_here() {
+    let pair = Pair::new(&replay(TEXT, &[]));
+    let (thread, _look) = pair.started("Hello.");
+    until(&thread, "finished", |t| finished(t, 1));
+    assert_eq!(thread.desk(Action::StartFresh(0)), Err(Refusal::Outdated));
+    pair.there()
+        .feed([Update::Event(globe_core::session::Event::ResumeFailed)]);
+    until(&thread, "lost", |t| t.read(|t| t.session_lost()));
+    assert_eq!(thread.desk(Action::StartFresh(0)), Ok(Done::Yes));
+    until(&thread, "fresh", |t| !t.read(|t| t.session_lost()));
+    assert_eq!(thread.error(), None);
+}
+
+/// A thread with three prompts in a paused queue, all written there.
+fn paused(pair: &Pair) -> (ThreadHandle, Look) {
+    let (thread, look) = pair.started("First.");
+    until(&thread, "running", |t| text(t).contains("lets you"));
+    let there = pair.there();
+    for next in ["One.", "Two.", "Three."] {
+        there.desk(Action::Enqueue(next.into())).unwrap();
+    }
+    there.desk_with(|thread| thread.shutdown());
+    until(&thread, "paused", |t| {
+        t.queue().paused() && t.queue().len() == 3 && !t.busy()
+    });
+    thread.take_news();
+    (thread, look)
+}
+
+fn waiting(thread: &ThreadHandle) -> Vec<String> {
+    let queue = thread.queue();
+    queue.prompts().map(|(_, text)| text.to_owned()).collect()
+}
+
+#[test]
+fn a_paused_queue_is_edited_and_resumed_from_here() {
+    let pair = Pair::new(&replay(TEXT, &[(" second (", "go")]));
+    let (thread, _look) = paused(&pair);
+    let first = thread.queue().taken();
+    assert_eq!(thread.desk(Action::TakeQueued { first }), Ok(Done::Yes));
+    until(&thread, "given back", |t| {
+        t.read(|t| t.record().draft == "One.") && t.queue().len() == 2
+    });
+    assert_eq!(thread.take_news().returned, ["One."]);
+    // The button was drawn beside the one that is gone.
+    let late = Action::RemoveQueued { first };
+    assert_eq!(thread.desk(late), Ok(Done::No));
+    let first = thread.queue().taken();
+    let remove = Action::RemoveQueued { first };
+    assert_eq!(thread.desk(remove), Ok(Done::Yes));
+    until(&thread, "removed", |t| t.queue().len() == 1);
+    assert_eq!(waiting(&pair.there()), ["Three."]);
+    pair.computer.release("go");
+    let first = thread.queue().taken();
+    assert_eq!(thread.desk(Action::ResumeQueue { first }), Ok(Done::Yes));
+    until(&thread, "finished", |t| finished(t, 2));
+    assert_eq!(shown(&thread)[1].0.as_deref(), Some("Three."));
+    assert_eq!(thread.error(), None);
+}
+
+/// Wherever the connection ends, the text is in the composer. It is in the
+/// queue as well only if it was never taken out.
+#[test]
+fn a_prompt_taken_back_is_never_lost() {
+    for (cut, stays) in [
+        (Cut::Before("\"remove_queued\""), true),
+        (Cut::After("\"remove_queued\""), false),
+    ] {
+        for closes in [false, true] {
+            let mut pair = Pair::new(&replay(TEXT, &[(" second (", "go")]));
+            let (thread, look) = paused(&pair);
+            pair.road.cut_at(cut);
+            let first = thread.queue().taken();
+            thread.desk(Action::TakeQueued { first }).unwrap();
+            pair.window.until("cut", |_| pair.road.was_cut());
+            let draft = |t: &ThreadHandle| t.read(|t| t.record().draft.clone());
+            if closes {
+                drop((thread, look));
+                pair.reopen();
+                pair.window.connected();
+                let thread = pair.window.only_thread();
+                until(&thread, "given back", |t| draft(t) == "One.");
+            } else {
+                until(&thread, "given back", |t| draft(t) == "One.");
+                assert_eq!(thread.take_news().returned, ["One."]);
+                assert_eq!(thread.error().is_some(), stays);
+            }
+            let left = waiting(&pair.there());
+            assert_eq!(left.contains(&"One.".into()), stays, "{cut:?} {closes}");
+            // It ends once the file is saved.
+            pair.window.engine.shutdown();
+            let file = fs::read_to_string(pair.here.path().join("unsent.json")).unwrap();
+            assert!(!file.contains("taken"), "{file}");
+        }
+    }
 }
 
 // A connection that ends
@@ -858,6 +992,65 @@ fn a_new_thread_never_shows_twice() {
 // What never happens here
 
 /// One of each action. A new one has to be added here to compile.
+#[test]
+fn what_an_agent_changed_there_is_read_here() {
+    let pair = Pair::with(&replay(TEXT, &[]), |computer| {
+        let project = computer.project();
+        computer::git(&project, &["init", "-b", "main"]);
+        computer::git(&project, &["commit", "--allow-empty", "-m", "Base"]);
+        let mut record = Record::new(project);
+        record.session.import_exchange("Hi".into(), "Hello".into());
+        let (_, root) = computer.branched(record);
+        fs::write(root.join("new.txt"), "First.\n").unwrap();
+    });
+    let thread = pair.window.only_thread();
+    assert!(thread.shows_changes());
+    // Nobody has to look at the thread for it.
+    let list = within(thread.list_changes().recv())
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let [file] = &list.files[..] else {
+        panic!("{list:?}");
+    };
+    assert_eq!((file.path.as_str(), file.added), ("new.txt", Some(1)));
+    let read = || {
+        within(thread.read_change(file.id.clone()).recv())
+            .unwrap()
+            .unwrap()
+    };
+    assert!(read().unwrap().diff.ends_with("\n+First.\n"));
+
+    // The answer never comes, and the one who waits hears so.
+    pair.road.cut_at(Cut::Unheard("change_diff"));
+    let lost = read().unwrap_err();
+    assert_eq!(lost.message, "Studio can’t be reached.");
+    assert!(pair.road.was_cut());
+    let new = pair.new_thread();
+    assert!(!new.shows_changes());
+}
+
+#[test]
+fn an_older_globe_is_never_asked_for_changes() {
+    let here = tempfile::tempdir().unwrap();
+    let (dial, dials) = puppet();
+    let window = Window::open(here.path(), Auth::Channel, dial);
+    let end = within(dials.recv()).unwrap().unwrap();
+    end.greet_as(&["organize"], &["thread-1"]);
+    window.connected();
+    let thread = window.only_thread();
+    assert!(!thread.shows_changes());
+    let refused = within(thread.list_changes().recv()).unwrap().unwrap();
+    assert_eq!(
+        refused.unwrap_err().message,
+        "Update Globe on your computer to do that."
+    );
+    window.engine.shutdown();
+    while let Ok(text) = end.incoming.recv_blocking() {
+        assert!(!text.contains("list_changes"), "{text}");
+    }
+}
+
 fn actions(thread: &ThreadHandle) -> Vec<Action> {
     let request = globe_core::session::RequestId::new("request-1");
     let all = vec![
@@ -946,7 +1139,19 @@ fn kind(action: &Action) -> usize {
 /// would leave a mark if anything started it.
 #[test]
 fn no_action_runs_or_saves_anything_here() {
-    let (window, _dials, end, here) = puppet_pair();
+    // A Globe from before others could organize its threads, and one of today.
+    for features in [&[][..], &["organize", "something-new"]] {
+        no_action_of(features);
+    }
+}
+
+fn no_action_of(features: &[&str]) {
+    let here = tempfile::tempdir().unwrap();
+    let (dial, dials) = puppet();
+    let window = Window::open(here.path(), Auth::Channel, dial);
+    let end = within(dials.recv()).unwrap().unwrap();
+    end.greet_as(features, &["../../etc/passwd"]);
+    window.connected();
     let mark = here.path().join("ran");
     let program = here.path().join("agent");
     globe_testing::script(
@@ -984,6 +1189,10 @@ fn no_action_runs_or_saves_anything_here() {
             });
             for action in actions(thread) {
                 let allowed = thread.allows(&action);
+                let organizes = matches!(kind(&action), 1 | 9..=11 | 17..=19 | 22);
+                let offered = !features.is_empty() && thread.id() == known.id();
+                let elsewhere = matches!(kind(&action), 24 | 25) || organizes && !offered;
+                assert_eq!(allowed, !elsewhere, "{action:?}");
                 let acted = thread.desk(action.clone());
                 assert_eq!(acted == Err(Refusal::Elsewhere), !allowed, "{action:?}");
                 assert_eq!(thread.agent(), None, "{action:?}");
@@ -996,7 +1205,6 @@ fn no_action_runs_or_saves_anything_here() {
                     assert!(!thread.needs_worktree() && !thread.can_branch());
                     assert!(thread.record().worktree().is_none());
                     assert!(!thread.archived() && !thread.settled());
-                    assert!(!thread.can_settle());
                     let project = &thread.record().project;
                     assert!(project.starts_with("/dev/null"));
                     assert!(fs::create_dir_all(project).is_err());

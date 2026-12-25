@@ -18,6 +18,8 @@ pub const CLIENT_MESSAGE_BYTES: usize = 1024 * 1024;
 /// Binds what a client sends: a prompt, or the text that goes with a denial.
 pub const PROMPT_BYTES: usize = 200 * 1024;
 pub const DEVICE_NAME_CHARS: usize = 64;
+/// Binds what a client sends: the new title of a thread.
+pub const TITLE_CHARS: usize = 120;
 pub const ID_BYTES: usize = 200;
 pub const MODEL_WORD_BYTES: usize = 180;
 /// The largest whole number every JSON reader keeps exactly.
@@ -31,6 +33,20 @@ pub const SNAPSHOT_TURNS: usize = 20;
 /// Binds the host: a snapshot or a `load_earlier` also ends once its turns reach
 /// this much JSON. It always has at least the newest turn, however large.
 pub const SNAPSHOT_BYTES: usize = 512 * 1024;
+
+/// Binds the host: the files in one list of changes.
+pub const CHANGED_FILES: usize = 500;
+/// Binds the host: the text of one diff, which ends with a whole line.
+pub const DIFF_BYTES: usize = 256 * 1024;
+/// Binds the host: what it says when it could not read them, in characters.
+pub const ERROR_CHARS: usize = 1_000;
+/// Binds the host: how long Git may take for one list or one diff.
+pub const GIT_LIMIT: Duration = Duration::from_secs(20);
+/// Binds the host: the lists and diffs it makes at once, for all connections.
+pub const GIT_JOBS: usize = 3;
+/// Binds the host: the lists and diffs one connection may wait for. They are
+/// made one after the other.
+pub const PENDING_READS: usize = 4;
 
 /// Binds the host: the wrong tries, over all connections, that end a code.
 pub const PAIRING_ATTEMPTS: u32 = 5;

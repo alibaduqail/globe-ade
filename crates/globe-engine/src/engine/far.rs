@@ -11,6 +11,7 @@
     clippy::indexing_slicing
 )]
 
+mod changes;
 mod turns;
 mod unsent;
 
@@ -24,6 +25,7 @@ use crate::{
     },
 };
 use async_channel::{Receiver, Sender};
+use changes::Reader;
 use futures_lite::future;
 use globe_client::{Auth, Client, Out, Outcome, Reach, Told};
 use globe_core::{
@@ -36,7 +38,10 @@ use globe_protocol::{
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::{self, JoinHandle},
     time::Instant,
 };
@@ -88,6 +93,10 @@ pub(super) struct Port {
     name: String,
     asks: Sender<Ask>,
     reach: Mutex<Reach>,
+    /// The computer lets others organize its threads, as far as is known.
+    organize: AtomicBool,
+    /// It shows what their agents changed.
+    changes: AtomicBool,
     /// The spaces there are, by the project of their copies.
     spaces: Mutex<HashMap<PathBuf, SpaceId>>,
     driver: Mutex<Option<JoinHandle<()>>>,
@@ -98,6 +107,7 @@ enum Ask {
     Wish(String, Wish),
     Look(String, bool),
     Earlier(String),
+    Read(String, Reader),
     Retry,
     End,
 }
@@ -155,6 +165,8 @@ impl Engine {
                 name: computer.name.clone(),
                 asks,
                 reach: Mutex::new(Reach::Off),
+                organize: AtomicBool::new(false),
+                changes: AtomicBool::new(false),
                 spaces: Mutex::default(),
                 driver: Mutex::default(),
             }),
@@ -268,9 +280,14 @@ impl ThreadHandle {
     }
 
     /// Whether this thread can do this kind of thing at all. One on another
-    /// computer lacks what the remote protocol lacks, so hide its buttons.
+    /// computer lacks what the Globe there doesn't offer, so hide its buttons.
+    /// Ask again after [`Far::Reach`], as that Globe may be another version.
     pub fn allows(&self, action: &Action) -> bool {
-        self.engine.0.far.is_none() || !action.elsewhere()
+        let Some(port) = &self.engine.0.far else {
+            return true;
+        };
+        let organize = port.organize.load(Ordering::Relaxed);
+        !action.elsewhere(organize && self.read(Thread::exists_elsewhere))
     }
 
     /// Takes an action on a copy, and asks the computer for the rest of it.
@@ -284,6 +301,7 @@ impl ThreadHandle {
         }
         let line = Line {
             connected: *lock(&port.reach) == Reach::Connected,
+            organize: port.organize.load(Ordering::Relaxed),
             space: lock(&port.spaces)
                 .get(&inner.thread.record().project)
                 .cloned(),
@@ -343,6 +361,12 @@ enum Awaited {
         declined: Option<String>,
     },
     Read,
+    /// The copy.
+    Organize(String),
+    Take {
+        copy: String,
+        text: String,
+    },
 }
 
 struct Driver {
@@ -356,6 +380,7 @@ struct Driver {
     /// Each space ever seen, by the project of its copies.
     spaces: HashMap<PathBuf, SpaceId>,
     awaited: HashMap<MessageId, Awaited>,
+    reading: HashMap<MessageId, Reader>,
     /// The new threads whose first prompt is on its way.
     starting: HashSet<String>,
     /// Threads that may be one of those.
@@ -412,6 +437,7 @@ impl Driver {
             by_name: HashMap::new(),
             spaces: HashMap::new(),
             awaited: HashMap::new(),
+            reading: HashMap::new(),
             starting: HashSet::new(),
             unclear: Vec::new(),
             unsent,
@@ -486,12 +512,16 @@ impl Driver {
                 if kept.there.is_none() {
                     self.starting.insert(id.clone());
                 }
-                let awaited = Awaited::Prompt {
-                    copy: id.clone(),
-                    text: sent.text,
-                    lost: true,
-                    told: false,
-                    unsure: None,
+                let (copy, text) = (id.clone(), sent.text);
+                let awaited = match sent.taken {
+                    true => Awaited::Take { copy, text },
+                    false => Awaited::Prompt {
+                        copy,
+                        text,
+                        lost: true,
+                        told: false,
+                        unsure: None,
+                    },
                 };
                 self.awaited.insert(sent.id.clone(), awaited);
                 self.client
@@ -536,6 +566,7 @@ impl Driver {
                     self.client.load_earlier(there);
                 }
             }
+            Ask::Read(copy, reader) => self.read(&copy, reader),
             Ask::Retry => self.client.retry(Instant::now()),
             Ask::End => {}
         }
@@ -564,7 +595,7 @@ impl Driver {
                 }
                 // Nothing goes out before it is written down, so that a later
                 // start can ask what became of it.
-                if let Err(why) = self.write_down(&copy, &id, &text) {
+                if let Err(why) = self.write_down(&copy, &id, &text, false) {
                     self.unsent.settle(&id);
                     self.starting.remove(&copy);
                     let why = format!("{why} Nothing was sent.");
@@ -585,6 +616,16 @@ impl Driver {
                 declined,
             },
             Asks::Read => Awaited::Read,
+            Asks::Organize => Awaited::Organize(copy),
+            Asks::Take(text) => {
+                // Once it is out of the queue there, only this side has the text.
+                if let Err(why) = self.write_down(&copy, &id, &text, true) {
+                    self.unsent.settle(&id);
+                    let why = format!("{why} The message stays in the queue.");
+                    return self.act(&copy, |thread| thread.report(why));
+                }
+                Awaited::Take { copy, text }
+            }
         };
         self.awaited.insert(id.clone(), awaited);
         self.client.change(id, *op);
@@ -666,7 +707,13 @@ impl Driver {
         }
     }
 
-    fn write_down(&mut self, copy: &str, id: &MessageId, text: &str) -> Result<(), String> {
+    fn write_down(
+        &mut self,
+        copy: &str,
+        id: &MessageId,
+        text: &str,
+        taken: bool,
+    ) -> Result<(), String> {
         self.note(copy);
         let kept = self.kept(copy).ok_or("This space is gone.")?;
         // The same one again after nobody could tell.
@@ -675,6 +722,7 @@ impl Driver {
             id: id.clone(),
             text: text.into(),
             queued: false,
+            taken,
         });
         self.unsent.save()
     }
@@ -762,6 +810,7 @@ impl Driver {
                 });
             }
             Told::Result { id, outcome } => self.result(&id, outcome),
+            Told::Read { id, result } => self.read_result(&id, result),
             // Nobody asked who is there.
             Told::Found(_) => {}
         }
@@ -794,10 +843,17 @@ impl Driver {
 
     fn reached(&mut self, reach: Reach) {
         let connected = reach == Reach::Connected;
+        self.reading_lost();
         if let Some(port) = &self.engine.0.far {
             *lock(&port.reach) = reach;
         }
         if connected {
+            if let Some(port) = &self.engine.0.far {
+                let organize = self.client.offers(protocol::ORGANIZE);
+                port.organize.store(organize, Ordering::Relaxed);
+                let changes = self.client.offers(protocol::CHANGES);
+                port.changes.store(changes, Ordering::Relaxed);
+            }
             self.client.list_models();
         } else {
             for slot in self.engine.slots() {
@@ -993,7 +1049,7 @@ impl Driver {
                     format!("The agent’s program isn’t installed on {name}.")
                 }
                 ErrorCode::CouldNotSave => format!("{name} couldn’t save this. Nothing was sent."),
-                ErrorCode::Archived => format!("This thread is archived. Restore it on {name}."),
+                ErrorCode::Archived => "This thread is archived. Restore it first.".into(),
                 _ => error.message.clone(),
             }),
             Outcome::NotSent => Some(format!("{name} can’t be reached. Nothing was sent.")),
@@ -1028,7 +1084,34 @@ impl Driver {
                     news.notices.extend(declined.map(Notice::Declined));
                 });
             }
+            Some(Awaited::Organize(copy)) => self.organized(&copy, &outcome, why),
+            Some(Awaited::Take { copy, text }) => {
+                self.unsent.settle(id);
+                // Better twice than nowhere.
+                if matches!(outcome, Outcome::Done | Outcome::Unknown) {
+                    self.give_back(&copy, &text);
+                }
+                self.client.give_up(id);
+                self.organized(&copy, &outcome, why);
+                self.save_results();
+            }
             Some(Awaited::Read) | None => {}
+        }
+    }
+
+    fn organized(&self, copy: &str, outcome: &Outcome, why: Option<String>) {
+        let name = &self.computer.name;
+        let why = match outcome {
+            // The queue has moved on, or the thread is gone. Both show.
+            Outcome::Refused(error) if error.code == ErrorCode::NotFound => None,
+            Outcome::NotSent => Some(format!("{name} can’t be reached. Nothing was changed.")),
+            Outcome::Unknown => Some(format!(
+                "Globe can’t tell whether {name} did this. Look at the thread."
+            )),
+            _ => why,
+        };
+        if let Some(why) = why {
+            self.act(copy, |thread| thread.report(why));
         }
     }
 

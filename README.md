@@ -126,7 +126,7 @@ Good to know:
 - Nobody gets in with your GitHub or Apple account alone. A device that you already have must approve each new one.
 - Any of your phones and computers can use the others with all that Globe can do there. If you lose one, remove it at once in **Settings**, then **Globe Connect**. A server can be opened but can't open the others.
 - A computer has to be awake. For agents that never stop, [set up a server](#keep-agents-running-on-a-server).
-- Files, changes, the terminal and Run work only on the computer that has the project.
+- On your phone, a thread's menu shows what the agent changed. Files, the terminal and Run work only on the computer that has the project.
 
 ## Use your phone through Tailscale
 

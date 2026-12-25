@@ -34,9 +34,7 @@ Then open **Globe ADE** from your apps. The script copies the program to `~/.loc
 
 Globe is developed on a Mac, and its tests also run on Linux. If something is wrong on your desktop, please [open an issue](https://github.com/alibaduqail/globe-ade/issues). If no folder picker opens, install `xdg-desktop-portal-gtk`.
 
-Drag across a sent prompt or reply to select text. Press **Ctrl+C** to copy, then click the message field and press **Ctrl+V** to paste. On macOS use Command+C and Command+V. Right-click a message and choose **Copy message** for the full original text, including Markdown.
-
-Linux shortcuts use Ctrl in place of Command; for example, Ctrl+N opens a new thread and Ctrl+, opens settings. Globe looks for Claude Code and Codex in `/usr/bin`, `/usr/local/bin`, and `~/.local/bin`.
+On GNOME, Globe opens its window through X11, because GNOME draws a title bar only there.
 
 <details>
 <summary>Build it yourself</summary>
@@ -173,6 +171,7 @@ You can switch between Claude Code and Codex in a thread. The new agent starts w
 
 - Steps such as commands and edits fold into one line. Click it to see them, and click a step for its input and output.
 - Click a path in a reply to open the file at that line.
+- Drag across a prompt or a reply to select text, and press **⌘C** to copy it. Right-click a message and choose **Copy message** for all of it, with its Markdown.
 - The strip at the right edge is a map of the conversation and its scroll bar. Click to jump, or drag to skim.
 - **⌘F** finds words in the thread. Page Up and Page Down scroll while you type.
 - **⌘+**, **⌘−** and **⌘0** change the size of the text in threads, Changes, Files and terminals.

@@ -229,7 +229,7 @@ pub(crate) fn read_sqlite(file: &Path, query: &str, mode: &str) -> Result<Vec<u8
     let limit = Limit::Complete(1 << 30);
     let timeout = Duration::from_secs(120);
     let result =
-        capture(&mut command, timeout, limit, Leftovers::Stop, || false).map_err(|_| ())?;
+        capture(&mut command, timeout, limit, Leftovers::Stop, |_| false).map_err(|_| ())?;
     result.status.success().then_some(result.stdout).ok_or(())
 }
 

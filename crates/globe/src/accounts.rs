@@ -101,7 +101,7 @@ fn run(command: &mut Command, timeout: Duration, cancelled: &AtomicBool) -> Opti
         timeout,
         Limit::Prefix(OUTPUT_LIMIT),
         Leftovers::Stop,
-        || cancelled.load(Ordering::Relaxed),
+        |_| cancelled.load(Ordering::Relaxed),
     )
     .ok()?;
     let bytes = if output.stdout.is_empty() {

@@ -154,15 +154,14 @@ impl Tailscale {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let limit_bytes = Limit::Complete(OUTPUT_BYTES);
-        let output = capture(&mut command, limit, limit_bytes, Leftovers::Stop, || false).map_err(
-            |error| match error.kind() {
+        let output = capture(&mut command, limit, limit_bytes, Leftovers::Stop, |_| false)
+            .map_err(|error| match error.kind() {
                 io::ErrorKind::NotFound => Problem::NotInstalled,
                 io::ErrorKind::PermissionDenied => Problem::PermissionDenied,
                 // Until its extension is allowed on a Mac, it never answers.
                 io::ErrorKind::TimedOut if args.first() == Some(&"status") => Problem::NotRunning,
                 _ => Problem::Failed,
-            },
-        )?;
+            })?;
         match output.status.success() {
             true => Ok(output.stdout),
             false => Err(diagnose(&output.stderr)),

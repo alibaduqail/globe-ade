@@ -1,14 +1,12 @@
 use super::{Closed, Job, Phase, Review, Snapshot};
-use crate::press::{Press, Serial};
+use crate::{
+    press::{Press, Serial},
+    ui::{self, Button, button},
+};
 use globe_core::git::{Area, Change};
 use gpui::{prelude::*, *};
 use gpui_component::input::Input;
 use std::ffi::OsStr;
-
-const MUTED: u32 = 0xaaa7b7;
-const LAVENDER: u32 = 0xd5cafc;
-const RED: u32 = 0xffafa8;
-const GREEN: u32 = 0xa9e3c1;
 
 fn bar() -> Div {
     div()
@@ -17,7 +15,7 @@ fn bar() -> Div {
         .flex_shrink_0()
         .px(px(14.))
         .gap(px(8.))
-        .border_color(rgba(0xffffff13))
+        .border_color(ui::BORDER)
 }
 
 fn label(text: impl IntoElement) -> Div {
@@ -37,53 +35,43 @@ fn path_label(path: &OsStr) -> String {
 }
 
 impl Review {
-    fn button(
+    /// A button that acts on what is on screen. `why` dims it.
+    fn act(
         &self,
-        id: &'static str,
-        title: &'static str,
-        enabled: bool,
+        button: Button,
+        why: Option<&'static str>,
         cx: &Context<Self>,
         press: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) -> Stateful<Div> {
-        div()
-            .id(id)
-            .debug_selector(move || id.into())
-            .flex()
-            .items_center()
-            .justify_center()
-            .flex_shrink_0()
-            .h(px(29.))
-            .px(px(11.))
-            .rounded(px(8.))
-            .text_color(rgb(0xdddce5))
-            .bg(rgba(0xffffff0c))
-            .child(title)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .when(!enabled, |s| s.opacity(0.4))
-            .when(enabled, |s| {
-                s.cursor_pointer()
-                    .hover(|s| s.opacity(0.8))
-                    .acts_on(Serial(self.revision))
-                    .on_click(cx.listener(move |this, revision, window, cx| {
-                        if Serial(this.revision) == *revision {
-                            press(this, window, cx);
-                        }
-                    }))
-            })
+    ) -> Button {
+        button
+            .when_some(why, Button::off)
+            .acts_on(Serial(self.revision))
+            .on_click(cx.listener(move |this, revision, window, cx| {
+                if Serial(this.revision) == *revision {
+                    press(this, window, cx);
+                }
+            }))
+    }
+
+    /// Why no job can start now.
+    fn waiting(&self) -> Option<&'static str> {
+        match self.phase {
+            Phase::Ready => None,
+            Phase::Confirm { .. } => Some("Answer the question below first"),
+            _ => Some("Wait until Git is done"),
+        }
     }
 
     fn command(
         &self,
-        id: &'static str,
-        title: &'static str,
-        enabled: bool,
+        button: Button,
+        why: Option<&'static str>,
         job: Job,
         cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        self.button(
-            id,
-            title,
-            enabled && matches!(self.phase, Phase::Ready),
+    ) -> Button {
+        self.act(
+            button,
+            why.or(self.waiting()),
             cx,
             move |this, window, cx| {
                 if let Some((title, question)) = job.confirmation(&this.target) {
@@ -117,7 +105,7 @@ impl Review {
             None => self.target.tree.branch.clone(),
         };
         bar()
-            .h(px(53.))
+            .h(ui::HEADER)
             .border_b_1()
             .on_mouse_down(MouseButton::Left, |e, w, _| {
                 if e.click_count == 2 {
@@ -125,28 +113,46 @@ impl Review {
                 }
             })
             .child(
-                self.button("git-back", "‹  Back", !self.busy(), cx, |_, _, cx| {
-                    cx.emit(Closed)
-                }),
+                self.act(
+                    button("git-back", "‹ Chat").small().name("Back to chat"),
+                    self.busy().then_some("Wait until Git is done"),
+                    cx,
+                    |_, _, cx| cx.emit(Closed),
+                ),
             )
             .child(div().font_weight(FontWeight::SEMIBOLD).child("Changes"))
-            .child(label(branch).text_color(rgb(LAVENDER)))
+            .child(label(branch).text_color(ui::ACCENT))
             .child(match &self.phase {
                 Phase::Writing(stop) => {
                     let stopping = stop.stopped();
                     let title = if stopping { "Stopping…" } else { "Stop" };
                     let stop = stop.clone();
-                    self.button("git-stop", title, !stopping, cx, move |_, _, cx| {
-                        stop.now();
-                        cx.notify();
-                    })
+                    self.act(
+                        button("git-stop", title).small(),
+                        stopping.then_some("Git is stopping"),
+                        cx,
+                        move |_, _, cx| {
+                            stop.now();
+                            cx.notify();
+                        },
+                    )
                 }
-                Phase::Reading => self.button("git-refresh", "Loading…", false, cx, |_, _, _| {}),
-                _ => self.command("git-refresh", "Refresh", true, Job::Refresh, cx),
+                Phase::Reading => self.act(
+                    button("git-refresh", "Loading…").small(),
+                    Some("Wait until Git is done"),
+                    cx,
+                    |_, _, _| {},
+                ),
+                _ => self.command(
+                    button("git-refresh", "Refresh").small(),
+                    None,
+                    Job::Refresh,
+                    cx,
+                ),
             })
     }
 
-    fn file_row(&self, index: usize, view: Entity<Self>) -> Stateful<Div> {
+    fn file_row(&self, index: usize, view: Entity<Self>, cx: &App) -> Stateful<Div> {
         let snapshot = self.snapshot.as_ref().expect("loaded file list");
         let file = &snapshot.changes.files[index];
         let area = match file.area {
@@ -157,9 +163,9 @@ impl Review {
             Area::Committed => "Committed",
         };
         let color = match file.kind {
-            'A' | '?' => GREEN,
-            'D' | 'U' => RED,
-            _ => 0xf4c779,
+            'A' | '?' => ui::GOOD,
+            'D' | 'U' => ui::DANGER,
+            _ => ui::WARNING,
         };
         let name = path_label(file.path.file_name().unwrap_or_default());
         let parent = file.path.parent().filter(|p| !p.as_os_str().is_empty());
@@ -177,11 +183,11 @@ impl Review {
             .gap(px(9.))
             .px(px(11.))
             .rounded(px(8.))
-            .when(index == snapshot.index, |s| s.bg(rgba(0xb9a2ff26)))
+            .when(index == snapshot.index, |s| s.bg(ui::SELECTED))
             .child(
                 div()
-                    .text_color(rgb(color))
-                    .font_family("Menlo")
+                    .text_color(color)
+                    .font_family(ui::code(cx))
                     .child(file.kind.to_string()),
             )
             .child(
@@ -193,7 +199,7 @@ impl Review {
                         div()
                             .truncate()
                             .text_size(px(11.))
-                            .text_color(rgb(MUTED))
+                            .text_color(ui::MUTED)
                             .child(detail),
                     ),
             )
@@ -202,7 +208,7 @@ impl Review {
                 |s| {
                     let changes = snapshot.changes.clone();
                     s.cursor_pointer()
-                        .hover(|s| s.bg(rgba(0xffffff0b)))
+                        .hover(|s| s.bg(ui::HOVER))
                         .acts_on(Serial(self.revision))
                         .on_click(move |revision, window, cx| {
                             view.update(cx, |this, cx| {
@@ -217,7 +223,7 @@ impl Review {
 
     fn patch_header(&self, file: &Change, cx: &Context<Self>) -> Div {
         let mut header = bar()
-            .h(px(46.))
+            .h(ui::HEADER)
             .border_b_1()
             .child(label(path_label(file.path.as_os_str())).font_weight(FontWeight::MEDIUM));
         match file.area {
@@ -227,23 +233,25 @@ impl Review {
                         '?' => "Delete…",
                         _ => "Discard…",
                     };
-                    let job = Job::Discard(file.clone());
-                    header = header.child(
-                        self.command("git-discard", title, true, job, cx)
-                            .text_color(rgb(RED)),
-                    );
+                    header = header.child(self.command(
+                        button("git-discard", title).small().danger(),
+                        None,
+                        Job::Discard(file.clone()),
+                        cx,
+                    ));
                 }
                 let job = Job::Stage(vec![file.clone()]);
                 header.child(
-                    self.command("git-stage", "Stage", true, job, cx)
-                        .text_color(rgb(GREEN)),
+                    self.command(button("git-stage", "Stage").small(), None, job, cx),
                 )
             }
-            Area::Staged => {
-                let job = Job::Unstage(vec![file.clone()]);
-                header.child(self.command("git-unstage", "Unstage", true, job, cx))
-            }
-            Area::Committed => header.child(div().text_color(rgb(MUTED)).child("Committed")),
+            Area::Staged => header.child(self.command(
+                button("git-unstage", "Unstage").small(),
+                None,
+                Job::Unstage(vec![file.clone()]),
+                cx,
+            )),
+            Area::Committed => header.child(div().text_color(ui::MUTED).child("Committed")),
         }
     }
 
@@ -254,14 +262,14 @@ impl Review {
                 .debug_selector(|| "git-empty".into())
                 .items_center()
                 .justify_center()
-                .text_color(rgb(MUTED))
+                .text_color(ui::MUTED)
                 .child("No changes in this worktree.");
         };
         let view = cx.entity();
         let files = div()
             .flex_shrink_0()
             .p(px(7.))
-            .border_color(rgba(0xffffff13))
+            .border_color(ui::BORDER)
             .when(narrow, |s| s.h(relative(0.32)).border_b_1())
             .when(!narrow, |s| {
                 s.w(relative(0.29)).max_w(px(310.)).border_r_1()
@@ -272,7 +280,7 @@ impl Review {
                     snapshot.changes.files.len(),
                     move |range, _, cx| {
                         range
-                            .map(|i| view.read(cx).file_row(i, view.clone()))
+                            .map(|i| view.read(cx).file_row(i, view.clone(), cx))
                             .collect()
                     },
                 )
@@ -292,13 +300,13 @@ impl Review {
                 div()
                     .debug_selector(|| "git-preview-error".into())
                     .p(px(14.))
-                    .text_color(rgb(RED))
+                    .text_color(ui::DANGER)
                     .child(error.clone()),
             ),
             Ok(patch) if patch.rows.is_empty() => diff.child(
                 div()
                     .p(px(14.))
-                    .text_color(rgb(MUTED))
+                    .text_color(ui::MUTED)
                     .child("No text changes."),
             ),
             Ok(patch) => {
@@ -308,10 +316,10 @@ impl Review {
                         .flex_1()
                         .min_h_0()
                         .overflow_hidden()
-                        .bg(rgb(0x17171b))
+                        .bg(ui::SUNKEN)
                         .child(
-                            list(self.lines.clone(), move |i, _, _| {
-                                line(i, &rows[i]).into_any_element()
+                            list(self.lines.clone(), move |i, _, cx| {
+                                line(i, &rows[i], cx).into_any_element()
                             })
                             .size_full()
                             .py(px(8.)),
@@ -328,7 +336,7 @@ impl Review {
             .flex_col()
             .flex_shrink_0()
             .border_t_1()
-            .border_color(rgba(0xffffff13))
+            .border_color(ui::BORDER)
             .py(px(12.))
             .gap(px(9.));
         if let Phase::Confirm {
@@ -351,15 +359,20 @@ impl Review {
                     // Keep confirmation away from the original Push and Merge buttons.
                     bar()
                         .child(
-                            self.button("git-cancel", "Cancel", true, cx, |this, _, cx| {
+                            self.act(button("git-cancel", "Cancel"), None, cx, |this, _, cx| {
                                 this.set_phase(Phase::Ready, cx)
                             }),
                         )
                         .child(
-                            self.button("git-confirm", title, true, cx, move |this, w, cx| {
-                                this.start(job.clone(), w, cx)
-                            })
-                            .bg(rgb(0x6e3e46)),
+                            self.act(
+                                button("git-confirm", *title).map(|confirm| match job {
+                                    Job::Discard(..) => confirm.danger(),
+                                    _ => confirm.main(),
+                                }),
+                                None,
+                                cx,
+                                move |this, w, cx| this.start(job.clone(), w, cx),
+                            ),
                         ),
                 );
         }
@@ -375,23 +388,26 @@ impl Review {
             if count == 1 { "commit" } else { "commits" },
             base.map_or_else(|| "No base branch".into(), |b| format!("Base  {b}"))
         );
+        let nothing = if changes.branch.is_none() {
+            Some("This folder isn’t on a branch right now")
+        } else {
+            (count == 0).then_some("Commit something first")
+        };
         let message = self.message.read(cx).value();
         footer
             .when(any_staged || !working.is_empty(), |footer| {
                 footer.child(
                     bar()
-                        .child(label(uncommitted).text_color(rgb(MUTED)))
+                        .child(label(uncommitted).text_color(ui::MUTED))
                         .child(self.command(
-                            "git-stage-all",
-                            "Stage all",
-                            !working.is_empty(),
+                            button("git-stage-all", "Stage all").small(),
+                            working.is_empty().then_some("Everything is staged"),
                             Job::Stage(working),
                             cx,
                         ))
                         .child(self.command(
-                            "git-unstage-all",
-                            "Unstage all",
-                            any_staged,
+                            button("git-unstage-all", "Unstage all").small(),
+                            (!any_staged).then_some("Nothing is staged"),
                             Job::Unstage(staged),
                             cx,
                         )),
@@ -412,35 +428,42 @@ impl Review {
                     )
                     .child(
                         self.command(
-                            "git-commit",
-                            "Commit staged",
-                            any_staged && !message.trim().is_empty(),
+                            button("git-commit", "Commit staged").main(),
+                            match (any_staged, message.trim().is_empty()) {
+                                (false, _) => Some("Stage a file and write a message first"),
+                                (true, true) => Some("Write a message first"),
+                                (true, false) => None,
+                            },
                             Job::Commit(message, changes.clone()),
                             cx,
-                        )
-                        .bg(rgb(LAVENDER))
-                        .text_color(rgb(0x231b34))
-                        .font_weight(FontWeight::SEMIBOLD),
+                        ),
                     ),
             )
             .child(
                 bar()
-                    .child(label(summary).text_color(rgb(MUTED)))
+                    .child(label(summary).text_color(ui::MUTED))
                     .child(self.command(
-                        "git-merge",
-                        if changes.merged { "Merged" } else { "Merge…" },
-                        count > 0 && base.is_some() && changes.branch.is_some() && !changes.merged,
+                        button(
+                            "git-merge",
+                            if changes.merged { "Merged" } else { "Merge…" },
+                        ),
+                        if changes.merged {
+                            Some("The base branch has every commit of this one")
+                        } else if base.is_none() {
+                            Some("This branch has no base branch to merge into")
+                        } else {
+                            nothing
+                        },
                         Job::Merge(changes.clone()),
                         cx,
                     ))
                     .child(self.command(
-                        "git-push",
+                        button("git-push", "Push…"),
                         if changes.has_origin {
-                            "Push…"
+                            nothing
                         } else {
-                            "No origin"
+                            Some("This project has no remote repository named origin")
                         },
-                        count > 0 && changes.has_origin && changes.branch.is_some(),
                         Job::Push(changes.clone()),
                         cx,
                     )),
@@ -448,20 +471,20 @@ impl Review {
     }
 }
 
-fn line(index: usize, (marker, text): &(char, SharedString)) -> Div {
+fn line(index: usize, (marker, text): &(char, SharedString), cx: &App) -> Div {
     let row = div()
         .debug_selector(move || format!("git-line-{index}"))
         .px(px(13.))
-        .font_family("Menlo")
+        .font_family(ui::code(cx))
         .text_size(px(12.))
         .line_height(px(20.))
         .min_h(px(20.));
     let row = match marker {
-        '+' => row.bg(rgba(0x49bf7922)).text_color(rgb(GREEN)),
-        '-' => row.bg(rgba(0xe4666c21)).text_color(rgb(RED)),
+        '+' => row.bg(rgba(0x49bf7922)).text_color(ui::GOOD),
+        '-' => row.bg(rgba(0xe4666c21)).text_color(ui::DANGER),
         '@' => row.bg(rgba(0x7d94ff16)).text_color(rgb(0xaacbff)),
-        ' ' => row.text_color(rgb(0xd3d0de)),
-        _ => row.text_color(rgb(MUTED)),
+        ' ' => row.text_color(ui::TEXT),
+        _ => row.text_color(ui::MUTED),
     };
     row.child(text.clone())
 }
@@ -482,8 +505,8 @@ impl Render for Review {
         }
         if let Some(notice) = &self.notice {
             let (id, color, message) = match notice {
-                Ok(text) => ("git-success", GREEN, text.as_str()),
-                Err(text) => ("git-error", RED, text.as_str()),
+                Ok(text) => ("git-success", ui::GOOD, text.as_str()),
+                Err(text) => ("git-error", ui::DANGER, text.as_str()),
             };
             card = card.child(
                 div()
@@ -495,7 +518,7 @@ impl Render for Review {
                     .track_scroll(&self.notice_scroll)
                     .px(px(14.))
                     .py(px(8.))
-                    .text_color(rgb(color))
+                    .text_color(color)
                     .child(
                         div()
                             .debug_selector(move || format!("{id}-text"))

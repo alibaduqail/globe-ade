@@ -22,16 +22,71 @@ pub fn millis(time: SystemTime) -> u64 {
         .map_or(0, |age| age.as_millis() as u64)
 }
 
-/// Names a thread after the first words of its prompt.
+/// The longest name a prompt gives a thread, in characters.
+const LONGEST_NAME: usize = 64;
+
+/// How people start a request. The words after them tell two threads apart.
+const OPENERS: [&[&str]; 19] = [
+    &["can", "you"],
+    &["could", "you"],
+    &["would", "you"],
+    &["will", "you"],
+    &["i", "want", "you", "to"],
+    &["i", "need", "you", "to"],
+    &["i'd", "like", "you", "to"],
+    &["i", "would", "like", "you", "to"],
+    &["please"],
+    &["pls"],
+    &["ok"],
+    &["okay"],
+    &["so"],
+    &["hey"],
+    &["hi"],
+    &["hello"],
+    &["claude"],
+    &["codex"],
+    &["now"],
+];
+
+/// `words` without what people start a request with, unless that is all there is.
+fn past_openers<'a>(words: &'a [&'a str]) -> &'a [&'a str] {
+    let plain = |word: &str| {
+        let word = word.trim_end_matches([',', '.', '!', ':']);
+        word.to_lowercase().replace('’', "'")
+    };
+    let mut rest = words;
+    while let Some(opener) = OPENERS.iter().find(|opener| {
+        rest.len() > opener.len() && opener.iter().zip(rest).all(|(a, b)| *a == plain(b))
+    }) {
+        rest = &rest[opener.len()..];
+    }
+    rest
+}
+
+/// Names a thread after the first words of its prompt that say something.
 fn summary(prompt: &str) -> String {
-    prompt
-        .split_whitespace()
-        .take(12)
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(64)
-        .collect()
+    let words: Vec<_> = prompt.split_whitespace().take(32).collect();
+    let rest = past_openers(&words);
+    let mut name = String::new();
+    for word in rest.iter().take(12) {
+        let length = name.chars().count() + 1 + word.chars().count();
+        if !name.is_empty() && length > LONGEST_NAME {
+            break;
+        }
+        if !name.is_empty() {
+            name.push(' ');
+        }
+        name.extend(word.chars().take(LONGEST_NAME));
+    }
+    let capital = |word: &&str| word.starts_with(char::is_uppercase);
+    match name.chars().next() {
+        // The capital goes with the sentence.
+        Some(first) if words.first().is_some_and(capital) => {
+            let start = first.len_utf8();
+            first.to_uppercase().chain(name[start..].chars()).collect()
+        }
+        _ => name,
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -289,5 +344,32 @@ impl Record {
 
     pub(crate) fn valid_id(&self) -> bool {
         Uuid::try_parse(&self.id).is_ok_and(|id| id.to_string() == self.id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::summary;
+
+    #[test]
+    fn a_name_starts_where_the_prompt_says_something_and_ends_with_a_word() {
+        for (prompt, name) in [
+            ("can you look at saturday again", "look at saturday again"),
+            ("ok so, mum called and said the", "mum called and said the"),
+            ("Please run the tests", "Run the tests"),
+            ("Could you please explain é", "Explain é"),
+            ("I’d like you to add élan", "Add élan"),
+            ("Fix the footer", "Fix the footer"),
+            // Nothing else to go by.
+            ("can you", "can you"),
+            ("please", "please"),
+        ] {
+            assert_eq!(summary(prompt), name);
+        }
+        let long =
+            "Rename every configuration parameter throughout the documentation, then translate";
+        let name = summary(long);
+        assert_eq!(name, "Rename every configuration parameter throughout the");
+        assert_eq!(summary(&"é".repeat(200)).chars().count(), 64);
     }
 }

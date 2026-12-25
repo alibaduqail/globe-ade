@@ -35,6 +35,7 @@ enum Destination {
     EditQueued(usize),
     RemoveQueued(usize),
     Permissions,
+    Pictures,
     Pin,
     Rename,
     Archive,
@@ -149,6 +150,9 @@ impl Shell {
         }
         if current.can_change_permissions(cx) {
             add("Choose permissions", "Action", Destination::Permissions);
+        }
+        if current.can_open_tool(cx) {
+            add("Add pictures or files", "Action", Destination::Pictures);
         }
         // An empty new thread has no row to pin or archive.
         let preparing = matches!(facts.state, State::Preparing(_));
@@ -281,6 +285,7 @@ impl Shell {
                     }
                     (Some(&Destination::RemoveQueued(number)), _) => chat.remove_queued(number, cx),
                     (Some(Destination::Permissions), _) => chat.choose_permissions(w, cx),
+                    (Some(Destination::Pictures), _) => chat.choose_pictures(w, cx),
                     (Some(Destination::Pin), _) => chat.toggle_pin(cx),
                     (Some(Destination::Rename), _) => chat.start_rename(w, cx),
                     (Some(Destination::Archive), _) => chat.toggle_archive(w, cx),

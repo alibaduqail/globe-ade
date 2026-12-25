@@ -215,6 +215,29 @@ fn typing_over_a_request_declines_it_with_that_text(cx: &mut TestAppContext) {
     }
 }
 
+#[gpui::test]
+fn an_answer_leaves_pictures_for_the_next_message(cx: &mut TestAppContext) {
+    let (run, chat, w) = Run::start(cx, Model::default(), |dir| {
+        claude_agent(dir, PERMISSION, false)
+    });
+    run.ask(&chat, w);
+    w.write_to_clipboard(super::pictures::copied());
+    w.simulate_keystrokes("secondary-v");
+    w.run_until_parked();
+    w.simulate_input("Use hello.md");
+    click(w, "reply");
+    wait(&chat, w, |c| c.thread.request_id().is_none());
+    assert_eq!(draft(&chat, w), "");
+    chat.read_with(w, |c, _| {
+        assert_eq!(c.pictures.list.len(), 1);
+        assert_eq!(c.thread.record().draft_pictures, c.pictures.list);
+    });
+    run.pass("finish");
+    wait(&chat, w, |c| !c.thread.busy());
+    assert_eq!(run.denial(1).1, REPLY);
+    chat.update(w, |c, _| c.shutdown());
+}
+
 /// Adds a text to the running reply that is longer than any window.
 fn long_reply(chat: &Entity<Chat>, w: &mut VisualTestContext) {
     // Far from the numbers that the agent's own blocks get.

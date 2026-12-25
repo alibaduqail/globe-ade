@@ -441,6 +441,7 @@ mod allowed;
 mod background;
 mod composer;
 mod follow;
+mod pictures;
 mod readable;
 mod replies;
 mod typing;

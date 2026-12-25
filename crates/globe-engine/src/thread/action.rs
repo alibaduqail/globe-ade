@@ -2,9 +2,12 @@
 //! reach an engine in another process. [`Thread::perform`] is the one place
 //! that carries an action out.
 
-use super::{Refusal, Reply, Thread};
+use super::{Message, Refusal, Reply, Thread};
 use crate::models::{Catalog, Model};
-use globe_core::{runtime::Permissions, session::RequestId};
+use globe_core::{
+    runtime::Permissions,
+    session::{Picture, RequestId},
+};
 use serde::{Deserialize, Serialize};
 
 /// One change the desktop makes. Each is the [`Thread`] method of its name.
@@ -17,7 +20,9 @@ pub enum Action {
     Hold(bool),
     SetDefault(Model),
     Remember,
-    KeepDraft(String),
+    KeepDraft(Message),
+    /// The user took this picture out of the composer.
+    Discard(Picture),
     Save,
     SaveIfDirty,
     Rename(String),
@@ -27,8 +32,8 @@ pub enum Action {
         now_ms: u64,
         in_use: bool,
     },
-    Submit(String),
-    Enqueue(String),
+    Submit(Message),
+    Enqueue(Message),
     Stop,
     Answer {
         request: RequestId,
@@ -85,6 +90,7 @@ impl Thread {
             Action::OpenTranscript => self.open_transcript(),
             Action::Hold(held) => self.set_held(held),
             Action::Remember => self.remember(),
+            Action::Discard(picture) => self.discard(&picture),
             Action::Save => self.save(),
             Action::SaveIfDirty => self.save_if_dirty(),
             Action::SetModel(model) => self.set_model(catalog, model),
@@ -94,7 +100,7 @@ impl Thread {
             Action::LookForRepository => return did(self.look_for_repository()),
             Action::MarkRead => return did(self.mark_read()),
             Action::SetDefault(model) => return did(self.set_default(model)),
-            Action::KeepDraft(text) => return did(self.keep_draft(&text)),
+            Action::KeepDraft(message) => return did(self.keep_draft(message)),
             Action::SettleIfIdle { now_ms, in_use } => {
                 return did(self.settle_if_idle(now_ms, in_use));
             }
@@ -102,8 +108,8 @@ impl Thread {
             Action::Rename(name) => return self.rename(&name).map(done),
             Action::ToggleArchive => return self.toggle_archive().map(done),
             Action::ToggleSettled => return self.toggle_settled().map(done),
-            Action::Submit(text) => return self.submit(catalog, &text).map(done),
-            Action::Enqueue(text) => return self.enqueue(catalog, &text).map(done),
+            Action::Submit(message) => return self.submit(catalog, message).map(done),
+            Action::Enqueue(message) => return self.enqueue(catalog, message).map(done),
             Action::Stop => return self.stop().map(done),
             Action::Answer { request, reply } => {
                 return self.answer(catalog, &request, reply).map(done);

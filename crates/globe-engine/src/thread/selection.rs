@@ -1,5 +1,5 @@
 //! Which model and effort the next prompt goes to.
-use super::{Refusal, Thread};
+use super::{Refusal, Thread, counted};
 use crate::{
     accounts::Provider,
     models::{Catalog, Model},
@@ -110,6 +110,10 @@ impl Thread {
             context.push_str("Request: ");
             context.push_str(prompt);
             context.push('\n');
+        }
+        if !last.pictures.is_empty() {
+            let pictures = counted(last.pictures.len());
+            context.push_str(&format!("(It came with {pictures}, not included here.)\n"));
         }
         for item in &last.items {
             if let ItemContent::Text(reply) = &item.content {

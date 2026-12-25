@@ -6,7 +6,7 @@ use crate::{
     press::{Fixed, Serial},
     ui::{self, button},
 };
-use globe_engine::thread::{Action, Thread};
+use globe_engine::thread::{Action, Message, Thread, counted};
 use gpui::{prelude::*, *};
 use gpui_component::input::{Escape, InputEvent, Textarea, TextareaState};
 
@@ -16,11 +16,21 @@ pub(super) struct Rewriting {
     field: Entity<TextareaState>,
     /// What the field says, for when no context is at hand to read it.
     text: String,
+    /// How many it shows. They stay with it.
+    pictures: usize,
+}
+
+impl Rewriting {
+    fn blank(&self) -> bool {
+        self.text.trim().is_empty() && self.pictures == 0
+    }
 }
 
 impl Chat {
     pub(super) fn enqueue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let _ = self.send_draft(window, cx, Action::Enqueue);
+        if !self.waits_for_pictures(Action::Enqueue) {
+            let _ = self.send_draft(window, cx, Action::Enqueue);
+        }
     }
 
     /// Lets a paused queue go on.
@@ -44,7 +54,7 @@ impl Chat {
     pub(crate) fn first_queued(&self) -> Option<usize> {
         let queue = self.thread.queue();
         let mut waiting = queue.previews().skip(usize::from(queue.sending()));
-        waiting.next().map(|(number, _)| number)
+        waiting.next().map(|(number, ..)| number)
     }
 
     pub(crate) fn rewrite_queued(
@@ -55,9 +65,10 @@ impl Chat {
     ) {
         // Leaving one message for another keeps what was written in the first.
         self.keep_rewriting();
-        let Some(text) = self.thread.queue().text(number).map(str::to_owned) else {
+        let Some(message) = self.thread.queue().message(number).cloned() else {
             return;
         };
+        let Message { text, pictures } = message;
         self.expect_same_models(cx);
         if self.thread.desk(Action::HoldQueued(Some(number))).is_err() {
             return;
@@ -91,6 +102,7 @@ impl Chat {
             number,
             field,
             text,
+            pictures: pictures.len(),
         });
         cx.notify();
     }
@@ -103,8 +115,7 @@ impl Chat {
     }
 
     fn end_rewriting(&mut self, keep: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let empty = |rewriting: &Rewriting| rewriting.text.trim().is_empty();
-        if keep && self.rewriting.as_ref().is_some_and(empty) {
+        if keep && self.rewriting.as_ref().is_some_and(Rewriting::blank) {
             return;
         }
         self.hold();
@@ -165,16 +176,16 @@ impl Chat {
                         .on_click(cx.listener(|this, _, w, cx| this.resume_queue(w, cx))),
                 )
             });
-        let rows =
-            queue
-                .previews()
-                .enumerate()
-                .map(|(i, (number, preview))| match &self.rewriting {
-                    Some(rewriting) if rewriting.number == number => {
-                        self.rewriting_row(rewriting, cx)
-                    }
-                    _ => queue_row(number, preview, i == 0 && queue.sending(), cx),
-                });
+        let rows = queue
+            .previews()
+            .enumerate()
+            .map(|(i, (number, preview, pictures))| match &self.rewriting {
+                Some(rewriting) if rewriting.number == number => self.rewriting_row(rewriting, cx),
+                _ => {
+                    let sending = i == 0 && queue.sending();
+                    queue_row(number, preview, pictures.len(), sending, cx)
+                }
+            });
         waits.then(|| {
             div()
                 .debug_selector(|| "queue-bar".into())
@@ -204,7 +215,9 @@ impl Chat {
 
     fn rewriting_row(&self, rewriting: &Rewriting, cx: &mut Context<Self>) -> Div {
         let number = Serial(rewriting.number);
-        let empty = rewriting.text.trim().is_empty();
+        let chat = cx.entity().downgrade();
+        let shows = (rewriting.pictures > 0).then(|| counted(rewriting.pictures));
+        let empty = rewriting.blank();
         div()
             .flex()
             .flex_shrink_0()
@@ -228,10 +241,15 @@ impl Chat {
                             .appearance(false)
                             .bordered(false)
                             .aria_label("Queued message")
+                            .on_paste(move |item, _, cx| {
+                                chat.update(cx, |chat, cx| chat.refuse_picture(item, cx))
+                                    .unwrap_or_default()
+                            })
                             .w_full()
                             .text_size(px(13.)),
                     ),
             )
+            .children(shows.map(|shows| div().flex_shrink_0().text_color(ui::MUTED).child(shows)))
             .child(
                 button("queue-cancel", "Cancel")
                     .small()
@@ -251,8 +269,19 @@ impl Chat {
     }
 }
 
-fn queue_row(number: usize, preview: &str, sending: bool, cx: &mut Context<Chat>) -> Div {
-    let preview: String = preview.chars().take(200).collect();
+fn queue_row(
+    number: usize,
+    preview: &str,
+    pictures: usize,
+    sending: bool,
+    cx: &mut Context<Chat>,
+) -> Div {
+    let mut preview: String = preview.chars().take(200).collect();
+    let shows = (pictures > 0).then(|| counted(pictures));
+    if preview.is_empty() {
+        preview = shows.clone().unwrap_or_default();
+    }
+    let shows = shows.filter(|shows| *shows != preview);
     div()
         .flex()
         .flex_shrink_0()
@@ -261,6 +290,7 @@ fn queue_row(number: usize, preview: &str, sending: bool, cx: &mut Context<Chat>
         .h(px(25.))
         .pl(px(8.))
         .child(div().min_w_0().flex_1().truncate().child(preview.clone()))
+        .children(shows.map(|shows| div().flex_shrink_0().text_color(ui::MUTED).child(shows)))
         .when(!sending, |row| {
             row.child(
                 button(("queue-edit", number), "Edit")

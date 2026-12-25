@@ -9,7 +9,7 @@ use crate::{
 use globe_core::session::RequestId;
 use globe_engine::{
     engine::{Engine, Heard, Notice, ThreadHandle},
-    thread::{Acted, Action, Done, Refusal, Thread, unsent},
+    thread::{Acted, Action, Done, Message, Refusal, Thread},
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -123,6 +123,8 @@ pub(crate) struct Chat {
     /// When the oldest event came that the transcript has not shown.
     unshown: Option<Instant>,
     shown: Option<Shown>,
+    /// What goes with the words in the composer.
+    pictures: attach::Pictures,
     draft_save: Option<Task<()>>,
     /// The prompt that has left the composer and that the agent doesn't have yet.
     outgoing: Option<resend::Outgoing>,
@@ -176,6 +178,7 @@ impl Chat {
             needs_sync: true,
             unshown: None,
             shown: None,
+            pictures: Default::default(),
             draft_save: None,
             outgoing: None,
             stopped: None,
@@ -222,7 +225,8 @@ impl Chat {
     }
 
     fn build(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Shown {
-        let text = self.thread.read(|thread| thread.record().draft.clone());
+        let Message { text, pictures } = self.thread.read(|t| t.record().draft_message());
+        self.pictures.list = pictures;
         let end = text.len();
         let draft = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -288,6 +292,17 @@ impl Chat {
         match self.draft_field() {
             Some(draft) => draft.read(cx).value(),
             None => self.thread.read(|t| t.record().draft.clone()).into(),
+        }
+    }
+
+    /// Everything that is in the composer.
+    fn draft_message(&self, cx: &App) -> Message {
+        match self.draft_field() {
+            Some(draft) => Message {
+                text: draft.read(cx).value().into(),
+                pictures: self.pictures.list.clone(),
+            },
+            None => self.thread.read(|t| t.record().draft_message()),
         }
     }
 
@@ -412,11 +427,11 @@ impl Chat {
     /// Copies the composer into the record, after a prompt that is still on its
     /// way. The file follows once typing pauses, or when the chat shuts down.
     fn keep_draft(&mut self, cx: &mut Context<Self>) {
-        let mut value = self.draft_value(cx).to_string();
+        let mut message = self.draft_message(cx);
         if let Some(outgoing) = &self.outgoing {
-            value = unsent(&outgoing.text, &value);
+            message = outgoing.prompt.clone().then(message);
         }
-        let kept = self.thread.desk(Action::KeepDraft(value));
+        let kept = self.thread.desk(Action::KeepDraft(message));
         if kept != Ok(Done::Yes) {
             return;
         }
@@ -441,6 +456,9 @@ impl Chat {
         {
             return self.answer(&request, requests::Verdict::Deny, window, cx);
         }
+        if self.waits_for_pictures(Action::Submit) {
+            return;
+        }
         let sent = self.send_draft(window, cx, Action::Submit);
         // Some refusals leave words for the user, which have to be drawn.
         if matches!(sent, Err(Refusal::Failed(_))) {
@@ -448,23 +466,24 @@ impl Chat {
         }
     }
 
-    /// Hands the composer's text to the thread, once the screen knows which of
+    /// Hands what is in the composer to the thread, once the screen knows which of
     /// it the agent already has.
     fn send_draft(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-        send: fn(String) -> Action,
+        send: fn(Message) -> Action,
     ) -> Acted {
         loop {
             let field = self.draft(window, cx);
-            let text = field.read(cx).value();
+            let prompt = self.draft_message(cx);
             self.expect_same_models(cx);
-            let sent = self.thread.desk_if_heard(send(text.to_string()));
+            let sent = self.thread.desk_if_heard(send(prompt.clone()));
             if matches!(sent, Some(Ok(_))) {
                 field.update(cx, |field, cx| field.set_value("", window, cx));
+                self.pictures.leave();
                 let before = self.outgoing.take();
-                self.outgoing = Some(resend::Outgoing::new(text.into(), before, cx));
+                self.outgoing = Some(resend::Outgoing::new(prompt, before, cx));
             }
             self.hear(window, cx);
             if let Some(sent) = sent {
@@ -493,6 +512,7 @@ impl Chat {
         self.follow_quiet(cx);
     }
 
+    /// Takes the words out of the composer. Pictures only ever go with a prompt.
     fn clear_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(draft) = self.draft_field() {
             draft.update(cx, |draft, cx| draft.set_value("", window, cx));
@@ -546,10 +566,11 @@ impl Chat {
                         self.show_end(cx);
                     }
                 }
-                Notice::Sent(text) => {
-                    if self.outgoing.take_if(|out| out.text == text).is_some() {
+                Notice::Sent(prompt) => {
+                    if self.outgoing.take_if(|out| out.prompt == prompt).is_some() {
                         self.keep_draft(cx);
-                    } else if self.draft_value(cx).as_ref() == text {
+                    } else if self.draft_message(cx) == prompt {
+                        self.pictures.leave();
                         self.clear_draft(window, cx);
                     }
                 }

@@ -60,6 +60,7 @@ impl<'a> Stage<'a> {
                 sources: &Default::default(),
                 next: None,
                 folder: Path::new("/project"),
+                pictures: None,
                 arrived: ago.map(|ago| now - Duration::from_millis(ago)),
             };
             live.sync(update, cx);

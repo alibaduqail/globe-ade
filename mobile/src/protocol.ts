@@ -128,7 +128,12 @@ const item = both(
   }),
 );
 const turnHeader = both(
-  object({ id: string, prompt: optional(string), prompt_id: optional(string) }),
+  object({
+    id: string,
+    prompt: optional(string),
+    prompt_id: optional(string),
+    pictures: optional(count),
+  }),
   union('state', {
     queued: nothing,
     running: nothing,
@@ -172,7 +177,7 @@ const status = object({
   error: optional(string),
   queue: object({
     paused: boolean,
-    prompts: list(object({ id: optional(string), text: string })),
+    prompts: list(object({ id: optional(string), text: string, pictures: optional(count) })),
   }),
   requests: list(request),
   settings,

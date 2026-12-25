@@ -2,11 +2,12 @@
 //! that got no answer, and earlier ones to change and send again.
 use super::{Chat, Page};
 use crate::{
+    pictures,
     press::Serial,
     ui::{self, button},
 };
 use globe_core::session::{ItemContent, Outcome, Turn, TurnState};
-use globe_engine::thread::{Action, Refusal, Thread, unsent};
+use globe_engine::thread::{Action, Message, Refusal, Thread};
 use gpui::{prelude::*, *};
 use gpui_component::input::{MoveDown, MoveUp};
 use std::time::Duration;
@@ -16,7 +17,7 @@ const SOON: Duration = Duration::from_millis(250);
 
 /// A prompt between the composer and the agent. A new worktree can take a while.
 pub(super) struct Outgoing {
-    pub text: String,
+    pub prompt: Message,
     late: bool,
     /// The prompt that was on its way when this one was sent, until it is known
     /// that this one waits in the queue.
@@ -25,7 +26,7 @@ pub(super) struct Outgoing {
 }
 
 impl Outgoing {
-    pub fn new(text: String, before: Option<Self>, cx: &mut Context<Chat>) -> Self {
+    pub fn new(prompt: Message, before: Option<Self>, cx: &mut Context<Chat>) -> Self {
         let timer = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SOON).await;
             let _ = this.update(cx, |chat, cx| {
@@ -36,7 +37,7 @@ impl Outgoing {
             });
         });
         Self {
-            text,
+            prompt,
             late: false,
             before: before.map(Box::new),
             _timer: timer,
@@ -54,6 +55,14 @@ fn silent(turn: &Turn) -> bool {
     })
 }
 
+/// The prompt of a turn, with its pictures.
+fn prompt(turn: &Turn) -> Option<Message> {
+    Some(Message {
+        text: turn.prompt.clone()?,
+        pictures: turn.pictures.clone(),
+    })
+}
+
 /// The last turn, if the user may want it again.
 fn unfinished(thread: &Thread) -> Option<&Turn> {
     let turn = thread.record().session.turns().last()?;
@@ -65,26 +74,30 @@ fn unfinished(thread: &Thread) -> Option<&Turn> {
 }
 
 impl Chat {
-    /// Puts words in the composer, with the caret at their end.
-    fn set_draft(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// Puts a message in the composer, with the caret at its end.
+    fn set_draft(&mut self, message: Message, window: &mut Window, cx: &mut Context<Self>) {
         self.track_reply(cx);
         self.mentions = Default::default();
+        let Message { text, pictures } = message;
         self.draft(window, cx).update(cx, |field, cx| {
             let end = text.len();
             field.set_value(text, window, cx);
             field.set_selected_range(end..end, cx);
         });
+        self.pictures.list = pictures;
         // That emits no change event.
         self.keep_draft(cx);
         cx.notify();
     }
 
     /// Puts a prompt back in the composer, before anything typed since.
-    fn give_back(&mut self, prompt: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let typed = self.draft_value(cx);
-        if !typed.starts_with(prompt) {
-            self.set_draft(unsent(prompt, &typed), window, cx);
+    fn give_back(&mut self, mut prompt: Message, window: &mut Window, cx: &mut Context<Self>) {
+        let mut draft = self.draft_message(cx);
+        draft.pictures.retain(|p| !prompt.pictures.contains(p));
+        if draft.text.starts_with(&prompt.text) {
+            prompt.text.clear();
         }
+        self.set_draft(prompt.then(draft), window, cx);
     }
 
     /// Nothing is under way any more. A prompt that never reached the agent
@@ -92,18 +105,15 @@ impl Chat {
     pub(super) fn take_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let stopped = self.stopped.take();
         if let Some(outgoing) = self.outgoing.take() {
-            return self.give_back(&outgoing.text, window, cx);
+            return self.give_back(outgoing.prompt, window, cx);
         }
         let over = self.finished_turns().0;
         if stopped.is_none_or(|before| before + 1 != over) {
             return;
         }
-        let prompt = self.thread.read(|thread| {
-            let turn = unfinished(thread).filter(|turn| silent(turn))?;
-            turn.prompt.clone()
-        });
-        if let Some(prompt) = prompt {
-            self.give_back(&prompt, window, cx);
+        let silent = |thread: &Thread| prompt(unfinished(thread).filter(|turn| silent(turn))?);
+        if let Some(prompt) = self.thread.read(silent) {
+            self.give_back(prompt, window, cx);
         }
     }
 
@@ -111,6 +121,10 @@ impl Chat {
     pub(super) fn outgoing_view(&self) -> Option<Div> {
         let outgoing = self.outgoing.as_ref().filter(|outgoing| outgoing.late)?;
         let step = self.thread.preparing().unwrap_or("Sending");
+        let Message { text, pictures } = &outgoing.prompt;
+        let folder = self.thread.read(Thread::pictures_folder);
+        let shows = !pictures.is_empty();
+        let says = !(shows && text.trim().is_empty());
         Some(
             div()
                 .debug_selector(|| "outgoing".into())
@@ -121,19 +135,24 @@ impl Chat {
                 .flex_col()
                 .items_end()
                 .gap(px(6.))
-                .child(
-                    div()
-                        .max_w(relative(0.9))
-                        .px(px(18.))
-                        .py(px(12.))
-                        .rounded(px(17.))
-                        .rounded_br(px(5.))
-                        .bg(ui::BUBBLE)
-                        .text_size(px(15.))
-                        .line_height(px(24.))
-                        .text_color(ui::STRONG)
-                        .child(div().line_clamp(8).child(outgoing.text.clone())),
-                )
+                .when(shows, |view| {
+                    view.child(pictures::shown(pictures, &folder.unwrap_or_default()))
+                })
+                .when(says, |view| {
+                    view.child(
+                        div()
+                            .max_w(relative(0.9))
+                            .px(px(18.))
+                            .py(px(12.))
+                            .rounded(px(17.))
+                            .rounded_br(px(5.))
+                            .bg(ui::BUBBLE)
+                            .text_size(px(15.))
+                            .line_height(px(24.))
+                            .text_color(ui::STRONG)
+                            .child(div().line_clamp(8).child(text.clone())),
+                    )
+                })
                 .child(
                     div()
                         .text_size(px(12.))
@@ -146,14 +165,18 @@ impl Chat {
     /// Offers the last prompt again when its reply failed, was stopped or was
     /// cut off, unless its words are in the composer already.
     pub(super) fn again_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let (prompt, kept) = self.thread.read(|thread| {
+        let (last, kept) = self.thread.read(|thread| {
             if thread.busy() || thread.session_lost() {
                 return None;
             }
             let turn = unfinished(thread)?;
-            Some((turn.prompt.clone()?, !silent(turn)))
+            Some((prompt(turn)?, !silent(turn)))
         })?;
-        if self.draft_value(cx).starts_with(&prompt) {
+        let draft = self.draft_message(cx);
+        let shown = |picture| draft.pictures.contains(picture);
+        if draft.text.starts_with(&last.text)
+            && (!last.text.is_empty() || last.pictures.iter().all(shown))
+        {
             return None;
         }
         // Trying again undoes nothing: it goes on in the same folder and session.
@@ -186,7 +209,7 @@ impl Chat {
                         .acts_on(turn)
                         .on_click(cx.listener(|this, &turn, w, cx| {
                             if let Some(prompt) = this.failed_prompt(turn) {
-                                this.give_back(&prompt, w, cx);
+                                this.give_back(prompt, w, cx);
                                 this.focus_draft(w, cx);
                             }
                         })),
@@ -195,9 +218,9 @@ impl Chat {
     }
 
     /// The prompt that the buttons were drawn for, if its turn is still the last.
-    fn failed_prompt(&self, turn: Serial) -> Option<String> {
+    fn failed_prompt(&self, turn: Serial) -> Option<Message> {
         let last = self.finished_turns() == turn;
-        let read = |thread: &Thread| unfinished(thread)?.prompt.clone();
+        let read = |thread: &Thread| prompt(unfinished(thread)?);
         last.then(|| self.thread.read(read)).flatten()
     }
 
@@ -238,19 +261,23 @@ impl Chat {
         {
             return;
         }
-        let (text, caret) = field.read_with(cx, |field, _| (field.value(), field.cursor()));
-        let prompts: Vec<(usize, String)> = self.thread.read(|thread| {
+        let caret = field.read(cx).cursor();
+        let draft = self.draft_message(cx);
+        let text = &draft.text;
+        let prompts: Vec<(usize, Message)> = self.thread.read(|thread| {
             let turns = thread.record().session.turns().iter().enumerate();
             turns
-                .filter_map(|(i, turn)| Some((i, turn.prompt.clone()?)))
+                .filter_map(|(i, turn)| Some((i, prompt(turn)?)))
                 .collect()
         });
         let at = self.recalled.and_then(|turn| {
-            let same = |(i, prompt): &(usize, String)| *i == turn && *prompt == text.as_ref();
+            let same = |(i, prompt): &(usize, Message)| *i == turn && *prompt == draft;
             prompts.iter().position(same)
         });
         let next = match (at, older) {
-            (None, true) if text.is_empty() => prompts.len().checked_sub(1),
+            (None, true) if text.is_empty() && draft.pictures.is_empty() => {
+                prompts.len().checked_sub(1)
+            }
             (Some(at), true) if !text[..caret].contains('\n') => at.checked_sub(1),
             (Some(at), false) if !text[caret..].contains('\n') => Some(at + 1),
             _ => return,
@@ -259,7 +286,7 @@ impl Chat {
         let Some(next) = next else { return };
         let found = prompts.into_iter().nth(next);
         self.recalled = found.as_ref().map(|(turn, _)| *turn);
-        let text = found.map(|(_, prompt)| prompt).unwrap_or_default();
-        self.set_draft(text, window, cx);
+        let prompt = found.map(|(_, prompt)| prompt).unwrap_or_default();
+        self.set_draft(prompt, window, cx);
     }
 }

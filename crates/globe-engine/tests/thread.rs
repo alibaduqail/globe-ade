@@ -10,13 +10,13 @@ use common::{RESULT, replay};
 use globe_core::{
     claude,
     runtime::Update,
-    session::{Command, Decision, Event, ItemContent, Outcome, Task, TurnState},
+    session::{Command, Decision, Event, ItemContent, Outcome, Picture, Task, TurnState},
 };
 use globe_engine::{
     archive::Worker,
     history::{History, Record},
     models::{Catalog, Model},
-    thread::{Effect, Refusal, Reply, State, Thread, unsent},
+    thread::{Effect, Message, Refusal, Reply, State, Thread},
 };
 use std::fs;
 
@@ -70,7 +70,7 @@ impl Owner {
                         let read = archive.open(transcript);
                         self.thread.opened(&self.catalog, read);
                     }
-                    Effect::Sent(text) => self.sent.push(text),
+                    Effect::Sent(prompt) => self.sent.push(prompt.text),
                     Effect::Record(_) => panic!("no remote client asked"),
                     Effect::Changed
                     | Effect::Opened
@@ -110,8 +110,8 @@ impl Owner {
         assert!(self.thread.record().opened());
     }
 
-    fn submit(&mut self, text: &str) {
-        self.thread.submit(&self.catalog, text).unwrap();
+    fn submit(&mut self, message: impl Into<Message>) {
+        self.thread.submit(&self.catalog, message).unwrap();
         self.carry_out();
     }
 
@@ -125,6 +125,12 @@ impl Owner {
                 self.carry_out();
             }
         }
+    }
+
+    /// Takes a picture out of the composer.
+    fn discard(&mut self, picture: &Picture) {
+        self.thread.discard(picture);
+        self.thread.drain_saves();
     }
 
     /// The lines the CLI was sent.
@@ -224,8 +230,7 @@ fn a_queued_prompt_survives_a_restart_and_waits_for_the_user() {
     owner.restart();
     assert!(!owner.thread.busy());
     assert!(owner.thread.queue().paused());
-    let waiting: Vec<_> = owner.thread.queue().prompts().map(|(_, t)| t).collect();
-    assert_eq!(waiting, ["And a branch?", "And a tag?"]);
+    assert_eq!(waiting(&owner.thread), ["And a branch?", "And a tag?"]);
     assert_eq!(owner.received().len(), 1);
 
     owner.thread.resume_queue(&owner.catalog).unwrap();
@@ -234,8 +239,7 @@ fn a_queued_prompt_survives_a_restart_and_waits_for_the_user() {
     owner.restart();
     owner.open();
     // The first one has its turn, so it does not wait any more.
-    let waiting: Vec<_> = owner.thread.queue().previews().collect();
-    assert_eq!(waiting, [(0, "And a tag?")]);
+    assert_eq!(waiting(&owner.thread), ["And a tag?"]);
     let turn = owner.thread.record().session.turns().last().unwrap();
     assert_eq!(turn.prompt.as_deref(), Some("And a branch?"));
 
@@ -245,11 +249,66 @@ fn a_queued_prompt_survives_a_restart_and_waits_for_the_user() {
         .rewrite_queued(&catalog, 0, "And a note?")
         .unwrap();
     owner.restart();
-    let waiting: Vec<_> = owner.thread.queue().previews().collect();
-    assert_eq!(waiting, [(0, "And a note?")]);
+    assert_eq!(waiting(&owner.thread), ["And a note?"]);
     owner.thread.remove_queued(0).unwrap();
     owner.restart();
     assert!(owner.thread.queue().is_empty());
+}
+
+fn waiting(thread: &Thread) -> Vec<&str> {
+    let prompts = thread.queue().prompts();
+    prompts.map(|(_, message)| &*message.text).collect()
+}
+
+#[test]
+fn a_picture_goes_with_its_prompt_and_its_file_stays_while_a_message_shows_it() {
+    let mut owner = Owner::new(&replay(TEXT, &[RESULT]));
+    let folder = owner.thread.pictures_folder().unwrap();
+    fs::create_dir_all(&folder).unwrap();
+    let shows = |text: &str, file: &str| {
+        fs::write(folder.join(file), "a picture").unwrap();
+        Message {
+            text: text.into(),
+            pictures: vec![Picture {
+                file: file.into(),
+                width: 2,
+                height: 1,
+            }],
+        }
+    };
+    let (first, second) = (shows("", "a.png"), shows("Compare it", "b.png"));
+    owner.thread.keep_draft(first.clone().then(second.clone()));
+    assert_eq!(owner.thread.state(), State::Draft);
+    owner.submit(first.clone());
+    owner.run_until(replying);
+    assert_eq!(owner.thread.record().title, "About a picture");
+    assert_eq!(owner.thread.record().draft_message(), second);
+    owner.submit(second.clone());
+    assert_eq!(owner.thread.record().draft_message(), Message::default());
+
+    owner.restart();
+    owner.open();
+    let session = &owner.thread.record().session;
+    assert_eq!(session.turns()[0].pictures, first.pictures);
+    let catalog = owner.catalog.clone();
+    let queue = |owner: &Owner| -> Vec<_> {
+        let prompts = owner.thread.queue().prompts();
+        prompts.map(|(_, message)| message.clone()).collect()
+    };
+    assert_eq!(queue(&owner), std::slice::from_ref(&second));
+    // New words leave the picture where it is.
+    owner.thread.rewrite_queued(&catalog, 0, "").unwrap();
+    assert_eq!(queue(&owner)[0].pictures, second.pictures);
+
+    // Brought back into the composer and taken out again, as Edit message can.
+    owner.thread.keep_draft(first.clone());
+    owner.thread.keep_draft("");
+    owner.discard(&first.pictures[0]);
+    owner.discard(&second.pictures[0]);
+    assert!(folder.join("a.png").exists() && folder.join("b.png").exists());
+    owner.thread.remove_queued(0).unwrap();
+    owner.thread.drain_saves();
+    assert!(folder.join("a.png").exists() && !folder.join("b.png").exists());
 }
 
 #[test]
@@ -266,7 +325,7 @@ fn a_queued_message_is_rewritten_in_its_place_while_the_others_go_on() {
     let queue = |owner: &Owner| {
         let previews = owner.thread.queue().previews();
         previews
-            .map(|(n, text)| (n, text.to_owned()))
+            .map(|(n, text, _)| (n, text.to_owned()))
             .collect::<Vec<_>>()
     };
     let as_text = |list: &[(usize, &str)]| {
@@ -305,7 +364,9 @@ fn a_queued_message_is_rewritten_in_its_place_while_the_others_go_on() {
 #[test]
 fn words_typed_behind_a_prompt_on_its_way_are_still_the_draft() {
     let mut owner = Owner::new(&replay(TEXT, &[RESULT]));
-    owner.thread.keep_draft(&unsent("first", "and more"));
+    owner
+        .thread
+        .keep_draft(Message::from("first").then("and more".into()));
     owner.submit("first");
     assert_eq!(owner.thread.record().draft, "first\n\nand more");
     assert_eq!(owner.thread.summary().title, "first");

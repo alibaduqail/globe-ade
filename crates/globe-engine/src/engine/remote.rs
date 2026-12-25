@@ -263,7 +263,7 @@ impl Engine {
             let handle = self.handle(slot);
             let sent = handle.client(|inner, catalog| {
                 let id = Some((change.to_owned(), Delivered::Thread));
-                inner.thread.submit_as(catalog, text, id)
+                inner.thread.submit_as(catalog, text.into(), id)
             });
             self.tell_desk(Feed::Created(handle));
             sent.err().map(|refusal| Err(refusal.into()))
@@ -393,7 +393,11 @@ fn prompt(
             None => thread.clear_effort(),
         }
     }
-    thread.submit_as(catalog, text, Some((change.into(), Delivered::Prompt)))?;
+    thread.submit_as(
+        catalog,
+        text.into(),
+        Some((change.into(), Delivered::Prompt)),
+    )?;
     if queued {
         return Ok(Some(Accepted::Queued));
     }

@@ -431,3 +431,9 @@ export function timeLabel(at: number, now: number): string {
   if (date.toDateString() === new Date(now).toDateString()) return time;
   return `${date.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${time}`;
 }
+
+/** The computer keeps the pictures of a prompt and says only how many there are. */
+export function picturesNote(count: number): string {
+  if (count === 0) return '';
+  return count === 1 ? '1 picture, on your computer' : `${count} pictures, on your computer`;
+}

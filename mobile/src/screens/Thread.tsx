@@ -42,6 +42,7 @@ import {
   lostNotice,
   otherQueued,
   permissionNotes,
+  picturesNote,
   promptRows,
   providerName,
   replyNotice,
@@ -488,9 +489,14 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
                   <Text style={[type.small, styles.bold]}>
                     {status?.queue.paused ? 'Queued, paused on your computer' : 'Queued'}
                   </Text>
-                  <Text numberOfLines={2} style={type.body}>
-                    {visible(prompt.text)}
-                  </Text>
+                  {prompt.text ? (
+                    <Text numberOfLines={2} style={type.body}>
+                      {visible(prompt.text)}
+                    </Text>
+                  ) : null}
+                  {prompt.pictures ? (
+                    <Text style={type.small}>{picturesNote(prompt.pictures)}</Text>
+                  ) : null}
                 </View>
               ))}
               {pending.map((row) => (
@@ -627,14 +633,17 @@ const RowView = memo(function RowView({
     case 'prompt':
       return (
         <Pressable
-          accessibilityLabel={`You: ${row.text}`}
+          accessibilityLabel={['You:', row.text, picturesNote(row.pictures)]
+            .filter(Boolean)
+            .join(' ')}
           accessibilityHint="Hold to copy"
           accessibilityActions={[{ name: 'copy', label: 'Copy' }]}
           onAccessibilityAction={() => copy(row.turn, 'prompt')}
           onLongPress={() => copy(row.turn, 'prompt')}
           style={styles.prompt}
         >
-          <Text style={type.body}>{row.text}</Text>
+          {row.text ? <Text style={type.body}>{row.text}</Text> : null}
+          {row.pictures ? <Text style={type.small}>{picturesNote(row.pictures)}</Text> : null}
         </Pressable>
       );
     case 'block':

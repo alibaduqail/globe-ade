@@ -26,6 +26,7 @@ mod models;
 mod motion;
 mod open;
 mod palette;
+mod pictures;
 mod placement;
 mod press;
 mod readable;

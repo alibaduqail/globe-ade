@@ -19,7 +19,7 @@ use crate::{
     history::Record,
     models::{Catalog, Model},
     store::Unopened,
-    thread::{Acted, Action, Effect, Queue, State, Summary, Thread},
+    thread::{Acted, Action, Effect, Message, Queue, State, Summary, Thread},
 };
 use async_channel::{Receiver, Sender};
 use async_io::{Timer, block_on};
@@ -91,7 +91,7 @@ pub enum Notice {
     /// See [`Effect::Taken`].
     Taken { queued: bool },
     /// The agent has the prompt the desktop sent.
-    Sent(String),
+    Sent(Message),
     /// The agent has the desktop's decline.
     Declined(String),
     /// The transcript is here now, or the thread has an error that says why not.
@@ -579,12 +579,12 @@ impl ThreadHandle {
                 // The desktop's composer had no part in another client's change.
                 Effect::Taken { .. } if by == By::Client => continue,
                 Effect::Taken { queued } => Notice::Taken { queued },
-                Effect::Sent(text) | Effect::Declined(text)
+                Effect::Sent(Message { text, .. }) | Effect::Declined(text)
                     if inner.theirs.take_if(|theirs| *theirs == text).is_some() =>
                 {
                     continue;
                 }
-                Effect::Sent(text) => Notice::Sent(text),
+                Effect::Sent(message) => Notice::Sent(message),
                 Effect::Declined(message) => Notice::Declined(message),
                 Effect::Opened => {
                     inner.openers.clear();

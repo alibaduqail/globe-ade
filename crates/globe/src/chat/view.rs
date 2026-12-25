@@ -80,7 +80,8 @@ impl Chat {
             .px(px(14.))
             .py(px(12.))
             .gap(px(9.))
-            .children(self.queue_bar(cx));
+            .children(self.queue_bar(cx))
+            .children(self.pictures_bar(cx));
         let root = self.with_recall(root, cx);
         let chat = cx.entity().downgrade();
         Self::choice_keys(self.with_mentions(root, window, cx), cx)
@@ -176,6 +177,7 @@ impl Chat {
                 sources: &sources,
                 next: Some(&next),
                 folder: &folder,
+                pictures: self.thread.read(Thread::pictures_folder),
                 arrived: self.unshown.take(),
             };
             live.update(cx, |live, cx| live.sync(update, cx));

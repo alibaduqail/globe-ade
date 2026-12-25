@@ -18,7 +18,8 @@ use globe_core::{
     readable,
     runtime::{ACCOUNTS, Runtime, Settings, Update},
     session::{
-        BlockId, Command, Decision, Event, Grant, Outcome, Session, Status, Turn, TurnState,
+        BlockId, Command, Decision, Event, Grant, Outcome, Picture, Session, Status, Turn,
+        TurnState,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,7 @@ mod action;
 mod checkout;
 mod grants;
 mod log;
+mod message;
 mod permissions;
 mod prompts;
 mod queue;
@@ -45,11 +47,11 @@ use checkout::Preparation;
 #[cfg(feature = "test-support")]
 pub use checkout::disk_lookups;
 pub use log::{Change, TurnHeader};
+pub(crate) use message::opening;
+pub use message::{Message, counted};
 pub use queue::Queue;
 pub use requests::{Reply, denial};
 use submission::Submission;
-pub(crate) use submission::opening;
-pub use submission::unsent;
 
 /// The longest that text an agent sent stays only in memory.
 const SAVE_EVERY: Duration = Duration::from_secs(2);
@@ -195,7 +197,7 @@ pub enum Effect {
     /// queue, so it is no longer a draft. Otherwise keep it until [`Effect::Sent`].
     Taken { queued: bool },
     /// The agent has this prompt, which did not wait in the queue.
-    Sent(String),
+    Sent(Message),
     /// The agent has a decline with this message. See [`denial`].
     Declined(String),
     /// A new agent. Feed what it says to [`Thread::receive`] while
@@ -532,7 +534,7 @@ impl Thread {
             bypass: self.record.permissions == globe_core::runtime::Permissions::Bypass,
             can_settle: self.can_settle(),
             note: self.note(),
-            unsent: !self.record.unsent() && !self.record.draft.trim().is_empty(),
+            unsent: !self.record.unsent() && self.record.has_draft(),
             queued: self.record.queue.len(),
             used_ms: self.record.updated_ms,
             model: Cow::Borrowed(self.active_choice()),
@@ -700,7 +702,7 @@ impl Thread {
             && !self.record.unread
             && !self.record.unfinished()
             && !in_use
-            && self.record.draft.trim().is_empty()
+            && !self.record.has_draft()
             && self.record.queue.is_empty();
         if idle {
             self.settle();
@@ -715,18 +717,43 @@ impl Thread {
         self.record.settled = true;
     }
 
-    /// Keeps the text in the composer. Returns whether it changed, and then the
+    /// Keeps what is in the composer. Returns whether it changed, and then the
     /// owner calls [`Thread::save_if_dirty`] once typing pauses.
-    pub fn keep_draft(&mut self, text: &str) -> bool {
-        if self.record.draft == text {
+    pub fn keep_draft(&mut self, message: impl Into<Message>) -> bool {
+        let message = message.into();
+        if self.record.draft_message() == message {
             return false;
         }
-        self.record.draft = text.to_owned();
+        self.record.set_draft(message);
         if self.record.drafted() {
             self.record.settled = false;
         }
         self.dirty = true;
         true
+    }
+
+    /// Where the files of this thread's pictures are, if Globe can save any.
+    pub fn pictures_folder(&self) -> Option<PathBuf> {
+        let archive = self.archive.as_ref()?;
+        Some(archive.pictures_folder(&self.record))
+    }
+
+    /// Deletes the file of a picture that the user took out again, unless a
+    /// message still shows it.
+    pub fn discard(&mut self, picture: &Picture) {
+        let record = &self.record;
+        let queued = record.queue.prompts().map(|(_, message)| &message.pictures);
+        let sent = record.session.turns().iter().map(|turn| &turn.pictures);
+        let mut kept = queued.chain(sent).chain([&record.draft_pictures]);
+        // One on its way is in none of these, and a transcript that isn't here can't say.
+        let known = record.opened() && self.preparing.is_none() && self.pending.is_none();
+        if known
+            && !kept.any(|pictures| pictures.contains(picture))
+            && let Some(archive) = &self.archive
+            && let Some(file) = picture.path(&archive.pictures_folder(record))
+        {
+            archive.delete(file);
+        }
     }
 
     /// New threads have no history entry until the first save. A persistent
@@ -792,9 +819,9 @@ impl Thread {
             if self.record.unsent() && self.record.untitled() {
                 self.record.name_after(text);
             }
-            // Words written since then are still unsent.
-            if let Some(typed) = submission::typed_since(text, &self.record.draft) {
-                self.record.draft = typed.to_owned();
+            // What was written since then is still unsent.
+            if let Some(since) = self.prompt(text).since(&self.record.draft_message()) {
+                self.record.set_draft(since);
             }
         }
         if matches!(
@@ -823,6 +850,14 @@ impl Thread {
         }
         // An unsent draft may still be waiting for its save.
         self.dirty |= !self.record.unsent();
+    }
+
+    /// The prompt whose event is at hand. Its pictures came with the one before.
+    fn prompt(&self, text: &str) -> Message {
+        Message {
+            text: text.to_owned(),
+            pictures: self.record.session.attached().to_vec(),
+        }
     }
 
     /// Notes which turn a remote client's prompt started.
@@ -1013,8 +1048,9 @@ impl Thread {
             }
             match &event {
                 Event::Sent(Command::Prompt(text)) => {
-                    if !self.acknowledge_queued(text) {
-                        self.effects.push(Effect::Sent(text.clone()));
+                    let prompt = self.prompt(text);
+                    if !self.acknowledge_queued(&prompt) {
+                        self.effects.push(Effect::Sent(prompt));
                     }
                     self.pending = None;
                     checkpoint = true;
@@ -1142,7 +1178,8 @@ impl Thread {
             while let Ok(update) = agent.updates.try_recv() {
                 if let Update::Event(event) = update {
                     if let Event::Sent(Command::Prompt(text)) = &event {
-                        self.acknowledge_queued(text);
+                        let prompt = self.prompt(text);
+                        self.acknowledge_queued(&prompt);
                     }
                     self.record_event(event, &agent.model);
                 }

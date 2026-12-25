@@ -329,7 +329,7 @@ The host gives each message 10 seconds to go out, and one more second for each 3
 
 ### Turns
 
-A turn has `id`, `prompt`, `prompt_id`, `state` and `items`. `prompt` is absent for a turn that the agent started itself. `prompt_id` is present if a phone sent the prompt.
+A turn has `id`, `prompt`, `prompt_id`, `pictures`, `state` and `items`. `prompt` is absent for a turn that the agent started itself. `prompt_id` is present if a phone sent the prompt. `pictures` is how many pictures the user at the computer added to the prompt. It is absent without any, and a prompt that has some can be empty. The pictures themselves stay on the computer, and a phone can't add any.
 
 | Turn `state` | Meaning |
 | --- | --- |
@@ -374,7 +374,7 @@ Ignore `put_item` and `append` for a turn or item that you don't hold.
 | --- | --- |
 | `state` | The thread's state, as in the list, with `step` while preparing |
 | `error` | Text to show, if something went wrong |
-| `queue` | `prompts` that wait, and `paused`. A paused queue waits for the user on the computer |
+| `queue` | `prompts` that wait, each with `text` and the count of its `pictures`, and `paused`. A paused queue waits for the user on the computer |
 | `requests` | Open requests, oldest first |
 | `settings` | The model, effort and permissions the thread shows now, which the next prompt runs with. Send them as `seen` |
 | `running_permissions` | Present only while a reply runs with other permissions than `settings.permissions`, because the person at the computer changed them during it |

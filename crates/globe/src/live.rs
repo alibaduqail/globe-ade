@@ -16,6 +16,7 @@ use crate::{
     logo,
     models::Catalog,
     motion::reduce_motion,
+    pictures,
     press::Fixed,
     readable::{Piece, with_words},
     ui::{self, button},
@@ -27,8 +28,8 @@ use drift::{Drift, Drifting, Frame, OVERSCAN, Page};
 use globe_core::{
     readable::{Block, Work, blocks, exchange, summary, visible},
     session::{
-        BlockId, BlockState, Item, ItemContent, Outcome, Session, Status, ToolCall, ToolCallId,
-        ToolInput, TurnState,
+        BlockId, BlockState, Item, ItemContent, Outcome, Picture, Session, Status, ToolCall,
+        ToolCallId, ToolInput, TurnState,
     },
 };
 use gpui::{prelude::*, *};
@@ -68,6 +69,7 @@ pub(crate) struct Live {
     folders: Vec<PathBuf>,
     /// The thread's folder. Paths in a reply are in it, or they lead nowhere.
     folder: Arc<Path>,
+    pictures: PathBuf,
     /// Where the mouse button went down, in the conversation.
     pressed: Option<Point<Pixels>>,
     /// The address of a link that waits for a second look.
@@ -104,6 +106,8 @@ pub(crate) struct Update<'a> {
     pub next: Option<&'a Source>,
     /// Where the agent works.
     pub folder: &'a Path,
+    /// Where the pictures of the prompts are, if they were saved.
+    pub pictures: Option<PathBuf>,
     /// When the oldest news came, or `None` if all of it is from before the chat was shown.
     pub arrived: Option<Instant>,
 }
@@ -125,6 +129,8 @@ impl Selection {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Key {
+    /// What the prompt shows, above its words.
+    Pictures(usize),
     Prompt(usize),
     Author(usize),
     /// The steps from this one on, up to the next text.
@@ -139,6 +145,7 @@ struct Section {
     key: Key,
     start: usize,
     body: Body,
+    pictures: Vec<Picture>,
     details: Option<Details>,
     steps: Option<Steps>,
     /// Its rows are left out, because the steps it belongs to are closed.
@@ -245,6 +252,7 @@ impl Section {
             key,
             start: 0,
             body: Body::default(),
+            pictures: Vec::new(),
             details: None,
             steps: None,
             folded: false,
@@ -268,7 +276,7 @@ impl Section {
             }
             return 1 + d.input.len() + self.body.len() + d.output.as_ref().map_or(0, Body::len);
         }
-        if matches!(self.key, Key::Author(_) | Key::Wait) {
+        if matches!(self.key, Key::Pictures(_) | Key::Author(_) | Key::Wait) {
             return 1;
         }
         self.body.len()
@@ -281,7 +289,10 @@ impl Section {
     /// Space above a row of this section.
     fn gap(&self, part: usize) -> f32 {
         match self.key {
-            Key::Prompt(_) if part == 0 => 26.,
+            // The words come right after what they are about.
+            Key::Prompt(_) if !self.pictures.is_empty() && part == 0 => 8.,
+            Key::Pictures(_) | Key::Prompt(_) if part == 0 => 26.,
+            Key::Pictures(_) => 0.,
             Key::Prompt(_) => 2.,
             Key::Author(_) => 20.,
             Key::Notice(_) => 12.,
@@ -303,6 +314,7 @@ impl Section {
         let weight = |body: &Body, part: usize| (body.bytes(part) as f32 / 180.).min(0.9);
         let (height, color, density) = match (&self.key, &self.details) {
             (Key::Prompt(_), _) => (text(&self.body, part, 24.) + 24., 0xcbabff, 1.),
+            (Key::Pictures(_), _) => (pictures::HEIGHT, 0xcbabff, 0.6),
             (Key::Author(_), _) => (24., 0xffab80, 0.3),
             (Key::Notice(_), _) => (text(&self.body, part, 24.), 0xffbf9f, 0.6),
             (Key::Wait, _) => (ROOM, 0, 0.),
@@ -499,6 +511,7 @@ impl Live {
             selection: None,
             sections: Vec::new(),
             folders: Vec::new(),
+            pictures: PathBuf::new(),
             folder: Path::new("").into(),
             pressed: None,
             asked: None,
@@ -580,8 +593,10 @@ impl Live {
             sources,
             next: writer,
             folder,
+            pictures,
             arrived,
         } = update;
+        self.pictures = pictures.unwrap_or_default();
         let now = cx.background_executor().now();
         let folders = session.info().map(|info| Path::new(&info.cwd));
         let folders: Vec<_> = [folder].into_iter().chain(folders).collect();
@@ -600,9 +615,18 @@ impl Live {
         });
         for (i, turn) in session.turns().iter().enumerate().skip(self.finished_turns) {
             if let Some(prompt) = &turn.prompt {
-                let section = self.section(&mut next, Key::Prompt(i));
-                if section.body.len() == 0 {
-                    section.body = Body::plain(prompt);
+                if !turn.pictures.is_empty() {
+                    let section = self.section(&mut next, Key::Pictures(i));
+                    if section.pictures.is_empty() {
+                        section.pictures.clone_from(&turn.pictures);
+                    }
+                }
+                if turn.pictures.is_empty() || !prompt.trim().is_empty() {
+                    let section = self.section(&mut next, Key::Prompt(i));
+                    if section.body.len() == 0 {
+                        section.body = Body::plain(prompt);
+                        section.pictures.clone_from(&turn.pictures);
+                    }
                 }
             }
             let running = !matches!(turn.state, TurnState::Finished(_));
@@ -968,6 +992,9 @@ impl Live {
             .when(section.nested, |row| row.pl(px(23.)))
             .text_color(rgb(0xe8e6f0));
         let content = match section.key {
+            Key::Pictures(_) => row
+                .items_end()
+                .child(pictures::shown(&section.pictures, &self.pictures)),
             Key::Prompt(_) => row.items_end().child(
                 div()
                     .max_w(relative(0.9))

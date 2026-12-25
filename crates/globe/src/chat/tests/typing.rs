@@ -6,8 +6,8 @@ use super::{
 use globe_core::session::{BlockId, BlockKind, Command, Event, Outcome};
 use globe_engine::thread::Thread;
 use gpui::{
-    ClipboardEntry, ClipboardItem, Entity, ExternalPaths, FileDropEvent, Image, ImageFormat,
-    Modifiers, TestAppContext, VisualTestContext, point, px, size,
+    ClipboardEntry, ClipboardItem, Entity, ExternalPaths, FileDropEvent, Modifiers, TestAppContext,
+    VisualTestContext, point, px, size,
 };
 use std::{fs, path::Path, time::Duration};
 
@@ -323,7 +323,7 @@ fn closing_keeps_the_words_of_a_message_that_is_being_rewritten(cx: &mut TestApp
     w.simulate_input(", longer");
     chat.update(w, |c, _| c.shutdown());
     let text = chat.read_with(w, |c, _| {
-        let read = |thread: &Thread| thread.queue().text(0).map(str::to_owned);
+        let read = |thread: &Thread| Some(thread.queue().message(0)?.text.clone());
         c.thread.read(read)
     });
     assert_eq!(text.as_deref(), Some("second, longer"));
@@ -436,13 +436,18 @@ fn a_mention_can_follow_japanese_and_finds_names_as_a_mac_stores_them(cx: &mut T
 }
 
 #[gpui::test]
-fn pasted_and_dropped_files_go_in_as_paths_and_a_picture_says_why_not(cx: &mut TestAppContext) {
+fn pasted_and_dropped_files_go_in_as_paths_and_pictures_beside_them(cx: &mut TestAppContext) {
     let tmp = tempfile::tempdir().unwrap();
     let storage = tempfile::tempdir().unwrap();
     let worker = Worker::start(storage.path().into());
     let (chat, w) = with_files(cx, tmp.path(), &["src/my plan.md"], &worker);
     let inside = tmp.path().join("src/my plan.md");
     let outside = storage.path().join("shot.png");
+    let picture = super::pictures::copied();
+    let [ClipboardEntry::Image(picture)] = picture.entries() else {
+        panic!("one picture");
+    };
+    fs::write(&outside, picture.bytes()).unwrap();
     w.simulate_input("Look at");
     let entries = vec![
         ClipboardEntry::ExternalPaths(ExternalPaths([inside.clone()].into_iter().collect())),
@@ -460,13 +465,21 @@ fn pasted_and_dropped_files_go_in_as_paths_and_a_picture_says_why_not(cx: &mut T
         paths: ExternalPaths([outside.clone()].into_iter().collect()),
     });
     w.simulate_event(FileDropEvent::Submit { position });
-    expected.push_str(&format!("@{} ", outside.display()));
+    w.run_until_parked();
     assert_eq!(draft(&chat, w), expected);
+    let pictures = |w: &VisualTestContext| chat.read_with(w, |c, _| c.pictures.list.len());
+    assert_eq!(pictures(w), 1);
 
-    let picture = Image::from_bytes(ImageFormat::Png, vec![1, 2, 3]);
-    w.write_to_clipboard(ClipboardItem::new_image(&picture));
+    // The agent may have to change this very file, so it gets the path too.
+    let logo = tmp.path().join("logo.png");
+    fs::copy(&outside, &logo).unwrap();
+    let paths = ExternalPaths([logo, outside.with_extension("txt")].into_iter().collect());
+    let entries = vec![ClipboardEntry::ExternalPaths(paths)];
+    w.write_to_clipboard(ClipboardItem { entries });
     w.simulate_keystrokes("secondary-v");
+    w.run_until_parked();
+    let text = outside.with_extension("txt");
+    expected.push_str(&format!("@logo.png @{} ", text.display()));
     assert_eq!(draft(&chat, w), expected);
-    let says = chat.read_with(w, |c, _| c.thread.error().map(|e| e.to_string()));
-    assert!(says.unwrap().contains("picture"));
+    assert_eq!(pictures(w), 2);
 }

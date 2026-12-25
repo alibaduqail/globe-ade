@@ -15,6 +15,7 @@ enum Job {
     Opened(Opened),
     /// The events are the ones since the last save.
     Save(Box<Record>, Vec<Row>, Reply<()>),
+    Delete(PathBuf),
 }
 
 #[derive(Clone)]
@@ -70,6 +71,11 @@ impl Worker {
                     Job::Opened(opened) => history.opened(opened),
                     Job::Save(record, rows, reply) => {
                         let _ = reply.try_send(history.append(&record, &rows));
+                    }
+                    Job::Delete(file) => {
+                        if let Err(error) = std::fs::remove_file(&file) {
+                            eprintln!("Couldn’t delete {}: {error}", file.display());
+                        }
                     }
                 }
             }
@@ -141,6 +147,16 @@ impl Archive {
 
     pub(crate) fn unopened(&self, record: &Record) -> Unopened {
         Unopened::of(&self.root, record)
+    }
+
+    pub(crate) fn pictures_folder(&self, record: &Record) -> PathBuf {
+        History::new(self.root.clone()).pictures_folder(record)
+    }
+
+    /// Deletes a file that no record names any more, once every save before this
+    /// has said so.
+    pub(crate) fn delete(&self, file: PathBuf) {
+        let _ = self.queue.try_send(Job::Delete(file));
     }
 
     /// Without every event since the last save, this writes the whole transcript.

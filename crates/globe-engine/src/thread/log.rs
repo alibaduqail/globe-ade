@@ -25,6 +25,8 @@ pub struct TurnHeader {
     pub prompt: Option<String>,
     /// The change id of the message that sent the prompt, if a remote client did.
     pub prompt_id: Option<String>,
+    /// How many pictures the prompt shows.
+    pub pictures: usize,
     pub state: TurnState,
 }
 
@@ -251,6 +253,7 @@ fn header(record: &Record, turn: usize) -> Option<TurnHeader> {
     Some(TurnHeader {
         prompt: found.prompt.clone(),
         prompt_id: record.prompt_id(turn).map(str::to_owned),
+        pictures: found.pictures.len(),
         state: found.state.clone(),
     })
 }

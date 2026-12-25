@@ -267,7 +267,7 @@ impl Thread {
             self.check_workspace(purpose)?;
         } else if self.needs_worktree() {
             let branch = match &purpose {
-                Purpose::Prompt(submission) => self.branch_for(submission.entry().1),
+                Purpose::Prompt(submission) => self.branch_for(&submission.entry().1.text),
                 Purpose::Folder => self.default_branch(),
             };
             self.create_checkout(branch, None, Some(purpose))?;

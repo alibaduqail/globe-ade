@@ -142,12 +142,14 @@ fn header(
     position: usize,
     prompt: Option<&str>,
     prompt_id: Option<&str>,
+    pictures: usize,
     state: &TurnState,
 ) -> Option<protocol::TurnHeader> {
     Some(protocol::TurnHeader {
         id: turn_id(position)?,
         prompt: prompt.map(str::to_owned),
         prompt_id: prompt_id.and_then(word),
+        pictures,
         state: turn_state(state),
     })
 }
@@ -248,7 +250,13 @@ pub(crate) fn turn(
 ) -> Option<protocol::Turn> {
     let over = matches!(turn.state, TurnState::Finished(_));
     Some(protocol::Turn {
-        header: header(position, turn.prompt.as_deref(), prompt_id, &turn.state)?,
+        header: header(
+            position,
+            turn.prompt.as_deref(),
+            prompt_id,
+            turn.pictures.len(),
+            &turn.state,
+        )?,
         items: turn.items.iter().filter_map(|i| item(i, over)).collect(),
     })
 }
@@ -325,6 +333,7 @@ pub(crate) fn changes(changes: &[Change]) -> Vec<protocol::Change> {
                     *turn,
                     new.prompt.as_deref(),
                     new.prompt_id.as_deref(),
+                    new.pictures,
                     &new.state,
                 )?,
             }),
@@ -406,9 +415,10 @@ pub(crate) fn status(status: &engine::Status) -> Option<protocol::Status> {
             prompts: status
                 .queue
                 .iter()
-                .map(|(id, text)| protocol::Queued {
+                .map(|(id, message)| protocol::Queued {
                     id: id.as_deref().and_then(word),
-                    text: text.clone(),
+                    text: message.text.clone(),
+                    pictures: message.pictures.len(),
                 })
                 .collect(),
         },

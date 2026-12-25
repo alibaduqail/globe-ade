@@ -2,7 +2,7 @@
 use super::{Chat, requests::Verdict};
 use crate::{
     motion::reduce_motion,
-    press::{Press, Serial},
+    press::{Fixed, Press, Serial},
     ui::{self, ACCENT, ON_ACCENT, Tip},
 };
 use globe_core::session::{Status, Turn, TurnState};
@@ -11,6 +11,7 @@ use gpui::{prelude::*, *};
 use std::{sync::Arc, time::Duration};
 
 const ARROW: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M8 13V3M3.8 7.2L8 3l4.2 4.2" fill="none" stroke="black" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+const PICTURE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><g fill="none" stroke="black" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="1.8" y="2.8" width="12.4" height="10.4" rx="2.2"/><circle cx="5.4" cy="6.2" r="1.1"/><path d="M2.2 11.6l3.3-2.9 2.3 1.9 2.9-3.1 3.2 3.2"/></g></svg>"##;
 /// A dot on the edge of an otherwise empty square, so that turning the square moves it in a circle.
 const MOON: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="46" height="46" viewBox="0 0 46 46"><circle cx="36.8" cy="9.2" r="3" fill="black"/></svg>"##;
 const ORBIT: Duration = Duration::from_millis(2600);
@@ -36,7 +37,7 @@ fn round(id: &'static str, name: &'static str, size: Pixels) -> Stateful<Div> {
 impl Chat {
     pub(super) fn composer_row(&self, cx: &mut Context<Self>) -> Div {
         let busy = self.thread.busy();
-        let typed = !self.draft_value(cx).trim().is_empty();
+        let typed = !self.draft_message(cx).is_blank();
         let (id, name) = if self.replying_to(cx).is_some() {
             ("reply", self.decline_name())
         } else if typed && self.thread.can_queue() {
@@ -50,6 +51,13 @@ impl Chat {
             .items_center()
             .gap(px(10.))
             .child(self.selector(cx).flex_1().w(px(0.)).h(px(30.)).ml(px(-5.)))
+            .child(
+                ui::button("add-pictures", "Add pictures or files")
+                    .icon(PICTURE)
+                    .quiet()
+                    .acts_on(Fixed)
+                    .on_click(cx.listener(|this, _, w, cx| this.choose_pictures(w, cx))),
+            )
             .when(busy, |row| row.child(self.stop_button(beside, cx)))
             .when(!busy || beside, |row| {
                 row.child(self.send_button(id, name, typed, cx))

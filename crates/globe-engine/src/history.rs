@@ -2,12 +2,12 @@ pub use crate::store::{History, Listing};
 use crate::{
     accounts::Provider,
     models::Model,
-    thread::{Queue, opening},
+    thread::{Message, Queue, opening},
 };
 use globe_core::{
     git::Worktree,
     runtime::Permissions,
-    session::{Outcome, Session, SessionId, TurnState},
+    session::{Outcome, Picture, Session, SessionId, TurnState},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -19,6 +19,8 @@ use std::{
 use uuid::Uuid;
 
 const UNTITLED: &str = "New thread";
+/// Names a thread whose first prompt only shows something.
+const WORDLESS: &str = "About a picture";
 const SETTLE_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 pub fn millis(time: SystemTime) -> u64 {
@@ -90,6 +92,13 @@ fn summary(prompt: &str) -> String {
             first.to_uppercase().chain(name[start..].chars()).collect()
         }
         _ => name,
+    }
+}
+
+fn named_after(prompt: &str) -> String {
+    match summary(opening(prompt)) {
+        name if name.is_empty() => WORDLESS.into(),
+        name => name,
     }
 }
 
@@ -194,6 +203,9 @@ pub struct Record {
     /// The text in the composer, not sent yet.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub draft: String,
+    /// The pictures beside it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub draft_pictures: Vec<Picture>,
     /// The prompts that wait for a reply to end.
     #[serde(default, skip_serializing_if = "Queue::is_empty")]
     pub(crate) queue: Queue,
@@ -235,6 +247,7 @@ impl Record {
             unread: false,
             updated_ms: 0,
             draft: String::new(),
+            draft_pictures: Vec::new(),
             queue: Queue::default(),
             session: Session::new(),
             outline: None,
@@ -332,7 +345,25 @@ impl Record {
     }
 
     pub fn drafted(&self) -> bool {
-        self.unsent() && !self.draft.trim().is_empty()
+        self.unsent() && self.has_draft()
+    }
+
+    /// Something in the composer waits to be sent.
+    pub(crate) fn has_draft(&self) -> bool {
+        !(self.draft.trim().is_empty() && self.draft_pictures.is_empty())
+    }
+
+    /// All that is in the composer.
+    pub fn draft_message(&self) -> Message {
+        Message {
+            text: self.draft.clone(),
+            pictures: self.draft_pictures.clone(),
+        }
+    }
+
+    pub(crate) fn set_draft(&mut self, Message { text, pictures }: Message) {
+        self.draft = text;
+        self.draft_pictures = pictures;
     }
 
     /// A new thread the user has not written in, named or pinned. Choosing a
@@ -357,14 +388,14 @@ impl Record {
     /// The title. A draft without one goes by its first words.
     pub fn heading(&self) -> Cow<'_, str> {
         if self.untitled() && self.drafted() {
-            summary(opening(&self.draft)).into()
+            named_after(&self.draft).into()
         } else {
             self.title.as_str().into()
         }
     }
 
     pub fn name_after(&mut self, prompt: &str) {
-        self.title = summary(opening(prompt));
+        self.title = named_after(prompt);
     }
 
     /// Records activity, which also reopens a settled thread.

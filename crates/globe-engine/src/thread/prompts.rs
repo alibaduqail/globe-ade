@@ -1,7 +1,7 @@
 //! Sending a prompt to an agent, starting one if need be, and stopping it.
 
 use super::{
-    Agent, Effect, Refusal, Thread,
+    Agent, Effect, Message, Refusal, Thread,
     checkout::{Preparation, Purpose},
     submission::{Confirmed, Submission},
 };
@@ -9,7 +9,7 @@ use crate::{accounts::Provider, history::Delivered, models::Catalog};
 use globe_core::{
     git::Checked,
     login_shell,
-    runtime::{self, ACCOUNTS},
+    runtime::{self, ACCOUNTS, Order},
     session::Command,
 };
 
@@ -20,20 +20,24 @@ pub(super) const LEFT_RUNNING: &str = "Something still runs in the background wi
 impl Thread {
     /// What pressing Send means. During a reply the text joins the queue.
     /// Otherwise it goes to the model, effort and permissions selected now.
-    pub fn submit(&mut self, catalog: &Catalog, text: &str) -> Result<(), Refusal> {
-        self.submit_as(catalog, text, None)
+    pub fn submit(
+        &mut self,
+        catalog: &Catalog,
+        message: impl Into<Message>,
+    ) -> Result<(), Refusal> {
+        self.submit_as(catalog, message.into(), None)
     }
 
     /// [`Thread::submit`] with the change id of the remote client that asked.
     pub(crate) fn submit_as(
         &mut self,
         catalog: &Catalog,
-        text: &str,
+        message: Message,
         id: Option<(String, Delivered)>,
     ) -> Result<(), Refusal> {
         if self.can_queue() && !self.archived() && !self.held {
             let id = id.map(|(id, _)| (id, Delivered::Queued));
-            return self.enqueue_as(catalog, text, id);
+            return self.enqueue_as(catalog, message, id);
         }
         if self.archived() {
             return Err(Refusal::Archived);
@@ -44,7 +48,7 @@ impl Thread {
         if self.held {
             return Err(Refusal::Held);
         }
-        if text.trim().is_empty() {
+        if message.is_blank() {
             return Err(Refusal::Empty);
         }
         self.clear_error();
@@ -61,7 +65,7 @@ impl Thread {
             self.record.model = Some(model);
         }
         self.effects.push(Effect::Taken { queued: false });
-        let mut submission = Submission::new(self, catalog, text.to_owned());
+        let mut submission = Submission::new(self, catalog, message);
         submission.id = id;
         self.send_prompt(catalog, submission)
     }
@@ -94,7 +98,7 @@ impl Thread {
         submission: Submission,
     ) -> Result<(), Refusal> {
         let Some(Confirmed {
-            text,
+            message,
             model,
             settings,
         }) = submission.confirm(self, catalog)
@@ -163,7 +167,11 @@ impl Thread {
                 updates,
             });
         }
-        self.send(Command::Prompt(text))?;
+        self.send(Order {
+            command: Command::Prompt(message.text),
+            pictures: message.pictures,
+            folder: self.pictures_folder().unwrap_or_default(),
+        })?;
         if let Some(flight) = &mut self.flight {
             flight.handed = true;
         }
@@ -185,11 +193,13 @@ impl Thread {
         Refusal::Failed(error)
     }
 
-    pub(super) fn send(&mut self, command: Command) -> Result<(), Refusal> {
+    pub(super) fn send(&mut self, order: impl Into<Order>) -> Result<(), Refusal> {
         let Some(runtime) = self.agent.as_ref().and_then(|a| a.runtime.as_ref()) else {
             return Err(Refusal::Idle);
         };
-        let sent = match runtime.send(command.clone()) {
+        let order = order.into();
+        let command = order.command.clone();
+        let sent = match runtime.send(order) {
             Ok(()) => {
                 if command == Command::Interrupt {
                     self.stopping = true;

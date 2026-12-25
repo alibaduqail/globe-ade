@@ -4,6 +4,8 @@
 //! - `snapshot.json`: the transcript as of some event
 //! - `events.jsonl`: the events since, which most saves only add to
 //!
+//! What its prompts show is in `pictures`, a file for each.
+//!
 //! Builds before this one wrote a file for each thread, in `threads/v1`. Those
 //! are read, copied into a folder, and never changed.
 
@@ -273,6 +275,11 @@ impl History {
 
     fn folder(&self, record: &Record) -> PathBuf {
         self.directory("v2", &record.project).join(&record.id)
+    }
+
+    /// Where the files of a thread's pictures are. The transcript only names them.
+    pub(crate) fn pictures_folder(&self, record: &Record) -> PathBuf {
+        self.folder(record).join("pictures")
     }
 
     /// Saves the whole thread.

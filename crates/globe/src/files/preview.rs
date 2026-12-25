@@ -1,11 +1,12 @@
 //! What Globe shows of a file: its text, its picture, or why it shows neither.
 use super::count;
+use crate::pictures;
 use gpui::RenderImage;
-use image::{DynamicImage, Frame, ImageDecoder as _, ImageFormat, ImageReader, Limits};
+use image::ImageFormat;
 use rustix::fs::{Mode, OFlags, open, openat};
 use std::{
     fs::{self, File},
-    io::{self, Cursor, Read},
+    io::{self, Read},
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
@@ -15,8 +16,6 @@ const MAX_TEXT: usize = 4 * 1024 * 1024;
 const LONG_LINE: usize = 10_000;
 const MAX_PACKED: usize = 128 * 1024;
 const MAX_PICTURE: u64 = 64 * 1024 * 1024;
-/// How much memory a picture may take while it is unpacked.
-const MAX_PIXELS: u64 = 512 * 1024 * 1024;
 /// Larger pictures are made smaller. Every graphics card takes this size.
 const MAX_SIDE: u32 = 4096;
 
@@ -187,25 +186,14 @@ fn picture(path: &Path) -> Option<ImageFormat> {
 }
 
 fn unpack(data: &[u8], format: ImageFormat) -> image::ImageResult<(Content, [u32; 2])> {
-    let mut reader = ImageReader::with_format(Cursor::new(data), format);
-    let mut limits = Limits::default();
-    limits.max_alloc = Some(MAX_PIXELS);
-    reader.limits(limits);
-    let mut decoder = reader.into_decoder()?;
-    let turned = decoder.orientation()?;
-    let mut picture = DynamicImage::from_decoder(decoder)?;
-    picture.apply_orientation(turned);
+    let mut picture = pictures::unpack(data, format)?;
     let size = [picture.width(), picture.height()];
     if size.iter().any(|side| *side > MAX_SIDE) {
         picture = picture.thumbnail(MAX_SIDE, MAX_SIDE);
     }
-    let mut pixels = picture.into_rgba8();
+    let pixels = picture.into_rgba8();
     let clear = pixels.pixels().any(|pixel| pixel.0[3] < 255);
-    for pixel in pixels.pixels_mut() {
-        // GPUI wants blue first.
-        pixel.0.swap(0, 2);
-    }
-    let image = Arc::new(RenderImage::new([Frame::new(pixels)]));
+    let image = pictures::drawn(pixels.into());
     Ok((Content::Picture { image, clear }, size))
 }
 

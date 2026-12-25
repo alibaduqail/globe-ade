@@ -50,6 +50,7 @@ pub(super) fn sync(view: &Entity<Live>, session: &Session, cx: &mut VisualTestCo
         sources: &Default::default(),
         next: None,
         folder: Path::new("/project"),
+        pictures: None,
         arrived: None,
     };
     view.update(cx, |live, cx| live.sync(update, cx));

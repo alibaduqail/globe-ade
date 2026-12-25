@@ -427,6 +427,8 @@ impl Thread {
             }
             _ => {}
         }
+        // A reply can have ended well while a tool waited for this check.
+        let _ = self.go_on(catalog);
         self.changed();
     }
 }

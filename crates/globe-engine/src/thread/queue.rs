@@ -216,7 +216,7 @@ impl Thread {
     }
 
     /// Sends the next prompt, unless that has to wait for the running reply.
-    fn go_on(&mut self, catalog: &Catalog) -> Result<(), Refusal> {
+    pub(super) fn go_on(&mut self, catalog: &Catalog) -> Result<(), Refusal> {
         if self.busy() || self.record.queue.paused {
             return Ok(());
         }
@@ -286,7 +286,8 @@ impl Thread {
     }
 
     /// Keeps a message back while it is being rewritten, or lets it go on. The
-    /// rest of the queue doesn't pause.
+    /// rest of the queue doesn't pause. Whether the next one can go out now is no
+    /// matter of this message, and shows in the queue.
     pub fn hold_queued(&mut self, catalog: &Catalog, held: Option<usize>) -> Result<(), Refusal> {
         if let Some(number) = held
             && self.record.queue.place(number).is_none()
@@ -297,7 +298,8 @@ impl Thread {
         if std::mem::replace(&mut queue.held, held) == held || queue.is_empty() {
             return Ok(());
         }
-        self.go_on(catalog)
+        let _ = self.go_on(catalog);
+        Ok(())
     }
 
     /// Gives a message other words. It keeps its pictures and its place, and goes to the model,
@@ -323,7 +325,8 @@ impl Thread {
         Ok(())
     }
 
-    pub fn remove_queued(&mut self, number: usize) -> Result<(), Refusal> {
+    /// The next message may have waited for this one.
+    pub fn remove_queued(&mut self, catalog: &Catalog, number: usize) -> Result<(), Refusal> {
         let queue = &mut self.record.queue;
         let place = queue.place(number).ok_or(Refusal::Sending)?;
         let gone = queue.messages.remove(place);
@@ -332,6 +335,7 @@ impl Thread {
         for picture in gone.iter().flat_map(|gone| &gone.prompt.entry().1.pictures) {
             self.discard(picture);
         }
+        let _ = self.go_on(catalog);
         Ok(())
     }
 }

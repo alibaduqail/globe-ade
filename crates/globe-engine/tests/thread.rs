@@ -250,7 +250,7 @@ fn a_queued_prompt_survives_a_restart_and_waits_for_the_user() {
         .unwrap();
     owner.restart();
     assert_eq!(waiting(&owner.thread), ["And a note?"]);
-    owner.thread.remove_queued(0).unwrap();
+    owner.thread.remove_queued(&owner.catalog, 0).unwrap();
     owner.restart();
     assert!(owner.thread.queue().is_empty());
 }
@@ -306,7 +306,7 @@ fn a_picture_goes_with_its_prompt_and_its_file_stays_while_a_message_shows_it() 
     owner.discard(&first.pictures[0]);
     owner.discard(&second.pictures[0]);
     assert!(folder.join("a.png").exists() && folder.join("b.png").exists());
-    owner.thread.remove_queued(0).unwrap();
+    owner.thread.remove_queued(&owner.catalog, 0).unwrap();
     owner.thread.drain_saves();
     assert!(folder.join("a.png").exists() && !folder.join("b.png").exists());
 }
@@ -357,6 +357,65 @@ fn a_queued_message_is_rewritten_in_its_place_while_the_others_go_on() {
     let turns = owner.thread.record().session.turns();
     let sent: Vec<_> = turns.iter().filter_map(|t| t.prompt.as_deref()).collect();
     assert_eq!(sent, ["first", "second", "third, but better", "fourth"]);
+}
+
+/// In the recording a command ends in the background, and Claude Code replies to
+/// that by itself just as the next prompt arrives.
+#[test]
+fn the_queue_goes_on_after_a_turn_that_the_agent_started_itself() {
+    let crossed = include_str!("../../../fixtures/claude-code/background-prompt.jsonl");
+    let once = replay(crossed, &[RESULT]);
+    let always = once.replacen("set -eu\n", "set -eu\nwhile :; do\n", 1) + "done\n";
+    let mut owner = Owner::new(&always);
+    owner.submit("Run the build in the background.");
+    owner.run_until(replying);
+    owner.submit("Say hello.");
+    owner.submit("Say it again.");
+    fs::write(owner.dir.path().join("release"), "").unwrap();
+    let last = |thread: &Thread| {
+        let turn = thread.record().session.turns().last();
+        turn.is_some_and(|turn| turn.prompt.as_deref() == Some("Say it again."))
+    };
+    owner.run_until(|thread| {
+        assert!(!thread.queue().paused(), "nobody paused it");
+        last(thread) && !thread.busy()
+    });
+    let turns = owner.thread.record().session.turns();
+    let prompts: Vec<_> = turns.iter().map(|turn| turn.prompt.as_deref()).collect();
+    let build = Some("Run the build in the background.");
+    let hello = Some("Say hello.");
+    assert_eq!(prompts, [build, None, hello, Some("Say it again.")]);
+}
+
+/// Its editor can be open when the reply ends, and the command bar can remove it.
+#[test]
+fn removing_the_message_that_holds_the_queue_sends_the_next_one() {
+    let once = replay(TEXT, &[RESULT]);
+    let always = once.replacen("set -eu\n", "set -eu\nwhile :; do\n", 1) + "done\n";
+    let mut owner = Owner::new(&always);
+    owner.submit("first");
+    owner.run_until(replying);
+    for text in ["second", "third", "fourth"] {
+        owner.submit(text);
+    }
+    let catalog = owner.catalog.clone();
+    owner.thread.hold_queued(&catalog, Some(0)).unwrap();
+    fs::write(owner.dir.path().join("release"), "").unwrap();
+    owner.run_until(|thread| !thread.busy());
+    // Another one is held in its place, whether or not the first can go now.
+    owner.thread.set_held(true);
+    owner.thread.hold_queued(&catalog, Some(1)).unwrap();
+    owner.thread.set_held(false);
+    owner.thread.hold_queued(&catalog, Some(0)).unwrap();
+    let _ = owner.thread.resume_queue(&catalog);
+    owner.carry_out();
+    assert_eq!(waiting(&owner.thread), ["second", "third", "fourth"]);
+    owner.thread.remove_queued(&catalog, 0).unwrap();
+    owner.carry_out();
+    owner.run_until(|thread| turns(thread) == 3 && !thread.busy());
+    let turns = owner.thread.record().session.turns();
+    let sent: Vec<_> = turns.iter().filter_map(|t| t.prompt.as_deref()).collect();
+    assert_eq!(sent, ["first", "third", "fourth"]);
 }
 
 /// A crash while the worktree is made must lose neither the prompt nor what

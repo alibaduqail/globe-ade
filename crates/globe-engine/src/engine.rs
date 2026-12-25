@@ -285,10 +285,16 @@ impl Engine {
             let held = self.0.catalog.write();
             *held.unwrap_or_else(PoisonError::into_inner) = catalog;
         }
-        // The settings of a watched thread can read differently now.
+        // The settings of a watched thread can read differently now, and lists come
+        // after an install.
         for slot in self.slots() {
             let handle = self.handle(slot);
-            handle.publish(&mut handle.lock());
+            let mut inner = handle.lock();
+            if inner.thread.look_for_provider() {
+                handle.carry_out(&mut inner, By::Engine);
+            } else {
+                handle.publish(&mut inner);
+            }
         }
     }
 
@@ -794,6 +800,12 @@ impl ThreadHandle {
 
     pub fn take_news(&self) -> News {
         std::mem::take(&mut self.lock().news)
+    }
+
+    /// Whether [`Notice::Moved`] waits in the news.
+    pub fn moved_unheard(&self) -> bool {
+        let notices = &self.lock().news.notices;
+        notices.iter().any(|notice| matches!(notice, Notice::Moved))
     }
 
     /// For an operation that needs no window. Its notices stay for

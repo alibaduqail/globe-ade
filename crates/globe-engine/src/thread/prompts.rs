@@ -17,6 +17,11 @@ use globe_core::{
 pub(super) const LEFT_RUNNING: &str = "Something still runs in the background with the model, \
     effort or permissions you had before. Stop it, or pick those again, to send this.";
 
+fn not_installed(provider: Provider) -> String {
+    let name = provider.name();
+    format!("{name} isn’t installed. You can set it up under {ACCOUNTS}.")
+}
+
 impl Thread {
     /// What pressing Send means. During a reply the text joins the queue.
     /// Otherwise it goes to the model, effort and permissions selected now.
@@ -183,11 +188,21 @@ impl Thread {
         self.executable.is_some() || provider.program().is_some() || login_shell::asking()
     }
 
+    /// Takes back that a CLI isn't installed, once it is. Returns whether it did.
+    pub(crate) fn look_for_provider(&mut self) -> bool {
+        let arrived = |provider: &Provider| {
+            self.error.as_ref() == Some(&not_installed(*provider)) && self.can_launch(*provider)
+        };
+        let arrived = [Provider::Claude, Provider::Codex].iter().any(arrived);
+        if arrived {
+            self.error = None;
+            self.changed();
+        }
+        arrived
+    }
+
     fn missing_provider(&mut self) -> Refusal {
-        let error = format!(
-            "{} isn’t installed. You can set it up under {ACCOUNTS}.",
-            self.choice().provider.name()
-        );
+        let error = not_installed(self.choice().provider);
         self.error = Some(error.clone());
         self.changed();
         Refusal::Failed(error)

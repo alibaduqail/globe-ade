@@ -1115,7 +1115,9 @@ impl Thread {
         if self.dirty && (checkpoint || self.last_save.elapsed() >= SAVE_EVERY) {
             self.save()
         }
-        if completed {
+        // The agent may have begun a turn of its own by now, and the end of that one
+        // sends the next prompt.
+        if completed && !self.busy() {
             // A queue that can't go on pauses, which is all there is to say.
             let _ = self.advance(catalog);
         }

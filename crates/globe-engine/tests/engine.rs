@@ -6,7 +6,7 @@ mod common;
 
 use common::{RESULT, replay};
 use globe_core::{
-    runtime::{Permissions, Update},
+    runtime::{ACCOUNTS, Permissions, Update},
     session::{BlockState, Item, ItemContent, RequestId, TurnState},
 };
 use globe_engine::{
@@ -1200,6 +1200,45 @@ fn a_project_without_a_commit_is_worked_in_directly() {
     assert!(thread.record().worktree().is_none());
 }
 
+/// Opening a terminal checks the folder, and the reply can end meanwhile.
+#[test]
+fn a_queued_prompt_waits_for_a_tool_that_opens_and_then_goes() {
+    let host = in_git("");
+    let once = replay(TEXT, &[RESULT]);
+    let always = once.replacen("set -eu\n", "set -eu\nwhile :; do\n", 1) + "done\n";
+    globe_testing::script(&host.dir.path().join("held"), &always);
+    let thread = host.thread();
+    thread.use_program(host.dir.path().join("held"));
+    submit(&thread, "First");
+    until(&thread, |t| t.record().session.turn_open());
+    submit(&thread, "Second");
+    let steps = host.engine.hold_steps();
+    thread.desk(Action::OpenFolder).unwrap();
+    let root = thread.read(|t| t.working_directory());
+    fs::write(root.join("release"), "").unwrap();
+    until(&thread, |t| !t.record().session.turn_open());
+    assert!(!thread.queue().paused());
+    steps.close();
+    replied(&thread, 2);
+}
+
+/// As after an install, which ends with new model lists.
+#[test]
+fn an_agent_that_arrived_is_not_called_missing_any_more() {
+    let host = Host::new(&replay(TEXT, &[]));
+    let thread = host.thread();
+    let says = |why: &str| {
+        let error = format!("{why} You can set it up under {ACCOUNTS}.");
+        let _ = thread.desk(Action::FailFolder(error));
+        let _ = thread.take_news();
+        host.engine.set_models(host.engine.models());
+        (thread.error().is_some(), thread.take_news().changed)
+    };
+    assert_eq!(says("Claude Code isn’t installed."), (false, true));
+    assert_eq!(says("Codex isn’t installed."), (false, true));
+    assert_eq!(says("Something else is wrong."), (true, false));
+}
+
 #[test]
 fn a_thread_gets_its_deleted_folder_back() {
     let host = in_git("");
@@ -1209,6 +1248,8 @@ fn a_thread_gets_its_deleted_folder_back() {
     // No word of it fits a branch name, so the id stands alone.
     assert_eq!(branch(&thread), format!("globe/{}", &thread.id()[..8]));
     let root = thread.read(|t| t.working_directory());
+    // Nobody has told Globe of the new name yet.
+    git(&root, &["branch", "-m", "tidy/name"]);
     fs::remove_dir_all(&root).unwrap();
     submit(&thread, "Go on");
     until(&thread, |t| t.error().is_some());
@@ -1217,6 +1258,7 @@ fn a_thread_gets_its_deleted_folder_back() {
     thread.desk(Action::RecreateFolder).unwrap();
     until(&thread, |t| !t.busy());
     assert!(thread.read(|t| !t.folder_gone() && t.error().is_none()));
+    assert_eq!(branch(&thread), "tidy/name");
     submit(&thread, "Go on");
     replied(&thread, 2);
     assert!(root.join("received").exists());

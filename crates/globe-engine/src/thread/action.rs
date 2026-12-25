@@ -119,7 +119,9 @@ impl Thread {
             Action::RewriteQueued { number, text } => {
                 return self.rewrite_queued(catalog, number, &text).map(done);
             }
-            Action::RemoveQueued(number) => return self.remove_queued(number).map(done),
+            Action::RemoveQueued(number) => {
+                return self.remove_queued(catalog, number).map(done);
+            }
             Action::StartFresh(turn) => return self.start_fresh(turn).map(done),
             Action::ChangePermissionsAtTheComputer(permissions) => {
                 return self

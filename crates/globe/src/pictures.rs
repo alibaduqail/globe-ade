@@ -5,7 +5,7 @@
 //! trusts its name or what it says about its size, and all of it runs in the
 //! background. What is saved is drawn anew from the pixels, so the place and the
 //! camera in a photo stay on this computer.
-use crate::ui;
+use crate::{glyph, ui};
 use globe_core::session::Picture;
 use globe_engine::{saved_file, thread::counted};
 use gpui::{prelude::*, *};
@@ -293,7 +293,6 @@ pub(crate) fn waiting(
     folder: &Path,
     remove: impl Fn(&String, &mut Window, &mut App) + 'static,
 ) -> Div {
-    const CROSS: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round"/></svg>"##;
     div()
         .relative()
         .flex_shrink_0()
@@ -302,7 +301,7 @@ pub(crate) fn waiting(
             div().absolute().top(px(-7.)).right(px(-7.)).child(
                 ui::button(("picture-remove", at), "Remove picture")
                     .name(format!("Remove {}", called(at, of, picture)))
-                    .icon(CROSS)
+                    .icon(glyph::CLOSE)
                     .size(px(22.))
                     .rounded_full()
                     .bg(ui::CARD)

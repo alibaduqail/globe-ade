@@ -1,5 +1,6 @@
 //! GitHub for one linked thread. Publishing always reviews a frozen message and head.
 use crate::{
+    glyph,
     press::{Fixed, Press, Serial},
     ui::{self, button},
 };
@@ -422,7 +423,7 @@ impl GitHub {
                         .cursor_pointer()
                         .rounded(px(6.))
                         .hover(|s| s.bg(ui::HOVER))
-                        .child("↗")
+                        .child(glyph::AWAY.draw(px(16.), ui::MUTED))
                         .acts_on(url)
                         .on_click(|url, _, cx| cx.open_url(url)),
                 );

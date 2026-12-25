@@ -175,7 +175,7 @@ impl Shell {
                 "Quit Globe?".to_owned(),
                 "Quitting stops",
                 &self.spaces[..],
-                "Globe keeps your chats and what the agents wrote so far.",
+                "Globe keeps your threads and what the agents wrote so far.",
                 "Quit",
             ),
             Leave::Remove(space) => {
@@ -184,7 +184,7 @@ impl Shell {
                     format!("Remove {}?", self.spaces[index].project.name()),
                     "Removing the space stops",
                     &self.spaces[index..=index],
-                    "Your files and chats stay. Add the folder again to get the chats back.",
+                    "Your files and threads stay. Add the folder again to get the threads back.",
                     "Remove",
                 )
             }

@@ -33,9 +33,9 @@ impl Preparation {
             Self::Opening(_) => "Opening…",
             Self::Recording(_) => "Sending…",
             Self::Creating(_, stop) if stop.stopped() => "Stopping…",
-            Self::Creating(..) | Self::Saving(_) => "Creating worktree…",
+            Self::Creating(..) | Self::Saving(_) => "Making the copy…",
             Self::Checking(None) => "Finishing setup…",
-            Self::Checking(_) => "Checking worktree…",
+            Self::Checking(_) => "Checking the copy…",
         }
     }
 
@@ -302,9 +302,9 @@ impl Thread {
             return Err(Refusal::NoWorktree);
         }
         let Some(archive) = &self.archive else {
-            return Err(
-                self.fail_folder("Globe storage is unavailable. Cannot create a worktree.".into())
-            );
+            return Err(self.fail_folder(
+                "Globe can’t reach its storage, so it can’t make a copy of the project.".into(),
+            ));
         };
         let (project, root) = (
             self.record.project.clone(),
@@ -389,12 +389,12 @@ impl Thread {
 
     fn check_workspace(&mut self, purpose: Purpose) -> Result<(), Refusal> {
         let Some(workspace) = self.workspace() else {
-            return Err(self.fail_folder("Cannot locate this thread’s worktree.".into()));
+            return Err(
+                self.fail_folder("Globe can’t find this thread’s copy of the project.".into())
+            );
         };
         if self.save_error {
-            return Err(
-                self.fail_folder("Save this thread before continuing in its worktree.".into())
-            );
+            return Err(self.fail_folder("Save this thread before you go on in its copy.".into()));
         }
         self.preparing = Some(Preparation::Checking(Some(purpose)));
         self.changed();

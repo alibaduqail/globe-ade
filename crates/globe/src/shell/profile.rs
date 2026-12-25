@@ -1,6 +1,6 @@
 use super::{Panel, Project, Shell, Theme};
 use crate::{
-    logo,
+    glyph, logo,
     model_picker::{ModelPicker, Picked, popover},
     models::{self, Model},
     press::{Fixed, Press},
@@ -91,6 +91,7 @@ impl Shell {
         let from_sidebar = self.panel.is_none();
         self.open_settings(window, cx);
         self.panel = Some(Panel::Spaces);
+        self.page_scroll = ScrollHandle::new();
         let project = &self.spaces[self.active].project;
         let name = cx.new(|cx| {
             InputState::new(window, cx)
@@ -133,6 +134,7 @@ impl Shell {
         if editor.from_sidebar {
             self.close_settings(window, cx);
         } else {
+            self.page_scroll = ScrollHandle::new();
             self.focus_page(window, cx);
             cx.notify();
         }
@@ -313,7 +315,7 @@ impl Editor {
                                     .truncate()
                                     .child(models::name(&self.model, cx)),
                             )
-                            .child("⌄")
+                            .child(glyph::OPEN.draw(px(16.), ui::MUTED))
                             .acts_on(Fixed)
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.choose_default(window, cx)),

@@ -228,7 +228,7 @@ impl Chat {
         if self.thread.read(Thread::needs_accounts) {
             body = body.child(
                 div().flex().child(
-                    button("open-accounts", "Open AI subscriptions")
+                    button("open-accounts", "Open Accounts")
                         .acts_on(Fixed)
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenAccounts))),
                 ),

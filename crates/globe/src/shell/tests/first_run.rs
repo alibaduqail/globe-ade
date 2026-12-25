@@ -90,6 +90,11 @@ fn someone_without_a_project_makes_one(cx: &mut TestAppContext) {
     click(cx, "new-project-make");
     cx.run_until_parked();
     assert!(cx.debug_bounds("new-project-error").is_some(), "no name");
+    // What it said was about the name as it was.
+    cx.simulate_input("B");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("new-project-error").is_none());
+    cx.simulate_keystrokes("backspace");
     for (name, git) in [("Bakery", true), ("Notes", false)] {
         if !git {
             cx.update(|window, cx| {
@@ -167,7 +172,7 @@ fn advice_to_set_up_an_agent_is_a_button(cx: &mut TestAppContext) {
     click(cx, "done");
     cx.update_global(|catalog: &mut Catalog, _| {
         **catalog = globe_engine::models::Catalog::loading();
-        let missing = "Not installed. Open Settings → AI subscriptions.";
+        let missing = "Not installed. Open Settings → Accounts.";
         catalog.accept(Provider::Claude, Err(missing));
     });
     cx.run_until_parked();

@@ -102,7 +102,7 @@ impl Chat {
             }
             Opening::Tool(Tool::GitHub) => {
                 let Some(target) = self.thread.read(Thread::target) else {
-                    let why = "Open GitHub from a thread with its own Git worktree.";
+                    let why = "Open GitHub from a thread that has its own copy of the project.";
                     let _ = self.thread.desk(Action::Report(why.into()));
                     cx.notify();
                     return;

@@ -4,6 +4,7 @@
 
 use super::{Details, Live, Section, globe};
 use crate::{
+    glyph,
     press::{Press, Serial},
     ui::{self, Shade},
 };
@@ -13,14 +14,6 @@ use globe_core::{
 };
 use gpui::{prelude::*, *};
 use std::{path::Path, sync::Arc};
-
-const COMMAND: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M4 2.6h8c1.2 0 2.2 1 2.2 2.2v6.4c0 1.2-1 2.2-2.2 2.2H4c-1.2 0-2.2-1-2.2-2.2V4.8c0-1.2 1-2.2 2.2-2.2zM4.8 6l2 2-2 2M8.6 10.2h2.8" fill="none" stroke="black" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
-const EDIT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M10.7 2.7l2.6 2.6-7.6 7.6-3.2.6.6-3.2zM9 4.4L11.6 7" fill="none" stroke="black" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
-const READ: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M9.2 1.9H4.6c-.8 0-1.4.6-1.4 1.4v9.4c0 .8.6 1.4 1.4 1.4h6.8c.8 0 1.4-.6 1.4-1.4V5.5zM9.2 1.9v3.6h3.6M5.8 8.4h4.4M5.8 11h4.4" fill="none" stroke="black" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
-const SEARCH: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M7 2.3c2.6 0 4.7 2.1 4.7 4.7S9.600 11.700 7 11.700 2.300 9.600 2.300 7 4.400 2.300 7 2.300zM10.400 10.400l3.300 3.300" fill="none" stroke="black" stroke-width="1.3" stroke-linecap="round"/></svg>"##;
-const TOOL: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M8 2l5.200 3v6L8 14l-5.200-3V5zM2.800 5L8 8l5.200-3M8 8v6" fill="none" stroke="black" stroke-width="1.3" stroke-linejoin="round"/></svg>"##;
-
-const QUESTION: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M3.800 2.600h8.400c1 0 1.800.800 1.800 1.800v5.200c0 1-.800 1.800-1.800 1.800H8l-3 2.400v-2.400H3.800c-1 0-1.800-.800-1.800-1.800V4.400c0-1 .800-1.800 1.800-1.800zM5.400 5.800h5.200M5.400 8.200h3.200" fill="none" stroke="black" stroke-width="1.300" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
 
 /// The globe for thinking, or the mark of a kind of work. `turn` is how far the
 /// globe has turned while the agent thinks, and nothing once it has thought.
@@ -32,15 +25,15 @@ fn icon(work: Option<Work>, turn: Option<f32>) -> AnyElement {
         };
         return globe::icon(turn.unwrap_or_default(), color.into()).into_any_element();
     };
-    let data = match work {
-        Work::Command => COMMAND,
-        Work::Edit => EDIT,
-        Work::Read => READ,
-        Work::Search | Work::Web => SEARCH,
-        Work::Question => QUESTION,
-        Work::Agent | Work::Other => TOOL,
+    let mark = match work {
+        Work::Command => glyph::TERMINAL,
+        Work::Edit => glyph::EDIT,
+        Work::Read => glyph::READ,
+        Work::Search | Work::Web => glyph::SEARCH,
+        Work::Question => glyph::QUESTION,
+        Work::Agent | Work::Other => glyph::TOOL,
     };
-    let mark = svg().data(data).size(ui::pt(15.)).text_color(ui::FAINT);
+    let mark = mark.draw(ui::pt(16.), ui::FAINT);
     // As wide as the globe, so that the words after them line up.
     let place = div().flex().flex_shrink_0().justify_center().w(ui::pt(16.));
     place.child(mark).into_any_element()
@@ -303,12 +296,7 @@ fn plain(
                     .child(subject),
             )
         })
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_color(ui::FAINT)
-                .child(if open { "⌄" } else { "›" }),
-        )
+        .child(if open { glyph::OPEN } else { glyph::CLOSED }.draw(ui::pt(14.), ui::FAINT))
 }
 
 fn outcome(name: &'static str, color: Shade, text: String) -> Div {

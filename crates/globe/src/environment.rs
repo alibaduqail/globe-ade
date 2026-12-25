@@ -624,7 +624,7 @@ impl Render for RunPanel {
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(15.))
-                    .child("Space commands"),
+                    .child("Run commands"),
             )
             .child(div().flex_1())
             .when(conflict, |row| {
@@ -684,7 +684,7 @@ impl Render for RunPanel {
                         .items_center()
                         .gap(px(10.))
                         .child(div().flex_1().min_w_0().text_color(ui::WARNING).child(
-                            "This worktree has no .env file, and your project folder has one.",
+                            "This thread’s copy has no .env file, and your project folder has one.",
                         ))
                         .when(!draft.setup.contains(COPY_ENV), |s| {
                             s.child(self.act(
@@ -699,7 +699,7 @@ impl Render for RunPanel {
                 div().debug_selector(|| "run-setup-worktrees".into()).child(
                     Switch::new("run-setup-worktrees")
                         .color(ui::ACCENT)
-                        .label("Run Setup by itself in each new worktree")
+                        .label("Run Setup by itself in each new copy")
                         .checked(draft.setup_worktrees)
                         .on_change(cx.listener(|this, on: &bool, _, cx| {
                             if *on {

@@ -3,6 +3,7 @@
 
 use crate::{
     chat::Chat,
+    glyph::{self, Glyph},
     graph::Graph,
     history::Record,
     icon::Icon,
@@ -100,11 +101,11 @@ pub(crate) fn register_menu(cx: &mut App) {
         MenuItem::action("Toggle sidebar", ToggleSidebar),
         MenuItem::action("Next space", NextSpace),
         MenuItem::action("Previous space", PreviousSpace),
-        MenuItem::action("Space profile…", EditSpace),
+        MenuItem::action("Edit space…", EditSpace),
         MenuItem::action("Settings…", OpenSettings),
         MenuItem::action("Keyboard shortcuts", ShowShortcuts),
         MenuItem::separator(),
-        MenuItem::action("Quit globe", Quit),
+        MenuItem::action("Quit Globe", Quit),
     ])]);
 }
 
@@ -206,6 +207,8 @@ pub struct Shell {
     picker: Option<imports::Picker>,
     profile: Option<profile::Editor>,
     dial: dial::Dial,
+    /// The page of Settings that is open.
+    page_scroll: ScrollHandle,
     focus: FocusHandle,
     subscriptions: Entity<Subscriptions>,
     phone: Entity<PhoneAccess>,
@@ -282,6 +285,7 @@ impl Shell {
             picker: None,
             profile: None,
             dial: dial::Dial::new(cx),
+            page_scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             subscriptions: cx.new(Subscriptions::new),
             swipe: Swipe::default(),
@@ -903,7 +907,7 @@ impl Shell {
             )
             .child(div().flex_1())
             .child(
-                button("back", "Back to thread")
+                button("back", "Back to chat")
                     .small()
                     .acts_on(Fixed)
                     .on_click(cx.listener(|this, _, window, cx| this.show(Page::Chat, window, cx))),
@@ -1028,7 +1032,7 @@ fn no_picker(error: &str) -> &'static str {
 fn window_button(
     id: &'static str,
     label: &'static str,
-    symbol: &'static str,
+    icon: Glyph,
     action: fn(&mut Window),
 ) -> Stateful<Div> {
     div()
@@ -1041,7 +1045,6 @@ fn window_button(
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(20.))
         .text_color(rgb(0xe8e8ed))
         .cursor_pointer()
         .hover(|button| button.bg(rgba(0xffffff22)))
@@ -1054,7 +1057,7 @@ fn window_button(
             cx.stop_propagation();
             action(window);
         })
-        .child(symbol)
+        .child(icon.draw(px(18.), rgb(0xe8e8ed)))
 }
 
 impl Render for Shell {
@@ -1101,18 +1104,21 @@ impl Render for Shell {
                                 .child(window_button(
                                     "window-minimize",
                                     "Minimize",
-                                    "−",
+                                    glyph::MINUS,
                                     |window| window.minimize_window(),
                                 ))
                                 .child(window_button(
                                     "window-maximize",
                                     "Maximize or restore",
-                                    "□",
+                                    glyph::BOX,
                                     |window| window.zoom_window(),
                                 ))
-                                .child(window_button("window-close", "Close", "×", |window| {
-                                    leave::close(window)
-                                })),
+                                .child(window_button(
+                                    "window-close",
+                                    "Close",
+                                    glyph::CLOSE,
+                                    leave::close,
+                                )),
                         )
                         .with_priority(2),
                     )

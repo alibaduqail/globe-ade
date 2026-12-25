@@ -165,7 +165,7 @@ impl Shell {
                             })),
                     )
                     .child(
-                        entry("profile", "Edit this space…")
+                        entry("profile", "Edit space…")
                             .acts_on(self.spaces[self.active].id())
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.open_profile(window, cx)),

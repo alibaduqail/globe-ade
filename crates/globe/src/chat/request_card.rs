@@ -82,18 +82,18 @@ impl Chat {
 }
 
 impl Scroll {
-    /// Moves on by less than a screen, so that no line goes by unseen.
-    pub fn read_on(&self) {
-        let step = |shown: Pixels| (shown - px(24.)).max(shown / 2.);
+    /// Moves by less than a screen, `on` or back, so that no line goes by unseen.
+    /// Returns whether there is more than one screen.
+    fn page(&self, on: bool) -> bool {
+        let step = |shown: Pixels| {
+            let step = (shown - px(24.)).max(shown / 2.);
+            if on { step } else { -step }
+        };
         match self {
-            Self::Whole(handle) => {
-                let offset = handle.offset();
-                let end = -handle.max_offset().y;
-                let next = (offset.y - step(handle.bounds().size.height)).max(end);
-                handle.set_offset(point(offset.x, next));
-            }
+            Self::Whole(handle) => return ui::page(handle, step(handle.bounds().size.height)),
             Self::Rows(list) => list.scroll_by(step(list.viewport_bounds().size.height)),
         }
+        true
     }
 }
 
@@ -361,10 +361,10 @@ impl Card {
         self.looking.is_none()
     }
 
-    pub fn read_on(&self) {
+    pub fn page(&self, on: bool) -> bool {
         match &self.body {
-            Body::Permission { scroll, .. } => scroll.read_on(),
-            Body::Question { scroll, .. } => Scroll::Whole(scroll.clone()).read_on(),
+            Body::Permission { scroll, .. } => scroll.page(on),
+            Body::Question { scroll, .. } => Scroll::Whole(scroll.clone()).page(on),
         }
     }
 }

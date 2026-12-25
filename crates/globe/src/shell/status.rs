@@ -121,7 +121,8 @@ pub(super) type Twins = HashMap<usize, String>;
 pub(super) fn line(chat: &Summary, twin: Option<&String>, now_ms: u64) -> String {
     let mut parts: Vec<String> = twin.cloned().into_iter().collect();
     if let Some(note) = &chat.note {
-        parts.push(note.to_string());
+        // It is no sentence beside its neighbours, which have no full stop.
+        parts.push(note.trim_end_matches('.').to_owned());
         return parts.join(" · ");
     }
     if chat.drafted {

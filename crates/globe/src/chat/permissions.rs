@@ -2,6 +2,7 @@
 use super::{Chat, Picker};
 use crate::{
     accounts::Provider,
+    glyph,
     press::{Fixed, Press},
     ui::{self, ACCENT, Tip},
 };
@@ -15,11 +16,6 @@ pub(super) const SMALL: f32 = 30.;
 /// Space kept between the menu and the window's edge.
 const MARGIN: Pixels = px(8.);
 const WARNING: u32 = 0xffcc81;
-
-const ASK: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M8 1.8l5 1.9v3.8c0 3.2-2.1 5.6-5 6.7-2.9-1.1-5-3.5-5-6.7V3.7z" fill="none" stroke="black" stroke-width="1.4" stroke-linejoin="round"/></svg>"##;
-const REVIEW: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M8 1.8l5 1.9v3.8c0 3.2-2.1 5.6-5 6.7-2.9-1.1-5-3.5-5-6.7V3.7zM5.8 7.9l1.6 1.6 2.9-3.1" fill="none" stroke="black" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
-const NEVER: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M5 2.9l3-1.1 5 1.9v3.8c0 1-.2 1.9-.6 2.7M10.9 12.3c-.8.8-1.8 1.5-2.9 1.9-2.9-1.1-5-3.5-5-6.7V4M2 2l12 12" fill="none" stroke="black" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
-const CHOSEN: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M3.2 8.4l3.2 3.2 6.4-7" fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
 
 const CHOICES: [Permissions; 3] = [Permissions::Manual, Permissions::Auto, Permissions::Bypass];
 
@@ -43,15 +39,11 @@ fn detail(permissions: Permissions, provider: Provider) -> &'static str {
 
 fn mark(permissions: Permissions) -> Svg {
     let (icon, color) = match permissions {
-        Permissions::Manual => (ASK, 0xbdb8cb),
-        Permissions::Auto => (REVIEW, 0xbdb8cb),
-        Permissions::Bypass => (NEVER, WARNING),
+        Permissions::Manual => (glyph::ASKS, 0xbdb8cb),
+        Permissions::Auto => (glyph::REVIEWS, 0xbdb8cb),
+        Permissions::Bypass => (glyph::NEVER_ASKS, WARNING),
     };
-    svg()
-        .data(icon)
-        .size(ui::pt(14.))
-        .flex_shrink_0()
-        .text_color(rgb(color))
+    icon.draw(ui::pt(15.), rgb(color))
 }
 
 /// Marks a thread whose agent never asks, wherever threads are listed.
@@ -315,7 +307,7 @@ fn row(permissions: Permissions, provider: Provider, chosen: bool) -> Div {
                 .size(ui::pt(14.))
                 .flex_shrink_0()
                 .when(chosen, |place| {
-                    place.child(svg().data(CHOSEN).size(ui::pt(14.)).text_color(ACCENT))
+                    place.child(glyph::CHECK.draw(ui::pt(16.), ACCENT))
                 }),
         )
 }

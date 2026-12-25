@@ -158,9 +158,11 @@ impl Chat {
         let partly = card.read.get() == Read::Partly;
         // The text of the request needs the room more than the buttons do.
         let narrow = window.viewport_size().width < px(640.);
-        let label = |title: &str, keys: &str| match narrow {
-            true => title.to_owned(),
-            false => format!("{title}  {keys}"),
+        // A key answers in the pane that has the keyboard, so only that one names it.
+        let names_keys = !narrow && !self.behind;
+        let label = |title: &str, keys: &str| match names_keys {
+            true => format!("{title}  {keys}"),
+            false => title.to_owned(),
         };
         let keys = crate::shell::allow_keys(cx);
         let main = if !partly {
@@ -188,7 +190,7 @@ impl Chat {
                 .on_click(cx.listener(|this, id, _, cx| this.read_on(id, cx)))
         };
         let deny = match self.replying_to(cx) {
-            Some(_) => format!("{}  ↵", self.decline_name()),
+            Some(_) => label(self.decline_name(), "↵"),
             None => {
                 let deny = if answered.is_some() { "Skip" } else { "Deny" };
                 label(deny, &crate::shell::deny_keys(cx))
@@ -238,9 +240,9 @@ impl Chat {
                             .text_center()
                             .text_size(ui::pt(12.))
                             .text_color(ui::WARNING)
-                            .child(match narrow {
-                                true => "↓ More below".to_owned(),
-                                false => {
+                            .child(match names_keys {
+                                false => "↓ More below".to_owned(),
+                                true => {
                                     format!("↓ More below · scroll or press {keys} to read it all")
                                 }
                             }),

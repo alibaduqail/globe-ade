@@ -6,6 +6,7 @@ use super::{
 };
 use crate::{
     chat::{self, Chat, State},
+    glyph,
     history::millis,
     press::Press,
     ui::{self, Tip, button},
@@ -67,20 +68,6 @@ struct Preview {
     offset: Point<Pixels>,
 }
 
-fn split_icon() -> Div {
-    div()
-        .flex()
-        .flex_shrink_0()
-        .items_center()
-        .justify_center()
-        .w(px(16.))
-        .h(px(13.))
-        .rounded(px(3.))
-        .border_1()
-        .border_color(rgba(0xffffffca))
-        .child(div().w(px(1.)).h_full().bg(rgba(0xffffffca)))
-}
-
 impl Render for Preview {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
@@ -104,7 +91,7 @@ impl Render for Preview {
                     .text_color(white())
                     .font_family(".SystemUIFont")
                     .text_size(px(13.))
-                    .child(split_icon())
+                    .child(glyph::SPLIT.draw(px(16.), white()))
                     .child(div().truncate().child(self.title.clone())),
             )
     }
@@ -278,6 +265,7 @@ impl Shell {
         let space = &self.spaces[index];
         let panes = space.panes(cx);
         if panes.len() < 2 {
+            space.threads[space.selected].update(cx, |chat, cx| chat.stand_back(false, cx));
             return div()
                 .size_full()
                 .child(reusable(&space.threads[space.selected], window));
@@ -297,8 +285,8 @@ impl Shell {
             .border_color(ui::BORDER)
             .text_size(px(12.))
             .text_color(ui::MUTED)
-            .child(split_icon())
-            .child(format!("{} threads", panes.len()))
+            .child(glyph::SPLIT.draw(px(16.), ui::MUTED))
+            .child(format!("Split view · {} threads", panes.len()))
             .child(div().flex_1())
             .when(panes.len() == 2, |s| {
                 s.child(
@@ -318,7 +306,7 @@ impl Shell {
                 )
             })
             .child(
-                action("close-split", "Ungroup")
+                action("close-split", "Close split view")
                     .acts_on(first)
                     .on_click(cx.listener(|this, _, w, cx| this.ungroup(w, cx))),
             );
@@ -333,14 +321,22 @@ impl Shell {
         let selected = panes.iter().position(|i| *i == space.selected);
         for (pos, i) in panes.into_iter().enumerate() {
             let thread = &space.threads[i];
-            let focus = thread.update(cx, |chat, cx| chat.pane_focus(window, cx));
+            let front = selected == Some(pos);
+            let focus = thread.update(cx, |chat, cx| {
+                chat.stand_back(!front, cx);
+                chat.pane_focus(window, cx)
+            });
             strip = strip.child(
                 div()
                     .id(("pane", thread.entity_id()))
                     .debug_selector(move || format!("thread-pane-{pos}"))
                     .track_focus(&focus)
-                    .flex_1()
-                    .min_w(px(424.))
+                    .relative()
+                    .flex_grow(1.)
+                    .flex_shrink_0()
+                    .flex_basis(px(424.))
+                    // The smallest window has less room than that.
+                    .max_w_full()
                     .h_full()
                     .overflow_hidden()
                     .when(pos > 0, |s| s.border_l_1().border_color(rgb(0x4a4656)))
@@ -353,7 +349,19 @@ impl Shell {
                                 _ => format!("split-{pos}"),
                             })
                             .child(reusable(thread, window)),
-                    ),
+                    )
+                    .when(front, |pane| {
+                        pane.child(
+                            div()
+                                .debug_selector(|| "pane-in-front".into())
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
+                                .h(px(2.))
+                                .bg(ui::ACCENT),
+                        )
+                    }),
             );
         }
         // A narrower window can leave the selected pane outside, and the keyboard
@@ -406,7 +414,7 @@ impl Shell {
             .id(("group", first))
             .debug_selector(|| format!("thread-group-{}", items[0]))
             .role(Role::Button)
-            .aria_label(format!("Thread group, {} threads", items.len()))
+            .aria_label(format!("Split view, {} threads", items.len()))
             .flex()
             .items_center()
             .gap(px(8.))
@@ -416,8 +424,8 @@ impl Shell {
             .text_size(px(12.))
             .text_color(ui::SIDE_MUTED)
             .cursor_pointer()
-            .child(split_icon())
-            .child("Thread group")
+            .child(glyph::SPLIT.draw(px(16.), ui::SIDE_MUTED))
+            .child("Split view")
             .child(div().flex_1())
             .child(items.len().to_string())
             .acts_on(first)
@@ -526,7 +534,10 @@ impl Shell {
                 true => format!("{title}, {state}, {line}, never asks for permission"),
                 false => format!("{title}, {state}, {line}"),
             })
-            .tooltip(Tip::view(status::tip(&chat, now, cx)))
+            // It would lie over the menu that a right click opens.
+            .when(self.thread_menu.is_none(), |row| {
+                row.tooltip(Tip::view(status::tip(&chat, now, cx)))
+            })
             .w_full()
             .h(THREAD)
             .flex_shrink_0()
@@ -615,19 +626,18 @@ impl Shell {
                     .id(("detach-thread", id))
                     .debug_selector(move || format!("detach-thread-{i}"))
                     .role(Role::Button)
-                    .aria_label("Remove from group")
-                    .tooltip(Tip::view("Remove from group"))
+                    .aria_label("Remove from split view")
+                    .tooltip(Tip::view("Remove from split view"))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_center()
                     .rounded(px(5.))
                     .size(px(24.))
-                    .text_size(px(15.))
                     .opacity(0.6)
                     .group_hover("thread-row", |s| s.opacity(1.))
                     .hover(|s| s.bg(rgba(0xffffff26)))
-                    .child("×")
+                    .child(glyph::CLOSE.draw(px(16.), white()))
                     .acts_on(id)
                     .on_click(cx.listener(|this, id, w, cx| {
                         cx.stop_propagation();

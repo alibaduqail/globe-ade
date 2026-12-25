@@ -911,7 +911,7 @@ fn command_bar_targets_the_focused_split(cx: &mut TestAppContext) {
     w.simulate_input("second");
     drag(w, "thread-1", "thread-0");
     w.simulate_keystrokes("secondary-k");
-    w.simulate_input("Run space commands");
+    w.simulate_input("Run commands");
     w.simulate_keystrokes("enter");
     w.run_until_parked();
     assert!(

@@ -14,6 +14,7 @@ mod files;
 mod flow;
 mod fonts;
 mod github;
+mod glyph;
 mod graph;
 mod groups;
 mod icon;

@@ -45,8 +45,9 @@ impl Chat {
         shown.is_some_and(|shown| shown.live.read(cx).finding())
     }
 
-    /// Moves through the conversation, unless the keyboard is in a tool beside
-    /// it. Returns whether it did.
+    /// Moves through the conversation, or page by page through a request that is
+    /// longer than its card, unless the keyboard is in a tool beside it. Returns
+    /// whether it did.
     pub(crate) fn go(&mut self, way: Way, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.reads() {
             return false;
@@ -56,6 +57,11 @@ impl Chat {
             || live.read(cx).find_focused(window, cx);
         if self.tools.active.is_some() && !here {
             return false;
+        }
+        if let Way::Page(on) = way
+            && self.page_request(on, cx)
+        {
+            return true;
         }
         if matches!(way, Way::Match(_)) && !self.finding(cx) {
             return self.find(window, cx);

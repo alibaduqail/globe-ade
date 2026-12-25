@@ -40,7 +40,7 @@ pub const PANIC: &str = "panic";
 
 /// Where Globe installs and signs in agents. An error that names it gets a button
 /// that goes there. The CLIs' own words name a command for a terminal.
-pub const ACCOUNTS: &str = "Settings → AI subscriptions";
+pub const ACCOUNTS: &str = "Settings → Accounts";
 
 pub const CLAUDE_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 

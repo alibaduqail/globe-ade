@@ -1,5 +1,6 @@
 use super::{Shell, imports::Picker};
 use crate::{
+    glyph,
     press::Fixed,
     theme::{Grain, Hue, Theme},
     ui::{self, button},
@@ -32,7 +33,7 @@ impl Shell {
         let margin = if compact { px(12.) } else { width * 0.065 };
         let artwork = (width - card_width - margin).min(viewport.height * 0.72);
         let (title, height) = match step {
-            Step::Accounts => ("AI subscriptions", px(656.)),
+            Step::Accounts => ("Accounts", px(656.)),
             // Someone without a project has nothing to import.
             Step::Projects if self.picker.as_ref().is_some_and(Picker::nothing) => {
                 ("Your first project", px(486.))
@@ -273,7 +274,7 @@ fn brand(step: Step, ready: bool, width: Pixels) -> Div {
                 .size(size * 0.54)
                 .text_color(rgb(0xd1ffed)),
         );
-    let label = |text, number, active: bool| {
+    let label = |text, number: AnyElement, active: bool| {
         div()
             .flex()
             .items_center()
@@ -296,7 +297,10 @@ fn brand(step: Step, ready: bool, width: Pixels) -> Div {
     };
     let accounts = step == Step::Accounts;
     // A tick for a step that was only passed would be a lie.
-    let first = if ready && !accounts { "✓" } else { "1" };
+    let first = match ready && !accounts {
+        true => glyph::CHECK.draw(px(16.), ui::STRONG).into_any_element(),
+        false => "1".into_any_element(),
+    };
     div()
         .flex_1()
         .flex()
@@ -318,6 +322,6 @@ fn brand(step: Step, ready: bool, width: Pixels) -> Div {
                 .gap(px(10.))
                 .child(label("Accounts", first, accounts))
                 .child(div().w(px(24.)).h(px(1.)).bg(rgba(0xffffff59)))
-                .child(label("Projects", "2", !accounts)),
+                .child(label("Projects", "2".into_any_element(), !accounts)),
         )
 }

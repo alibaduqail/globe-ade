@@ -2,7 +2,7 @@
 use super::{Shell, settings::Panel, welcome::Step};
 use crate::{
     accounts::{self, Provider, Status},
-    logo, models,
+    glyph, logo, models,
     press::Fixed,
     ui::{self, button},
 };
@@ -385,17 +385,17 @@ impl Subscriptions {
             }
             State::Ready(status) => {
                 let missing = *status == Status::Missing;
+                let title = match missing {
+                    true => "How to install",
+                    false => "Sign-in help",
+                };
                 row.child(
-                    button(
-                        format!("help-{name}"),
-                        if missing {
-                            "How to install ↗"
-                        } else {
-                            "Sign-in help ↗"
-                        },
-                    )
-                    .acts_on(guide(provider, missing))
-                    .on_click(|url, _, cx| cx.open_url(url)),
+                    button(format!("help-{name}"), title)
+                        .gap(px(4.))
+                        .child(title)
+                        .child(glyph::AWAY.draw(px(14.), ui::STRONG))
+                        .acts_on(guide(provider, missing))
+                        .on_click(|url, _, cx| cx.open_url(url)),
                 )
             }
         }

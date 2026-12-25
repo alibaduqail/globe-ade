@@ -4,6 +4,7 @@ use crate::{
         Changed, Chat, Closing, Focused, Settled, Summary,
         scratch::{OpenAccounts, OpenProject, StartProject},
     },
+    glyph,
     history::{Listing, Record, millis},
     press::Press,
     ui,
@@ -132,10 +133,16 @@ fn fold(
         .py(px(5.))
         .cursor_pointer()
         .hover(|s| s.text_color(white()))
-        .child(format!(
-            "{}  {title} ({count})",
-            if open { "⌄" } else { "›" }
-        ))
+        .flex()
+        .items_center()
+        .gap(px(2.))
+        .child(
+            if open { glyph::OPEN } else { glyph::CLOSED }
+                .draw(px(14.), ui::SIDE_MUTED)
+                // So that its lines start where the other headings do.
+                .ml(px(-4.)),
+        )
+        .child(format!("{title} ({count})"))
         .acts_on(space)
         .on_click(cx.listener(move |this, space, _, cx| {
             if let Some(i) = this.find(*space) {

@@ -372,7 +372,7 @@ fn a_turn_that_the_service_refused_says_why_and_has_no_reply() {
         ("api-error", "API Error: 400 The request is not valid."),
         (
             "signed-out",
-            "Claude Code is signed out. Sign in under Settings → AI subscriptions, \
+            "Claude Code is signed out. Sign in under Settings → Accounts, \
              then send your message again.",
         ),
     ] {

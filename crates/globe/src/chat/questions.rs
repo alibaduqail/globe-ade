@@ -1,7 +1,7 @@
 //! The choices of a question from the agent. The mouse picks one, and so do the
 //! number keys, or the arrows and Space, while the composer is empty.
 use super::{Chat, request_card::Body};
-use crate::{press::Press, ui};
+use crate::{glyph, press::Press, ui};
 use globe_core::{
     readable::visible,
     session::{Question, RequestId},
@@ -194,9 +194,9 @@ impl Chat {
         let selected = set.is_some_and(|set| set.contains(&option.label));
         let here = self.at.question == i;
         let marked = here && self.at.choice == Some(j);
-        let (role, empty) = match q.multi_select {
-            true => (Role::CheckBox, "□"),
-            false => (Role::RadioButton, "○"),
+        let (role, marks) = match q.multi_select {
+            true => (Role::CheckBox, [glyph::BOX, glyph::BOX_CHOSEN]),
+            false => (Role::RadioButton, [glyph::ONE, glyph::ONE_CHOSEN]),
         };
         div()
             .id(SharedString::from(format!("choice-{i}-{j}")))
@@ -219,10 +219,10 @@ impl Chat {
             // The composer keeps the focus, so that typing goes on.
             .on_any_mouse_down(|_, window, _| window.prevent_default())
             .child(
-                div()
-                    .flex_shrink_0()
-                    .w(ui::pt(14.))
-                    .child(if selected { "✓" } else { empty }),
+                marks[usize::from(selected)]
+                    .draw(ui::pt(16.), if selected { ui::STRONG } else { ui::MUTED })
+                    // In the middle of the first line.
+                    .mt(ui::pt(2.)),
             )
             .child(
                 div()
@@ -231,7 +231,7 @@ impl Chat {
                     .child(label)
                     .children(detail.map(|d| div().text_color(ui::MUTED).child(d))),
             )
-            .when(here && j < 9, |s| {
+            .when(here && j < 9 && !self.behind, |s| {
                 s.child(
                     div()
                         .debug_selector(move || format!("choice-key-{j}"))

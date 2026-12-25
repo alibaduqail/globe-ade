@@ -895,7 +895,7 @@ fn catalog() -> Catalog {
     };
     let mut catalog = Catalog::loading();
     catalog.accept(Provider::Claude, Ok(vec![claude]));
-    let missing = "Not installed. Open Settings → AI subscriptions.";
+    let missing = "Not installed. Open Settings → Accounts.";
     catalog.accept(Provider::Codex, Err(missing));
     catalog
 }

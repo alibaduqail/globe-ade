@@ -4,6 +4,7 @@
 use super::{Chat, Picker, tools::Tool};
 use crate::{
     environment::Note,
+    glyph::{self, Glyph},
     open,
     press::{Fixed, Press},
     shell::{settle_keys, terminal_keys},
@@ -19,19 +20,7 @@ use std::path::PathBuf;
 
 const MARGIN: Pixels = px(8.);
 
-const MORE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M4.5 6.5L8 10l3.5-3.5" fill="none" stroke="black" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
-const FILES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M1.9 4.4c0-.8.6-1.4 1.4-1.4h2.6l1.6 1.8h5.2c.8 0 1.4.6 1.4 1.4v5.4c0 .8-.6 1.4-1.4 1.4H3.3c-.8 0-1.4-.6-1.4-1.4z" fill="none" stroke="black" stroke-width="1.4" stroke-linejoin="round"/></svg>"##;
-const TERMINAL: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M4 2.6h8c1.2 0 2.2 1 2.2 2.2v6.4c0 1.2-1 2.2-2.2 2.2H4c-1.2 0-2.2-1-2.2-2.2V4.8c0-1.2 1-2.2 2.2-2.2zM4.8 6l2 2-2 2M8.6 10.2h2.8" fill="none" stroke="black" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
-
 type Act = fn(&mut Chat, &mut Window, &mut Context<Chat>);
-
-fn mark(icon: &'static [u8], size: f32) -> Svg {
-    svg()
-        .data(icon)
-        .size(px(size))
-        .flex_shrink_0()
-        .text_color(ui::MUTED)
-}
 
 /// What the name opens. A line that would do nothing now is dimmed or left out.
 struct Line {
@@ -248,15 +237,22 @@ impl Chat {
         .children(self.commands_button(cx))
         .children(self.changes_button(cx))
         .when(tools && !archived, |bar| {
-            bar.child(self.tool_icon("files", "Files", "Files".into(), FILES, Tool::Files, cx))
-                .child(self.tool_icon(
-                    "terminal",
-                    "Terminal",
-                    format!("Terminal  {}", terminal_keys(cx)),
-                    TERMINAL,
-                    Tool::Terminal,
-                    cx,
-                ))
+            bar.child(self.tool_icon(
+                "files",
+                "Files",
+                "Files".into(),
+                glyph::FILES,
+                Tool::Files,
+                cx,
+            ))
+            .child(self.tool_icon(
+                "terminal",
+                "Terminal",
+                format!("Terminal  {}", terminal_keys(cx)),
+                glyph::TERMINAL,
+                Tool::Terminal,
+                cx,
+            ))
         })
     }
 
@@ -278,7 +274,7 @@ impl Chat {
             .flex()
             .min_w_0()
             .items_center()
-            .gap(px(5.))
+            .gap(px(3.))
             .h(px(28.))
             .px(px(8.))
             .rounded(px(7.))
@@ -290,9 +286,10 @@ impl Chat {
                     .min_w_0()
                     .truncate()
                     .font_weight(FontWeight::SEMIBOLD)
+                    .when(self.behind, |name| name.text_color(ui::MUTED))
                     .child(title),
             )
-            .child(mark(MORE, 13.))
+            .child(glyph::OPEN.draw(px(16.), ui::MUTED))
             .children(menu.map(|menu| below(&menu, window)))
             .acts_on(Fixed)
             .on_click(cx.listener(|this, _, w, cx| this.open_thread_menu(w, cx)))
@@ -337,7 +334,7 @@ impl Chat {
         id: &'static str,
         title: &'static str,
         tip: String,
-        icon: &'static [u8],
+        icon: Glyph,
         tool: Tool,
         cx: &mut Context<Self>,
     ) -> Button {

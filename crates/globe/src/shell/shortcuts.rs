@@ -115,7 +115,7 @@ fn table(linux: bool) -> Vec<Shortcut> {
         ),
         entry(
             spaces,
-            "Edit the space",
+            "Edit space",
             &["secondary-shift-e"],
             Box::new(EditSpace),
         ),
@@ -145,8 +145,18 @@ fn table(linux: bool) -> Vec<Shortcut> {
             Box::new(EarlierPrompt),
         ),
         entry(reading, "Next prompt", &["alt-down"], Box::new(LaterPrompt)),
-        entry(reading, "Back one page", &["pageup"], Box::new(PageBack)),
-        entry(reading, "On one page", &["pagedown"], Box::new(PageOn)),
+        entry(
+            reading,
+            "Page up, also in a long request and in Settings",
+            &["pageup"],
+            Box::new(PageBack),
+        ),
+        entry(
+            reading,
+            "Page down, also in a long request and in Settings",
+            &["pagedown"],
+            Box::new(PageOn),
+        ),
         entry(
             reading,
             "Start of the thread",

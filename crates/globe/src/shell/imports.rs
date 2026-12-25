@@ -1,7 +1,7 @@
 use super::Shell;
 use crate::{
     discovery::{Candidate, Discovery},
-    migration,
+    glyph, migration,
     press::{Fixed, Press},
     ui::{self, button},
 };
@@ -305,8 +305,7 @@ impl Picker {
                             .items_center()
                             .justify_center()
                             .bg(ui::ACCENT)
-                            .text_color(ui::ON_ACCENT)
-                            .child("✓")
+                            .child(glyph::CHECK.draw(px(16.), ui::ON_ACCENT))
                     }),
             )
             .child(info)

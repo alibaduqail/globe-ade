@@ -2,6 +2,7 @@
 //! draws, away from the thread that draws, so what it counts is what it marks.
 use super::{Body, Key, Live, MAP_WIDTH, Section, paging::Jump, steps::speaks};
 use crate::{
+    glyph::{self, Glyph},
     press::Fixed,
     readable::Found,
     search,
@@ -75,7 +76,7 @@ pub(super) fn notice(turn: &Turn) -> Option<String> {
         Outcome::Abandoned => Some(
             turn.reason
                 .clone()
-                .unwrap_or_else(|| "The agent ended before the reply was finished.".to_owned()),
+                .unwrap_or_else(|| "The reply was cut off.".to_owned()),
         ),
         Outcome::Interrupted => Some("Stopped".to_owned()),
     }
@@ -440,14 +441,11 @@ impl Live {
             (at, MOST) => format!("{} of {MOST}+", at.map_or(0, |at| at + 1)),
             (at, count) => format!("{} of {count}", at.map_or(0, |at| at + 1)),
         };
-        let step = |id: &'static str, sign: &'static str, name: &'static str, on: bool| {
-            button(id, sign)
+        let step = |id: &'static str, icon: Glyph, name: &'static str, on: bool| {
+            button(id, name)
+                .icon(icon)
                 .small()
                 .quiet()
-                .name(name)
-                .tip(name)
-                .w(ui::pt(25.))
-                .px_0()
                 .when(none, |button| button.off("No matches"))
                 .acts_on(Fixed)
                 .on_click(cx.listener(move |live, _, _, cx| live.step_match(on, cx)))
@@ -505,15 +503,13 @@ impl Live {
                                 .text_color(ui::MUTED)
                                 .child(count),
                         )
-                        .child(step("find-previous", "↑", "Previous match", false))
-                        .child(step("find-next", "↓", "Next match", true))
+                        .child(step("find-previous", glyph::UP, "Previous match", false))
+                        .child(step("find-next", glyph::DOWN, "Next match", true))
                         .child(
-                            button("find-close", "×")
+                            button("find-close", "Close the search")
+                                .icon(glyph::CLOSE)
                                 .small()
                                 .quiet()
-                                .name("Close the search")
-                                .w(ui::pt(25.))
-                                .px_0()
                                 .acts_on(Fixed)
                                 .on_click(cx.listener(|live, _, w, cx| live.close_find(w, cx))),
                         ),

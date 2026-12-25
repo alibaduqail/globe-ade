@@ -1,8 +1,10 @@
 //! Settings replace the workspace temporarily. Keep each space's active page,
 //! selection and scroll position alive when switching sections or closing.
+use super::reading::{PageBack, PageOn, ToEnd, ToStart};
 use super::{CARD_INSET, Page, Shell, Theme, imports::Picker};
 use crate::{
     discovery::{self, Discovery},
+    glyph::{self, Glyph},
     icon::Icon,
     press::Fixed,
     spaces::Swipe,
@@ -38,23 +40,23 @@ impl Panel {
             Self::Appearance => "Appearance",
             Self::Spaces => "Spaces",
             Self::Import => "Import projects",
-            Self::Subscriptions => "AI subscriptions",
+            Self::Subscriptions => "Accounts",
             Self::Phone => "Phone access",
             Self::Shortcuts => "Keyboard shortcuts",
             Self::Notifications => "Notifications",
         }
     }
 
-    /// Its name in tests, and the sign beside it.
-    fn mark(self) -> (&'static str, &'static str) {
+    /// Its name in tests, and the icon beside it.
+    fn mark(self) -> (&'static str, Glyph) {
         match self {
-            Self::Appearance => ("appearance", "◐"),
-            Self::Spaces => ("spaces", "❖"),
-            Self::Import => ("import-projects", "↓"),
-            Self::Subscriptions => ("subscriptions", "✦"),
-            Self::Phone => ("phone", "▮"),
-            Self::Shortcuts => ("shortcuts", "⇧"),
-            Self::Notifications => ("notifications", "◉"),
+            Self::Appearance => ("appearance", glyph::APPEARANCE),
+            Self::Spaces => ("spaces", glyph::SPACES),
+            Self::Import => ("import-projects", glyph::IMPORT),
+            Self::Subscriptions => ("subscriptions", glyph::ACCOUNTS),
+            Self::Phone => ("phone", glyph::PHONE),
+            Self::Shortcuts => ("shortcuts", glyph::KEYBOARD),
+            Self::Notifications => ("notifications", glyph::BELL),
         }
     }
 }
@@ -88,6 +90,7 @@ impl Shell {
             self.finder = None;
             self.swipe = Swipe::default();
             self.panel = Some(Panel::Appearance);
+            self.page_scroll = ScrollHandle::new();
             self.focus_page(window, cx);
             cx.notify();
         }
@@ -100,10 +103,25 @@ impl Shell {
 
     /// The keys that work while Settings is open. Tab reaches the rest.
     pub(super) fn settings_keys(root: Div, cx: &mut Context<Self>) -> Div {
+        fn moves<A: Action>(root: Div, by: f32, cx: &mut Context<Shell>) -> Div {
+            root.on_action(cx.listener(move |this, _: &A, _, cx| {
+                // The last lines of a page are the first of the next.
+                let page = this.page_scroll.bounds().size.height * 0.9;
+                ui::page(&this.page_scroll, page * by);
+                cx.notify();
+            }))
+        }
+        // Further than any page is long.
+        const FAR: f32 = 1000.;
+        let root = moves::<PageBack>(root, -1., cx);
+        let root = moves::<PageOn>(root, 1., cx);
+        let root = moves::<ToStart>(root, -FAR, cx);
+        let root = moves::<ToEnd>(root, FAR, cx);
         root.on_action(cx.listener(|this, _: &super::NewThread, w, cx| {
             this.close_settings(w, cx);
             this.new_thread(w, cx);
         }))
+        .on_action(cx.listener(|this, _: &super::EditSpace, w, cx| this.open_profile(w, cx)))
         .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
             match event.keystroke.key.as_str() {
                 "escape" if this.profile.is_some() => this.escape_profile(window, cx),
@@ -151,6 +169,7 @@ impl Shell {
             self.phone.update(cx, |phone, cx| phone.cancel_pairing(cx));
         }
         self.panel = Some(panel);
+        self.page_scroll = ScrollHandle::new();
         self.focus_page(window, cx);
         if panel == Panel::Phone {
             self.phone.update(cx, |phone, cx| phone.check(cx));
@@ -225,13 +244,7 @@ impl Shell {
                     .gap(px(10.))
                     .text_size(px(14.))
                     .when(item != panel, |s| s.font_weight(FontWeight::NORMAL))
-                    .child(
-                        div()
-                            .w(px(20.))
-                            .text_size(px(19.))
-                            .text_center()
-                            .child(icon),
-                    )
+                    .child(icon.draw(px(18.), rgba(0xffffffe6)))
                     .child(item.title())
                     .acts_on(Fixed)
                     .on_click(cx.listener(move |this, _, w, cx| this.select_panel(item, w, cx)))
@@ -272,7 +285,7 @@ impl Shell {
         let card_width = viewport.width - sidebar_width - CARD_INSET;
         let compact = card_width < px(643.) || viewport.height < px(640.);
         let title = if self.profile.is_some() {
-            "Space profile"
+            "Edit space"
         } else {
             panel.title()
         };
@@ -304,7 +317,7 @@ impl Shell {
                     editor.view(&self.spaces[self.active].project, cx)
                 } else {
                     heading = heading.child(
-                        button("add-space", "+ Project")
+                        button("add-space", "Add project…")
                             .acts_on(Fixed)
                             .on_click(cx.listener(|this, _, w, cx| this.choose_folder(w, cx))),
                     );
@@ -351,7 +364,9 @@ impl Shell {
             .id(title)
             .debug_selector(|| "settings-panel".into())
             .size_full()
-            .when(panel != Panel::Import, |s| s.overflow_y_scroll())
+            .when(panel != Panel::Import, |s| {
+                s.overflow_y_scroll().track_scroll(&self.page_scroll)
+            })
             .px(px(if compact { 24. } else { 40. }))
             .py(px(if compact { 26. } else { 52. }))
             .child(
@@ -415,7 +430,7 @@ impl Shell {
     }
 
     fn space_list(&self, cx: &mut Context<Self>) -> Div {
-        let instructions = "Use the arrows to change swipe order. Removing a space keeps its files and chats. Add the folder again to get its chats, look and commands back.";
+        let instructions = "Use the arrows to change swipe order. Removing a space keeps its files and threads. Add the folder again to get its threads, look and commands back.";
         let rows = self.spaces.iter().enumerate().map(|(index, space)| {
             let project = &space.project;
             let active = index == self.active;
@@ -464,18 +479,16 @@ impl Shell {
                         .child(path),
                 );
 
-            let arrow = |id: &'static str, label, direction: isize| {
+            let arrow = |id: &'static str, icon, direction: isize| {
                 let up = direction < 0;
-                button((id, index), label)
+                button((id, index), if up { "Move up" } else { "Move down" })
+                    .icon(icon)
                     .name(format!(
                         "Move {} {}",
                         project.name(),
                         if up { "up" } else { "down" }
                     ))
-                    .tip(if up { "Move up" } else { "Move down" })
                     .w(px(26.))
-                    .px_0()
-                    .text_size(px(15.))
                     .when(self.beside(index, direction).is_none(), |arrow| {
                         arrow.off(if up { "Already first" } else { "Already last" })
                     })
@@ -486,10 +499,9 @@ impl Shell {
             };
             let mut controls = div().flex().items_center().gap(px(5.));
             if self.spaces.len() > 1 {
-                controls =
-                    controls
-                        .child(arrow("space-up", "↑", -1))
-                        .child(arrow("space-down", "↓", 1));
+                controls = controls
+                    .child(arrow("space-up", glyph::UP, -1))
+                    .child(arrow("space-down", glyph::DOWN, 1));
             }
             if active {
                 controls = controls

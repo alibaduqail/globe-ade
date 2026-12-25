@@ -110,18 +110,24 @@ impl Chat {
 
     /// Shows more of the request, which can be answered once its end was in view.
     pub(super) fn read_on(&mut self, request: &RequestId, cx: &mut Context<Self>) {
-        let Some(card) = self.card.as_ref().filter(|c| c.request == *request) else {
-            return;
-        };
-        if !self.settled(request, cx) {
-            return;
+        let shown = self.card.as_ref().is_some_and(|c| c.request == *request);
+        if shown && self.settled(request, cx) {
+            self.page_request(true, cx);
         }
-        card.read_on();
+    }
+
+    /// Moves through the request `on` or back by a page. Returns whether it is
+    /// longer than its card.
+    pub(super) fn page_request(&mut self, on: bool, cx: &mut Context<Self>) -> bool {
+        if !self.card.as_ref().is_some_and(|card| card.page(on)) {
+            return false;
+        }
         // The new lines have only just come into view.
         if let Some(drawn) = &self.keys.card {
             drawn.in_view.set(Some(cx.background_executor().now()));
         }
         cx.notify();
+        true
     }
 
     /// Gives the keyboard back to the composer, unless it is in another field.

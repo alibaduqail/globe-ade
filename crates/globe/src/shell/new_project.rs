@@ -1,6 +1,7 @@
 //! For someone who has no project yet: a name, a place and one button.
 use super::{Shell, startup::projects_folder, welcome::Step};
 use crate::{
+    glyph,
     press::{Fixed, Press},
     ui::{self, button},
 };
@@ -71,7 +72,13 @@ impl Shell {
             window,
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { .. } => this.start_project(window, cx),
-                InputEvent::Change => cx.notify(),
+                InputEvent::Change => {
+                    // It may have been about the name as it was.
+                    if let Some(form) = &mut this.new_project {
+                        form.error = None;
+                    }
+                    cx.notify();
+                }
                 _ => {}
             },
         )
@@ -181,9 +188,9 @@ impl Shell {
                 // Otherwise the name would lose the focus.
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .child(
-                    div()
-                        .text_color(ui::ACCENT)
-                        .child(if on { "☑" } else { "☐" }),
+                    if on { glyph::BOX_CHOSEN } else { glyph::BOX }
+                        .draw(px(18.), ui::ACCENT)
+                        .mt(px(2.)),
                 )
                 .child(
                     div()

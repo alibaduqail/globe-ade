@@ -75,7 +75,7 @@ impl Shell {
             add(title, &keys(&NextWaiting), Destination::Waiting);
         }
         add("Add project", "Action", Destination::Add);
-        add("Space profile", &keys(&EditSpace), Destination::Profile);
+        add("Edit space", &keys(&EditSpace), Destination::Profile);
         add("Settings", &keys(&OpenSettings), Destination::Settings);
         let pages = [
             (Panel::Spaces, "Action · Settings".to_owned()),
@@ -108,7 +108,7 @@ impl Shell {
                 Destination::Open(Tool::Terminal),
             );
             add(
-                "Run space commands",
+                "Run commands",
                 "Action · Setup, build and launch",
                 Destination::Open(Tool::Run),
             );

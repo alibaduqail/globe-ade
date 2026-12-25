@@ -6,6 +6,7 @@
 //! [`GOOD`] are for the solid card. Text on the space's colours takes the three
 //! that start with `SIDE`.
 use crate::{
+    glyph::Glyph,
     press::{self, Subject},
     theme::Theme,
 };
@@ -171,6 +172,15 @@ pub(crate) fn code(cx: &App) -> SharedString {
     cx.theme().mono_font_family.clone()
 }
 
+/// Moves what scrolls by this much, down if it is more than zero, and no further
+/// than its ends. Returns whether it is longer than its place.
+pub(crate) fn page(scroll: &ScrollHandle, by: Pixels) -> bool {
+    let end = scroll.max_offset().y;
+    let offset = scroll.offset();
+    scroll.set_offset(point(offset.x, (offset.y - by).clamp(-end, px(0.))));
+    end > px(0.)
+}
+
 /// A path as people write it, with `~` for their home folder. Its end tells it
 /// apart from others, so a line that is too short should cut the start.
 pub(crate) fn path(path: &Path) -> String {
@@ -223,7 +233,7 @@ pub(crate) struct Button {
     kind: Kind,
     small: bool,
     selected: Option<bool>,
-    icon: Option<&'static [u8]>,
+    icon: Option<Glyph>,
     children: Vec<AnyElement>,
     click: Option<Click>,
     style: StyleRefinement,
@@ -279,9 +289,9 @@ impl Button {
         self
     }
 
-    /// Shows an SVG in place of the title, which becomes the tooltip.
-    pub fn icon(mut self, svg: &'static [u8]) -> Self {
-        self.icon = Some(svg);
+    /// Shows an icon in place of the title, which becomes the tooltip.
+    pub fn icon(mut self, icon: Glyph) -> Self {
+        self.icon = Some(icon);
         self
     }
 
@@ -462,7 +472,7 @@ impl RenderOnce for Button {
             body.children(self.children)
         } else if let Some(icon) = self.icon {
             let ink = self.style.text.color.unwrap_or(ink.into());
-            body.child(svg().data(icon).size(pt(16.)).text_color(ink))
+            body.child(icon.draw(pt(16.), ink))
         } else {
             body.child(self.title)
         };
@@ -524,6 +534,7 @@ impl Tip {
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
+            .debug_selector(|| "tip".into())
             .rounded(px(8.))
             .px(px(10.))
             .py(px(6.))

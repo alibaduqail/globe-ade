@@ -2,6 +2,7 @@
 //! away. It also says when the last run ended without quitting.
 use super::Shell;
 use crate::{
+    glyph,
     history::Listing,
     press::Fixed,
     spaces::Damage,
@@ -138,15 +139,12 @@ fn close(
     cx: &Context<Shell>,
     act: impl Fn(&mut Shell, &mut Context<Shell>) + 'static,
 ) -> Button {
-    button(format!("close-{name}"), "×")
+    button(format!("close-{name}"), "Close")
+        .icon(glyph::CLOSE)
         .name("Close this message")
-        .tip("Close")
         .quiet()
         .small()
-        .w(px(20.))
-        .h(px(20.))
-        .px_0()
-        .text_size(px(15.))
+        .size(px(20.))
         .acts_on(Fixed)
         .on_click(cx.listener(move |shell, _, _, cx| {
             act(shell, cx);

@@ -1,41 +1,12 @@
 use super::{Chat, Page, Setup};
 use crate::{
+    glyph,
     press::{Fixed, Press},
     ui::{self, button},
 };
 use globe_engine::thread::{Action, Thread};
 use gpui::{prelude::*, *};
 use gpui_component::input::Input;
-
-fn branch_icon(size: f32) -> impl IntoElement {
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            let scale = f32::from(bounds.size.width) / 18.;
-            let at = |x: f32, y: f32| bounds.origin + point(px(x * scale), px(y * scale));
-            let mut path = PathBuilder::stroke(px(1.5 * scale.max(1.)));
-            path.move_to(at(4., 5.));
-            path.line_to(at(4., 13.));
-            path.move_to(at(4., 12.));
-            path.cubic_bezier_to(at(13., 6.), at(4., 8.), at(13., 11.));
-            for (x, y) in [(4., 3.), (4., 15.), (13., 4.)] {
-                path.move_to(at(x + 2., y));
-                for s in [1., -1.] {
-                    path.cubic_bezier_to(
-                        at(x - 2. * s, y),
-                        at(x + 2. * s, y + 2.67 * s),
-                        at(x - 2. * s, y + 2.67 * s),
-                    );
-                }
-            }
-            if let Ok(path) = path.build() {
-                window.paint_path(path, Rgba::from(ui::ACCENT));
-            }
-        },
-    )
-    .size(ui::pt(size))
-    .flex_shrink_0()
-}
 
 impl Chat {
     /// Where the thread works, in one quiet line under the composer.
@@ -53,7 +24,7 @@ impl Chat {
             .h(ui::pt(18.))
             .text_size(ui::pt(12.))
             .text_color(ui::MUTED)
-            .child(branch_icon(14.));
+            .child(glyph::BRANCH.draw(ui::pt(16.), ui::ACCENT));
         let name = |name: String| div().min_w_0().truncate().child(name);
         let can_edit = !self.thread.busy() && !self.thread.archived() && self.rename.is_none();
         let branch = self
@@ -140,7 +111,7 @@ impl Chat {
                     .flex()
                     .items_center()
                     .gap(px(10.))
-                    .child(branch_icon(18.))
+                    .child(glyph::BRANCH.draw(ui::pt(18.), ui::ACCENT))
                     .child(
                         div()
                             .text_size(ui::pt(22.))
@@ -270,12 +241,9 @@ impl Setup {
             .cursor_pointer()
             .when(selected, |s| s.bg(ui::SELECTED))
             .when(!selected, |s| s.hover(|s| s.bg(ui::HOVER)))
-            .child(
-                div()
-                    .w(px(16.))
-                    .text_color(ui::ACCENT)
-                    .child(if selected { "✓" } else { "" }),
-            )
+            .child(div().w(px(16.)).flex_shrink_0().when(selected, |s| {
+                s.child(glyph::CHECK.draw(px(16.), ui::ACCENT))
+            }))
             .child(div().min_w_0().flex_1().truncate().child(label))
             .when(i == 0, |s| {
                 s.child(

@@ -234,7 +234,7 @@ impl Shell {
                             .child(if compact {
                                 "Drag to adjust"
                             } else {
-                                "Drag to adjust · Double-click to reset"
+                                "Drag it, or use the arrow keys · Double-click to reset"
                             }),
                     ),
             )

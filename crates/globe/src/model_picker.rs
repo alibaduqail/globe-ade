@@ -3,7 +3,7 @@
 use crate::{
     accounts::Provider,
     effort::{self, Fade, Gauge},
-    logo,
+    glyph, logo,
     models::{self, Catalog, Entry, Group, Model, State},
     motion::reduce_motion,
     press::{Fixed, Press},
@@ -655,11 +655,17 @@ impl ModelPicker {
                 .map(|line| match text.split_once(" Open ") {
                     Some((what, _)) if text.contains(ACCOUNTS) => {
                         let picker = picker.downgrade();
+                        // Its logo alone doesn't tell everyone whose it is.
+                        let what = what.trim_end_matches('.');
+                        let what = match provider {
+                            Some(provider) => format!("{} · {what}", provider.name()),
+                            None => what.to_owned(),
+                        };
                         line.child(div().min_w_0().flex_1().truncate().child(what))
                             .child(
                                 button("model-accounts", "Set up…")
                                     .small()
-                                    .tip("Open AI subscriptions")
+                                    .tip("Open Accounts")
                                     .acts_on(Fixed)
                                     .on_click(move |_, _, cx| {
                                         let _ =
@@ -1002,13 +1008,7 @@ impl Render for ModelPicker {
                             .flex()
                             .items_center()
                             .pl(px(15.))
-                            .child(
-                                svg()
-                                    .data(include_bytes!("../../../assets/search.svg"))
-                                    .size(px(15.))
-                                    .flex_shrink_0()
-                                    .text_color(ui::MUTED),
-                            )
+                            .child(glyph::SEARCH.draw(px(16.), ui::MUTED))
                             .child(
                                 div().flex_1().min_w_0().child(
                                     Input::new(&self.search)

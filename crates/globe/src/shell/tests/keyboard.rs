@@ -410,6 +410,12 @@ fn the_pane_with_the_keyboard_stays_in_view_when_the_window_narrows(cx: &mut Tes
     let pane = w.debug_bounds("thread-pane-1").unwrap();
     assert!(pane.right() <= card.right() + px(1.), "{pane:?} {card:?}");
     assert_eq!(focused_text(w), typed);
+    // The smallest window has less room than a pane likes to have.
+    w.simulate_resize(size(px(640.), px(480.)));
+    w.run_until_parked();
+    let card = w.debug_bounds("card").unwrap();
+    let pane = w.debug_bounds("thread-pane-1").unwrap();
+    assert!(pane.size.width <= card.size.width, "{pane:?} {card:?}");
 }
 
 #[gpui::test]
@@ -430,4 +436,29 @@ fn the_command_bar_lists_the_open_project_first(cx: &mut TestAppContext) {
     assert!(command(w, "login"));
     assert_eq!(shell.read_with(w, |s, _| s.active), 1);
     assert_eq!(selected(&shell, w), "login form");
+}
+
+#[gpui::test]
+fn no_tooltip_lies_over_the_menu_of_a_thread(cx: &mut TestAppContext) {
+    let (shell, w) = window(cx);
+    list(&shell, w, &[("one", |_| {}), ("two", |_| {})]);
+    let row = w.debug_bounds("thread-1").unwrap().center();
+    let rest = |w: &mut VisualTestContext| {
+        w.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        w.run_until_parked();
+        w.debug_bounds("tip").is_some()
+    };
+    w.simulate_mouse_move(row, None, gpui::Modifiers::default());
+    assert!(rest(w));
+    w.simulate_mouse_move(
+        gpui::point(px(900.), px(300.)),
+        None,
+        gpui::Modifiers::default(),
+    );
+    assert!(!rest(w));
+    w.simulate_mouse_move(row, None, gpui::Modifiers::default());
+    w.simulate_mouse_down(row, gpui::MouseButton::Right, gpui::Modifiers::default());
+    assert!(w.debug_bounds("thread-menu").is_some());
+    assert!(!rest(w));
 }

@@ -120,7 +120,7 @@ impl Shell {
             tip.push_str(&format!(" · {}", tally.words()));
         }
         if selected {
-            tip.push_str(" · Edit profile");
+            tip.push_str(" · Edit space");
         } else if i < 9 {
             tip.push_str(&format!("  {}", shortcuts::space_label(i, cx)));
         }

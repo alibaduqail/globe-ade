@@ -283,8 +283,8 @@ fn ask(
     login_shell::wait();
     let program = provider
         .program()
-        .ok_or("Not installed. Open Settings → AI subscriptions.")?;
-    let failed = "Couldn’t load models. You can still enter a model ID.";
+        .ok_or("Not installed. Open Settings → Accounts.")?;
+    let failed = "Couldn’t load models. Type an ID above.";
     let mut child = accounts::command(program)
         .args(args)
         .process_group(0)

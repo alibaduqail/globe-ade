@@ -1,6 +1,7 @@
 //! Reading a thread without the pointer, and how large and how lively it is.
 use super::Shell;
 use crate::{
+    glyph::{self, Glyph},
     live::Way,
     motion::Motion,
     press::Fixed,
@@ -88,16 +89,16 @@ impl Shell {
 
     pub(super) fn text_size_row(&self, cx: &mut Context<Self>) -> Div {
         let size = self.text_size;
-        let step = |id: &'static str, sign: &'static str, name: &'static str| {
-            button(id, sign)
-                .name(name)
-                .text_size(px(15.))
-                .w(px(34.))
-                .px_0()
+        let step = |id: &'static str, icon: Glyph, name: &'static str| {
+            button(id, name).icon(icon).w(px(34.))
         };
-        let keys = |action: &dyn Action| super::shortcuts::label(action, cx);
-        let smaller = step("text-smaller", "−", "Smaller text").tip(keys(&SmallerText));
-        let larger = step("text-larger", "+", "Larger text").tip(keys(&LargerText));
+        let keys = |name: &str, action: &dyn Action| {
+            format!("{name}  {}", super::shortcuts::label(action, cx))
+        };
+        let smaller = step("text-smaller", glyph::MINUS, "Smaller text")
+            .tip(keys("Smaller text", &SmallerText));
+        let larger =
+            step("text-larger", glyph::PLUS, "Larger text").tip(keys("Larger text", &LargerText));
         row(
             "Text size",
             "For threads, the composer, code, Changes, Files and the terminal",
@@ -107,7 +108,7 @@ impl Shell {
                         button("text-usual", "Reset")
                             .quiet()
                             .name("Usual text size")
-                            .tip(keys(&UsualTextSize))
+                            .tip(keys("Usual text size", &UsualTextSize))
                             .acts_on(Fixed)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.set_text_size(Some(TextSize::default()), cx);

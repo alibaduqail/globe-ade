@@ -302,10 +302,24 @@ fn the_list_of_shortcuts_opens_from_a_key_and_the_command_bar(cx: &mut TestAppCo
             );
         }
     });
+    // A page that is longer than the window moves without the pointer.
+    w.simulate_resize(size(px(900.), px(600.)));
+    let top = |w: &mut VisualTestContext| w.debug_bounds("shortcuts-list").unwrap().top();
+    let start = top(w);
+    w.simulate_keystrokes("pagedown");
+    assert!(top(w) < start - px(300.));
+    w.simulate_keystrokes("pageup");
+    assert_eq!(top(w), start);
+    w.simulate_keystrokes("secondary-end");
+    let list = w.debug_bounds("shortcuts-list").unwrap();
+    assert!(list.bottom() < px(600.), "{list:?}");
+    // The next page starts at its top.
+    w.simulate_keystrokes("up down");
+    assert_eq!(top(w), start);
     // The command bar opens from Settings as well.
     w.simulate_keystrokes("secondary-k");
     assert!(w.debug_bounds("palette").is_some());
-    w.simulate_input("ai subscriptions");
+    w.simulate_input("accounts");
     w.simulate_keystrokes("enter");
     assert!(w.debug_bounds("settings-panel").is_some());
 }

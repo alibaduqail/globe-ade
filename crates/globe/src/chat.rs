@@ -139,6 +139,8 @@ pub(crate) struct Chat {
     rewriting: Option<queue::Rewriting>,
     rename: Option<Entity<InputState>>,
     keys: answer_keys::AnswerKeys,
+    /// The keys go to another pane of the split view.
+    behind: bool,
     /// The user has said yes to Bypass permissions in this thread.
     bypass_agreed: bool,
 }
@@ -190,6 +192,7 @@ impl Chat {
             rewriting: None,
             rename: None,
             keys: Default::default(),
+            behind: false,
             bypass_agreed: false,
         }
     }
@@ -205,6 +208,17 @@ impl Chat {
     /// The handle of the pane around the chat, which sends [`Focused`].
     pub fn pane_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) -> FocusHandle {
         self.shown(window, cx).focus.clone()
+    }
+
+    /// Says whether another pane beside this one has the keyboard, so that the
+    /// chat offers no key that would answer there.
+    pub fn stand_back(&mut self, behind: bool, cx: &mut Context<Self>) {
+        if self.behind != behind {
+            self.behind = behind;
+            // The shell is drawing, and a change made now would wait for the next one.
+            let chat = cx.entity_id();
+            cx.defer(move |cx| cx.notify(chat));
+        }
     }
 
     pub fn pane_focused(&self, window: &Window, cx: &App) -> bool {

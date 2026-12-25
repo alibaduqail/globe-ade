@@ -1151,7 +1151,7 @@ impl Thread {
         if session.turn_open() && !known {
             let reason = match asked {
                 true => "Closed before you answered.",
-                false => "Closed before the reply ended.",
+                false => "The reply was cut off, because Globe closed.",
             };
             let model = self.active_choice().clone();
             self.record_event(

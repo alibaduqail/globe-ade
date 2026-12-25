@@ -131,6 +131,8 @@ fn send(shell: &Entity<Shell>, cx: &mut VisualTestContext, requests: &[Value]) -
         agent.state(cx) == expected
             && agent.draft(cx).is_empty()
             && (requests.is_empty() || cx.debug_bounds("request").is_some())
+            // The others can come a moment after the first.
+            && (requests.len() < 2 || cx.debug_bounds("more-requests").is_some())
     });
     agent
 }
@@ -653,7 +655,26 @@ fn both_keys_act_on_the_focused_pane(cx: &mut TestAppContext) {
         pass(cx, SETTLED);
     };
 
+    // Only the pane that has the keyboard names its keys.
+    let names_keys = |cx: &mut VisualTestContext| {
+        cx.simulate_accessibility_activation();
+        cx.update(|_, cx| cx.refresh_windows());
+        cx.run_until_parked();
+        let tree = cx.update(|window, _| window.debug_a11y_tree_json().unwrap());
+        let tree = tree.to_string();
+        let count = |text: &str| tree.matches(text).count();
+        [count("\"Allow once\""), count("\"Allow once  ")]
+    };
+    let marked = |cx: &mut VisualTestContext, pane: &'static str| {
+        let mark = cx.debug_bounds("pane-in-front").unwrap();
+        mark.left() == cx.debug_bounds(pane).unwrap().left()
+    };
+    focus(cx, &second);
+    assert!(marked(cx, "split-left"));
     focus(cx, &first);
+    assert!(marked(cx, "split-right"));
+    assert_eq!(names_keys(cx), [1, 1]);
+    pass(cx, SETTLED);
     allow(cx);
     told(&first, cx, &["r1 allow"]);
     assert_eq!(second.state(cx), State::Waiting);
@@ -780,4 +801,29 @@ fn the_composer_still_sends_with_the_allow_key_when_nothing_waits(cx: &mut TestA
     cx.simulate_input("a follow-up");
     allow(cx);
     assert_eq!(agent.draft(cx), "");
+}
+
+#[gpui::test]
+fn the_page_keys_move_a_long_request_both_ways(cx: &mut TestAppContext) {
+    let (shell, cx, _project) = open(cx);
+    let commands = (1..=80).map(|i| format!("echo step {i}\n"));
+    let agent = send(&shell, cx, &[bash(&commands.collect::<String>())]);
+    frame(cx);
+    let top = |cx: &mut VisualTestContext| cx.debug_bounds("request-title").unwrap().top();
+    let start = top(cx);
+    cx.simulate_keystrokes("pagedown");
+    frame(cx);
+    let next = top(cx);
+    assert!(next < start, "{next:?}");
+    cx.simulate_keystrokes("pageup pageup");
+    frame(cx);
+    assert_eq!(top(cx), start);
+    for _ in 0..20 {
+        cx.simulate_keystrokes("pagedown");
+        frame(cx);
+    }
+    assert!(cx.debug_bounds("more-below").is_none());
+    // Its end has only just come into view.
+    allow(cx);
+    assert_eq!(agent.state(cx), State::Waiting);
 }

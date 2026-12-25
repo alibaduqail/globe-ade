@@ -3,6 +3,7 @@ use super::{
     shortcuts,
 };
 use crate::{
+    glyph::{self, Glyph},
     press::{Fixed, Press},
     ui::{self, Tip, button},
 };
@@ -68,13 +69,14 @@ impl Shell {
                 )
             });
         }
-        let control = |id: &'static str, label: &'static str, tip: String| {
+        let control = |id: &'static str, label: &'static str, tip: String, icon: Glyph| {
             button(id, label)
                 .tip(tip)
                 .quiet()
                 .w(px(24.))
                 .h(px(28.))
                 .px_0()
+                .child(icon.draw(px(18.), rgba(0xffffffe6)))
         };
         let label = if self.sidebar_collapsed {
             "Show sidebar"
@@ -103,9 +105,8 @@ impl Shell {
                 "settings",
                 "Settings",
                 format!("Settings  {}", shortcuts::label(&OpenSettings, cx)),
+                glyph::SETTINGS,
             )
-            .text_size(px(19.))
-            .child(div().relative().bottom(px(1.)).child("⚙"))
             .acts_on(Fixed)
             .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
         )
@@ -114,33 +115,22 @@ impl Shell {
                 "graph-toggle",
                 "Project graph",
                 if graph {
-                    "Back to thread"
+                    "Back to chat"
                 } else {
                     "Project graph"
                 }
                 .into(),
+                glyph::GRAPH,
             )
             .selected(graph)
             .bg(if graph { ui::SIDE_SELECTED } else { ui::NONE })
-            .child(
-                svg()
-                    .data(include_bytes!("../../../../assets/graph.svg"))
-                    .size(px(19.))
-                    .text_color(rgba(0xffffffe6)),
-            )
             .acts_on(space.id())
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.show(if graph { Page::Chat } else { Page::Graph }, window, cx)
             })),
         )
         .child(
-            control("toggle-sidebar", label, tip)
-                .child(
-                    svg()
-                        .data(include_bytes!("../../../../assets/sidebar-toggle.svg"))
-                        .size(px(19.))
-                        .text_color(rgba(0xffffffe6)),
-                )
+            control("toggle-sidebar", label, tip, glyph::SIDEBAR)
                 .acts_on(label)
                 .on_click(cx.listener(|this, _, w, cx| this.toggle_sidebar(w, cx))),
         )
@@ -275,7 +265,7 @@ impl Shell {
             .flex_shrink_0()
             .flex()
             .items_center()
-            .gap(px(6.))
+            .gap(px(3.))
             .rounded(px(9.))
             .cursor_pointer()
             .hover(|s| s.bg(ui::SIDE_HOVER))
@@ -287,16 +277,9 @@ impl Shell {
                     .text_size(px(15.))
                     .child(name),
             )
-            .child(
-                svg()
-                    .data(include_bytes!("../../../../assets/chevron.svg"))
-                    .size(px(12.))
-                    .flex_shrink_0()
-                    .text_color(ui::SIDE_MUTED)
-                    .when(open, |s| {
-                        s.with_transformation(Transformation::rotate(percentage(0.5)))
-                    }),
-            )
+            .child(glyph::OPEN.draw(px(16.), ui::SIDE_MUTED).when(open, |s| {
+                s.with_transformation(Transformation::rotate(percentage(0.5)))
+            }))
             .acts_on(Fixed)
             .on_click(cx.listener(|this, _, window, cx| this.open_finder(window, cx)))
     }
@@ -342,7 +325,7 @@ fn new_thread_row(selected: bool, cx: &Context<Shell>) -> Div {
                 .cursor_pointer()
                 .acts_on(Fixed)
                 .on_click(cx.listener(|this, _, w, cx| this.new_thread(w, cx)))
-                .child(div().text_size(px(18.)).child("+"))
+                .child(glyph::PLUS.draw(px(16.), white()))
                 .child("New thread")
                 .child(div().flex_1())
                 .child(

@@ -290,7 +290,9 @@ mod tests {
         };
         assert_eq!(line.text, "if (user\\u{202e}) {} \\u{202e}");
         // Only the one that was a hidden character.
-        assert_eq!(line.odd, [8..16]);
+        assert_eq!(line.odd.len(), 1);
+        assert_eq!(&line.text[line.odd[0].clone()], "\\u{202e}");
+        assert_eq!(line.odd[0].start, 8);
         // A Windows line end shows only where it comes or goes.
         assert_eq!(
             drawn("@@ -1,2 +1,2 @@\n one\r\n-two\r\n+2\r\n"),

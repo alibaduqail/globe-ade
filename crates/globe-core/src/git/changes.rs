@@ -48,7 +48,7 @@ const FEW: usize = 100;
 
 /// These paths, to look at nothing else. Nothing means everything, which takes
 /// several times longer in a large repository.
-fn only<'a>(files: &'a [Change]) -> Vec<&'a Path> {
+fn only(files: &[Change]) -> Vec<&Path> {
     let paths: Vec<_> = files.iter().flat_map(Change::paths).collect();
     if paths.len() > FEW { Vec::new() } else { paths }
 }

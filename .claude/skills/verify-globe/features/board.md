@@ -24,7 +24,7 @@ Open Main Chat with the button in front of the spaces at the bottom of the sideb
 4. Choose **Full access** for a sub-agent. The page says that it never asks and may merge and push.
 5. Leave the team alone and change only **Model for new threads**. The main agent follows the space.
 6. Edit the project memory and save. The page closes once the host has it. Change the file from an agent while you are editing: the page shows the new text and lets you choose. Text above 16 KB is not sent.
-7. Under **Your name**, try `main`, the handle of a sub-agent such as `codex-pr-tester`, and a name with a space. Each is refused with a reason. An empty name is allowed, and the page says what doesn't work then.
+7. Under **Your name**, try `main`, the handle of a sub-agent such as `codex-pr-tester`, and a name with a space. Each is refused with a reason. An empty name is allowed, and the page says what doesn't work then. Until a name was chosen or skipped, **Phones and computers** asks for one once the computer is signed in.
 
 ## Verification
 
@@ -40,4 +40,4 @@ Open Main Chat with the button in front of the spaces at the bottom of the sideb
 - The panel uses `threads`, `threads-panel`, `side-close`, `side-empty`, `main-agent` and `side-task-<task>`.
 - The team uses `team-editor`, `main-name`, `main-model`, `main-permissions`, `add-seat`, `team-problem`, `at-once-less`, `at-once-more`, `turns-less` and `turns-more`. A seat has `seat-name-0`, `seat-model-0`, `seat-permissions-0` and `seat-remove-0`, and the numbers are never used again while the page is open.
 - The memory uses `memory-text`, `memory-size`, `memory-changed`, `memory-theirs`, `memory-mine`, `memory-refused`, `memory-loading` and `memory-unreadable`.
-- The name uses `username`, `username-field`, `username-save`, `username-problem` and `username-note`.
+- The name uses `username`, `username-field`, `username-save`, `username-problem` and `username-note`. The question after signing in to Globe Connect uses `username-question` and `username-skip`.

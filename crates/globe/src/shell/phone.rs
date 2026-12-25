@@ -62,6 +62,8 @@ pub(super) struct PhoneAccess {
     control: Control,
     /// What it last reported.
     status: Status,
+    /// It has reported since the window last had to reach it.
+    known: bool,
     /// The squares of the code on screen.
     squares: Option<(String, Arc<Squares>)>,
     /// The device whose removal waits for a second click.
@@ -167,6 +169,7 @@ impl PhoneAccess {
         let mut this = Self {
             control: Control::Nowhere,
             status: Status::default(),
+            known: !apart,
             squares: None,
             removing: None,
             tick: None,
@@ -235,7 +238,17 @@ impl PhoneAccess {
             }
         }
         self.status = status;
+        self.known = true;
         cx.notify();
+    }
+
+    /// The host can't be asked now, so nothing it said counts any more.
+    pub fn forget(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.control, Control::Host(_)) {
+            self.report(Status::default(), cx);
+            self.known = false;
+            self.removing = None;
+        }
     }
 
     fn ask(&self, ask: Ask) {
@@ -260,7 +273,7 @@ impl PhoneAccess {
     }
 
     fn switch(&mut self, on: bool, cx: &mut Context<Self>) {
-        if on == self.status.on || matches!(self.control, Control::Nowhere) {
+        if on == self.status.on || !self.known || matches!(self.control, Control::Nowhere) {
             return;
         }
         self.ask(Ask::Switch(on));
@@ -308,6 +321,10 @@ impl PhoneAccess {
     fn switch_view(&self, cx: &mut Context<Self>) -> Div {
         let on = self.status.on;
         let state = match &self.status.link {
+            _ if !self.known => line(
+                "Globe can’t reach the process that lets phones in, so it can’t say or change this \
+                 now. Phones can still be connected.",
+            ),
             Link::Off => line("Off. Globe accepts no phones."),
             Link::Busy(doing) => line(doing.clone()),
             Link::Ready(address) => line(format!("On. Phones connect to {address}.")),
@@ -341,7 +358,7 @@ impl PhoneAccess {
                     )
                     .child(state),
             )
-            .child(toggle)
+            .when(self.known, |row| row.child(toggle))
     }
 
     /// The one next step when something is in the way.
@@ -433,6 +450,9 @@ impl PhoneAccess {
 
     fn devices_view(&self, cx: &mut Context<Self>) -> Div {
         let list = div().w_full().flex().flex_col();
+        if !self.known {
+            return list;
+        }
         if !self.status.on {
             return list.child(line(
                 "No phone can connect while this is off. Turn it on to see or remove the phones \

@@ -121,7 +121,7 @@ fn begin() -> (Startup, bool) {
         // A second window reads and saves nothing.
         Some(Ok(None)) => return (Startup::begin(None), true),
         Some(Ok(claim)) => claim,
-        // A folder that can't be locked can't be saved to either.
+        // As when it is on a disk that can't be read.
         Some(Err(_)) | None => None,
     };
     let data = data.map(std::path::Path::to_owned);
@@ -132,9 +132,13 @@ fn begin() -> (Startup, bool) {
         build,
         program: Some(program),
     });
-    let startup = match host.zip(claim) {
-        Some((host, claim)) => Startup::linked(preferences, host, Some(claim)),
-        None => Startup::begin(preferences),
+    let startup = match host {
+        // Also without the claim, if the threads have a host. A second engine over
+        // them would start a second agent in the same thread.
+        Some(host) if claim.is_some() || globe_host::taken(&host.data) => {
+            Startup::linked(preferences, host, claim)
+        }
+        _ => Startup::begin(preferences),
     };
     (startup, false)
 }
@@ -161,7 +165,7 @@ fn quit_on_signals(cx: &App) {
     });
     cx.spawn(async move |cx| {
         if asked.recv().await.is_ok() {
-            cx.update(|cx| cx.quit());
+            cx.update(shell::close_all);
         }
     })
     .detach();

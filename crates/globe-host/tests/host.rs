@@ -273,9 +273,11 @@ fn one_host_has_a_folder_and_only_its_owner_reaches_it() {
     let second = fixture.host();
     assert!(!fixture.ended(second), "a second host took the folder");
     assert!(fixture.running(host));
+    assert!(globe_host::taken(&fixture.data));
 
     fixture.end(true);
     assert!(fixture.ended(host));
+    assert!(!globe_host::taken(&fixture.data));
     assert!(!socket.exists());
     let log = fs::read_to_string(fixture.data.join("host.log")).unwrap();
     assert!(
@@ -616,6 +618,11 @@ impl Phone {
         self.0.send(Message::text(message.to_string())).unwrap();
     }
 
+    fn pair(&mut self, code: &str) {
+        let pair = serde_json::json!({"op": "pair", "protocol": 1, "code": code, "name": "Test"});
+        self.send(1, pair);
+    }
+
     /// Reads up to the next message that `wanted` takes.
     #[track_caller]
     fn until(&mut self, wanted: impl Fn(&Value) -> bool) -> Value {
@@ -630,9 +637,10 @@ impl Phone {
     }
 }
 
-/// Turns phone access on from a window that then closes, with a fake Tailscale.
-/// Returns the listener's port and a code to pair with.
-fn phone_on(fixture: &mut Fixture) -> (usize, u16, String) {
+/// Turns phone access on and pairs a phone, from a window that then closes with
+/// another code on screen. Tailscale is a fake. Returns the phone, the
+/// listener's port and that code.
+fn phone_on(fixture: &mut Fixture) -> (usize, Phone, u16, String) {
     let data = fixture.data.clone();
     let fake = include_str!("../../globe-remote/tests/fake-tailscale.sh");
     globe_testing::script(&data.join("tailscale"), fake);
@@ -646,27 +654,31 @@ fn phone_on(fixture: &mut Fixture) -> (usize, u16, String) {
     let ask = |ask: Ask| first.ask_host(serde_json::to_value(ask).unwrap());
     ask(Ask::Switch(true));
     let ready = told(&feed, |s| matches!(s.link, Link::Ready(_)));
-    ask(Ask::Pair);
-    let paired = told(&feed, |s| matches!(s.pairing, Pairing::Code { .. }));
-    let Pairing::Code { code, .. } = paired.pairing else {
-        unreachable!();
+    let port = ready.port.unwrap();
+    let code = || {
+        ask(Ask::Pair);
+        let shown = told(&feed, |s| matches!(s.pairing, Pairing::Code { .. }));
+        let Pairing::Code { code, .. } = shown.pairing else {
+            unreachable!();
+        };
+        code
     };
+    let mut phone = Phone::connect(port);
+    phone.pair(&code());
+    phone.until(|m| m["result"]["kind"] == "paired");
+    let another = code();
     first.leave(Left::Bye);
-    (host, ready.port.unwrap(), code)
+    (host, phone, port, another)
 }
 
 #[test]
 fn a_phone_stays_connected_and_gets_its_reply_when_the_window_is_killed() {
     let mut fixture = Fixture::new(None);
-    let (host, port, code) = phone_on(&mut fixture);
+    let (host, mut phone, ..) = phone_on(&mut fixture);
     let data = fixture.data.clone();
     let second = fixture.process("window_process", &[(WINDOW, data.as_os_str())]);
     until("ten half replies", || data.join("window-ready").exists());
 
-    let mut phone = Phone::connect(port);
-    let pair = serde_json::json!({"op": "pair", "protocol": 1, "code": code, "name": "Test"});
-    phone.send(1, pair);
-    phone.until(|m| m["result"]["kind"] == "paired");
     phone.send(2, serde_json::json!({"op": "watch_threads"}));
     let list = phone.until(|m| m["type"] == "list");
     let thread = list["threads"][0]["id"].clone();
@@ -691,10 +703,14 @@ fn a_phone_stays_connected_and_gets_its_reply_when_the_window_is_killed() {
 #[test]
 fn with_phone_access_on_the_host_stays_when_nothing_else_keeps_it() {
     let mut fixture = Fixture::new(None);
-    let (host, port, _) = phone_on(&mut fixture);
+    let (host, _phone, port, code) = phone_on(&mut fixture);
     thread::sleep(Duration::from_millis(700));
     assert!(fixture.running(host));
-    Phone::connect(port);
+    // The window that showed this code is gone, and so is the code.
+    let mut other = Phone::connect(port);
+    other.pair(&code);
+    let answer = other.until(|m| m["type"] == "reply");
+    assert_eq!(answer["error"]["code"], "bad_code", "{answer}");
     fixture.end(true);
     assert!(fixture.ended(host));
 }

@@ -240,7 +240,8 @@ The page then shows the checks and recent feedback. **Add to chat** copies feedb
 Agents run in a process of their own, `globe host`, which the window starts. A closed or crashed window stops no agent.
 
 - **Closing the window** ends the window. What agents do, what they left running in the background and phone access go on. With none of that, everything ends.
-- **Quit** asks first while an agent is at work or phone access is on. You can stop everything, close only the window, or cancel. **Stop All Agents and Quit** in the menu doesn't ask.
+- **Quit** asks first while an agent is at work or phone access is on. You can stop everything, close only the window, or cancel. **Stop All Agents and Quit** in the menu doesn't ask, and neither does Quit in the Dock or a logout. Those stop everything too.
+- **While no window is open, this computer doesn't tell you** when an agent waits for an answer or is done. A paired phone shows it, and so does the next window.
 - With no window and phone access off, the host ends 10 minutes after the last work ended.
 - The terminal and the commands of **Run** belong to the window and end with it.
 - The computer has to be awake. Agents don't run while it sleeps.

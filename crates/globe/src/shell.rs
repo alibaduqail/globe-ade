@@ -21,6 +21,7 @@ use globe_core::login_shell;
 use globe_engine::engine::{Engine, Feed};
 use gpui::{prelude::*, *};
 pub(crate) use host::{At, Claim};
+pub(crate) use leave::close_all;
 use pane::{Pane, reusable};
 use phone::PhoneAccess;
 use settings::Panel;

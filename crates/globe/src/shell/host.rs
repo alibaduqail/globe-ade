@@ -54,9 +54,10 @@ impl Claim {
             Err(fs::TryLockError::WouldBlock) => return Ok(None),
             Err(fs::TryLockError::Error(error)) => return Err(error),
         }
-        let unclean = file.metadata()?.len() > 0;
-        file.set_len(0)?;
-        file.write_all(b"open")?;
+        let unclean = file.metadata().is_ok_and(|file| file.len() > 0);
+        // A full disk costs only the word of how this window ended.
+        let _ = file.set_len(0);
+        let _ = file.write_all(b"open");
         Ok(Some(Self { file, unclean }))
     }
 
@@ -87,8 +88,12 @@ pub(super) struct Host {
     deaths: Vec<Instant>,
     /// Waits for the thread that reaches the host.
     reaching: Option<Task<()>>,
-    /// Set by a quit that stops the agents too.
-    pub stop: bool,
+    /// Set as the window closes and the agents go on. Any other way to quit, such
+    /// as the one in the Dock, stops them.
+    pub keep: bool,
+    /// The agents that were at work when the host was reached, until the copies
+    /// show it.
+    pub working: usize,
     /// The hosts this window has linked to, one after another.
     links: usize,
 }
@@ -157,7 +162,8 @@ impl Host {
             says: Says::Nothing,
             deaths: Vec::new(),
             reaching: None,
-            stop: false,
+            keep: false,
+            working: 0,
             links: 0,
         }
     }
@@ -170,12 +176,12 @@ impl Host {
     /// Ends the link as the window goes.
     pub fn leave(&mut self, engine: &Engine) {
         self.reaching = None;
-        let how = match self.stop {
-            true => Left::End { now: true },
-            false => Left::Bye,
+        let how = match self.keep {
+            true => Left::Bye,
+            false => Left::End { now: true },
         };
         // Also on a connection of its own, which works before the link is up.
-        if self.stop
+        if !self.keep
             && let Some(at) = &self.at
             && let Ok(stream) = globe_host::connect(&at.data)
         {
@@ -224,6 +230,7 @@ impl Shell {
         let (working, crashed) = (greeted.working(), greeted.crashed());
         let first = self.host.links == 0;
         self.host.links += 1;
+        self.host.working = working;
         if self.engine.link(greeted).is_err() {
             self.lost(window, cx);
             return self.host.says;
@@ -251,6 +258,8 @@ impl Shell {
 
     /// The link is gone. Starts a new host at once, unless they keep dying.
     pub(super) fn lost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.host.working = 0;
+        self.phone.update(cx, |phone, cx| phone.forget(cx));
         for chat in self.spaces.iter().flat_map(|space| &space.threads) {
             chat.update(cx, |chat, cx| chat.link_lost(window, cx));
         }
@@ -336,7 +345,7 @@ mod tests {
     use super::{At, Says, Step, reach};
     use crate::{
         chat::Chat,
-        shell::{Quit, Shell, Startup, StopAndQuit},
+        shell::{Panel, Quit, Shell, Startup, StopAndQuit},
         spaces::{Project, Settings},
         theme::Theme,
     };
@@ -424,7 +433,8 @@ mod tests {
         ) -> (Entity<Shell>, &'a mut VisualTestContext) {
             let (shell, view) = self.launch(cx, "test");
             until(view, |cx| {
-                self.engine.has_window() && cx.read(|cx| shell.read(cx).host.links == 1)
+                let current = |shell: &Shell| shell.host.links == 1 && shell.engine.caught_up();
+                self.engine.has_window() && cx.read(|cx| current(shell.read(cx)))
             });
             (shell, view)
         }
@@ -497,6 +507,11 @@ mod tests {
             let seen = cx.read(|cx| shell.read(cx).engine.working());
             seen == 1 && served.engine.working() == 1
         });
+    }
+
+    /// Presses the button that closes the window.
+    fn stays(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> bool {
+        cx.update(|window, cx| shell.update(cx, |shell, cx| shell.stays_open(window, cx)))
     }
 
     fn close(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
@@ -624,6 +639,61 @@ mod tests {
         assert!(cx.debug_bounds("host-note").is_some());
     }
 
+    /// The Dock can't be asked to wait, so its Quit stops everything, as it did
+    /// when the agents ran in the window.
+    #[gpui::test]
+    fn only_closing_the_window_leaves_agents_at_work(cx: &mut TestAppContext) {
+        let served = Served::new();
+        let (shell, cx) = served.open(cx);
+        work(&served, &shell, cx);
+        assert!(!stays(&shell, cx));
+        close(&shell, cx);
+        assert_eq!(served.left(), Left::Bye);
+
+        let (again, cx) = served.open(cx);
+        close(&again, cx);
+        assert_eq!(served.left(), Left::End { now: true });
+    }
+
+    /// Nobody here knows yet what the agents do. Their process does.
+    #[gpui::test]
+    fn quitting_before_there_is_a_link_stops_no_agent(cx: &mut TestAppContext) {
+        let served = Served::new();
+        std::fs::remove_file(globe_host::socket_path(served.dir.path()).unwrap()).unwrap();
+        let (shell, cx) = served.launch(cx, "test");
+        cx.dispatch_action(Quit);
+        assert!(!asks(cx));
+        assert!(cx.read(|cx| shell.read(cx).host.keep));
+        close(&shell, cx);
+        assert!(served.left.try_recv().is_err());
+    }
+
+    #[gpui::test]
+    fn the_phone_page_says_nothing_it_does_not_know(cx: &mut TestAppContext) {
+        let served = Served::new();
+        let (shell, cx) = served.open(cx);
+        let report = |cx: &mut VisualTestContext| {
+            let status = globe_host::phone::Status {
+                on: true,
+                ..Default::default()
+            };
+            cx.update(|window, cx| {
+                shell.update(cx, |shell, cx| {
+                    shell.open_panel(Panel::Phone, window, cx);
+                    shell.phone.update(cx, |phone, cx| phone.report(status, cx));
+                })
+            });
+            cx.run_until_parked();
+        };
+        report(cx);
+        assert!(cx.debug_bounds("phone-switch").is_some());
+        served.cut();
+        until(cx, |cx| cx.debug_bounds("phone-switch").is_none());
+        assert!(!cx.read(|cx| shell.read(cx).phone.read(cx).is_on()));
+        report(cx);
+        assert!(cx.debug_bounds("phone-switch").is_some());
+    }
+
     /// New words for a waiting message count, however the window goes.
     #[gpui::test]
     fn a_message_being_rewritten_keeps_its_new_words(cx: &mut TestAppContext) {
@@ -666,6 +736,7 @@ mod tests {
 
         // The window closes, and the work goes on with them.
         rewrite(cx, " thing");
+        assert!(!stays(&shell, cx));
         close(&shell, cx);
         assert_eq!(served.left(), Left::Lost);
         assert_eq!(served.left(), Left::Bye);
@@ -740,13 +811,10 @@ mod tests {
         until(cx, |cx| {
             cx.read(|cx| shell.read(cx).host.says == Says::Updating)
         });
-        let stays = |cx: &mut VisualTestContext| {
-            cx.update(|window, cx| shell.update(cx, |shell, cx| shell.stays_open(window, cx)))
-        };
-        assert!(!stays(cx), "nothing to lose");
+        assert!(!stays(&shell, cx), "nothing to lose");
         cx.update(|window, cx| shell.update(cx, |shell, cx| shell.focus_page(window, cx)));
         cx.simulate_input("Typed meanwhile");
-        assert!(stays(cx));
+        assert!(stays(&shell, cx));
         answer(cx, "question-stay");
     }
 

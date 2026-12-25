@@ -16,9 +16,10 @@ mod log;
 pub mod phone;
 mod socket;
 
-pub use host::{Options, main, run};
+pub use host::{Options, main, run, taken};
 pub use socket::{connect, socket_path};
 
+use globe_core::login_shell;
 use std::{
     io,
     os::unix::fs::MetadataExt,
@@ -40,14 +41,15 @@ pub fn build_id() -> String {
 /// pipes, and a session of its own, which it makes first thing. So closing the
 /// terminal that started Globe, or Ctrl-C there, doesn't end it.
 pub fn spawn(program: &Path, data: &Path) -> io::Result<()> {
-    let mut host = Command::new(program)
-        .arg("host")
+    let mut host = Command::new(program);
+    host.arg("host")
         .arg(data)
         .current_dir(data)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
+        .stderr(Stdio::null());
+    login_shell::pass_on(&mut host);
+    let mut host = host.spawn()?;
     // Reaps it, should it end while this process runs.
     thread::spawn(move || host.wait());
     Ok(())

@@ -87,6 +87,13 @@ pub fn run(options: Options) -> ExitCode {
     }
 }
 
+/// Whether a host has this data folder. It asks for no more than to read, so a
+/// full disk doesn't hide one.
+pub fn taken(data: &Path) -> bool {
+    let lock = File::open(data.join("lock"));
+    lock.is_ok_and(|lock| matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)))
+}
+
 /// The lock that says whose threads these are. It is held while the file is open.
 fn lock(data: &Path) -> io::Result<File> {
     #[allow(clippy::disallowed_methods)] // Holds no data, and only the owner reads it.
@@ -233,6 +240,10 @@ fn wait(
     loop {
         let how = gone.recv_timeout(LOOK);
         let working = engine.working() > 0;
+        if matches!(how, Ok(Left::Bye | Left::Lost)) {
+            // Nobody sees the code any more.
+            phone.ask(Ask::CancelPairing);
+        }
         match how {
             Ok(Left::End { now: true }) => return "asked to",
             Ok(Left::End { now: false }) => {

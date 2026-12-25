@@ -21,7 +21,7 @@ use std::{
     os::unix::net::UnixStream,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
@@ -47,6 +47,8 @@ const LOADING: Duration = Duration::from_secs(60);
 /// The number of the question that says the engine has read them. No action of a
 /// window's gets as far.
 const READY: u64 = u64::MAX;
+/// The one that says every copy the window held at the start of a link is current.
+const CAUGHT_UP: u64 = u64::MAX - 1;
 
 /// A link that the engine has answered, for [`Engine::link`]. See [`greet`].
 pub struct Greeted {
@@ -124,6 +126,7 @@ struct Conn {
     waiting: Mutex<HashMap<u64, mpsc::SyncSender<Option<Acted>>>>,
     /// The threads whose folder is being checked, and what came for them since.
     checking: Mutex<HashMap<String, VecDeque<Update>>>,
+    caught_up: AtomicBool,
 }
 
 /// What a copy knows about its link.
@@ -202,6 +205,7 @@ impl Engine {
             run,
             waiting: Mutex::default(),
             checking: Mutex::default(),
+            caught_up: AtomicBool::new(false),
         });
         *lock(&linked.conn) = Some(conn.clone());
         let (engine, follower) = (self.clone(), conn.clone());
@@ -219,6 +223,7 @@ impl Engine {
         for project in loaded {
             conn.wire.push(Up::Loaded(project));
         }
+        conn.wire.push(Up::Ping { ask: CAUGHT_UP });
         Ok(())
     }
 
@@ -236,6 +241,13 @@ impl Engine {
             Left::Bye | Left::Lost => Up::Bye,
         });
         self.shutdown();
+    }
+
+    /// Whether the copies show what the agents do now. Not without a link, and
+    /// not for a moment after it is made.
+    pub fn caught_up(&self) -> bool {
+        let current = |conn: Arc<Conn>| conn.caught_up.load(Ordering::Relaxed);
+        self.0.linked.is_none() || self.conn().is_some_and(current)
     }
 
     /// Whether text would be lost if the window went now: it was typed with no
@@ -292,6 +304,9 @@ impl Engine {
         while let Ok(Some(line)) = link::read::<Down>(&mut input) {
             match line {
                 Down::Thread(update) => self.arrive(conn, *update),
+                Down::Acted { ask: CAUGHT_UP, .. } => {
+                    conn.caught_up.store(true, Ordering::Relaxed);
+                }
                 Down::Acted { ask, acted } => {
                     if let Some(waiting) = lock(&conn.waiting).remove(&ask) {
                         let _ = waiting.try_send(acted);
@@ -612,6 +627,7 @@ pub(super) mod test_pair {
     use std::{
         os::unix::net::UnixStream,
         thread::{self, JoinHandle},
+        time::Duration,
     };
 
     /// The engine a test's window is linked to.
@@ -651,6 +667,10 @@ pub(super) mod test_pair {
         pub fn sync(&self) {
             if let (Some(linked), Some(conn)) = (&self.0.linked, self.conn()) {
                 let _ = linked.ask(&conn, WAIT, |ask| Up::Ping { ask });
+                // A folder is checked on a thread of its own.
+                while !lock(&conn.checking).is_empty() {
+                    thread::sleep(Duration::from_millis(1));
+                }
             }
         }
 

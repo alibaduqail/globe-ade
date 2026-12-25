@@ -145,6 +145,23 @@ fn an_open_request_comes_ahead_of_the_transcript() {
 }
 
 #[test]
+fn what_became_of_a_change_comes_before_a_transcript() {
+    let computer = Computer::new(&replay(TEXT, &[]));
+    let (mut phone, thread, _) = watching(&computer);
+    let lost = phone.send("mark_read", json!({"thread": thread}));
+    phone.reply(&lost);
+    let asked = "33333333-3333-4333-8333-333333333333";
+    let watch = "44444444-4444-4444-8444-444444444444";
+    phone.send_together(&[
+        (asked, "outcome", json!({"of": lost})),
+        (watch, "watch_thread", json!({"thread": thread})),
+    ]);
+    let first = phone.next();
+    assert_eq!(first["id"], asked, "{first}");
+    assert_eq!(first["result"]["result"]["kind"], "done", "{first}");
+}
+
+#[test]
 fn a_new_list_leaves_out_archived_threads() {
     let computer = Computer::new(&replay(TEXT, &[]));
     let mut ids = Vec::new();

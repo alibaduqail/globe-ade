@@ -331,6 +331,19 @@ impl Phone {
         let _ = self.socket.send(Message::text(text));
     }
 
+    /// Sends messages in one go, so that the computer has them all at once.
+    pub fn send_together(&mut self, messages: &[(&str, &str, Value)]) {
+        for (id, op, fields) in messages {
+            let mut message = fields.clone();
+            message["id"] = (*id).into();
+            message["op"] = (*op).into();
+            self.socket
+                .write(Message::text(message.to_string()))
+                .unwrap();
+        }
+        self.socket.flush().unwrap();
+    }
+
     pub fn send_binary(&mut self, bytes: Vec<u8>) {
         let _ = self.socket.send(Message::binary(bytes));
     }

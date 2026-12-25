@@ -331,13 +331,14 @@ impl Connection<'_> {
             if let Poll::Ready(end) = ended.as_mut().poll_next(context) {
                 return Poll::Ready(Event::Ended(end));
             }
-            if let Poll::Ready(frame) = Pin::new(&mut *socket).poll_next(context) {
-                return Poll::Ready(Event::Frame(frame));
-            }
+            // Before the next message is read, whose answer may be a transcript.
             for (index, one) in waiting.iter_mut().enumerate() {
                 if let Poll::Ready(verdict) = one.result.as_mut().poll_next(context) {
                     return Poll::Ready(Event::Answered(index, verdict));
                 }
+            }
+            if let Poll::Ready(frame) = Pin::new(&mut *socket).poll_next(context) {
+                return Poll::Ready(Event::Frame(frame));
             }
             for (index, watch) in lists.iter_mut().enumerate() {
                 if let Poll::Ready(change) = watch.pushes.as_mut().poll_next(context) {

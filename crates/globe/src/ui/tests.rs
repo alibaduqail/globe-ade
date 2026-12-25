@@ -1,6 +1,7 @@
 use super::{
-    ACCENT, BUBBLE, CARD, DANGER, FAINT, GOOD, HOVER, MUTED, NONE, ON_ACCENT, RAISED, SELECTED,
-    SIGHT, STRONG, SUNKEN, Shade, Sight, TEXT, WARNING, button, enter,
+    ACCENT, ADDED, BUBBLE, CARD, CODE_CALL, CODE_NUMBER, CODE_TEXT, CODE_TYPE, CODE_WORD, DANGER,
+    FAINT, GOOD, HOVER, LINK, MUTED, NONE, ON_ACCENT, RAISED, REMOVED, SELECTED, SIGHT, STRONG,
+    SUNKEN, Shade, Sight, TEXT, WARNING, button, enter,
 };
 use crate::theme::{Grain, HUES, Theme};
 use gpui::{
@@ -176,6 +177,10 @@ fn text_is_readable_on_every_surface_in_every_space() {
                 }
             }
             check(FAINT, surface.into(), surface);
+            let code = [CODE_WORD, CODE_TEXT, CODE_NUMBER, CODE_TYPE, CODE_CALL];
+            for text in code.into_iter().chain([LINK, ADDED, REMOVED]) {
+                check(text, surface.into(), surface);
+            }
         }
         check(STRONG, Rgba::from(CARD).blend(BUBBLE.into()), BUBBLE);
         check(ON_ACCENT, ACCENT.into(), ACCENT);

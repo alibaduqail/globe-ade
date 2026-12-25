@@ -72,6 +72,15 @@ pub(crate) const ADDED_WORDS: Shade = Shade::Fixed(0x4a8dff66, 0x4a8dff80);
 pub(crate) const REMOVED_WORDS: Shade = Shade::Fixed(0xff9a3d42, 0xff9a3d52);
 /// Behind a character that was written out because nobody could see it.
 pub(crate) const ODD: Shade = Shade::Fixed(0xf0ce84ff, 0xffe0a0ff);
+/// What a click opens, in text.
+pub(crate) const LINK: Shade = Shade::Fixed(0x8ebcffff, 0xbcd7ffff);
+/// Words of a language, texts, numbers, types and calls in code. A comment is
+/// [`FAINT`].
+pub(crate) const CODE_WORD: Shade = Shade::Fixed(0xc9adffff, 0xdfceffff);
+pub(crate) const CODE_TEXT: Shade = Shade::Fixed(0xa9d8a0ff, 0xc8ecc1ff);
+pub(crate) const CODE_NUMBER: Shade = Shade::Fixed(0xf2bd8bff, 0xffd9b5ff);
+pub(crate) const CODE_TYPE: Shade = Shade::Fixed(0x86d3e0ff, 0xb3e9f2ff);
+pub(crate) const CODE_CALL: Shade = Shade::Fixed(0x9fc3ffff, 0xc7dcffff);
 
 /// Second lines, headings and shortcuts in the sidebar.
 pub(crate) const SIDE_MUTED: Shade = Shade::Fixed(0xffffffc4, 0xffffffff);

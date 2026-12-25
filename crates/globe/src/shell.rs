@@ -350,6 +350,7 @@ impl Shell {
     /// Someone who left for the system's settings may have asked for more contrast.
     fn see(cx: &mut App) {
         if ui::look_again() {
+            crate::live::colour_code(cx);
             cx.refresh_windows();
         }
     }

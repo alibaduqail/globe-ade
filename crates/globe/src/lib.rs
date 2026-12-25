@@ -69,7 +69,11 @@ fn initialize(cx: &mut App) {
         theme.colors.muted = ui::RAISED.into();
         // Its own grey for the headings of a table can hardly be read.
         theme.colors.table_head_foreground = ui::MUTED.into();
+        // Its own is as white as the text around a link.
+        theme.colors.link = ui::LINK.into();
+        theme.colors.link_hover = ui::STRONG.into();
     });
+    live::colour_code(cx);
     models::initialize(cx);
     // Last, because the later binding wins and gpui-component binds shortcuts too.
     shell::register_menu(cx);

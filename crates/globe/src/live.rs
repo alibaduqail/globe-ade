@@ -1,4 +1,5 @@
 mod chunks;
+mod colours;
 mod drift;
 mod globe;
 mod reveal;
@@ -21,6 +22,7 @@ use chunks::{Body, Rows};
 use drift::{Drift, Drifting, Frame, OVERSCAN, Page};
 use globe_core::{
     readable::{Work, blocks, summary, visible},
+pub(crate) use colours::install as colour_code;
     session::{
         BlockId, BlockState, Item, ItemContent, Outcome, Session, Status, ToolCall, ToolInput,
         TurnState,

@@ -421,20 +421,21 @@ impl Engine {
 
     fn put_spaces(&self, spaces: Vec<Space>) {
         self.tell_engine(|| link::Up::Spaces(spaces.clone()));
+        // Another computer can have a thousand of them.
+        let roots: HashSet<&Path> = spaces.iter().map(|space| &*space.root).collect();
         let mut lists = lock(&self.0.lists);
         // One that comes back has its threads to load again.
-        lists
-            .loaded
-            .retain(|root| spaces.iter().any(|space| space.root == *root));
+        lists.loaded.retain(|root| roots.contains(&**root));
         let old = std::mem::replace(&mut lists.spaces, spaces.clone());
         for gone in &old {
-            if !spaces.iter().any(|space| space.root == gone.root) {
+            if !roots.contains(&*gone.root) {
                 lists.push(ListChange::SpaceRemoved(gone.id()));
             }
         }
-        for space in spaces {
-            if !old.contains(&space) {
-                lists.push(ListChange::Space(space));
+        let old: HashMap<&Path, &Space> = old.iter().map(|space| (&*space.root, space)).collect();
+        for space in &spaces {
+            if old.get(&*space.root) != Some(&space) {
+                lists.push(ListChange::Space(space.clone()));
             }
         }
     }

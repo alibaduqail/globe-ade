@@ -909,6 +909,213 @@ fn rubbish_and_floods_end_the_connection_and_not_the_window() {
     until(&thread, "current", |t| t.read(|t| t.current()));
 }
 
+/// A client takes a few more turns or items in one message, and no message that
+/// is much larger than 16 MiB.
+const MOST: usize = 49_000;
+
+/// As many entries as one message can have, but `most` at the most.
+fn many(most: usize, entry: impl Fn(usize) -> String) -> String {
+    let mut text = "[".to_owned();
+    for n in 0..most {
+        let next = entry(n);
+        // There is some room for what is around it.
+        if text.len() + next.len() > (16 << 20) - 1000 {
+            break;
+        }
+        text.push_str(if n == 0 { "" } else { "," });
+        text.push_str(&next);
+    }
+    text + "]"
+}
+
+/// Puts a long list where the message says `HERE`.
+fn with(message: &Value, list: &str) -> String {
+    message.to_string().replace("\"HERE\"", list)
+}
+
+/// How long asking whether it is `done` ever took.
+fn longest(done: impl Fn() -> bool) -> Duration {
+    let start = Instant::now();
+    let mut longest = Duration::ZERO;
+    loop {
+        let asked = Instant::now();
+        let done = done();
+        longest = longest.max(asked.elapsed());
+        if done {
+            return longest;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+        assert!(start.elapsed() < Duration::from_secs(60), "it never ends");
+    }
+}
+
+/// Drawing a frame may wait this long at the very most. Such a message takes a
+/// few hundredths of a second, and minutes if something in it is looked for in
+/// all of it each time.
+const HELD: Duration = Duration::from_millis(500);
+
+#[test]
+fn a_full_message_never_holds_a_thread() {
+    let (window, _dials, end, _here) = puppet_pair();
+    let thread = window.only_thread();
+    let _look = thread.look();
+    let watch = end.show("running");
+    until(&thread, "current", |t| t.read(|t| t.current()));
+    let watch_id = &watch["id"];
+    let changes = |seq: u32, list: String| {
+        let cursor = json!({"run": "run-1", "seq": seq});
+        with(
+            &json!({"type": "changes", "watch": watch_id, "cursor": cursor, "changes": "HERE"}),
+            &list,
+        )
+    };
+    let snapshot = |seq: u32, turns: Value, list: String| {
+        let cursor = json!({"run": "run-1", "seq": seq});
+        with(
+            &json!({"type": "snapshot", "watch": watch_id, "cursor": cursor, "turns": turns,
+                "earlier": false}),
+            &list,
+        )
+    };
+    let status = |prompts: Value, requests: Value, list: String| {
+        let settings = json!({"model": {"provider": "claude", "id": "opus"},
+            "effort": "high", "permissions": "manual"});
+        with(
+            &json!({"type": "status", "watch": watch_id, "status": {"state": "running",
+                "queue": {"paused": true, "prompts": prompts}, "requests": requests,
+                "settings": settings, "unread": false}}),
+            &list,
+        )
+    };
+    let item = |n: usize| format!(r#"{{"id":"{n}","kind":"text","text":"","state":"done"}}"#);
+    let turn = |n: usize| format!(r#"{{"id":"{n}","prompt":null,"state":"completed","items":[]}}"#);
+    let put_item = |n| {
+        let item = item(n);
+        format!(r#"{{"change":"put_item","turn":"1","item":{item}}}"#)
+    };
+    let one = json!([{"id": "1", "prompt": null, "state": "running", "items": "HERE"}]);
+    let messages = [
+        (
+            "new turns",
+            changes(
+                2,
+                many(MOST, |n| {
+                    format!(r#"{{"change":"put_turn","turn":{}}}"#, turn(n))
+                }),
+            ),
+        ),
+        ("turns", snapshot(3, json!("HERE"), many(MOST, turn))),
+        ("items", snapshot(4, one, many(MOST, item))),
+        ("the same items", changes(5, many(MOST, put_item))),
+        (
+            "text",
+            changes(
+                6,
+                many(MOST, |n| {
+                    format!(r#"{{"change":"append","turn":"1","item":"{n}","text":"a"}}"#)
+                }),
+            ),
+        ),
+        (
+            "prompts",
+            status(
+                json!("HERE"),
+                json!([]),
+                many(usize::MAX, |n| format!(r#"{{"text":"{n}"}}"#)),
+            ),
+        ),
+        (
+            "requests",
+            status(
+                json!([]),
+                json!("HERE"),
+                many(usize::MAX, |n| {
+                    format!(r#"{{"id":"{n}","kind":"question","questions":[],"deny_text":"sent"}}"#)
+                }),
+            ),
+        ),
+    ];
+    for (n, (what, message)) in messages.into_iter().enumerate() {
+        let least = if n < 5 { MOST } else { 1_000 };
+        let states = [
+            ("waiting", State::Waiting),
+            ("stopping", State::Stopping),
+            ("done", State::Done),
+        ];
+        let (word, state) = states[n % 3];
+        let start = Instant::now();
+        end.outgoing.send_blocking(message).unwrap();
+        // It comes after that one.
+        end.status(&watch, word);
+        let held = longest(|| thread.state() == state);
+        let taken = thread.read(|t| {
+            let session = &t.record().session;
+            let items = session.turns().iter().map(|turn| turn.items.len());
+            let queue = t.queue().prompts().count();
+            items.map(|n| n + 1).sum::<usize>() + queue + session.requests().len()
+        });
+        assert!(taken >= least, "{what}: only {taken}");
+        println!("{what}: held {held:?} of {:?}", start.elapsed());
+        assert!(held < HELD, "{what}: {held:?}");
+    }
+}
+
+#[test]
+fn a_full_list_never_holds_the_window() {
+    let here = tempfile::tempdir().unwrap();
+    let (dial, dials) = puppet();
+    let window = Window::open(here.path(), Auth::Channel, dial);
+    let end = within(dials.recv()).unwrap().unwrap();
+    let watch = end.greet(&["last"]);
+    window.connected();
+    let engine = &window.engine;
+    // A new thread whose first prompt has no answer yet.
+    let space = engine.spaces()[0].clone();
+    let thread = engine.adopt(Record::new(space.root), space.model);
+    let list = |name: &str, first: usize, id: &str| {
+        let spaces: Vec<Value> = (0..1_000)
+            .map(|n| {
+                json!({"id": format!("space-{}", n + first), "name": name, "symbol": "P",
+                    "colors": ["#ffaf8c", "#bba6ff"], "model": {"provider": "claude"}})
+            })
+            .collect();
+        let threads: Vec<Value> = (0..20_000)
+            .map(|n| {
+                let mut thread = listed(&format!("{id}{n}"), "done");
+                let space = if id.is_empty() { n % 1_000 + first } else { 1 };
+                thread["space"] = json!(format!("space-{space}"));
+                thread["title"] = json!(name);
+                thread
+            })
+            .collect();
+        json!({"type": "list", "watch": watch, "spaces": spaces, "threads": threads})
+    };
+    for (what, message) in [
+        ("new", list("new", 0, "")),
+        ("other names", list("other names", 0, "")),
+        ("other spaces", list("other spaces", 1_000, "")),
+        ("one space", list("one space", 0, "a")),
+    ] {
+        let start = Instant::now();
+        end.say(&message);
+        let held = longest(|| engine.spaces()[0].name == what);
+        println!("{what}: held {held:?}, shown after {:?}", start.elapsed());
+        // The computer that drives the copies takes the next wish.
+        engine.retry();
+        end.asked("ping");
+        println!("{what}: over after {:?}", start.elapsed());
+        assert_eq!(engine.watch_threads().threads.len(), 20_000);
+        assert!(held < HELD, "{what}: {held:?}");
+    }
+    thread.desk(Action::Submit("Hello.".into())).unwrap();
+    end.asked("start_thread");
+    let start = Instant::now();
+    end.say(&list("while one starts", 0, "b"));
+    engine.retry();
+    end.asked("ping");
+    println!("while one starts: over after {:?}", start.elapsed());
+}
+
 #[test]
 fn nothing_waits_for_a_computer_that_never_answers() {
     let here = tempfile::tempdir().unwrap();

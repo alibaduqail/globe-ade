@@ -1,70 +1,122 @@
 //! For reading a repository on behalf of another device. Whoever can write to
-//! `.git/config` could otherwise choose a program for Git to run: an agent that
-//! may edit files but not run commands, for one.
-use super::command::{error, run};
+//! its `.git` folder could otherwise choose a program for Git to run, or a file
+//! without an end for it to read: an agent that may edit files but not run
+//! commands, for one. Git has many such settings and gets new ones, so none of
+//! them is looked for here. The commands that look at files never see the
+//! repository's own settings. They get a Git folder that Globe made.
+use super::{
+    command::{error, run},
+    worktree::{Checkout, head},
+};
+use rustix::{
+    fs::{Mode, OFlags},
+    process::Pid,
+};
 use std::{
-    cell::Cell,
+    cell::RefCell,
     ffi::{OsStr, OsString},
-    os::unix::ffi::OsStrExt,
-    path::Path,
-    process::Command,
+    fs::{self, File, Permissions},
+    io::{Read, Write},
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
     time::{Duration, Instant},
 };
+use tempfile::TempDir;
 
-thread_local! {
-    static UNTIL: Cell<Option<Instant>> = const { Cell::new(None) };
+/// The most memory one Git command may use. A setting is not the only way to it:
+/// a link to `/dev/zero` in place of a branch is another.
+const MEMORY: u64 = 1 << 30;
+/// How often that is looked at.
+const LOOK: Duration = Duration::from_millis(50);
+/// A list of what to ignore, or of attributes, that is larger is refused.
+const RULES_BYTES: u64 = 1 << 20;
+const OWNER_ONLY: u32 = 0o700;
+
+const YES_OR_NO: &[&str] = &["true", "false"];
+/// The settings without which the answer would be wrong, and what each may be.
+/// They describe the disk and the files. None may name a program or a file.
+const SETTINGS: [(&str, &[&str]); 9] = [
+    ("core.filemode", YES_OR_NO),
+    ("core.ignorecase", YES_OR_NO),
+    ("core.precomposeunicode", YES_OR_NO),
+    ("core.symlinks", YES_OR_NO),
+    ("core.autocrlf", &["true", "false", "input"]),
+    ("core.eol", &["lf", "crlf", "native"]),
+    ("core.sparsecheckout", YES_OR_NO),
+    ("sparse.expectfilesoutsideofpatterns", YES_OR_NO),
+    ("extensions.objectformat", &["sha1", "sha256"]),
+];
+/// These name a file of rules. Git gets a copy of it.
+const RULES: [&str; 2] = ["core.excludesfile", "core.attributesfile"];
+
+struct Job {
+    until: Instant,
+    /// A command took too much memory.
+    greedy: bool,
+    folder: Option<Folder>,
 }
 
-/// Runs `job`, which only reads, within `limit` in total. Its Git commands run
+thread_local! {
+    static JOB: RefCell<Option<Job>> = const { RefCell::new(None) };
+}
+
+fn job<T>(use_it: impl FnOnce(&mut Job) -> T) -> Option<T> {
+    JOB.with_borrow_mut(|job| job.as_mut().map(use_it))
+}
+
+/// Runs `work`, which only reads, within `limit` in total. Its Git commands run
 /// nothing that the repository names, and fetch nothing.
 ///
 /// A filter from the user's own Git settings, such as Git LFS, still runs.
 /// Without it, every file it handles would look changed.
-pub fn guarded<T>(limit: Duration, job: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+pub fn guarded<T>(limit: Duration, work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     struct Ends;
     impl Drop for Ends {
         fn drop(&mut self) {
-            UNTIL.set(None);
+            JOB.take();
         }
     }
     let until = Instant::now() + limit;
-    UNTIL.set(Some(until));
+    JOB.set(Some(Job {
+        until,
+        greedy: false,
+        folder: None,
+    }));
     let _ends = Ends;
-    job().map_err(|why| match Instant::now() < until {
-        true => why,
-        false => "Git took too long. Try again.".into(),
+    work().map_err(|why| match job(|job| job.greedy) {
+        Some(true) => "Git needs too much memory for this. Look at it on the computer.".into(),
+        _ if Instant::now() >= until => "Git took too long. Try again.".into(),
+        _ => why,
     })
 }
 
 /// What is left for the job that runs on this thread, if it is guarded.
 pub(super) fn left() -> Option<Duration> {
-    UNTIL.get().map(|until| until - Instant::now().min(until))
+    job(|job| job.until.saturating_duration_since(Instant::now()))
 }
 
-/// `diff.external`, `textconv`, hooks, the pager and `core.fsmonitor` are off
-/// for every command, by its arguments. This turns off the rest.
 pub(super) fn secure(cmd: &mut Command, dir: &Path, args: &[&OsStr]) -> Result<(), String> {
     // A missing object of a partial clone would be fetched, by a program or
     // from an address that the repository names.
     cmd.env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_ALLOW_PROTOCOL", "none");
+    // The others only follow names to commits.
     if !matches!(args.first(), Some(&name) if name == "status" || name == "diff") {
         return Ok(());
     }
-    // As variables, because an argument can't name a filter with "=" in it.
-    let mut count = 0;
-    for name in filters(dir)? {
-        for (key, value) in [("clean", ""), ("process", ""), ("required", "false")] {
-            let mut full = OsString::from("filter.");
-            full.push(&name);
-            full.push(".");
-            full.push(key);
-            cmd.env(format!("GIT_CONFIG_KEY_{count}"), full)
-                .env(format!("GIT_CONFIG_VALUE_{count}"), value);
-            count += 1;
-        }
+    let held = job(|job| job.folder.take()).flatten();
+    let folder = match held.filter(|folder| folder.of == dir) {
+        Some(folder) => folder,
+        None => Folder::new(dir)?,
+    };
+    cmd.envs(folder.variables.iter().map(|(name, path)| (name, path)));
+    // It would write to the index.
+    cmd.args(["-c", "diff.autoRefreshIndex=false"]);
+    for rules in &folder.rules {
+        cmd.arg("-c").arg(rules);
     }
-    cmd.env("GIT_CONFIG_COUNT", count.to_string());
+    job(|job| job.folder = Some(folder));
     Ok(())
 }
 
@@ -78,42 +130,162 @@ pub(super) fn arguments(command: &OsStr) -> &'static [&'static str] {
     }
 }
 
-/// The filters that the repository's own settings define or change.
-fn filters(dir: &Path) -> Result<Vec<OsString>, String> {
-    let output = run(
-        dir,
-        &[
-            "config",
-            "--show-scope",
-            "--name-only",
-            "-z",
-            "--get-regexp",
-            r"^(filter|lfs\.extension)\.",
-        ]
-        .map(OsStr::new),
-    )?;
+/// A Git folder with nothing of the repository but where it is. Git reads the
+/// real index, objects and files from there. It goes with the job.
+struct Folder {
+    /// The checkout it is for.
+    of: PathBuf,
+    variables: [(&'static str, PathBuf); 4],
+    rules: Vec<OsString>,
+    _held: TempDir,
+}
+
+impl Folder {
+    fn new(dir: &Path) -> Result<Self, String> {
+        let real = Checkout::open(dir)?;
+        let held = tempfile::Builder::new()
+            .prefix("globe-git-")
+            .permissions(Permissions::from_mode(OWNER_ONLY))
+            .tempdir()
+            .map_err(|e| format!("Cannot make a folder for Git. {e}"))?;
+        let own = held.path().to_owned();
+        for name in ["refs", "info"] {
+            fs::create_dir(own.join(name)).map_err(|e| e.to_string())?;
+        }
+        write(&own.join("HEAD"), head(dir)?.as_bytes())?;
+        // Git takes the name of the hash only from this version on.
+        let mut config = "[core]\n\trepositoryformatversion = 1\n".to_owned();
+        let known = SETTINGS.map(|(key, _)| key);
+        for (key, value) in settings(dir, "bool-or-str", &known)? {
+            let may = |(known, may): &(&str, &[&str])| *known == key && may.contains(&&*value);
+            if SETTINGS.iter().any(may)
+                && let Some((section, name)) = key.split_once('.')
+            {
+                config.push_str(&format!("[{section}]\n\t{name} = {value}\n"));
+            }
+        }
+        let mut rules = Vec::new();
+        for (key, path) in settings(dir, "path", &RULES)? {
+            let copy = own.join(&key);
+            if copy_rules(&dir.join(path), &copy)? {
+                let mut rule = OsString::from(format!("{key}="));
+                rule.push(copy);
+                rules.push(rule);
+            }
+        }
+        write(&own.join("config"), config.as_bytes())?;
+        for name in ["info/exclude", "info/attributes"] {
+            copy_rules(&real.common.join(name), &own.join(name))?;
+        }
+        Ok(Self {
+            of: dir.to_owned(),
+            variables: [
+                ("GIT_DIR", own),
+                ("GIT_WORK_TREE", real.root),
+                ("GIT_INDEX_FILE", real.git_dir.join("index")),
+                ("GIT_OBJECT_DIRECTORY", real.common.join("objects")),
+            ],
+            rules,
+            _held: held,
+        })
+    }
+}
+
+/// Those of `keys` that are set anywhere, as Git reads them in this checkout.
+/// The last one of a name counts. Nothing reads them again, so what is checked
+/// is what counts.
+fn settings(dir: &Path, kind: &str, keys: &[&str]) -> Result<Vec<(String, String)>, String> {
+    let wanted = format!("^({})$", keys.join("|")).replace('.', r"\.");
+    let kind = format!("--type={kind}");
+    let ask = ["config", &kind, "-z", "--get-regexp", &wanted];
+    let output = run(dir, &ask.map(OsStr::new))?;
     // It exits with 1 when there are none.
     if !output.status.success() && output.status.code() != Some(1) {
         return Err(error(&output));
     }
-    let mut fields = output.stdout.split(|&b| b == 0);
-    let mut names = Vec::new();
-    while let (Some(scope), Some(key)) = (fields.next(), fields.next()) {
-        if matches!(scope, b"system" | b"global") {
-            continue;
-        }
-        // Git LFS runs its extensions, so it is as good as defined here.
-        let name = match key.strip_prefix(b"filter.") {
-            Some(rest) => match rest.iter().rposition(|&b| b == b'.') {
-                Some(end) => &rest[..end],
-                None => continue,
-            },
-            None => b"lfs",
-        };
-        let name = OsStr::from_bytes(name).to_owned();
-        if !names.contains(&name) {
-            names.push(name);
-        }
+    let mut found: Vec<(String, String)> = Vec::new();
+    for entry in String::from_utf8_lossy(&output.stdout).split_terminator('\0') {
+        let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+        found.retain(|(held, _)| held != key);
+        found.push((key.into(), value.into()));
     }
-    Ok(names)
+    Ok(found)
+}
+
+/// Whether there is anything to copy.
+fn copy_rules(from: &Path, to: &Path) -> Result<bool, String> {
+    match read_small(from, RULES_BYTES)? {
+        Some(rules) => write(to, &rules).map(|()| true),
+        None => Ok(false),
+    }
+}
+
+/// Nothing if there is no regular file.
+pub(super) fn read_small(path: &Path, most: u64) -> Result<Option<Vec<u8>>, String> {
+    let Some(file) = open(path, OFlags::empty()) else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    let read = file.take(most + 1).read_to_end(&mut bytes);
+    match read {
+        Ok(length) if length as u64 <= most => Ok(Some(bytes)),
+        Ok(_) => Err(format!("{} is too large.", path.display())),
+        Err(e) => Err(format!("Cannot read {}. {e}", path.display())),
+    }
+}
+
+/// Opens a regular file and waits for no pipe, whatever is there by now.
+pub(super) fn open(path: &Path, also: OFlags) -> Option<File> {
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | also;
+    let file = File::from(rustix::fs::open(path, flags, Mode::empty()).ok()?);
+    file.metadata().ok()?.is_file().then_some(file)
+}
+
+fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+    let file = rustix::fs::open(path, flags, Mode::RUSR | Mode::WUSR);
+    file.map_err(std::io::Error::from)
+        .and_then(|file| File::from(file).write_all(bytes))
+        .map_err(|e| format!("Cannot write {}. {e}", path.display()))
+}
+
+/// Says when a command has to end because of its memory. There is no way to set
+/// a limit beforehand on a Mac, or anywhere without `unsafe`.
+pub(super) fn greedy() -> impl FnMut(Pid) -> bool {
+    let mut next = Instant::now() + LOOK;
+    move |pid| {
+        if left().is_none() || Instant::now() < next {
+            return false;
+        }
+        let greedy = memory(pid).is_some_and(|used| used > MEMORY);
+        next = Instant::now() + LOOK;
+        job(|job| job.greedy |= greedy);
+        greedy
+    }
+}
+
+/// How much of the computer's memory a process holds now.
+fn memory(pid: Pid) -> Option<u64> {
+    let pid = pid.as_raw_nonzero();
+    let kib = if cfg!(target_os = "linux") {
+        let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        let line = status.lines().find_map(|l| l.strip_prefix("VmRSS:"))?;
+        line.trim().strip_suffix(" kB")?.to_owned()
+    } else {
+        let mut ps = Command::new("/bin/ps");
+        ps.args(["-o", "rss=", "-p", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let limit = crate::process::Limit::Complete(100);
+        let leftovers = crate::process::Leftovers::Stop;
+        let said = crate::process::capture(&mut ps, LOOK * 20, limit, leftovers, || false).ok()?;
+        String::from_utf8(said.stdout).ok()?
+    };
+    Some(kib.trim().parse::<u64>().ok()? * 1024)
+}
+
+#[cfg(test)]
+pub(super) fn own_folder() -> Option<PathBuf> {
+    job(|job| job.folder.as_ref().map(|f| f._held.path().to_owned())).flatten()
 }

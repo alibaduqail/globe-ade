@@ -1,6 +1,7 @@
 use super::{
     Repository, Target, Worktree,
     command::{error, git, run, text},
+    guard::read_small,
 };
 use std::{
     ffi::OsStr,
@@ -12,10 +13,10 @@ use std::{
 #[cfg(test)]
 mod tests;
 
-struct Checkout {
-    root: PathBuf,
-    git_dir: PathBuf,
-    common: PathBuf,
+pub(super) struct Checkout {
+    pub root: PathBuf,
+    pub git_dir: PathBuf,
+    pub common: PathBuf,
     subdir: PathBuf,
 }
 
@@ -65,7 +66,7 @@ impl Checkout {
         }))
     }
 
-    fn open(dir: &Path) -> Result<Self, String> {
+    pub fn open(dir: &Path) -> Result<Self, String> {
         Self::find(dir)?.ok_or_else(|| "The Git checkout is missing.".into())
     }
 }
@@ -281,8 +282,9 @@ pub(super) fn validate(target: &Target) -> Result<PathBuf, String> {
     {
         return Err("This is not a linked worktree of the project.".into());
     }
-    let back_link = fs::read_to_string(worktree.git_dir.join("gitdir"))
-        .map_err(|_| "The worktree registration is missing.")?;
+    let back_link = read_small(&worktree.git_dir.join("gitdir"), 64 * 1024)?
+        .and_then(|link| String::from_utf8(link).ok())
+        .ok_or("The worktree registration is missing.")?;
     if canonical(&worktree.git_dir.join(back_link.trim_end_matches('\n')))? != root.join(".git") {
         return Err("Git registered this worktree in another folder.".into());
     }

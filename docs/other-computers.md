@@ -151,6 +151,8 @@ Text that comes back without a composer that has it is the thread's `draft`, and
 - One message is at most 16 MiB. A message that is larger, can't be read or doesn't follow what came before ends the connection, or starts the watch over. It never ends the window.
 - The client counts what each open thread was sent. Past 64 MiB it asks for a new snapshot, which replaces the copy. Past 256 MiB for all, it lets go of the copies that nobody looks at, oldest first.
 - At most 1,000 spaces and 20,000 threads.
+- One message has at most 50,000 turns and items, or changes to them, and one that has more ends the connection. A thread that was sent more than 100,000 of them starts over from a new snapshot. Text that grows adds none. The window waits for the lock while they are taken in, so nothing there may look through all of them for each one.
+- Of a queue, the open requests, the models and their efforts, it takes the first 1,000.
 - Names, titles and branches lose control characters and marks that change the direction of text, and are cut at 200 characters. An error is cut at 2,000. The path of a changed file is cut at 4,096.
 - A list of changes ends after 500 files and a diff after 256 KiB, whatever that computer sends.
 - Request input stays exact, because the user decides on it.

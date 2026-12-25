@@ -1,11 +1,11 @@
 use crate::git::{
     Area, Change, Lines, Target, changes, command::text, commit, count, create, diff, discard,
-    guarded, preview, push, stage, unstage,
+    guard::own_folder, guarded, preview, push, stage, unstage,
 };
 use std::{
     ffi::OsStr,
     fs,
-    os::unix::fs::symlink,
+    os::unix::fs::{PermissionsExt, symlink},
     path::Path,
     time::{Duration, Instant},
 };
@@ -460,9 +460,25 @@ fn a_preview_is_cut_at_the_end_of_a_line() {
     assert!(!empty.text.contains('+') && !empty.cut && !empty.binary);
 }
 
+/// Sets something in the file `place` stands for: the repository's own, that of
+/// the worktree, or one that the first includes.
+fn set(target: &Target, place: &str, key: &str, value: &str) {
+    let included = target.root.with_file_name("included");
+    let included = included.to_str().expect("path");
+    let file: &[&str] = match place {
+        "worktree" => &["--worktree"],
+        "included" => {
+            git(&target.root, &["config", "include.path", included]);
+            &["-f", included]
+        }
+        _ => &[],
+    };
+    git(&target.root, &[&["config"], file, &[key, value]].concat());
+}
+
 /// A repository in which every setting that can name a program names one.
 /// Each leaves a file with its name in `ran`.
-fn hostile(dir: &Path, target: &Target) -> std::path::PathBuf {
+fn hostile(dir: &Path, target: &Target, place: &str) -> std::path::PathBuf {
     let root = &target.root;
     let ran = dir.join("ran");
     fs::create_dir(&ran).expect("folder");
@@ -497,6 +513,8 @@ fn hostile(dir: &Path, target: &Target) -> std::path::PathBuf {
     fs::write(root.join(".gitattributes"), attributes).expect("file");
     fs::write(root.join("lfs"), "a\n").expect("file");
     git(root, &["add", "."]);
+    fs::write(root.join("touched"), "a\n").expect("file");
+    git(root, &["add", "touched"]);
     git(root, &["commit", "-m", "before the attack"]);
 
     let sub = root.join("sub");
@@ -530,7 +548,7 @@ fn hostile(dir: &Path, target: &Target) -> std::path::PathBuf {
         ("alias.status", format!("!{}", program("alias-status"))),
         ("alias.diff", format!("!{}", program("alias-diff"))),
     ] {
-        git(root, &["config", key, &value]);
+        set(target, place, key, &value);
     }
     // The next command to need this object asks the remote for it.
     fs::write(root.join("fetched"), "committed\n").expect("file");
@@ -561,12 +579,17 @@ fn hostile(dir: &Path, target: &Target) -> std::path::PathBuf {
         ("filter.a=b.c.clean", program("filter-clean")),
         ("filter.a=b.c.required", "true".into()),
         ("filter.lfs.clean", program("filter-lfs")),
+        ("filter.late.process", program("filter-process")),
+        ("hook.x.command", program("hook-setting")),
+        ("hook.x.event", "post-index-change".into()),
     ] {
-        git(root, &["config", key, &value]);
+        set(target, place, key, &value);
     }
-    let late = program("filter-process");
-    let key = "filter.late.process";
-    git(root, &["config", "--worktree", key, &late]);
+    // Git writes the index again once it sees that only the time is new.
+    let touched = fs::File::open(root.join("touched")).expect("file");
+    touched
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .expect("older");
     // The same size, so that only reading them shows a difference.
     for name in ["filtered", "late", "lfs", "sub/inner"] {
         fs::write(root.join(name), "b\n").expect("edit");
@@ -574,10 +597,26 @@ fn hostile(dir: &Path, target: &Target) -> std::path::PathBuf {
     ran
 }
 
-#[test]
-fn nothing_the_repository_names_runs_while_it_is_read_for_another_device() {
+/// Everything another device can ask for: each change with its lines and diff.
+type Seen = Vec<(Change, Option<Lines>, Result<String, String>)>;
+
+fn seen(target: &Target) -> Result<Seen, String> {
+    let files = changes(target)?.files;
+    let lines = count(target, &files).unwrap_or_else(|_| vec![None; files.len()]);
+    let with_diff = |(change, lines)| {
+        let diff = preview(target, &change, 10_000).map(|p| p.text);
+        (change, lines, diff)
+    };
+    Ok(files.into_iter().zip(lines).map(with_diff).collect())
+}
+
+const MINUTE: Duration = Duration::from_secs(60);
+/// The mode of a file that can run.
+const PROGRAM: u32 = 0o755;
+
+fn nothing_runs(place: &str) {
     let (dir, target) = fixture();
-    let ran = hostile(dir.path(), &target);
+    let ran = hostile(dir.path(), &target, place);
     let names = || {
         let entries = fs::read_dir(&ran).expect("folder");
         let names = entries.map(|e| e.expect("entry").file_name().into_string().expect("name"));
@@ -588,37 +627,26 @@ fn nothing_the_repository_names_runs_while_it_is_read_for_another_device() {
     for name in names() {
         fs::remove_file(ran.join(name)).expect("left by the preparation");
     }
-    let read = || {
-        let files = changes(&target)?.files;
-        let counts = count(&target, &files);
-        let previews: Vec<_> = files
-            .iter()
-            .map(|change| preview(&target, change, 10_000).map(|p| p.text))
-            .collect();
-        Ok((files, counts, previews))
-    };
-    let (files, _, previews) = guarded(Duration::from_secs(60), read).expect("changes");
+    let list = guarded(MINUTE, || seen(&target)).expect("changes");
     assert_eq!(names(), [""; 0]);
-    let at = |name: &str, area| {
-        let found = files
-            .iter()
-            .position(|f| f.path == Path::new(name) && f.area == area);
-        &previews[found.expect("listed")]
+    let diff = |name: &str, area| {
+        let mut all = list.iter();
+        let found = all.find(|(f, ..)| f.path == Path::new(name) && f.area == area);
+        found.expect("listed").2.as_ref()
     };
     for name in ["filtered", "late", "lfs"] {
-        let text = at(name, Area::Working).as_ref().expect("diff");
+        let text = diff(name, Area::Working).expect("diff");
         assert!(text.contains("-a\n+b\n"), "{name}: {text}");
     }
     assert!(
-        at("fetched", Area::Committed).is_err(),
+        diff("fetched", Area::Committed).is_err(),
         "nothing is fetched"
     );
 
     // Without the guard, some of them do run, so the test would notice.
-    let _ = changes(&target);
+    let _ = seen(&target);
     // Git gave up over this one, before it came to the submodule.
-    let process = ["config", "--worktree", "--unset", "filter.late.process"];
-    git(&target.root, &process);
+    set(&target, place, "filter.late.process", "");
     let _ = changes(&target);
     let _ = preview(&target, &file(Area::Committed, 'A', "fetched"), 100);
     for name in [
@@ -629,6 +657,305 @@ fn nothing_the_repository_names_runs_while_it_is_read_for_another_device() {
     ] {
         assert!(names().contains(&name.to_owned()), "{name}: {:?}", names());
     }
+}
+
+#[test]
+fn nothing_that_the_settings_of_a_repository_name_runs_for_another_device() {
+    nothing_runs("repository");
+}
+
+#[test]
+fn nothing_that_the_settings_of_a_worktree_name_runs_for_another_device() {
+    nothing_runs("worktree");
+}
+
+#[test]
+fn nothing_that_included_settings_name_runs_for_another_device() {
+    nothing_runs("included");
+}
+
+/// What the guard answers, once it is sure that it is the same without it.
+fn same(target: &Target) -> Seen {
+    let guarded = guarded(MINUTE, || seen(target)).expect("guarded");
+    assert_eq!(guarded, seen(target).expect("unguarded"));
+    guarded
+}
+
+fn has(list: &Seen, kind: char, name: &str) -> bool {
+    let mut files = list.iter().map(|(change, ..)| change);
+    files.any(|change| change.kind == kind && change.path == Path::new(name))
+}
+
+#[test]
+fn another_device_sees_what_the_window_sees() {
+    let (dir, target) = fixture();
+    let root = &target.root;
+    let put = |name: &str, text: &str| fs::write(root.join(name), text).expect("file");
+    for name in ["gone", "mode", "both", "link", "ruled"] {
+        put(name, "one\n");
+    }
+    put(".gitattributes", "*.txt text\n");
+    put("windows.txt", "one\ntwo\n");
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "more"]);
+
+    git(root, &["checkout", "-b", "side"]);
+    put("both", "side\n");
+    git(root, &["commit", "-am", "side"]);
+    git(root, &["checkout", "globe/task"]);
+    put("both", "ours\n");
+    git(root, &["commit", "-am", "ours"]);
+    let merge = ["merge", "side"].map(OsStr::new);
+    assert!(super::run(root, &merge).is_ok_and(|output| !output.status.success()));
+
+    git(root, &["config", "core.autocrlf", "true"]);
+    put("windows.txt", "one\r\nnew\r\n");
+    put("shared", "staged\n");
+    git(root, &["add", "shared"]);
+    put("shared", "staged\nand more\n");
+    fs::remove_file(root.join("gone")).expect("delete");
+    fs::remove_file(root.join("link")).expect("delete");
+    symlink("mode", root.join("link")).expect("link");
+    fs::set_permissions(root.join("mode"), fs::Permissions::from_mode(PROGRAM)).expect("mode");
+    put("new", "new\n");
+    // Ignored, or without a diff, by files outside of the checkout.
+    let common = target.project.join("../.git");
+    fs::write(common.join("info/exclude"), "excluded\n").expect("rules");
+    fs::write(dir.path().join("rules"), "ignored\n").expect("rules");
+    fs::write(dir.path().join("attributes"), "ruled binary\n").expect("rules");
+    let path = |name: &str| dir.path().join(name).to_str().expect("path").to_owned();
+    git(root, &["config", "core.excludesFile", &path("rules")]);
+    git(
+        root,
+        &["config", "core.attributesFile", &path("attributes")],
+    );
+    put("excluded", "x\n");
+    put("ignored", "x\n");
+    put("ruled", "two\n");
+
+    let all = same(&target);
+    let expected = [
+        ('?', "new"),
+        ('D', "gone"),
+        ('M', "mode"),
+        ('M', "ruled"),
+        ('M', "shared"),
+        ('M', "windows.txt"),
+        ('T', "link"),
+        ('U', "both"),
+    ];
+    for one in expected {
+        assert!(has(&all, one.0, one.1), "{one:?}: {all:?}");
+    }
+    for name in ["excluded", "ignored"] {
+        assert!(!has(&all, '?', name), "{name}");
+    }
+    let of = |name: &str| all.iter().find(|(c, ..)| c.path == Path::new(name));
+    assert_eq!(of("ruled").expect("listed").1, Some(Lines::Binary));
+    let windows = Lines::Text {
+        added: 1,
+        removed: 1,
+    };
+    assert_eq!(of("windows.txt").expect("listed").1, Some(windows));
+
+    // A repository can say that modes mean nothing on its disk.
+    git(root, &["config", "core.fileMode", "false"]);
+    assert!(!has(&same(&target), 'M', "mode"));
+    // Without a commit there is nothing to compare with.
+    git(root, &["update-ref", "-d", "HEAD"]);
+    let none = changes(&target).map(|_| ());
+    assert!(none.is_err());
+    assert_eq!(guarded(MINUTE, || changes(&target).map(|_| ())), none);
+}
+
+#[test]
+fn another_device_sees_changes_beside_a_sparse_checkout_and_in_a_split_index() {
+    let (_dir, target) = fixture();
+    let root = &target.root;
+    for folder in ["project", "far"] {
+        fs::create_dir_all(root.join(folder)).expect("folder");
+        fs::write(root.join(folder).join("file"), "one\n").expect("file");
+    }
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "folders"]);
+    let sparse = ["sparse-checkout", "set", "--cone", "--sparse-index"];
+    git(root, &[&sparse[..], &["project"]].concat());
+    assert!(!root.join("far").exists());
+    assert_eq!(same(&target).len(), 2, "both are committed");
+    fs::create_dir(root.join("far")).expect("folder");
+    fs::write(root.join("far/file"), "two\n").expect("file");
+    assert!(has(&same(&target), 'M', "far/file"));
+
+    git(root, &["sparse-checkout", "disable"]);
+    git(root, &["update-index", "--split-index"]);
+    fs::write(root.join("project/file"), "two\n").expect("file");
+    assert!(has(&same(&target), 'M', "project/file"));
+}
+
+#[test]
+fn another_device_sees_a_submodule_that_moved_and_a_repository_with_long_ids() {
+    let (dir, target) = fixture();
+    let nested = target.project.join("..");
+    let root = &target.root;
+    let nested = nested.to_str().expect("path");
+    let file = "protocol.file.allow=always";
+    git(root, &["-c", file, "submodule", "add", nested, "sub"]);
+    git(root, &["commit", "-m", "submodule"]);
+    let author = [
+        "-c",
+        "user.name=Globe",
+        "-c",
+        "user.email=a@example.invalid",
+    ];
+    let empty = ["commit", "--no-gpg-sign", "--allow-empty", "-m", "moved"];
+    git(&root.join("sub"), &[&author[..], &empty].concat());
+    let list = same(&target);
+    assert!(has(&list, 'M', "sub"), "{list:?}");
+
+    let source = dir.path().join("long");
+    fs::create_dir(&source).expect("folder");
+    git(&source, &["init", "--object-format=sha256", "-b", "main"]);
+    fs::write(source.join("file"), "one\n").expect("file");
+    git(&source, &["add", "."]);
+    git(
+        &source,
+        &[&author[..], &["commit", "--no-gpg-sign", "-m", "one"]].concat(),
+    );
+    let root = dir.path().join("long-thread");
+    let tree = create(&source, &root, "globe/long", None).expect("worktree");
+    fs::write(root.join("file"), "two\n").expect("edit");
+    let target = Target {
+        project: source,
+        root,
+        tree,
+    };
+    let list = same(&target);
+    let text = list[0].2.as_ref().expect("diff");
+    assert!(text.contains("-one\n+two\n"), "{text}");
+}
+
+/// Git LFS is such a filter. The test runs itself again with another home.
+#[test]
+fn a_filter_of_the_user_still_runs_for_another_device() {
+    let name = "a_filter_of_the_user_still_runs_for_another_device";
+    let Some(home) = std::env::var_os("GLOBE_TEST_HOME") else {
+        let home = tempdir().expect("folder");
+        let filter = "[filter \"lfs\"]\n\tclean = \"tr a-z A-Z\"\n\trequired = true\n";
+        fs::write(home.path().join(".gitconfig"), filter).expect("settings");
+        let test = std::env::current_exe().expect("this program");
+        let status = std::process::Command::new(test)
+            .args(["--exact", &format!("git::changes::tests::{name}")])
+            .env("HOME", home.path())
+            .env("GLOBE_TEST_HOME", home.path())
+            .env_remove("XDG_CONFIG_HOME")
+            .status();
+        assert!(status.expect("it ran").success());
+        return;
+    };
+    assert_eq!(std::env::var_os("HOME"), Some(home));
+    let (_dir, target) = fixture();
+    let root = &target.root;
+    fs::write(root.join(".gitattributes"), "large filter=lfs\n").expect("file");
+    fs::write(root.join("large"), "one\n").expect("file");
+    fs::write(root.join("same"), "one\n").expect("file");
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "large"]);
+    fs::write(root.join("large"), "two\n").expect("edit");
+    let list = same(&target);
+    let (_, _, text) = list
+        .iter()
+        .find(|(change, ..)| change.area == Area::Working)
+        .expect("listed");
+    let text = text.as_ref().expect("diff");
+    assert!(text.contains("-ONE\n+TWO\n"), "{text}");
+}
+
+#[test]
+fn a_repository_can_not_fill_the_memory() {
+    let (dir, target) = fixture();
+    let root = &target.root;
+    fs::write(root.join("shared"), "two\n").expect("edit");
+    let started = Instant::now();
+    for key in [
+        "core.attributesFile",
+        "core.excludesFile",
+        "diff.orderFile",
+        "core.hooksPath",
+        "commit.template",
+    ] {
+        git(root, &["config", key, "/dev/zero"]);
+    }
+    let common = target.project.join("../.git");
+    let exclude = common.join("info/exclude");
+    fs::remove_file(&exclude).expect("rules");
+    symlink("/dev/zero", &exclude).expect("link");
+    let list = guarded(MINUTE, || seen(&target)).expect("nothing of it is read");
+    assert!(has(&list, 'M', "shared") && list.len() == 1, "{list:?}");
+    assert!(started.elapsed() < Duration::from_secs(20));
+
+    // Git reads the name of a branch before any setting.
+    let branch = common.join("refs/heads/globe/task");
+    fs::remove_file(&branch).expect("branch");
+    symlink("/dev/zero", &branch).expect("link");
+    let full = guarded(MINUTE, || changes(&target).map(|_| ()));
+    assert!(full.is_err_and(|why| why.contains("too much memory")));
+    fs::remove_file(&branch).expect("branch");
+
+    // Globe reads this one itself.
+    fs::write(&branch, format!("{}\n", target.tree.start)).expect("branch");
+    let link = common.join("worktrees/thread/gitdir");
+    fs::remove_file(&link).expect("registration");
+    symlink("/dev/zero", &link).expect("link");
+    assert!(changes(&target).is_err());
+    drop(dir);
+}
+
+/// Otherwise something could change between the check and the use of it.
+#[test]
+fn a_guarded_job_reads_the_settings_once() {
+    let (_dir, target) = fixture();
+    let shared = target.root.join("shared");
+    fs::set_permissions(shared, fs::Permissions::from_mode(PROGRAM)).expect("mode");
+    let list = guarded(MINUTE, || {
+        changes(&target)?;
+        git(&target.root, &["config", "core.fileMode", "false"]);
+        seen(&target)
+    });
+    assert!(has(&list.expect("changes"), 'M', "shared"));
+    let next = guarded(MINUTE, || seen(&target)).expect("changes");
+    assert!(next.is_empty(), "{next:?}");
+
+    // Git ends with an error wherever it reads this.
+    let settings = target.project.join("../.git/config");
+    fs::write(target.root.join("shared"), "two\n").expect("edit");
+    let broken = guarded(MINUTE, || {
+        let files = changes(&target)?.files;
+        fs::write(&settings, "[broken").expect("settings");
+        let head = ["rev-parse", "HEAD"].map(OsStr::new);
+        assert!(text(&target.root, &head).is_err());
+        super::local_files(&target.root)?;
+        super::committed_files(&target)?;
+        count(&target, &files)
+    });
+    broken.expect("neither status nor diff reads it");
+}
+
+#[test]
+fn a_guarded_job_leaves_nothing_behind() {
+    let (_dir, target) = fixture();
+    let index = target.project.join("../.git/worktrees/thread/index");
+    let written = || fs::metadata(&index).and_then(|meta| meta.modified()).ok();
+    fs::write(target.root.join("shared"), "two\n").expect("edit");
+    let before = written();
+    let folder = guarded(MINUTE, || {
+        seen(&target)?;
+        let folder = own_folder().expect("one was made");
+        let mode = fs::metadata(&folder).expect("folder").permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        Ok(folder)
+    });
+    assert!(!folder.expect("folder").exists());
+    assert_eq!(written(), before);
 }
 
 #[test]

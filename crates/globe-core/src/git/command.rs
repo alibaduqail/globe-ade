@@ -1,5 +1,5 @@
 use super::guard;
-use crate::process::{Leftovers, Limit, capture};
+use crate::process::{Leftovers, Limit, capture_watched};
 use std::{
     ffi::OsStr,
     path::Path,
@@ -73,7 +73,7 @@ fn bounded_to(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    capture(cmd, timeout, limit, Leftovers::Keep, || false)
+    capture_watched(cmd, timeout, limit, Leftovers::Keep, guard::greedy())
         .map_err(|e| format!("{name} failed. {e}"))
 }
 

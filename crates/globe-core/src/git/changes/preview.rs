@@ -1,11 +1,9 @@
 //! Changes as another device sees them: how many lines each file has, and one
 //! diff that is cut when it is long.
-use super::{Area, Change, Target, area, git, patch, split};
+use super::{super::guard::open, Area, Change, Target, area, git, patch, split};
 use crate::process::Limit;
-use rustix::fs::{Mode, OFlags};
-use std::{
-    collections::HashMap, ffi::OsStr, fs::File, io::Read, os::unix::ffi::OsStrExt, path::Path,
-};
+use rustix::fs::OFlags;
+use std::{collections::HashMap, ffi::OsStr, io::Read, os::unix::ffi::OsStrExt, path::Path};
 
 /// New files are counted here and not by Git. A larger one gets no count.
 const FILE_BYTES: u64 = 1024 * 1024;
@@ -77,8 +75,8 @@ fn numstat(target: &Target, which: Area) -> Result<HashMap<Vec<u8>, Lines>, Stri
 }
 
 fn new_file(path: &Path, room: &mut u64) -> Option<Lines> {
-    let file = open(path)?;
-    let length = file.metadata().ok().filter(|meta| meta.is_file())?.len();
+    let file = open(path, OFlags::NOFOLLOW)?;
+    let length = file.metadata().ok()?.len();
     if length > FILE_BYTES.min(*room) {
         return None;
     }
@@ -94,14 +92,6 @@ fn new_file(path: &Path, room: &mut u64) -> Option<Lines> {
         added: ends + usize::from(unended),
         removed: 0,
     })
-}
-
-/// Follows no link and waits for no pipe, whatever is there by now.
-fn open(path: &Path) -> Option<File> {
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    rustix::fs::open(path, flags, Mode::empty())
-        .ok()
-        .map(File::from)
 }
 
 /// The diff of one file, up to this many bytes and to the end of a line. What

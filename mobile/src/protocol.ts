@@ -172,11 +172,12 @@ const status = object({
   error: optional(string),
   queue: object({
     paused: boolean,
-    prompts: list(object({ id: optional(string), text: string })),
+    prompts: list(object({ id: optional(string), entry: optional(string), text: string })),
   }),
   requests: list(request),
   settings,
   unread: boolean,
+  lost_session: optional(string),
 });
 
 const modelGroup = object({
@@ -282,8 +283,37 @@ export type Op =
   | { op: 'answer'; thread: string; request: string; answer: Answer }
   | { op: 'stop'; thread: string; turn: string }
   | { op: 'mark_read'; thread: string }
+  | { op: 'resume_queue'; thread: string; entry: string }
+  | { op: 'remove_queued'; thread: string; entry: string }
+  | { op: 'rename'; thread: string; title: string }
+  | { op: 'set_pinned'; thread: string; pinned: boolean }
+  | { op: 'set_settled'; thread: string; settled: boolean }
+  | { op: 'set_archived'; thread: string; archived: boolean }
+  | { op: 'start_fresh'; thread: string; turn: string }
   | { op: 'outcome'; of: string }
   | { op: 'ping' };
+
+type WithoutThread<O> = O extends { thread: string } ? Omit<O, 'thread'> : never;
+
+/** What a computer that offers `organize` does with a thread. */
+export type Organize = WithoutThread<
+  Extract<
+    Op,
+    {
+      op:
+        | 'resume_queue'
+        | 'remove_queued'
+        | 'rename'
+        | 'set_pinned'
+        | 'set_settled'
+        | 'set_archived'
+        | 'start_fresh';
+    }
+  >
+>;
+
+/** The parts that a computer may have or not, as `hello` names them. */
+export type Feature = 'organize';
 
 /** The protocol versions this app speaks. */
 export const PROTOCOL = { min: 1, max: 1 };
@@ -293,6 +323,7 @@ export const LIMITS = {
   /** A prompt, or the text that goes with a denial. */
   textBytes: 200 * 1024,
   deviceNameChars: 64,
+  titleChars: 120,
 };
 
 export function byteLength(text: string): number {

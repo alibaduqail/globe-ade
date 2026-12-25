@@ -60,6 +60,7 @@ const computer = (name: string, extra: Partial<ComputerState> = {}): ComputerSta
   live: true,
   lastContact: null,
   sameAs: null,
+  features: [],
   ...extra,
 });
 const waiting = { connection: { phase: 'waiting', retryAt: 0 }, live: false } as const;

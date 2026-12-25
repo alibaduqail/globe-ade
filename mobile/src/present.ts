@@ -42,14 +42,23 @@ export function providerName(provider: string): string {
   return visible(provider);
 }
 
-export type Section = { title: 'Needs you' | 'Running' | 'Recent' | 'Settled'; data: Thread[] };
+export type Section = {
+  title: 'Needs you' | 'Running' | 'Recent' | 'Settled' | 'Archived';
+  data: Thread[];
+};
 
 /**
- * The main list in the plan's three groups, then the settled threads, which the
- * screen keeps folded. `space` narrows it to one space, and `find` to titles
- * and branches that contain it.
+ * The main list in the plan's three groups, then the settled and the archived
+ * threads, which the screen keeps folded. `space` narrows it to one space, and
+ * `find` to titles and branches that contain it. Archived threads are only
+ * there if `restores` says that they can be restored from here.
  */
-export function sections(threads: Thread[], space: string | null, find = ''): Section[] {
+export function sections(
+  threads: Thread[],
+  space: string | null,
+  find = '',
+  restores: (thread: Thread) => boolean = () => false,
+): Section[] {
   const wanted = find.trim().toLowerCase();
   const shown = threads.filter(
     (t) =>
@@ -57,16 +66,13 @@ export function sections(threads: Thread[], space: string | null, find = ''): Se
       `${t.title}\n${t.branch ?? ''}`.toLowerCase().includes(wanted),
   );
   const main = mainThreads(shown);
+  const latest = (a: Thread, b: Thread) => b.active_ms - a.active_ms;
   const groups: Section[] = [
     { title: 'Needs you', data: main.filter((t) => t.needs_attention) },
     { title: 'Running', data: main.filter((t) => !t.needs_attention && isRunning(t.state)) },
     { title: 'Recent', data: main.filter((t) => !t.needs_attention && !isRunning(t.state)) },
-    {
-      title: 'Settled',
-      data: shown
-        .filter((t) => t.settled && !t.archived)
-        .sort((a, b) => b.active_ms - a.active_ms),
-    },
+    { title: 'Settled', data: shown.filter((t) => t.settled && !t.archived).sort(latest) },
+    { title: 'Archived', data: shown.filter((t) => t.archived && restores(t)).sort(latest) },
   ];
   return groups.filter((group) => group.data.length > 0);
 }

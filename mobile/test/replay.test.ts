@@ -171,6 +171,32 @@ const scenarios: Record<string, (lines: Line[]) => Promise<void>> = {
     assert.deepEqual(turns(r).at(-1), ['2', 'interrupted']);
     assert.equal((results.at(-1) as Json).error.code, 'turn_ended');
   },
+  async organize(lines) {
+    const { r, results, extra } = await run(lines);
+    assert.deepEqual(extra, []);
+    assert.deepEqual(r.client.getState().computers[0]!.features, ['organize']);
+    const [thread] = r.client.getState().threads;
+    assert.deepEqual(
+      [thread!.title, thread!.pinned, thread!.settled, thread!.archived],
+      ['Find the theme', true, true, false],
+    );
+    const refused = results.filter((result) => (result as Json | undefined)?.kind === 'error');
+    assert.deepEqual(refused.map((result) => (result as Json).error.code), ['archived']);
+  },
+  async 'paused-queue'(lines) {
+    const { r, results, extra } = await run(lines);
+    assert.deepEqual(extra, []);
+    assert.deepEqual(turns(r).at(-1), ['3', 'running']);
+    assert.deepEqual(thread(r).status?.queue, { paused: false, prompts: [] });
+    assert.equal((results.at(-1) as Json).error.code, 'not_found');
+  },
+  async 'start-fresh'(lines) {
+    const before = await run(lines.slice(0, lines.findIndex((l) => l.message.op === 'start_fresh')));
+    assert.equal(thread(before.r).status?.lost_session, '2');
+    const { r, extra } = await run(lines);
+    assert.deepEqual(extra, []);
+    assert.equal(thread(r).status?.lost_session, undefined);
+  },
   async 'settings-changed'(lines) {
     const { r, extra } = await run(lines);
     assert.deepEqual(extra, []);

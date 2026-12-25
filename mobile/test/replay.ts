@@ -3,6 +3,7 @@
 // after a reconnect, or because the test does what a user would.
 
 import assert from 'node:assert/strict';
+import type { Organize } from '../src/protocol.ts';
 import { HOST, URL_, settle, type FakeSocket, type Json, type Line, type Rig } from './support.ts';
 
 export async function replay(rig: Rig, lines: Line[]) {
@@ -56,6 +57,16 @@ export async function replay(rig: Rig, lines: Line[]) {
         return client.stopTurn(thread, line.turn);
       case 'mark_read':
         return client.markRead(thread);
+      case 'resume_queue':
+      case 'remove_queued':
+      case 'rename':
+      case 'set_pinned':
+      case 'set_settled':
+      case 'set_archived':
+      case 'start_fresh': {
+        const { id: _, thread: on, ...what } = line;
+        return client.organize(on, what as Organize);
+      }
       case 'unpair':
         return client.unpair();
       case 'ping':

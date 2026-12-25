@@ -23,6 +23,8 @@ export type Routes = {
   Home: NavigatorScreenParams<HomeTabs> | undefined;
   Thread: { id: string } & Chosen;
   NewThread: ({ space?: string } & Chosen) | undefined;
+  /** A sheet for a thread's title. */
+  Rename: { id: string };
   /** `from` is the key of the route that gets `chosen`, `computer` has the models. */
   Model: { from: string; settings: Settings; computer: string };
 };

@@ -25,6 +25,7 @@ import {
   parseHostMessage,
   type Answer,
   type HostError,
+  type Organize,
   type Settings,
   type Space,
   type Thread,
@@ -68,6 +69,8 @@ export type ComputerState = {
   lastContact: number | null;
   /** The key of the paired computer that this one says it is. */
   sameAs: string | null;
+  /** The optional parts it has, by name. An older Globe has none. */
+  features: readonly string[];
 };
 
 export type ClientState = {
@@ -410,6 +413,7 @@ export function createClient(deps: ClientDeps) {
       live: computer.listLive,
       lastContact: computer.lastContact,
       sameAs: twin?.key ?? null,
+      features: computer.features,
     };
   }
 
@@ -664,6 +668,24 @@ export function createClient(deps: ClientDeps) {
     async markRead(thread: string): Promise<Reply> {
       const { member, id } = find(thread);
       return member?.computer.markRead(id) ?? notSent;
+    },
+    /** Only for a computer whose `features` have `organize`. */
+    async organize(thread: string, what: Organize): Promise<Reply> {
+      const { member, id } = find(thread);
+      return member?.computer.organize(id, what) ?? notSent;
+    },
+    /** Takes a prompt out of the queue. Its text comes with `returned`. */
+    async takeBack(thread: string, entry: string, text: string): Promise<Reply> {
+      const { computer, id } = mustFind(thread);
+      return computer.takeBack(id, entry, text);
+    },
+    /** Text that came back from the queue, for the composer. Call `received` after. */
+    returned(thread: string): { id: string; text: string }[] {
+      const { member, id } = find(thread);
+      return member?.computer.taken.filter((one) => one.back && one.thread === id) ?? [];
+    },
+    received(thread: string, item: string) {
+      find(thread).member?.computer.received(item);
     },
     /** The models of one computer, or without a `key` of the best connected one. */
     listModels: (key?: unknown): Promise<Reply> =>

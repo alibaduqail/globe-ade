@@ -19,6 +19,9 @@ type State = {
   turns: Turn[];
   settings: Settings;
   requests: Request[];
+  queue: { paused: boolean; prompts: { id?: string; entry: string; text: string }[] };
+  /** The turn whose session the agent can't resume. */
+  lost?: string;
 };
 
 const spaces: Space[] = [
@@ -102,6 +105,9 @@ let paired = false;
 /** The protocol versions the computer says it speaks. */
 let version = { min: 1, max: 1 };
 let lose = false;
+/** The optional parts the computer has. */
+const FEATURES = ['organize'];
+let features = FEATURES;
 
 function add(id: string, spaceId: string, title: string, turns: Turn[], extra: Partial<Thread> = {}) {
   const state: State = {
@@ -121,6 +127,7 @@ function add(id: string, spaceId: string, title: string, turns: Turn[], extra: P
     turns,
     settings: { model: { provider: 'claude', id: 'opus' }, effort: 'high', permissions: 'manual' },
     requests: [],
+    queue: { paused: false, prompts: [] },
   };
   threads.set(id, state);
   return state;
@@ -148,6 +155,23 @@ function reset() {
   add('t-fail', 'space-2', 'Update the planting calendar', [
     { id: '1', prompt: 'Move the calendar to the new format.', state: 'failed', errors: ['The disk on your computer is full.'], items: [tool('1-1', 'error: No space left on device')] },
   ], { state: 'failed' });
+  const queue = add('t-queue', 'space-1', 'Tidy the settings page', [
+    { ...said('1', 'Move the toggles into groups.', 'Moving them now.'), state: 'interrupted' },
+  ], { state: 'stopped' });
+  queue.queue = {
+    paused: true,
+    prompts: [
+      { entry: 'entry-1', text: 'Then update the docs.' },
+      { entry: 'entry-2', text: 'And tidy the changelog. Keep the newest entry at the top, one line each, and leave out what nobody outside the project would notice.' },
+      { entry: 'entry-3', text: 'Run the tests again.' },
+    ],
+  };
+  const lost = add('t-lost', 'space-1', 'Rename the color tables', [
+    said('1', 'Give the tables shorter names.', 'Done. They are `warm` and `cool` now.'),
+  ], { state: 'error' });
+  lost.lost = '1';
+  add('t-old', 'space-1', 'Sketch a paper plane', [said('1', 'Draw a plane.', 'Here it is.')], { archived: true });
+  add('t-older', 'space-2', 'Compare two tide tables', [said('1', 'Which one is right?', 'The second.')], { archived: true, settled: true, pinned: true });
 }
 
 // ----- sending -----
@@ -165,9 +189,10 @@ function watchers(thread: string | null, message: (watch: string) => object) {
   }
 }
 
-const status = ({ summary, settings, requests }: State) => ({
+const status = ({ summary, settings, requests, queue, lost }: State) => ({
   state: summary.state,
-  queue: { paused: false, prompts: [] },
+  ...(lost && { error: "Claude Code can't resume this session. Start fresh to go on.", lost_session: lost }),
+  queue,
   requests,
   settings,
   unread: summary.unread,
@@ -247,6 +272,12 @@ function handle(socket: WebSocket, message: Message) {
     }
   }
   if (!state) return fail('not_found', 'That thread is gone.');
+  if (organize[op] && features.includes('organize')) {
+    const refused = organize[op](state, message);
+    if (refused) return fail(...refused);
+    reply({ kind: 'done' });
+    return update(state);
+  }
   if (op === 'send_prompt') {
     if (lose) {
       lose = false;
@@ -267,6 +298,40 @@ function handle(socket: WebSocket, message: Message) {
   return fail('unknown_operation', 'This stand-in does not do that. Use the practice computer.');
 }
 
+/** Changes the thread, or says why not. */
+const organize: Record<string, (state: State, message: Message) => [string, string] | void> = {
+  resume_queue({ summary, turns, queue }, { entry }) {
+    if (!queue.paused) return;
+    if (queue.prompts[0]?.entry !== entry) return GONE;
+    const { text } = queue.prompts.shift()!;
+    queue.paused = false;
+    turns.push(said(String(turns.length + 1), text, 'Done.'));
+    summary.state = 'done';
+    snapshot(summary.id);
+  },
+  remove_queued({ queue }, { entry }) {
+    if (!queue.prompts.some((prompt) => prompt.entry === entry)) return GONE;
+    queue.prompts = queue.prompts.filter((prompt) => prompt.entry !== entry);
+    queue.paused &&= queue.prompts.length > 0;
+  },
+  rename: ({ summary }, { title }) => void (summary.title = title),
+  set_pinned: ({ summary }, { pinned }) => void (summary.pinned = pinned),
+  set_settled: ({ summary }, { settled }) => void (summary.settled = settled),
+  set_archived: ({ summary }, { archived }) => void (summary.archived = archived),
+  start_fresh(state) {
+    delete state.lost;
+    state.summary.state = 'done';
+  },
+};
+const GONE: [string, string] = ['not_found', "Globe can't find that any more."];
+
+/** Sends the whole thread again to whoever watches it. */
+function snapshot(thread: string) {
+  const { turns } = threads.get(thread)!;
+  const cursor = { run, seq: 1 };
+  watchers(thread, (watch) => ({ type: 'snapshot', watch, cursor, turns, earlier: false }));
+}
+
 // ----- the computer's side -----
 
 const drop = () => clients.forEach((_, socket) => socket.terminate());
@@ -275,6 +340,8 @@ const commands: Record<string, () => void> = {
   /** The computer is older, or newer, than the app. */
   old: () => ((version = { min: 0, max: 0 }), drop()),
   new: () => ((version = { min: 2, max: 2 }), drop()),
+  /** The computer has none of the optional parts, or all of them again. */
+  plain: () => ((features = features.length ? [] : FEATURES), drop()),
   /** The next prompt gets no answer, so the phone can't tell what happened. */
   lose: () => void (lose = true),
   /** Globe restarts and keeps the pairing. What it was told is forgotten. */
@@ -297,6 +364,7 @@ const commands: Record<string, () => void> = {
   empty: () => ((threads = new Map()), (spaces.length = 0), drop()),
   reset: () => {
     version = { min: 1, max: 1 };
+    features = FEATURES;
     lose = false;
     outcomes.clear();
     reset();
@@ -322,7 +390,7 @@ new WebSocketServer({ server, path: '/ws' }).on('connection', (socket) => {
     protocol: version,
     host: { id: 'host-practice', name: 'Practice computer' },
     globe: '0.1.0',
-    features: [],
+    features,
   });
 });
 

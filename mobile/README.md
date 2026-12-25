@@ -36,6 +36,7 @@ The practice computer's folder is new each time, so after you restart it the app
 | Name | What the app sees |
 | --- | --- |
 | `old`, `new` | The computer speaks an older or newer protocol |
+| `plain` | The computer is an older one that has none of the [optional parts](../docs/remote-protocol.md#connect). Again, and it has them |
 | `lose` | The next prompt gets no answer, so its outcome is unknown |
 | `restart` | Globe restarts and keeps the pairing |
 | `swap` | The open request is replaced by another |
@@ -43,7 +44,7 @@ The practice computer's folder is new each time, so after you restart it the app
 | `empty` | No projects and no threads |
 | `reset` | Back to the start |
 
-It also has a thread with tables, a quote, links, raw HTML and shortened tool output, and a failed turn with an error.
+It also has a thread with tables, a quote, links, raw HTML and shortened tool output, and a failed turn with an error. "Tidy the settings page" has a paused queue with three prompts, "Rename the color tables" has a lost session, and each project has an archived thread.
 
 ### Globe Connect
 

@@ -47,7 +47,7 @@ export type Push = Exclude<HostMessage, { type: 'hello' | 'reply' | 'error' }>;
 export type ConnectionEvents = {
   state(state: ConnectionState): void;
   /** What the computer says of itself, before the connection is used. */
-  hello(host: Hello['host']): void;
+  hello(hello: Hello): void;
   /** Sign-in worked, so watches can be opened again. */
   connected(): void;
   paired(device: string, key: string): void;
@@ -138,7 +138,7 @@ export function createConnection(deps: ConnectionDeps, events: ConnectionEvents)
       return;
     }
     const mine = socket;
-    events.hello(hello.host);
+    events.hello(hello);
     // The listener may have ended the connection.
     if (!mine || mine !== socket) return;
     if ('channel' in to) return onSignedIn();

@@ -6,14 +6,16 @@
 mod common;
 
 use async_channel::Receiver;
-use common::{HALF, replay, talker};
+use common::{HALF, offering, replay, talker};
 use globe_core::{
     runtime::{Permissions, Update},
     session::Event,
 };
 use globe_engine::{
     archive::Worker,
-    engine::{Accepted, Engine, Feed, Left, LinkError, Settings, Space, Status, ThreadHandle},
+    engine::{
+        Accepted, Engine, Feed, Left, LinkError, Notice, Settings, Space, Status, ThreadHandle,
+    },
     history::{History, Record},
     models::Model,
     thread::{Action, Done, Reply, State, Thread},
@@ -112,7 +114,7 @@ struct Window {
 
 impl Window {
     fn new(host: &Host) -> Self {
-        let engine = Engine::linked(Some(Worker::start(host.dir.path().join("support"))));
+        let engine = Engine::linked(Some(Worker::read_only(host.dir.path().join("support"))));
         engine.set_spaces(vec![Host::space(host.dir.path())]);
         let feed = engine.feed();
         let (socket, serving) = host.serve();
@@ -181,6 +183,7 @@ fn view(thread: &Thread) -> String {
         "{:#?}",
         (
             serde_json::to_value(thread.record()).unwrap(),
+            serde_json::to_value(&thread.record().session).unwrap(),
             thread.record().session.requests(),
             (
                 thread.queue().prompts().collect::<Vec<_>>(),
@@ -245,11 +248,11 @@ fn a_window_that_stops_reading_is_dropped_and_holds_nothing_up() {
     let hello = serde_json::json!({"Hello": {"build": BUILD}});
     let hold = serde_json::json!({"Hold": {
         "id": owner.id(), "project": host.project(), "default_model": Model::default(),
-        "have": null, "record": null, "draft": null,
+        "has": {"All": null}, "wants": false, "record": null, "draft": null,
     }});
     writeln!(socket, "{hello}\n{hold}").unwrap();
 
-    let phone = owner.watch(None);
+    let phone = owner.watch(None).unwrap();
     let told = |wanted: &str| {
         let wanted = Some(wanted.to_owned());
         loop {
@@ -370,8 +373,14 @@ fn an_engine_that_comes_back_with_less_replaces_the_copy() {
     turn("First", &owner);
     let (unsent, _) = window.thread(&host);
     owner.drain_saves();
-    let file = host.saved_file(copy.id());
-    let earlier = fs::read(&file).unwrap();
+    let folder = host.saved_folder(copy.id());
+    let files = || {
+        let files = fs::read_dir(&folder).unwrap();
+        files.map(|file| file.unwrap().path())
+    };
+    let earlier: Vec<_> = files()
+        .map(|path| (fs::read(&path).unwrap(), path))
+        .collect();
     turn("Second", &owner);
 
     // The engine goes, and the window keeps what it had and refuses changes.
@@ -393,14 +402,17 @@ fn an_engine_that_comes_back_with_less_replaces_the_copy() {
     );
 
     // The next engine never saw the second turn, as after a crash.
-    fs::write(&file, earlier).unwrap();
+    files().for_each(|path| fs::remove_file(path).unwrap());
+    for (bytes, path) in earlier {
+        fs::write(path, bytes).unwrap();
+    }
     host.restart();
     window.relink(&host);
     let owner = host.engine.thread(copy.id()).unwrap_or_else(|| {
         panic!("the restarted engine has the thread");
     });
+    until(&copy, |t| t.record().session.turns().len() == 1);
     same(&copy, &owner);
-    assert_eq!(copy.read(|t| t.record().session.turns().len()), 1);
     // The new engine has what was typed, for a thread it had never saved.
     unsent.drain_saves();
     let owner = host.engine.thread(unsent.id()).unwrap();
@@ -409,18 +421,219 @@ fn an_engine_that_comes_back_with_less_replaces_the_copy() {
 }
 
 impl Host {
-    fn saved_file(&self, id: &str) -> PathBuf {
-        fn find(folder: &Path, name: &str) -> Option<PathBuf> {
-            fs::read_dir(folder).ok()?.flatten().find_map(|entry| {
-                let path = entry.path();
-                match path.is_dir() {
-                    true => find(&path, name),
-                    false => path.ends_with(name).then_some(path),
-                }
-            })
-        }
-        find(self.dir.path(), &format!("{id}.json")).unwrap()
+    fn saved_folder(&self, id: &str) -> PathBuf {
+        let projects = fs::read_dir(self.dir.path().join("support/threads/v2")).unwrap();
+        let mut folders = projects.map(|project| project.unwrap().path().join(id));
+        folders.find(|folder| folder.exists()).unwrap()
     }
+
+    /// Quits with one finished turn in a thread, and starts again. Its transcript
+    /// is only on disk then.
+    fn with_a_saved_thread(&mut self) -> String {
+        self.release("go0");
+        let record = Record::new(self.project());
+        let owner = self.engine.adopt(record, Model::default());
+        owner.desk(Action::Submit("First".into())).unwrap();
+        until(&owner, done);
+        self.engine.shutdown();
+        fs::remove_file(self.project().join("go0")).unwrap();
+        self.restart();
+        owner.id().to_owned()
+    }
+}
+
+impl Window {
+    /// Lists the saved threads, as a window does when it starts.
+    fn list(&self, host: &Host) {
+        self.engine.load(&host.project(), Model::default()).unwrap();
+    }
+
+    fn pair(&self, host: &Host, id: &str) -> (ThreadHandle, ThreadHandle) {
+        let copy = self.engine.thread(id).unwrap();
+        copy.drain_saves();
+        (copy, host.engine.thread(id).unwrap())
+    }
+}
+
+fn opened(thread: &Thread) -> bool {
+    thread.record().opened()
+}
+
+#[test]
+fn a_transcript_comes_when_the_window_wants_it_or_the_thread_goes_on() {
+    let mut host = Host::new(None);
+    let id = host.with_a_saved_thread();
+    let window = Window::new(&host);
+    window.list(&host);
+    let (copy, owner) = window.pair(&host, &id);
+    assert!(!copy.read(opened) && !owner.read(opened));
+    assert_eq!(copy.state(), State::Done);
+    // The rest of the thread is not held up by it.
+    copy.desk(Action::Rename("Renamed".into())).unwrap();
+    same(&copy, &owner);
+    assert!(!owner.read(opened));
+
+    // Another client reads it, which is nothing to this window yet.
+    assert!(owner.opened().recv_blocking().is_err());
+    copy.drain_saves();
+    assert!(!copy.read(opened));
+    copy.take_news();
+    copy.desk(Action::OpenTranscript).unwrap();
+    until_news(&copy, |notice| matches!(notice, Notice::Opened));
+    assert_eq!(copy.read(|t| t.record().session.turns().len()), 1);
+    same(&copy, &owner);
+
+    // Another client goes on with a thread that this window only lists.
+    host.engine.shutdown();
+    host.restart();
+    let window = Window::new(&host);
+    window.list(&host);
+    let (copy, owner) = window.pair(&host, &id);
+    let settings = Settings {
+        model: Model::default(),
+        effort: None,
+        permissions: Permissions::Manual,
+    };
+    let sent = host
+        .engine
+        .send_prompt("p", &id, "Second", settings.clone(), &settings);
+    sent.recv_blocking().unwrap().unwrap();
+    until(&copy, |t| text(t).contains("Second"));
+    assert_eq!(copy.read(|t| t.record().session.turns().len()), 2);
+    assert!(copy.busy());
+    host.release("go");
+    until(&copy, done);
+    same(&copy, &owner);
+}
+
+/// Follows a copy until it hears this.
+fn until_news(copy: &ThreadHandle, wanted: impl Fn(&Notice) -> bool) {
+    let wake = copy.wake();
+    while !copy.take_news().notices.iter().any(&wanted) {
+        wake.recv_blocking().unwrap();
+    }
+}
+
+#[test]
+fn a_prompt_waits_for_the_transcript_and_goes_on_from_it() {
+    let mut host = Host::new(None);
+    let mut record = Record::new(host.project());
+    // Long enough to see it wait.
+    let long = "reply ".repeat(2_000_000);
+    record.session.import_exchange("Go".into(), long);
+    let id = record.id.clone();
+    host.history().save(&record).unwrap();
+    host.restart();
+    let window = Window::new(&host);
+    window.list(&host);
+    let (copy, owner) = window.pair(&host, &id);
+    host.release("go");
+    copy.desk(Action::Submit("And now?".into())).unwrap();
+    assert_eq!(copy.preparing(), Some("Opening…"));
+    until(&copy, |t| {
+        done(t) && opened(t) && t.record().session.turns().len() == 2
+    });
+    same(&copy, &owner);
+}
+
+#[test]
+fn a_transcript_that_cannot_be_read_says_so_in_the_window_and_stays() {
+    let mut host = Host::new(None);
+    let id = host.with_a_saved_thread();
+    let snapshot = host.saved_folder(&id).join("snapshot.json");
+    let good = fs::read(&snapshot).unwrap();
+    fs::write(&snapshot, "{").unwrap();
+    let window = Window::new(&host);
+    window.list(&host);
+    let (copy, owner) = window.pair(&host, &id);
+    copy.desk(Action::OpenTranscript).unwrap();
+    until_news(&copy, |notice| matches!(notice, Notice::Opened));
+    assert!(!copy.read(opened));
+    assert!(copy.error().unwrap().contains("read this conversation"));
+    copy.desk(Action::Rename("Broken".into())).unwrap();
+    same(&copy, &owner);
+    assert_eq!(fs::read(&snapshot).unwrap(), b"{");
+
+    // Showing it again tries again.
+    fs::write(&snapshot, good).unwrap();
+    copy.desk(Action::OpenTranscript).unwrap();
+    until(&copy, opened);
+    same(&copy, &owner);
+}
+
+#[test]
+fn a_transcript_wanted_with_no_engine_comes_with_the_next_link() {
+    let mut host = Host::new(None);
+    let id = host.with_a_saved_thread();
+    let mut window = Window::new(&host);
+    window.list(&host);
+    let (copy, owner) = window.pair(&host, &id);
+    window.cut();
+    copy.desk(Action::OpenTranscript).unwrap();
+    assert!(!copy.read(opened) && copy.error().is_none());
+    window.relink(&host);
+    until(&copy, opened);
+    same(&copy, &owner);
+}
+
+#[test]
+fn a_grant_for_the_session_is_given_and_ended_over_a_link() {
+    let host = Host::new(Some(&offering()));
+    host.release("release");
+    let window = Window::new(&host);
+    let (copy, owner) = window.thread(&host);
+    let ask = |text: &str| {
+        copy.desk(Action::Submit(text.into())).unwrap();
+        until(&copy, |t| t.request_id().is_some());
+        copy.request_id().unwrap()
+    };
+    let grants = |thread: &ThreadHandle| thread.read(|t| t.allowed().to_vec());
+    let request = ask("Commit");
+    copy.desk(Action::AllowForSessionAtTheComputer { request })
+        .unwrap();
+    until(&copy, done);
+    same(&copy, &owner);
+    assert_eq!(grants(&copy).len(), 1);
+    assert_eq!(grants(&copy), grants(&owner));
+    copy.desk(Action::AskAgain).unwrap();
+    assert!(grants(&copy).is_empty() && grants(&owner).is_empty());
+
+    // The mode of a started thread changes from the window too, and what runs
+    // keeps its own.
+    let request = ask("Again");
+    let auto = Action::ChangePermissionsAtTheComputer(Permissions::Auto);
+    copy.desk(auto).unwrap();
+    assert_eq!(
+        copy.read(Thread::still_running_on),
+        Some(Permissions::Manual)
+    );
+    let reply = Reply::Allow {
+        choices: Vec::new(),
+    };
+    copy.desk(Action::Answer { request, reply }).unwrap();
+    until(&copy, done);
+    same(&copy, &owner);
+    assert_eq!(copy.read(Thread::still_running_on), None);
+}
+
+/// Edit takes a queued prompt back into the composer. A window that dies before
+/// it says what the composer holds must not take the prompt with it.
+#[test]
+fn a_prompt_taken_back_by_a_window_that_dies_is_in_the_draft() {
+    let host = Host::new(None);
+    let mut window = Window::new(&host);
+    let (copy, owner) = window.thread(&host);
+    copy.desk(Action::Submit("First".into())).unwrap();
+    until(&copy, |t| text(t).contains(HALF));
+    copy.desk(Action::Enqueue("Second".into())).unwrap();
+    copy.desk(Action::KeepDraft("Unsent.".into())).unwrap();
+    let taken = copy.desk(Action::TakeQueued { first: 0 });
+    assert_eq!(taken, Ok(Done::Text("Second".into())));
+    window.cut();
+    owner.drain_saves();
+    let saved = host.saved();
+    let kept = saved.iter().find(|record| record.id == copy.id()).unwrap();
+    assert_eq!(kept.draft, "Unsent. Second");
 }
 
 #[test]
@@ -636,7 +849,12 @@ fn every_action_does_the_same_to_a_copy() {
         step(Action::SetDefault(model.clone()), now);
         step(Action::SetModel(model), now);
         step(Action::SetEffort("high".into()), now);
-        step(Action::SetPermissions(Permissions::Manual), now);
+        step(
+            Action::ChangePermissionsAtTheComputer(Permissions::Auto),
+            now,
+        );
+        step(Action::AskAgain, now);
+        step(Action::OpenTranscript, now);
         step(Action::KeepDraft("A draft".into()), now);
         step(Action::Rename("A name".into()), now);
         step(Action::TogglePin, now);

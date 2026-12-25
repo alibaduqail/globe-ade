@@ -1,7 +1,7 @@
 //! The window's side of `globe host`: it starts one when none answers, links to
 //! it, comes back when it dies, and asks what to do at Quit.
 
-use super::{Quit, Shell, StopAndQuit};
+use super::{Quit, Shell, StopAndQuit, startup::Crash};
 use crate::press::{Fixed, button};
 use async_channel::Sender;
 use globe_engine::engine::{Engine, Greeted, Left, LinkError, Space, greet};
@@ -225,12 +225,16 @@ impl Shell {
     }
 
     fn linked(&mut self, greeted: Greeted, window: &mut Window, cx: &mut Context<Self>) -> Says {
-        let working = greeted.working();
+        let (working, crashed) = (greeted.working(), greeted.crashed());
         let first = self.host.links == 0;
         self.host.links += 1;
         if self.engine.link(greeted).is_err() {
             self.lost(window, cx);
             return self.host.says;
+        }
+        if crashed {
+            let window = self.crashed.as_ref().is_some_and(|crash| crash.window);
+            self.crashed = Some(Crash::new(window, true, self.preferences.as_deref()));
         }
         self.phone.read(cx).report_again();
         // Those read before there was a link couldn't be settled yet.
@@ -496,12 +500,13 @@ mod tests {
         ) -> (Entity<Shell>, &'a mut VisualTestContext) {
             cx.executor().allow_parking();
             cx.update(crate::initialize);
-            let mut startup = Startup::begin(Some(self.dir.path().join("spaces.json")));
-            startup.host = Some(At {
+            let host = At {
                 data: self.dir.path().to_owned(),
                 build: build.into(),
                 program: None,
-            });
+            };
+            let preferences = self.dir.path().join("spaces.json");
+            let startup = Startup::linked(Some(preferences), host, None);
             let mut shell = None;
             let (_, view) = cx.add_window_view(|window, cx| {
                 let made = cx.new(|cx| Shell::new(startup, window, cx));

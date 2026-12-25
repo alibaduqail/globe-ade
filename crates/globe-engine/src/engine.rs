@@ -24,19 +24,23 @@ use crate::{
     archive::{Archive, Created, Worker},
     history::Record,
     models::{Catalog, Model},
+    store::Unopened,
     thread::{Acted, Action, Done, Effect, Queue, State, Summary, Thread},
 };
 use async_channel::{Receiver, Sender};
+use async_io::{Timer, block_on};
+use futures_lite::future::FutureExt;
 use globe_core::{
     git::{Checked, Workspace},
     runtime::Update,
-    session::{self, BlockId, RequestId},
+    session::{self, BlockId, Event, RequestId},
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, atomic::AtomicBool},
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -100,6 +104,8 @@ pub enum Notice {
     Sent(String),
     /// The agent has the desktop's decline.
     Declined(String),
+    /// The transcript is here now, or the thread has an error that says why not.
+    Opened,
     /// The thread changed folder.
     Moved,
     /// The folder the desktop asked to open is checked.
@@ -206,6 +212,9 @@ struct Shared {
     gate: Mutex<Option<Receiver<()>>>,
     /// What carries out a window's asks of this process.
     asks: Mutex<Option<Arc<Asks>>>,
+    /// The last run of this engine ended without quitting, and no window has
+    /// heard of it yet.
+    crashed: AtomicBool,
     /// The window this engine serves.
     served: Mutex<Option<Arc<serve::Port>>>,
     /// Present in a window's engine, whose threads are copies.
@@ -235,6 +244,10 @@ struct Inner {
     link: Option<Box<serve::Told>>,
     /// Kept by a copy.
     mirror: window::Mirror,
+    /// Who waits for the transcript.
+    openers: Vec<Sender<()>>,
+    #[cfg(feature = "test-support")]
+    trip: bool,
 }
 
 struct Slot {
@@ -296,6 +309,7 @@ impl Engine {
             #[cfg(feature = "test-support")]
             program: Mutex::default(),
             archive,
+            crashed: AtomicBool::new(worker.as_ref().is_some_and(|worker| worker.crashed)),
             worker: Mutex::new(worker),
             catalog: RwLock::new(Catalog::loading()),
             lists: Mutex::default(),
@@ -379,8 +393,8 @@ impl Engine {
         let Some(archive) = &self.0.archive else {
             return Ok(());
         };
-        // The window reads them too, and says which files it couldn't.
-        let listing = archive.load(project.to_owned()).recv_blocking();
+        // The window lists them too, and says which files it couldn't read.
+        let listing = archive.load(project.to_owned(), None).recv_blocking();
         let listing = listing.map_err(|_| "Globe storage stopped.".to_owned())??;
         for record in listing.records {
             self.adopt(record, default_model.clone());
@@ -431,6 +445,9 @@ impl Engine {
                 watched: None,
                 link: None,
                 mirror: window::Mirror::default(),
+                openers: Vec::new(),
+                #[cfg(feature = "test-support")]
+                trip: false,
             }),
         });
         lists.threads.insert(id, slot.clone());
@@ -527,19 +544,6 @@ impl Engine {
         }
     }
 
-    /// Saves what has waited `age` since its last save. An agent that says
-    /// something and goes quiet brings no update to save it with.
-    pub fn flush(&self, age: Duration) {
-        for slot in self.slots() {
-            let handle = self.handle(slot);
-            let mut inner = handle.lock();
-            if inner.thread.unsaved_for(age) {
-                inner.thread.save_if_dirty();
-                handle.carry_out(&mut inner, By::Engine);
-            }
-        }
-    }
-
     /// Stops every agent, keeps all they said and waits for the last save. A
     /// window's engine only ends its link: the agents go on.
     pub fn shutdown(&self) {
@@ -571,7 +575,7 @@ impl Engine {
         if self.peer().is_some() {
             self.sync();
             if let Some(archive) = self.archive() {
-                let _ = archive.load("/none".into()).recv_blocking();
+                let _ = archive.load("/none".into(), None).recv_blocking();
             }
             return;
         }
@@ -634,6 +638,7 @@ reads! {
     record: Record = |t| t.record().clone();
     repository: bool = |t| t.repository();
     request_id: Option<RequestId> = |t| t.request_id();
+    opened_here: bool = |t| t.record().opened();
     settled: bool = |t| t.settled();
     state: State = |t| t.state();
     stopping: bool = |t| t.stopping();
@@ -694,7 +699,7 @@ impl ThreadHandle {
         }
         self.act(By::Desk, |inner| {
             if let Some(told) = &mut inner.link {
-                told.whole = true;
+                told.edited = true;
             }
             change(&mut inner.thread)
         })
@@ -749,11 +754,20 @@ impl ThreadHandle {
                 }
                 Effect::Sent(text) => Notice::Sent(text),
                 Effect::Declined(message) => Notice::Declined(message),
+                Effect::Opened => {
+                    inner.openers.clear();
+                    Notice::Opened
+                }
+                Effect::Open(archive, transcript) => {
+                    let handle = self.clone();
+                    thread::spawn(move || handle.open(&archive, transcript));
+                    continue;
+                }
                 Effect::Moved => Notice::Moved,
                 Effect::Ready(cwd) => Notice::Ready(cwd),
                 Effect::Agent(agent, updates) => {
                     let handle = self.clone();
-                    inner.pump = Some(thread::spawn(move || handle.pump(agent, updates)));
+                    inner.pump = Some(thread::spawn(move || handle.follow(agent, updates)));
                     continue;
                 }
                 Effect::Check(workspace) => {
@@ -827,6 +841,30 @@ impl ThreadHandle {
         }
     }
 
+    fn open(&self, archive: &Archive, transcript: Unopened) {
+        let opened = catch_unwind(AssertUnwindSafe(|| archive.open(transcript)));
+        let opened = opened.unwrap_or_else(|_| Err("Couldn’t read this conversation.".into()));
+        let mut inner = self.lock();
+        // Nobody is left to tell.
+        if !inner.closed {
+            inner.thread.opened(&self.engine.catalog(), opened);
+            self.carry_out(&mut inner, By::Engine);
+        }
+    }
+
+    /// Reads the transcript if need be. The channel closes once that is done,
+    /// or at once when the transcript is here.
+    pub fn opened(&self) -> Receiver<()> {
+        let (waiting, opened) = async_channel::bounded(1);
+        self.act(By::Client, |inner| {
+            if !inner.thread.record().opened() && !inner.closed {
+                inner.thread.open_transcript();
+                inner.openers.push(waiting);
+            }
+        });
+        opened
+    }
+
     fn check(&self, workspace: Workspace) {
         self.engine.wait_while_held();
         let result = workspace.check();
@@ -835,9 +873,22 @@ impl ThreadHandle {
         });
     }
 
+    /// [`ThreadHandle::pump`], which ends the reply if it panics. Nobody else
+    /// reads the agent, so the thread would wait for it until Globe restarts.
+    fn follow(&self, agent: u64, updates: Receiver<Update>) {
+        if catch_unwind(AssertUnwindSafe(|| self.pump(agent, updates))).is_err() {
+            let error = "Globe lost track of the agent, so the reply was cut off.";
+            let end = Event::ProcessExited { code: None };
+            self.receive(
+                agent,
+                [Update::Error(error.into()), Update::Event(end)].into_iter(),
+            );
+        }
+    }
+
     /// Reads the agent a frame's worth at a time, while the thread still runs it.
     fn pump(&self, agent: u64, updates: Receiver<Update>) {
-        while let Ok(first) = updates.recv_blocking() {
+        while let Some(first) = self.next(&updates) {
             let rest = std::iter::from_fn(|| updates.try_recv().ok());
             let batch = std::iter::once(first).chain(rest).take(BATCH);
             if !self.receive(agent, batch) {
@@ -849,16 +900,40 @@ impl ThreadHandle {
         }
     }
 
+    /// Waits for the agent. When it goes quiet with text unsaved, saves that first.
+    fn next(&self, updates: &Receiver<Update>) -> Option<Update> {
+        let due = self.lock().thread.save_due();
+        if let Some(due) = due {
+            let timer = async {
+                Timer::at(due).await;
+                None
+            };
+            if let Some(update) = block_on(async { Some(updates.recv().await) }.or(timer)) {
+                return update.ok();
+            }
+            self.act(By::Engine, |inner| inner.thread.save_if_dirty());
+        }
+        updates.recv_blocking().ok()
+    }
+
     /// Applies what an agent said. Returns whether the thread still runs it.
     fn receive(&self, agent: u64, updates: impl Iterator<Item = Update>) -> bool {
         self.act(By::Engine, |inner| {
             if inner.thread.agent() != Some(agent) {
                 return false;
             }
+            #[cfg(feature = "test-support")]
+            assert!(!std::mem::take(&mut inner.trip), "a test asked for this");
             let streamed = inner.thread.receive(&self.engine.catalog(), updates);
             inner.news.heard.add(streamed);
             true
         })
+    }
+
+    /// Makes the agent's reader panic at the next thing the agent says.
+    #[cfg(feature = "test-support")]
+    pub fn trip_reader(&self) {
+        self.lock().trip = true;
     }
 
     /// Applies updates as the running agent's would be.
@@ -913,7 +988,9 @@ impl ThreadHandle {
             let _ = pump.join();
         }
         self.act(By::Engine, |inner| inner.thread.shutdown());
-        self.lock().watched = None;
+        let mut inner = self.lock();
+        inner.watched = None;
+        inner.openers.clear();
     }
 
     /// Shuts the thread down and takes it off every list.

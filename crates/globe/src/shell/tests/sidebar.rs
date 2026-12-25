@@ -2,7 +2,7 @@
 use super::{click, drag, finish_slide, setup};
 use crate::{
     chat::Chat,
-    history::{Listing, Record},
+    history::{Listing, Record, millis},
     shell::{Shell, thread_groups::DROP_HINT},
 };
 use globe_core::session::{Ask, Command, Event, Outcome};
@@ -55,6 +55,7 @@ fn question() -> Event {
             tool: "Bash".into(),
             input: serde_json::json!({}),
             description: None,
+            grants: Vec::new(),
         },
     }
 }
@@ -107,10 +108,10 @@ fn threads_that_need_the_user_come_first_and_a_seen_reply_goes_quiet(cx: &mut Te
     feed(&asks, w, vec![prompt(), started(), question()]);
     feed(&works, w, vec![prompt()]);
     let order = [
-        "draft-threads",
-        "thread-1",
         "waiting-threads",
         "thread-3",
+        "draft-threads",
+        "thread-1",
         "running-threads",
         "thread-2",
     ];
@@ -175,12 +176,12 @@ fn the_switcher_keeps_recent_spaces_and_swipes_between_them(cx: &mut TestAppCont
 fn a_space_that_was_never_opened_ranks_by_its_newest_thread(cx: &mut TestAppContext) {
     let (shell, w) = setup(cx);
     let _dir = add_spaces(&shell, w, &["a", "b"]);
-    let saved = SystemTime::now() + Duration::from_secs(3600);
+    let used = millis(SystemTime::now() + Duration::from_secs(3600));
     w.update(|window, cx| {
         shell.update(cx, |s, cx| {
             let mut record = Record::new(s.spaces[1].project.root.clone());
             record.title = "Saved".into();
-            record.saved = Some(saved);
+            record.updated_ms = used;
             let listing = Listing {
                 records: vec![record],
                 ..Default::default()

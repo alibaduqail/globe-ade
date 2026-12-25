@@ -17,8 +17,11 @@ use gpui_component::{
 };
 use std::time::{Duration, Instant};
 
+mod allowed;
+mod answer_keys;
 mod checkout;
 mod composer;
+mod keyboard;
 mod mentions;
 mod permissions;
 mod queue;
@@ -27,6 +30,7 @@ pub(crate) mod scratch;
 mod selection;
 use checkout::Page;
 mod tools;
+mod top_bar;
 mod view;
 pub(crate) use globe_engine::thread::{State, Summary};
 pub(crate) use tools::Tool;
@@ -60,10 +64,12 @@ pub(crate) fn color(state: State) -> u32 {
     }
 }
 
-/// What is open above the composer.
+/// The menu or panel that is open over the conversation.
 enum Picker {
     Model(Entity<ModelPicker>),
     Permissions(Entity<PopupMenu>),
+    /// What the thread's name opens.
+    Thread(Entity<PopupMenu>),
 }
 
 /// What a chat needs once it is on screen. Most saved threads never are, so
@@ -101,6 +107,7 @@ pub(crate) struct Chat {
     shown: Option<Shown>,
     draft_save: Option<Task<()>>,
     rename: Option<Entity<InputState>>,
+    keys: answer_keys::AnswerKeys,
 }
 
 impl Chat {
@@ -140,6 +147,7 @@ impl Chat {
             shown: None,
             draft_save: None,
             rename: None,
+            keys: Default::default(),
         }
     }
 
@@ -179,13 +187,18 @@ impl Chat {
                 .default_value(text)
         });
         draft.update(cx, |draft, cx| draft.set_selected_range(end..end, cx));
-        cx.subscribe_in(&draft, window, |this, _, event: &InputEvent, window, cx| {
-            if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
-                this.submit(window, cx);
-            } else if matches!(event, InputEvent::Change) {
-                this.draft_changed(cx);
-            }
-        })
+        cx.subscribe_in(
+            &draft,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter {
+                    shift: false,
+                    secondary,
+                } if !(*secondary && this.keys.press_taken) => this.submit(window, cx),
+                InputEvent::Change => this.draft_changed(cx),
+                _ => {}
+            },
+        )
         .detach();
         cx.observe_global::<Catalog>(|chat, cx| {
             crate::models::share(chat.thread.engine(), cx);
@@ -198,6 +211,7 @@ impl Chat {
         let focus = cx.focus_handle();
         cx.on_focus_in(&focus, window, |_, _, cx| cx.emit(Focused))
             .detach();
+        let _ = self.thread.desk(Action::OpenTranscript);
         let _ = self.thread.desk(Action::LookForRepository);
         self.asked = self.thread.request_id();
         let wake = self.thread.wake();
@@ -222,12 +236,12 @@ impl Chat {
         self.shown.as_ref().map(|shown| &shown.draft)
     }
 
-    /// Blank until the composer is built. Only a new thread has text before
-    /// that, and a new thread has no requests or queue.
+    /// The saved text until the composer is built from it.
     fn draft_value(&self, cx: &App) -> SharedString {
-        self.draft_field()
-            .map(|draft| draft.read(cx).value())
-            .unwrap_or_default()
+        match self.draft_field() {
+            Some(draft) => draft.read(cx).value(),
+            None => self.thread.read(|t| t.record().draft.clone()).into(),
+        }
     }
 
     fn placeholder(&self) -> &'static str {
@@ -302,7 +316,7 @@ impl Chat {
         if let Some(picker) = &self.picker {
             match picker {
                 Picker::Model(picker) => picker.read(cx).focus_handle(cx),
-                Picker::Permissions(menu) => menu.focus_handle(cx),
+                Picker::Permissions(menu) | Picker::Thread(menu) => menu.focus_handle(cx),
             }
         } else if let Page::Loading(focus) = &self.page {
             focus.clone()
@@ -336,15 +350,14 @@ impl Chat {
         self.follow_quiet(cx);
     }
 
-    /// Copies the composer into the record until the first prompt is sent. The
-    /// file follows once typing pauses, or when the chat shuts down.
+    /// Copies the composer into the record. The file follows once typing
+    /// pauses, or when the chat shuts down.
     fn keep_draft(&mut self, cx: &mut Context<Self>) {
-        let unsent = self.thread.read(|thread| thread.record().unsent());
-        let Some(draft) = self.draft_field().filter(|_| unsent) else {
+        let value = self.draft_value(cx);
+        let kept = self.thread.desk(Action::KeepDraft(value.to_string()));
+        if kept != Ok(Done::Yes) {
             return;
-        };
-        let value = draft.read(cx).value();
-        let _ = self.thread.desk(Action::KeepDraft(value.to_string()));
+        }
         self.draft_save = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(1)).await;
             let _ = this.update(cx, |chat, cx| {
@@ -364,7 +377,7 @@ impl Chat {
             && !self.thread.archived()
             && let Some(request) = self.replying_to(cx)
         {
-            return self.answer(&request, false, window, cx);
+            return self.answer(&request, requests::Verdict::Deny, window, cx);
         }
         let sent = self.send_draft(window, cx, Action::Submit);
         // Some refusals leave words for the user, which have to be drawn.
@@ -411,6 +424,8 @@ impl Chat {
     fn clear_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(draft) = self.draft_field() {
             draft.update(cx, |draft, cx| draft.set_value("", window, cx));
+            // That emits no change event.
+            self.keep_draft(cx);
         }
     }
 
@@ -445,6 +460,8 @@ impl Chat {
                         self.clear_draft(window, cx);
                         self.track_reply(cx);
                         cx.notify();
+                    } else {
+                        self.show_end(cx);
                     }
                 }
                 Notice::Sent(text) => {
@@ -457,6 +474,11 @@ impl Chat {
                         self.clear_draft(window, cx);
                     }
                 }
+                // What it says is not news, so nothing in it arrives on screen.
+                Notice::Opened => {
+                    self.needs_sync = true;
+                    cx.notify();
+                }
                 Notice::Moved => self.leave_folder(window, cx),
                 Notice::Ready(cwd) => {
                     if let Some(opening) = self.opening.take() {
@@ -467,6 +489,9 @@ impl Chat {
         }
         let request = self.thread.request_id();
         if self.asked != request {
+            if self.asked.is_some() {
+                self.keys.request_left = Some(cx.background_executor().now());
+            }
             self.asked = request;
             self.choices.clear();
             let hint = self.placeholder();
@@ -506,8 +531,11 @@ impl Chat {
     }
 
     pub fn start_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let title = self.thread.read(|thread| thread.record().title.clone());
-        let input = cx.new(|cx| InputState::new(window, cx).default_value(title));
+        self.show_conversation();
+        let name = self
+            .thread
+            .read(|thread| thread.record().heading().into_owned());
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(name));
         cx.subscribe_in(&input, window, |this, _, event: &InputEvent, w, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 this.finish_rename(true, w, cx);
@@ -525,8 +553,14 @@ impl Chat {
             && commit
         {
             let name = input.read(cx).value();
-            let _ = self.thread.desk(Action::Rename(name.to_string()));
-            self.follow_quiet(cx);
+            // Saved unchanged, a draft keeps going by its first words.
+            let shown = self
+                .thread
+                .read(|thread| thread.record().heading().into_owned());
+            if name.trim() != shown.trim() {
+                let _ = self.thread.desk(Action::Rename(name.to_string()));
+                self.follow_quiet(cx);
+            }
         }
         self.focus(window, cx);
         cx.notify();
@@ -553,13 +587,10 @@ impl Chat {
 
     /// Settles a chat that has been idle. Returns whether it did, because only
     /// the shell knows if the thread's row is on screen.
-    pub fn settle_if_idle(&mut self, now_ms: u64, cx: &App) -> bool {
-        let composing = self
-            .draft_field()
-            .is_some_and(|draft| !draft.read(cx).value().trim().is_empty());
-        let in_use = composing || self.tools.in_use();
-        // Most don't, and asking the engine takes a moment for each.
+    pub fn settle_if_idle(&mut self, now_ms: u64) -> bool {
+        let in_use = self.tools.in_use();
         let settle = Action::SettleIfIdle { now_ms, in_use };
+        // Most don't, and asking the engine takes a moment for each.
         self.thread
             .read(|thread| thread.would_settle(now_ms, in_use))
             && self.thread.desk(settle) == Ok(Done::Yes)

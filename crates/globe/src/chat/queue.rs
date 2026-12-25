@@ -50,7 +50,9 @@ impl Chat {
                         this.hold();
                         this.expect_same_models(cx);
                         // The buttons act on the prompt they were drawn beside.
-                        let _ = this.thread.desk(Action::ResumeQueue { first });
+                        if this.thread.desk(Action::ResumeQueue { first }).is_ok() {
+                            this.show_end(cx);
+                        }
                         this.hear(w, cx);
                         cx.notify();
                     }),

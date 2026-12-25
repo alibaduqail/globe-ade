@@ -1,29 +1,32 @@
-// Globe's colors, taken from the computer's theme. Dark only. The one accent
-// comes from the space's gradient, see `spaceColors`.
+// The app's colors and text sizes. Dark only. Neutral greys with one blue for
+// what can be pressed next. A space's own colors show only in its badge.
 
 import { Platform } from 'react-native';
 
 export const colors = {
-  background: '#1b1b1f',
-  deep: '#17171e',
-  raised: '#26262c',
-  code: '#141419',
-  bubble: '#393547',
-  bubbleText: '#f7f5fd',
-  text: '#e8e6f0',
-  muted: '#aaa7b7',
-  line: '#ffffff17',
-  chip: '#ffffff12',
-  request: '#302e39',
-  requestLine: '#645b79',
-  primary: '#615688',
-  unread: '#d5c0ff',
-  danger: '#ffaca9',
-  warning: '#ffcc81',
-  warningBack: '#3d3225',
-  ok: '#a9e3c1',
+  background: '#0d0d0d',
+  /** Cards, the composer, a prompt's bubble. */
+  raised: '#191919',
+  /** Something chosen or pressed on `raised` or on the background. */
+  chosen: '#29292b',
+  /** Menus, which float over everything. */
+  floating: '#212123',
+  code: '#141415',
+  text: '#f4f4f5',
+  /** Text that was already read, or that names what is next to it. */
+  muted: '#929298',
+  line: '#ffffff14',
+  tint: '#2d5fee',
+  /** Blue text. `tint` is too dark to read on the background. */
+  link: '#7aa2ff',
+  danger: '#ff7a7d',
+  dangerBack: '#3a1517',
+  warning: '#ffb84d',
+  warningBack: '#2a1c0c',
+  warningLine: '#5e4116',
+  ok: '#4ad58c',
   /** Text on a space's bright gradient. */
-  onAccent: '#17171c',
+  onBadge: '#17171c',
 };
 
 export const mono = Platform.select({ ios: 'Menlo', default: 'monospace' });
@@ -38,6 +41,7 @@ export const CHROME_SCALE = 1.6;
 export const type = {
   body: { fontSize: 16, lineHeight: 23, color: colors.text },
   small: { fontSize: 13, lineHeight: 18, color: colors.muted },
-  title: { fontSize: 17, lineHeight: 23, color: colors.text, fontWeight: '600' as const },
+  label: { fontSize: 16, lineHeight: 22, color: colors.text, fontWeight: '500' as const },
+  title: { fontSize: 17, lineHeight: 23, color: colors.text, fontWeight: '700' as const },
   code: { fontFamily: mono, fontSize: 13, lineHeight: 19, color: colors.text },
 };

@@ -35,6 +35,7 @@ fn ask(chat: &Entity<Chat>, cx: &mut VisualTestContext, request: &str, tool: &st
                 tool: tool.into(),
                 input,
                 description: None,
+                grants: Vec::new(),
             },
         },
     ];

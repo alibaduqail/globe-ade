@@ -3,7 +3,7 @@
 
 use gpui::{
     Bounds, Hsla, PathBuilder, Pixels, Window, fill, linear_color_stop, linear_gradient, point, px,
-    rgb, rgba, size,
+    rgb, size,
 };
 
 /// The closest two rows may come while they move, unless the layout already has them closer.
@@ -17,6 +17,9 @@ pub(crate) const REACH: f32 = 64.;
 /// Space above and below the map.
 pub(crate) const MAP_INSET: f32 = 16.;
 
+/// How much longer the lines of the part on screen are than the same lines elsewhere.
+const GROWTH: f32 = 5.;
+
 /// One row of the conversation in the map, in pixels from the top of the conversation.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Band {
@@ -26,14 +29,91 @@ pub(crate) struct Band {
     pub gap: f32,
     /// `0xRRGGBB`.
     pub color: u32,
-    /// Length of the row's ticks in the map, from 0 to 1. Rows at 1 stay bright out of view, which
-    /// suits prompts.
+    /// Length of the row's lines in the map, from 0 to 1. Rows at 1 stay brighter out of view,
+    /// which suits prompts.
     pub density: f32,
 }
 
 impl Band {
     pub fn bottom(&self) -> f32 {
         self.top + self.height
+    }
+}
+
+/// A line of the map, in pixels from the top of the gutter.
+#[derive(Clone, Copy, Debug)]
+struct Line {
+    band: usize,
+    y: f32,
+    thickness: f32,
+}
+
+/// The lines of the map on a track of `track` pixels. They stay where they are as the conversation
+/// scrolls.
+fn lines(bands: &[Band], track: f32) -> Vec<Line> {
+    let total = bands.last().map_or(0., Band::bottom);
+    let mut lines = Vec::new();
+    // In a long conversation the lines would pile up into a solid bar. Prompts are the landmarks,
+    // so other rows can't crowd them out.
+    let (mut clear, mut prompts_clear) = (0., 0.);
+    for (index, band) in bands.iter().enumerate() {
+        let clear = if band.density >= 1. {
+            &mut prompts_clear
+        } else {
+            &mut clear
+        };
+        let span = track * band.height / total;
+        let top = MAP_INSET + track * band.top / total;
+        if top + span < *clear {
+            continue;
+        }
+        let count = (span / 3.25).floor().max(1.);
+        for line in 0..count as usize {
+            let y = top + line as f32 * span / count;
+            if y < *clear {
+                continue;
+            }
+            *clear = y + 2.;
+            lines.push(Line {
+                band: index,
+                y,
+                thickness: (span * 0.45).clamp(1., 1.8),
+            });
+        }
+    }
+    lines
+}
+
+/// The part of the map that is on screen. Its lines light up, which makes them the scroll bar.
+#[derive(Clone, Copy, Debug)]
+struct Lens {
+    top: f32,
+    bottom: f32,
+}
+
+impl Lens {
+    /// How far beyond the lens a line fades out. A line is about this far from the next, so they
+    /// light up one after the other.
+    const FADE: f32 = 4.;
+    /// Keeps a few lines lit in a conversation of any length.
+    const LEAST: f32 = 12.;
+
+    /// The lens for `height` pixels of a conversation of `total`, scrolled down by `offset`.
+    fn new(offset: f32, height: f32, total: f32, track: f32) -> Self {
+        let exact = track * height / total;
+        let size = exact.max(Self::LEAST).min(track);
+        let top = track * offset / total - (size - exact) / 2.;
+        let top = MAP_INSET + top.clamp(0., track - size);
+        Self {
+            top,
+            bottom: top + size,
+        }
+    }
+
+    /// How brightly the line at `y` is lit, from 0 to 1.
+    fn light(&self, y: f32) -> f32 {
+        let beyond = (self.top - y).max(y - self.bottom).max(0.);
+        1. - smooth(beyond / Self::FADE)
     }
 }
 
@@ -150,9 +230,9 @@ impl Flow {
             .map_or(0., |spring| spring.shift)
     }
 
-    /// Paints the map of `bands`, and the strands that tie the visible rows to it while scrolling
-    /// fast or `hovered`. `rail` is the gutter, as tall as the viewport. `rows` are the rows on
-    /// screen, from index `first`.
+    /// Paints the map of `bands` with the part on screen lit, and the strands that tie the visible
+    /// rows to it while scrolling fast or `hovered`. `rail` is the gutter, as tall as the viewport.
+    /// `rows` are the rows on screen, from index `first`.
     pub fn paint(
         &self,
         bands: &[Band],
@@ -180,62 +260,25 @@ impl Flow {
 
         let (margin, spread) = if width < 80. { (7., 10.) } else { (12., 18.) };
         let edge = width - margin;
-        let tail = edge - spread - 6.;
+        let tail = edge - spread - GROWTH - 1.;
         let pace = self.velocity.abs() * 1000. / height.clamp(360., 920.);
         let energy = smooth((pace - 0.32) / 1.35);
         let open = if hovered { energy.max(0.94) } else { energy };
 
-        let thumb = (track * height / total).max(12.);
-        let head = map_y(offset.clamp(0., total - height)).min(MAP_INSET + track - thumb);
-        window.paint_quad(
-            fill(
-                rect(tail - 4., head - 3., spread + 9., thumb + 6.),
-                rgba(0xc4b3ff0e),
-            )
-            .corner_radii(px(5.)),
-        );
-
-        let tick_x = |band: &Band| edge - 5. - spread * (0.28 + 0.72 * band.density);
-        // In a long conversation the ticks would pile up into a solid bar. Prompts are the
-        // landmarks, so other rows can't crowd them out.
-        let (mut clear, mut prompts_clear) = (0., 0.);
-        for (index, band) in bands.iter().enumerate() {
-            let row = index.checked_sub(first).and_then(|i| rows.get(i));
-            let visible = row.is_some_and(|row| {
-                let shift = self.shift(index);
-                row.bottom + shift > 0. && row.top + shift < height
-            });
-            let prompt = band.density >= 1.;
-            let span = track * band.height / total;
-            let y = map_y(band.top);
-            let clear = if prompt {
-                &mut prompts_clear
-            } else {
-                &mut clear
-            };
-            if !visible && y + span < *clear {
-                continue;
-            }
-            let color = Hsla::from(rgb(band.color));
-            let ticks = (span / 3.25).floor().max(1.);
-            let opacity = match (visible, prompt) {
-                (true, _) => 0.87,
-                (false, true) => 0.58,
-                (false, false) => 0.24,
-            };
-            let x = tick_x(band);
-            for tick in 0..ticks as usize {
-                let y = y + tick as f32 * span / ticks;
-                if !visible && y < *clear {
-                    continue;
-                }
-                *clear = y + 2.;
-                let thickness = (span * 0.45).clamp(1., 1.8);
-                window.paint_quad(fill(
-                    rect(x, y, edge - 5. - x, thickness),
-                    color.opacity(opacity),
-                ));
-            }
+        let lens = Lens::new(offset, height, total, track);
+        let glow = if hovered { 1. } else { energy };
+        let line_x =
+            |band: &Band, light: f32| edge - spread * (0.28 + 0.72 * band.density) - GROWTH * light;
+        for line in lines(bands, track) {
+            let band = &bands[line.band];
+            let light = lens.light(line.y);
+            let dim = if band.density >= 1. { 0.5 } else { 0.22 };
+            let opacity = dim + (0.88 + 0.12 * glow - dim) * light;
+            let x = line_x(band, light);
+            window.paint_quad(fill(
+                rect(x, line.y, edge - x, line.thickness),
+                Hsla::from(rgb(band.color)).opacity(opacity),
+            ));
         }
 
         if open > 0. {
@@ -255,7 +298,7 @@ impl Flow {
                 };
                 let lead = 0.08 * (self.velocity * 0.55).tanh();
                 let at = |x: f32, y: f32| rail.origin + point(px(x), px(y));
-                let tick_x = tick_x(band);
+                let line_x = line_x(band, 1.);
                 let mut strands = PathBuilder::fill();
                 let hidden = (-top / spacing - 0.5).ceil().max(0.);
                 let mut y = top + (hidden + 0.5) * spacing;
@@ -272,8 +315,8 @@ impl Flow {
                         at(bow - side, y + half),
                         at(bow - side, end + half),
                     );
-                    strands.line_to(at(tick_x + 0.5, end + half));
-                    strands.line_to(at(tick_x + 0.5, end - half));
+                    strands.line_to(at(line_x + 0.5, end + half));
+                    strands.line_to(at(line_x + 0.5, end - half));
                     strands.line_to(at(tail, end - half));
                     strands.cubic_bezier_to(
                         at(0., y - half),
@@ -296,15 +339,6 @@ impl Flow {
                 window.paint_path(strands, fade);
             }
         }
-
-        let glow = if hovered { 1. } else { energy };
-        window.paint_quad(
-            fill(
-                rect(edge, head, 3., thumb),
-                Hsla::from(rgb(0xddd2ff)).opacity(0.62 + 0.38 * glow),
-            )
-            .corner_radii(px(1.5)),
-        );
     }
 }
 
@@ -337,7 +371,7 @@ fn smooth(t: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Flow, REACH, Row};
+    use super::{Band, Flow, Lens, MAP_INSET, REACH, Row, lines};
 
     const HEIGHT: f32 = 800.;
     const FOCUS: f32 = 360.;
@@ -484,5 +518,84 @@ mod tests {
         page.offset = 5000.;
         assert!(!page.scroll(0., FRAME));
         assert!(page.shifts().iter().all(|shift| *shift == 0.));
+    }
+
+    const TRACK: f32 = HEIGHT - 2. * MAP_INSET;
+
+    /// A conversation of `turns`, each a prompt and a reply taller than the window.
+    fn conversation(turns: usize) -> Vec<Band> {
+        let mut top = 0.;
+        let mut band = |height, density| {
+            let band = Band {
+                top,
+                height,
+                gap: 0.,
+                color: 0,
+                density,
+            };
+            top += height;
+            band
+        };
+        (0..turns)
+            .flat_map(|_| [band(60., 1.), band(1700., 0.9)])
+            .collect()
+    }
+
+    /// The lit lines at `offset`, as places in the conversation.
+    fn lit(bands: &[Band], offset: f32) -> Vec<f32> {
+        let total = bands.last().unwrap().bottom();
+        let lens = Lens::new(offset, HEIGHT, total, TRACK);
+        let lines = lines(bands, TRACK).into_iter();
+        lines
+            .filter(|line| lens.light(line.y) == 1.)
+            .map(|line| (line.y - MAP_INSET) / TRACK * total)
+            .collect()
+    }
+
+    #[test]
+    fn only_the_lines_of_the_part_on_screen_light_up() {
+        let bands = conversation(4);
+        let total = bands.last().unwrap().bottom();
+        let line = total / TRACK * 4.;
+        for step in 0..=20 {
+            let offset = (total - HEIGHT) * step as f32 / 20.;
+            let lit = lit(&bands, offset);
+            // The reply on screen is much taller than the window. Its other lines stay dim.
+            let (first, last) = (lit[0], *lit.last().unwrap());
+            assert!(
+                (-0.5..=line).contains(&(first - offset)),
+                "{first} {offset}"
+            );
+            let left = offset + HEIGHT - last;
+            assert!((-0.5..=line).contains(&left), "{left} left at {offset}");
+        }
+    }
+
+    #[test]
+    fn a_long_conversation_still_lights_some_lines() {
+        let bands = conversation(600);
+        let limit = bands.last().unwrap().bottom() - HEIGHT;
+        for step in 0..=50 {
+            let lit = lit(&bands, limit * step as f32 / 50.);
+            assert!(lit.len() >= 3, "{} lines at step {step}", lit.len());
+        }
+    }
+
+    #[test]
+    fn lines_light_up_one_after_the_other() {
+        let bands = conversation(4);
+        let total = bands.last().unwrap().bottom();
+        let lines = lines(&bands, TRACK);
+        let lights = |offset| {
+            let lens = Lens::new(offset, HEIGHT, total, TRACK);
+            lines.iter().map(move |line| lens.light(line.y))
+        };
+        // Two pixels of scrolling never switch a line on or off at once.
+        for step in 0..1000 {
+            let offset = 2. * step as f32;
+            for (before, after) in lights(offset).zip(lights(offset + 2.)) {
+                assert!((before - after).abs() < 0.2, "{before} to {after}");
+            }
+        }
     }
 }

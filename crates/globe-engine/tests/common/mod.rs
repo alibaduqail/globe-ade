@@ -64,3 +64,37 @@ pub fn talker(gates: &Path) -> String {
         print(&outs[half..]),
     )
 }
+
+/// A CLI that asks to run a command for each prompt and offers a rule with it,
+/// except for a prompt that says `plain`. It finishes a reply once `release` is
+/// there, and exits after one that says `leave`.
+pub fn offering() -> String {
+    let asks = |suggestions: serde_json::Value| {
+        serde_json::json!({"type":"control_request","request_id":"REQUEST","request":{
+            "subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"call",
+            "input":{"command":"git commit -m one"},
+            "permission_suggestions":suggestions}})
+    };
+    let offered = asks(serde_json::json!([{"type":"addRules","behavior":"allow",
+        "destination":"localSettings","rules":[{"toolName":"Bash","ruleContent":"git commit *"}]}]));
+    let plain = asks(serde_json::json!([]));
+    let init = serde_json::json!({"type":"system","subtype":"init","session_id":"s","model":"m","cwd":"/"});
+    let result = serde_json::json!({"type":"result","subtype":"success","is_error":false,
+        "session_id":"s","result":"ok","result_index":0});
+    format!(
+        r#"#!/bin/sh
+echo launch >> launches
+n=0
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> received
+  n=$((n+1))
+  case "$line" in
+    *control_response*) while ! test -f release; do sleep 0.01; done; printf '%s\n' '{result}' ;;
+    *leave*) printf '%s\n' '{init}' '{result}'; exit 0 ;;
+    *plain*) printf '%s\n' '{init}'; printf '%s\n' '{plain}' | sed "s/REQUEST/$$-$n/" ;;
+    *) printf '%s\n' '{init}'; printf '%s\n' '{offered}' | sed "s/REQUEST/$$-$n/" ;;
+  esac
+done
+"#
+    )
+}

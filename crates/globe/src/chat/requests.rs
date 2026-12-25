@@ -6,6 +6,16 @@ use globe_core::session::{Ask, RequestId};
 use globe_engine::thread::{Action, Reply, Thread};
 use gpui::{prelude::*, *};
 
+/// The user's answer to a request.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Verdict {
+    Deny,
+    /// Allow this once. A question is answered this way.
+    Once,
+    /// Allow, and stop asking about what the request offers.
+    Session,
+}
+
 impl Chat {
     /// `InputState::set_value` emits no change event, so every caller that
     /// clears the draft with it must also call this.
@@ -39,22 +49,34 @@ impl Chat {
     pub(super) fn answer(
         &mut self,
         id: &RequestId,
-        allow: bool,
+        verdict: Verdict,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let replying = self.replying_to(cx).as_ref() == Some(id);
-        let reason = (!allow && replying).then(|| self.draft_value(cx).to_string());
-        let reply = if allow {
-            Reply::Allow {
-                choices: self.choices.clone(),
-            }
-        } else {
-            Reply::Deny { reason }
+        let denied = verdict == Verdict::Deny;
+        let reason = (denied && replying).then(|| self.draft_value(cx).to_string());
+        // Words that go to the agent now. Codex's join the queue instead.
+        let says = reason.is_some() && self.thread.read(Thread::decline_carries_reply);
+        let request = id.clone();
+        let action = match verdict {
+            Verdict::Deny => Action::Answer {
+                request,
+                reply: Reply::Deny { reason },
+            },
+            Verdict::Once => Action::Answer {
+                request,
+                reply: Reply::Allow {
+                    choices: self.choices.clone(),
+                },
+            },
+            Verdict::Session => Action::AllowForSessionAtTheComputer { request },
         };
         self.expect_same_models(cx);
-        let request = id.clone();
-        let _ = self.thread.desk(Action::Answer { request, reply });
+        let sent = self.thread.desk(action);
+        if says && sent.is_ok() {
+            self.show_end(cx);
+        }
         self.hear(window, cx);
     }
 
@@ -68,8 +90,10 @@ impl Chat {
             let first = thread.record().session.requests().first();
             first.filter(|_| open).cloned()
         })?;
+        let mut offered = Vec::new();
         let mut content = div()
             .id("content")
+            .debug_selector(|| "request-text".into())
             .min_h_0()
             .overflow_y_scroll()
             .flex()
@@ -81,7 +105,9 @@ impl Chat {
                 tool,
                 input,
                 description,
+                grants,
             } => {
+                offered = grants.clone();
                 let folder = self.working_directory();
                 let input = globe_core::readable::blocks(input, &[&folder]);
                 let tool = globe_core::readable::visible(tool);
@@ -166,6 +192,12 @@ impl Chat {
                 )
             }
         };
+        let label = format!("{label}  {}", crate::shell::allow_keys(cx));
+        // Under the request itself, so that a small window shows that first.
+        if !offered.is_empty() {
+            content = content.child(self.session_offer(&offered));
+        }
+        let session = (!offered.is_empty()).then(|| self.session_button(&request.id, window, cx));
         let deny = match self.replying_to(cx) {
             Some(_) => format!("{}  ↵", self.decline_name()),
             None => "Deny".into(),
@@ -186,7 +218,7 @@ impl Chat {
                 .border_color(rgb(0x645b79))
                 .text_size(px(13.))
                 .child(crate::readable::with_more_below(
-                    format!("request-scroll-{}", request.id.as_str()).into(),
+                    super::answer_keys::scroll_key(&request.id),
                     content,
                     window,
                     cx,
@@ -197,19 +229,19 @@ impl Chat {
                         .flex_shrink_0()
                         .justify_end()
                         .gap(px(8.))
-                        .child(
-                            button("deny", deny).acts_on(request.id.clone()).on_click(
-                                cx.listener(|this, id, w, cx| this.answer(id, false, w, cx)),
-                            ),
-                        )
+                        // Apart from the two that act once.
+                        .children(session.map(|button| div().mr_auto().child(button)))
+                        .child(button("deny", deny).acts_on(request.id.clone()).on_click(
+                            cx.listener(|this, id, w, cx| this.answer(id, Verdict::Deny, w, cx)),
+                        ))
                         .child(
                             button("allow", label)
                                 .bg(rgb(0x615688))
                                 .when(!ready, |s| s.opacity(0.45))
                                 .acts_on(request.id.clone())
-                                .on_click(
-                                    cx.listener(|this, id, w, cx| this.answer(id, true, w, cx)),
-                                ),
+                                .on_click(cx.listener(|this, id, w, cx| {
+                                    this.answer(id, Verdict::Once, w, cx)
+                                })),
                         ),
                 ),
         )

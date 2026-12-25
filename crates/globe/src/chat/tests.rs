@@ -36,6 +36,16 @@ pub(super) fn click(cx: &mut VisualTestContext, name: &'static str) {
     cx.simulate_click(position, Modifiers::default());
 }
 
+/// Presses a line of the menu that the thread's name opens, or the button of the
+/// same name if the bar shows one.
+pub(super) fn pick(cx: &mut VisualTestContext, name: &'static str) {
+    if cx.debug_bounds(name).is_none() {
+        click(cx, "thread-name");
+        cx.run_until_parked();
+    }
+    click(cx, name);
+}
+
 fn wait(chat: &Entity<Chat>, cx: &mut VisualTestContext, condition: impl Fn(&Chat) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(75);
     while !chat.read_with(cx, |chat, _| condition(chat)) {
@@ -389,7 +399,9 @@ fn release_over_replacement(
     assert!(view.debug_bounds("request").is_some());
 }
 
+mod allowed;
 mod composer;
+mod follow;
 mod readable;
 mod replies;
 mod worktrees;
@@ -402,11 +414,11 @@ fn a_repository_created_later_offers_github_when_the_user_returns(cx: &mut TestA
     let shown = chat.clone();
     let (_, cx) = cx.add_window_view(move |w, cx| Root::new(shown, w, cx));
     cx.run_until_parked();
-    assert!(cx.debug_bounds("github").is_none());
+    assert!(!chat.read_with(cx, |chat, cx| chat.offers("github", cx)));
     fs::create_dir(project.path().join(".git")).unwrap();
     cx.update(|w, cx| chat.update(cx, |chat, cx| chat.focus(w, cx)));
     cx.run_until_parked();
-    assert!(cx.debug_bounds("github").is_some());
+    assert!(chat.read_with(cx, |chat, cx| chat.offers("github", cx)));
 }
 
 #[gpui::test]

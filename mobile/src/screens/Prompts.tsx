@@ -49,7 +49,7 @@ export function PromptCard({
 }
 
 const styles = StyleSheet.create({
-  card: { borderRadius: 14, padding: 12, gap: 4, backgroundColor: colors.raised },
+  card: { borderRadius: 18, padding: 14, gap: 4, backgroundColor: colors.raised },
   label: { fontWeight: '600' },
   actions: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 4 },
 });

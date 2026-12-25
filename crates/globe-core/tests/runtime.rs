@@ -4,6 +4,7 @@
 mod common;
 
 use std::fs;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -13,7 +14,10 @@ use common::{Line, recording, replay, transcript};
 use futures_lite::future::FutureExt;
 use globe_core::claude;
 use globe_core::git::{Checked, Workspace};
-use globe_core::runtime::{Permissions, Runtime, Settings, Update, start_claude};
+use globe_core::process::{birth, end_leftover};
+use globe_core::runtime::{
+    PANIC, Permissions, Runtime, Settings, Update, start_claude, start_codex,
+};
 use globe_core::session::{Command, Diagnostics, Event, Outcome, Session};
 use rustix::process::{Pid, test_kill_process};
 use tempfile::tempdir;
@@ -27,7 +31,14 @@ fn executable(folder: &Path, script: &str) -> PathBuf {
 /// Resumes the session's own conversation with nothing picked.
 fn start(program: PathBuf, cwd: Checked, session: &Session) -> (Runtime, Receiver<Update>) {
     let resume = session.info().map(|info| info.id.clone());
-    start_claude(program, cwd, session, resume, Settings::default())
+    start_claude(
+        program,
+        cwd,
+        session,
+        resume,
+        Settings::default(),
+        Box::new(|_| ()),
+    )
 }
 
 fn checked(project: &Path) -> Checked {
@@ -130,6 +141,7 @@ fn claude_receives_the_selected_settings() {
                 effort: Some("xhigh".into()),
                 permissions,
             },
+            Box::new(|_| ()),
         );
         assert_eq!(event(&updates), Event::ProcessStarted);
         assert_eq!(event(&updates), Event::ProcessExited { code: Some(0) });
@@ -457,4 +469,56 @@ fn shutdown_with_a_full_output_queue_does_not_need_a_reader() {
     wait_until(3, || updates.is_full());
     drop(runtime);
     assert!(updates.is_closed());
+}
+
+#[test]
+fn a_worker_that_panics_ends_the_cli_and_says_so() {
+    type Start = fn(PathBuf, Checked) -> (Runtime, Receiver<Update>);
+    let claude: Start = |program, cwd| start(program, cwd, &Session::new());
+    let codex: Start = |program, cwd| {
+        let (new, plain) = (Session::new(), Settings::default());
+        start_codex(program, cwd, &new, None, None, plain, Box::new(|_| ()))
+    };
+    for start in [claude, codex] {
+        let dir = tempdir().expect("project");
+        let script = format!("echo $$ > pid\necho {PANIC}\nexec sleep 60");
+        let (_runtime, updates) = start(executable(dir.path(), &script), checked(dir.path()));
+        let mut told = false;
+        loop {
+            match next(&updates) {
+                Update::Error(_) => told = true,
+                Update::Event(Event::ProcessExited { code }) => break assert_eq!(code, None),
+                Update::Event(_) => {}
+            }
+        }
+        assert!(told, "the user hears why");
+        wait_for_reap(dir.path(), 3);
+    }
+}
+
+#[test]
+fn a_leftover_ends_only_while_its_id_is_still_its_own() {
+    let mut child = std::process::Command::new("/bin/sleep")
+        .arg("60")
+        .process_group(0)
+        .spawn()
+        .expect("start a process");
+    let born = birth(child.id()).expect("it runs");
+    // Another process that got the same id would have started at another time.
+    std::thread::sleep(Duration::from_millis(1100));
+    let mut later = std::process::Command::new("/bin/sleep")
+        .arg("60")
+        .process_group(0)
+        .spawn()
+        .expect("start another process");
+    let other = birth(later.id()).expect("it runs too");
+    assert!(!end_leftover(child.id(), &other));
+    assert!(child.try_wait().expect("look").is_none());
+    assert!(end_leftover(child.id(), &born));
+    let status = child.wait().expect("wait");
+    assert_eq!(status.signal(), Some(9));
+    assert_eq!(birth(child.id()), None);
+    assert!(!end_leftover(child.id(), &born));
+    later.kill().expect("stop the other");
+    later.wait().expect("wait");
 }

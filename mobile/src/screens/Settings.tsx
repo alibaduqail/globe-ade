@@ -1,14 +1,15 @@
 // The paired computer, how the connection stands, and unpair.
 
-import { Alert, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Alert, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { nextStep, timeLabel, visible } from '../present.ts';
-import { Button } from '../ui/common.tsx';
+import { Icon } from '../ui/Icon.tsx';
 import { client, useClient } from '../ui/phone.ts';
 import { colors, type } from '../ui/theme.ts';
 
 export function SettingsScreen() {
   const { host, connection, lastContact } = useClient();
   const name = visible(host?.name ?? '');
+  const connected = connection.phase === 'connected';
   const status = {
     connected: 'Connected',
     connecting: 'Connecting…',
@@ -17,6 +18,10 @@ export function SettingsScreen() {
     stopped: 'Not connected',
     refused: connection.phase === 'refused' ? connection.refusal.message : '',
   }[connection.phase];
+  const more = [
+    connection.phase === 'refused' && nextStep(connection.refusal),
+    !connected && lastContact && `Last contact ${timeLabel(lastContact, Date.now())}`,
+  ].filter(Boolean);
 
   function unpair() {
     Alert.alert(
@@ -46,36 +51,72 @@ export function SettingsScreen() {
       style={styles.screen}
       contentContainerStyle={styles.body}
     >
+      <Text accessibilityRole="header" style={styles.heading}>
+        Paired computer
+      </Text>
       <View style={styles.card}>
-        <Text style={type.small}>Paired computer</Text>
-        <Text style={type.title}>{name}</Text>
-        <Text
-          accessibilityLiveRegion="polite"
-          style={[type.body, { color: connection.phase === 'connected' ? colors.ok : colors.warning }]}
-        >
-          {status}
-        </Text>
-        {connection.phase === 'refused' && nextStep(connection.refusal) ? (
-          <Text style={type.small}>{nextStep(connection.refusal)}</Text>
-        ) : null}
-        {connection.phase !== 'connected' && lastContact ? (
-          <Text style={type.small}>Last contact {timeLabel(lastContact, Date.now())}</Text>
-        ) : null}
-        {connection.phase === 'connected' || connection.phase === 'connecting' ? null : (
-          <Button label="Try again" onPress={client.retry} />
+        <View accessible style={styles.row}>
+          <Icon name="laptop-outline" size={20} color={colors.text} />
+          <View style={styles.text}>
+            <Text style={type.label}>{name}</Text>
+            <Text
+              accessibilityLiveRegion="polite"
+              style={[type.small, { color: connected ? colors.ok : colors.warning }]}
+            >
+              {status}
+            </Text>
+            {more.map((line) => (
+              <Text key={String(line)} style={type.small}>
+                {line}
+              </Text>
+            ))}
+          </View>
+        </View>
+        {connected || connection.phase === 'connecting' ? null : (
+          <Pressable
+            accessibilityRole="button"
+            onPress={client.retry}
+            style={({ pressed }) => [styles.row, styles.next, pressed && styles.pressed]}
+          >
+            <Icon name="refresh" size={20} color={colors.link} />
+            <Text style={[type.label, { color: colors.link }]}>Try again</Text>
+          </Pressable>
         )}
       </View>
-      <Text style={type.small}>
+      <Text style={styles.foot}>
         A paired phone can read your threads and approve commands on that computer. You can also
         remove this phone in Globe’s settings there.
       </Text>
-      <Button label="Unpair this phone" tone="danger" onPress={unpair} />
+      <View style={[styles.card, styles.apart]}>
+        <Pressable
+          accessibilityRole="button"
+          onPress={unpair}
+          style={({ pressed }) => [styles.row, pressed && styles.pressed]}
+        >
+          <Icon name="unlink" size={20} color={colors.danger} />
+          <Text style={[type.label, { color: colors.danger }]}>Unpair this phone</Text>
+        </Pressable>
+      </View>
     </ScrollView>
   );
 }
 
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: colors.background },
-  body: { padding: 16, gap: 16 },
-  card: { borderRadius: 16, padding: 16, gap: 6, backgroundColor: colors.raised },
+  body: { padding: 16 },
+  heading: { ...type.small, fontWeight: '600', paddingHorizontal: 6, paddingBottom: 8 },
+  card: { borderRadius: 20, overflow: 'hidden', backgroundColor: colors.raised },
+  apart: { marginTop: 24 },
+  row: {
+    minHeight: 50,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+  },
+  next: { borderTopWidth: StyleSheet.hairlineWidth, borderColor: colors.line },
+  pressed: { backgroundColor: colors.chosen },
+  text: { flex: 1, gap: 2 },
+  foot: { ...type.small, paddingHorizontal: 6, paddingTop: 10 },
 });

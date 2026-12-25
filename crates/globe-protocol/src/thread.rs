@@ -205,8 +205,16 @@ pub struct Status {
     pub queue: Queue,
     /// Open requests, oldest first.
     pub requests: Vec<OpenRequest>,
-    /// What the thread shows now.
+    /// What the thread shows now, and what the next prompt runs with.
     pub settings: Settings,
+    /// Present while a reply runs with other permissions than `settings`, which
+    /// only the computer can bring about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_permissions: Option<Permissions>,
+    /// Present while the running agent holds something the person at the
+    /// computer allowed for the session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allowed_for_session: bool,
     pub unread: bool,
 }
 

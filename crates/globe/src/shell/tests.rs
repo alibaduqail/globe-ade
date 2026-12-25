@@ -233,6 +233,16 @@ fn click(cx: &mut VisualTestContext, selector: &'static str) {
     cx.simulate_click(p, Modifiers::default());
 }
 
+/// Presses a line of the menu that the thread's name opens, or the button of the
+/// same name if the bar shows one.
+fn pick(cx: &mut VisualTestContext, name: &'static str) {
+    if cx.debug_bounds(name).is_none() {
+        click(cx, "thread-name");
+        cx.run_until_parked();
+    }
+    click(cx, name);
+}
+
 fn swipe(cx: &mut VisualTestContext, x: f32, y: f32, phase: TouchPhase) {
     let position = cx
         .debug_bounds("card")
@@ -634,23 +644,23 @@ fn drafts_rename_and_archive_follow_the_selected_thread(cx: &mut TestAppContext)
     cx.simulate_keystrokes("secondary-n");
     assert_eq!(selected(cx).0, 2);
     click(cx, "thread-1");
-    click(cx, "rename");
+    pick(cx, "rename");
     cx.simulate_input("First change");
     cx.simulate_keystrokes("enter");
     // Opening it dropped the empty thread.
     assert_eq!(selected(cx), (1, "First change".into(), false));
-    click(cx, "rename");
+    pick(cx, "rename");
     cx.simulate_input("discarded");
     cx.simulate_keystrokes("escape");
     assert_eq!(selected(cx).1, "First change");
-    click(cx, "archive");
+    pick(cx, "archive");
     assert!(cx.debug_bounds("composer").is_none());
     click(cx, "new-thread");
     assert_eq!(selected(cx), (2, "New thread".into(), false));
     click(cx, "archived");
     click(cx, "thread-1");
     assert!(selected(cx).2);
-    click(cx, "archive");
+    pick(cx, "archive");
     assert!(!selected(cx).2);
     click(cx, "graph-toggle");
     click(cx, "back");
@@ -707,7 +717,17 @@ fn removing_a_space_saves_the_sent_prompt_before_the_next_ui_batch(cx: &mut Test
             s.engine.finish_saving();
         });
     });
+    let opened = |s: &Shell, cx: &gpui::App| {
+        let space = &s.spaces[s.active];
+        !space.threads[space.selected].read(cx).turns().is_empty()
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
     view.run_until_parked();
+    while !shell.read_with(view, opened) {
+        assert!(Instant::now() < deadline, "the thread never opened");
+        std::thread::sleep(Duration::from_millis(5));
+        view.run_until_parked();
+    }
     shell.read_with(view, |s, cx| {
         let space = &s.spaces[s.active];
         assert_eq!(space.threads.len(), 1);
@@ -809,7 +829,7 @@ fn commands_persist_for_only_their_space(cx: &mut TestAppContext) {
     w.simulate_path_prompt_response(|_| Some(vec![tmp.path().to_path_buf()]));
     w.run_until_parked();
     finish_slide(w);
-    click(w, "run");
+    pick(w, "run");
     w.simulate_input("echo setup");
     click(w, "run-save");
     let settings = crate::spaces::Settings::load(&file).unwrap();
@@ -820,8 +840,10 @@ fn commands_persist_for_only_their_space(cx: &mut TestAppContext) {
     w.run_until_parked();
     shell.read_with(w, |s, _| assert_eq!(s.spaces[1].threads.len(), 2));
 }
+mod answer_keys;
 mod cost;
 mod first_run;
+mod keyboard;
 mod lifecycle;
 mod sidebar;
 mod split;
@@ -897,7 +919,7 @@ fn command_bar_finds_named_threads_across_spaces(cx: &mut TestAppContext) {
     let (shell, w) = setup(cx);
     w.simulate_resize(size(px(1320.), px(840.)));
     w.run_until_parked();
-    click(w, "rename");
+    pick(w, "rename");
     w.simulate_input("Compare compiler output");
     click(w, "rename-save");
     click(w, "new-thread");
@@ -1087,7 +1109,7 @@ fn welcome_import_restores_a_chat_and_drops_the_placeholder(cx: &mut TestAppCont
         Some("sonnet")
     );
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while cx.debug_bounds("fresh-session").is_none() {
+    while cx.debug_bounds("fresh-session").is_none() || cx.debug_bounds("live-answer").is_none() {
         assert!(
             std::time::Instant::now() < deadline,
             "The imported conversation did not open"
@@ -1095,7 +1117,6 @@ fn welcome_import_restores_a_chat_and_drops_the_placeholder(cx: &mut TestAppCont
         std::thread::sleep(Duration::from_millis(10));
         cx.run_until_parked();
     }
-    assert!(cx.debug_bounds("live-answer").is_some());
     let chats = History::new(home).load(&project).unwrap();
     assert_eq!(chats.len(), 1);
     assert_eq!(

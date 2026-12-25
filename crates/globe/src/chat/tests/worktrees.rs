@@ -1,4 +1,4 @@
-use super::{History, Record, Worker, click, open, wait};
+use super::{History, Record, Worker, click, open, pick, wait};
 use globe_core::process::{Leftovers, Limit, capture};
 use gpui::{TestAppContext, px, size};
 use std::{
@@ -260,7 +260,7 @@ fn cancelling_a_queued_prompt_keeps_the_checkout_and_never_starts_the_agent(
             "base"
         );
     });
-    click(w, "archive");
+    pick(w, "archive");
     worker.finish();
     let record = History::new(storage).load(&root).unwrap().remove(0);
     assert!(record.archived && record.worktree().is_some());

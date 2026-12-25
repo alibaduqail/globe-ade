@@ -3,22 +3,25 @@
 //! takes the same events through [`Session::apply`](globe_core::session::Session::apply),
 //! and the rest as it is.
 
-use super::{Agent, Queue, Thread, checkout::Preparation, checkout::Step};
-use crate::{history::Record, models::Model};
+use super::{Agent, Thread, checkout::Preparation, checkout::Step, queue::Course};
+use crate::{
+    history::{Outline, Record},
+    models::Model,
+};
 use globe_core::{
     runtime::Settings,
-    session::{Command, Event, Request, Session},
+    session::{Command, Event, Grant, Request},
 };
 use serde::{Deserialize, Serialize};
 
 /// What a thread holds outside its record, as a copy needs it.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Live {
-    queue: Queue,
-    /// The number, model and settings of the running agent.
-    agent: Option<(u64, Model, Settings)>,
+    queue: Course,
+    agent: Option<Running>,
     pending: Option<Command>,
     stopping: bool,
+    opening: bool,
     preparing: Option<Step>,
     repository: bool,
     held: bool,
@@ -29,21 +32,31 @@ pub(crate) struct Live {
     default_model: Model,
 }
 
+/// The running agent, without its process.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Running {
+    id: u64,
+    model: Model,
+    settings: Settings,
+    allowed: Vec<Grant>,
+    forget: bool,
+}
+
 impl Thread {
     pub(crate) fn live(&self) -> Live {
         // Every field is named, so that a new one can't be missed.
         let Self {
-            record: _,
+            record,
             flight: _,
             delivered: _,
             log: _,
             default_model,
             archive: _,
-            queue,
             agent,
             agents: _,
             pending,
             stopping,
+            opening,
             preparing,
             repository,
             held,
@@ -51,6 +64,7 @@ impl Thread {
             error,
             save_error,
             dirty: _,
+            unsaved: _,
             last_save: _,
             retiring: _,
             executable: _,
@@ -59,12 +73,17 @@ impl Thread {
             tap: _,
         } = self;
         Live {
-            queue: queue.clone(),
-            agent: agent
-                .as_ref()
-                .map(|a| (a.id, a.model.clone(), a.settings.clone())),
+            queue: record.queue.course(),
+            agent: agent.as_ref().map(|agent| Running {
+                id: agent.id,
+                model: agent.model.clone(),
+                settings: agent.settings.clone(),
+                allowed: agent.allowed.clone(),
+                forget: agent.forget,
+            }),
             pending: pending.clone(),
             stopping: *stopping,
+            opening: *opening,
             preparing: preparing.as_ref().map(Preparation::step),
             repository: *repository,
             held: *held,
@@ -78,17 +97,20 @@ impl Thread {
 
     /// For a copy, which has no agent of its own.
     pub(crate) fn set_live(&mut self, live: Live) {
-        self.queue = live.queue;
-        self.agent = live.agent.map(|(id, model, settings)| Agent {
-            id,
-            model,
-            settings,
+        self.record.queue.set_course(live.queue);
+        self.agent = live.agent.map(|agent| Agent {
+            id: agent.id,
+            model: agent.model,
+            settings: agent.settings,
+            allowed: agent.allowed,
+            forget: agent.forget,
             runtime: None,
             // Closed: a copy hears its events from the engine.
             updates: async_channel::bounded(1).1,
         });
         self.pending = live.pending;
         self.stopping = live.stopping;
+        self.opening = live.opening;
         self.preparing = live.preparing.map(Preparation::of);
         self.repository = live.repository;
         self.held = live.held;
@@ -112,20 +134,32 @@ impl Thread {
         self.record.session.apply(event);
     }
 
-    /// Takes every field of the record but its session.
+    /// Takes every field of the record but its transcript.
     pub(crate) fn mirror_head(&mut self, mut head: Record) {
-        head.session = std::mem::replace(&mut self.record.session, Session::new());
-        head.saved = self.record.saved;
-        self.record = head;
+        head.session = std::mem::take(&mut self.record.session);
+        head.outline = self.record.outline.take();
+        self.mirror_whole(head);
     }
 
+    /// The queue's course comes with the rest of what is live.
     pub(crate) fn mirror_whole(&mut self, mut record: Record) {
         record.saved = self.record.saved;
+        record.queue.set_course(self.record.queue.course());
         self.record = record;
     }
 
+    /// Takes the outline of a transcript that the copy doesn't have. Returns
+    /// whether it is a new one.
+    pub(crate) fn mirror_outline(&mut self, outline: Outline) -> bool {
+        let new = self.record.outline.as_ref().is_some_and(|o| *o != outline);
+        if new {
+            self.record.outline = Some(outline);
+        }
+        new
+    }
+
     pub(crate) fn mirror_requests(&mut self, requests: Vec<Request>) {
-        let session = std::mem::replace(&mut self.record.session, Session::new());
+        let session = std::mem::take(&mut self.record.session);
         self.record.session = session.with_requests(requests);
     }
 

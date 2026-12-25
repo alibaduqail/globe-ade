@@ -2,7 +2,7 @@
 
 use super::{
     Agent, Effect, Refusal, Thread,
-    checkout::Purpose,
+    checkout::{Preparation, Purpose},
     submission::{Confirmed, Submission},
 };
 use crate::{accounts::Provider, history::Delivered, models::Catalog};
@@ -48,7 +48,7 @@ impl Thread {
             return Err(self.missing_provider());
         }
         // The model on the button must not move under a prompt that is already on its way.
-        if self.record.session.turns().is_empty() || self.choice().id.is_none() {
+        if self.record.unsent() || self.choice().id.is_none() {
             self.record.model = Some(model);
         }
         self.effects.push(Effect::Taken { queued: false });
@@ -63,12 +63,18 @@ impl Thread {
         catalog: &Catalog,
         mut submission: Submission,
     ) -> Result<(), Refusal> {
+        if !self.record.opened() {
+            self.open_transcript();
+            self.preparing = Some(Preparation::Opening(Some(submission)));
+            self.changed();
+            return Ok(());
+        }
         if let Some((id, asked)) = submission.id.take() {
             return self.record_delivery(id, asked, Purpose::Prompt(submission));
         }
         // On disk before the agent has it, or a crash would make Resume send it
         // twice without a word.
-        if self.queue.sending && self.archive.is_some() {
+        if self.record.queue.sending && self.archive.is_some() {
             return self.record_first(Purpose::Prompt(submission));
         }
         match self.in_workspace(Purpose::Prompt(submission))? {
@@ -113,6 +119,10 @@ impl Thread {
                 return Err(self.missing_provider());
             };
             let resume = self.record.resume(&model);
+            let started = match &self.archive {
+                Some(archive) => archive.note_agent(),
+                None => Box::new(|_| ()),
+            };
             let (runtime, updates) = match model.provider {
                 Provider::Claude => runtime::start_claude(
                     program,
@@ -120,6 +130,7 @@ impl Thread {
                     &self.record.session,
                     resume,
                     settings.clone(),
+                    started,
                 ),
                 Provider::Codex => runtime::start_codex(
                     program,
@@ -128,6 +139,7 @@ impl Thread {
                     resume,
                     model.backend.clone(),
                     settings.clone(),
+                    started,
                 ),
             };
             self.agents += 1;
@@ -138,6 +150,8 @@ impl Thread {
                 model,
                 settings,
                 runtime: Some(runtime),
+                allowed: Vec::new(),
+                forget: false,
                 updates,
             });
         }
@@ -189,10 +203,12 @@ impl Thread {
     /// Stops the running reply and holds the queue. A prompt that still waits for
     /// its folder is dropped, and its text stays where it was.
     pub fn stop(&mut self) -> Result<(), Refusal> {
-        self.queue.paused = true;
+        self.record.queue.paused = true;
         let mut cancelled = false;
         if let Some(pending) = &mut self.preparing {
-            pending.cancel_prompt();
+            if let Some(submission) = pending.cancel_prompt() {
+                self.refuse(submission, Refusal::Failed("Not sent.".into()));
+            }
             self.pause_queue();
             self.changed();
             cancelled = true;

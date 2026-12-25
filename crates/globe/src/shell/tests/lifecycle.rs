@@ -1,5 +1,5 @@
 //! What puts a thread in the sidebar, and what takes it out again.
-use super::{click, drag, finish_slide, setup};
+use super::{click, drag, finish_slide, pick, setup};
 use crate::{
     chat::{Chat, State, Summary},
     history::{History, Record, millis},
@@ -30,9 +30,9 @@ fn window(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
     (shell, w)
 }
 
-fn exchange() -> [Event; 2] {
+fn exchange(prompt: &str) -> [Event; 2] {
     [
-        Event::Sent(Command::Prompt("Go".into())),
+        Event::Sent(Command::Prompt(prompt.into())),
         Event::TurnFinished {
             outcome: Outcome::Completed,
         },
@@ -40,8 +40,14 @@ fn exchange() -> [Event; 2] {
 }
 
 fn converse(chat: &Entity<Chat>, w: &mut VisualTestContext) {
+    send(chat, "Go", w);
+}
+
+fn send(chat: &Entity<Chat>, prompt: &str, w: &mut VisualTestContext) {
     w.update(|window, cx| {
-        chat.update(cx, |chat, cx| chat.feed(exchange().into(), window, cx));
+        chat.update(cx, |chat, cx| {
+            chat.feed(exchange(prompt).into(), window, cx)
+        });
     });
     w.run_until_parked();
 }
@@ -98,7 +104,7 @@ impl Saved {
     fn record(&self, title: &str, age: u64) -> Record {
         let mut record = Record::new(self.root());
         record.title = title.into();
-        for event in exchange() {
+        for event in exchange("Go") {
             record.session.apply(event);
         }
         record.updated_ms = millis(SystemTime::now()) - age;
@@ -107,12 +113,20 @@ impl Saved {
 
     /// Opens the project and waits for its threads.
     fn open(&self, shell: &Entity<Shell>, w: &mut VisualTestContext) {
+        self.open_on(None, shell, w);
+    }
+
+    /// Opens the project on the thread that was on screen last.
+    fn open_on(&self, last: Option<&Record>, shell: &Entity<Shell>, w: &mut VisualTestContext) {
         w.update(|window, cx| {
             shell.update(cx, |s, cx| {
                 if s.engine.archive().is_none() {
                     s.use_storage(self.storage.path().into(), cx);
                 }
                 s.open_folders(vec![self.root()], window, cx);
+                if let Some(last) = last {
+                    s.spaces[s.active].project.last_thread = Some(last.id.clone());
+                }
             })
         });
         self.sync(shell, w);
@@ -123,7 +137,9 @@ impl Saved {
     fn sync(&self, shell: &Entity<Shell>, w: &mut VisualTestContext) {
         // Over a link, the engine has heard the window first.
         shell.read_with(w, |s, _| s.engine.sync());
-        let last = shell.read_with(w, |s, _| s.engine.archive().unwrap().load("/none".into()));
+        let last = shell.read_with(w, |s, _| {
+            s.engine.archive().unwrap().load("/none".into(), None)
+        });
         last.recv_blocking().unwrap().unwrap();
         w.run_until_parked();
     }
@@ -202,10 +218,10 @@ fn a_new_thread_with_real_state_stays_when_the_user_leaves(cx: &mut TestAppConte
     let (shell, w) = window(cx);
     conversations(&shell, w, 1);
     click(w, "new-thread");
-    click(w, "pin");
+    pick(w, "pin");
     click(w, "thread-1");
     click(w, "new-thread");
-    click(w, "rename");
+    pick(w, "rename");
     w.simulate_input("Named");
     click(w, "rename-save");
     click(w, "thread-2");
@@ -219,7 +235,7 @@ fn a_new_thread_with_real_state_stays_when_the_user_leaves(cx: &mut TestAppConte
 fn a_draft_leads_the_list_with_a_highlight_until_it_is_cleared(cx: &mut TestAppContext) {
     let (shell, w) = window(cx);
     conversations(&shell, w, 2);
-    click(w, "pin");
+    pick(w, "pin");
     click(w, "new-thread");
     assert!(w.debug_bounds("thread-0").is_none());
     w.simulate_input("Fix the login redirect");
@@ -300,11 +316,46 @@ fn a_draft_survives_a_restart(cx: &mut TestAppContext) {
         titles(&shell, w, |chat| chat.drafted),
         ["Fix the login redirect now"]
     );
-    converse(&selected(&shell, w), w);
+    send(&selected(&shell, w), "Fix the login redirect now", w);
     saved.reopen(&shell, w);
     assert_eq!(saved.drafts(), [""]);
     assert_eq!(titles(&shell, w, |chat| chat.drafted), Vec::<String>::new());
-    assert_eq!(titles(&shell, w, |_| true), ["Go"]);
+    assert_eq!(titles(&shell, w, |_| true), ["Fix the login redirect now"]);
+}
+
+#[gpui::test]
+fn unsent_text_in_a_thread_with_replies_survives_a_restart(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let saved = Saved::new();
+    saved.history().save(&saved.record("Real", DAY)).unwrap();
+    let (shell, w) = window(cx);
+    saved.open(&shell, w);
+    let composer = |shell: &Entity<Shell>, w: &VisualTestContext| {
+        selected(shell, w).read_with(w, |chat, cx| chat.draft_text(cx).unwrap())
+    };
+    w.simulate_input("Next, the tests");
+    w.executor().advance_clock(Duration::from_secs(1));
+    w.run_until_parked();
+    saved.sync(&shell, w);
+    assert_eq!(saved.drafts(), ["Next, the tests"]);
+
+    saved.reopen(&shell, w);
+    assert_eq!(composer(&shell, w), "Next, the tests");
+    // It is no new thread, so the list doesn't call it a draft.
+    assert_eq!(titles(&shell, w, |chat| chat.drafted), Vec::<String>::new());
+
+    // Sending other words, as a phone can, leaves these alone.
+    converse(&selected(&shell, w), w);
+    saved.reopen(&shell, w);
+    assert_eq!(composer(&shell, w), "Next, the tests");
+
+    w.simulate_keystrokes(CLEAR);
+    w.simulate_input("Go");
+    converse(&selected(&shell, w), w);
+    assert_eq!(composer(&shell, w), "");
+    saved.reopen(&shell, w);
+    assert_eq!(composer(&shell, w), "");
+    assert_eq!(saved.drafts(), [""]);
 }
 
 #[gpui::test]
@@ -348,7 +399,7 @@ fn settling_opens_the_next_thread_and_a_message_reopens_it(cx: &mut TestAppConte
     click(w, "thread-1");
     assert!(w.debug_bounds("settled").is_none());
 
-    click(w, "settle");
+    pick(w, "settle");
     assert!(middle.read_with(w, |chat, _| chat.summary().settled));
     assert_eq!(selected(&shell, w), oldest);
     assert!(w.debug_bounds("settled").is_some());
@@ -361,7 +412,7 @@ fn settling_opens_the_next_thread_and_a_message_reopens_it(cx: &mut TestAppConte
     click(w, "settled");
     assert!(w.debug_bounds("thread-1").is_some());
     assert!(w.debug_bounds("settled-note").is_some());
-    assert!(w.debug_bounds("pin").is_none());
+    assert!(!middle.read_with(w, |chat, cx| chat.offers("pin", cx)));
     assert!(w.debug_bounds("composer").is_some());
 
     converse(&middle, w);
@@ -380,7 +431,7 @@ fn settling_the_last_thread_leaves_an_empty_one(cx: &mut TestAppContext) {
     assert_eq!(titles(&shell, w, |chat| chat.settled), ["Go"]);
     // Nothing to settle in an empty thread.
     w.simulate_keystrokes(SETTLE);
-    assert!(w.debug_bounds("settle").is_none());
+    assert!(!selected(&shell, w).read_with(w, |chat, cx| chat.offers("settle", cx)));
     assert_eq!(thread_count(&shell, w), 2);
 
     w.simulate_keystrokes(COMMANDS);
@@ -461,11 +512,11 @@ fn a_week_without_activity_settles_a_thread(cx: &mut TestAppContext) {
     ] {
         history.save(record).unwrap();
     }
-    // The newest file is the thread Globe opens, whatever its age.
-    std::thread::sleep(Duration::from_millis(20));
-    history.save(&saved.record("On screen", 8 * DAY)).unwrap();
+    // Globe opens the thread that was on screen, whatever its age.
+    let last = saved.record("On screen", 8 * DAY);
+    history.save(&last).unwrap();
     let (shell, w) = window(cx);
-    saved.open(&shell, w);
+    saved.open_on(Some(&last), &shell, w);
     assert_eq!(titles(&shell, w, |chat| chat.settled), ["Old", "Older"]);
     assert_eq!(
         titles(&shell, w, |chat| chat.open()),
@@ -519,7 +570,7 @@ fn an_unused_thread_with_a_worktree_is_set_aside(cx: &mut TestAppContext) {
     // Its folder is still in reach, and writing in it makes it a draft.
     click(w, "settled");
     click(w, "thread-0");
-    assert!(w.debug_bounds("settle").is_none());
+    assert!(!selected(&shell, w).read_with(w, |chat, cx| chat.offers("settle", cx)));
     w.simulate_input("Use it");
     w.run_until_parked();
     assert_eq!(titles(&shell, w, |chat| chat.drafted), ["Use it"]);
@@ -557,6 +608,23 @@ fn a_reopened_thread_stays_open_after_a_restart(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_name_opens_a_menu_and_escape_returns_to_the_draft(cx: &mut TestAppContext) {
+    let (shell, w) = window(cx);
+    conversations(&shell, w, 1);
+    click(w, "thread-name");
+    w.run_until_parked();
+    for line in ["pin", "rename", "run", "settle", "archive"] {
+        assert!(w.debug_bounds(line).is_some(), "{line}");
+    }
+    w.simulate_keystrokes("escape");
+    w.run_until_parked();
+    assert!(w.debug_bounds("name-menu").is_none());
+    w.simulate_input("Next");
+    let draft = selected(&shell, w).read_with(w, |chat, cx| chat.draft_text(cx));
+    assert_eq!(draft.as_deref(), Some("Next"));
+}
+
+#[gpui::test]
 fn the_title_keeps_its_room_in_a_narrow_pane(cx: &mut TestAppContext) {
     let (shell, w) = window(cx);
     conversations(&shell, w, 3);
@@ -590,10 +658,10 @@ fn an_archived_draft_loses_its_highlight(cx: &mut TestAppContext) {
     w.simulate_input("Later");
     w.run_until_parked();
     assert!(w.debug_bounds("draft-line-0").is_some());
-    click(w, "archive");
+    pick(w, "archive");
     assert!(w.debug_bounds("thread-0").is_some());
     assert!(w.debug_bounds("draft-line-0").is_none());
-    click(w, "archive");
+    pick(w, "archive");
     assert!(w.debug_bounds("draft-line-0").is_some());
     assert_eq!(titles(&shell, w, |chat| chat.drafted), ["Later"]);
 }

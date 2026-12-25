@@ -37,11 +37,32 @@ actions!(
         SettleThread,
         PreviousSpace,
         NextSpace,
+        NextThread,
+        PreviousThread,
+        PaneLeft,
+        PaneRight,
         EditSpace,
+        AllowRequest,
+        StopReply,
         Quit,
         StopAndQuit
     ]
 );
+
+/// The keys that allow a request, as its button shows them.
+pub(crate) fn allow_keys(cx: &App) -> String {
+    shortcuts::label(&AllowRequest, cx)
+}
+
+/// The keys that settle a thread, as a menu shows them.
+pub(crate) fn settle_keys(cx: &App) -> String {
+    shortcuts::label(&SettleThread, cx)
+}
+
+/// The keys that open the terminal, as a tooltip shows them.
+pub(crate) fn terminal_keys(cx: &App) -> String {
+    shortcuts::label(&ToggleTerminal, cx)
+}
 
 pub(crate) fn register_menu(cx: &mut App) {
     shortcuts::bind(cx);
@@ -54,6 +75,8 @@ pub(crate) fn register_menu(cx: &mut App) {
     cx.set_menus([Menu::new("globe").items([
         MenuItem::action("Command bar…", OpenCommands),
         MenuItem::action("New thread", NewThread),
+        MenuItem::action("Next thread", NextThread),
+        MenuItem::action("Previous thread", PreviousThread),
         MenuItem::action("Settle or reopen thread", SettleThread),
         MenuItem::action("Toggle terminal", ToggleTerminal),
         MenuItem::action("Import projects…", ImportProjects),
@@ -118,7 +141,10 @@ struct Space {
     threads: Vec<Entity<Chat>>,
     pane_scroll: ScrollHandle,
     column: Entity<Pane>,
+    list_scroll: ScrollHandle,
     selected: usize,
+    /// The sidebar has yet to scroll to the thread the keyboard moved to.
+    reveal: bool,
     restore_latest: bool,
     show_settled: bool,
     show_archived: bool,
@@ -189,8 +215,11 @@ pub struct Shell {
     subscriptions: Entity<Subscriptions>,
     phone: Entity<PhoneAccess>,
     swipe: Swipe,
+    /// The allow key has been pressed and not yet let go.
+    allow_down: bool,
     slide: Option<Slide>,
     error: Option<&'static str>,
+    crashed: Option<startup::Crash>,
     unread: unread::Unread,
 }
 
@@ -208,6 +237,7 @@ impl Shell {
             damage,
             settings,
             worker,
+            crashed,
             threads,
             phone,
             host,
@@ -217,7 +247,6 @@ impl Shell {
             Some(_) => Engine::linked(worker),
             None => Engine::new(worker),
         };
-        let unclean = claim.as_ref().is_some_and(|claim| claim.unclean);
         let host = host::Host::new(host, claim);
         if !test {
             // Decoding the artwork for the Dock takes longer than building the
@@ -232,8 +261,8 @@ impl Shell {
             switcher: Self::pane(Self::switcher, cx),
             icon: settings.icon,
             sidebar_width: settings.sidebar_width,
-            // A collapsed sidebar would hide what couldn't be read.
-            sidebar_collapsed: settings.sidebar_collapsed && damage.is_none(),
+            // A collapsed sidebar would hide what went wrong.
+            sidebar_collapsed: settings.sidebar_collapsed && damage.is_none() && crashed.is_none(),
             sidebar_drag_offset: None,
             peek: None,
             finder: None,
@@ -257,20 +286,16 @@ impl Shell {
             focus: cx.focus_handle(),
             subscriptions: cx.new(Subscriptions::new),
             swipe: Swipe::default(),
+            allow_down: false,
             slide: None,
             error: None,
+            crashed,
             unread: unread::Unread::new(damage),
         };
         for project in settings.projects {
             this.insert(project, window, cx);
         }
         this.share_spaces();
-        // A window that didn't close may have died drawing its last thread.
-        if unclean {
-            for space in &mut this.spaces {
-                space.restore_latest = false;
-            }
-        }
         for (index, reply) in threads {
             this.receive_threads(index, reply, window, cx);
         }
@@ -402,8 +427,11 @@ impl Shell {
             threads: vec![chat],
             pane_scroll: ScrollHandle::new(),
             column: Self::pane(Self::space_column, cx),
+            list_scroll: ScrollHandle::new(),
             selected: 0,
-            restore_latest: true,
+            reveal: false,
+            // The thread on screen may be what Globe can't draw.
+            restore_latest: self.crashed.is_none(),
             show_settled: false,
             show_archived: false,
         });
@@ -985,6 +1013,11 @@ impl Render for Shell {
                         (welcome::Step::Accounts, "enter") => {
                             this.welcome_step(welcome::Step::Projects, w, cx)
                         }
+                        (welcome::Step::Projects, "enter")
+                            if this.picker.as_ref().is_none_or(|p| p.selected().is_empty()) =>
+                        {
+                            this.choose_folder(w, cx)
+                        }
                         (welcome::Step::Projects, "escape") => {
                             this.welcome_step(welcome::Step::Accounts, w, cx)
                         }
@@ -1061,6 +1094,8 @@ impl Render for Shell {
                         cx.stop_propagation();
                     }
                 }));
+            root = Self::keyboard(root, cx);
+            root = Self::answer_keys(root, cx);
         }
         let listener = cx.listener(Self::on_swipe);
         root = root.child(
@@ -1112,11 +1147,13 @@ impl Render for Shell {
     }
 }
 
+mod answer_keys;
 mod commands;
 mod dial;
 mod finder;
 mod host;
 mod imports;
+mod keyboard;
 mod pane;
 mod peek;
 mod phone;

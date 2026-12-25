@@ -72,6 +72,11 @@ pub struct Status {
     pub model: Model,
     pub effort: Option<String>,
     pub permissions: Permissions,
+    /// The running reply's, when they differ from `permissions`.
+    pub running_permissions: Option<Permissions>,
+    /// The running agent holds something the person at the computer allowed for
+    /// the session.
+    pub allowed_for_session: bool,
     pub unread: bool,
 }
 
@@ -96,6 +101,8 @@ impl Status {
             model: thread.model(catalog),
             effort: thread.level(catalog),
             permissions: record.permissions,
+            running_permissions: thread.still_running_on(),
+            allowed_for_session: !thread.allowed().is_empty(),
             unread: summary.unread,
         }
     }
@@ -143,11 +150,15 @@ impl Engine {
 impl ThreadHandle {
     /// Watches this thread. With the cursor of an earlier watch, it starts with
     /// only what that one missed, if the engine still has it. A thread that was
-    /// shut down pushes nothing and its channel is closed.
-    pub fn watch(&self, after: Option<&Cursor>) -> ThreadWatch {
+    /// shut down pushes nothing and its channel is closed. There is nothing to
+    /// watch before [`ThreadHandle::opened`].
+    pub fn watch(&self, after: Option<&Cursor>) -> Option<ThreadWatch> {
         let (sender, pushes) = async_channel::bounded(THREAD_BACKLOG);
         let run = &self.engine.0.run;
         let mut inner = self.lock();
+        if !inner.thread.record().opened() {
+            return None;
+        }
         inner.thread.start_log();
         let record = inner.thread.record();
         let seq = record.session.event_count();
@@ -177,7 +188,7 @@ impl ThreadHandle {
             });
             watched.pushes.push(sender);
         }
-        ThreadWatch {
+        Some(ThreadWatch {
             cursor: Cursor {
                 run: run.clone(),
                 seq,
@@ -185,7 +196,7 @@ impl ThreadHandle {
             start,
             status,
             pushes,
-        }
+        })
     }
 
     /// Tells this thread's watchers what is new. Runs under its lock.

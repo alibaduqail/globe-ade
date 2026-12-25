@@ -3,7 +3,7 @@ use std::io::{self, Error};
 use serde_json::{Value, json};
 
 use super::{Items, field};
-use crate::session::{Ask, Choice, Decision, Event, Question, RequestId, ToolCallId};
+use crate::session::{Ask, Choice, Decision, Event, Grant, Question, RequestId, ToolCallId};
 
 #[derive(Default)]
 pub(super) struct Requests {
@@ -18,7 +18,10 @@ struct Pending {
 }
 
 enum Reply {
-    Approval,
+    /// Whether the request offered to remember the answer for the session.
+    Approval {
+        for_session: bool,
+    },
     Permissions(Value),
     Questions(Vec<(String, String)>),
 }
@@ -42,10 +45,11 @@ impl Requests {
             ));
         }
         let reason = params["reason"].as_str().map(str::to_owned);
-        let permission = |tool: &str, input: Value| Ask::Permission {
+        let permission = |tool: &str, input: Value, grants: Vec<Grant>| Ask::Permission {
             tool: tool.to_owned(),
             input,
             description: reason.clone(),
+            grants,
         };
         let (ask, reply) = match method {
             "item/commandExecution/requestApproval" => {
@@ -69,7 +73,12 @@ impl Requests {
                 if !input["command"].is_string() && !input["networkApprovalContext"].is_object() {
                     return Ok(None);
                 }
-                (permission("Shell", input), Reply::Approval)
+                let grants = command_grants(params, &input);
+                let for_session = !grants.is_empty();
+                (
+                    permission("Shell", input, grants),
+                    Reply::Approval { for_session },
+                )
             }
             "item/fileChange/requestApproval" => {
                 // The panel promises one operation. A grantRoot may grant access for the session.
@@ -83,12 +92,17 @@ impl Requests {
                 if !params["grantRoot"].is_null() {
                     return Ok(None);
                 }
-                (permission("Edit files", input.clone()), Reply::Approval)
+                let grants = file_grants(input);
+                let for_session = !grants.is_empty();
+                (
+                    permission("Edit files", input.clone(), grants),
+                    Reply::Approval { for_session },
+                )
             }
             "item/permissions/requestApproval" if params["permissions"].is_object() => {
                 let input = json!({"cwd":params["cwd"], "permissions":params["permissions"], "environmentId":params["environmentId"]});
                 (
-                    permission("extra permissions for this turn", input),
+                    permission("extra permissions for this turn", input, Vec::new()),
                     Reply::Permissions(params["permissions"].clone()),
                 )
             }
@@ -131,9 +145,17 @@ impl Requests {
             .position(|pending| pending.request == *request)?;
         let pending = self.open.remove(i);
         let result = match (pending.reply, decision) {
-            (Reply::Approval, Decision::Allow { .. }) => json!({"decision":"accept"}),
-            (Reply::Approval, Decision::Deny { .. }) => json!({"decision":"decline"}),
-            (Reply::Permissions(permissions), Decision::Allow { .. }) => {
+            (Reply::Approval { for_session: true }, Decision::AllowForSession { .. }) => {
+                json!({"decision":"acceptForSession"})
+            }
+            (Reply::Approval { .. }, Decision::Allow { .. } | Decision::AllowForSession { .. }) => {
+                json!({"decision":"accept"})
+            }
+            (Reply::Approval { .. }, Decision::Deny { .. }) => json!({"decision":"decline"}),
+            (
+                Reply::Permissions(permissions),
+                Decision::Allow { .. } | Decision::AllowForSession { .. },
+            ) => {
                 json!({"permissions":permissions,"scope":"turn"})
             }
             (Reply::Permissions(_), Decision::Deny { .. }) => {
@@ -152,6 +174,57 @@ impl Requests {
             }
         };
         Some(json!({"id":pending.wire_id,"result":result}))
+    }
+}
+
+/// What `acceptForSession` would cover for a command. Codex lists the answers
+/// a request takes, and leaves it out for most commands.
+fn command_grants(params: &Value, input: &Value) -> Vec<Grant> {
+    let offered = params["availableDecisions"]
+        .as_array()
+        .is_some_and(|all| all.iter().any(|d| d == "acceptForSession"));
+    if !offered || params["kind"] == "humanCommand" || !params["additionalPermissions"].is_null() {
+        return Vec::new();
+    }
+    let text = |value: &Value| value.as_str().filter(|t| !t.is_empty()).map(str::to_owned);
+    let network = &params["networkApprovalContext"];
+    let grant = if network.is_object() {
+        let host = text(&network["host"]);
+        let protocol = text(&network["protocol"]);
+        host.zip(protocol)
+            .map(|(host, protocol)| Grant::Host { host, protocol })
+    } else {
+        let command = text(&input["command"]);
+        let folder = text(&input["cwd"]);
+        command
+            .zip(folder)
+            .map(|(command, folder)| Grant::Command { command, folder })
+    };
+    grant.into_iter().collect()
+}
+
+/// For a file change, `acceptForSession` covers every later change to the same
+/// files, deleting them included. Each of them has to be named.
+fn file_grants(input: &Value) -> Vec<Grant> {
+    let named = input["changes"].as_array().and_then(|changes| {
+        let mut files = Vec::new();
+        for change in changes {
+            files.push(
+                change["path"]
+                    .as_str()
+                    .filter(|p| !p.is_empty())?
+                    .to_owned(),
+            );
+            let moved = &change["kind"]["move_path"];
+            if !moved.is_null() {
+                files.push(moved.as_str()?.to_owned());
+            }
+        }
+        Some(files)
+    });
+    match named {
+        Some(files) if !files.is_empty() => vec![Grant::Files(files)],
+        _ => Vec::new(),
     }
 }
 

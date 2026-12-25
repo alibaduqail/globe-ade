@@ -4,6 +4,7 @@
 use std::{
     fs,
     io::{self, BufWriter, Write},
+    os::unix::fs::OpenOptionsExt,
     path::Path,
 };
 use tempfile::NamedTempFile;
@@ -23,4 +24,27 @@ pub fn prepare(
     writer.flush()?;
     drop(writer);
     Ok(file)
+}
+
+/// Adds to the end of a private file, which it makes if need be, and waits
+/// until the disk has it. After an error, some of it may be there.
+#[expect(clippy::disallowed_methods, reason = "the mode keeps it private")]
+pub fn append(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// Renames a file or folder out of the way, never over another one.
+pub fn set_aside(path: &Path) -> io::Result<()> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let mut names = (1..).map(|n| path.with_file_name(format!("{name}.kept-{n}")));
+    match names.find(|path| !path.exists()) {
+        Some(free) => fs::rename(path, free),
+        None => Err(io::ErrorKind::AlreadyExists.into()),
+    }
 }

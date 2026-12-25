@@ -10,7 +10,7 @@
     clippy::indexing_slicing
 )]
 
-mod agents;
+pub mod crash;
 mod host;
 mod log;
 pub mod phone;

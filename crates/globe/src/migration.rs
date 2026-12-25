@@ -1,6 +1,6 @@
 use crate::{
     accounts::Provider,
-    history::{History, Origin, Record, Source},
+    history::{History, Origin, Record, Source, millis},
     models::Model,
     spaces::Profile,
 };
@@ -9,6 +9,7 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 use uuid::Uuid;
 
@@ -173,10 +174,10 @@ fn persist(mut data: Data, history: &History, roots: &[PathBuf], options: Option
     if options.history {
         let projects = imports.len();
         imports.retain(|root, project| {
-            let Ok(records) = history.load(root) else {
+            let Ok(listing) = history.list(root) else {
                 return false;
             };
-            for record in records {
+            for record in listing.records {
                 project.include(record);
             }
             true
@@ -208,9 +209,8 @@ fn persist(mut data: Data, history: &History, roots: &[PathBuf], options: Option
         {
             continue;
         }
-        let updated = thread.updated_ms;
         let record = thread.into_record(options);
-        match history.import(&record, updated) {
+        match history.import(&record) {
             Ok(true) => {
                 project.include(record);
                 report.imported += 1;
@@ -249,6 +249,10 @@ impl Thread {
     fn into_record(self, options: Options) -> Record {
         let t3 = self.is_t3();
         let mut record = Record::new(self.root);
+        record.updated_ms = match u64::try_from(self.updated_ms) {
+            Ok(known @ 1..) => known,
+            _ => millis(SystemTime::now()),
+        };
         record.id = Uuid::new_v5(
             &Uuid::NAMESPACE_URL,
             format!("globe/import/{}", self.id).as_bytes(),

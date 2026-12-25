@@ -5,17 +5,17 @@
 //! owner calls its operations, then carries out what [`Thread::take_effects`]
 //! returns and feeds the results back.
 
-use crate::history::Delivery;
 use crate::{
     archive::{Archive, Created},
-    history::{Delivered, Record, Source},
+    history::{Delivered, Delivery, Record, Source},
     models::{Catalog, Model},
+    store::{Row, Unopened},
 };
 use checkout::Purpose;
 use globe_core::{
     git::{Checked, Workspace},
-    runtime::{Permissions, Runtime, Settings, Update},
-    session::{BlockId, Command, Decision, Event, Outcome, Status, TurnState},
+    runtime::{Runtime, Settings, Update},
+    session::{BlockId, Command, Decision, Event, Grant, Outcome, Session, Status, TurnState},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -26,8 +26,10 @@ use std::{
 
 mod action;
 mod checkout;
+mod grants;
 mod log;
 mod mirror;
+mod permissions;
 mod prompts;
 mod queue;
 mod requests;
@@ -42,7 +44,11 @@ pub use log::{Change, TurnHeader};
 pub(crate) use mirror::Live;
 pub use queue::Queue;
 pub use requests::{Reply, denial};
-pub(crate) use submission::Submission;
+use submission::Submission;
+
+/// The longest that text an agent sent stays only in memory. It leaves time for
+/// the save, so that a crash loses at most 2 s of it.
+const SAVE_EVERY: Duration = Duration::from_millis(1500);
 
 /// What the agent is doing, or how its last turn ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,7 +143,7 @@ pub enum Refusal {
     Paused,
     /// The thread has no prompts yet.
     Unsent,
-    /// The first prompt fixed this.
+    /// The thread has started, and only the computer changes this now.
     Sent,
     /// The model, effort or permissions are no longer what the prompt was written under.
     SettingsChanged,
@@ -168,6 +174,10 @@ pub enum Effect {
     /// A new agent. Feed what it says to [`Thread::receive`] while
     /// [`Thread::agent`] still returns this number, and drop the rest.
     Agent(u64, async_channel::Receiver<Update>),
+    /// Run [`Archive::open`] off the owner's thread, then call [`Thread::opened`].
+    Open(Archive, Unopened),
+    /// The transcript is here now, or an error says why not.
+    Opened,
     /// Run [`Workspace::check`] off the owner's thread, then call [`Thread::checked`].
     Check(Workspace),
     /// Wait for the new worktree, then call [`Thread::created`].
@@ -188,6 +198,11 @@ struct Agent {
     settings: Settings,
     /// Gone once [`Thread::halt`] ended the process.
     runtime: Option<Runtime>,
+    /// What it no longer asks about. See [`Thread::allowed`].
+    allowed: Vec<Grant>,
+    /// The thread's permissions changed while it held a grant, so it ends as
+    /// soon as it has no reply to finish.
+    forget: bool,
     updates: async_channel::Receiver<Update>,
 }
 
@@ -208,12 +223,13 @@ pub struct Thread {
     log: Option<log::Log>,
     default_model: Model,
     archive: Option<Archive>,
-    queue: Queue,
     agent: Option<Agent>,
     /// Numbers the agents, so that what an old one still says can be told apart.
     agents: u64,
     pending: Option<Command>,
     stopping: bool,
+    /// The transcript is being read.
+    opening: bool,
     preparing: Option<Preparation>,
     /// Whether the project was found in a Git repository.
     repository: bool,
@@ -225,6 +241,8 @@ pub struct Thread {
     error: Option<String>,
     save_error: bool,
     dirty: bool,
+    /// The events since the last save.
+    unsaved: Vec<Row>,
     last_save: Instant,
     executable: Option<PathBuf>,
     effects: Vec<Effect>,
@@ -245,7 +263,6 @@ impl Thread {
     pub fn new(record: Record, archive: Option<Archive>, default_model: Model) -> Self {
         Self {
             repository: record.worktree().is_some(),
-            queue: Queue::left(record.queued.clone()),
             record,
             default_model,
             archive,
@@ -253,6 +270,7 @@ impl Thread {
             agents: 0,
             pending: None,
             stopping: false,
+            opening: false,
             preparing: None,
             held: false,
             retiring: false,
@@ -260,6 +278,7 @@ impl Thread {
             error: None,
             save_error: false,
             dirty: false,
+            unsaved: Vec::new(),
             last_save: Instant::now(),
             executable: None,
             effects: Vec::new(),
@@ -268,6 +287,57 @@ impl Thread {
             delivered: None,
             log: None,
             tap: None,
+        }
+    }
+
+    /// Reads the transcript, unless it is here already.
+    pub fn open_transcript(&mut self) {
+        if let Some(archive) = &self.archive
+            && !self.record.opened()
+            && !self.opening
+        {
+            self.opening = true;
+            let transcript = archive.unopened(&self.record);
+            self.effects.push(Effect::Open(archive.clone(), transcript));
+        }
+    }
+
+    /// The result of an [`Effect::Open`].
+    pub fn opened(&mut self, catalog: &Catalog, result: Result<Session, String>) {
+        self.opening = false;
+        let waiting = match self.preparing.take() {
+            Some(Preparation::Opening(waiting)) => {
+                self.changed();
+                waiting
+            }
+            other => {
+                self.preparing = other;
+                None
+            }
+        };
+        match result {
+            Ok(session) => {
+                self.record.open_with(session);
+                if let Some(submission) = waiting {
+                    // A failure shows in `error`.
+                    let _ = self.send_prompt(catalog, submission);
+                }
+            }
+            Err(error) => {
+                if let Some(submission) = waiting {
+                    self.refuse(submission, Refusal::Failed(error.clone()));
+                }
+                self.fail_folder(error);
+            }
+        }
+        // By itself this changes nothing that a list shows.
+        self.effects.push(Effect::Opened);
+    }
+
+    /// Tells a remote client that its prompt did not go.
+    fn refuse(&mut self, submission: Submission, why: Refusal) {
+        if let Some((id, _)) = submission.id {
+            self.delivered = Some((id, Err(why)));
         }
     }
 
@@ -422,7 +492,7 @@ impl Thread {
             Status::Working => State::Running,
             Status::Interrupting => State::Stopping,
             _ if self.error.is_some() || self.save_error => State::Error,
-            _ => match self.record.session.turns().last().map(|turn| &turn.state) {
+            _ => match self.record.last_turn() {
                 Some(TurnState::Finished(Outcome::Completed)) => State::Done,
                 Some(TurnState::Finished(Outcome::Failed { .. })) => State::Failed,
                 Some(_) => State::Stopped,
@@ -470,7 +540,7 @@ impl Thread {
             return Err(Refusal::Busy);
         }
         self.agent = None;
-        self.queue.paused = true;
+        self.record.queue.paused = true;
         self.record.archived = !self.record.archived;
         if !self.archived() {
             self.record.touch();
@@ -505,7 +575,7 @@ impl Thread {
 
     /// Settles a thread that nobody has used for a week, or a new one that has
     /// a worktree and no text. `in_use` is the owner's reason to keep it, such as
-    /// an open terminal or unsent words. This skips the save, because the next
+    /// an open terminal. This skips the save, because the next
     /// launch reaches the same answer. Returns whether it did.
     pub fn settle_if_idle(&mut self, now_ms: u64, in_use: bool) -> bool {
         let idle = self.would_settle(now_ms, in_use);
@@ -522,7 +592,8 @@ impl Thread {
             && !self.busy()
             && !self.unread
             && !in_use
-            && self.queue.is_empty()
+            && self.record.queue.is_empty()
+            && self.record.draft.trim().is_empty()
     }
 
     fn settle(&mut self) {
@@ -532,32 +603,10 @@ impl Thread {
         self.record.settled = true;
     }
 
-    /// The first prompt settles it, so it can't change under a prompt that is on its way.
-    pub fn can_set_permissions(&self) -> bool {
-        self.record.unsent() && !self.archived() && !self.busy()
-    }
-
-    pub fn set_permissions(&mut self, permissions: Permissions) -> Result<(), Refusal> {
-        if !self.can_set_permissions() {
-            return Err(match () {
-                () if !self.record.unsent() => Refusal::Sent,
-                () if self.archived() => Refusal::Archived,
-                () => Refusal::Busy,
-            });
-        }
-        if self.record.permissions != permissions {
-            self.record.permissions = permissions;
-            self.error = None;
-            self.save();
-            self.changed();
-        }
-        Ok(())
-    }
-
-    /// Keeps the unsent text of a thread with no turns yet. Returns whether it
-    /// did, and then the owner calls [`Thread::save_if_dirty`] once typing pauses.
+    /// Keeps the text in the composer. Returns whether it changed, and then the
+    /// owner calls [`Thread::save_if_dirty`] once typing pauses.
     pub fn keep_draft(&mut self, text: &str) -> bool {
-        if !self.record.unsent() {
+        if self.record.draft == text {
             return false;
         }
         self.record.draft = text.to_owned();
@@ -571,7 +620,7 @@ impl Thread {
     /// New threads have no history entry until the first save. A persistent
     /// group needs the thread ID even when the composer still holds a draft.
     pub fn remember(&mut self) {
-        if self.record.session.turns().is_empty() && self.preparing.is_none() {
+        if self.record.unsent() && self.preparing.is_none() {
             self.save();
         }
     }
@@ -579,22 +628,21 @@ impl Thread {
     pub fn save(&mut self) {
         self.last_save = Instant::now();
         self.dirty = false;
-        self.record.queued = self.queue.messages().clone();
         if let Some(archive) = &self.archive {
-            let reply = archive.save(&self.record);
+            let reply = archive.save(&self.record, std::mem::take(&mut self.unsaved));
             self.effects.push(Effect::Save(reply));
         }
+    }
+
+    /// When what isn't saved yet has to be.
+    pub(crate) fn save_due(&self) -> Option<Instant> {
+        self.dirty.then(|| self.last_save + SAVE_EVERY)
     }
 
     pub fn save_if_dirty(&mut self) {
         if self.dirty {
             self.save();
         }
-    }
-
-    /// Whether what changed has waited `age` since the last save.
-    pub(crate) fn unsaved_for(&self, age: Duration) -> bool {
-        self.dirty && self.last_save.elapsed() >= age
     }
 
     /// The result of an [`Effect::Save`].
@@ -628,13 +676,14 @@ impl Thread {
                 },
             );
         }
-        if let Event::Sent(Command::Prompt(text)) = &event
-            && self.record.unsent()
-        {
-            if self.record.untitled() {
+        if let Event::Sent(Command::Prompt(text)) = &event {
+            if self.record.unsent() && self.record.untitled() {
                 self.record.name_after(text);
             }
-            self.record.draft.clear();
+            // Words written since then are still unsent.
+            if self.record.draft == *text {
+                self.record.draft.clear();
+            }
         }
         if matches!(
             event,
@@ -651,6 +700,10 @@ impl Thread {
             .map(|_| log::Before::new(&event, &self.record.session));
         if let Some(tap) = &mut self.tap {
             tap.push(event.clone());
+        }
+        if self.archive.is_some() {
+            let seq = self.record.session.event_count();
+            self.unsaved.push(Row::new(seq, event.clone()));
         }
         self.record.session.apply(event);
         if let (Some(log), Some(before)) = (&mut self.log, before) {
@@ -707,8 +760,7 @@ impl Thread {
         let Some(archive) = &self.archive else {
             return Err(self.fail_folder("Globe storage is unavailable. Nothing was sent.".into()));
         };
-        self.record.queued = self.queue.messages().clone();
-        let reply = archive.save(&self.record);
+        let reply = archive.save(&self.record, std::mem::take(&mut self.unsaved));
         self.last_save = Instant::now();
         self.dirty = false;
         self.preparing = Some(Preparation::Recording(Some(purpose)));
@@ -778,7 +830,9 @@ impl Thread {
 
     /// Ends the agent's process. What it already said can still be received.
     pub(crate) fn halt(&mut self) -> Option<Runtime> {
-        self.agent.as_mut()?.runtime.take()
+        let agent = self.agent.as_mut()?;
+        agent.allowed.clear();
+        agent.runtime.take()
     }
 
     /// Starts keeping recent events. Without a watcher nothing is kept.
@@ -844,6 +898,10 @@ impl Thread {
                     decision: Decision::Deny { message },
                     ..
                 }) => self.effects.push(Effect::Declined(message.clone())),
+                Event::Sent(Command::Answer {
+                    decision: Decision::AllowForSession { grants, .. },
+                    ..
+                }) => self.remember_grants(grants),
                 Event::ResumeFailed => {
                     self.lost = true;
                     self.error = Some(self.lost_message(&model));
@@ -864,7 +922,7 @@ impl Thread {
                 }
                 Event::ProcessExited { .. } => {
                     // A follow-up still waiting on its worktree check starts a new process.
-                    let unsent = self.queue.sending && self.pending.is_none();
+                    let unsent = self.record.queue.sending && self.pending.is_none();
                     if !completed && !unsent {
                         self.pause_queue();
                     }
@@ -882,7 +940,9 @@ impl Thread {
                 self.pending = None;
             }
         }
-        if self.dirty && (checkpoint || self.last_save.elapsed() >= Duration::from_secs(2)) {
+        self.retire_agent();
+        // The owner calls [`Thread::save_if_dirty`] when it is due and the agent pauses.
+        if self.dirty && (checkpoint || self.last_save.elapsed() >= SAVE_EVERY) {
             self.save()
         }
         if completed {
@@ -901,7 +961,11 @@ impl Thread {
 
     /// Stops the agent and keeps everything it said. Nothing is left to carry out.
     pub fn shutdown(&mut self) {
-        self.preparing = None;
+        if let Some(mut preparing) = self.preparing.take()
+            && let Some(submission) = preparing.cancel_prompt()
+        {
+            self.refuse(submission, Refusal::Failed("Not sent.".into()));
+        }
         self.pending = None;
         self.stopping = false;
         if let Some(agent) = self.agent.take() {
@@ -927,11 +991,10 @@ impl Thread {
         }
         // The writer has ended, so a prompt it didn't report never went.
         self.pause_queue();
-        self.record.queued = self.queue.messages().clone();
         if self.dirty
             && let Some(archive) = &self.archive
         {
-            let _ = archive.save(&self.record);
+            let _ = archive.save(&self.record, std::mem::take(&mut self.unsaved));
             self.dirty = false;
         }
         self.effects.clear();
@@ -955,7 +1018,7 @@ impl Thread {
     #[cfg(feature = "test-support")]
     pub fn drain_saves(&self) {
         if let Some(archive) = &self.archive {
-            let _ = archive.load("/nowhere".into()).recv_blocking();
+            let _ = archive.load("/nowhere".into(), None).recv_blocking();
         }
     }
 }

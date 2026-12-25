@@ -311,6 +311,8 @@ fn request(
             tool,
             input,
             description,
+            // A phone can't give one, so it isn't offered any.
+            grants: _,
         } => protocol::Ask::Permission {
             tool: tool.clone(),
             input: input.clone(),
@@ -342,6 +344,14 @@ fn request(
     })
 }
 
+fn permissions(permissions: Permissions) -> protocol::Permissions {
+    match permissions {
+        Permissions::Manual => protocol::Permissions::Manual,
+        Permissions::Auto => protocol::Permissions::Auto,
+        Permissions::Bypass => protocol::Permissions::Bypass,
+    }
+}
+
 pub(crate) fn status(status: &engine::Status) -> Option<protocol::Status> {
     let deny_text = match status.decline_carries_reply {
         true => protocol::DenyText::Sent,
@@ -369,12 +379,10 @@ pub(crate) fn status(status: &engine::Status) -> Option<protocol::Status> {
         settings: protocol::Settings {
             model: model(&status.model)?,
             effort: status.effort.as_deref().and_then(word),
-            permissions: match status.permissions {
-                Permissions::Manual => protocol::Permissions::Manual,
-                Permissions::Auto => protocol::Permissions::Auto,
-                Permissions::Bypass => protocol::Permissions::Bypass,
-            },
+            permissions: permissions(status.permissions),
         },
+        running_permissions: status.running_permissions.map(permissions),
+        allowed_for_session: status.allowed_for_session,
         unread: status.unread,
     })
 }

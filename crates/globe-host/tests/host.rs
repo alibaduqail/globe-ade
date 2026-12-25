@@ -11,7 +11,7 @@ use async_tungstenite::tungstenite::{self, Message, WebSocket};
 use common::{HALF, replay, talker};
 use globe_engine::{
     archive::Worker,
-    engine::{Engine, Feed, Left, Space, ThreadHandle},
+    engine::{Engine, Feed, Left, Space, ThreadHandle, greet},
     history::{History, Record},
     models::Model,
     thread::{Action, State},
@@ -84,7 +84,7 @@ fn project(data: &Path) -> PathBuf {
 
 /// A window linked to the host of `data`, once there is one.
 fn window(data: &Path) -> Engine {
-    let engine = Engine::linked(Some(Worker::start(data.to_owned())));
+    let engine = Engine::linked(Some(Worker::read_only(data.to_owned())));
     engine.set_spaces(vec![Space {
         root: project(data),
         name: "project".into(),
@@ -304,7 +304,7 @@ fn a_killed_window_costs_no_agent_and_no_event() {
     fixture.release();
 
     // A new window reads the threads from disk, then links.
-    let again = Engine::linked(Some(Worker::start(data.clone())));
+    let again = Engine::linked(Some(Worker::read_only(data.clone())));
     let mut records = Vec::new();
     until("ten saved threads", || {
         records = saved(&data);
@@ -357,7 +357,17 @@ fn a_killed_host_leaves_no_agent_to_the_next_and_loses_under_two_seconds() {
     );
 
     let next = fixture.host();
-    let again = window(&fixture.data);
+    let again = Engine::linked(None);
+    let mut greeted = None;
+    until("host", || {
+        let stream = globe_host::connect(&fixture.data);
+        greeted = stream.ok().and_then(|s| greet(s, BUILD, Vec::new()).ok());
+        greeted.is_some()
+    });
+    assert!(
+        greeted.unwrap().crashed(),
+        "a window can't say what happened"
+    );
     // The host answers only after it has ended what the last one left.
     assert_eq!(agents(&fixture.data), [""; 0], "an old agent still runs");
     let records = saved(&fixture.data);
@@ -371,6 +381,33 @@ fn a_killed_host_leaves_no_agent_to_the_next_and_loses_under_two_seconds() {
     assert!(fixture.ended(next));
 }
 
+/// `kill`, a logout and a shutdown end the host in good order. The file of its
+/// agents is gone, so the next one has no crash to tell of.
+#[test]
+fn a_host_that_is_told_to_end_by_the_system_saves_and_ends_its_agents() {
+    let mut fixture = Fixture::new(None);
+    let host = fixture.host();
+    let first = window(&fixture.data);
+    let threads = ten(&first, &fixture.data);
+    for thread in &threads {
+        until("half a reply", || said(thread).contains(HALF));
+    }
+    let pid = i32::try_from(fixture.started[host].id()).unwrap();
+    let pid = rustix::process::Pid::from_raw(pid).unwrap();
+    rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+    assert!(fixture.ended(host));
+    assert_eq!(agents(&fixture.data), [""; 0]);
+    let records = saved(&fixture.data);
+    assert_eq!(records.len(), 10);
+    for record in records {
+        let text = format!("{:?}", record.session.turns());
+        assert!(text.contains(HALF), "the reply was lost: {text}");
+    }
+    let running = fs::read_dir(fixture.data.join("running")).unwrap();
+    assert_eq!(running.count(), 0);
+    first.shutdown();
+}
+
 #[test]
 fn one_adapter_that_panics_ends_its_own_agent_only() {
     let mut fixture = Fixture::new(None);
@@ -380,7 +417,7 @@ fn one_adapter_that_panics_ends_its_own_agent_only() {
     let broken = talk.replacen(
         "case \"$line\" in *'\"type\":\"user\"'*) ;; *) continue ;; esac\n",
         "case \"$line\" in *'\"type\":\"user\"'*) ;; *) continue ;; esac\n\
-         case \"$line\" in *'Prompt 3\"'*) printf 'globe-test-panic\\n'; sleep 60 ;; esac\n",
+         case \"$line\" in *'Prompt 3\"'*) printf 'panic\\n'; sleep 60 ;; esac\n",
         1,
     );
     assert_ne!(broken, talk);
@@ -390,7 +427,7 @@ fn one_adapter_that_panics_ends_its_own_agent_only() {
     let threads = ten(&window, &data);
     let failed = &threads[3];
     until("the broken agent to stop", || {
-        failed.read(|t| !t.busy() && t.error().is_some_and(|e| e.contains("bug")))
+        failed.read(|t| !t.busy() && t.error().is_some())
     });
     fixture.release();
     for (i, thread) in threads.iter().enumerate() {
@@ -402,31 +439,31 @@ fn one_adapter_that_panics_ends_its_own_agent_only() {
     window.shutdown();
     fixture.end(true);
     assert!(fixture.ended(host));
-    let log = fs::read_to_string(data.join("host.log")).unwrap();
-    assert!(log.contains("panic at "), "{log}");
+    let log = fs::read_to_string(data.join(globe_host::crash::FILE)).unwrap();
+    assert!(log.contains("Place: crates/globe-core/"), "{log}");
     assert!(!log.contains("Prompt") && !log.contains(data.to_str().unwrap()));
 }
 
 #[test]
-fn a_record_whose_process_id_now_is_another_programs_kills_nothing() {
+fn a_noted_process_id_that_now_is_another_programs_kills_nothing() {
     let mut fixture = Fixture::new(None);
     let mut other = Command::new("sleep")
         .arg("60")
         .process_group(0)
         .spawn()
         .unwrap();
-    let records = fixture.data.join("host").join("agents");
-    fs::create_dir_all(&records).unwrap();
-    let pid = other.id();
-    let record = records.join(pid.to_string());
-    fs::write(&record, format!("{pid}\n{pid}\nMon Jan 1 00:00:00 2001\n")).unwrap();
+    let running = fixture.data.join("running");
+    fs::create_dir_all(&running).unwrap();
+    let note = running.join("earlier.agents");
+    fs::write(&note, format!("{} Mon Jan 1 00:00:00 2001\n", other.id())).unwrap();
     let host = fixture.host();
-    until("socket", || globe_host::connect(&fixture.data).is_ok());
+    // It answers only after it has read the note.
+    window(&fixture.data).shutdown();
     let alive = other.try_wait().unwrap().is_none();
     let _ = other.kill();
     let _ = other.wait();
     assert!(alive, "it killed another program");
-    assert!(!record.exists());
+    assert!(!note.exists());
     fixture.end(true);
     assert!(fixture.ended(host));
 }

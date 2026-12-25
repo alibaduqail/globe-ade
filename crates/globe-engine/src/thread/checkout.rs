@@ -15,6 +15,8 @@ pub(super) enum Purpose {
 /// A step that takes time. It has no purpose once that was cancelled, or when
 /// the user only asked for a worktree.
 pub(super) enum Preparation {
+    /// Reading the transcript that a prompt goes on from.
+    Opening(Option<Submission>),
     /// Writing down a queued or a remote client's prompt before it goes anywhere.
     Recording(Option<Purpose>),
     Creating(Option<Purpose>),
@@ -25,6 +27,7 @@ pub(super) enum Preparation {
 /// it is under way.
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub(super) enum Step {
+    Opening,
     Recording,
     /// Whether something waits for the folder.
     Creating(bool),
@@ -34,6 +37,7 @@ pub(super) enum Step {
 impl Preparation {
     pub fn step(&self) -> Step {
         match self {
+            Self::Opening(_) => Step::Opening,
             Self::Recording(_) => Step::Recording,
             Self::Creating(purpose) => Step::Creating(purpose.is_some()),
             Self::Checking(purpose) => Step::Checking(purpose.is_some()),
@@ -44,6 +48,7 @@ impl Preparation {
     pub fn of(step: Step) -> Self {
         let purpose = |waits: bool| waits.then_some(Purpose::Folder);
         match step {
+            Step::Opening => Self::Opening(None),
             Step::Recording => Self::Recording(None),
             Step::Creating(waits) => Self::Creating(purpose(waits)),
             Step::Checking(waits) => Self::Checking(purpose(waits)),
@@ -52,6 +57,7 @@ impl Preparation {
 
     pub fn label(&self) -> &'static str {
         match self {
+            Self::Opening(_) => "Opening…",
             Self::Recording(_) => "Sending…",
             Self::Creating(None) | Self::Checking(None) => "Finishing setup…",
             Self::Creating(_) => "Creating worktree…",
@@ -59,10 +65,13 @@ impl Preparation {
         }
     }
 
-    pub fn cancel_prompt(&mut self) {
+    /// Returns the prompt if nothing was written down about it yet.
+    pub fn cancel_prompt(&mut self) -> Option<Submission> {
         match self {
+            Self::Opening(submission) => submission.take(),
             Self::Recording(purpose) | Self::Creating(purpose) | Self::Checking(purpose) => {
                 *purpose = None;
+                None
             }
         }
     }
@@ -113,7 +122,7 @@ impl Thread {
 
     /// Whether the thread may still move to its own worktree, if it is in Git.
     pub fn can_branch(&self) -> bool {
-        (self.record.session.turns().is_empty()
+        (self.record.unsent()
             || self.record.origin.as_ref().is_some_and(|origin| {
                 self.record
                     .sources

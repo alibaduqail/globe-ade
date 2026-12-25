@@ -9,14 +9,15 @@ use globe_core::runtime::{Permissions, Settings};
 use serde::{Deserialize, Serialize};
 
 /// The fields stay private to this file: [`Submission::confirm`] is the only way
-/// to get the prompt out for sending.
+/// to get the prompt out for sending. A queued one is saved with its thread.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct Submission {
+pub(super) struct Submission {
     /// It was on its way when this was saved. Read back, that means nobody
     /// knows whether the agent got it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub leaving: bool,
     /// The change id of a remote client's prompt, until it is on record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<(String, Delivered)>,
     /// The level the user picked, if any. `effort` is the one that runs.
     chosen: Option<String>,

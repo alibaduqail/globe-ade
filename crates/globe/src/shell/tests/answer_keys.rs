@@ -1,0 +1,595 @@
+//! Allowing a request and stopping a reply from the keyboard. A scripted
+//! Claude Code asks, and records what it is told.
+use super::{click, pick, setup};
+use crate::{
+    chat::{Chat, State},
+    shell::Shell,
+};
+use gpui::{
+    Entity, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, OperatingSystem, PlatformInfo,
+    PlatformTarget, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px, size,
+};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    time::{Duration, Instant},
+};
+
+/// Longer than a request takes to accept the key.
+const SETTLED: Duration = Duration::from_millis(600);
+const TURN: &str = "tab-1";
+
+struct Agent {
+    chat: Entity<Chat>,
+    dir: tempfile::TempDir,
+}
+
+impl Agent {
+    /// What the CLI has been told since its prompt, such as `r1 allow`.
+    fn told(&self) -> Vec<String> {
+        let sent = fs::read_to_string(self.dir.path().join("received")).unwrap_or_default();
+        // The shell writes a long line in parts, so the last one can be cut off.
+        sent.split_inclusive('\n')
+            .filter(|line| line.ends_with('\n'))
+            .filter_map(|line| {
+                let line: Value = serde_json::from_str(line).unwrap();
+                match line["type"].as_str()? {
+                    "control_response" => Some(format!(
+                        "{} {}",
+                        line["response"]["request_id"].as_str()?,
+                        line["response"]["response"]["behavior"].as_str()?
+                    )),
+                    "control_request" => Some(line["request"]["subtype"].as_str()?.to_owned()),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    fn state(&self, cx: &mut VisualTestContext) -> State {
+        self.chat.read_with(cx, |chat, _| chat.summary().state)
+    }
+
+    fn draft(&self, cx: &mut VisualTestContext) -> String {
+        self.chat
+            .read_with(cx, |chat, cx| chat.draft_text(cx).unwrap())
+    }
+}
+
+fn bash(command: &str) -> Value {
+    json!({ "tool_name": "Bash", "input": { "command": command } })
+}
+
+fn question() -> Value {
+    json!({ "tool_name": "AskUserQuestion", "input": { "questions": [{
+        "question": "Tabs or spaces?",
+        "header": "Indent",
+        "multiSelect": false,
+        "options": [
+            { "label": "Tabs", "description": "Tab characters." },
+            { "label": "Spaces", "description": "Space characters." },
+        ],
+    }] } })
+}
+
+fn selected(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> Entity<Chat> {
+    shell.read_with(cx, |s, _| {
+        let space = &s.spaces[s.active];
+        space.threads[space.selected].clone()
+    })
+}
+
+/// Lets the CLI and the app talk until `done`.
+fn wait(
+    cx: &mut VisualTestContext,
+    what: &str,
+    mut done: impl FnMut(&mut VisualTestContext) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    cx.run_until_parked();
+    while !done(cx) {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+        cx.executor().advance_clock(Duration::from_millis(12));
+        cx.run_until_parked();
+    }
+}
+
+/// Sends a prompt in the selected thread to a CLI that asks for `requests` at
+/// once, numbered `r1` and up, and never finishes the reply.
+fn send(shell: &Entity<Shell>, cx: &mut VisualTestContext, requests: &[Value]) -> Agent {
+    cx.executor().allow_parking();
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("claude");
+    let init = json!({ "type": "system", "subtype": "init", "session_id": TURN,
+        "cwd": dir.path(), "model": "claude-haiku-5-5", "tools": [] });
+    let mut script = format!("#!/bin/sh\nset -eu\nIFS= read -r line\nprintf '%s\\n' '{init}'\n");
+    for (i, request) in requests.iter().enumerate() {
+        let mut request = request.clone();
+        request["subtype"] = "can_use_tool".into();
+        request["tool_use_id"] = format!("c{}", i + 1).into();
+        let line = json!({ "type": "control_request",
+            "request_id": format!("r{}", i + 1), "request": request });
+        script.push_str(&format!("printf '%s\\n' '{line}'\n"));
+    }
+    script.push_str(&format!(
+        "while IFS= read -r line; do printf '%s\\n' \"$line\" >> '{}'; done\n",
+        dir.path().join("received").display()
+    ));
+    globe_testing::script(&program, &script);
+    let chat = selected(shell, cx);
+    cx.simulate_input("Go");
+    cx.update(|window, cx| chat.update(cx, |chat, cx| chat.submit_to(program, window, cx)));
+    let expected = if requests.is_empty() {
+        State::Running
+    } else {
+        State::Waiting
+    };
+    let agent = Agent { chat, dir };
+    wait(cx, "the reply", |cx| {
+        agent.state(cx) == expected
+            && agent.draft(cx).is_empty()
+            && (requests.is_empty() || cx.debug_bounds("request").is_some())
+    });
+    agent
+}
+
+/// One thread in a project of its own, so that no worktree is made.
+fn open(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext, tempfile::TempDir) {
+    let (shell, cx) = setup(cx);
+    cx.simulate_resize(size(px(1320.), px(840.)));
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path().to_owned();
+    cx.update(|window, cx| {
+        shell.update(cx, |s, cx| s.open_folders(vec![root], window, cx));
+    });
+    cx.run_until_parked();
+    (shell, cx, project)
+}
+
+/// Command on macOS and Control on Linux, with `name`.
+fn chord(cx: &mut VisualTestContext, name: &str) -> Keystroke {
+    Keystroke {
+        modifiers: cx.update(|_, cx| Modifiers::secondary_key(cx)),
+        key: name.into(),
+        key_char: None,
+    }
+}
+
+/// The allow key goes down, again if `is_held`.
+fn down(cx: &mut VisualTestContext, is_held: bool) {
+    let keystroke = chord(cx, "enter");
+    cx.simulate_event(KeyDownEvent {
+        keystroke,
+        is_held,
+        prefer_character_input: false,
+    });
+    cx.run_until_parked();
+}
+
+fn up(cx: &mut VisualTestContext) {
+    let keystroke = chord(cx, "enter");
+    cx.simulate_event(KeyUpEvent { keystroke });
+}
+
+/// One press and release of the allow key.
+fn allow(cx: &mut VisualTestContext) {
+    down(cx, false);
+    up(cx);
+    cx.run_until_parked();
+}
+
+fn stop(cx: &mut VisualTestContext) {
+    let keystroke = chord(cx, ".");
+    cx.simulate_event(KeyDownEvent {
+        keystroke,
+        is_held: false,
+        prefer_character_input: false,
+    });
+    cx.run_until_parked();
+}
+
+fn pass(cx: &mut VisualTestContext, time: Duration) {
+    cx.executor().advance_clock(time);
+    cx.run_until_parked();
+}
+
+fn frame(cx: &mut VisualTestContext) {
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    cx.run_until_parked();
+}
+
+/// The next request of `agent` is on screen.
+fn next_request(agent: &Agent, cx: &mut VisualTestContext) {
+    wait(cx, "the next request", |cx| {
+        agent.state(cx) == State::Waiting && cx.debug_bounds("request").is_some()
+    });
+}
+
+fn told(agent: &Agent, cx: &mut VisualTestContext, expected: &[&str]) {
+    wait(cx, "the CLI to be told", |_| {
+        agent.told().len() >= expected.len()
+    });
+    assert_eq!(agent.told(), expected);
+}
+
+#[gpui::test]
+fn the_allow_key_allows_the_request_and_leaves_the_draft(cx: &mut TestAppContext) {
+    let (shell, cx, _project) = open(cx);
+    let agent = send(&shell, cx, &[bash("ls")]);
+    cx.simulate_input("and then the tests");
+    pass(cx, SETTLED);
+    allow(cx);
+    told(&agent, cx, &["r1 allow"]);
+    assert_eq!(agent.draft(cx), "and then the tests");
+    // A second press right after was not meant for the composer either.
+    allow(cx);
+    assert_eq!(agent.draft(cx), "and then the tests");
+    // Later, it queues the draft as it always has. The pause starts once the chat
+    // hears that the agent has the answer, which comes from a thread of the engine.
+    wait(cx, "the key to queue the draft", |cx| {
+        pass(cx, SETTLED);
+        allow(cx);
+        agent.draft(cx).is_empty()
+    });
+    assert_eq!(agent.told(), ["r1 allow"]);
+}
+
+#[gpui::test]
+fn a_request_that_just_appeared_does_not_take_the_allow_key(cx: &mut TestAppContext) {
+    let (shell, cx, _project) = open(cx);
+    let agent = send(&shell, cx, &[bash("ls")]);
+    cx.simulate_input("not for the request");
+    allow(cx);
+    assert_eq!(agent.state(cx), State::Waiting);
+    pass(cx, Duration::from_millis(400));
+    // Drawing the sidebar again must not start the wait over.
+    shell.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    allow(cx);
+    assert_eq!(agent.state(cx), State::Waiting);
+    assert_eq!(agent.draft(cx), "not for the request");
+    pass(cx, Duration::from_millis(100));
+    allow(cx);
+    told(&agent, cx, &["r1 allow"]);
+    assert_eq!(agent.draft(cx), "not for the request");
+}
+
+#[gpui::test]
+fn a_request_that_replaced_another_does_not_take_the_allow_key(cx: &mut TestAppContext) {
+    let (shell, cx, _project) = open(cx);
+    let agent = send(&shell, cx, &[bash("ls"), bash("rm -r build")]);
+    pass(cx, SETTLED);
+    allow(cx);
+    next_request(&agent, cx);
+    allow(cx);
+    assert_eq!(agent.state(cx), State::Waiting);
+    pass(cx, SETTLED);
+    allow(cx);
+    told(&agent, cx, &["r1 allow", "r2 allow"]);
+}
+
+#[gpui::test]
+fn a_held_allow_key_answers_one_request(cx: &mut TestAppContext) {
+    let (shell, cx, _project) = open(cx);
+    let agent = send(&shell, cx, &[bash("ls"), bash("rm -r build")]);
+    cx.simulate_input("unsent");
+    pass(cx, SETTLED);
+    down(cx, false);
+    next_request(&agent, cx);
+    pass(cx, SETTLED);
+    for _ in 0..3 {
+        down(cx, true);
+        pass(cx, SETTLED);
+    }
+    assert_eq!(agent.state(cx), State::Waiting);
+    assert_eq!(agent.draft(cx), "unsent");
+    told(&agent, cx, &["r1 allow"]);
+    // Held on after the last request has gone, it doesn't queue the draft.
+    up(cx);
+    down(cx, false);
+    told(&agent, cx, &["r1 allow", "r2 allow"]);
+    pass(cx, SETTLED);
+    down(cx, true);
+    assert_eq!(agent.draft(cx), "unsent");
+}
+
+/// X11 sends a held key again and again, each time as a new press.
+#[gpui::test]
+fn on_linux_a_press_without_a_release_is_a_held_key(cx: &mut TestAppContext) {
+    cx.set_platform_info(PlatformInfo {
+        os: OperatingSystem::Linux,
+        target: PlatformTarget::Native,
+    });
+    let (shell, cx, _project) = open(cx);
+    let agent = send(&shell, cx, &[bash("ls"), bash("rm -r build")]);
+    pass(cx, SETTLED);
+    down(cx, false);
+    next_request(&agent, cx);
+    pass(cx, SETTLED);
+    down(cx, false);
+    assert_eq!(agent.state(cx), State::Waiting);
+    up(cx);
+    down(cx, false);
+    told(&agent, cx, &["r1 allow", "r2 allow"]);
+}
+
+/// macOS reports no release for a key let go while Command is down, and marks
+/// its repeats.
+#[gpui::test]
+fn on_macos_a_second_tap_counts_while_command_stays_down(cx: &mut TestAppContext) {
+    cx.set_platform_info(PlatformInfo {
+        os: OperatingSystem::Mac,
+        target: PlatformTarget::Native,
+    });
+    let (shell, cx, _project) = open(cx);
+    let agent = send(&shell, cx, &[bash("ls"), bash("rm -r build")]);
+    pass(cx, SETTLED);
+    down(cx, false);
+    next_request(&agent, cx);
+    pass(cx, SETTLED);
+    down(cx, false);
+    told(&agent, cx, &["r1 allow", "r2 allow"]);
+}
+
+#[gpui::test]
+fn the_allow_key_reads_to_the_end_before_it_allows(cx: &mut TestAppContext) {
+    let (shell, cx, _project) = open(cx);
+    let commands = (1..=80).map(|i| format!("echo step {i}\n"));
+    let agent = send(&shell, cx, &[bash(&commands.collect::<String>())]);
+    frame(cx);
+    assert!(cx.debug_bounds("more-below").is_some());
+    let mut presses = 0;
+    while cx.debug_bounds("more-below").is_some() {
+        presses += 1;
+        assert!(presses < 100, "the key never reached the end");
+        pass(cx, SETTLED);
+        allow(cx);
+        frame(cx);
+        assert_eq!(agent.state(cx), State::Waiting);
+    }
+    // A screen at a time, so that no line is skipped.
+    assert!(presses > 3, "{presses}");
+    // The last lines have only just come into view.
+    allow(cx);
+    assert_eq!(agent.state(cx), State::Waiting);
+    pass(cx, SETTLED);
+    allow(cx);
+    told(&agent, cx, &["r1 allow"]);
+}
+
+#[gpui::test]
+fn the_allow_key_answers_a_question_once_every_part_has_a_choice(cx: &mut TestAppContext) {
+    let (shell, cx, _project) = open(cx);
+    let agent = send(&shell, cx, &[question()]);
+    pass(cx, SETTLED);
+    allow(cx);
+    assert_eq!(agent.state(cx), State::Waiting);
+    // The click moves the focus out of the composer.
+    click(cx, "choice-0-1");
+    allow(cx);
+    told(&agent, cx, &["r1 allow"]);
+    let sent = fs::read_to_string(agent.dir.path().join("received")).unwrap();
+    assert!(sent.contains(r#""Tabs or spaces?":"Spaces""#), "{sent}");
+}
+
+#[gpui::test]
+fn the_stop_key_stops_the_reply_and_leaves_the_draft(cx: &mut TestAppContext) {
+    let (shell, cx, _project) = open(cx);
+    let agent = send(&shell, cx, &[]);
+    cx.simulate_input("for later");
+    cx.simulate_keystrokes("escape");
+    assert_eq!(agent.state(cx), State::Running);
+    stop(cx);
+    assert_eq!(agent.state(cx), State::Stopping);
+    assert_eq!(agent.draft(cx), "for later");
+    told(&agent, cx, &["interrupt"]);
+}
+
+#[gpui::test]
+fn the_stop_key_does_nothing_when_nothing_runs(cx: &mut TestAppContext) {
+    let (shell, cx, _project) = open(cx);
+    let chat = selected(&shell, cx);
+    cx.simulate_input("for later");
+    stop(cx);
+    chat.read_with(cx, |chat, cx| {
+        assert_eq!(chat.summary().state, State::Draft);
+        assert_eq!(chat.draft_text(cx).as_deref(), Some("for later"));
+    });
+}
+
+#[gpui::test]
+fn what_is_in_front_of_the_chat_keeps_both_keys(cx: &mut TestAppContext) {
+    let (shell, cx, _project) = open(cx);
+    let agent = send(&shell, cx, &[bash("ls")]);
+    let pressed = |cx: &mut VisualTestContext, what: &str| {
+        pass(cx, SETTLED);
+        // Stop first: the other key may be the way to choose and close.
+        stop(cx);
+        allow(cx);
+        assert_eq!(agent.state(cx), State::Waiting, "{what}");
+        assert_eq!(selected(&shell, cx), agent.chat, "{what}");
+    };
+
+    cx.simulate_keystrokes("secondary-k");
+    // The key also picks an entry, so leave none to pick.
+    cx.simulate_input("zzzz");
+    pressed(cx, "command bar");
+    cx.simulate_keystrokes("secondary-k");
+    cx.simulate_keystrokes("secondary-,");
+    pressed(cx, "settings");
+    cx.simulate_keystrokes("escape");
+    click(cx, "choose-model");
+    pressed(cx, "model picker");
+    cx.simulate_keystrokes("escape");
+    let row = cx.debug_bounds("thread-0").unwrap().center();
+    cx.simulate_mouse_down(row, gpui::MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(row, gpui::MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("thread-menu").is_some());
+    pressed(cx, "thread menu");
+    cx.simulate_keystrokes("escape");
+    click(cx, "space-menu");
+    cx.simulate_input("zzzz");
+    pressed(cx, "list of spaces");
+    cx.simulate_keystrokes("escape");
+    pick(cx, "rename");
+    pass(cx, SETTLED);
+    allow(cx);
+    assert_eq!(agent.state(cx), State::Waiting, "rename");
+
+    pass(cx, SETTLED);
+    allow(cx);
+    told(&agent, cx, &["r1 allow"]);
+}
+
+#[gpui::test]
+fn both_keys_act_on_the_focused_pane(cx: &mut TestAppContext) {
+    let (shell, cx, _project) = open(cx);
+    let first = send(&shell, cx, &[bash("ls")]);
+    cx.simulate_keystrokes("secondary-n");
+    let second = send(&shell, cx, &[bash("pwd")]);
+    let id = first.chat.entity_id();
+    cx.update(|window, cx| {
+        shell.update(cx, |s, cx| s.split_with_current(id, window, cx));
+    });
+    cx.run_until_parked();
+    let focus = |cx: &mut VisualTestContext, agent: &Agent| {
+        let chat = agent.chat.clone();
+        cx.update(|window, cx| {
+            chat.update(cx, |chat, cx| {
+                chat.draft_focus(window, cx).focus(window, cx)
+            });
+        });
+        pass(cx, SETTLED);
+    };
+
+    focus(cx, &first);
+    allow(cx);
+    told(&first, cx, &["r1 allow"]);
+    assert_eq!(second.state(cx), State::Waiting);
+    focus(cx, &second);
+    stop(cx);
+    assert_eq!(second.state(cx), State::Stopping);
+    assert_eq!(first.state(cx), State::Running);
+    told(&second, cx, &["interrupt"]);
+    assert_eq!(first.told(), ["r1 allow"]);
+}
+
+#[gpui::test]
+fn the_allow_key_needs_the_request_in_view(cx: &mut TestAppContext) {
+    let (shell, cx, _project) = open(cx);
+    let first = send(&shell, cx, &[bash("ls")]);
+    cx.simulate_keystrokes("secondary-n");
+    let id = first.chat.entity_id();
+    // Narrow enough that the two panes scroll.
+    cx.simulate_resize(size(px(900.), px(700.)));
+    cx.update(|window, cx| {
+        shell.update(cx, |s, cx| s.split_with_current(id, window, cx));
+    });
+    cx.run_until_parked();
+    frame(cx);
+    let scroll = |cx: &mut VisualTestContext, x: f32| {
+        cx.simulate_event(ScrollEvent {
+            position: point(px(600.), px(300.)),
+            delta: ScrollDelta::Pixels(point(px(x), px(0.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        frame(cx);
+    };
+    // The pane with the request keeps the focus while it is scrolled away.
+    let chat = first.chat.clone();
+    cx.update(|window, cx| {
+        chat.update(cx, |chat, cx| {
+            chat.draft_focus(window, cx).focus(window, cx)
+        });
+    });
+    cx.run_until_parked();
+    let shown = cx.debug_bounds("request").unwrap();
+    scroll(
+        cx,
+        if shown.left() < px(400.) {
+            -4000.
+        } else {
+            4000.
+        },
+    );
+    pass(cx, SETTLED);
+    allow(cx);
+    assert_eq!(first.state(cx), State::Waiting);
+    scroll(
+        cx,
+        if shown.left() < px(400.) {
+            4000.
+        } else {
+            -4000.
+        },
+    );
+    pass(cx, SETTLED);
+    allow(cx);
+    told(&first, cx, &["r1 allow"]);
+}
+
+#[gpui::test]
+fn a_terminal_keeps_both_keys_for_its_program(cx: &mut TestAppContext) {
+    let (shell, cx, _project) = open(cx);
+    let agent = send(&shell, cx, &[bash("ls")]);
+    cx.simulate_keystrokes("ctrl-`");
+    click(cx, "tool-split");
+    assert!(cx.debug_bounds("request").is_some());
+    pass(cx, SETTLED);
+    allow(cx);
+    stop(cx);
+    assert_eq!(agent.state(cx), State::Waiting);
+    // With the focus back on the chat, they work again.
+    click(cx, "tool-back");
+    pass(cx, SETTLED);
+    allow(cx);
+    told(&agent, cx, &["r1 allow"]);
+}
+
+#[gpui::test]
+fn the_allow_key_does_not_answer_behind_another_view(cx: &mut TestAppContext) {
+    let (shell, cx, _project) = open(cx);
+    let agent = send(&shell, cx, &[bash("ls")]);
+    pass(cx, SETTLED);
+    pick(cx, "run");
+    assert!(cx.debug_bounds("request").is_none());
+    // Out of the panel's fields, so that only the hidden card holds the key.
+    click(cx, "globe-brand");
+    pass(cx, SETTLED);
+    allow(cx);
+    assert_eq!(agent.state(cx), State::Waiting);
+    click(cx, "tool-back");
+    pass(cx, SETTLED);
+    allow(cx);
+    told(&agent, cx, &["r1 allow"]);
+}
+
+#[gpui::test]
+fn a_field_beside_the_chat_keeps_the_allow_key(cx: &mut TestAppContext) {
+    let (shell, cx, _project) = open(cx);
+    let agent = send(&shell, cx, &[bash("ls")]);
+    // A command field has the keyboard, with the request drawn next to it.
+    pick(cx, "run");
+    click(cx, "tool-split");
+    assert!(cx.debug_bounds("request").is_some());
+    pass(cx, SETTLED);
+    allow(cx);
+    assert_eq!(agent.state(cx), State::Waiting);
+    click(cx, "tool-back");
+    pass(cx, SETTLED);
+    allow(cx);
+    told(&agent, cx, &["r1 allow"]);
+}
+
+#[gpui::test]
+fn the_composer_still_sends_with_the_allow_key_when_nothing_waits(cx: &mut TestAppContext) {
+    let (shell, cx, _project) = open(cx);
+    let agent = send(&shell, cx, &[]);
+    cx.simulate_input("a follow-up");
+    allow(cx);
+    assert_eq!(agent.draft(cx), "");
+}

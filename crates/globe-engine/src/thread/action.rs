@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 /// One change the desktop makes. Each is the [`Thread`] method of its name.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Action {
+    OpenTranscript,
     LookForRepository,
     TogglePin,
     MarkRead,
@@ -47,7 +48,15 @@ pub enum Action {
     SetModel(Model),
     SetEffort(String),
     StartFresh(usize),
-    SetPermissions(Permissions),
+    /// A client never does this: it changes a thread that has started.
+    ChangePermissionsAtTheComputer(Permissions),
+    /// A client never does this: its allow is for one request only. Allows the
+    /// request and what it offers, until the agent's process ends.
+    AllowForSessionAtTheComputer {
+        request: RequestId,
+    },
+    /// Ends the idle agent, so that nothing allowed for its session is left.
+    AskAgain,
     OpenFolder,
     CreateWorktree {
         branch: String,
@@ -65,7 +74,8 @@ impl Action {
     pub(crate) fn quiet(&self) -> bool {
         matches!(
             self,
-            Self::LookForRepository
+            Self::OpenTranscript
+                | Self::LookForRepository
                 | Self::MarkRead
                 | Self::Hold(_)
                 | Self::SetDefault(_)
@@ -87,7 +97,8 @@ impl Action {
     pub(crate) fn by_hand(&self) -> bool {
         !matches!(
             self,
-            Self::LookForRepository
+            Self::OpenTranscript
+                | Self::LookForRepository
                 | Self::MarkRead
                 | Self::Hold(_)
                 | Self::SetDefault(_)
@@ -121,6 +132,7 @@ impl Thread {
         let done = |()| Done::Yes;
         // The arms that fall through can't refuse.
         match action {
+            Action::OpenTranscript => self.open_transcript(),
             Action::Hold(held) => self.set_held(held),
             Action::Remember => self.remember(),
             Action::Save => self.save(),
@@ -157,9 +169,15 @@ impl Thread {
             Action::TakeQueued { .. } => return self.take_queued().map(Done::Text),
             Action::RemoveQueued { .. } => return self.remove_queued().map(done),
             Action::StartFresh(turn) => return self.start_fresh(turn).map(done),
-            Action::SetPermissions(permissions) => {
-                return self.set_permissions(permissions).map(done);
+            Action::ChangePermissionsAtTheComputer(permissions) => {
+                return self
+                    .change_permissions_at_the_computer(permissions)
+                    .map(done);
             }
+            Action::AllowForSessionAtTheComputer { request } => {
+                return self.allow_for_session_at_the_computer(&request).map(done);
+            }
+            Action::AskAgain => return self.ask_again().map(done),
             Action::OpenFolder => return self.open_folder().map(done),
             Action::CreateWorktree { branch, base } => {
                 return self.create_worktree(branch, base).map(done);

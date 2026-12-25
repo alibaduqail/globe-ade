@@ -58,7 +58,7 @@ impl Thread {
         let old = self.model(catalog);
         self.record.model = Some(model.clone());
         if model != old {
-            self.queue.paused = true;
+            self.record.queue.paused = true;
         }
         self.selected();
     }

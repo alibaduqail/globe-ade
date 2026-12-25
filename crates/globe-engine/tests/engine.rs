@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{RESULT, replay};
+use common::{RESULT, offering, replay};
 use globe_core::{
     runtime::{Permissions, Update},
     session::{BlockState, Item, ItemContent, RequestId, TurnState},
@@ -17,13 +17,14 @@ use globe_engine::{
     },
     history::{Delivered, Delivery, History, Record},
     models::{Catalog, Model},
-    thread::{Change, Refusal, Reply, State},
+    thread::{Action, Change, Refusal, Reply, State},
 };
 use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 const TEXT: &str = include_str!("../../../fixtures/claude-code/text.jsonl");
@@ -85,10 +86,25 @@ impl Host {
     fn restart(&mut self) {
         self.engine.shutdown();
         self.engine = Self::engine(self.dir.path());
-        for record in self.saved() {
+        // Without their transcripts, as the desktop does.
+        let archive = self.engine.archive().unwrap();
+        let listing = archive.load(self.project(), None).recv_blocking();
+        for record in listing.unwrap().unwrap().records {
             self.engine.adopt(record, Model::default());
         }
         self.engine.loaded(&self.project());
+    }
+
+    /// Every transcript on disk.
+    fn transcripts(&self) -> Vec<PathBuf> {
+        let folders = |path: PathBuf| {
+            let entries = fs::read_dir(path).unwrap();
+            entries.map(|entry| entry.unwrap().path())
+        };
+        folders(self.dir.path().join("support/threads/v2"))
+            .flat_map(folders)
+            .map(|thread| thread.join("snapshot.json"))
+            .collect()
     }
 
     /// The lines the CLI was sent.
@@ -136,7 +152,7 @@ struct Client {
 
 impl Client {
     fn new(thread: &ThreadHandle) -> Self {
-        let watch = thread.watch(None);
+        let watch = thread.watch(None).unwrap();
         let turns = match &watch.start {
             Start::Snapshot(turns) => turns
                 .iter()
@@ -273,8 +289,13 @@ fn the_same_prompt_id_sends_once_even_after_a_restart() {
     );
     let known = host.engine.outcome("a").map(verdict);
     assert_eq!(known, Some(Ok(Accepted::Started)));
-    let queued = Some(Ok(Accepted::Queued));
-    assert_eq!(host.engine.outcome("q").map(verdict), queued);
+    // The queue came back, and the same id still waits in it once.
+    let waiting = host.engine.outcome("q").map(verdict);
+    assert_eq!(waiting, Some(Ok(Accepted::Queued)));
+    assert_eq!(
+        verdict(send(&host, "q", &thread, "And a branch?")),
+        Ok(Accepted::Queued)
+    );
     assert_eq!(thread.queue().len(), 1);
     assert!(thread.queue().paused());
     let unknown = Some(Err(Rejection::OutcomeUnknown));
@@ -283,6 +304,91 @@ fn the_same_prompt_id_sends_once_even_after_a_restart() {
         verdict(send(&host, "u", &thread, "Again")),
         Err(Rejection::OutcomeUnknown)
     );
+    assert_eq!(host.received(), 1);
+}
+
+#[test]
+fn a_saved_thread_is_read_when_a_client_wants_it() {
+    let mut host = Host::new(&replay(TEXT, &[]));
+    let thread = host.thread();
+    let mut client = Client::new(&thread);
+    verdict(send(&host, "a", &thread, "What is a git worktree?")).unwrap();
+    client.until(Client::finished);
+    let id = thread.id().to_owned();
+    let said = client.text();
+
+    // Watched first, as when a phone opens it.
+    host.restart();
+    let thread = host.engine.thread(&id).unwrap();
+    assert!(!thread.opened_here());
+    assert_eq!(thread.state(), State::Done);
+    assert!(thread.watch(None).is_none());
+    // Closed, and not answered.
+    assert!(thread.opened().recv_blocking().is_err());
+    let mut client = Client::new(&thread);
+    assert_eq!(client.text(), said);
+    assert!(client.finished());
+    client.until(|c| c.status.state == State::Done);
+
+    // Prompted first, with nobody watching.
+    host.restart();
+    let thread = host.engine.thread(&id).unwrap();
+    let sent = send(&host, "b", &thread, "And a branch?");
+    assert_eq!(verdict(sent), Ok(Accepted::Started));
+    let mut client = Client::new(&thread);
+    assert_eq!(client.turns.len(), 2, "the first turn is still there");
+    assert_eq!(client.turns[1].prompt_id.as_deref(), Some("b"));
+    client.until(Client::finished);
+    assert_eq!(host.received(), 2);
+}
+
+#[test]
+fn a_prompt_gets_its_answer_when_the_space_closes_before_the_transcript_is_here() {
+    let mut host = Host::new(&replay(TEXT, &[]));
+    let mut record = Record::new(host.project());
+    // Long enough to close the space first.
+    let long = "reply ".repeat(4_000_000);
+    record.session.import_exchange("Go".into(), long);
+    let id = record.id.clone();
+    let history = History::new(host.dir.path().join("support"));
+    history.save(&record).unwrap();
+    host.restart();
+    let thread = host.engine.thread(&id).unwrap();
+    let sent = send(&host, "a", &thread, "And a branch?");
+    assert_eq!(thread.preparing(), Some("Opening…"));
+    thread.close();
+    assert!(matches!(verdict(sent), Err(Rejection::Failed(_))));
+    let again = host.engine.outcome("a").map(verdict);
+    assert!(matches!(again, Some(Err(Rejection::Failed(_)))));
+    assert_eq!(host.received(), 0);
+}
+
+#[test]
+fn a_transcript_that_cannot_be_read_is_never_saved_over() {
+    let mut host = Host::new(&replay(TEXT, &[]));
+    let thread = host.thread();
+    let mut client = Client::new(&thread);
+    verdict(send(&host, "a", &thread, "What is a git worktree?")).unwrap();
+    client.until(Client::finished);
+    let id = thread.id().to_owned();
+    host.engine.shutdown();
+    let transcripts = host.transcripts();
+    let [damaged] = &transcripts[..] else {
+        panic!("{transcripts:?}")
+    };
+    fs::write(damaged, "{").unwrap();
+
+    host.restart();
+    let thread = host.engine.thread(&id).unwrap();
+    let refused = verdict(send(&host, "b", &thread, "And a branch?"));
+    assert!(matches!(refused, Err(Rejection::Failed(_))), "{refused:?}");
+    assert!(thread.error().unwrap().contains("read this conversation"));
+    assert!(!thread.busy());
+    assert!(thread.watch(None).is_none());
+    // What the thread is called can still change.
+    thread.desk(Action::Rename("Broken".into())).unwrap();
+    host.engine.shutdown();
+    assert_eq!(fs::read_to_string(damaged).unwrap(), "{");
     assert_eq!(host.received(), 1);
 }
 
@@ -336,13 +442,13 @@ fn a_client_that_lost_its_connection_gets_what_it_missed() {
     verdict(send(&host, "p", &thread, "What is a git worktree?")).unwrap();
     client.until(|c| c.text().ends_with("check out a"));
     let mut missed = Client {
-        watch: thread.watch(Some(&client.cursor)),
+        watch: thread.watch(Some(&client.cursor)).unwrap(),
         ..client
     };
     // A current cursor has missed nothing.
     assert!(matches!(&missed.watch.start, Start::Changes(c) if c.is_empty()));
     // The connection drops, and the reply goes on without it.
-    missed.watch = thread.watch(None);
+    missed.watch = thread.watch(None).unwrap();
     let kept = (missed.turns.clone(), missed.cursor.clone());
     let mut other = Client::new(&thread);
     drop(missed);
@@ -351,7 +457,7 @@ fn a_client_that_lost_its_connection_gets_what_it_missed() {
     other.until(Client::finished);
     assert_eq!(other.status.state, State::Done);
 
-    let back = thread.watch(Some(&kept.1));
+    let back = thread.watch(Some(&kept.1)).unwrap();
     let Start::Changes(changes) = &back.start else {
         panic!("the engine still had what was missed");
     };
@@ -366,7 +472,7 @@ fn a_client_that_lost_its_connection_gets_what_it_missed() {
         run: "another run".into(),
         ..kept.1
     };
-    let fresh = thread.watch(Some(&stranger));
+    let fresh = thread.watch(Some(&stranger)).unwrap();
     assert!(matches!(fresh.start, Start::Snapshot(turns) if turns.len() == 1));
 }
 
@@ -402,7 +508,7 @@ fn a_watcher_that_never_reads_is_dropped_and_holds_nothing_up() {
     );
     let host = Host::new(&script);
     let thread = host.thread();
-    let idle = thread.watch(None);
+    let idle = thread.watch(None).unwrap();
     let mut client = Client::new(&thread);
     verdict(send(&host, "p", &thread, "Say x")).unwrap();
     client.until(Client::finished);
@@ -574,6 +680,381 @@ fn a_thread_that_fails_to_start_keeps_its_prompt_and_its_place() {
     assert_ne!(failed.active_ms, 0);
     let record = host.engine.thread(&failed.id).unwrap().record();
     assert_eq!(record.draft, "Try this");
+}
+
+const MODES: [Permissions; 3] = [Permissions::Manual, Permissions::Auto, Permissions::Bypass];
+
+/// A CLI that answers every prompt it reads once `release` is there, and notes
+/// what each launch was given.
+fn answering() -> String {
+    let mut script = String::from(
+        "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$@\" >> args\nwhile IFS= read -r line; do\n\
+         printf '%s\\n' \"$line\" >> received\nwhile ! test -f release; do sleep 0.01; done\n",
+    );
+    for line in TEXT.lines() {
+        let step: serde_json::Value = serde_json::from_str(line).unwrap();
+        if step["dir"] == "out" {
+            let message = step["msg"].to_string().replace('\'', "'\\''");
+            script.push_str(&format!("printf '%s\\n' '{message}'\n"));
+        }
+    }
+    script.push_str("done\n");
+    script
+}
+
+/// The mode each launch of [`answering`] was given.
+fn launched(host: &Host) -> Vec<String> {
+    let args = fs::read_to_string(host.project().join("args")).unwrap();
+    let mut words = args.lines();
+    std::iter::from_fn(|| {
+        words.find(|word| *word == "--permission-mode")?;
+        words.next().map(str::to_owned)
+    })
+    .collect()
+}
+
+fn flag(permissions: Permissions) -> String {
+    match permissions {
+        Permissions::Manual => "manual",
+        Permissions::Auto => "auto",
+        Permissions::Bypass => "bypassPermissions",
+    }
+    .into()
+}
+
+fn under(permissions: Permissions) -> Settings {
+    Settings {
+        permissions,
+        ..settings()
+    }
+}
+
+/// Sends a client's prompt under `asked`, by a client that says it saw `seen`.
+fn ask(host: &Host, thread: &ThreadHandle, asked: Permissions, seen: Permissions) -> Verdict {
+    let change = format!("ask-{}-{asked:?}-{seen:?}", thread.id());
+    let engine = &host.engine;
+    let pending = engine.send_prompt(&change, thread.id(), "More", under(asked), &under(seen));
+    verdict(pending)
+}
+
+/// Every way to ask for another mode than the thread shows is refused, and
+/// nothing about the thread moves.
+fn only_takes(host: &Host, thread: &ThreadHandle, shown: Permissions) {
+    let look = || {
+        let record = thread.record();
+        let queue = thread.read(|t| (t.queue().len(), t.queue().paused()));
+        (
+            record.permissions,
+            record.model,
+            record.session.turns().len(),
+            record.deliveries.len(),
+            queue,
+        )
+    };
+    let before = look();
+    let received = host.received();
+    for asked in MODES {
+        for seen in MODES {
+            if (asked, seen) == (shown, shown) {
+                continue;
+            }
+            // Another model too, which must not be taken on the way.
+            let mut wanted = under(asked);
+            if asked != shown {
+                wanted.model.id = Some("haiku".into());
+            }
+            let change = format!("no-{}-{shown:?}-{asked:?}-{seen:?}", thread.id());
+            let engine = &host.engine;
+            let pending = engine.send_prompt(&change, thread.id(), "More", wanted, &under(seen));
+            assert_eq!(
+                verdict(pending),
+                Err(Rejection::SettingsChanged),
+                "shown {shown:?}, asked {asked:?}, seen {seen:?}"
+            );
+        }
+    }
+    assert_eq!(look(), before, "shown {shown:?}");
+    assert_eq!(host.received(), received, "shown {shown:?}");
+}
+
+/// A thread whose first prompt a client sent under `mode`, and the CLI has read.
+fn started_under(host: &Host, mode: Permissions) -> (ThreadHandle, Client) {
+    let thread = host.thread();
+    let client = Client::new(&thread);
+    let change = format!("first-{}", thread.id());
+    let engine = &host.engine;
+    let pending = engine.send_prompt(&change, thread.id(), "Go", under(mode), &settings());
+    assert_eq!(verdict(pending), Ok(Accepted::Started));
+    // Started means that the prompt is in the pipe. A slow CLI reads it later.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while host.received() == 0 {
+        assert!(Instant::now() < deadline, "the CLI never read the prompt");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    (thread, client)
+}
+
+fn answered(turns: usize) -> impl Fn(&Client) -> bool {
+    move |client| client.turns.len() == turns && client.finished()
+}
+
+#[test]
+fn a_client_cannot_change_the_mode_of_a_thread_that_has_started() {
+    for mode in MODES {
+        let host = Host::new(&answering());
+        host.release("release");
+        let (thread, mut client) = started_under(&host, mode);
+        client.until(answered(1));
+        assert_eq!(client.status.permissions, mode);
+        only_takes(&host, &thread, mode);
+        assert_eq!(ask(&host, &thread, mode, mode), Ok(Accepted::Started));
+        client.until(answered(2));
+        assert!(launched(&host).iter().all(|launch| *launch == flag(mode)));
+    }
+}
+
+#[test]
+fn a_client_queues_only_under_the_mode_the_thread_shows() {
+    for mode in MODES {
+        let host = Host::new(&answering());
+        let (thread, mut client) = started_under(&host, mode);
+        client.until(|c| c.status.state == State::Running);
+        only_takes(&host, &thread, mode);
+        assert_eq!(ask(&host, &thread, mode, mode), Ok(Accepted::Queued));
+        host.release("release");
+        client.until(answered(2));
+        assert_eq!(launched(&host), [flag(mode)]);
+    }
+}
+
+#[test]
+fn after_the_desktop_switches_a_thread_a_client_gets_only_the_new_mode() {
+    for (from, to) in MODES.into_iter().flat_map(|a| MODES.map(|b| (a, b))) {
+        if from == to {
+            continue;
+        }
+        for during_the_reply in [false, true] {
+            let host = Host::new(&answering());
+            if !during_the_reply {
+                host.release("release");
+            }
+            let (thread, mut client) = started_under(&host, from);
+            match during_the_reply {
+                true => client.until(|c| c.status.state == State::Running),
+                false => client.until(answered(1)),
+            }
+            let chosen = thread.desk(Action::ChangePermissionsAtTheComputer(to));
+            chosen.unwrap();
+            // The client hears what the next prompt runs with, and also what the
+            // reply that still runs was started with.
+            let running = during_the_reply.then_some(from);
+            client.until(|c| c.status.permissions == to);
+            assert_eq!(client.status.running_permissions, running);
+            only_takes(&host, &thread, to);
+            let sent = match during_the_reply {
+                true => Accepted::Queued,
+                false => Accepted::Started,
+            };
+            assert_eq!(ask(&host, &thread, to, to), Ok(sent));
+            host.release("release");
+            client.until(answered(2));
+            client.until(|c| c.status.running_permissions.is_none());
+            assert_eq!(launched(&host), [flag(from), flag(to)]);
+        }
+    }
+}
+
+fn launches(host: &Host) -> usize {
+    let launches = fs::read_to_string(host.project().join("launches"));
+    launches.map_or(0, |launches| launches.lines().count())
+}
+
+fn holds_a_grant(thread: &ThreadHandle) -> bool {
+    thread.read(|t| !t.allowed().is_empty())
+}
+
+/// The person at the computer allows the open request for the session.
+fn grant(thread: &ThreadHandle, client: &mut Client) {
+    let request = request(client);
+    let allow = Action::AllowForSessionAtTheComputer { request };
+    thread.desk(allow).unwrap();
+    client.until(|c| c.status.allowed_for_session);
+    assert!(holds_a_grant(thread));
+}
+
+/// A thread whose agent holds a grant and has no reply to finish.
+fn granted(host: &Host) -> (ThreadHandle, Client) {
+    host.release("release");
+    let (thread, mut client) = started_under(host, Permissions::Manual);
+    grant(&thread, &mut client);
+    client.until(answered(1));
+    assert!(holds_a_grant(&thread));
+    (thread, client)
+}
+
+fn submit(thread: &ThreadHandle, text: &str) {
+    thread.desk(Action::Submit(text.into())).unwrap();
+}
+
+#[test]
+fn a_clients_allow_is_for_one_request_even_when_a_grant_is_offered() {
+    let host = Host::new(&offering());
+    host.release("release");
+    let (thread, mut client) = started_under(&host, Permissions::Manual);
+    let id = request(&mut client);
+    let engine = &host.engine;
+    let pending = engine.answer("yes", thread.id(), &id, Answer::Allow);
+    assert_eq!(verdict(pending), Ok(Accepted::Done));
+    client.until(answered(1));
+    let received = fs::read_to_string(host.project().join("received")).unwrap();
+    let sent = received.lines().last().unwrap();
+    assert!(sent.contains(r#""behavior":"allow""#), "{sent}");
+    assert!(!sent.contains("updatedPermissions"), "{sent}");
+    assert!(!holds_a_grant(&thread));
+    assert!(!client.status.allowed_for_session);
+    // The same request again is asked again, of the same process.
+    submit(&thread, "Once more");
+    client.until(|c| c.status.request.is_some());
+    assert_eq!(launches(&host), 1);
+
+    // With nothing offered there is nothing to grant, and the request stays.
+    let allow = Action::Answer {
+        request: request(&mut client),
+        reply: Reply::Allow {
+            choices: Vec::new(),
+        },
+    };
+    thread.desk(allow).unwrap();
+    client.until(answered(2));
+    submit(&thread, "plain");
+    client.until(|c| c.status.request.is_some());
+    let id = request(&mut client);
+    let allow = Action::AllowForSessionAtTheComputer {
+        request: id.clone(),
+    };
+    assert_eq!(thread.desk(allow), Err(Refusal::NotOpen));
+    assert_eq!(thread.read(|t| t.request_id()), Some(id));
+    assert!(!holds_a_grant(&thread));
+}
+
+#[test]
+fn a_grant_ends_with_the_agents_process() {
+    type End = fn(&Host, &ThreadHandle);
+    let ends: [(&str, End); 7] = [
+        ("ask again", |_, thread| {
+            thread.desk(Action::AskAgain).unwrap();
+        }),
+        ("settle", |_, thread| {
+            thread.desk(Action::ToggleSettled).unwrap();
+        }),
+        ("archive", |_, thread| {
+            thread.desk(Action::ToggleArchive).unwrap();
+            assert!(!holds_a_grant(thread));
+            thread.desk(Action::ToggleArchive).unwrap();
+        }),
+        ("start fresh", |_, thread| {
+            thread.desk(Action::StartFresh(0)).unwrap();
+        }),
+        ("permissions", |_, thread| {
+            let auto = Action::ChangePermissionsAtTheComputer(Permissions::Auto);
+            thread.desk(auto).unwrap();
+        }),
+        // These two end it with the next prompt, or after it.
+        ("another model", |_, thread| {
+            let model = Model {
+                id: Some("haiku".into()),
+                ..Model::default()
+            };
+            thread.desk(Action::SetModel(model)).unwrap();
+            // The agent that has it still runs.
+            assert!(holds_a_grant(thread));
+            submit(thread, "again");
+        }),
+        ("exit", |_, thread| {
+            submit(thread, "leave");
+        }),
+    ];
+    for (name, end) in ends {
+        let host = Host::new(&offering());
+        let (thread, mut client) = granted(&host);
+        end(&host, &thread);
+        // With a deadline, so that a grant that stays fails here and by name.
+        let asked = Instant::now();
+        while holds_a_grant(&thread) {
+            assert!(asked.elapsed() < Duration::from_secs(30), "{name}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        client.until(|c| !c.status.allowed_for_session);
+        if matches!(name, "another model" | "exit") {
+            continue;
+        }
+        submit(&thread, "again");
+        client.until(|c| c.status.request.is_some());
+        assert_eq!(launches(&host), 2, "{name}");
+        assert!(!holds_a_grant(&thread), "{name}");
+    }
+}
+
+#[test]
+fn quitting_leaves_no_grant() {
+    let host = Host::new(&offering());
+    let (thread, _client) = granted(&host);
+    host.engine.shutdown();
+    assert!(!holds_a_grant(&thread));
+    let saved = files(&host.dir.path().join("support"));
+    // The thread is among them, with its prompt.
+    assert!(
+        saved.iter().any(|text| text.contains(r#""Go""#)),
+        "{saved:?}"
+    );
+    assert!(!saved.iter().any(|text| text.contains("git commit *")));
+}
+
+/// The text of every file under `folder`.
+fn files(folder: &Path) -> Vec<String> {
+    fs::read_dir(folder)
+        .unwrap()
+        .flat_map(|entry| {
+            let path = entry.unwrap().path();
+            match path.is_dir() {
+                true => files(&path),
+                false => vec![String::from_utf8_lossy(&fs::read(path).unwrap()).into_owned()],
+            }
+        })
+        .collect()
+}
+
+/// The reply that runs keeps what it was given, and the next one does not.
+#[test]
+fn a_change_of_permissions_during_a_reply_forgets_grants_even_when_changed_back() {
+    for changes_first in [false, true] {
+        for back in [false, true] {
+            let host = Host::new(&offering());
+            let (thread, mut client) = started_under(&host, Permissions::Manual);
+            client.until(|c| c.status.request.is_some());
+            let change = |mode| {
+                let action = Action::ChangePermissionsAtTheComputer(mode);
+                thread.desk(action).unwrap();
+            };
+            if changes_first {
+                change(Permissions::Auto);
+            }
+            grant(&thread, &mut client);
+            if !changes_first {
+                change(Permissions::Auto);
+            }
+            if back {
+                change(Permissions::Manual);
+            }
+            assert!(holds_a_grant(&thread));
+            host.release("release");
+            client.until(answered(1));
+            // Changed once before the grant and never since, the grant is newer
+            // than the change, and ends because the mode is not the thread's.
+            let held = holds_a_grant(&thread) || client.status.allowed_for_session;
+            assert!(!held, "changes first {changes_first}, back {back}");
+        }
+    }
 }
 
 fn git(path: &Path, args: &[&str]) {

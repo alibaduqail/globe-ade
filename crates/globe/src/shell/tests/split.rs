@@ -1,4 +1,4 @@
-use super::{add_project, click, finish_slide, setup, swipe};
+use super::{add_project, click, finish_slide, pick, setup, swipe};
 use gpui::{Modifiers, TestAppContext, TouchPhase, VisualTestContext, point, px, size};
 
 fn assert_draft(cx: &mut VisualTestContext, expected: &str) {
@@ -168,7 +168,7 @@ fn restoring_a_group_resolves_persisted_ids_and_archiving_detaches_one_member(
         })
     });
     finish_slide(w);
-    click(w, "rename");
+    pick(w, "rename");
     w.simulate_input("Original");
     click(w, "rename-save");
     click(w, "new-thread");
@@ -199,7 +199,7 @@ fn restoring_a_group_resolves_persisted_ids_and_archiving_detaches_one_member(
             .collect::<Vec<_>>();
         assert_eq!(titles, ["Original", "unsent"]);
     });
-    click(w, "archive");
+    pick(w, "archive");
     assert!(w.debug_bounds("thread-group").is_none());
     assert!(w.debug_bounds("composer").is_some());
     assert!(w.debug_bounds("archived").is_some());
@@ -293,7 +293,7 @@ fn archiving_the_other_pane_keeps_shortcuts_working(cx: &mut TestAppContext) {
     w.simulate_click(left.center(), Modifiers::default());
     w.run_until_parked();
     assert_eq!(shell.read_with(w, |s, _| s.spaces[0].selected), 0);
-    click(w, "archive");
+    pick(w, "archive");
     w.run_until_parked();
     assert!(w.debug_bounds("split-right").is_none());
     w.simulate_keystrokes(COMMANDS);

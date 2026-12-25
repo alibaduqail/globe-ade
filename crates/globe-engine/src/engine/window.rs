@@ -8,7 +8,7 @@
     clippy::indexing_slicing
 )]
 
-use super::link::{self, Down, Hold, LinkError, Noted, Up, Update, Wire};
+use super::link::{self, Down, Has, Hold, LinkError, Noted, Sent, Up, Update, Wire};
 use super::{By, Engine, Feed, Left, Notice, Space, ThreadHandle, lock};
 use crate::{
     archive::Worker,
@@ -49,12 +49,19 @@ pub struct Greeted {
     input: BufReader<UnixStream>,
     run: String,
     working: usize,
+    crashed: bool,
 }
 
 impl Greeted {
     /// The turns the engine had under way when it answered.
     pub fn working(&self) -> usize {
         self.working
+    }
+
+    /// The engine before this one ended without quitting, which cut off its
+    /// replies. Said once.
+    pub fn crashed(&self) -> bool {
+        self.crashed
     }
 }
 
@@ -68,8 +75,12 @@ pub fn greet(stream: UnixStream, build: &str, spaces: Vec<Space>) -> Result<Gree
     let build = build.into();
     link::write(&mut &stream, &Up::Hello { build })?;
     let mut input = BufReader::new(stream.try_clone()?);
-    let (run, working) = match link::read::<Down>(&mut input)? {
-        Some(Down::Welcome { run, working }) => (run, working),
+    let (run, working, crashed) = match link::read::<Down>(&mut input)? {
+        Some(Down::Welcome {
+            run,
+            working,
+            crashed,
+        }) => (run, working, crashed),
         Some(Down::Refused(why)) => return Err(why),
         _ => return Err(broken()),
     };
@@ -89,6 +100,7 @@ pub fn greet(stream: UnixStream, build: &str, spaces: Vec<Space>) -> Result<Gree
         input,
         run,
         working,
+        crashed,
     })
 }
 
@@ -118,6 +130,8 @@ pub(super) struct Mirror {
     run: Option<String>,
     /// The unsent text this window typed.
     draft: Option<String>,
+    /// The window asked for the transcript.
+    wants: bool,
 }
 
 impl Linked {
@@ -258,7 +272,7 @@ impl Engine {
                         let _ = waiting.try_send(acted);
                     }
                 }
-                Down::Created(record) => self.created(*record),
+                Down::Created(sent) => self.created(sent.record()),
                 Down::Host(value) => self.tell_desk(Feed::Host(value)),
                 Down::Welcome { .. } | Down::Refused(_) => break,
             }
@@ -288,8 +302,11 @@ impl Engine {
                 // action would undo it. A newer update is on its way.
                 let stale = update.actions < inner.mirror.actions;
                 let mine = stale.then(|| Box::new(inner.thread.record().head()));
-                if let Some(record) = update.whole {
-                    inner.thread.mirror_whole(*record);
+                if let Some(sent) = update.whole {
+                    inner.thread.mirror_whole(sent.record());
+                }
+                if let Some(outline) = update.outline {
+                    differs |= inner.thread.mirror_outline(outline);
                 }
                 if let Some(head) = mine.or(update.head) {
                     differs |= !inner.thread.record().same_head(&head);
@@ -332,6 +349,7 @@ impl Engine {
                     Noted::Taken { queued } => Notice::Taken { queued },
                     Noted::Sent(text) => Notice::Sent(text),
                     Noted::Declined(text) => Notice::Declined(text),
+                    Noted::Opened => Notice::Opened,
                     Noted::Moved => Notice::Moved,
                     Noted::Ready => match checked.take() {
                         Some(Ok(folder)) => Notice::Ready(folder),
@@ -376,12 +394,17 @@ impl ThreadHandle {
         let other_run = inner.mirror.run.as_ref().is_some_and(|r| *r != conn.run);
         let record = inner.thread.record();
         let session = &record.session;
+        let as_of = (!other_run).then(|| (session.event_count(), session.process()));
         let hold = Hold {
             id: record.id.clone(),
             project: record.project.clone(),
             default_model: inner.thread.default_model().clone(),
-            have: (!other_run).then(|| (session.event_count(), session.process())),
-            record: record.saved.is_none().then(|| record.clone()),
+            has: match record.opened() {
+                true => Has::All(as_of),
+                false => Has::Outline,
+            },
+            wants: inner.mirror.wants && !record.opened(),
+            record: (!record.saved).then(|| Sent::of(record)),
             draft: inner.mirror.draft.clone(),
         };
         conn.wire.push(Up::Hold(Box::new(hold)));
@@ -410,8 +433,10 @@ impl ThreadHandle {
         if action.quiet() {
             let acted = self.act(By::Desk, |inner| {
                 inner.mirror.actions = inner.mirror.actions.saturating_add(1);
-                if let Action::KeepDraft(text) = &action {
-                    inner.mirror.draft = Some(text.clone());
+                match &action {
+                    Action::KeepDraft(text) => inner.mirror.draft = Some(text.clone()),
+                    Action::OpenTranscript => inner.mirror.wants = true,
+                    _ => {}
                 }
                 inner.thread.perform(&self.engine.catalog(), action.clone())
             });
@@ -448,6 +473,14 @@ impl ThreadHandle {
                 inner.thread.keep_draft(text)
             });
             return Ok(if kept { Done::Yes } else { Done::No });
+        }
+        // So is what is on screen without its transcript, which says that it opens.
+        if *action == Action::OpenTranscript {
+            self.act(By::Desk, |inner| {
+                inner.mirror.wants = true;
+                inner.thread.open_transcript();
+            });
+            return Ok(Done::Yes);
         }
         if action.by_hand() {
             self.act(By::Desk, |inner| {
@@ -548,7 +581,15 @@ mod tests {
     fn greeted(window: &Engine) -> UnixStream {
         let (near, far) = UnixStream::pair().unwrap();
         let run = "one".into();
-        link::write(&mut &far, &Down::Welcome { run, working: 0 }).unwrap();
+        link::write(
+            &mut &far,
+            &Down::Welcome {
+                run,
+                working: 0,
+                crashed: false,
+            },
+        )
+        .unwrap();
         let (ask, acted) = (super::READY, None);
         link::write(&mut &far, &Down::Acted { ask, acted }).unwrap();
         window.connect(near, "test").unwrap();
@@ -566,6 +607,7 @@ mod tests {
             thread: copy.id().to_owned(),
             whole: None,
             head: None,
+            outline: None,
             events: vec![Event::Sent(Command::Prompt("Hello".into()))],
             requests: None,
             live: None,

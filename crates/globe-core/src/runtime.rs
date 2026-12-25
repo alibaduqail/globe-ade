@@ -7,10 +7,10 @@ use std::env;
 use std::future::poll_fn;
 use std::io::{self, Error, ErrorKind};
 use std::os::unix::process::CommandExt;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command as Process, Stdio};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -34,17 +34,11 @@ pub(crate) mod codex;
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const LINE_LIMIT: u64 = 16 * 1024 * 1024;
 
+/// A CLI that writes this line makes its worker panic, in either protocol.
+#[cfg(feature = "test-support")]
+pub const PANIC: &str = "panic";
+
 pub const CLAUDE_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
-
-type Watcher = dyn Fn(u32) -> io::Result<Box<dyn Send>> + Send + Sync;
-static WATCHER: OnceLock<Box<Watcher>> = OnceLock::new();
-
-/// Tells `watcher` of each agent process, before it gets a prompt. What it
-/// hands back is dropped once the process is gone, and an error ends the
-/// process. A process that outlives its agents calls this once, at its start.
-pub fn watch_processes(watcher: impl Fn(u32) -> io::Result<Box<dyn Send>> + Send + Sync + 'static) {
-    let _ = WATCHER.set(Box::new(watcher));
-}
 
 #[derive(Debug)]
 pub enum Update {
@@ -91,6 +85,10 @@ enum Protocol {
     Codex(CodexLaunch),
 }
 
+/// Told the process id of an agent as soon as it runs, on the agent's own OS
+/// thread. Write it down there, so that a crash can't leave it unknown.
+pub type Started = Box<dyn FnOnce(u32) + Send>;
+
 pub struct Runtime {
     commands: Sender<Command>,
     stop: Arc<Mutex<Option<Instant>>>,
@@ -132,6 +130,7 @@ pub fn start_claude(
     session: &Session,
     resume: Option<SessionId>,
     settings: Settings,
+    started: Started,
 ) -> (Runtime, Receiver<Update>) {
     spawn(
         executable,
@@ -141,6 +140,7 @@ pub fn start_claude(
             settings,
             resume,
         },
+        started,
     )
 }
 
@@ -151,6 +151,7 @@ pub fn start_codex(
     resume: Option<SessionId>,
     backend: Option<String>,
     settings: Settings,
+    started: Started,
 ) -> (Runtime, Receiver<Update>) {
     let cwd = cwd.into_path();
     let launch = CodexLaunch {
@@ -160,10 +161,15 @@ pub fn start_codex(
         cwd: cwd.clone(),
         next_block: session.next_block_number(),
     };
-    spawn(executable, cwd, Protocol::Codex(launch))
+    spawn(executable, cwd, Protocol::Codex(launch), started)
 }
 
-fn spawn(executable: PathBuf, cwd: PathBuf, protocol: Protocol) -> (Runtime, Receiver<Update>) {
+fn spawn(
+    executable: PathBuf,
+    cwd: PathBuf,
+    protocol: Protocol,
+    started: Started,
+) -> (Runtime, Receiver<Update>) {
     let name = match &protocol {
         Protocol::Claude { .. } => "Claude Code",
         Protocol::Codex(_) => "Codex",
@@ -176,29 +182,27 @@ fn spawn(executable: PathBuf, cwd: PathBuf, protocol: Protocol) -> (Runtime, Rec
     let worker_output = output.clone();
     let worker = thread::Builder::new().name(name.into()).spawn(move || {
         let output = worker_output;
-        let ended = catch_unwind(AssertUnwindSafe(|| {
-            let cancelled = shutdown.closed().or(output.closed());
-            let run = run(
-                &executable,
-                &cwd,
-                name,
-                protocol,
-                &input,
-                &output,
-                &deadline,
-            );
-            async_io::block_on(cancelled.or(run));
-        }));
-        // A bug in an adapter ends its own agent only. The unwinding has ended
-        // the process, so say that it stopped.
-        if ended.is_err() {
-            let told = async {
-                let error = format!("{name} stopped. Globe hit a bug while reading it.");
+        let cancelled = shutdown.closed().or(output.closed());
+        let run = run(
+            &executable,
+            &cwd,
+            name,
+            protocol,
+            started,
+            &input,
+            &output,
+            &deadline,
+        );
+        // A panic ends the CLI on its way out of `run`. Without a last word the
+        // thread would wait for this agent until Globe restarts.
+        let run = async {
+            if AssertUnwindSafe(run).catch_unwind().await.is_err() {
+                let error = format!("Globe lost track of {name}, so the reply was cut off.");
                 let _ = output.send(Update::Error(error)).await;
                 let _ = emit(&output, Event::ProcessExited { code: None }).await;
-            };
-            async_io::block_on(shutdown.closed().or(told));
-        }
+            }
+        };
+        async_io::block_on(cancelled.or(run));
     });
     let worker = match worker {
         Ok(worker) => Some(worker),
@@ -220,20 +224,23 @@ fn spawn(executable: PathBuf, cwd: PathBuf, protocol: Protocol) -> (Runtime, Rec
     )
 }
 
+#[expect(clippy::too_many_arguments, reason = "one caller, which owns them all")]
 async fn run(
     executable: &Path,
     cwd: &Path,
     name: &str,
     protocol: Protocol,
+    started: Started,
     input: &Receiver<Command>,
     output: &Sender<Update>,
     stop: &Mutex<Option<Instant>>,
 ) {
     let result = match launch(executable, cwd, &protocol) {
-        Ok(child) => match Agent::watched(child) {
-            Ok(agent) => drive(agent, protocol, input, output, stop).await,
-            Err(error) => Err(error),
-        },
+        Ok(child) => {
+            let agent = Agent(child);
+            started(agent.0.id());
+            drive(agent, protocol, input, output, stop).await
+        }
         Err(error) => Err(Error::other(format!(
             "Cannot start in {}. Check the project folder and CLI installation. {error}",
             cwd.display()
@@ -362,18 +369,9 @@ fn launch(executable: &Path, cwd: &Path, protocol: &Protocol) -> io::Result<Chil
     process.spawn()
 }
 
-/// The process, and the watcher's hold on it, which is let go after it ends.
-struct Agent(Child, Option<Box<dyn Send>>);
+struct Agent(Child);
 
 impl Agent {
-    fn watched(child: Child) -> io::Result<Self> {
-        let mut agent = Self(child, None);
-        if let Some(watcher) = WATCHER.get() {
-            agent.1 = Some(watcher(agent.0.id())?);
-        }
-        Ok(agent)
-    }
-
     fn status(&self) -> io::Result<Option<WaitIdStatus>> {
         // Keep the PID reserved until Drop can stop any remaining tools.
         let id = WaitId::Pid(Pid::from_child(&self.0));
@@ -579,6 +577,8 @@ impl Reader {
             }
             self.eof = matches!(ready, Ready::Exit | Ready::Line(0));
             let text = std::str::from_utf8(line).map_err(Error::other)?.trim();
+            #[cfg(feature = "test-support")]
+            assert!(text != PANIC, "a test asked for this");
             if !text.is_empty() {
                 let content = text.to_owned();
                 line.clear();
@@ -607,10 +607,6 @@ async fn exchange(
     emit(output, Event::ProcessStarted).await?;
 
     while let Some(incoming) = reader.next(Some(input), exited).await? {
-        #[cfg(feature = "test-support")]
-        if matches!(&incoming, Incoming::Line(line) if line == "globe-test-panic") {
-            panic!("a test asked this adapter to panic");
-        }
         let text = match incoming {
             Incoming::Command(command) => {
                 match &command {

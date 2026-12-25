@@ -169,17 +169,19 @@ Only spaces that Globe already has can be used. A new thread in a Git project ge
 {"type":"reply","id":"00000000-0000-4000-8000-000000000016","result":{"kind":"thread_started","thread":"thread-4"}}
 ```
 
-Start on `manual`. Ask the user to confirm once more before `bypass`. The space's `model` is what a new thread starts with. A thread's permissions are fixed after its first prompt.
+Start on `manual`. Ask the user to confirm once more before `bypass`. The space's `model` is what a new thread starts with. After a thread's first prompt, only the person at the computer can change its permissions.
 
 | `permissions` | Label | Meaning |
 | --- | --- | --- |
-| `manual` | Manual | The user answers each request |
+| `manual` | Manual | The user answers each request, except what they allowed for the session |
 | `auto` | Auto | The provider's own reviewer answers |
 | `bypass` | Bypass permissions | Nothing is asked, even outside the project folder |
 
 ### send_prompt
 
 `settings` is what the prompt runs with. `seen` is what the thread showed when the user pressed send. If the thread's settings are no longer equal to `seen`, the host replies `settings_changed` and sends nothing to the agent. `effort` can be left out.
+
+On a thread with a turn, `settings.permissions` must be the permissions the thread shows, which are `status.settings.permissions`. The app can't raise, lower or otherwise change them. A prompt that asks for other permissions gets `settings_changed`, also when `seen` matches. On a thread with no turn yet, `settings` can still set them.
 
 ```json
 {"id":"00000000-0000-4000-8000-000000000017","op":"send_prompt","thread":"thread-1","text":"Add a toggle for it.","settings":{"model":{"provider":"claude","id":"opus"},"effort":"medium","permissions":"manual"},"seen":{"model":{"provider":"claude","id":"opus"},"effort":"high","permissions":"manual"}}
@@ -373,8 +375,14 @@ Ignore `put_item` and `append` for a turn or item that you don't hold.
 | `error` | Text to show, if something went wrong |
 | `queue` | `prompts` that wait, and `paused`. A paused queue waits for the user on the computer |
 | `requests` | Open requests, oldest first |
-| `settings` | The model, effort and permissions the thread shows now. Send them as `seen` |
+| `settings` | The model, effort and permissions the thread shows now, which the next prompt runs with. Send them as `seen` |
+| `running_permissions` | Present only while a reply runs with other permissions than `settings.permissions`, because the person at the computer changed them during it |
+| `allowed_for_session` | Present, and `true`, only while the running agent holds something the person at the computer allowed for the session |
 | `unread` | Nobody has looked at the last reply |
+
+When `running_permissions` is present, show it as the running reply's and `settings.permissions` as the next prompt's. Never show a reply that runs on `bypass` as anything else.
+
+While `allowed_for_session` is `true`, say that some steps run without asking, whatever `settings.permissions` shows. The phone isn't told what was allowed, and no message can allow it or take it back. An `answer` of kind `allow` is for its one request, also when the computer offers more for it.
 
 A request has `id`, `kind` and `deny_text`.
 
@@ -425,7 +433,7 @@ The `id` of a change is also its idempotency id. Never use one `id` for two diff
 | `stop` | Yes. It names a turn |
 | `pair` | No. A code works once. If the reply is lost, show a new code |
 
-A queued prompt is saved too. If Globe restarts before the prompt starts, `outcome` still returns `queued`, and the prompt waits in a paused queue for the user at the computer.
+A queued prompt is saved with its thread. If Globe restarts before the prompt starts, the queue comes back paused, `outcome` still returns `queued`, and the prompt waits for the user at the computer. The same `id` never joins the queue twice. If the user removed the prompt before the restart, or Globe stopped before it could save it, `outcome` returns `outcome_unknown` and no turn has its `prompt_id`. Show it as not sent and offer to send it again.
 
 ## Errors
 
@@ -541,6 +549,8 @@ Each file in `fixtures/remote-protocol/` is one exchange. Each line is `{"from":
 | `permission-denied` | Deny with a message |
 | `permission-closed` | The computer answered first |
 | `question-answered` | Answer two questions |
+| `allowed-for-session` | The computer allows the request for the session, and the app is told only that something runs without asking |
+| `permissions-changed` | The computer changes the permissions during a reply, and the app can't change them back |
 | `prompt-queued` | A prompt waits, then runs |
 | `stop` | Stop a turn, then a late Stop |
 | `settings-changed` | A prompt with outdated settings |

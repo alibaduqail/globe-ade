@@ -12,12 +12,12 @@
 
 use super::{Heard, Space};
 use crate::{
-    history::Record,
+    history::{Outline, Record},
     models::{Catalog, Model},
     thread::{Acted, Action, Live},
 };
 use async_channel::Sender;
-use globe_core::session::{Event, Process, Request};
+use globe_core::session::{Event, Process, Request, Session};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     io::{self, BufRead, BufWriter, Write},
@@ -88,18 +88,57 @@ pub(super) enum Up {
     },
 }
 
+/// A record on its way. Its own format leaves out the transcript, which a thread
+/// on disk has apart too.
+#[derive(Serialize, Deserialize)]
+pub(super) struct Sent {
+    head: Record,
+    /// The outline of a transcript that is only on disk, or else all of it.
+    transcript: Result<Session, Outline>,
+}
+
+impl Sent {
+    pub fn of(record: &Record) -> Box<Self> {
+        Box::new(Self {
+            head: record.head(),
+            transcript: match &record.outline {
+                Some(outline) => Err(outline.clone()),
+                None => Ok(record.session.clone()),
+            },
+        })
+    }
+
+    pub fn record(self) -> Record {
+        let mut record = self.head;
+        match self.transcript {
+            Ok(session) => record.open_with(session),
+            Err(outline) => record.outline = Some(outline),
+        }
+        record
+    }
+}
+
+/// What a copy has of its thread's transcript.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub(super) enum Has {
+    Outline,
+    /// All of it, as of this event count and process state. They are absent when
+    /// its events came from another run of the engine, which may have numbered
+    /// others the same.
+    All(Option<(u64, Process)>),
+}
+
 /// The window has a copy of this thread.
 #[derive(Serialize, Deserialize)]
 pub(super) struct Hold {
     pub id: String,
     pub project: PathBuf,
     pub default_model: Model,
-    /// The event count and process state of the copy. Absent when its events
-    /// came from another run of the engine, which may have numbered others the
-    /// same.
-    pub have: Option<(u64, Process)>,
+    pub has: Has,
+    /// The window asked for the transcript.
+    pub wants: bool,
     /// For a thread that the engine may not find on disk.
-    pub record: Option<Record>,
+    pub record: Option<Box<Sent>>,
     /// The unsent text this window typed.
     pub draft: Option<String>,
 }
@@ -111,6 +150,8 @@ pub(super) enum Down {
         run: String,
         /// The turns under way.
         working: usize,
+        /// The engine before this one ended without quitting.
+        crashed: bool,
     },
     Refused(LinkError),
     Thread(Box<Update>),
@@ -121,7 +162,7 @@ pub(super) enum Down {
         acted: Option<Acted>,
     },
     /// A thread the window holds no copy of.
-    Created(Box<Record>),
+    Created(Box<Sent>),
     /// From the process that holds the engine. See [`Up::Host`].
     Host(serde_json::Value),
 }
@@ -131,9 +172,11 @@ pub(super) enum Down {
 pub(super) struct Update {
     pub thread: String,
     /// The record, in place of the copy's.
-    pub whole: Option<Box<Record>>,
-    /// Every field of the record but its session.
+    pub whole: Option<Box<Sent>>,
+    /// Every field of the record but its transcript.
     pub head: Option<Box<Record>>,
+    /// For a copy without the transcript.
+    pub outline: Option<Outline>,
     pub events: Vec<Event>,
     /// The open requests, which a serialized record lacks.
     pub requests: Option<Vec<Request>>,
@@ -152,6 +195,7 @@ pub(super) enum Noted {
     Taken { queued: bool },
     Sent(String),
     Declined(String),
+    Opened,
     Moved,
     Ready,
 }
@@ -347,7 +391,11 @@ mod tests {
         // More than the socket holds, so the writer blocks on the first line.
         for _ in 0..3 {
             let run = "x".repeat(1 << 20);
-            wire.push(Down::Welcome { run, working: 0 });
+            wire.push(Down::Welcome {
+                run,
+                working: 0,
+                crashed: false,
+            });
         }
         while wire.lines.len() > 2 {
             thread::yield_now();

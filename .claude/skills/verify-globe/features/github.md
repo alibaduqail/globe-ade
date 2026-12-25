@@ -1,6 +1,6 @@
 # GitHub
 
-Use an authenticated GitHub CLI (`gh`) and a GitHub.com origin. Open GitHub in a linked thread or select the action with ⌘K. Opening it from a new Git thread creates a worktree.
+Use an authenticated GitHub CLI (`gh`) and a GitHub.com origin. Open GitHub in a linked thread or select the action with ⌘K. Opening it from a new Git thread creates a worktree. Escape returns to the prompt and keeps the form, review and comment.
 
 1. Commit and push through Changes, then review a draft PR or a regular PR. Check the destination, base, branch and commit. Back returns to the form. Only the final create button publishes.
 2. For an open PR, check the published commit, checks and feedback. The panel refreshes after 30 seconds while visible. Refresh manually after an error. Open on GitHub shows the full history. The panel requests up to 100 checks, the last 100 PR comments, 100 reviews and 100 inline threads with up to 20 comments each.

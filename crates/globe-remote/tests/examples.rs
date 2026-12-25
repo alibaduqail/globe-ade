@@ -8,28 +8,33 @@
 mod common;
 
 use common::{Computer, Keys, Phone, Watched, git};
-use globe_core::session::{Command, Event, Outcome};
+use globe_core::{
+    runtime::Permissions,
+    session::{Command, Event, Outcome},
+};
 use globe_engine::{
     accounts::Provider,
     engine::{Space, ThreadHandle},
     history::Record,
     models::{Catalog, Entry, Group, Model, State},
+    thread::Action,
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, path::PathBuf, time::Duration};
 
 /// Says what is put in its inbox, one numbered file after the other. Each
 /// process takes the next inbox.
+/// Every loop ends once the test's folder is gone, or the script would outlive it.
 const PUPPET: &str = r#"#!/bin/sh
 i=1
-while ! mkdir "@DIR@/agent-$i" 2>/dev/null; do i=$((i+1)); done
+while [ -d "@DIR@" ] && ! mkdir "@DIR@/agent-$i" 2>/dev/null; do i=$((i+1)); done
 inbox="@DIR@/agent-$i"
 exec 3<&0
 (while IFS= read -r line <&3; do
   case "$line" in *'"type":"user"'*) printf '%s\n' '@INIT@' ;; esac
   printf '%s\n' "$line" >> "$inbox/received"
 done) &
-while ! grep -qs '"type":"user"' "$inbox/received"; do sleep 0.01; done
+while [ -d "$inbox" ] && ! grep -qs '"type":"user"' "$inbox/received"; do sleep 0.01; done
 n=1
 while [ -d "$inbox" ]; do
   if [ -f "$inbox/$n" ]; then cat "$inbox/$n"; n=$((n+1)); else sleep 0.01; fi
@@ -679,6 +684,27 @@ fn permission_allowed() {
 }
 
 #[test]
+fn allowed_for_session() {
+    let mut replay = Replay::new("allowed-for-session");
+    let thread = replay.asked();
+    let [start, whole] = claude::call(0, "Bash", &tests_input());
+    let mut ask = claude::ask("request-1", 0, "Bash", &tests_input(), "Run the tests");
+    ask["request"]["permission_suggestions"] = json!([{"type": "addRules", "behavior": "allow",
+        "destination": "localSettings", "rules": [{"toolName": "Bash", "ruleContent": "cargo test"}]}]);
+    replay.start(&thread, RUN_TESTS, 1, &[start, whole, ask]);
+    replay.to(7);
+    // The person at the computer allows the tests for the session. The phone
+    // was never told that this was on offer.
+    let request = globe_core::session::RequestId::new("request-1");
+    let allow = Action::AllowForSessionAtTheComputer { request };
+    thread.desk(allow).unwrap();
+    replay.to(8);
+    let passed = claude::output(0, "test result: ok. 12 passed", false);
+    replay.say(1, &[passed]);
+    replay.finish();
+}
+
+#[test]
 fn permission_denied() {
     let mut replay = waiting_for_permission("permission-denied");
     replay.to(10);
@@ -724,6 +750,24 @@ fn stop() {
     let mut replay = replying("stop", "Rewriting every file");
     replay.to(11);
     replay.say(1, &[claude::interrupted()]);
+    replay.finish();
+}
+
+#[test]
+fn permissions_changed() {
+    let mut replay = Replay::new("permissions-changed");
+    let thread = replay.asked();
+    let choose = |mode| {
+        let chosen = thread.desk(Action::ChangePermissionsAtTheComputer(mode));
+        chosen.unwrap();
+    };
+    choose(Permissions::Bypass);
+    let block = claude::start(0, json!({"type": "text"}));
+    let so_far = claude::text(0, "Running the tests.");
+    replay.start(&thread, RUN_TESTS, 1, &[block, so_far]);
+    replay.to(7);
+    // The person at the computer chooses Manual while the reply runs.
+    choose(Permissions::Manual);
     replay.finish();
 }
 

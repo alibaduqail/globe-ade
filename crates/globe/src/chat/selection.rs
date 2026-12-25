@@ -73,8 +73,13 @@ impl Chat {
         }
     }
 
+    pub fn choose_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_conversation();
+        self.open_picker(window, cx);
+    }
+
     /// Names the model and effort the next prompt goes to, and opens the panel that sets them.
-    /// A new thread's permissions are beside it.
+    /// The permissions are beside it.
     pub(super) fn selector(&self, cx: &mut Context<Self>) -> ContainerQuery {
         let model = self.model(cx);
         let mut title = models::name(&model, cx);
@@ -186,6 +191,8 @@ impl Chat {
         if !draft.starts_with(&context) {
             context.push_str(&draft);
             field.update(cx, |field, cx| field.set_value(context, window, cx));
+            // That emits no change event.
+            self.keep_draft(cx);
         }
         self.focus(window, cx);
         cx.notify();

@@ -1,9 +1,13 @@
 //! What the agent receives when the user types instead of allowing.
-use super::{Chat, Record, Worker, click, open, wait};
+use super::{
+    Chat, Record, Worker, click,
+    follow::{at_end, scroll_up},
+    open, wait,
+};
 use crate::{accounts::Provider, models::Model};
 use globe_core::{
     claude,
-    session::{Command, Decision, RequestId},
+    session::{BlockContent, BlockKind, Command, Decision, Event, RequestId},
 };
 use gpui::{Entity, TestAppContext, VisualTestContext};
 use serde_json::Value;
@@ -206,6 +210,48 @@ fn typing_over_a_request_declines_it_with_that_text(cx: &mut TestAppContext) {
         assert_eq!(run.lines().len(), 2);
         assert_eq!(run.denial(1), (request, format!("{REPLY}\ninstead")));
         assert!(w.debug_bounds("queue-bar").is_none());
+        chat.update(w, |c, _| c.shutdown());
+    }
+}
+
+/// Adds a text to the running reply that is longer than any window.
+fn long_reply(chat: &Entity<Chat>, w: &mut VisualTestContext) {
+    // Far from the numbers that the agent's own blocks get.
+    let block = serde_json::from_value(9000.into()).unwrap();
+    let events = vec![
+        Event::BlockStarted {
+            block,
+            kind: BlockKind::Text,
+        },
+        Event::BlockCompleted {
+            block,
+            content: BlockContent::Text("an earlier line\n\n".repeat(200)),
+            aborted: false,
+        },
+    ];
+    w.update(|window, cx| chat.update(cx, |chat, cx| chat.feed(events, window, cx)));
+    w.run_until_parked();
+}
+
+#[gpui::test]
+fn a_reply_to_a_request_brings_the_transcript_to_its_end(cx: &mut TestAppContext) {
+    for button in ["deny", "reply"] {
+        let (run, chat, w) = Run::start(cx, Model::default(), |dir| {
+            claude_agent(dir, PERMISSION, false)
+        });
+        // Too long to fit once the request has gone, whatever the fonts and the window.
+        long_reply(&chat, w);
+        run.ask(&chat, w);
+        if button == "reply" {
+            w.simulate_input("Use hello.md");
+        }
+        w.run_until_parked();
+        scroll_up(w);
+        click(w, button);
+        // A plain Deny sends no words, so it leaves the reader where they are.
+        assert_eq!(at_end(w), button == "reply");
+        run.pass("finish");
+        wait(&chat, w, |c| !c.thread.busy());
         chat.update(w, |c, _| c.shutdown());
     }
 }

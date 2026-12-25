@@ -16,9 +16,11 @@ test-support = []
 globe-core = { path = "../globe-core" }
 globe-engine = { path = "../globe-engine" }
 globe-remote = { path = "../globe-remote" }
+jiff = { version = "0.2", default-features = false, features = ["std"] }
 rustix = { version = "1", features = ["process", "net", "system"] }
 serde.workspace = true
 serde_json.workspace = true
+signal-hook = { version = "0.4", default-features = false, features = ["iterator"] }
 uuid = { version = "1", features = ["v5"] }
 
 # Who is at the other end of the socket. rustix has no call for it on macOS.
@@ -33,4 +35,5 @@ globe-core = { path = "../globe-core", features = ["test-support"] }
 globe-engine = { path = "../globe-engine", features = ["test-support"] }
 globe-host = { path = ".", features = ["test-support"] }
 globe-testing = { path = "../globe-testing" }
+rustix = { version = "1", features = ["process"] }
 tempfile = "3"

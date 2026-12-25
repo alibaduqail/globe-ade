@@ -104,7 +104,7 @@ struct Outcome {
 }
 
 /// The first result of every change since the engine started, and of every
-/// prompt on record.
+/// prompt on record, sent or still waiting.
 // ponytail: one small entry for each change of a run. Cap it if a run sees millions.
 #[derive(Default)]
 pub(super) struct Outcomes(HashMap<String, Outcome>);
@@ -122,10 +122,10 @@ impl Outcomes {
                 waiting: Vec::new(),
             });
         }
-        // Still there, so asking again must not queue it twice.
-        for (id, asked) in record.queued.iter().filter_map(|next| next.id.as_ref()) {
-            self.0.entry(id.clone()).or_insert_with(|| Outcome {
-                verdict: Some(verdict(&record.id, Ok(*asked))),
+        for (id, _) in record.queue.prompts() {
+            let Some(id) = id else { continue };
+            self.0.entry(id.into()).or_insert_with(|| Outcome {
+                verdict: Some(Ok(Accepted::Queued)),
                 waiting: Vec::new(),
             });
         }
@@ -376,12 +376,16 @@ fn prompt(
     if *seen != shown {
         return Err(Rejection::SettingsChanged);
     }
+    // Once a thread has started, only the person at the computer changes what its
+    // agent may do. A client's prompt goes under the mode the thread shows.
+    if !thread.record().unsent() && settings.permissions != shown.permissions {
+        return Err(Rejection::SettingsChanged);
+    }
     if !thread.can_launch(settings.model.provider) {
         return Err(Rejection::ProviderMissing);
     }
     if settings.permissions != shown.permissions {
-        // Fixed by the first prompt.
-        let set = thread.set_permissions(settings.permissions);
+        let set = thread.set_first_permissions(settings.permissions);
         set.map_err(|_| Rejection::SettingsChanged)?;
     }
     if settings.model != shown.model {

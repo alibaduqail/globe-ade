@@ -158,11 +158,15 @@ fn texts_pass_both_ways_up_to_their_limits() {
         carrying,
     } = line;
     let sending = thread::spawn(move || {
-        let _ = within(PATIENCE, far.send("b".repeat(BACK + 1)));
+        within(PATIENCE, far.send("b".repeat(BACK + 1)))
+            .unwrap()
+            .unwrap();
+        // Keep this end open so that only the host can end the line.
+        far
     });
     assert_eq!(heard(&window), None);
     carrying.join().unwrap();
-    sending.join().unwrap();
+    let _far = sending.join().unwrap();
 }
 
 #[test]

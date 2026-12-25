@@ -79,7 +79,8 @@ impl Board {
         Ok(())
     }
 
-    /// Only a saved log entry, or a permanent refusal, allows an acknowledgement.
+    /// The host checks the active connection before calling this. Only a
+    /// saved log entry, or a permanent refusal, allows an acknowledgement.
     /// An unsuccessful save leaves the report for the next connection.
     pub fn cloud_said(
         &mut self,
@@ -101,11 +102,6 @@ impl Board {
                 .cloud
                 .as_ref()
                 .is_none_or(|seat| seat.assistant != assistant)
-            || !self
-                .team
-                .cloud
-                .iter()
-                .any(|seat| seat.assistant == assistant)
         {
             return true;
         }

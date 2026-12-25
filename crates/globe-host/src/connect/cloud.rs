@@ -1,7 +1,6 @@
 //! The board worker owns cloud assistants. The Connect worker owns the socket.
 
 use globe_connect::{assistant, relay::Message};
-use serde_json::Value;
 use std::sync::{Mutex, PoisonError, mpsc};
 
 pub(crate) struct Request {
@@ -15,13 +14,14 @@ pub(crate) struct Done {
     pub until: Option<u64>,
 }
 
+#[derive(Clone)]
 pub(crate) enum News {
     Status(Vec<assistant::Status>),
     Said {
         assistant: String,
         n: u64,
         task: String,
-        what: Value,
+        what: Option<assistant::Said>,
     },
 }
 

@@ -8,7 +8,7 @@ use globe_connect::{
     relay::{Message, Relay, now},
 };
 use globe_engine::{
-    board::{By, CloudAsk, CloudStatus, CloudStep, Fact, Maker, TaskId, TaskState, Told},
+    board::{Board, By, CloudAsk, CloudStatus, CloudStep, Fact, Maker, TaskId, TaskState, Told},
     saved_file,
 };
 use serde::{Deserialize, Serialize};
@@ -61,6 +61,7 @@ pub(super) struct Cloud {
     saved: Option<Saved>,
     address: Option<String>,
     device: Option<String>,
+    offline_since: Instant,
     status: BTreeMap<String, CloudStatus>,
     registered: BTreeMap<String, assistant::Status>,
     asked: VecDeque<Action>,
@@ -85,6 +86,7 @@ impl Cloud {
             saved,
             address: Relay::of_this_build().map(|relay| relay.mcp_address()),
             device: None,
+            offline_since: Instant::now(),
             status: BTreeMap::new(),
             registered: BTreeMap::new(),
             asked: VecDeque::new(),
@@ -116,8 +118,8 @@ impl Cloud {
         Ok(())
     }
 
-    pub(super) fn online(&self) -> bool {
-        self.device.is_some()
+    pub(super) fn delayed(&self) -> bool {
+        self.device.is_none() && self.offline_since.elapsed() >= Duration::from_secs(60)
     }
 
     pub(super) fn has(&self, id: &str, maker: Maker) -> bool {
@@ -355,6 +357,9 @@ impl Keeper {
         let connected = device.is_some();
         if device != self.cloud.device {
             self.cloud.device = device;
+            if !connected {
+                self.cloud.offline_since = Instant::now();
+            }
             self.cloud.registered.clear();
             if connected {
                 self.cloud.heard.clear();
@@ -421,32 +426,35 @@ impl Keeper {
                 self.cloud.incoming.push_back(news);
                 continue;
             }
-            let Some((space, number)) = task.rsplit_once('-') else {
-                continue;
-            };
-            let Ok(number) = number.parse::<u64>() else {
-                continue;
-            };
-            if task.len() > 64 || *task != format!("{space}-{number}") {
-                continue;
-            }
-            let Some(open) = self.open.get_mut(space) else {
-                self.cloud.incoming.push_back(news);
-                continue;
-            };
-            let heard = match serde_json::from_value::<Said>(what.clone()) {
-                Ok(Said::Posted { text }) => {
-                    open.board
-                        .cloud_said(assistant, TaskId(number), *n, None, &text)
-                }
-                Ok(Said::Report { state, text }) => {
-                    let report = match state {
-                        Report::Ready => TaskState::Ready,
-                        Report::Blocked => TaskState::Blocked,
-                        Report::Unknown => continue,
+            let target = task.rsplit_once('-').and_then(|(space, number)| {
+                let number = number.parse::<u64>().ok()?;
+                let plain = |c: char| c.is_ascii_alphanumeric() || c == '-';
+                (!space.is_empty()
+                    && space.chars().all(plain)
+                    && *task == format!("{space}-{number}"))
+                .then_some((space, TaskId(number)))
+            });
+            let heard = match (target, what) {
+                (Some((space, task)), Some(what)) => {
+                    let apply = |board: &mut Board| match what {
+                        Said::Posted { text } => board.cloud_said(assistant, task, *n, None, text),
+                        Said::Report {
+                            state: Report::Ready,
+                            text,
+                        } => board.cloud_said(assistant, task, *n, Some(TaskState::Ready), text),
+                        Said::Report {
+                            state: Report::Blocked,
+                            text,
+                        } => board.cloud_said(assistant, task, *n, Some(TaskState::Blocked), text),
+                        _ => true,
                     };
-                    open.board
-                        .cloud_said(assistant, TaskId(number), *n, Some(report), &text)
+                    match self.open.get_mut(space) {
+                        Some(open) => apply(&mut open.board),
+                        None => Board::open(&self.folder, space).is_ok_and(|mut board| {
+                            let user = self.username.as_deref().unwrap_or_default();
+                            board.set_user(user).is_ok() && apply(&mut board)
+                        }),
+                    }
                 }
                 _ => true,
             };
@@ -714,7 +722,7 @@ fn payload(step: &CloudStep, project: &str, board: &globe_engine::board::Board) 
         }
         Fact::Posted { text, .. } => {
             let post = board.state().posts.get(&step.entry)?;
-            if post.removed {
+            if post.removed || !board.state().tasks.get(&step.task)?.state.open() {
                 return None;
             }
             let author = post.by;

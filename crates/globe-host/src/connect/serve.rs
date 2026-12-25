@@ -87,6 +87,7 @@ struct Line {
     tries: Backoff,
     ids: u64,
     cloud: Option<(u64, Instant, CloudRequest)>,
+    cloud_news: Option<CloudNews>,
 }
 
 impl Line {
@@ -107,6 +108,13 @@ impl Line {
             tries: Backoff::default(),
             ids: 0,
             cloud: None,
+            cloud_news: None,
+        }
+    }
+
+    fn cloud_news(&mut self, cloud: &super::cloud::CloudLink, news: CloudNews) {
+        if let Err(async_channel::TrySendError::Full(news)) = cloud.news.try_send(news) {
+            self.cloud_news = Some(news);
         }
     }
 
@@ -460,30 +468,45 @@ impl Worker {
             enum NextMessage {
                 Relay(Option<Said>),
                 Cloud(CloudRequest),
+                News,
                 Timer,
             }
-            let next = async { NextMessage::Relay(line.control.next().await) }
-                .or(async {
-                    match later {
-                        Some(later) => async_io::Timer::at(later).await,
-                        None => std::future::pending().await,
-                    };
-                    NextMessage::Timer
-                })
-                .or(async {
-                    if let Some(cloud) = &cloud
-                        && cloud_ready
-                        && empty
-                        && let Ok(request) = cloud.asked.recv().await
-                    {
-                        return NextMessage::Cloud(request);
-                    }
-                    std::future::pending().await
-                });
+            let queued = line.cloud_news.clone();
+            let next = async {
+                if let Some(news) = queued
+                    && let Some(cloud) = &cloud
+                {
+                    let _ = cloud.news.send(news).await;
+                    NextMessage::News
+                } else {
+                    NextMessage::Relay(line.control.next().await)
+                }
+            }
+            .or(async {
+                match later {
+                    Some(later) => async_io::Timer::at(later).await,
+                    None => std::future::pending().await,
+                };
+                NextMessage::Timer
+            })
+            .or(async {
+                if let Some(cloud) = &cloud
+                    && cloud_ready
+                    && empty
+                    && let Ok(request) = cloud.asked.recv().await
+                {
+                    return NextMessage::Cloud(request);
+                }
+                std::future::pending().await
+            });
             let said = match self.or(next).await {
                 Woken::Done(NextMessage::Relay(Some(said))) => said,
                 Woken::Done(NextMessage::Relay(None)) => return Ended::Lost,
                 Woken::Done(NextMessage::Timer) => continue,
+                Woken::Done(NextMessage::News) => {
+                    line.cloud_news = None;
+                    continue;
+                }
                 Woken::Done(NextMessage::Cloud(request)) => {
                     if request.device == members.id() {
                         line.cloud_send(request);
@@ -550,9 +573,8 @@ impl Worker {
             Said::Assistants { assistants } => {
                 if assistants.len() <= 10
                     && let Some(cloud) = &self.cloud
-                    && cloud.news.try_send(CloudNews::Status(assistants)).is_err()
                 {
-                    return Some(Ended::Lost);
+                    line.cloud_news(cloud, CloudNews::Status(assistants));
                 }
             }
             Said::AssistantSaid {
@@ -561,18 +583,33 @@ impl Worker {
                 task,
                 what,
             } => {
-                if let Some(cloud) = &self.cloud
-                    && cloud
-                        .news
-                        .try_send(CloudNews::Said {
+                use globe_connect::assistant::{self, Said};
+                if !assistant::valid_id(&assistant) {
+                    return None;
+                }
+                let task = if task.len() <= 64 {
+                    task
+                } else {
+                    String::new()
+                };
+                let what = serde_json::from_value::<Said>(what)
+                    .ok()
+                    .filter(|said| match said {
+                        Said::Posted { text } | Said::Report { text, .. } => {
+                            text.len() <= 16 * 1024
+                        }
+                        Said::Unknown => false,
+                    });
+                if let Some(cloud) = &self.cloud {
+                    line.cloud_news(
+                        cloud,
+                        CloudNews::Said {
                             assistant,
                             n,
                             task,
                             what,
-                        })
-                        .is_err()
-                {
-                    return Some(Ended::Lost);
+                        },
+                    );
                 }
             }
             Said::Done { id, code, until } => {

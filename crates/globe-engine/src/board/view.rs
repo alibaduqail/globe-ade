@@ -255,6 +255,9 @@ impl Board {
             Agent::Main => None,
             Agent::Task(id) => self.state.tasks.get(&id),
         };
+        if let Some(seat) = task.and_then(|task| task.cloud.as_ref()) {
+            return person(kind, &seat.label());
+        }
         let planned = || match who {
             Agent::Main => Some(&self.team.main),
             Agent::Task(_) => {

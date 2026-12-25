@@ -758,7 +758,7 @@ impl Keeper {
                 let running = &open.board.state().running;
                 active |= !open.carrying.is_empty() || !running.is_empty();
             }
-            if !self.cloud.online() {
+            if self.cloud.delayed() {
                 let delayed: Vec<_> = open
                     .board
                     .cloud_steps()

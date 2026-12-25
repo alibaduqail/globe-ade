@@ -24,6 +24,7 @@ mod migration;
 mod model_picker;
 mod models;
 mod motion;
+mod open;
 mod palette;
 mod placement;
 mod press;

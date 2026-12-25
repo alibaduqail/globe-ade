@@ -1,6 +1,6 @@
 //! The shell owns command targets. The palette only ranks and selects them.
 use crate::{
-    files,
+    files::{Folder, Follow, Listing},
     press::{Fixed, Press},
     search::{self, Key},
     ui::{self, button},
@@ -9,7 +9,7 @@ use gpui::{prelude::*, *};
 use gpui_component::input::{
     Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, OutdentInline,
 };
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 
 pub(crate) struct Entry {
     pub title: String,
@@ -61,6 +61,10 @@ pub(crate) struct Palette {
     cursor: usize,
     scroll: UniformListScrollHandle,
     status: Option<String>,
+    /// How many of the catalog are not files.
+    commands: usize,
+    files: Option<Follow>,
+    reading: Option<Task<()>>,
 }
 
 impl EventEmitter<Pick> for Palette {}
@@ -84,6 +88,9 @@ impl Palette {
 
         let mut palette = Self {
             search,
+            commands: entries.len(),
+            files: None,
+            reading: None,
             catalog: entries
                 .into_iter()
                 .enumerate()
@@ -97,16 +104,13 @@ impl Palette {
         palette.filter(None, cx);
         if let Some(root) = cwd {
             palette.status = Some("Looking for files…".into());
-            cx.spawn(async move |this, cx| {
-                let files = cx
-                    .background_spawn(async move {
-                        files::scan(&root)
-                            .map(|paths| paths.into_iter().map(Candidate::file).collect())
-                    })
-                    .await;
-                let _ = this.update(cx, |this, cx| this.load(files, cx));
-            })
-            .detach();
+            palette.files = Some(Folder::each(&root, cx, |this, listed, cx| match listed {
+                Ok(listing) => this.read(listing, cx),
+                Err(error) => {
+                    this.status = Some(error);
+                    cx.notify();
+                }
+            }));
         }
         palette
     }
@@ -115,19 +119,24 @@ impl Palette {
         self.search.focus_handle(cx)
     }
 
-    fn load(&mut self, files: Result<Vec<Candidate>, String>, cx: &mut Context<Self>) {
-        match files {
-            Ok(files) => {
-                let selected = self.results.get(self.cursor).map(|&(_, index)| index);
-                self.catalog.extend(files);
-                self.status = None;
-                self.filter(selected, cx);
-            }
-            Err(error) => {
-                self.status = Some(error);
-                cx.notify();
-            }
-        }
+    fn read(&mut self, listing: Arc<Listing>, cx: &mut Context<Self>) {
+        self.reading = Some(cx.spawn(async move |this, cx| {
+            let list = listing.clone();
+            let read = async move { list.paths.iter().cloned().map(Candidate::file).collect() };
+            let files = cx.background_spawn(read).await;
+            let _ = this.update(cx, |this, cx| this.load(files, listing.limit(), cx));
+        }));
+    }
+
+    fn load(&mut self, files: Vec<Candidate>, limit: Option<String>, cx: &mut Context<Self>) {
+        let selected = self.results.get(self.cursor).map(|&(_, index)| index);
+        // A new list can have other files in the old places.
+        let pick = selected.map(|index| self.catalog[index].pick.clone());
+        self.catalog.truncate(self.commands);
+        self.catalog.extend(files);
+        self.status = limit;
+        let selected = pick.and_then(|pick| self.catalog.iter().position(|c| c.pick == pick));
+        self.filter(selected, cx);
     }
 
     fn filter(&mut self, selected: Option<usize>, cx: &mut Context<Self>) {
@@ -424,10 +433,11 @@ mod tests {
         cx.simulate_keystrokes("down");
         view.update(cx, |view, cx| {
             view.load(
-                Ok(vec![
+                vec![
                     Candidate::file("term".into()),
                     Candidate::file("other".into()),
-                ]),
+                ],
+                None,
                 cx,
             );
         });

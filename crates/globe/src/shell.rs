@@ -1,5 +1,5 @@
-//! Each space keeps its own transcript, graph camera and theme. Only the
-//! foreground folder is watched. Returning to a space refreshes its graph.
+//! Each space keeps its own transcript, graph camera and theme. Folders are
+//! watched by what shows their files, and only while it is on screen.
 
 use crate::{
     chat::Chat,
@@ -184,7 +184,6 @@ pub struct Shell {
     preferences: Option<PathBuf>,
     /// Owns every thread and what saves them.
     engine: Engine,
-    watcher: Option<(PathBuf, Task<()>)>,
     grain: Arc<RenderImage>,
     welcome: Option<welcome::Step>,
     placeholder: bool,
@@ -258,7 +257,6 @@ impl Shell {
             phone: cx.new(|cx| PhoneAccess::new(engine.clone(), phone, cx)),
             engine,
             preferences,
-            watcher: None,
             grain: theme::dither(),
             welcome: None,
             placeholder: first_run,
@@ -293,6 +291,7 @@ impl Shell {
         if !test {
             // After the spaces, which can't supply an agent's program.
             login_shell::learn();
+            crate::open::look_for_editor(cx);
             crate::models::refresh(cx);
         }
         for (index, reply) in threads {
@@ -530,16 +529,13 @@ impl Shell {
         }
     }
 
+    /// Shows the folder of the selected thread in the graph of its space.
     fn watch_selected(&mut self, cx: &mut Context<Self>) {
-        if cx.background_executor().is_test() {
-            return;
-        }
         let space = &self.spaces[self.active];
-        let root = space.threads[space.selected].read(cx).working_directory();
-        if self.watcher.as_ref().is_none_or(|(path, _)| path != &root) {
-            let task = space.graph.update(cx, |g, cx| g.watch(root.clone(), cx));
-            self.watcher = Some((root, task));
-        }
+        let chat = space.threads[space.selected].read(cx);
+        let (root, working) = (chat.working_directory(), chat.summary().busy);
+        let graph = space.graph.clone();
+        graph.update(cx, |graph, cx| graph.follow(root, working, cx));
     }
 
     fn activate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -619,7 +615,6 @@ impl Shell {
             }
             if self.placeholder && !opened {
                 self.spaces.remove(0).shutdown(cx);
-                self.watcher = None;
             }
             opened = true;
             target = if let Some(i) = self.spaces.iter().position(|s| s.project.root == root) {
@@ -764,7 +759,7 @@ impl Shell {
         if space.page == Page::Chat
             && !over_peek
             && over_page
-            && (space.panes(cx).into_iter()).any(|i| !space.threads[i].read(cx).shows_only_chat())
+            && (space.panes(cx).into_iter()).any(|i| !space.threads[i].read(cx).shows_only_chat(cx))
         {
             return;
         }

@@ -1,22 +1,23 @@
 //! A project is a globe of files. Real imports and folder membership are
-//! separate kinds of edges. Only the active space needs a filesystem watcher.
+//! separate kinds of edges. It follows its folder only while it is on screen.
 mod orbit;
 pub(crate) mod small;
 use crate::{
-    index::{self, Index, Snapshot},
+    files::{Edited, Folder, Listing, Need, count},
+    index::{Index, Snapshot},
     motion::reduce_motion,
     theme::Theme,
     ui,
 };
 use euclid::default::{Vector2D, Vector3D};
 use gpui::{prelude::*, *};
-use notify::{RecursiveMode, Watcher};
 use orbit::Orbit;
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
+    rc::{Rc, Weak},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 type Position = [f32; 3];
@@ -171,37 +172,26 @@ pub struct Graph {
     hover: Option<usize>,
     bounds: Bounds<Pixels>,
     status: Option<&'static str>,
+    /// The folder to show, once a view has asked for it.
+    root: Option<PathBuf>,
+    files: Option<Files>,
+    /// Lives as long as the graph is drawn.
+    drawn: Weak<()>,
+    /// Whether the selected thread is at work, which shows a small globe.
+    waited_for: bool,
+    glance: Option<Need>,
 }
 
-fn watch_folder(
-    root: &Path,
-    tx: async_channel::Sender<PathBuf>,
-) -> notify::Result<notify::RecommendedWatcher> {
-    let base = root.to_owned();
-    let mut watcher =
-        notify::recommended_watcher(move |result: notify::Result<notify::Event>| match result {
-            Ok(event) if !event.kind.is_access() => {
-                let rescan = event.need_rescan();
-                for path in event.paths {
-                    // A full channel still holds a path, and any path leads to a whole scan.
-                    let changed = match path.strip_prefix(&base) {
-                        Ok(rel) => rel,
-                        // Events were lost somewhere below a folder that holds this one.
-                        Err(_) if rescan && base.starts_with(&path) => Path::new(""),
-                        Err(_) => continue,
-                    };
-                    if index::affects_scan(changed) {
-                        let _ = tx.try_send(changed.to_owned());
-                    }
-                }
-            }
-            Err(_) => {
-                let _ = tx.try_send(PathBuf::new());
-            }
-            _ => {}
-        })?;
-    watcher.watch(root, RecursiveMode::Recursive)?;
-    Ok(watcher)
+/// The folder that the graph shows, and what was read from its files.
+struct Files {
+    folder: Entity<Folder>,
+    index: Option<Index>,
+    /// The list that the globe was made from.
+    shown: Option<Arc<Listing>>,
+    /// Files that changed since then. Nothing if any may have.
+    edited: Option<Vec<PathBuf>>,
+    building: Option<Task<()>>,
+    _heard: [Subscription; 2],
 }
 
 impl Graph {
@@ -215,72 +205,139 @@ impl Graph {
             hover: None,
             bounds: Bounds::default(),
             status: Some("Reading files…"),
+            root: None,
+            files: None,
+            drawn: Weak::new(),
+            waited_for: false,
+            glance: None,
         }
     }
 
-    pub fn watch(&mut self, root: PathBuf, cx: &mut Context<Self>) -> Task<()> {
-        let mut previous = self.atlas.clone();
-        cx.spawn(async move |this, cx| {
-            let (tx, rx) = async_channel::bounded(128);
-            let path = root.clone();
-            let watcher = cx
-                .background_spawn(async move { watch_folder(&path, tx) })
-                .await;
-            let mut changed = Vec::new();
-            let mut index = Index::new(root);
-            loop {
-                let old = previous.clone();
-                let result;
-                (index, result) = cx
-                    .background_spawn(async move {
-                        let result = index.scan().map(|mut data| {
-                            Atlas::simplify(&mut data);
-                            if data == old.data {
-                                old
-                            } else {
-                                Arc::new(Atlas::build(data))
-                            }
-                        });
-                        (index, result)
-                    })
-                    .await;
-                if let Ok(atlas) = &result {
-                    previous = atlas.clone();
-                }
-                if this
-                    .update(cx, |graph, cx| graph.receive(result, &changed, cx))
-                    .is_err()
-                {
-                    break;
-                }
-                changed.clear();
-                if watcher.is_ok() {
-                    let Ok(first) = rx.recv().await else { break };
-                    changed.push(first);
-                    cx.background_executor()
-                        .timer(Duration::from_millis(250))
-                        .await;
-                    while let Ok(path) = rx.try_recv() {
-                        changed.push(path);
-                    }
-                } else {
-                    cx.background_executor().timer(Duration::from_secs(3)).await;
-                }
+    /// Says which folder to show. Nothing is read before somebody looks: the page of the graph,
+    /// or a reply that a small globe waits for.
+    pub fn follow(&mut self, root: PathBuf, working: bool, cx: &mut Context<Self>) {
+        if self.root.as_ref() != Some(&root) {
+            self.root = Some(root);
+            (self.files, self.glance) = (None, None);
+            self.waited_for = false;
+            if self.drawn.strong_count() > 0 {
+                cx.notify();
             }
-        })
+        }
+        if working
+            && !self.waited_for
+            && let Some(files) = self.files(cx)
+        {
+            let folder = files.folder.clone();
+            self.glance = Some(folder.update(cx, |folder, cx| folder.need(cx)));
+            self.rebuild(cx);
+        }
+        self.waited_for = working;
     }
 
-    fn receive(
-        &mut self,
-        result: std::io::Result<Arc<Atlas>>,
-        changes: &[PathBuf],
-        cx: &mut Context<Self>,
-    ) {
-        match result {
-            Ok(atlas) if self.shows(&atlas, changes) => return,
-            Ok(atlas) => self.install(atlas, changes, cx.background_executor().now()),
-            Err(_) => self.status = Some("Folder unavailable"),
+    fn files(&mut self, cx: &mut Context<Self>) -> Option<&mut Files> {
+        let root = self.root.as_ref()?;
+        if self.files.is_none() {
+            let folder = Folder::at(root, cx);
+            let listed = cx.observe(&folder, |graph, _, cx| graph.rebuild(cx));
+            let edited = cx.subscribe(&folder, |graph, _, Edited(paths), cx| {
+                let Some(files) = &mut graph.files else {
+                    return;
+                };
+                files.edited = match (files.edited.take(), paths) {
+                    (Some(mut all), Some(more)) => {
+                        all.extend(more.iter().cloned());
+                        Some(all)
+                    }
+                    _ => None,
+                };
+                graph.rebuild(cx);
+            });
+            self.files = Some(Files {
+                folder,
+                index: Some(Index::new(root.clone())),
+                shown: None,
+                edited: Some(Vec::new()),
+                building: None,
+                _heard: [listed, edited],
+            });
         }
+        self.files.as_mut()
+    }
+
+    /// Makes the globe again if somebody looks at it and it is out of date.
+    fn rebuild(&mut self, cx: &mut Context<Self>) {
+        let looked_at = self.glance.is_some() || self.drawn.strong_count() > 0;
+        let Some(files) = self.files.as_mut().filter(|_| looked_at) else {
+            return;
+        };
+        let folder = files.folder.read(cx);
+        let (listing, current) = (folder.listing.clone(), folder.is_current());
+        if files.building.is_some() {
+            return;
+        }
+        let Some(listing) = listing else {
+            if folder.error.is_some() {
+                self.glance = None;
+                self.status = Some("Folder unavailable");
+                cx.notify();
+            }
+            return;
+        };
+        let listed = files
+            .shown
+            .as_ref()
+            .is_some_and(|shown| Arc::ptr_eq(shown, &listing));
+        let on_map = |path: &PathBuf| self.atlas.data.files.binary_search(path).is_ok();
+        let edited = files
+            .edited
+            .as_ref()
+            .is_none_or(|paths| paths.iter().any(on_map));
+        if listed && !edited {
+            files.edited = Some(Vec::new());
+            if current {
+                // One look is all that a small globe needs.
+                self.glance = None;
+            }
+            return;
+        }
+        let Some(mut index) = files.index.take() else {
+            return;
+        };
+        let changed = files.edited.replace(Vec::new()).unwrap_or_default();
+        files.shown = Some(listing.clone());
+        let old = self.atlas.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let work = async move {
+                let mut data = index.scan(&listing);
+                Atlas::simplify(&mut data);
+                let atlas = if data == old.data {
+                    old
+                } else {
+                    Arc::new(Atlas::build(data))
+                };
+                (index, atlas)
+            };
+            let (index, atlas) = cx.background_spawn(work).await;
+            let _ = this.update(cx, |graph, cx| {
+                if let Some(files) = &mut graph.files {
+                    files.index = Some(index);
+                    if let Some(done) = files.building.take() {
+                        done.detach();
+                    }
+                }
+                graph.receive(atlas, &changed, cx);
+                graph.rebuild(cx);
+            });
+        });
+        files.building = Some(task);
+    }
+
+    fn receive(&mut self, atlas: Arc<Atlas>, changes: &[PathBuf], cx: &mut Context<Self>) {
+        if self.shows(&atlas, changes) {
+            return;
+        }
+        self.install(atlas, changes, cx.background_executor().now());
         cx.notify();
     }
 
@@ -713,6 +770,25 @@ impl Graph {
     }
 }
 
+impl Graph {
+    /// Follows the folder for as long as the graph is drawn in every frame.
+    fn look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(folder) = self.files(cx).map(|files| files.folder.clone()) else {
+            return;
+        };
+        let was_drawn = self.drawn.strong_count() > 0;
+        let key = ("graph-files", folder.entity_id());
+        let look = window.use_keyed_state(key, cx, |_, cx| {
+            let need = folder.update(cx, |folder, cx| folder.need(cx));
+            (need, Rc::new(()))
+        });
+        self.drawn = Rc::downgrade(&look.read(cx).1);
+        if !was_drawn {
+            self.rebuild(cx);
+        }
+    }
+}
+
 impl Render for Graph {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = cx.background_executor().now();
@@ -728,6 +804,7 @@ impl Render for Graph {
         if self.orbit.advance(now) || t < 1. {
             window.request_animation_frame();
         }
+        self.look(window, cx);
         let label_opacity = self.orbit.label_opacity(now);
         let view = cx.entity();
         let data = &self.atlas.data;
@@ -740,22 +817,20 @@ impl Render for Graph {
                 path.to_string_lossy().replace(['\n', '\r'], " ")
             }
         } else {
-            format!(
-                "{}{} {}  ·  {} {}",
-                data.files.len(),
-                if data.limited { "+" } else { "" },
-                if data.files.len() == 1 && !data.limited {
-                    "file"
-                } else {
-                    "files"
-                },
-                data.links.len(),
-                if data.links.len() == 1 {
-                    "link"
-                } else {
-                    "links"
+            let plural = |n: usize, name: &str| match n {
+                1 => format!("1 {name}"),
+                n => format!("{} {name}s", count(n)),
+            };
+            let files = match (data.files.len(), data.total) {
+                (shown, _) if data.limited => {
+                    format!("{shown} of more than {} files", count(data.total))
                 }
-            )
+                (shown, total) if total > shown => {
+                    format!("{shown} of {} files", count(total))
+                }
+                (shown, _) => plural(shown, "file"),
+            };
+            format!("{files}  ·  {}", plural(data.links.len(), "link"))
         };
         div()
             .id("graph")
@@ -814,7 +889,7 @@ impl Render for Graph {
 impl Graph {
     /// The graph of `root` as [`Self::watch`] first shows it.
     pub(crate) fn scanned(root: &Path, theme: Theme) -> Self {
-        let mut data = index::scan(root).unwrap();
+        let mut data = crate::index::scan(root).unwrap();
         Atlas::simplify(&mut data);
         let mut graph = Self::new(theme);
         graph.install(Arc::new(Atlas::build(data)), &[], Instant::now());
@@ -826,6 +901,7 @@ impl Graph {
         let data = Snapshot {
             files: files.iter().map(PathBuf::from).collect(),
             links: Vec::new(),
+            total: files.len(),
             limited: false,
         };
         self.install(Arc::new(Atlas::build(data)), &[], Instant::now());
@@ -840,6 +916,7 @@ type Sampler<'a> = &'a mut dyn FnMut(&str, usize, &mut dyn FnMut());
 /// of `root`'s listed files.
 #[cfg(test)]
 pub(crate) fn perf(root: &Path, sample: Sampler) {
+    use crate::index;
     use gpui::{TestAppContext, TestDispatcher, VisualTestContext};
     use std::fs;
     let copy = tempfile::tempdir().unwrap();
@@ -854,13 +931,14 @@ pub(crate) fn perf(root: &Path, sample: Sampler) {
     let edited = copy.join("crates/globe/src/lib.rs");
     let text = fs::read_to_string(&edited).unwrap();
     let mut edits = 0;
-    // `Graph::watch` keeps one index for as long as it runs.
+    // The graph keeps one index for as long as it follows a folder.
     let mut index = Index::new(copy.clone());
-    index.scan().unwrap();
+    let listing = Listing::of(&copy).unwrap();
+    index.scan(&listing);
     sample("graph_rescan_one_edit", 15, &mut || {
         edits += 1;
         fs::write(&edited, format!("{text}// edit {edits}\n")).unwrap();
-        index.scan().unwrap();
+        index.scan(&listing);
     });
     let mut data = index::scan(&copy).unwrap();
     Atlas::simplify(&mut data);
@@ -907,6 +985,7 @@ mod tests {
         let mut snapshot = Snapshot {
             files: names.iter().map(|name| name.into()).collect(),
             links: vec![(0, 1), (1, 0)],
+            total: names.len(),
             limited: false,
         };
         Atlas::simplify(&mut snapshot);
@@ -998,7 +1077,7 @@ mod tests {
         let atlas = project(&["a.rs", "b.rs"]);
         for (changed, expected) in [("a.rs", 1), ("debug.log", 1), ("b.rs", 2)] {
             graph.update(cx, |graph, cx| {
-                graph.receive(Ok(atlas.clone()), &[changed.into()], cx)
+                graph.receive(atlas.clone(), &[changed.into()], cx)
             });
             assert_eq!(notices.get(), expected, "{changed}");
         }

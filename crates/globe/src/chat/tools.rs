@@ -116,8 +116,12 @@ impl Chat {
             }
             Opening::Tool(Tool::Files) => {
                 if self.tools.files.is_none() {
-                    let files =
-                        cx.new(|cx| crate::explorer::Explorer::new(cwd.into_path(), window, cx));
+                    let project = self.thread.read(|thread| thread.record().project.clone());
+                    let name = project.file_name().unwrap_or(project.as_os_str());
+                    let name = name.to_string_lossy().into_owned();
+                    let files = cx.new(|cx| {
+                        crate::explorer::Explorer::new(cwd.into_path(), name, window, cx)
+                    });
                     cx.subscribe_in(
                         &files,
                         window,

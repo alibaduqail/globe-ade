@@ -563,9 +563,7 @@ fn changed(out: &mut Vec<Block>, change: codex::items::Change, folders: &[&Path]
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        Block, Tone, Work, asks, blocks, step, summary, tally, visible, written_out,
-    };
+    use super::{Block, Tone, Work, asks, blocks, step, summary, tally, visible, written_out};
     use crate::session::{Ask, BlockContent, Command, Event, Session};
     use serde_json::{Value, json};
     use std::path::Path;

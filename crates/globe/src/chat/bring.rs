@@ -3,6 +3,7 @@
 //! bring that in. Git answers in the background, never while drawing.
 use super::Chat;
 use crate::{
+    open,
     press::Serial,
     ui::{self, button},
 };
@@ -375,10 +376,12 @@ impl Chat {
                         .text_color(ui::GOOD),
                 )
                 .child(
-                    button("bring-show", super::top_bar::SHOW_FOLDER)
+                    button("bring-show", open::SHOW)
                         .small()
                         .acts_on(project)
-                        .on_click(|project, _, cx| cx.reveal_path(project)),
+                        .on_click(cx.listener(|chat, project: &PathBuf, _, cx| {
+                            chat.hand_over(|_| open::Task::Show(project.clone()), cx);
+                        })),
                 )
                 .child(close("Close"))
             }

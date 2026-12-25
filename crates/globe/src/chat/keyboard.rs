@@ -42,8 +42,8 @@ impl Chat {
     }
 
     /// Whether there is only the conversation, without a tool, a picker or the changes.
-    pub(crate) fn shows_only_chat(&self) -> bool {
-        !self.tool_open() && self.picker.is_none() && matches!(self.page, Page::Chat)
+    pub(crate) fn shows_only_chat(&self, cx: &App) -> bool {
+        !self.tool_open(cx) && self.picker.is_none() && matches!(self.page, Page::Chat)
     }
 
     /// Whether the composer has the focus and nothing in it.

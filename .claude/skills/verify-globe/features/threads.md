@@ -68,4 +68,4 @@ To check it live with Claude Code on Manual and Haiku, ask it to run `python3 -c
 | Request | `request`, `choice-0-0`, `allow`, `deny`, `allow-session`, `session-offer`, `allowed`, `ask-again`, `readable-file`, `readable-removed`, `readable-added`, `more-below` |
 | Reply | `live-transcript`, `live-answer`, `live-steps-2`, `live-count`, `live-disclosure-3`, `live-summary`, `live-failed`, `live-declined`, `live-detail`, `latest` |
 
-Thread, choice and disclosure indices depend on the conversation. `pin`, `rename`, `run`, `github`, `show-worktree`, `settle` and `archive` are in the menu that `thread-name` opens, and `files` and `terminal` are icons beside it. Restore uses the same selector as Archive, and Reopen the same as Settle. Answer uses the same selector as Allow once.
+Thread, choice and disclosure indices depend on the conversation. `pin`, `rename`, `run`, `github`, `show-folder`, `edit-folder`, `settle` and `archive` are in the menu that `thread-name` opens, and `files` and `terminal` are icons beside it. Restore uses the same selector as Archive, and Reopen the same as Settle. Answer uses the same selector as Allow once.

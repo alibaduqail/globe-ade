@@ -1,7 +1,7 @@
 //! Mention completion inserts a relative path, never the contents of a file.
 use super::Chat;
 use crate::{
-    files,
+    files::{self, Folder, Follow, Listing},
     press::Press,
     search::{self, Key},
     ui,
@@ -13,6 +13,7 @@ use std::{
     collections::BTreeSet,
     ops::Range,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 /// More rows than anyone scrolls through. Another letter finds the rest.
@@ -20,9 +21,15 @@ const MOST: usize = 50;
 
 #[derive(Default)]
 pub(super) struct Mentions {
+    /// The list of the project's files, for as long as the menu is open.
+    files: Option<Follow>,
+    /// Sorts the files out, away from the window's thread.
     task: Option<Task<()>>,
+    listed: bool,
     /// The files and folders of the project, the ones near the top first.
     places: Vec<Place>,
+    /// Says that some files are missing.
+    limit: Option<String>,
     query: Key,
     /// The best matches, from the text as it last changed. A frame only draws them.
     pub(super) found: Vec<PathBuf>,
@@ -51,12 +58,12 @@ impl Place {
 }
 
 /// The files and the folders they are in.
-fn places(files: Vec<PathBuf>) -> Vec<Place> {
+fn places(files: &[PathBuf]) -> Vec<Place> {
     let inside = files.iter().flat_map(|file| file.ancestors().skip(1));
     let folders: BTreeSet<&Path> = inside.filter(|dir| *dir != Path::new("")).collect();
     // The slash at the end tells a folder from a file, for the agent too.
     let folders: Vec<_> = folders.iter().map(|folder| folder.join("")).collect();
-    let mut paths: Vec<_> = folders.into_iter().chain(files).collect();
+    let mut paths: Vec<_> = folders.into_iter().chain(files.iter().cloned()).collect();
     paths.sort_by_cached_key(|path| (path.components().count(), path.clone()));
     paths.into_iter().map(Place::new).collect()
 }
@@ -128,21 +135,31 @@ impl Chat {
             return;
         }
         let root = self.working_directory();
-        self.mentions.task = Some(cx.spawn(async move |this, cx| {
-            let scan = async move { files::scan(&root).map(places) };
-            let scanned = cx.background_spawn(scan).await;
-            let _ = this.update(cx, |chat, cx| {
-                chat.mentions.task = None;
-                match scanned {
-                    Ok(places) => {
-                        chat.mentions.places = places;
-                        chat.mentions.find();
-                    }
-                    Err(error) => {
-                        let _ = chat.thread.desk(Action::Report(error));
-                        chat.mentions.visible = false;
-                    }
+        self.mentions.files = Some(Folder::each(&root, cx, |chat, listed, cx| {
+            match listed {
+                Ok(listing) => chat.sort_mentions(listing, cx),
+                Err(error) => {
+                    let _ = chat.thread.desk(Action::Report(error));
+                    chat.mentions = Mentions::default();
                 }
+            }
+            cx.notify();
+        }));
+    }
+
+    /// Takes a new list of files, and keeps the place in the menu.
+    fn sort_mentions(&mut self, listing: Arc<Listing>, cx: &mut Context<Self>) {
+        self.mentions.limit = listing.limit();
+        self.mentions.task = Some(cx.spawn(async move |this, cx| {
+            let sort = async move { places(&listing.paths) };
+            let places = cx.background_spawn(sort).await;
+            let _ = this.update(cx, |chat, cx| {
+                let menu = &mut chat.mentions;
+                let selected = menu.selected;
+                menu.places = places;
+                menu.listed = true;
+                menu.find();
+                menu.selected = selected.min(menu.found.len().saturating_sub(1));
                 cx.notify();
             });
         }));
@@ -230,12 +247,20 @@ impl Chat {
             .text_color(ui::TEXT)
             .children(rows)
             .when(menu.found.is_empty(), |list| {
-                list.child(if menu.task.is_some() {
-                    "Finding files…"
-                } else {
+                list.child(if menu.listed {
                     "No matching files"
+                } else {
+                    "Finding files…"
                 })
-            });
+            })
+            .children(menu.limit.clone().map(|limit| {
+                div()
+                    .debug_selector(|| "mentions-limit".into())
+                    .px(px(8.))
+                    .py(px(4.))
+                    .text_color(ui::MUTED)
+                    .child(limit)
+            }));
         root.child(list)
     }
 

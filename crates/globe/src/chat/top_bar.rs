@@ -4,23 +4,20 @@
 use super::{Chat, Picker, tools::Tool};
 use crate::{
     environment::Note,
+    open,
     press::{Fixed, Press},
     shell::{settle_keys, terminal_keys},
     ui::{self, Button, button},
 };
+use globe_engine::thread::Action;
 use gpui::{prelude::*, *};
 use gpui_component::{
     input::Input,
     menu::{PopupMenu, PopupMenuItem},
 };
+use std::path::PathBuf;
 
 const MARGIN: Pixels = px(8.);
-
-pub(super) const SHOW_FOLDER: &str = if cfg!(target_os = "linux") {
-    "Show folder"
-} else {
-    "Show in Finder"
-};
 
 const MORE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M4.5 6.5L8 10l3.5-3.5" fill="none" stroke="black" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
 const FILES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M1.9 4.4c0-.8.6-1.4 1.4-1.4h2.6l1.6 1.8h5.2c.8 0 1.4.6 1.4 1.4v5.4c0 .8-.6 1.4-1.4 1.4H3.3c-.8 0-1.4-.6-1.4-1.4z" fill="none" stroke="black" stroke-width="1.4" stroke-linejoin="round"/></svg>"##;
@@ -57,11 +54,11 @@ impl Chat {
         };
         let idle = self.thread.preparing().is_none();
         let archived = self.thread.archived();
-        let (open, pinned, can_settle) = self
+        let (is_open, pinned, can_settle) = self
             .thread
             .read(|thread| (thread.open(), thread.record().pinned, thread.can_settle()));
         let mut name = Vec::new();
-        if open && idle {
+        if is_open && idle {
             let title = if pinned { "Unpin" } else { "Pin" };
             name.push(line("pin", title, |chat, _, cx| chat.toggle_pin(cx)));
         }
@@ -81,9 +78,16 @@ impl Chat {
                 }));
             }
         }
-        tools.push(line("show-worktree", SHOW_FOLDER, |chat, _, cx| {
-            cx.reveal_path(&chat.working_directory())
+        tools.push(line("show-folder", open::SHOW, |chat, _, cx| {
+            chat.hand_over(open::Task::Show, cx)
         }));
+        if let Some(editor) = open::editor(cx) {
+            tools.push(line("edit-folder", editor.title, |chat, _, cx| {
+                if let Some(editor) = open::editor(cx) {
+                    chat.hand_over(|folder| open::Task::Edit(editor, folder, None), cx);
+                }
+            }));
+        }
         let mut end = Vec::new();
         if can_settle {
             let title = if self.thread.settled() {
@@ -106,6 +110,18 @@ impl Chat {
             });
         }
         [name, tools, end]
+    }
+
+    /// Gives the thread's folder to another program.
+    pub(super) fn hand_over(
+        &mut self,
+        task: impl FnOnce(PathBuf) -> open::Task,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) = open::start(task(self.working_directory()), cx) {
+            let _ = self.thread.desk(Action::Report(error));
+            cx.notify();
+        }
     }
 
     fn open_thread_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {

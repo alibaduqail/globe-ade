@@ -201,8 +201,11 @@ impl Chat {
         if empty {
             // Where the transcript is about to show it.
             body = body.child(match outgoing {
-                Some(outgoing) => outgoing.flex_1().min_h_0().overflow_hidden().pt(px(26.)),
-                None => self.welcome(cx),
+                Some(outgoing) => {
+                    let outgoing = outgoing.flex_1().min_h_0().overflow_hidden();
+                    outgoing.pt(px(26.)).into_any_element()
+                }
+                None => self.welcome(cx).into_any_element(),
             });
         } else {
             body = body.children(outgoing);

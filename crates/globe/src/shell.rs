@@ -275,7 +275,6 @@ impl Shell {
             }
         })
         .detach();
-        ui::look_again();
         cx.observe_window_activation(window, |_, _, cx| Self::see(cx))
             .detach();
         cx.observe_window_appearance(window, |_, _, cx| Self::see(cx))

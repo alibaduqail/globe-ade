@@ -255,6 +255,7 @@ impl Chat {
 
     pub(super) fn tool_bar(&self, cx: &mut Context<Self>) -> Div {
         let mut bar = div()
+            .debug_selector(|| "tool-bar".into())
             .flex()
             .items_center()
             .flex_shrink_0()

@@ -1009,7 +1009,10 @@ fn import_projects_saves_only_selected_folders_across_filters(cx: &mut TestAppCo
     click(cx, "settings");
     click(cx, "import-projects");
     show_imports(&shell, cx, &[folders[0].clone(), folders[2].clone()]);
-    assert!(cx.debug_bounds("import-empty").is_some());
+    // The whole message, in more than one line.
+    let list = cx.debug_bounds("import-empty").unwrap();
+    let message = cx.debug_bounds("import-none").unwrap();
+    assert!(message.left() >= list.left() && message.right() <= list.right());
 }
 
 #[gpui::test]

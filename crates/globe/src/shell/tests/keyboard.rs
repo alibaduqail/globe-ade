@@ -223,6 +223,21 @@ fn escape_leaves_run_without_losing_what_was_typed(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_lines_under_two_headers_meet_in_a_split(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    cx.executor().allow_parking();
+    let (_, w) = project(cx, folder.path());
+    pick(w, "run");
+    w.run_until_parked();
+    click(w, "tool-split");
+    w.run_until_parked();
+    let [chat, tool] = ["thread-bar", "tool-bar"].map(|bar| w.debug_bounds(bar).unwrap());
+    assert!(chat.right() <= tool.left());
+    assert_eq!(chat.top(), tool.top());
+    assert_eq!(chat.bottom(), tool.bottom());
+}
+
+#[gpui::test]
 fn escape_leaves_the_project_graph(cx: &mut TestAppContext) {
     let (_, w) = window(cx);
     w.simulate_input("half a prompt");

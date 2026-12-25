@@ -62,7 +62,7 @@ pub(crate) const GOOD: Shade = Shade::Fixed(0x9fe3bdff, 0xc0f5d6ff);
 
 /// Second lines, headings and shortcuts in the sidebar.
 pub(crate) const SIDE_MUTED: Shade = Shade::Fixed(0xffffffc4, 0xffffffff);
-/// Behind what the backdrop shows through.
+/// No background of its own.
 pub(crate) const NONE: Shade = Shade::Fixed(0x00000000, 0x00000000);
 /// Behind the sidebar row under the pointer, unless it is selected.
 pub(crate) const SIDE_HOVER: Shade = Shade::Fixed(0xffffff19, 0xffffff33);
@@ -132,7 +132,7 @@ pub(crate) fn look_again() -> bool {
             opaque: system.accessibilityDisplayShouldReduceTransparency(),
         }
     };
-    // Headless windows keep what a test set. GPUI doesn't say it on Linux.
+    // Headless windows keep what a test set. On Linux GPUI has no way to ask.
     #[cfg(not(all(target_os = "macos", not(test))))]
     let now = sight();
     SIGHT.replace(now) != now

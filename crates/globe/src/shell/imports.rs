@@ -327,7 +327,7 @@ impl Picker {
                 .text_color(ui::MUTED)
                 .px(px(14.))
                 // A bare string would not wrap here, and lose both ends.
-                .child(div().min_w_0().text_center().child(if other.is_some() {
+                .child(div().debug_selector(|| "import-none".into()).min_w_0().text_center().child(if other.is_some() {
                     "No projects to show. Check Other folders for scratch workspaces and unrecognized projects."
                 } else if !self.include_existing && !self.existing.is_empty() {
                     "No new folders. Include existing spaces in Options to import their chats."

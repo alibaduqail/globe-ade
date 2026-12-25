@@ -69,6 +69,7 @@ export function IconButton({
   color = colors.muted,
   back,
   disabled = false,
+  dimmed = false,
 }: {
   label: string;
   icon: IconName;
@@ -79,12 +80,14 @@ export function IconButton({
   /** The color of the circle behind it, if it has one. */
   back?: string;
   disabled?: boolean;
+  /** Looks disabled and still takes a press, which has to check for itself. */
+  dimmed?: boolean;
 }) {
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={label}
-      accessibilityState={{ disabled }}
+      accessibilityState={{ disabled: disabled || dimmed }}
       disabled={disabled}
       // The circle is smaller than a finger.
       hitSlop={6}
@@ -93,7 +96,7 @@ export function IconButton({
       style={({ pressed }) => [
         styles.iconButton,
         back !== undefined && { backgroundColor: back },
-        { opacity: disabled ? 0.4 : pressed ? 0.6 : 1 },
+        { opacity: disabled || dimmed ? 0.4 : pressed ? 0.6 : 1 },
       ]}
     >
       <Icon name={icon} size={size} color={color} />

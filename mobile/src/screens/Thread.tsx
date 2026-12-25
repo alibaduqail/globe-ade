@@ -504,7 +504,7 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
               }}
               send={{
                 label: running ? 'Queue' : 'Send',
-                disabled: !connected || !settings || !draft.trim(),
+                disabled: !connected || !settings,
                 press: send,
               }}
             >

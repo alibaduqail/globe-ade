@@ -8,7 +8,7 @@ use crate::{
     ui::{self, button},
 };
 use globe_engine::engine::Engine;
-use globe_remote::{Device, Listener, Options, Problem, Tailscale};
+use globe_remote::{CodexSignIn, Device, Listener, Options, Problem, Tailscale};
 use gpui::{prelude::*, *};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -151,6 +151,8 @@ pub(super) struct PhoneAccess {
     link: Link,
     /// Something that went wrong and does not change the state above.
     notice: Option<SharedString>,
+    /// A phone signed Codex in. It stays until Globe quits, for whoever comes back.
+    codex: Option<CodexSignIn>,
     pairing: Pairing,
     devices: Vec<Device>,
     /// The device whose removal waits for a second click.
@@ -299,6 +301,7 @@ impl PhoneAccess {
             listener: None,
             link: Link::Off,
             notice: None,
+            codex: None,
             pairing: Pairing::None,
             devices: Vec::new(),
             removing: None,
@@ -572,6 +575,12 @@ impl PhoneAccess {
             };
         }
         self.devices = devices;
+        let codex = listener.codex_sign_in();
+        if codex.is_some() && codex != self.codex {
+            self.codex = codex;
+            // The account decides which models Codex lists, here and on the phone.
+            crate::models::refresh(cx);
+        }
         cx.notify();
     }
 
@@ -842,8 +851,8 @@ impl Render for PhoneAccess {
             .gap(px(18.))
             .child(line(
                 "A paired phone can read your threads, send prompts and approve commands on this \
-                 computer. It can also start threads that run commands without asking. Pair only \
-                 phones that you control.",
+                 computer. It can also start threads that run commands without asking. While Codex \
+                 is signed out, it can sign Codex in to ChatGPT. Pair only phones that you control.",
             )
             .text_color(ui::STRONG))
             .child(line(
@@ -854,6 +863,11 @@ impl Render for PhoneAccess {
             .children(self.problem_view(cx))
             .children(problem.map(|problem| warning(problem.to_owned())))
             .children(self.notice.clone().map(warning))
+            .children(self.codex.as_ref().map(|CodexSignIn { phone, at }| {
+                line(format!("{phone} signed Codex in to ChatGPT {}.", ago(*at)))
+                    .debug_selector(|| "phone-codex".into())
+                    .text_color(ui::STRONG)
+            }))
             .children(self.pairing_view(cx))
             .child(self.devices_view(cx))
     }

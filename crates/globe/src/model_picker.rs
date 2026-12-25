@@ -841,7 +841,7 @@ impl ModelPicker {
                 let _ = picker.update(cx, |this, cx| this.turn(up, cx));
             }
         };
-        let slider = effort::track(&gauge, dial.fade, cx)
+        let slider = effort::track(&gauge, dial.fade)
             .id("effort-slider")
             .debug_selector(|| "effort-slider".into())
             .role(Role::Slider)

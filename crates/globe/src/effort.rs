@@ -47,7 +47,7 @@ impl Gauge {
 }
 
 /// A small copy of the slider for the button beside a level's name.
-pub(crate) fn glyph(gauge: &Gauge, cx: &App) -> Div {
+pub(crate) fn glyph(gauge: &Gauge) -> Div {
     let (count, lit) = (gauge.levels.len(), gauge.lit());
     div()
         .relative()
@@ -126,7 +126,7 @@ pub(crate) struct Fade {
 
 /// The slider's track, with a name for each level. Its fill rises to the current one, and `fade`
 /// starts it from the level that was lit before.
-pub(crate) fn track(gauge: &Gauge, fade: Option<Fade>, cx: &App) -> Div {
+pub(crate) fn track(gauge: &Gauge, fade: Option<Fade>) -> Div {
     let (levels, lit) = (gauge.levels.clone(), gauge.lit());
     let count = levels.len() as f32;
     let accent = Rgba::from(ACCENT);

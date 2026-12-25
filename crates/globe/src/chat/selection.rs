@@ -103,7 +103,7 @@ impl Chat {
         let permissions = self.permissions_button(cx);
         let enabled = self.thread.preparing().is_none();
         let chat = cx.entity();
-        container_query(move |room, window, cx| {
+        container_query(move |room, window, _| {
             let label = match &level {
                 Some(level) => format!("{title}, {} effort", effort::name(level)),
                 None => title.clone(),
@@ -153,7 +153,7 @@ impl Chat {
                             .flex_shrink_0()
                             .bg(rgba(0xffffff26)),
                     )
-                    .child(effort::glyph(&gauge, cx))
+                    .child(effort::glyph(&gauge))
                 })
                 .when_some(named, |pill, level| {
                     pill.child(

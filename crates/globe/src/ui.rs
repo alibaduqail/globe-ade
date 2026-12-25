@@ -201,10 +201,12 @@ pub(crate) struct Button {
     style: StyleRefinement,
 }
 
+type Act = Rc<dyn Fn(&mut Window, &mut App)>;
+
 struct Click {
     /// The part of the id that says what the click acts on.
     key: SharedString,
-    act: Rc<dyn Fn(&mut Window, &mut App)>,
+    act: Act,
 }
 
 pub(crate) fn button(id: impl Into<ElementId>, title: impl Into<SharedString>) -> Button {

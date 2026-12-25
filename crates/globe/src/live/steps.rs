@@ -22,7 +22,7 @@ const TOOL: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" heig
 
 /// The globe for thinking, or the mark of a kind of work. `turn` is how far the
 /// globe has turned while the agent thinks, and nothing once it has thought.
-fn icon(work: Option<Work>, turn: Option<f32>, cx: &App) -> AnyElement {
+fn icon(work: Option<Work>, turn: Option<f32>) -> AnyElement {
     let Some(work) = work else {
         let color = match turn {
             Some(_) => ui::ACCENT,
@@ -337,7 +337,7 @@ impl Section {
         plain(
             "live-steps",
             index,
-            icon(line.work, line.thinking.then_some(turn), cx),
+            icon(line.work, line.thinking.then_some(turn)),
             label,
             line.subject.clone(),
             steps.open,
@@ -380,7 +380,7 @@ impl Details {
         plain(
             "live-disclosure",
             index,
-            icon(self.work, self.thinks().then_some(turn), cx),
+            icon(self.work, self.thinks().then_some(turn)),
             self.label(),
             self.summary.clone(),
             self.expanded,

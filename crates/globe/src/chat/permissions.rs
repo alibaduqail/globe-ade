@@ -76,7 +76,7 @@ impl Chat {
                 // The menu's own check mark is an icon file, and Globe doesn't load those.
                 let label = if chosen { ", selected" } else { "" };
                 menu.item(
-                    PopupMenuItem::element(move |_, cx| row(choice, provider, chosen, cx))
+                    PopupMenuItem::element(move |_, _| row(choice, provider, chosen))
                         .accessibility_label(format!("{}{label}", name(choice)))
                         .on_click(move |_, _, cx| {
                             let _ = chat.update(cx, |chat, cx| chat.set_permissions(choice, cx));
@@ -193,7 +193,7 @@ impl Chat {
     }
 }
 
-fn row(permissions: Permissions, provider: Provider, chosen: bool, cx: &App) -> Div {
+fn row(permissions: Permissions, provider: Provider, chosen: bool) -> Div {
     div()
         .debug_selector(move || format!("permissions-{permissions:?}").to_lowercase())
         .flex()

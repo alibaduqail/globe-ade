@@ -24,6 +24,7 @@ mod http;
 mod tailscale;
 
 pub use access::{Device, PairingOffer};
+pub use codex_login::CodexSignIn;
 pub use tailscale::{Problem, Tailscale};
 
 use access::Access;
@@ -114,13 +115,21 @@ impl Shared {
     /// Removes a phone and ends its connections, except the one that asked.
     fn remove(&self, device: &str, asking: Option<u64>) -> Result<(), String> {
         let removed = self.access.remove(device);
-        self.codex.cancel(Some(device));
+        self.codex.cancel(device);
         for (number, open) in self.open().iter() {
             if open.device.as_deref() == Some(device) && asking != Some(*number) {
                 let _ = open.end.try_send(End::Removed);
             }
         }
         removed
+    }
+
+    /// The Codex CLI of a test. Otherwise it is the one that is installed.
+    fn codex_program(&self) -> Option<PathBuf> {
+        #[cfg(feature = "test-support")]
+        return self.hooks.codex();
+        #[cfg(not(feature = "test-support"))]
+        None
     }
 
     /// The turns in one snapshot.
@@ -150,10 +159,11 @@ impl Listener {
         let clock = Clock::default();
         let id = HostId::try_from(access::host_id(&options.folder)?)
             .map_err(|_| io::Error::other("Invalid computer id"))?;
+        let access = Access::load(options.folder, &clock);
         let shared = Arc::new(Shared {
             engine,
-            codex: codex_login::Login::default(),
-            access: Access::load(options.folder, &clock),
+            codex: codex_login::Login::new(access.watchers.clone()),
+            access,
             clock,
             host: Host {
                 id,
@@ -222,14 +232,21 @@ impl Listener {
         self.shared.remove(id, None)
     }
 
-    /// Fires when a phone paired or was removed, or the code was made, used or
-    /// cancelled. It does not fire when a code runs out: it says when it ends.
-    pub fn changes(&self) -> Receiver<()> {
-        self.shared.access.changes()
+    /// The last time that a phone signed this computer's Codex in to ChatGPT,
+    /// since the listener started. Show it: nobody may be at the computer.
+    pub fn codex_sign_in(&self) -> Option<CodexSignIn> {
+        self.shared.codex.signed_in()
     }
 
-    /// Closes the port and every connection, for a caller that shares the
-    /// listener and can't just drop it.
+    /// Fires when a phone paired, was removed or signed Codex in, or the code was
+    /// made, used or cancelled. It does not fire when a code runs out: it says
+    /// when it ends.
+    pub fn changes(&self) -> Receiver<()> {
+        self.shared.access.watchers.watch()
+    }
+
+    /// Closes the port and every connection, and ends a Codex sign-in that a
+    /// phone started. For a caller that shares the listener and can't just drop it.
     pub fn close(&self) {
         // No new connection starts once the accepting thread is gone.
         self.stop.close();
@@ -246,7 +263,7 @@ impl Listener {
         for thread in threads.unwrap_or_default() {
             let _ = thread.join();
         }
-        self.shared.codex.cancel(None);
+        self.shared.codex.close();
     }
 }
 
@@ -329,7 +346,9 @@ fn accept(
 mod hooks {
     use super::{Listener, PoisonError, Shared};
     use async_channel::{Receiver, Sender};
+    use globe_protocol::AccountState;
     use std::{
+        path::PathBuf,
         sync::{
             Mutex,
             atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -342,11 +361,17 @@ mod hooks {
         page: AtomicUsize,
         panic: AtomicBool,
         left: Mutex<Option<Sender<()>>>,
+        codex: Mutex<Option<PathBuf>>,
     }
 
     impl Hooks {
         pub(super) fn page(&self) -> Option<usize> {
             Some(self.page.load(Ordering::Relaxed)).filter(|page| *page > 0)
+        }
+
+        pub(super) fn codex(&self) -> Option<PathBuf> {
+            let codex = self.codex.lock().unwrap_or_else(PoisonError::into_inner);
+            codex.clone()
         }
 
         pub(super) fn left(&self) {
@@ -375,6 +400,17 @@ mod hooks {
         /// Puts this many turns in a snapshot.
         pub fn set_page(&self, turns: usize) {
             self.shared.hooks.page.store(turns, Ordering::Relaxed);
+        }
+
+        /// Asks this program in place of the Codex CLI that is installed.
+        pub fn use_codex(&self, program: PathBuf) {
+            let codex = &self.shared.hooks.codex;
+            *codex.lock().unwrap_or_else(PoisonError::into_inner) = Some(program);
+        }
+
+        /// What the phone that asked about Codex would hear now.
+        pub fn codex_state(&self) -> Option<AccountState> {
+            self.shared.codex.state()
         }
 
         /// The next message of any connection panics its thread.

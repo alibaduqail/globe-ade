@@ -20,6 +20,7 @@ use globe_engine::{
     history::{History, Record},
     models::Model,
 };
+use globe_protocol::AccountState;
 use globe_remote::{Listener, Options};
 use serde_json::{Value, json};
 use std::{
@@ -138,6 +139,21 @@ impl Computer {
 
     pub fn listener(&self) -> &Listener {
         self.listener.as_ref().expect("a listener")
+    }
+
+    /// Puts a signed-out Codex on this computer. The path of its CLI.
+    pub fn codex(&self) -> PathBuf {
+        let program = self.dir.path().join("codex");
+        globe_testing::script(&program, include_str!("../fake-codex.sh"));
+        self.listener().use_codex(program.clone());
+        program
+    }
+
+    /// Waits until a phone that asked about Codex would hear this.
+    pub fn codex_is(&self, state: AccountState) {
+        while self.listener().codex_state() != Some(state) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     pub fn space(&self) -> String {

@@ -19,6 +19,7 @@ use globe_engine::{
     models::{Catalog, Entry, Group, Model, State},
     thread::Action,
 };
+use globe_protocol::AccountState;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, path::PathBuf, time::Duration};
 
@@ -914,6 +915,20 @@ fn start_thread() {
     held.send_blocking(()).unwrap();
     replay.to(15);
     drop(held);
+    replay.finish();
+}
+
+#[test]
+fn codex_account() {
+    let mut replay = Replay::new("codex-account");
+    let codex = replay.computer.codex();
+    replay.to(5);
+    replay.computer.codex_is(AccountState::SignedOut);
+    replay.to(9);
+    replay.computer.codex_is(AccountState::Waiting);
+    replay.to(11);
+    fs::write(codex.with_extension("approved"), "").unwrap();
+    replay.computer.codex_is(AccountState::Chatgpt);
     replay.finish();
 }
 

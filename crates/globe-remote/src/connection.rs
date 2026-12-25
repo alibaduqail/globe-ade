@@ -530,7 +530,7 @@ impl Connection<'_> {
         let shared = self.shared;
         // Held to the end, so that a removal waits for what is under way.
         let admitted = shared.access.admit(device, &shared.clock);
-        let _admitted = admitted.ok_or(Close::Say(ErrorCode::DeviceRemoved))?;
+        let admitted = admitted.ok_or(Close::Say(ErrorCode::DeviceRemoved))?;
         let engine = &shared.engine;
         Ok(match op {
             Op::Ping => done(id),
@@ -542,7 +542,11 @@ impl Connection<'_> {
             }
             Op::LoadEarlier { thread, before } => self.load_earlier(id, &thread, &before),
             Op::CodexAccount { action } => {
-                vec![HostMessage::reply(id, shared.codex.request(device, action))]
+                let phone = admitted.iter().find(|phone| phone.id == device);
+                let name = phone.map_or("A phone", |phone| &phone.name);
+                let program = shared.codex_program();
+                let result = shared.codex.request(device, name, action, program);
+                vec![HostMessage::reply(id, result)]
             }
             Op::ListModels => {
                 let groups = convert::models(&engine.models());

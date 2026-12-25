@@ -39,6 +39,19 @@ pub const SNAPSHOT_BYTES: usize = 64 * 1024;
 /// in a turn that is larger than a page.
 pub const OLDER_TOOL_TEXT_BYTES: usize = 256;
 
+/// Binds what a client sends: one post on a board.
+pub const POST_BYTES: usize = 16 * 1024;
+/// Binds what a client sends: the name that agents call the user by.
+pub const USERNAME_CHARS: usize = 32;
+/// Binds the host: the posts in one page, which also ends at [`SNAPSHOT_BYTES`].
+pub const BOARD_POSTS: usize = 50;
+/// Binds the host: the questions in a [`Board`](crate::Board), and the mentions.
+pub const BOARD_WAITING: usize = 50;
+/// Binds the host: what a board shows of one of them. The post has it in full.
+pub const BOARD_WAITING_BYTES: usize = 2 * 1024;
+/// Binds the host: the closed tasks that a [`Board`](crate::Board) still has.
+pub const CLOSED_TASKS: usize = 30;
+
 /// Binds the host: the files in one list of changes.
 pub const CHANGED_FILES: usize = 500;
 /// Binds the host: the text of one diff, which ends with a whole line.

@@ -28,7 +28,7 @@ pub(crate) fn random() -> std::io::Result<[u8; 32]> {
     Ok(bytes)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn decode_any(text: &str) -> Option<Vec<u8>> {
     URL_SAFE_NO_PAD.decode(text).ok()
 }

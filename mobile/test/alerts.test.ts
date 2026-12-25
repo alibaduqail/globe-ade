@@ -206,6 +206,8 @@ test('a tap leads somewhere only if the extension wrote where', () => {
   const place = { by: 'c', space: 'space-1', entry: 44 };
   assert.deepEqual(readPlace({ ...place, more: 1 }), place);
   assert.deepEqual(readPlace({ ...place, task: 12 }), { ...place, task: 12 });
+  const waits = { by: 'c', space: 'space-1', task: 12, thread: 'thread-2' };
+  assert.deepEqual(readPlace(waits), waits);
   for (const bad of [undefined, null, 'x', {}, { ...place, entry: '44' }, { ...place, task: null }]) {
     assert.equal(readPlace(bad), null);
   }

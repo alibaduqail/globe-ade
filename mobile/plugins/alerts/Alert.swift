@@ -19,7 +19,9 @@ struct Alert: Decodable {
   let to: String
   let space: String
   let task: Int?
-  let entry: Int
+  /// The post that it is about, or the thread that waits.
+  let entry: Int?
+  let thread: String?
   let title: String
   let text: String
 }

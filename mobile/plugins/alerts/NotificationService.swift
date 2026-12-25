@@ -19,15 +19,30 @@ final class NotificationService: UNNotificationServiceExtension {
       content.title = alert.title
       content.body = alert.text
       content.threadIdentifier = "\(alert.by)/\(alert.space)"
-      var place: [String: Any] = ["by": alert.by, "space": alert.space, "entry": alert.entry]
-      if let task = alert.task { place["task"] = task }
+      var place: [String: Any] = ["by": alert.by, "space": alert.space]
+      place["entry"] = alert.entry
+      place["task"] = alert.task
+      place["thread"] = alert.thread
       content.userInfo = ["globe": place]
-    } else {
-      let update = "An agent has an update"
-      content.title = "Globe"
-      content.body = request.content.body == update ? update : "An agent needs you"
+      return replace(place as NSDictionary) { show(content) }
     }
+    let update = "An agent has an update"
+    content.title = "Globe"
+    content.body = request.content.body == update ? update : "An agent needs you"
     show(content)
+  }
+
+  /// Takes away an earlier alert about the same thing. The computer sends one
+  /// again if it can't tell whether the first arrived.
+  private func replace(_ place: NSDictionary, then done: @escaping () -> Void) {
+    let center = UNUserNotificationCenter.current()
+    center.getDeliveredNotifications { shown in
+      let same = shown.map(\.request).filter {
+        ($0.content.userInfo["globe"] as? NSDictionary)?.isEqual(place) ?? false
+      }
+      center.removeDeliveredNotifications(withIdentifiers: same.map(\.identifier))
+      done()
+    }
   }
 
   /// The item that the app writes with `expo-secure-store`, which is why it is

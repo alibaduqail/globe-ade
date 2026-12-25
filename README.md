@@ -66,7 +66,7 @@ In a new thread, the button beside it sets what the agent may do without asking.
 
 - **Manual** asks you. Claude Code asks before edits and most commands. Codex works freely in its folder and asks before it leaves its sandbox.
 - **Auto** lets the provider’s own reviewer answer in your place. It can refuse a step.
-- **Bypass permissions** never asks for permission. The agent can change anything your account can, and Codex runs without its sandbox.
+- **Full access** never asks for permission, and the agent may merge and push. The agent can change anything your account can, and Codex runs without its sandbox.
 
 Switching providers keeps the transcript and working folder but starts a fresh provider session. To give the new agent context, click **Insert last exchange**. Review or edit the text before sending. Globe never transfers earlier messages automatically.
 
@@ -115,7 +115,7 @@ Its short log is `host.log` in Globe's data folder. It holds starts, stops and c
 
 **Phone access** lets a phone read your threads, send prompts and answer the agent on this computer. It is off until you turn it on. Phones stay connected when you close the window. The computer has to be awake.
 
-A paired phone can approve commands, and it can start threads on **Bypass permissions**, which never ask. Pair only phones that you control.
+A paired phone can approve commands, and it can start threads on **Full access**, which never ask. Pair only phones that you control.
 
 You need:
 
@@ -146,7 +146,7 @@ Check which folder the agent will work in.
 - **With Git**, sending the first message or opening a tool in a new chat creates a separate worktree from the selected base. Newer edits stay in your original folder. When the agent finishes, click **Changes** to review its work.
 - **Without Git**, agents edit files directly in the folder you opened. All chats for that project share those files.
 
-Agents can take some actions without asking, and on **Bypass permissions** they never ask first. When an agent asks for permission, the request shows the command, or the file and the lines it changes, and every other setting of the call. Choose **Allow once** or **Deny**. Clicking **Stop** interrupts the agent. It doesn't undo earlier edits.
+Agents can take some actions without asking, and on **Full access** they never ask first. When an agent asks for permission, the request shows the command, or the file and the lines it changes, and every other setting of the call. Choose **Allow once** or **Deny**. Clicking **Stop** interrupts the agent. It doesn't undo earlier edits.
 
 Globe saves your chats on your computer without encrypting them. Each provider can send your messages and relevant project content to its online service.
 

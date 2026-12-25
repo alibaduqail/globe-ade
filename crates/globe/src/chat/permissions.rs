@@ -15,7 +15,7 @@ use gpui_component::menu::{PopupMenu, PopupMenuItem};
 pub(super) const SMALL: Pixels = px(30.);
 /// Space kept between the menu and the window's edge.
 const MARGIN: Pixels = px(8.);
-const WARNING: u32 = 0xffcc81;
+pub(crate) const WARNING: u32 = 0xffcc81;
 
 const ASK: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M8 1.8l5 1.9v3.8c0 3.2-2.1 5.6-5 6.7-2.9-1.1-5-3.5-5-6.7V3.7z" fill="none" stroke="black" stroke-width="1.4" stroke-linejoin="round"/></svg>"##;
 const REVIEW: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M8 1.8l5 1.9v3.8c0 3.2-2.1 5.6-5 6.7-2.9-1.1-5-3.5-5-6.7V3.7zM5.8 7.9l1.6 1.6 2.9-3.1" fill="none" stroke="black" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
@@ -24,11 +24,11 @@ const CHOSEN: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" he
 
 const CHOICES: [Permissions; 3] = [Permissions::Manual, Permissions::Auto, Permissions::Bypass];
 
-fn name(permissions: Permissions) -> &'static str {
+pub(crate) fn name(permissions: Permissions) -> &'static str {
     match permissions {
         Permissions::Manual => "Manual",
         Permissions::Auto => "Auto",
-        Permissions::Bypass => "Bypass permissions",
+        Permissions::Bypass => "Full access",
     }
 }
 
@@ -38,11 +38,11 @@ fn detail(permissions: Permissions, provider: Provider) -> &'static str {
         (Permissions::Manual, Provider::Codex) => "Asks you before leaving its sandbox",
         (Permissions::Auto, Provider::Claude) => "Claude Code checks risky steps for you",
         (Permissions::Auto, Provider::Codex) => "Codex reviews its own requests for you",
-        (Permissions::Bypass, _) => "Never asks, even outside this folder",
+        (Permissions::Bypass, _) => "Never asks, and may merge and push",
     }
 }
 
-fn mark(permissions: Permissions) -> Svg {
+pub(crate) fn mark(permissions: Permissions) -> Svg {
     let (icon, color) = match permissions {
         Permissions::Manual => (ASK, 0xbdb8cb),
         Permissions::Auto => (REVIEW, 0xbdb8cb),
@@ -64,26 +64,8 @@ impl Chat {
         let provider = self.thread.choice().provider;
         let chat = cx.entity().downgrade();
         let draft = self.draft(window, cx).focus_handle(cx);
-        let room = window.viewport_size().width - MARGIN * 2.;
-        let menu = PopupMenu::build(window, cx, |menu, _, _| {
-            // Closing the menu gives the focus back.
-            let menu = menu
-                .action_context(draft)
-                .accessibility_label("Permissions")
-                .max_w(room);
-            CHOICES.into_iter().fold(menu, |menu, choice| {
-                let chat = chat.clone();
-                let chosen = choice == current;
-                // The menu's own check mark is an icon file, and Globe doesn't load those.
-                let label = if chosen { ", selected" } else { "" };
-                menu.item(
-                    PopupMenuItem::element(move |_, cx| row(choice, provider, chosen, cx))
-                        .accessibility_label(format!("{}{label}", name(choice)))
-                        .on_click(move |_, _, cx| {
-                            let _ = chat.update(cx, |chat, cx| chat.set_permissions(choice, cx));
-                        }),
-                )
-            })
+        let menu = menu(current, provider, draft, window, cx, move |choice, cx| {
+            let _ = chat.update(cx, |chat, cx| chat.set_permissions(choice, cx));
         });
         cx.subscribe(&menu, |this, menu, _: &DismissEvent, cx| {
             if matches!(&this.picker, Some(Picker::Permissions(open)) if *open == menu) {
@@ -171,6 +153,35 @@ impl Chat {
     }
 }
 
+/// The choices. Closing the menu gives the focus to `back`.
+pub(crate) fn menu(
+    current: Permissions,
+    provider: Provider,
+    back: FocusHandle,
+    window: &mut Window,
+    cx: &mut App,
+    pick: impl Fn(Permissions, &mut App) + Clone + 'static,
+) -> Entity<PopupMenu> {
+    let room = window.viewport_size().width - MARGIN * 2.;
+    PopupMenu::build(window, cx, |menu, _, _| {
+        let menu = menu
+            .action_context(back)
+            .accessibility_label("Permissions")
+            .max_w(room);
+        CHOICES.into_iter().fold(menu, |menu, choice| {
+            let pick = pick.clone();
+            let chosen = choice == current;
+            // The menu's own check mark is an icon file, and Globe doesn't load those.
+            let label = if chosen { ", selected" } else { "" };
+            menu.item(
+                PopupMenuItem::element(move |_, cx| row(choice, provider, chosen, cx))
+                    .accessibility_label(format!("{}{label}", name(choice)))
+                    .on_click(move |_, _, cx| pick(choice, cx)),
+            )
+        })
+    })
+}
+
 fn row(permissions: Permissions, provider: Provider, chosen: bool, cx: &App) -> Div {
     div()
         .debug_selector(move || format!("permissions-{permissions:?}").to_lowercase())
@@ -208,7 +219,7 @@ fn row(permissions: Permissions, provider: Provider, chosen: bool, cx: &App) -> 
 }
 
 /// Opens `menu` above the element this is added to, which must be `relative`.
-fn above(menu: &Entity<PopupMenu>, window: &Window) -> Div {
+pub(crate) fn above(menu: &Entity<PopupMenu>, window: &Window) -> Div {
     let room = window.viewport_size();
     // The layer keeps the press that closes the menu from also reaching what is under it.
     let layer = anchored()

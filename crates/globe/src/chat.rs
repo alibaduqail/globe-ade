@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 mod checkout;
 pub(crate) mod composer;
 mod mentions;
-mod permissions;
+pub(crate) mod permissions;
 mod queue;
 mod requests;
 pub(crate) mod scratch;

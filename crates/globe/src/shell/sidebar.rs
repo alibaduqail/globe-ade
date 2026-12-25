@@ -245,6 +245,9 @@ impl Shell {
             .when_some(self.host_line(cx), ParentElement::child);
         let Some(finder) = finder else {
             return column
+                .when(self.host.apart(), |s| {
+                    s.child(self.main_agent_row(index, cx))
+                })
                 .child(new_thread_row(self.on_new_thread(index, cx), cx))
                 .child(self.thread_scroll(index, height, cx))
                 .into_any_element();

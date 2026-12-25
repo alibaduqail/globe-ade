@@ -18,13 +18,14 @@ use gpui_component::{
 use std::time::{Duration, Instant};
 
 mod checkout;
-mod composer;
+pub(crate) mod composer;
 mod mentions;
-mod permissions;
+pub(crate) mod permissions;
 mod queue;
 mod requests;
 pub(crate) mod scratch;
 mod selection;
+pub(crate) mod threads;
 use checkout::Page;
 mod tools;
 mod view;
@@ -195,6 +196,8 @@ impl Chat {
             cx.notify();
         })
         .detach();
+        cx.observe_global::<threads::ThreadsPanel>(|_, cx| cx.notify())
+            .detach();
         let focus = cx.focus_handle();
         cx.on_focus_in(&focus, window, |_, _, cx| cx.emit(Focused))
             .detach();
@@ -239,6 +242,12 @@ impl Chat {
 
     pub fn id(&self) -> &str {
         self.thread.id()
+    }
+
+    /// Whether it is the chat of an agent on the space's board, which the thread
+    /// list leaves out. That never changes.
+    pub fn on_board(&self) -> bool {
+        self.thread.read(|thread| thread.record().seat.is_some())
     }
 
     pub fn toggle_pin(&mut self, cx: &mut Context<Self>) {

@@ -38,6 +38,7 @@ impl Store {
                     last_thread: None,
                     groups: Default::default(),
                     used_ms: 0,
+                    seen: 0,
                 })
                 .collect(),
             active: 2,

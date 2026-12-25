@@ -23,7 +23,8 @@ dirs = "6"
 euclid = "0.22"
 ignore = "0.4"
 memchr = "2"
-jiff = { version = "0.2", default-features = false, features = ["std"] }
+# The zone files of the system say what time a post was written here.
+jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 image = { version = "0.25", default-features = false }
 notify = "9"
 # The pairing code on screen. Only its squares are used, which Globe draws.

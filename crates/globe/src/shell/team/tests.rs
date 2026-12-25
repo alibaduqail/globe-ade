@@ -1,0 +1,190 @@
+use crate::{
+    accounts::Provider,
+    models::Model,
+    shell::{
+        Shell,
+        board::tests::{hear, open, said, script, script::Script, shows},
+        tests::click,
+    },
+    spaces::Settings,
+};
+use globe_core::runtime::Permissions;
+use globe_engine::board::Say;
+use gpui::{Entity, TestAppContext, VisualTestContext, px, size};
+use gpui_component::input::TextareaState;
+
+/// The profile of the second space, in a window that is tall enough for all of it.
+fn profile<'a>(
+    memory: &str,
+    cx: &'a mut TestAppContext,
+) -> (Entity<Shell>, Script, &'a mut VisualTestContext) {
+    let (shell, cx) = open(cx);
+    cx.simulate_resize(size(px(1200.), px(2400.)));
+    let mut script = script(&shell, cx, 1);
+    script.memory = memory.into();
+    hear(&shell, cx, [script.board()]);
+    said(&shell, cx, 1);
+    edit(&shell, cx);
+    (shell, script, cx)
+}
+
+fn edit(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
+    cx.update(|window, cx| shell.update(cx, |shell, cx| shell.open_profile(window, cx)));
+    cx.run_until_parked();
+}
+
+fn field(shell: &Entity<Shell>, cx: &VisualTestContext) -> Entity<TextareaState> {
+    shell.read_with(cx, |shell, cx| {
+        let team = shell.profile.as_ref().unwrap().team.as_ref().unwrap();
+        team.read(cx).memory.read(cx).text.clone()
+    })
+}
+
+fn typed(shell: &Entity<Shell>, cx: &VisualTestContext) -> String {
+    field(shell, cx).read_with(cx, |text, _| text.value().to_string())
+}
+
+#[gpui::test]
+fn a_team_is_put_together_in_the_profile(cx: &mut TestAppContext) {
+    let (shell, _, cx) = profile("", cx);
+    let storage = tempfile::tempdir().unwrap();
+    let file = storage.path().join("spaces.json");
+    shell.update(cx, |shell, _| shell.preferences = Some(file.clone()));
+
+    click(cx, "add-seat");
+    click(cx, "add-seat");
+    // The second one is called "reviewer" and its name is selected.
+    cx.simulate_input("builder");
+    assert!(shows(cx, "team-problem"));
+    click(cx, "profile-save");
+    assert!(shows(cx, "team-editor"), "two seats have one name");
+    click(cx, "seat-name-1");
+    cx.simulate_keystrokes("secondary-a");
+    cx.simulate_input("Tester");
+    assert!(!shows(cx, "team-problem"));
+
+    click(cx, "seat-permissions-1");
+    click(cx, "permissions-bypass");
+    click(cx, "seat-model-1");
+    click(cx, "model-gpt-6.3-astra");
+    cx.simulate_keystrokes("escape");
+    assert!(!shows(cx, "model-picker") && shows(cx, "team-editor"));
+    click(cx, "seat-remove-0");
+    click(cx, "at-once-more");
+    click(cx, "turns-less");
+    assert!(!file.exists(), "nothing applies before Save");
+    click(cx, "profile-save");
+    assert!(!shows(cx, "team-editor"));
+
+    let saved = Settings::load(&file).unwrap().projects.remove(1);
+    let team = saved.profile.team.unwrap();
+    assert_eq!((team.at_once, team.turns, team.seats.len()), (4, 30, 1));
+    assert_eq!(team.seats[0].name, "tester");
+    assert_eq!(team.seats[0].permissions, Permissions::Bypass);
+    assert_eq!(team.seats[0].model.provider, Provider::Codex);
+    assert_eq!(team.main.permissions, Permissions::default());
+    match &said(&shell, cx, 1)[..] {
+        [Say::Team { team: sent, .. }] => assert_eq!(*sent, team),
+        said => panic!("{said:?}"),
+    }
+}
+
+#[gpui::test]
+fn without_a_team_main_keeps_following_the_space(cx: &mut TestAppContext) {
+    let (shell, _, cx) = profile("", cx);
+    let team = |cx: &VisualTestContext| {
+        shell.read_with(cx, |shell, _| shell.spaces[1].project.profile.team.clone())
+    };
+    click(cx, "profile-model");
+    click(cx, "model-gpt-6.3-astra");
+    click(cx, "profile-save");
+    assert_eq!(team(cx), None);
+    let model = shell.read_with(cx, |shell, _| shell.spaces[1].project.team().main.model);
+    assert_eq!(model.provider, Provider::Codex);
+
+    // A model of its own stays when the space gets another one.
+    edit(&shell, cx);
+    click(cx, "main-model");
+    click(cx, "model-gpt-6.3-astra");
+    cx.simulate_keystrokes("escape");
+    click(cx, "profile-save");
+    shell.update(cx, |shell, cx| shell.set_default(Model::default(), cx));
+    assert_eq!(team(cx).unwrap().main.model.provider, Provider::Codex);
+}
+
+#[gpui::test]
+fn the_page_closes_once_the_host_has_the_memory(cx: &mut TestAppContext) {
+    let (shell, mut script, cx) = profile("Use tabs.", cx);
+    click(cx, "memory-text");
+    cx.simulate_keystrokes("secondary-a");
+    cx.simulate_input("Use spaces.");
+    click(cx, "profile-save");
+    let sent = said(&shell, cx, 1);
+    assert!(matches!(&sent[..], [Say::SaveMemory { text, .. }] if text == "Use spaces."));
+    assert!(shows(cx, "team-editor"), "the host hasn't answered");
+
+    hear(&shell, cx, [script.refuse(None, "The disk is full.")]);
+    assert!(shows(cx, "memory-refused") && shows(cx, "team-editor"));
+    assert_eq!(typed(&shell, cx), "Use spaces.");
+
+    click(cx, "profile-save");
+    script.memory = "Use spaces.".into();
+    hear(&shell, cx, [script.memory()]);
+    assert!(!shows(cx, "team-editor"));
+}
+
+#[gpui::test]
+fn a_memory_that_changes_under_the_user_is_not_saved_over(cx: &mut TestAppContext) {
+    let (shell, mut script, cx) = profile("One.", cx);
+    script.memory = "One. Two.".into();
+    hear(&shell, cx, [script.memory()]);
+    assert_eq!(typed(&shell, cx), "One. Two.", "nobody was editing");
+    assert!(!shows(cx, "memory-changed"));
+
+    click(cx, "memory-text");
+    cx.simulate_keystrokes("secondary-a");
+    cx.simulate_input("Mine.");
+    script.memory = "One. Two. Three.".into();
+    hear(&shell, cx, [script.memory()]);
+    assert!(shows(cx, "memory-changed"));
+    assert_eq!(typed(&shell, cx), "Mine.");
+    click(cx, "profile-save");
+    assert_eq!(said(&shell, cx, 1), []);
+    assert!(shows(cx, "team-editor"));
+
+    click(cx, "memory-theirs");
+    assert_eq!(typed(&shell, cx), "One. Two. Three.");
+    assert!(!shows(cx, "memory-changed"));
+
+    click(cx, "memory-text");
+    cx.simulate_keystrokes("secondary-a");
+    cx.simulate_input("Mine.");
+    script.memory = "Four.".into();
+    hear(&shell, cx, [script.memory()]);
+    click(cx, "memory-mine");
+    assert_eq!(typed(&shell, cx), "Mine.");
+    click(cx, "profile-save");
+    let sent = said(&shell, cx, 1);
+    assert!(matches!(&sent[..], [Say::SaveMemory { text, .. }] if text == "Mine."));
+}
+
+#[gpui::test]
+fn a_memory_too_long_or_unreadable_is_not_sent(cx: &mut TestAppContext) {
+    let (shell, mut script, cx) = profile("", cx);
+    // Typing this one key at a time takes half a minute.
+    let long = "a".repeat(super::memory::LIMIT + 1);
+    let text = field(&shell, cx);
+    cx.update(|window, cx| text.update(cx, |text, cx| text.set_value(long, window, cx)));
+    click(cx, "profile-save");
+    assert_eq!(said(&shell, cx, 1), []);
+    assert!(shows(cx, "team-editor"));
+    click(cx, "profile-cancel");
+
+    hear(
+        &shell,
+        cx,
+        [script.board(), script.refuse(None, "Not text.")],
+    );
+    edit(&shell, cx);
+    assert!(shows(cx, "memory-unreadable") && !shows(cx, "memory-text"));
+}

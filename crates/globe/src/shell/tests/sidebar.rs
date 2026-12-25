@@ -38,16 +38,16 @@ fn chat(shell: &Entity<Shell>, w: &VisualTestContext, space: usize, i: usize) ->
     shell.read_with(w, |s, _| s.spaces[space].threads[i].clone())
 }
 
-fn feed(chat: &Entity<Chat>, w: &mut VisualTestContext, events: Vec<Event>) {
+pub(in crate::shell) fn feed(chat: &Entity<Chat>, w: &mut VisualTestContext, events: Vec<Event>) {
     w.update(|window, cx| chat.update(cx, |chat, cx| chat.feed(events, window, cx)));
     w.run_until_parked();
 }
 
-fn prompt() -> Event {
+pub(in crate::shell) fn prompt() -> Event {
     Event::Sent(Command::Prompt("Go".into()))
 }
 
-fn question() -> Event {
+pub(in crate::shell) fn question() -> Event {
     Event::RequestOpened {
         request: serde_json::from_value("r1".into()).unwrap(),
         call: serde_json::from_value("c1".into()).unwrap(),
@@ -59,7 +59,7 @@ fn question() -> Event {
     }
 }
 
-fn started() -> Event {
+pub(in crate::shell) fn started() -> Event {
     Event::TurnStarted {
         session: serde_json::from_value("s1".into()).unwrap(),
         model: "model".into(),

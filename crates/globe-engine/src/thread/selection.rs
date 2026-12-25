@@ -82,7 +82,7 @@ impl Thread {
 
     /// Forgets the provider session of the turn at `index`, if it is still the last one.
     pub fn start_fresh(&mut self, index: usize) -> Result<(), Refusal> {
-        if self.busy() {
+        if self.at_work() {
             return Err(Refusal::Busy);
         }
         if self.record.sources.last_key_value().map(|(i, _)| *i) != Some(index) {

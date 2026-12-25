@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use crate::claude::{self, Decoder};
 use crate::git::Checked;
 use crate::login_shell;
-use crate::session::{Command, Event, RequestExpiry, Session, SessionId};
+use crate::session::{Command, Event, RequestExpiry, Session, SessionId, Task, TaskId};
 
 pub(crate) mod codex;
 
@@ -400,15 +400,10 @@ async fn emit(output: &Sender<Update>, event: Event) -> io::Result<()> {
         .map_err(|_| ErrorKind::BrokenPipe.into())
 }
 
-async fn write_command(
-    stdin: &mut Async<ChildStdin>,
-    command: &Command,
-    interrupt: u64,
-) -> io::Result<()> {
-    let mut text = claude::encode(command, &format!("globe-{interrupt}"));
-    text.push('\n');
+async fn write_line(stdin: &mut Async<ChildStdin>, mut line: String) -> io::Result<()> {
+    line.push('\n');
     stdin
-        .write_all(text.as_bytes())
+        .write_all(line.as_bytes())
         .or(async {
             Timer::after(STOP_TIMEOUT).await;
             Err(Error::new(
@@ -584,52 +579,104 @@ impl Reader {
     }
 }
 
+/// What Claude Code has under way, as far as its lines and the host's tell.
+#[derive(Default)]
+struct UnderWay {
+    /// Between a turn's first line and its result. The CLI also starts turns by
+    /// itself, when something in the background ends.
+    turn: bool,
+    /// The prompts whose turn has not ended.
+    prompts: usize,
+    /// The running turn answers none of them.
+    unprompted: bool,
+    tasks: Vec<Task>,
+}
+
+impl UnderWay {
+    fn note(&mut self, event: &Event) {
+        match event {
+            Event::TurnStarted { .. } => self.turn = true,
+            Event::TurnUnprompted => self.unprompted = true,
+            Event::TurnFinished { .. } => {
+                self.turn = false;
+                if !std::mem::take(&mut self.unprompted) {
+                    self.prompts = self.prompts.saturating_sub(1);
+                }
+            }
+            Event::Background { tasks } => self.tasks.clone_from(tasks),
+            _ => {}
+        }
+    }
+}
+
+/// The user pressed Stop. An interrupt ends the open turn, which then has a
+/// result, and it ends every subagent. With no turn open there is no result, and
+/// the commands in the background have to be ended one by one.
+struct Stop {
+    /// Names the interrupt, which the CLI answers.
+    id: String,
+    answered: bool,
+    /// A turn was open, so its result is what ends this.
+    ends_turn: bool,
+    /// The tasks that were told to end.
+    told: Vec<TaskId>,
+}
+
 async fn exchange(
     mut stdin: Async<ChildStdin>,
     stdout: Async<ChildStdout>,
     mut decoder: Decoder,
     input: &Receiver<Command>,
     output: &Sender<Update>,
-    stop: &Mutex<Option<Instant>>,
+    deadline: &Mutex<Option<Instant>>,
     exited: &Cell<bool>,
 ) -> io::Result<()> {
     let mut reader = Reader::new(stdout);
     let mut requests = HashSet::new();
-    let mut interrupts = 0_u64;
-    let mut stopping = false;
-    let mut prompts = 0_usize;
+    let mut under_way = UnderWay::default();
+    let mut stopping: Option<Stop> = None;
+    let mut asked = 0_u64;
+    let mut next_id = || {
+        asked += 1;
+        format!("globe-{asked}")
+    };
     emit(output, Event::ProcessStarted).await?;
 
     while let Some(incoming) = reader.next(Some(input), exited).await? {
         let text = match incoming {
             Incoming::Command(command) => {
+                let mut id = String::new();
                 match &command {
-                    Command::Prompt(_) => prompts += 1,
+                    Command::Prompt(_) => under_way.prompts += 1,
                     Command::Interrupt => {
-                        if prompts == 0 {
-                            *stop.lock().expect("stop deadline") = None;
+                        if stopping.is_some() {
                             continue;
                         }
-                        if stopping {
-                            continue;
-                        }
-                        stopping = true;
-                        interrupts += 1;
+                        id = next_id();
+                        stopping = Some(Stop {
+                            id: id.clone(),
+                            answered: false,
+                            ends_turn: under_way.turn || under_way.prompts > 0,
+                            told: Vec::new(),
+                        });
                     }
                     Command::Answer { request, .. } => {
-                        if stopping || !requests.remove(request) {
+                        if stopping.is_some() || !requests.remove(request) {
                             continue;
                         }
                     }
                 }
-                write_command(&mut stdin, &command, interrupts).await?;
+                write_line(&mut stdin, claude::encode(&command, &id)).await?;
                 emit(output, Event::Sent(command)).await?;
                 continue;
             }
             Incoming::Line(line) => line,
         };
-        let events = decoder.decode(claude::parse(&text).map_err(Error::other)?);
-        for event in events {
+        let line = claude::parse(&text).map_err(Error::other)?;
+        if let Some(stop) = &mut stopping {
+            stop.answered |= line.answers() == Some(&stop.id);
+        }
+        for event in decoder.decode(line) {
             match event.request_expiry() {
                 RequestExpiry::One(id) => {
                     requests.remove(id);
@@ -640,14 +687,35 @@ async fn exchange(
             if let Event::RequestOpened { request, .. } = &event {
                 requests.insert(request.clone());
             }
-            if matches!(event, Event::TurnFinished { .. }) {
-                if stopping {
-                    stopping = false;
-                    *stop.lock().expect("stop deadline") = None;
-                }
-                prompts = prompts.saturating_sub(1);
+            under_way.note(&event);
+            if matches!(event, Event::TurnFinished { .. }) && stopping.take().is_some() {
+                *deadline.lock().expect("stop deadline") = None;
             }
             emit(output, event).await?;
+        }
+        let Some(stop) = stopping.as_mut().filter(|s| s.answered && !s.ends_turn) else {
+            continue;
+        };
+        if exited.get() {
+            continue;
+        }
+        if under_way.turn {
+            // The CLI began a turn by itself as the user pressed Stop.
+            stop.id = next_id();
+            stop.ends_turn = true;
+            write_line(&mut stdin, claude::encode(&Command::Interrupt, &stop.id)).await?;
+            emit(output, Event::Sent(Command::Interrupt)).await?;
+        } else if under_way.tasks.is_empty() {
+            stopping = None;
+            *deadline.lock().expect("stop deadline") = None;
+            emit(output, Event::Stopped).await?;
+        } else {
+            for task in &under_way.tasks {
+                if !stop.told.contains(&task.id) {
+                    stop.told.push(task.id.clone());
+                    write_line(&mut stdin, claude::stop_task(&task.id, next_id())).await?;
+                }
+            }
         }
     }
     Ok(())

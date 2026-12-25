@@ -89,7 +89,7 @@ pub(crate) fn space(space: &engine::Space, catalog: &Catalog) -> Option<protocol
 fn state(state: thread::State) -> protocol::State {
     match state {
         thread::State::Preparing(step) => protocol::State::Preparing { step: step.into() },
-        thread::State::Running => protocol::State::Running,
+        thread::State::Running | thread::State::Background => protocol::State::Running,
         thread::State::Waiting => protocol::State::Waiting,
         thread::State::Stopping => protocol::State::Stopping,
         thread::State::Error => protocol::State::Error,

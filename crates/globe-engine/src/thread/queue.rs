@@ -112,10 +112,9 @@ impl Thread {
             })
         ) {
             Some(Refusal::Answering)
-        } else if !matches!(
-            self.record.session.status(),
-            Status::Working | Status::WaitingOnUser
-        ) {
+        } else if !self.record.session.turn_open()
+            || self.record.session.status() == Status::Interrupting
+        {
             Some(Refusal::Idle)
         } else {
             None

@@ -56,6 +56,12 @@ One JSON object per line:
 | `usage-limit.jsonl` | The service refuses the prompt because the subscription's five-hour limit is reached. |
 | `api-error.jsonl` | The service calls the request invalid. |
 | `signed-out.jsonl` | The CLI has no sign-in. |
+| `subagent.jsonl` | The agent starts a subagent and waits for it. The subagent asks to run a command. |
+| `background-agents.jsonl` | The agent starts two subagents and ends its turn. The second one asks to run a command and gets its answer only after the first one has ended and the agent has reported on it. |
+| `background-command.jsonl` | The agent starts a command in the background and ends its turn. The command ends, and the CLI starts a turn by itself. |
+| `background-interrupt.jsonl` | The same. The host interrupts the turn that the CLI started. |
+| `background-prompt.jsonl` | The same. The host sends a prompt just as the CLI starts that turn. |
+| `background-stop.jsonl` | The agent leaves a subagent, which waits for an answer, and a command. The host interrupts, then stops the command. |
 
 ## How the CLI was started
 
@@ -175,6 +181,25 @@ The host writes `{"type": "control_request", "request_id": "<any>", "request": {
 
 - A turn that the process survives ends with exactly one `result`. It carries `subtype`, `is_error`, `terminal_reason`, `stop_reason`, `num_turns`, `result_index`, `total_cost_usd`, `usage` and `duration_ms`. A success also has the final text in `result`, equal to the last text block.
 
+### Subagents
+
+- The `Agent` tool runs in the background unless its input has `run_in_background: false`.
+- Every line about a subagent has `parent_tool_use_id`, the id of the `Agent` call that started it. On all other lines that field is null or missing. Its permission requests don't have the field, and carry `agent_id` instead.
+- A subagent's blocks come as whole `assistant` lines. None of them streamed.
+- With one that the agent waited for, its prompt came as a `user` line, its calls came, and its text did not. The text is in the result of the `Agent` call.
+
+### Work in the background
+
+- `system` `background_tasks_changed` lists everything that runs, each time something starts or ends. The list is empty when nothing does. `task_started` follows and says in `tool_use_id` which call started it. A subagent that the agent waits for has a `task_started` with `is_backgrounded: false`, and is not in the list.
+- The call that started it gets a result at once. For a subagent, `tool_use_result.isAsync` is true and the text is addressed to the model.
+- When it ends, `task_notification` has `tool_use_id`, a `status` and a `summary`. The status was `completed`, `failed` or `stopped`. The summary of a subagent that completed is its last text.
+- The `result` of the main turn comes while the rest goes on. A permission request that a subagent has open stays open: there is no `control_cancel_request`, and an answer sent later works.
+- After the end of a background task the CLI starts a turn by itself. Its `init` differs in nothing from that of a prompted turn. Its `result` has `origin: {"kind": "task-notification"}`, and the `result` of a prompted turn has no `origin`.
+- So a host that writes a prompt just before such an `init` can't tell which turn began. In `background-prompt.jsonl` the prompt's own turn is the one after.
+- An `interrupt` in such a turn ends it, and its `result` still has the `origin`.
+- An `interrupt` with no turn open ends every subagent. The requests they had open are withdrawn, `control_response` follows, and there is no `result` and no turn after it. Commands go on.
+- `{"subtype": "stop_task", "task_id": "<from the list>"}` ends one task. For a command that was all. A subagent that was ended this way made the CLI start a turn, in a test that is not recorded here.
+
 ### When the service refuses
 
 - The turn ends with a `result` of `subtype: "success"`, `is_error: true` and `terminal_reason: "api_error"`. It has no `errors`. The reason is in `result`, in words for the user.
@@ -196,7 +221,7 @@ Four things are separate and need separate state:
 
 ## What these recordings do not cover
 
-- Subagents, where `parent_tool_use_id` is set, and tools that run in parallel.
+- Tools that run in parallel, a subagent that starts another one, and a subagent that is given more work after it ended.
 - MCP tools, images, file attachments, hooks, and context compaction.
 - What the real service sends with an error or at a limit, a warning before a limit, and a crash.
 - A request to the host that is never answered and never interrupted.

@@ -86,7 +86,7 @@ impl Chat {
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
         let request = self.thread.read(|thread| {
-            let open = thread.busy() && !thread.stopping() && thread.pending().is_none();
+            let open = !thread.stopping() && thread.pending().is_none();
             let first = thread.record().session.requests().first();
             first.filter(|_| open).cloned()
         })?;

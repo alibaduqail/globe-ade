@@ -79,7 +79,9 @@ impl Before {
         let turns = session.turns();
         let (part, bytes) = match event {
             Event::Sent(Command::Prompt(text)) => (Part::Turns, text.len()),
-            Event::Sent(Command::Interrupt) | Event::TurnStarted { .. } => (Part::Turns, 0),
+            Event::Sent(Command::Interrupt) | Event::TurnStarted { .. } | Event::TurnUnprompted => {
+                (Part::Turns, 0)
+            }
             Event::BlockStarted { block, .. } => (Part::Block(*block), 0),
             Event::BlockDelta { block, text } => (Part::Delta(*block), text.len()),
             Event::BlockCompleted { block, content, .. } => {

@@ -305,6 +305,97 @@ fn stop_interrupts_the_reply() {
     assert_eq!(owner.thread.state(), State::Stopped);
 }
 
+const HELPERS: &str = include_str!("../../../fixtures/claude-code/background-agents.jsonl");
+const BUILD: &str = include_str!("../../../fixtures/claude-code/background-command.jsonl");
+
+fn turns(thread: &Thread) -> usize {
+    thread.record().session.turns().len()
+}
+
+#[test]
+fn stop_ends_a_turn_that_the_agent_started_itself() {
+    let own = include_str!("../../../fixtures/claude-code/background-interrupt.jsonl");
+    let mut owner = Owner::new(&replay(own, &[]));
+    owner.submit("Run the build in the background.");
+    owner.run_until(|thread| turns(thread) == 2 && thread.busy());
+    assert_eq!(owner.thread.state(), State::Running);
+    owner.thread.stop().unwrap();
+    owner.run_until(|thread| !thread.busy());
+    assert_eq!(owner.received().pop(), Some(Command::Interrupt));
+    assert_eq!(owner.thread.state(), State::Stopped);
+}
+
+#[test]
+fn a_subagent_that_asks_gets_its_answer_after_the_reply_is_over() {
+    // The first helper ends once the user has written another prompt.
+    let mut owner = Owner::new(&replay(HELPERS, &[(r#""status":"completed""#, "release")]));
+    owner.submit("Ask two helpers.");
+    owner.run_until(|thread| turns(thread) == 1 && !thread.busy());
+    assert_eq!(owner.thread.state(), State::Waiting);
+    let summary = owner.thread.summary();
+    assert!(summary.needs_attention && summary.at_work && !summary.busy);
+    // A queue isn't held up by it.
+    assert!(!owner.thread.can_queue());
+
+    fs::write(owner.dir.path().join("release"), "").unwrap();
+    owner.run_until(|thread| turns(thread) == 2 && !thread.busy());
+    let request = owner.thread.request_id().expect("it still asks");
+    let allow = Reply::Allow {
+        choices: Vec::new(),
+    };
+    owner
+        .thread
+        .answer(&owner.catalog, &request, allow)
+        .unwrap();
+    owner.carry_out();
+    owner.run_until(|thread| turns(thread) == 3 && !thread.busy());
+    assert_eq!(owner.thread.state(), State::Done);
+    assert!(matches!(
+        owner.received().pop(),
+        Some(Command::Answer { .. })
+    ));
+}
+
+#[test]
+fn a_thread_is_not_done_while_its_agent_still_runs_something() {
+    let mut owner = Owner::new(&replay(BUILD, &[(r#""status":"completed""#, "release")]));
+    owner.submit("Run the build in the background.");
+    owner.run_until(|thread| turns(thread) == 1 && !thread.busy());
+    assert_eq!(owner.thread.state(), State::Background);
+    let agent = owner.thread.agent().expect("it runs");
+    // Each of these would end the agent, and the build with it.
+    assert_eq!(owner.thread.toggle_archive(), Err(Refusal::Busy));
+    assert_eq!(owner.thread.toggle_settled(), Err(Refusal::Busy));
+    assert!(!owner.thread.settle_if_idle(u64::MAX, false));
+    owner.thread.set_effort("low".into());
+    let refused = owner.thread.submit(&owner.catalog, "And now?");
+    assert!(matches!(refused, Err(Refusal::Failed(why)) if why.contains("in the background")));
+    assert_eq!(owner.thread.agent(), Some(agent));
+    owner.carry_out();
+
+    fs::write(owner.dir.path().join("release"), "").unwrap();
+    owner.run_until(|thread| turns(thread) == 2 && !thread.busy());
+    assert_eq!(owner.thread.state(), State::Done);
+    owner.thread.toggle_archive().unwrap();
+}
+
+#[test]
+fn a_prompt_goes_out_while_something_runs_in_the_background() {
+    let script = replay(BUILD, &[(r#""status":"completed""#, "release")]);
+    // It takes the second prompt first.
+    let script = script.replacen(
+        "while [ ! -f release",
+        "IFS= read -r line\nprintf '%s\\n' \"$line\" >> received\nwhile [ ! -f release",
+        1,
+    );
+    let mut owner = Owner::new(&script);
+    owner.submit("Run the build in the background.");
+    owner.run_until(|thread| turns(thread) == 1 && !thread.busy());
+    owner.submit("And now?");
+    owner.run_until(|thread| turns(thread) == 2);
+    assert_eq!(owner.received().len(), 2);
+}
+
 #[test]
 fn a_reply_that_was_cut_off_says_why_after_a_restart_and_beside_an_open_tool() {
     let mut owner = Owner::new("#!/bin/sh\nread -r prompt\nexit 3\n");

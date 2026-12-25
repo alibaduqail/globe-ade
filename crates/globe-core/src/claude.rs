@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::session::{
     Ask, BlockContent, BlockId, BlockKind, Choice, Command, Decision, Event, Grant, Outcome,
-    Question, RequestId, Session, SessionId, ToolCallId,
+    Question, RequestId, Session, SessionId, Task, TaskId, ToolCallId,
 };
 
 /// One stdout line, parsed. A line of a type this module does not know still
@@ -26,6 +26,16 @@ pub struct Incoming(Parsed);
 enum Parsed {
     Known(Wire),
     Unknown(String),
+}
+
+impl Incoming {
+    /// The id of the host's own request that this line answers.
+    pub(crate) fn answers(&self) -> Option<&str> {
+        match &self.0 {
+            Parsed::Known(Wire::ControlResponse { response }) => Some(&response.request_id),
+            _ => None,
+        }
+    }
 }
 
 /// The line is not JSON.
@@ -80,6 +90,8 @@ fn kind_of(value: &Value) -> String {
 #[derive(Debug, Default)]
 pub struct Decoder {
     next_block: u64,
+    /// What runs in the background, as the CLI last listed it.
+    tasks: Vec<Task>,
     /// Blocks that streamed, by the API message they belong to, in the order
     /// they started.
     messages: HashMap<String, Vec<StreamedBlock>>,
@@ -97,6 +109,7 @@ impl Decoder {
     /// process takes over the session.
     pub fn restart(&mut self) {
         self.messages.clear();
+        self.tasks.clear();
     }
 
     pub fn new() -> Self {
@@ -126,15 +139,79 @@ impl Decoder {
                 model,
                 cwd,
             }],
-            Wire::System(System::Status | System::ThinkingTokens | System::UiInvalidate) => {
-                Vec::new()
+            Wire::System(System::BackgroundTasksChanged { tasks }) => {
+                let known = std::mem::take(&mut self.tasks);
+                self.tasks = tasks
+                    .into_iter()
+                    .map(|task| task.with_call(&known))
+                    .collect();
+                vec![self.background()]
             }
+            // The list comes first and doesn't say which call started what.
+            Wire::System(System::TaskStarted {
+                task_id,
+                tool_use_id: Some(call),
+            }) => match self.tasks.iter_mut().find(|t| t.id.as_str() == task_id) {
+                Some(task) => {
+                    task.call = Some(ToolCallId::new(call));
+                    vec![self.background()]
+                }
+                None => Vec::new(),
+            },
+            // The call that started it has a result already, which says that it
+            // runs. This one says how it went. A subagent that the main agent waits
+            // for isn't listed, and its call gets a result of its own.
+            Wire::System(System::TaskNotification {
+                task_id,
+                tool_use_id: Some(call),
+                status,
+                summary,
+            }) if self.tasks.iter().any(|t| t.id.as_str() == task_id) => {
+                vec![Event::ToolFinished {
+                    call: ToolCallId::new(call),
+                    output: match status.as_str() {
+                        "stopped" => "Stopped.".to_owned(),
+                        _ => summary,
+                    },
+                    is_error: status != "completed",
+                }]
+            }
+            Wire::System(
+                System::Status
+                | System::ThinkingTokens
+                | System::UiInvalidate
+                | System::TaskStarted { .. }
+                | System::TaskNotification { .. }
+                | System::TaskProgress
+                | System::TaskUpdated,
+            ) => Vec::new(),
+            // Its whole blocks follow, and those are enough for a subagent.
+            Wire::StreamEvent {
+                parent_tool_use_id: Some(_),
+                ..
+            } => Vec::new(),
             Wire::StreamEvent {
                 api_message_id,
                 event,
+                ..
             } => self
                 .stream_event(api_message_id, event)
                 .into_iter()
+                .collect(),
+            Wire::Assistant {
+                message,
+                aborted,
+                parent_tool_use_id: Some(parent),
+                ..
+            } => message
+                .content
+                .into_iter()
+                .map(|content| Event::SubagentBlock {
+                    parent: ToolCallId::new(parent.clone()),
+                    block: self.settle(&message.id),
+                    content: content.into(),
+                    aborted,
+                })
                 .collect(),
             // The result repeats it as the reason that the turn failed.
             Wire::Assistant {
@@ -152,7 +229,11 @@ impl Decoder {
                     aborted,
                 })
                 .collect(),
-            Wire::User { message } => message
+            Wire::User {
+                message,
+                parent_tool_use_id,
+                tool_use_result,
+            } => message
                 .content
                 .into_iter()
                 .filter_map(|block| match block {
@@ -162,9 +243,16 @@ impl Decoder {
                         is_error,
                     } => Some(Event::ToolFinished {
                         call: ToolCallId::new(tool_use_id),
-                        output: content.into_text(),
+                        // The CLI's own words here are instructions for the model.
+                        output: match tool_use_result["isAsync"].as_bool() {
+                            Some(true) => "It works in the background.".to_owned(),
+                            _ => content.into_text(),
+                        },
                         is_error,
                     }),
+                    // The prompt that the main agent wrote for a subagent, which the
+                    // call that started it holds already.
+                    UserBlock::Text { .. } if parent_tool_use_id.is_some() => None,
                     UserBlock::Text { text } if INTERRUPTION_NOTES.contains(&text.as_str()) => None,
                     UserBlock::Text { .. } => Some(Event::Unrecognized {
                         kind: "user/text".to_owned(),
@@ -194,18 +282,29 @@ impl Decoder {
             Wire::ControlCancelRequest { request_id } => vec![Event::RequestWithdrawn {
                 request: RequestId::new(request_id),
             }],
-            Wire::ControlResponse | Wire::RateLimitEvent => Vec::new(),
+            Wire::ControlResponse { .. } | Wire::RateLimitEvent => Vec::new(),
             Wire::Result(result) => {
                 let lost =
                     result.startup_failure_reason.as_deref() == Some("resume_target_not_found");
+                let own = result
+                    .origin
+                    .as_ref()
+                    .is_some_and(|o| o.kind == "task-notification");
                 let finished = Event::TurnFinished {
                     outcome: result.outcome(),
                 };
                 lost.then_some(Event::ResumeFailed)
                     .into_iter()
+                    .chain(own.then_some(Event::TurnUnprompted))
                     .chain([finished])
                     .collect()
             }
+        }
+    }
+
+    fn background(&self) -> Event {
+        Event::Background {
+            tasks: self.tasks.clone(),
         }
     }
 
@@ -437,6 +536,18 @@ pub fn encode(command: &Command, interrupt_id: &str) -> String {
         Command::Interrupt => HostWire::ControlRequest {
             request_id: interrupt_id.to_owned(),
             request: HostRequest::Interrupt,
+        },
+    };
+    serde_json::to_string(&line).expect("host lines hold only strings and JSON values")
+}
+
+/// The line that ends one background task. An interrupt ends subagents too, but
+/// it leaves commands running.
+pub(crate) fn stop_task(task: &TaskId, request_id: String) -> String {
+    let line = HostWire::ControlRequest {
+        request_id,
+        request: HostRequest::StopTask {
+            task_id: task.as_str().to_owned(),
         },
     };
     serde_json::to_string(&line).expect("host lines hold only strings and JSON values")
@@ -696,6 +807,7 @@ enum Wire {
     StreamEvent {
         api_message_id: String,
         event: StreamEvent,
+        parent_tool_use_id: Option<String>,
     },
     Assistant {
         message: AssistantMessage,
@@ -704,9 +816,14 @@ enum Wire {
         /// Claude Code wrote this in place of the model.
         #[serde(default)]
         is_api_error_message: bool,
+        /// The call that started the subagent whose line this is.
+        parent_tool_use_id: Option<String>,
     },
     User {
         message: UserMessage,
+        parent_tool_use_id: Option<String>,
+        #[serde(default)]
+        tool_use_result: Value,
     },
     ControlRequest {
         request_id: String,
@@ -715,9 +832,16 @@ enum Wire {
     ControlCancelRequest {
         request_id: String,
     },
-    ControlResponse,
+    ControlResponse {
+        response: Answered,
+    },
     RateLimitEvent,
     Result(TurnResult),
+}
+
+#[derive(Debug, Deserialize)]
+struct Answered {
+    request_id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -731,6 +855,41 @@ enum System {
     Status,
     ThinkingTokens,
     UiInvalidate,
+    BackgroundTasksChanged {
+        tasks: Vec<ListedTask>,
+    },
+    TaskStarted {
+        task_id: String,
+        tool_use_id: Option<String>,
+    },
+    TaskProgress,
+    TaskUpdated,
+    TaskNotification {
+        task_id: String,
+        tool_use_id: Option<String>,
+        status: String,
+        #[serde(default)]
+        summary: String,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+struct ListedTask {
+    task_id: String,
+    #[serde(default)]
+    description: String,
+}
+
+impl ListedTask {
+    /// Keeps what an earlier list has learned about the task.
+    fn with_call(self, known: &[Task]) -> Task {
+        let known = known.iter().find(|task| task.id.as_str() == self.task_id);
+        Task {
+            call: known.and_then(|task| task.call.clone()),
+            id: TaskId::new(self.task_id),
+            description: self.description,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -920,6 +1079,13 @@ struct TurnResult {
     api_error: Option<String>,
     api_error_type: Option<String>,
     startup_failure_reason: Option<String>,
+    /// What started the turn, if it was no prompt of the host.
+    origin: Option<Origin>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Origin {
+    kind: String,
 }
 
 /// Where Globe signs in. The CLI's own words name a command that it only has
@@ -1013,4 +1179,5 @@ enum HostRequest {
     Initialize,
     GetSettings,
     SetModel { model: String },
+    StopTask { task_id: String },
 }

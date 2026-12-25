@@ -25,3 +25,7 @@
 {"ProcessExited":{"code":null}}
 {"Unrecognized":{"kind":"new"}}
 {"CutOff":{"reason":"It exited"}}
+{"SubagentBlock":{"parent":"c","block":4,"content":{"Text":"Found it"},"aborted":false}}
+{"Background":{"tasks":[{"id":"t","description":"Build","call":"c"},{"id":"u","description":"","call":null}]}}
+"TurnUnprompted"
+"Stopped"

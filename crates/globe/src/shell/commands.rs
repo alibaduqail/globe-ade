@@ -113,7 +113,7 @@ impl Shell {
         if current.can_rename() {
             add("Rename thread", "Action", Destination::Rename);
         }
-        if !facts.busy && !facts.vacant {
+        if !facts.at_work && !facts.vacant {
             let title = if facts.archived { "Restore" } else { "Archive" };
             add(&format!("{title} thread"), "Action", Destination::Archive);
         }

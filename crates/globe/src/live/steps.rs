@@ -8,10 +8,11 @@ use crate::{
     theme::Accent,
 };
 use globe_core::{
-    readable::{Went, Work, tally},
-    session::{Item, ItemContent},
+    readable::{Went, Work, summary, tally, visible},
+    session::{Item, ItemContent, ToolInput},
 };
 use gpui::{prelude::*, *};
+use std::{path::Path, sync::Arc};
 
 const LABEL: u32 = 0xb5b2c1;
 const SUBJECT: u32 = 0x9996a8;
@@ -54,6 +55,32 @@ pub(super) fn speaks(item: &Item) -> bool {
     matches!(&item.content, ItemContent::Text(text) if !text.trim().is_empty())
 }
 
+/// What a subagent said and did, in the words the rows have for the same.
+pub(super) fn told(work: &[Arc<Item>], folders: &[&Path]) -> String {
+    let line = |item: &Arc<Item>| match &item.content {
+        ItemContent::Text(text) => Some(text.trim().to_owned()),
+        ItemContent::Thinking(_) => None,
+        ItemContent::ToolCall(call) => {
+            let went = match &call.result {
+                _ if call.refused() => Went::Refused,
+                Some(result) if result.is_error => Went::Failed,
+                Some(_) => Went::Done,
+                None => Went::Underway,
+            };
+            let name = Work::of(&call.name).verb(went);
+            let name = name.map_or_else(|| visible(&call.name), Into::into);
+            let subject = match &call.input {
+                ToolInput::Complete(input) => summary(input, folders),
+                ToolInput::Partial(_) => String::new(),
+            };
+            let steps = told(&call.work, folders);
+            let steps = steps.lines().map(|line| format!("\n    {line}"));
+            Some(format!("{name} {subject}") + &steps.collect::<String>())
+        }
+    };
+    work.iter().filter_map(line).collect::<Vec<_>>().join("\n")
+}
+
 #[derive(Default)]
 pub(super) struct Steps {
     /// How many there are. One alone shows itself, without a line above it.
@@ -75,6 +102,8 @@ struct Line {
     thinking: bool,
     failed: usize,
     declined: usize,
+    /// How many still run in the background.
+    background: usize,
 }
 
 impl Steps {
@@ -114,7 +143,9 @@ impl Details {
     }
 
     fn went(&self) -> Went {
-        if self.refused {
+        if self.background {
+            Went::Underway
+        } else if self.refused {
             Went::Refused
         } else if self.finished && !self.error {
             Went::Done
@@ -168,6 +199,7 @@ impl Live {
                 thinking: live && all().next_back().is_some_and(Details::thinks),
                 failed: all().filter(|step| step.error).count(),
                 declined: all().filter(|step| step.declined).count(),
+                background: all().filter(|step| step.background).count(),
             }
         } else {
             let calls = || all().filter_map(|step| Some((step.work?, step)));
@@ -190,6 +222,7 @@ impl Live {
                 thinking: live && all().next_back().is_some_and(Details::thinks),
                 failed: all().filter(|step| step.error).count(),
                 declined: all().filter(|step| step.declined).count(),
+                background: all().filter(|step| step.background).count(),
             }
         };
         let changed = steps.line != line;
@@ -319,6 +352,10 @@ impl Section {
                 format!("{} steps", steps.count),
             ))
         })
+        .when(line.background > 0 && !line.live, |row| {
+            let text = format!("{} in background", line.background);
+            row.child(outcome("live-background", 0x918d9f, text))
+        })
         .when(line.declined > 0, |row| {
             let text = format!("{} declined", line.declined);
             row.child(outcome("live-declined", 0xffbf9f, text))
@@ -350,6 +387,9 @@ impl Details {
             self.expanded,
         )
         .child(div().flex_1())
+        .when(self.background, |row| {
+            row.child(outcome("live-background", 0x918d9f, "In background".into()))
+        })
         .when(self.declined, |row| {
             row.child(outcome("live-declined", 0xffbf9f, "Declined".into()))
         })

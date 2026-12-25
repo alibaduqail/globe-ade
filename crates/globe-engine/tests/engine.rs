@@ -1284,3 +1284,50 @@ fn a_checkout_that_ends_before_the_stop_reaches_it_is_kept() {
     assert!(!thread.busy() && thread.agent().is_none());
     assert!(thread.working_directory().join(".git").exists());
 }
+
+#[test]
+fn a_clients_prompt_keeps_its_id_when_it_crosses_a_turn_of_the_agents_own() {
+    let crossed = include_str!("../../../fixtures/claude-code/background-prompt.jsonl");
+    let host = Host::new(&replay(crossed, &[]));
+    let thread = host.thread();
+    let mut client = Client::new(&thread);
+    let first = send(&host, "a", &thread, "Run the build in the background.");
+    assert_eq!(verdict(first), Ok(Accepted::Started));
+    client.until(|c| c.finished() && c.status.state == State::Done);
+    let second = send(&host, "b", &thread, "Say hello.");
+    assert_eq!(verdict(second), Ok(Accepted::Started));
+    client.until(|c| c.turns.len() == 3 && c.finished());
+    let ids: Vec<_> = client
+        .turns
+        .iter()
+        .map(|t| t.prompt_id.as_deref())
+        .collect();
+    assert_eq!(ids, [Some("a"), None, Some("b")]);
+    assert_eq!(client.turns[1].prompt, None);
+    assert_eq!(client.turns[2].prompt.as_deref(), Some("Say hello."));
+}
+
+#[test]
+fn an_agent_with_the_old_permissions_ends_with_the_last_thing_it_left_running() {
+    let build = include_str!("../../../fixtures/claude-code/background-command.jsonl");
+    let ends = [(r#""status":"completed""#, "release")];
+    let host = Host::new(&replay(build, &ends));
+    let thread = host.thread();
+    let mut client = Client::new(&thread);
+    verdict(send(
+        &host,
+        "a",
+        &thread,
+        "Run the build in the background.",
+    ))
+    .unwrap();
+    client.until(|c| c.finished() && c.status.state == State::Background);
+    let agent = thread.agent();
+    let auto = Action::ChangePermissionsAtTheComputer(Permissions::Auto);
+    thread.desk(auto).unwrap();
+    assert_eq!(thread.agent(), agent);
+    client.until(|c| c.status.running_permissions == Some(Permissions::Manual));
+    host.release("release");
+    client.until(|c| c.status.running_permissions.is_none());
+    assert_eq!(thread.agent(), None);
+}

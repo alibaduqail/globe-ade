@@ -470,6 +470,61 @@ fn a_call_the_user_declined_says_so(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("live-failed").is_none());
 }
 
+/// The words on screen that count as the agent's reply.
+fn replies(view: &Entity<Live>, cx: &VisualTestContext) -> Vec<String> {
+    view.read_with(cx, |live, _| {
+        let text = live
+            .sections
+            .iter()
+            .filter(|section| matches!(section.key, Key::Item(_)) && section.details.is_none());
+        text.map(|section| section.body.part(0).to_string())
+            .collect()
+    })
+}
+
+#[gpui::test]
+fn what_a_subagent_says_is_in_its_step_and_not_in_the_reply(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let recording = include_str!("../../../../fixtures/claude-code/background-agents.jsonl");
+    replay(&view, recording, cx);
+    let helpers = "The helpers are at work.";
+    let one = "One helper is done.";
+    assert_eq!(replies(&view, cx), [helpers, one, one]);
+    press(cx, "live-steps-2");
+    press(cx, "live-disclosure-4");
+    view.read_with(cx, |live, _| {
+        let body = &live.sections[4].body;
+        let steps: String = (0..body.len()).map(|i| body.part(i).to_string()).collect();
+        assert_eq!(
+            steps,
+            "I will write the date.\nRan date > second.txt\nThe date is written."
+        );
+    });
+}
+
+/// The turn that started it has long ended when the command does.
+#[gpui::test]
+fn a_command_in_the_background_runs_until_it_ends(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let recording = include_str!("../../../../fixtures/claude-code/background-command.jsonl");
+    let end = recording.find(r#""subtype": "task_updated""#).unwrap();
+    let end = recording[..end].rfind('\n').unwrap();
+    let step = |live: &Live| {
+        let mut shown = live.sections.iter().filter(|section| section.len() > 0);
+        shown.find_map(Section::spoken).unwrap()
+    };
+    replay(&view, &recording[..end], cx);
+    let running = view.read_with(cx, |live, _| step(live));
+    assert_eq!(running, "Running sleep 1; echo built");
+    assert!(cx.debug_bounds("live-background").is_some());
+
+    let (view, cx) = open(cx);
+    replay(&view, recording, cx);
+    let ran = view.read_with(cx, |live, _| step(live));
+    assert_eq!(ran, "Ran sleep 1; echo built");
+    assert!(cx.debug_bounds("live-background").is_none());
+}
+
 #[gpui::test]
 fn a_closed_row_says_what_the_call_did(cx: &mut TestAppContext) {
     let (view, cx) = open(cx);

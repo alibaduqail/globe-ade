@@ -407,7 +407,7 @@ impl Thread {
             }
             (Err(error), _) => {
                 if !self.busy() {
-                    self.agent = None;
+                    self.end_agent();
                 }
                 self.fail_folder(error.to_string());
                 if matches!(error, Unusable::Gone(_)) {

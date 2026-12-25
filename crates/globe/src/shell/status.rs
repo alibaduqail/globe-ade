@@ -24,7 +24,9 @@ impl Mark {
     pub fn of(chat: &Summary) -> Option<Self> {
         Some(match chat.state {
             State::Waiting => Self::Waiting,
-            State::Preparing(_) | State::Running | State::Stopping => Self::Running,
+            State::Preparing(_) | State::Running | State::Stopping | State::Background => {
+                Self::Running
+            }
             State::Error | State::Failed => Self::Failed,
             State::CutOff => Self::CutOff,
             State::Done if chat.unread => Self::Done,
@@ -103,7 +105,7 @@ impl Space {
     /// The most urgent thing going on in the space, if anything is.
     pub(super) fn mark(&self, cx: &App) -> Option<Mark> {
         let mark = |chat: Summary| {
-            let shown = !chat.archived && (chat.busy || chat.unread);
+            let shown = !chat.archived && (chat.at_work || chat.unread);
             shown.then(|| Mark::of(&chat)).flatten()
         };
         self.threads

@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 mod allowed;
 mod answer_keys;
+mod background;
 mod checkout;
 mod composer;
 mod keyboard;
@@ -53,7 +54,7 @@ impl EventEmitter<Focused> for Chat {}
 pub(crate) fn color(state: State) -> u32 {
     match state {
         State::Preparing(_) => 0xc8bafb,
-        State::Running => 0x9ed6ff,
+        State::Running | State::Background => 0x9ed6ff,
         State::Waiting => 0xffcc81,
         State::Stopping => 0xf4c779,
         State::Error | State::Failed | State::CutOff => 0xffaca9,

@@ -68,10 +68,10 @@ impl Thread {
     /// An agent keeps the permissions it started with, and what it was allowed
     /// since, and can start a turn by itself. So one whose permissions aren't
     /// the thread's, or whose grants a change of them ends, ends as soon as it
-    /// has no reply to finish.
+    /// has nothing to finish, also not in the background.
     pub(super) fn retire_agent(&mut self) {
         let chosen = self.record.permissions;
-        if !self.agent_active()
+        if !self.at_work()
             && self
                 .agent
                 .as_ref()
@@ -81,9 +81,9 @@ impl Thread {
         }
     }
 
-    /// The running reply's permissions, when the next prompt's are different.
+    /// The permissions of what still runs, when the next prompt's are different.
     pub fn still_running_on(&self) -> Option<Permissions> {
-        let agent = self.agent.as_ref().filter(|_| self.agent_active())?;
+        let agent = self.agent.as_ref().filter(|_| self.at_work())?;
         let running = agent.settings.permissions;
         (running != self.record.permissions).then_some(running)
     }

@@ -39,7 +39,7 @@ impl Section {
             Self::Archived
         } else if chat.needs_attention {
             Self::Waiting
-        } else if chat.busy {
+        } else if chat.at_work {
             Self::Running
         } else if chat.settled {
             Self::Settled

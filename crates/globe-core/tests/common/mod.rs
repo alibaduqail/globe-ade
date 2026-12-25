@@ -14,7 +14,6 @@ fn fixtures() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/claude-code")
 }
 
-/// Every recording's name, sorted.
 /// Every recorded session. `models` is an exchange that starts none.
 pub fn recording_names() -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(fixtures())
@@ -136,6 +135,8 @@ pub fn replay(lines: impl IntoIterator<Item = Line>) -> Replay {
                     continue;
                 }
             },
+            // The runtime writes these for an interrupt. No event says so.
+            Line::In(text) if text.contains("stop_task") => continue,
             Line::In(text) => {
                 let sent =
                     claude::parse_host_line(&text).expect("a recorded stdin line is a command");

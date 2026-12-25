@@ -49,7 +49,7 @@ fn queued_prompts_start_and_finish_in_the_order_they_were_sent() {
 }
 
 #[test]
-fn finishing_a_turn_closes_requests_even_without_a_withdrawal() {
+fn a_request_outlives_its_turn_and_ends_with_the_process() {
     let mut session = Session::new();
     session.apply(turn_started());
     session.apply(Event::RequestOpened {
@@ -65,11 +65,12 @@ fn finishing_a_turn_closes_requests_even_without_a_withdrawal() {
     assert_eq!(session.status(), Status::WaitingOnUser);
 
     session.apply(Event::TurnFinished {
-        outcome: Outcome::Interrupted,
+        outcome: Outcome::Completed,
     });
+    assert_eq!(session.requests().len(), 1);
+    assert_eq!(session.status(), Status::WaitingOnUser);
+    session.apply(Event::ProcessExited { code: Some(0) });
     assert!(session.requests().is_empty());
-    session.apply(turn_started());
-    assert_eq!(session.status(), Status::Working);
 }
 
 fn block(id: u64) -> BlockId {

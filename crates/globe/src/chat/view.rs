@@ -263,6 +263,7 @@ impl Chat {
                 );
             }
             body = body
+                .children(self.background_bar(cx))
                 .children(self.handoff_bar(cx))
                 .child(self.composer(window, cx));
         }

@@ -416,6 +416,7 @@ fn release_over_replacement(
 }
 
 mod allowed;
+mod background;
 mod composer;
 mod follow;
 mod readable;

@@ -8,6 +8,10 @@ use super::{
 use crate::{accounts::Provider, history::Delivered, models::Catalog};
 use globe_core::{git::Checked, login_shell, runtime, session::Command};
 
+/// A prompt that needs a new agent waits for what the old one left running.
+pub(super) const LEFT_RUNNING: &str = "Something still runs in the background with the model, \
+    effort or permissions you had before. Stop it, or pick those again, to send this.";
+
 impl Thread {
     /// What pressing Send means. During a reply the text joins the queue.
     /// Otherwise it goes to the model, effort and permissions selected now.
@@ -106,6 +110,10 @@ impl Thread {
             .as_ref()
             .is_some_and(|agent| agent.model != model || agent.settings != settings)
         {
+            // A new agent takes the place of this one, and all it runs ends with it.
+            if self.left_running() {
+                return Err(self.fail_folder(LEFT_RUNNING.into()));
+            }
             self.agent = None;
         }
         if self.agent.is_none() {
@@ -195,9 +203,10 @@ impl Thread {
         sent
     }
 
-    /// Stops the running reply and holds the queue. A prompt that still waits for
-    /// its folder is dropped, and its text stays where it was. So does a checkout
-    /// that isn't finished.
+    /// Stops the running reply and holds the queue. With no reply, stops what
+    /// runs in the background. A prompt that still waits for its folder is
+    /// dropped, and its text stays where it was. So does a checkout that isn't
+    /// finished.
     pub fn stop(&mut self) -> Result<(), Refusal> {
         self.record.queue.paused = true;
         let mut cancelled = false;
@@ -210,7 +219,7 @@ impl Thread {
             cancelled = true;
         }
         // A tool can open during a turn, so the agent may need stopping too.
-        if self.agent_active() && !self.stopping {
+        if (self.replying() || self.left_running()) && !self.stopping {
             self.send(Command::Interrupt)
         } else if cancelled {
             Ok(())

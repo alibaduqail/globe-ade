@@ -191,6 +191,10 @@ pub(super) async fn exchange(
                         if turn.interrupt.is_some() {
                             *stop.lock().expect("stop deadline") = None;
                         }
+                        // Nothing can answer these any more.
+                        for event in turn.requests.withdraw_all() {
+                            emit(output, event).await?;
+                        }
                         active = None;
                         items.clear();
                         emit(output, Event::TurnFinished { outcome }).await?;

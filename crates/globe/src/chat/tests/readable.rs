@@ -82,10 +82,13 @@ fn a_long_request_says_there_is_more_below_until_it_is_scrolled(cx: &mut TestApp
     let long = json!({ "command": "echo next\n".repeat(80) });
     cx.update(|window, cx| {
         chat.update(cx, |chat, cx| {
+            let withdrawn = Event::RequestWithdrawn {
+                request: RequestId::new("1"),
+            };
             let ended = Event::TurnFinished {
                 outcome: Outcome::Completed,
             };
-            chat.feed(vec![ended], window, cx)
+            chat.feed(vec![withdrawn, ended], window, cx)
         })
     });
     ask(&chat, cx, "2", "Bash", long);

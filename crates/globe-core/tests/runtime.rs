@@ -18,7 +18,7 @@ use globe_core::process::{birth, end_leftover};
 use globe_core::runtime::{
     PANIC, Permissions, Runtime, Settings, Update, start_claude, start_codex,
 };
-use globe_core::session::{Command, Diagnostics, Event, Outcome, Session};
+use globe_core::session::{Command, Diagnostics, Event, Outcome, Session, Status};
 use rustix::process::{Pid, test_kill_process};
 use tempfile::tempdir;
 
@@ -95,7 +95,10 @@ fn play(session: &mut Session, scenario: &str) {
             runtime.send(command.clone()).expect("send recorded input");
         }
         let actual = event(&updates);
-        if resume.is_none() {
+        if matches!(step.event, Event::ProcessExited { .. }) {
+            // The script ends well, however the recorded process did.
+            assert_eq!(actual, Event::ProcessExited { code: Some(0) });
+        } else if resume.is_none() {
             assert_eq!(actual, step.event, "{scenario}");
         }
         session.apply(actual);
@@ -162,6 +165,77 @@ fn live_permission_decisions_and_questions() {
     for scenario in ["permission-allow", "permission-deny", "ask-question"] {
         play(&mut Session::new(), scenario);
     }
+}
+
+/// The turns are the agent's own, so no prompt of the host is under way when
+/// the user answers or stops.
+#[test]
+fn a_request_and_a_stop_reach_the_agent_between_the_users_turns() {
+    for scenario in [
+        "background-agents",
+        "background-interrupt",
+        "background-prompt",
+    ] {
+        play(&mut Session::new(), scenario);
+    }
+}
+
+/// An interrupt ends the subagent and leaves the command. Neither has a turn
+/// whose end could say that Stop worked.
+#[test]
+fn stop_ends_what_runs_in_the_background() {
+    let dir = tempdir().expect("project");
+    let mut script = String::new();
+    for line in recording("background-stop") {
+        match line {
+            Line::In(_) => {
+                script.push_str("IFS= read -r msg\nprintf '%s\\n' \"$msg\" >> received\n")
+            }
+            Line::Out(text) => {
+                let text = text
+                    .replace("interrupt-1", "globe-1")
+                    .replace("stop-task-2", "globe-2")
+                    .replace('\'', "'\\''");
+                script.push_str(&format!("printf '%s\\n' '{text}'\n"));
+            }
+            _ => {}
+        }
+    }
+    // Nothing but Globe ends it now.
+    script.push_str("exec /bin/sleep 60");
+    let program = executable(dir.path(), &script);
+    let mut session = Session::new();
+    let (runtime, updates) = start(program, checked(dir.path()), &session);
+    runtime.send(Command::Prompt("Go".into())).unwrap();
+    while session.turns().is_empty() || session.turn_open() {
+        session.apply(event(&updates));
+    }
+    assert_eq!(session.status(), Status::WaitingOnUser);
+    assert_eq!(session.background().len(), 2);
+    runtime.send(Command::Interrupt).unwrap();
+    loop {
+        let event = event(&updates);
+        if event == Event::Stopped {
+            break;
+        }
+        session.apply(event);
+    }
+    assert_eq!(session.status(), Status::Idle);
+    let received = fs::read_to_string(dir.path().join("received")).unwrap();
+    let asked: Vec<_> = received.lines().skip(1).collect();
+    assert_eq!(
+        asked,
+        [
+            r#"{"type":"control_request","request_id":"globe-1","request":{"subtype":"interrupt"}}"#,
+            r#"{"type":"control_request","request_id":"globe-2","request":{"subtype":"stop_task","task_id":"task-2"}}"#,
+        ]
+    );
+    // The time to obey is over with the last task, so the process lives on.
+    runtime.send(Command::Prompt("And now?".into())).unwrap();
+    assert_eq!(
+        event(&updates),
+        Event::Sent(Command::Prompt("And now?".into()))
+    );
 }
 
 #[test]
@@ -367,15 +441,7 @@ fn drop_stops_the_group_even_while_the_pipe_is_full() {
 
 #[test]
 fn a_click_after_a_withdrawal_never_reaches_the_child() {
-    check_expired_answer(|e| matches!(e, Event::RequestWithdrawn { .. }));
-}
-
-#[test]
-fn a_turn_ending_without_a_withdrawal_also_expires_the_answer() {
-    check_expired_answer(|e| matches!(e, Event::TurnFinished { .. }));
-}
-
-fn check_expired_answer(closes: impl Fn(&Event) -> bool) {
+    let closes = |event: &Event| matches!(event, Event::RequestWithdrawn { .. });
     let dir = tempdir().expect("create project");
     let mut decoder = claude::Decoder::new();
     let mut script = String::new();

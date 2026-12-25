@@ -204,7 +204,7 @@ impl Chat {
             let (&index, last) = record.sources.last_key_value()?;
             let origin = record.origin.as_ref();
             let imported = origin.is_some_and(|origin| index < origin.turns);
-            (!thread.busy()).then(|| (index, last.clone(), thread.session_lost(), imported))
+            (!thread.at_work()).then(|| (index, last.clone(), thread.session_lost(), imported))
         })?;
         let choice = self.thread.choice();
         if last.session.is_some() && last.model.same_provider(&choice) {

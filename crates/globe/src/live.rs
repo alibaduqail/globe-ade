@@ -134,6 +134,10 @@ struct Version {
     // Completing the block and receiving its tool result are separate events.
     finished: bool,
     refused: bool,
+    /// The call has a result, and what it started still runs.
+    background: bool,
+    /// How much a subagent has said and done.
+    work: usize,
 }
 
 impl Version {
@@ -141,9 +145,20 @@ impl Version {
         state: BlockState::Streaming,
         finished: false,
         refused: false,
+        background: false,
+        work: 0,
     };
 
-    fn of(item: &Item) -> Self {
+    fn of(item: &Item, session: &Session) -> Self {
+        fn steps(work: &[Arc<Item>]) -> usize {
+            let step = |item: &Arc<Item>| match &item.content {
+                ItemContent::ToolCall(call) => {
+                    1 + usize::from(call.result.is_some()) + steps(&call.work)
+                }
+                _ => 1,
+            };
+            work.iter().map(step).sum()
+        }
         let call = match &item.content {
             ItemContent::ToolCall(call) => Some(call),
             _ => None,
@@ -152,6 +167,13 @@ impl Version {
             state: item.state,
             finished: call.is_some_and(|call| call.result.is_some()),
             refused: call.is_some_and(ToolCall::refused),
+            background: call.is_some_and(|call| {
+                let tasks = session.background().iter();
+                tasks
+                    .filter_map(|task| task.call.as_ref())
+                    .any(|c| *c == call.call)
+            }),
+            work: call.map_or(0, |call| steps(&call.work)),
         }
     }
 }
@@ -171,6 +193,7 @@ struct Details {
     unopened: Option<Arc<Item>>,
     output: Option<Body>,
     finished: bool,
+    background: bool,
     /// The agent has moved on, also when the step never finished.
     over: bool,
     error: bool,
@@ -294,8 +317,13 @@ impl Section {
         }
     }
 
-    fn update_item(&mut self, item: &Arc<Item>, folders: &[&Path]) -> Option<usize> {
-        let version = Version::of(item);
+    fn update_item(
+        &mut self,
+        item: &Arc<Item>,
+        session: &Session,
+        folders: &[&Path],
+    ) -> Option<usize> {
+        let version = Version::of(item, session);
         let settled = item.state != BlockState::Streaming;
         if settled && self.version == Some(version) {
             return None;
@@ -347,6 +375,7 @@ impl Section {
             unopened,
             output: None,
             finished: version.finished,
+            background: version.background,
             over: false,
             error,
             refused: version.refused,
@@ -365,6 +394,9 @@ impl Section {
             ItemContent::ToolCall(tool) => {
                 if let ToolInput::Partial(text) = &tool.input {
                     self.body.extend(text, false);
+                }
+                if !tool.work.is_empty() {
+                    self.body = Body::plain(&steps::told(&tool.work, folders));
                 }
                 if let Some(details) = &mut self.details {
                     if let ToolInput::Complete(input) = &tool.input {
@@ -482,6 +514,7 @@ impl Live {
         let old = self.list.item_count();
         let mut first_changed_row = self.waiting_row().unwrap_or(old);
         let mut next = self.finished_sections;
+        let in_background = session.background_turn();
         for (i, turn) in session.turns().iter().enumerate().skip(self.finished_turns) {
             if let Some(prompt) = &turn.prompt {
                 let section = self.section(&mut next, Key::Prompt(i));
@@ -535,7 +568,7 @@ impl Live {
                 let streamed = section
                     .version
                     .is_none_or(|version| version.state == BlockState::Streaming);
-                let Some(row) = section.update_item(item, &folders) else {
+                let Some(row) = section.update_item(item, session, &folders) else {
                     continue;
                 };
                 first_changed_row = first_changed_row.min(row);
@@ -577,7 +610,8 @@ impl Live {
                 if let Some(text) = notice {
                     self.section(&mut next, Key::Notice(i)).body = Body::plain(&text);
                 }
-                if i == self.finished_turns {
+                // A step that still runs in the background can change after its turn.
+                if i == self.finished_turns && in_background.is_none_or(|turn| i < turn) {
                     self.finished_turns += 1;
                     self.finished_sections = next;
                 }
@@ -859,7 +893,12 @@ impl Live {
                     } else if offset < inputs {
                         let text = section.body.part(offset - details.input.len());
                         let text = visible(&text).into_owned().into();
-                        ("Input", mono(text, false), 6.)
+                        let label = if details.input.is_empty() {
+                            "Input"
+                        } else {
+                            "Steps"
+                        };
+                        (label, mono(text, false), 6.)
                     } else {
                         let output = details.output.as_ref().expect("output row");
                         (
@@ -875,7 +914,8 @@ impl Live {
                             .px(px(14.))
                             .py(px(padding))
                             .when(
-                                details.output.is_some() && (offset == 0 || offset == inputs),
+                                details.output.is_some()
+                                    && [0, details.input.len(), inputs].contains(&offset),
                                 |el| {
                                     el.child(
                                         div()

@@ -60,6 +60,8 @@ pub enum State {
     /// The agent's process ended before the reply did.
     CutOff,
     Stopped,
+    /// The reply is over, and something it started still runs.
+    Background,
     Done,
     /// A new thread with unsent text.
     Draft,
@@ -77,6 +79,7 @@ impl State {
             Self::Failed => "Failed",
             Self::CutOff => "Cut off",
             Self::Stopped => "Stopped",
+            Self::Background => "In background",
             Self::Done => "Done",
             Self::Draft => "Draft",
             Self::New => "New",
@@ -101,6 +104,8 @@ pub struct Summary<'a> {
     pub unread: bool,
     pub needs_attention: bool,
     pub busy: bool,
+    /// Busy, or with something in the background that ends with the agent.
+    pub at_work: bool,
     pub can_settle: bool,
 }
 
@@ -444,16 +449,36 @@ impl Thread {
             && self.record.session.status() == Status::WaitingOnUser
     }
 
+    /// Whether a prompt has to wait.
     pub fn busy(&self) -> bool {
-        self.preparing.is_some() || self.stopping || self.agent_active()
+        self.preparing.is_some() || self.stopping || self.replying()
     }
 
-    fn agent_active(&self) -> bool {
-        self.pending.is_some()
-            || matches!(
-                self.record.session.status(),
-                Status::Working | Status::WaitingOnUser | Status::Interrupting
-            )
+    fn replying(&self) -> bool {
+        self.pending.is_some() || self.record.session.turn_open()
+    }
+
+    /// Whether ending the agent now would end more than an idle process. A
+    /// prompt need not wait for what runs in the background.
+    pub fn at_work(&self) -> bool {
+        self.busy() || self.left_running()
+    }
+
+    /// A task or a request that no turn has to be open for.
+    fn left_running(&self) -> bool {
+        let session = &self.record.session;
+        !(session.background().is_empty() && session.requests().is_empty())
+    }
+
+    /// Ends the agent and all that it left running, which no process is left to
+    /// tell of.
+    fn end_agent(&mut self) {
+        if let Some(agent) = self.agent.take()
+            && self.left_running()
+        {
+            drop(agent.runtime);
+            self.record_event(Event::ProcessExited { code: None }, &agent.model);
+        }
     }
 
     pub fn summary(&self) -> Summary<'_> {
@@ -469,6 +494,7 @@ impl Thread {
             unread: self.unread,
             needs_attention: self.needs_attention(),
             busy: self.busy(),
+            at_work: self.at_work(),
             can_settle: self.can_settle(),
         }
     }
@@ -488,9 +514,10 @@ impl Thread {
             Status::Working => State::Running,
             Status::Interrupting => State::Stopping,
             _ if self.error.is_some() || self.save_error => State::Error,
-            _ => match self.record.last_turn() {
-                Some(TurnState::Finished(Outcome::Completed)) => State::Done,
+            status => match self.record.last_turn() {
                 Some(TurnState::Finished(Outcome::Failed { .. })) => State::Failed,
+                _ if status == Status::Background => State::Background,
+                Some(TurnState::Finished(Outcome::Completed)) => State::Done,
                 Some(TurnState::Finished(Outcome::Abandoned)) => State::CutOff,
                 Some(_) => State::Stopped,
                 None if self.record.drafted() => State::Draft,
@@ -533,7 +560,7 @@ impl Thread {
 
     /// Archives the thread, or restores it.
     pub fn toggle_archive(&mut self) -> Result<(), Refusal> {
-        if self.busy() {
+        if self.at_work() {
             return Err(Refusal::Busy);
         }
         self.agent = None;
@@ -548,7 +575,7 @@ impl Thread {
     }
 
     pub fn can_settle(&self) -> bool {
-        !self.record.unsent() && !self.archived() && !self.busy()
+        !self.record.unsent() && !self.archived() && !self.at_work()
     }
 
     /// Settles the thread, or reopens it.
@@ -577,7 +604,7 @@ impl Thread {
     pub fn settle_if_idle(&mut self, now_ms: u64, in_use: bool) -> bool {
         let idle = self.open()
             && (self.record.bare() || self.record.idle(now_ms))
-            && !self.busy()
+            && !self.at_work()
             && !self.unread
             && !in_use
             && self.record.draft.trim().is_empty()
@@ -686,6 +713,9 @@ impl Thread {
         if matches!(event, Event::Sent(Command::Prompt(_))) {
             self.record_turn();
         }
+        if event == Event::TurnUnprompted {
+            self.move_deliveries();
+        }
         let before = self
             .log
             .as_ref()
@@ -717,6 +747,22 @@ impl Thread {
             delivery.turn = Some(turn);
         }
         self.delivered = Some((flight.id, Ok(flight.asked)));
+    }
+
+    /// The running turn is about to give its prompt to the one after it.
+    fn move_deliveries(&mut self) {
+        let turns = self.record.session.turns();
+        let open = |turn: &TurnState| !matches!(turn, TurnState::Finished(_));
+        let Some(running) = turns.iter().position(|turn| open(&turn.state)) else {
+            return;
+        };
+        if turns[running].prompt.is_some() {
+            for delivery in &mut self.record.deliveries {
+                delivery.turn = delivery
+                    .turn
+                    .map(|turn| turn + usize::from(turn >= running));
+            }
+        }
     }
 
     /// The first half of a remote client's prompt: nothing goes out until its
@@ -842,7 +888,7 @@ impl Thread {
         updates: impl IntoIterator<Item = Update>,
     ) -> Option<BlockId> {
         let before = self.state();
-        let active = self.agent_active();
+        let active = self.replying();
         let model = self.active_choice().clone();
         let mut checkpoint = false;
         let mut completed = false;
@@ -902,7 +948,10 @@ impl Thread {
                     if !completed {
                         self.pause_queue();
                     }
-                    self.pending = None;
+                    self.stopping = false;
+                    checkpoint = true;
+                }
+                Event::Stopped => {
                     self.stopping = false;
                     checkpoint = true;
                 }
@@ -927,6 +976,9 @@ impl Thread {
             }
         }
         self.retire_agent();
+        if !self.left_running() {
+            self.error.take_if(|error| error == prompts::LEFT_RUNNING);
+        }
         // The owner calls [`Thread::save_if_dirty`] when it is due and the agent pauses.
         if self.dirty && (checkpoint || self.last_save.elapsed() >= SAVE_EVERY) {
             self.save()
@@ -935,11 +987,11 @@ impl Thread {
             // A queue that can't go on pauses, which is all there is to say.
             let _ = self.advance(catalog);
         }
-        if active && !self.agent_active() && self.preparing.is_none() {
-            // The agent may have changed the branch.
-            self.look();
-        }
-        if active && !self.agent_active() {
+        if active && !self.replying() {
+            if self.preparing.is_none() {
+                // The agent may have changed the branch.
+                self.look();
+            }
             self.unread = true;
         }
         if before != self.state() || checkpoint {
@@ -972,10 +1024,7 @@ impl Thread {
             // A process stopped this way says no last word. Loading the file
             // would add the end for it, so add it now, or a watcher keeps a
             // reply that still streams.
-            if matches!(
-                self.record.session.status(),
-                Status::Working | Status::WaitingOnUser | Status::Interrupting
-            ) {
+            if self.at_work() {
                 self.record_event(Event::ProcessExited { code: None }, &agent.model);
             }
         }

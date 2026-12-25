@@ -101,7 +101,7 @@ impl Chat {
         // The bar itself has Restore.
         if !archived {
             end.push(Line {
-                enabled: !self.thread.busy(),
+                enabled: !self.thread.read(|thread| thread.at_work()),
                 ..line("archive", "Archive", |chat, w, cx| {
                     chat.toggle_archive(w, cx)
                 })

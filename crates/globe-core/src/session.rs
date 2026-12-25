@@ -42,6 +42,10 @@ string_id! {
     /// Names one tool call. The agent assigns it.
     ToolCallId
 }
+string_id! {
+    /// Names one thing that runs in the background. The agent assigns it.
+    TaskId
+}
 
 /// Names one block of a reply. Opaque: the decoder assigns it, unique within
 /// one process.
@@ -140,6 +144,24 @@ pub enum Event {
     CutOff {
         reason: String,
     },
+    /// A subagent said or did something. `parent` is the call that started it.
+    /// Its own calls end with [`Event::ToolFinished`], like any other.
+    SubagentBlock {
+        parent: ToolCallId,
+        block: BlockId,
+        content: BlockContent,
+        aborted: bool,
+    },
+    /// Everything that the agent runs in the background now. It can outlive the
+    /// turn that started it, and the agent may start a turn when it ends.
+    Background {
+        tasks: Vec<Task>,
+    },
+    /// The turn that is about to finish was the agent's own, so a prompt that it
+    /// seemed to answer still waits. The two can cross on their way.
+    TurnUnprompted,
+    /// Nothing the user stopped runs any more, and no turn was open to finish.
+    Stopped,
     Unrecognized {
         kind: String,
     },
@@ -157,10 +179,22 @@ impl Event {
             Self::Sent(Command::Answer { request, .. }) | Self::RequestWithdrawn { request } => {
                 RequestExpiry::One(request)
             }
-            Self::TurnFinished { .. } | Self::ProcessExited { .. } => RequestExpiry::All,
+            // Not with a turn: a subagent's request outlives the turn that started it.
+            Self::ProcessExited { .. } => RequestExpiry::All,
             _ => RequestExpiry::None,
         }
     }
+}
+
+/// A command or a subagent that runs in the background.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Task {
+    pub id: TaskId,
+    /// What it is for, in the agent's words.
+    pub description: String,
+    /// The call that started it, once the agent has said which.
+    #[serde(default)]
+    pub call: Option<ToolCallId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -332,6 +366,9 @@ pub struct ToolCall {
     /// It asked for permission, and the request closed without an answer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unanswered: bool,
+    /// What the subagent that it started said and did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "shared")]
+    pub work: Vec<Arc<Item>>,
 }
 
 impl ToolCall {
@@ -343,6 +380,7 @@ impl ToolCall {
             result: None,
             declined: false,
             unanswered: false,
+            work: Vec::new(),
         }
     }
 
@@ -396,6 +434,8 @@ pub enum Status {
     Working,
     WaitingOnUser,
     Interrupting,
+    /// No turn is open, and something still runs in the background.
+    Background,
     Exited,
 }
 
@@ -450,8 +490,7 @@ impl Serialize for Turns {
 impl<'de> Deserialize<'de> for Turns {
     fn deserialize<D: serde::Deserializer<'de>>(data: D) -> Result<Self, D::Error> {
         let list: Vec<Arc<Turn>> = shared::deserialize(data)?;
-        let blocks = list.iter().flat_map(|turn| &turn.items);
-        let last_block = blocks.map(|item| item.block).max();
+        let last_block = list.iter().filter_map(|turn| last_block(&turn.items)).max();
         let mut turns = Self {
             list,
             first_open: 0,
@@ -460,6 +499,31 @@ impl<'de> Deserialize<'de> for Turns {
         turns.skip_finished();
         Ok(turns)
     }
+}
+
+/// The largest block id in these items and in the work of their subagents.
+fn last_block(items: &[Arc<Item>]) -> Option<BlockId> {
+    let largest = |item: &Arc<Item>| match &item.content {
+        ItemContent::ToolCall(call) => last_block(&call.work).max(Some(item.block)),
+        _ => Some(item.block),
+    };
+    items.iter().filter_map(largest).max()
+}
+
+/// The way down to a call: its place among these items, or the place of the
+/// call whose subagent made it, and so on.
+fn path_to(items: &[Arc<Item>], wanted: &ToolCallId) -> Option<Vec<usize>> {
+    items.iter().enumerate().rev().find_map(|(i, item)| {
+        let ItemContent::ToolCall(call) = &item.content else {
+            return None;
+        };
+        if call.call == *wanted {
+            return Some(vec![i]);
+        }
+        let mut path = path_to(&call.work, wanted)?;
+        path.insert(0, i);
+        Some(path)
+    })
 }
 
 impl Turns {
@@ -515,11 +579,23 @@ impl Turns {
         })
     }
 
+    /// The turn with this call in it, or in the work of a subagent.
+    fn turn_of(&self, call: &ToolCallId) -> Option<(usize, Vec<usize>)> {
+        let mut turns = self.list.iter().enumerate().rev();
+        turns.find_map(|(t, turn)| Some((t, path_to(&turn.items, call)?)))
+    }
+
     fn call_mut(&mut self, call: &ToolCallId) -> Option<&mut ToolCall> {
-        let is_it =
-            |item: &Item| matches!(&item.content, ItemContent::ToolCall(c) if c.call == *call);
-        let at = self.find(is_it)?;
-        match &mut self.item_mut(at).content {
+        let (turn, path) = self.turn_of(call)?;
+        let mut items = &mut self.turn_mut(turn).items;
+        let (last, above) = path.split_last()?;
+        for i in above {
+            let ItemContent::ToolCall(parent) = &mut Arc::make_mut(&mut items[*i]).content else {
+                return None;
+            };
+            items = &mut parent.work;
+        }
+        match &mut Arc::make_mut(&mut items[*last]).content {
             ItemContent::ToolCall(call) => Some(call),
             _ => None,
         }
@@ -536,9 +612,11 @@ pub struct Session {
     info: Option<SessionInfo>,
     process: Process,
     turns: Turns,
-    // Requests can only be answered during the turn that opened them.
+    // These end with the process, so a loaded session has none.
     #[serde(skip)]
     requests: Vec<Request>,
+    #[serde(skip)]
+    background: Vec<Task>,
     /// The call that each open request is about. These are saved, so that an
     /// answer replayed after a snapshot still finds its call.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -635,10 +713,19 @@ impl Session {
                     None => self.diagnostics.unmatched += 1,
                 }
             }
-            Event::ResumeFailed => {}
+            Event::SubagentBlock {
+                parent,
+                block,
+                content,
+                aborted,
+            } => self.subagent_block(&parent, block, content, aborted),
+            Event::Background { tasks } => self.background = tasks,
+            Event::TurnUnprompted => self.take_back_prompt(),
+            Event::ResumeFailed | Event::Stopped => {}
             Event::ProcessStarted => self.process = Process::Running,
             Event::ProcessExited { code } => {
                 self.process = Process::Exited { code };
+                self.background.clear();
                 while let Some(turn) = self.turns.list.get(self.turns.first_open) {
                     let outcome = turn.state.without_process();
                     self.turns.finish(self.turns.first_open, outcome);
@@ -696,10 +783,24 @@ impl Session {
         &self.requests
     }
 
-    /// A request closes when it is answered, withdrawn or its turn ends.
+    /// A request closes when it is answered or withdrawn, or the process ends.
     /// The host must not answer a closed request.
     pub fn request(&self, id: &RequestId) -> Option<&Request> {
         self.requests.iter().find(|r| r.id == *id)
+    }
+
+    /// What still runs in the background, oldest first.
+    pub fn background(&self) -> &[Task] {
+        &self.background
+    }
+
+    /// The first turn with a call that still runs in the background. It can
+    /// change, although it has finished.
+    pub fn background_turn(&self) -> Option<usize> {
+        let calls = self.background.iter().filter_map(|task| task.call.as_ref());
+        calls
+            .filter_map(|call| Some(self.turns.turn_of(call)?.0))
+            .min()
     }
 
     pub fn diagnostics(&self) -> Diagnostics {
@@ -726,7 +827,9 @@ impl Session {
             Some(true) => Status::Interrupting,
             Some(false) if !self.requests.is_empty() => Status::WaitingOnUser,
             Some(false) => Status::Working,
+            None if !self.requests.is_empty() => Status::WaitingOnUser,
             None if self.oldest_queued().is_some() => Status::Working,
+            None if !self.background.is_empty() => Status::Background,
             None => Status::Idle,
         }
     }
@@ -758,6 +861,45 @@ impl Session {
             };
         }
         turn
+    }
+
+    /// Leaves the running turn without its prompt, and lets that wait behind it.
+    fn take_back_prompt(&mut self) {
+        let Some(running) = self.running_index() else {
+            return;
+        };
+        let mut prompt = self.turns.turn_mut(running).prompt.take();
+        if prompt.is_none() {
+            return;
+        }
+        for i in running + 1..self.turns.list.len() {
+            std::mem::swap(&mut self.turns.turn_mut(i).prompt, &mut prompt);
+        }
+        self.turns.push(prompt);
+    }
+
+    /// Goes under the call that started the subagent, in whichever turn that is.
+    /// It must not pass for the main agent's words, or start a turn.
+    fn subagent_block(
+        &mut self,
+        parent: &ToolCallId,
+        block: BlockId,
+        content: BlockContent,
+        aborted: bool,
+    ) {
+        self.turns.last_block = self.turns.last_block.max(Some(block));
+        let Some(call) = self.turns.call_mut(parent) else {
+            self.diagnostics.unmatched += 1;
+            return;
+        };
+        call.work.push(Arc::new(Item {
+            block,
+            state: match aborted {
+                true => BlockState::Aborted,
+                false => BlockState::Completed,
+            },
+            content: settle(content, None),
+        }));
     }
 
     fn push_item(&mut self, item: Item) {

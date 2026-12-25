@@ -128,6 +128,12 @@ impl Requests {
         }))
     }
 
+    pub fn withdraw_all(&mut self) -> impl Iterator<Item = Event> {
+        self.open.drain(..).map(|pending| Event::RequestWithdrawn {
+            request: pending.request,
+        })
+    }
+
     pub fn withdraw(&mut self, wire_id: &Value) -> Option<Event> {
         let i = self
             .open

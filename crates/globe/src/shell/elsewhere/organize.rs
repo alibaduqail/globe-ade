@@ -10,7 +10,10 @@ fn the_buttons_are_those_of_the_globe_that_answers(cx: &mut TestAppContext) {
     let (shell, cx) = desk.open(cx);
     let dials = desk.puppets(&shell, cx);
     let next = || road::within(dials.recv()).unwrap().unwrap();
-    let buttons = |cx: &mut VisualTestContext| (shows(cx, "pin"), shows(cx, "git-changes"));
+    let buttons = |cx: &mut VisualTestContext| {
+        let pin = read(&shell, cx, |chat, cx| chat.offers("pin", cx));
+        (pin, shows(cx, "git-changes"))
+    };
     let first = next();
     first.greet_as(&["organize", "changes"], &["a"]);
     until(cx, |cx| spaces(&shell, cx).len() == 2);
@@ -90,8 +93,8 @@ fn a_queued_prompt_comes_back_once_and_answers_no_request(cx: &mut TestAppContex
     for text in ["One.", "Two."] {
         there.desk(Action::Enqueue(text.into())).unwrap();
     }
-    until(cx, |cx| shows(cx, "queue-edit"));
-    click(cx, "queue-edit");
+    until(cx, |cx| shows(cx, "queue-edit-0"));
+    click(cx, "queue-edit-0");
     until(cx, |cx| draft(&shell, cx) == "One.");
     assert_eq!(waiting(&there), ["Two."]);
     // It was a prompt, so it doesn't turn the request down.
@@ -103,7 +106,7 @@ fn a_queued_prompt_comes_back_once_and_answers_no_request(cx: &mut TestAppContex
     // The connection ends before anybody knows whether it was taken out.
     let road = &desk.there["laptop"].road;
     road.cut_at(Cut::Before("\"remove_queued\""));
-    click(cx, "queue-edit");
+    click(cx, "queue-edit-1");
     until(cx, |cx| draft(&shell, cx).contains("Two."));
     assert!(road.was_cut());
     assert_eq!(draft(&shell, cx), "One. And more.\n\nTwo.");
@@ -114,7 +117,7 @@ fn a_queued_prompt_comes_back_once_and_answers_no_request(cx: &mut TestAppContex
     road.close();
     until(cx, |cx| line(&shell, cx).is_some());
     let before = draft(&shell, cx);
-    click(cx, "queue-edit");
+    click(cx, "queue-edit-1");
     let why = "laptop can’t be reached. Nothing was changed.";
     assert_eq!(
         read(&shell, cx, |chat, _| chat.problem()).as_deref(),

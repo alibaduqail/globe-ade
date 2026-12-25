@@ -2,6 +2,8 @@
 use super::*;
 use globe_engine::engine::changes::{Answer, ChangeList, ChangedFile, Error, ErrorCode};
 
+pub(super) const PARTIAL: &str = "This is only the first part. The rest is too long to show here.";
+
 impl Review {
     pub(super) fn refresh_elsewhere(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Source::There(thread, computer) = &self.source else {

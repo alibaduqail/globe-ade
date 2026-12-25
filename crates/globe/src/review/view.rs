@@ -539,7 +539,7 @@ impl Review {
             }
             Body::Patch(_) | Body::Partial(_) => {
                 let note = matches!(snapshot.body, Body::Partial(_)).then(|| {
-                    says("This is only the first part. The rest is too long to show here.")
+                    says(super::elsewhere::PARTIAL)
                         .debug_selector(|| "git-note".into())
                         .text_color(ui::MUTED)
                 });

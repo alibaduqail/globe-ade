@@ -245,7 +245,7 @@ impl Thread {
             }
             Action::ChangePermissionsAtTheComputer(permissions) => {
                 if self.exists_elsewhere() {
-                    return Err(Refusal::Sent);
+                    return Err(Refusal::Elsewhere);
                 }
                 if self.busy() {
                     return Err(Refusal::Busy);
@@ -273,7 +273,6 @@ impl Thread {
             | Action::OpenTranscript
             | Action::Remember
             | Action::Discard(_)
-            | Action::SetInstructions(_)
             | Action::HoldQueued(None)
             | Action::SettleIfIdle { .. } => return Ok(Done::No),
             Action::TogglePin
@@ -285,6 +284,7 @@ impl Thread {
             | Action::RemoveQueued(_)
             | Action::StartFresh(_) => return self.organize_far(action, line, wishes),
             Action::RewriteQueued { .. }
+            | Action::SetInstructions(_)
             | Action::AllowForSessionAtTheComputer { .. }
             | Action::AskAgain
             | Action::OpenFolder

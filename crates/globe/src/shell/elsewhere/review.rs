@@ -120,6 +120,11 @@ fn list(files: &[&str], total: usize) -> Value {
 }
 
 fn diff(text: &str) -> Value {
+    let text = if text.starts_with('+') {
+        format!("@@ -0,0 +1,{} @@\n{text}", text.lines().count())
+    } else {
+        text.to_owned()
+    };
     json!({"kind": "change_diff", "diff": text})
 }
 
@@ -136,7 +141,7 @@ fn a_diff_hides_nothing_and_says_what_is_missing(cx: &mut TestAppContext) {
     let read = asked(cx, &end, "read_change");
     assert_eq!(read["change"], "a.rs");
     let long = "x".repeat(5000);
-    let text = format!("@@ -1 +1 @@\n+if a {{ \u{202e} }}\u{1b}[2K\u{200b}\r\u{0}\n+{long}\n");
+    let text = format!("@@ -0,0 +1,2 @@\n+if a {{ \u{202e} }}\u{1b}[2K\u{200b}\r\u{0}\n+{long}\n");
     let mut cut = diff(&text);
     cut["cut"] = true.into();
     end.reply(&read, cut);
@@ -144,7 +149,7 @@ fn a_diff_hides_nothing_and_says_what_is_missing(cx: &mut TestAppContext) {
     let said = says(&shell, cx);
     let line = "+if a { \\u{202e} }\\u{1b}[2K\\u{200b}\\r\\u{0}";
     assert!(said.contains(line), "{said}");
-    assert!(said.lines().all(|line| line.len() <= 2048));
+    assert!(said.lines().all(|line| line.len() <= 2049));
     assert!(shows(cx, "git-note") && shows(cx, "git-more-files"));
 
     click(cx, "git-file-1");

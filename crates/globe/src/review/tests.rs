@@ -21,11 +21,21 @@ impl Review {
             for (i, row) in snapshot.files.iter().enumerate() {
                 let mark = if Some(i) == snapshot.index { "> " } else { "" };
                 let path = row.path.display();
-                out.push(format!("{mark}{} {} {path}", row.kind, row.part.title()));
+                let part = match row.part {
+                    super::Part::Unstaged => "Unstaged",
+                    part => part.title(),
+                };
+                out.push(format!("{mark}{} {part} {path}", row.kind));
             }
             match &snapshot.body {
                 Body::Patch(patch) | Body::Partial(patch) => {
+                    if matches!(snapshot.body, Body::Partial(_)) {
+                        out.push(super::elsewhere::PARTIAL.into());
+                    }
                     out.extend(patch.rows.iter().map(|row| match row {
+                        patch::Row::Line(line) if line.old.is_some() || line.new.is_some() => {
+                            format!("{}{}", line.side.sign(), line.text)
+                        }
                         patch::Row::Line(line) => line.text.to_string(),
                         patch::Row::Gap(text) | patch::Row::Note(text) => text.to_string(),
                     }));

@@ -3,9 +3,11 @@
 
 use crate::{
     Asked, Said, agents,
+    board::Boards,
     log::Log,
     phone::{Phone, Setup},
-    socket::{same_user, socket_path},
+    socket::{private, same_user, socket_path},
+    tools,
 };
 use globe_engine::{
     archive::Worker,
@@ -50,6 +52,10 @@ pub struct Options {
     /// never reaches the real program.
     #[cfg(feature = "test-support")]
     pub tailscale: PathBuf,
+    /// Runs in place of this program as the bridge between an agent and its
+    /// board.
+    #[cfg(feature = "test-support")]
+    pub bridge: Option<PathBuf>,
 }
 
 /// `globe host <data>`: a host of this build over that data folder.
@@ -62,6 +68,8 @@ pub fn main(data: PathBuf) -> ExitCode {
         program: None,
         #[cfg(feature = "test-support")]
         tailscale: "/no-tailscale".into(),
+        #[cfg(feature = "test-support")]
+        bridge: None,
     })
 }
 
@@ -102,6 +110,10 @@ fn serve(options: Options) -> io::Result<()> {
     fs::create_dir_all(&options.data)?;
     let data = options.data.canonicalize()?;
     let _lock = lock(&data)?;
+    // Now, before an update can replace the program's file.
+    let program = std::env::current_exe()?;
+    #[cfg(feature = "test-support")]
+    let program = options.bridge.unwrap_or(program);
     let log = Log(data.join("host.log"));
     log.catch_panics();
     log.line(&format!("start, process {}", std::process::id()));
@@ -109,6 +121,10 @@ fn serve(options: Options) -> io::Result<()> {
     let records = data.join("host").join("agents");
     agents::end_leftovers(&records, &log);
     agents::watch(records);
+    fs::create_dir_all(data.join("host"))?;
+    let kits = data.join("host").join("kits");
+    private(&kits)?;
+    tools::clear(&kits)?;
 
     let socket = socket_path(&data)?;
     // Only the holder of the lock may remove a socket: it is nobody's now.
@@ -125,6 +141,8 @@ fn serve(options: Options) -> io::Result<()> {
         engine.use_program(program);
     }
 
+    let boards = Boards::start(engine.clone(), &data, program, kits, log.clone())?;
+
     let setup = Setup::new(data.clone());
     #[cfg(feature = "test-support")]
     let setup = Setup {
@@ -138,20 +156,22 @@ fn serve(options: Options) -> io::Result<()> {
             window.tell_window_of_host(said);
         }
     }));
-    let asked = phone.clone();
+    let (asked, said) = (phone.clone(), boards.clone());
     engine.on_window_ask(move |ask| match serde_json::from_value(ask) {
         Ok(Asked::Phone(ask)) => asked.ask(ask),
-        Ok(Asked::Board(_)) | Err(_) => {}
+        Ok(Asked::Board(say)) => said.say(say),
+        Err(_) => {}
     });
 
     let (left, gone) = mpsc::channel();
     accept(listener, engine.clone(), options.build, left, log.clone())?;
-    let why = wait(&engine, &phone, &gone, options.idle);
+    let why = wait(&engine, &phone, &boards, &gone, options.idle);
     // First, so that a new window starts its own host and doesn't link here.
     let _ = fs::remove_file(&socket);
     log.line(&format!("stop: {why}"));
     // Phones first, so that none asks a stopping engine for anything.
     phone.shutdown();
+    boards.shutdown();
     engine.shutdown();
     log.line("stopped");
     Ok(())
@@ -195,6 +215,7 @@ fn accept(
 fn wait(
     engine: &Engine,
     phone: &Phone,
+    boards: &Boards,
     gone: &mpsc::Receiver<Left>,
     idle: Duration,
 ) -> &'static str {
@@ -202,11 +223,13 @@ fn wait(
     let mut draining = false;
     loop {
         let how = gone.recv_timeout(LOOK);
-        let working = engine.working() > 0;
+        // In this order: a board goes on until it has noted how a turn ended.
+        let working = engine.working() > 0 || boards.busy();
         match how {
             Ok(Left::End { now: true }) => return "asked to",
             Ok(Left::End { now: false }) => {
                 draining = true;
+                boards.drain();
                 engine.drain();
             }
             // The window closed. With nothing to carry on, so does the host.

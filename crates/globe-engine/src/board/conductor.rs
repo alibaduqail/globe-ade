@@ -201,6 +201,12 @@ impl Board {
         change.starts_with("board-")
     }
 
+    /// Whether a step for this agent has no result yet. What its thread shows
+    /// until then says nothing about that step.
+    pub fn waits_for(&self, who: Agent) -> bool {
+        self.state.taken.values().any(|taken| taken.to == who)
+    }
+
     /// Call it after opening a board, before anything else, for each thread that
     /// a step may have started. The step of a task that closed meanwhile isn't
     /// handed out again, so nobody else would tell the board of its thread.

@@ -235,6 +235,8 @@ impl Board {
         if text.len() > TEXT {
             return Err(words::MEMORY_FULL.into());
         }
+        // One that can't be read is never saved over.
+        self.memory().map_err(|_| words::MEMORY_UNREAD.to_owned())?;
         let save = || {
             let file = saved_file::prepare(&self.folder, |file| file.write_all(text.as_bytes()))?;
             file.as_file().sync_all()?;

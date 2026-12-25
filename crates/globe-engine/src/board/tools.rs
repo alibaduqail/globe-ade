@@ -481,6 +481,11 @@ impl Brief {
         })
     }
 
+    /// Nothing when it couldn't be read.
+    pub fn memory(&self) -> Option<&str> {
+        self.memory.as_deref()
+    }
+
     fn memory_text(&self) -> &str {
         self.memory.as_deref().unwrap_or(words::MEMORY_UNREAD)
     }

@@ -12,8 +12,8 @@ use std::{
 #[cfg(test)]
 mod tests;
 
-struct Checkout {
-    root: PathBuf,
+pub(super) struct Checkout {
+    pub root: PathBuf,
     git_dir: PathBuf,
     common: PathBuf,
     subdir: PathBuf,
@@ -106,7 +106,7 @@ impl Checkout {
         }))
     }
 
-    fn open(dir: &Path) -> Result<Self, String> {
+    pub fn open(dir: &Path) -> Result<Self, String> {
         Self::find(dir)?.ok_or_else(|| "The Git checkout is missing.".into())
     }
 
@@ -195,9 +195,11 @@ pub fn create(
     if text(
         project,
         &["check-ref-format", "--branch", branch_name].map(OsStr::new),
-    )? != branch_name
+    )
+    .as_deref()
+        != Ok(branch_name)
     {
-        return Err("Enter a literal branch name.".into());
+        return Err("Git doesn’t allow this branch name. Leave out spaces, two dots in a row and signs such as ~ ^ : ? and *.".into());
     }
     let (base, start) = match base {
         Some(name) => {

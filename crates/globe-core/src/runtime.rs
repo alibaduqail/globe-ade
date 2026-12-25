@@ -38,6 +38,10 @@ const LINE_LIMIT: u64 = 16 * 1024 * 1024;
 #[cfg(feature = "test-support")]
 pub const PANIC: &str = "panic";
 
+/// Where Globe installs and signs in agents. An error that names it gets a button
+/// that goes there. The CLIs' own words name a command for a terminal.
+pub const ACCOUNTS: &str = "Settings → AI subscriptions";
+
 pub const CLAUDE_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 #[derive(Debug)]
@@ -256,7 +260,7 @@ async fn run(
                         .unwrap_or_else(|| "unexpectedly".into());
                     let _ = output.send(Update::Error(format!(
                     "{name} ended {reason}. Send your message again. If this keeps happening, \
-                     check your sign-in under Settings → AI subscriptions."
+                     check your sign-in under {ACCOUNTS}."
                 ))).await;
                 }
                 code

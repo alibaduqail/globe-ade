@@ -27,10 +27,10 @@ const DIFF: [&str; 5] = [
 ];
 
 /// What `git status` says about a checkout at one moment.
-struct Status {
+pub(super) struct Status {
     head: String,
-    branch: Option<String>,
-    files: Vec<Change>,
+    pub branch: Option<String>,
+    pub files: Vec<Change>,
 }
 
 impl Status {
@@ -46,7 +46,7 @@ impl Status {
 
 /// Looks at one path if there is one, because looking at all of a large
 /// repository takes several times longer.
-fn status(root: &Path, only: Option<&Path>) -> Result<Status, String> {
+pub(super) fn status(root: &Path, only: Option<&Path>) -> Result<Status, String> {
     let mut args = [
         "status",
         "--porcelain=v2",

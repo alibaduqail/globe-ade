@@ -12,6 +12,7 @@ use std::io::{self, BufRead, Read, Write};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::runtime::ACCOUNTS;
 use crate::session::{
     Ask, BlockContent, BlockId, BlockKind, Choice, Command, Decision, Event, Grant, Outcome,
     Question, RequestId, Retry, Session, SessionId, Task, TaskId, ToolCallId,
@@ -176,7 +177,7 @@ impl Decoder {
                 reason: match (error.as_str(), error_status) {
                     ("overloaded", _) => "Claude is overloaded.".to_owned(),
                     ("authentication_failed", _) => {
-                        format!("Claude did not accept your sign-in. Check it under {SIGN_IN}.")
+                        format!("Claude did not accept your sign-in. Check it under {ACCOUNTS}.")
                     }
                     (_, Some(status)) => format!("Claude had a problem (error {status})."),
                     (_, None) => "No connection to Claude.".to_owned(),
@@ -1143,10 +1144,6 @@ struct Origin {
     kind: String,
 }
 
-/// Where Globe signs in. The CLI's own words name a command that it only has
-/// in a terminal.
-const SIGN_IN: &str = "Settings → AI subscriptions";
-
 impl TurnResult {
     fn outcome(self) -> Outcome {
         match self.terminal_reason.as_deref() {
@@ -1161,7 +1158,7 @@ impl TurnResult {
     fn reasons(self) -> Vec<String> {
         if self.api_error.as_deref() == Some("no_credential") {
             return vec![format!(
-                "Claude Code is signed out. Sign in under {SIGN_IN}, then send your message again."
+                "Claude Code is signed out. Sign in under {ACCOUNTS}, then send your message again."
             )];
         }
         let mut reasons = self.errors.unwrap_or_default();
@@ -1169,7 +1166,7 @@ impl TurnResult {
             reasons.extend(self.result.filter(|text| !text.trim().is_empty()));
         }
         if self.api_error_type.as_deref() == Some("authentication_error") {
-            reasons.push(format!("Check your sign-in under {SIGN_IN}."));
+            reasons.push(format!("Check your sign-in under {ACCOUNTS}."));
         }
         reasons
     }

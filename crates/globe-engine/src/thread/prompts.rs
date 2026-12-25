@@ -6,7 +6,12 @@ use super::{
     submission::{Confirmed, Submission},
 };
 use crate::{accounts::Provider, history::Delivered, models::Catalog};
-use globe_core::{git::Checked, login_shell, runtime, session::Command};
+use globe_core::{
+    git::Checked,
+    login_shell,
+    runtime::{self, ACCOUNTS},
+    session::Command,
+};
 
 /// A prompt that needs a new agent waits for what the old one left running.
 pub(super) const LEFT_RUNNING: &str = "Something still runs in the background with the model, \
@@ -172,7 +177,7 @@ impl Thread {
 
     fn missing_provider(&mut self) -> Refusal {
         let error = format!(
-            "{} is missing. Open Settings → AI subscriptions to install it.",
+            "{} isn’t installed. You can set it up under {ACCOUNTS}.",
             self.choice().provider.name()
         );
         self.error = Some(error.clone());

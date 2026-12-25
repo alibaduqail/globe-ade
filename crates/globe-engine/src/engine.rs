@@ -376,6 +376,24 @@ impl Engine {
         }
     }
 
+    /// The title of another thread whose agent works in the project's own folder
+    /// now, where two of them write over each other's files.
+    pub fn also_working_in(&self, project: &Path, id: &str) -> Option<String> {
+        let space = space_id(project);
+        let slots: Vec<_> = lock(&self.0.lists)
+            .threads
+            .values()
+            .filter(|slot| slot.space == space && slot.id != id)
+            .cloned()
+            .collect();
+        slots.into_iter().find_map(|slot| {
+            self.handle(slot).read(|thread| {
+                let here = thread.at_work() && thread.record().worktree().is_none();
+                here.then(|| thread.record().heading().into_owned())
+            })
+        })
+    }
+
     pub fn thread(&self, id: &str) -> Option<ThreadHandle> {
         let slot = lock(&self.0.lists).threads.get(id).cloned()?;
         Some(self.handle(slot))

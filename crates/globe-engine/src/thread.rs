@@ -15,7 +15,7 @@ use crate::{
 use checkout::Purpose;
 use globe_core::{
     git::{Checked, Workspace, Worktree},
-    runtime::{Runtime, Settings, Update},
+    runtime::{ACCOUNTS, Runtime, Settings, Update},
     session::{BlockId, Command, Decision, Event, Grant, Outcome, Session, Status, TurnState},
 };
 use serde::{Deserialize, Serialize};
@@ -374,6 +374,15 @@ impl Thread {
 
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref().or(self.notice.as_deref())
+    }
+
+    /// Whether what went wrong is mended where agents are installed and signed in.
+    pub fn needs_accounts(&self) -> bool {
+        let names_it = |error: &str| error.contains(ACCOUNTS);
+        self.error().is_some_and(names_it)
+            || !self.busy()
+                && matches!(self.record.last_turn(), Some(TurnState::Finished(Outcome::Failed { errors }))
+                    if errors.iter().any(|error| names_it(error)))
     }
 
     /// The provider can no longer resume this thread's session, so only a

@@ -70,10 +70,15 @@ fn window_process() {
 }
 
 #[track_caller]
-fn until(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(20);
+fn until(what: &str, done: impl FnMut() -> bool) {
+    until_for(what, Duration::from_secs(20), done);
+}
+
+#[track_caller]
+fn until_for(what: &str, timeout: Duration, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
     while !done() {
-        assert!(Instant::now() < deadline, "no {what} after 20 s");
+        assert!(Instant::now() < deadline, "no {what} after {timeout:?}");
         thread::sleep(Duration::from_millis(5));
     }
 }
@@ -576,7 +581,9 @@ fn a_replaced_host_waits_for_no_answer_and_keeps_what_was_queued() {
 #[track_caller]
 fn told(feed: &async_channel::Receiver<Feed>, wanted: impl Fn(&Status) -> bool) -> Status {
     let mut found = None;
-    until("status of phone access", || {
+    // A slow Tailscale call can fail. Allow for the host's 30 s retry and
+    // the time spent in the original check and in publishing the listener.
+    until_for("status of phone access", Duration::from_secs(50), || {
         while let Ok(heard) = feed.try_recv() {
             if let Feed::Host(value) = heard {
                 let status: Status = serde_json::from_value(value).unwrap();

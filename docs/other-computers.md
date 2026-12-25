@@ -107,11 +107,14 @@ A space of another computer is a `Space` like the others, in the same list, the 
 - **Which computers.** Those of Globe Connect that are a computer or a server, except this one. They come and go with `Status::devices`. Without Globe Connect there is no far engine and no thread for one. Two with the same name become "Studio" and "Studio (2)".
 - **Where they are.** The spaces of this computer come first, then those of each other one. The list of spaces has a heading for each computer once there is more than one. The sidebar has the computer's name below that of the space, and the title of a chat says "paper-planes on Studio".
 - **Opening.** The window opens with the spaces of this computer and never waits. The others come in below and take neither the screen nor the keyboard. It never opens on a space of another computer by itself.
-- **A computer that can't be reached** keeps its spaces and what was read. One line above the composer and in the list says why, that Globe tries again, and has **Try again now**. A prompt stays in the composer.
+- **A computer that can't be reached** keeps its spaces and what was read. One line above the composer and in the list says why, that Globe tries again, and has **Try again now**. A prompt stays in the composer. Send and Stop are dim, and the marks of its threads neither move nor glow, because nobody here knows whether they are still so. Send still says why nothing goes out.
 - **A computer that was removed** goes at once. A thread with unsent text stays until that text is gone, so that it can be copied.
 - **What is remembered here.** `elsewhere` in `spaces.json` has the last thread and the groups of each space. A computer that is off loses none of it. Name, symbol and colors are those of the other computer, and are changed there.
 - **Quitting** counts only the agents of this computer. The others go on.
-- **What to show** comes from `ThreadHandle::allows`, asked while drawing. An action that the protocol learns later appears without a change here.
+- **What to show** comes from `ThreadHandle::allows` and `shows_changes`, asked while drawing. A computer that comes and goes has its chats drawn again, so the buttons are those of the Globe that answers now.
+- **Changes.** **Changes** in the title bar and **Review changes** in the command list open the same screen as for a thread here (`review.rs`), but only to read. It has the files, a diff, Back and Refresh, also while the agent works. A row can be chosen before the last answer is here, and only the answer to the last question counts. The screen says when the list or a diff was cut, when a file is binary, when a change or the thread is gone, and when the computer is busy, too old or out of reach. What was read stays. Once the computer is back, what is missing is asked for again. Characters that hide or turn text are written out, such as `\u{202e}`.
+- **A lost session** has **Start fresh** above the composer, as here. The computer says only that a session is lost, so nothing else about sessions is offered.
+- **A queue** has its buttons. After **Edit** the text comes when the computer has let go of the prompt. It lands below what is typed, and never answers an open request.
 
 The window has an `Engine` for this computer and one for each other. Code that needs "the engine" has to say which:
 

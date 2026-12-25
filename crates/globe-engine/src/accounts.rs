@@ -76,8 +76,9 @@ pub enum Account {
     /// The CLI is not in a trusted install location.
     Missing,
     SignedOut,
-    /// With a subscription.
-    SignedIn,
+    /// With a subscription, and its name if the CLI says one that this file knows.
+    /// Only the window shows the name, so it isn't sent anywhere.
+    SignedIn(#[serde(skip)] Option<&'static str>),
     /// Requests are billed to an API key, even if a subscription is also signed in.
     ApiKey,
     /// The CLI failed, timed out, or reported a sign-in this file does not know.
@@ -105,10 +106,7 @@ pub fn account(provider: Provider) -> Account {
     };
     match provider {
         Provider::Claude => claude_account(&said.stdout),
-        // Warnings can come before the line, and it comes on either stream.
-        Provider::Codex => codex_account(&String::from_utf8_lossy(
-            &[said.stdout, said.stderr].concat(),
-        )),
+        Provider::Codex => codex_account(&said.stderr, &said.stdout),
     }
 }
 
@@ -119,6 +117,7 @@ fn claude_account(said: &[u8]) -> Account {
         logged_in: bool,
         auth_method: Option<String>,
         api_key_source: Option<String>,
+        subscription_type: Option<String>,
     }
     let Ok(auth) = serde_json::from_slice::<Auth>(said) else {
         return Account::Unknown;
@@ -128,16 +127,25 @@ fn claude_account(said: &[u8]) -> Account {
     match auth.auth_method.as_deref() {
         _ if !auth.logged_in => Account::SignedOut,
         _ if key => Account::ApiKey,
-        Some("claude.ai") => Account::SignedIn,
+        Some("claude.ai") => Account::SignedIn(match auth.subscription_type.as_deref() {
+            Some("pro") => Some("Pro"),
+            Some("max") => Some("Max"),
+            Some("team") => Some("Team"),
+            Some("enterprise") => Some("Enterprise"),
+            _ => None,
+        }),
         Some("api_key" | "api_key_helper") => Account::ApiKey,
         _ => Account::Unknown,
     }
 }
 
-fn codex_account(said: &str) -> Account {
-    let mut lines = said.lines().map(str::trim);
+/// Codex names no subscription. Warnings and the status can use either stream.
+fn codex_account(stderr: &[u8], stdout: &[u8]) -> Account {
+    let stderr = String::from_utf8_lossy(stderr);
+    let stdout = String::from_utf8_lossy(stdout);
+    let mut lines = stderr.lines().chain(stdout.lines()).map(str::trim);
     let account = lines.find_map(|line| match line {
-        "Logged in using ChatGPT" => Some(Account::SignedIn),
+        "Logged in using ChatGPT" => Some(Account::SignedIn(None)),
         "Not logged in" => Some(Account::SignedOut),
         line if line.starts_with("API key configured")
             || line.starts_with("Logged in using an API key") =>
@@ -154,39 +162,100 @@ mod tests {
     use super::{Account, claude_account, codex_account};
 
     #[test]
-    fn a_cli_says_how_it_is_signed_in() {
+    fn claude_reports_a_subscription_only_for_a_claude_account() {
+        let signed_in = |plan: &str| {
+            let said = format!(
+                r#"{{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty",
+                    "email":"someone@example.com","subscriptionType":{plan}}}"#
+            );
+            claude_account(said.as_bytes())
+        };
+        for (said, name) in [
+            (r#""pro""#, Some("Pro")),
+            (r#""max""#, Some("Max")),
+            (r#""team""#, Some("Team")),
+            (r#""enterprise""#, Some("Enterprise")),
+            (r#""someone@example.com""#, None),
+            ("null", None),
+        ] {
+            assert_eq!(signed_in(said), Account::SignedIn(name), "{said}");
+        }
+
         for (said, account) in [
             (
                 r#"{"loggedIn":false,"authMethod":"none"}"#,
                 Account::SignedOut,
             ),
             (
-                r#"{"loggedIn":true,"authMethod":"claude.ai","apiKeySource":"none"}"#,
-                Account::SignedIn,
-            ),
-            (
-                r#"{"loggedIn":true,"authMethod":"claude.ai","apiKeySource":"ANTHROPIC_API_KEY"}"#,
+                r#"{"loggedIn":true,"authMethod":"api_key","apiKeySource":"ANTHROPIC_API_KEY"}"#,
                 Account::ApiKey,
             ),
             (
                 r#"{"loggedIn":true,"authMethod":"api_key"}"#,
                 Account::ApiKey,
             ),
-            (r#"{"loggedIn":true,"authMethod":"new"}"#, Account::Unknown),
+            (
+                r#"{"loggedIn":true,"authMethod":"claude.ai","apiKeySource":"/login managed key"}"#,
+                Account::ApiKey,
+            ),
+            (
+                r#"{"loggedIn":true,"authMethod":"claude.ai","apiKeySource":"none","subscriptionType":"max"}"#,
+                Account::SignedIn(Some("Max")),
+            ),
+            (
+                r#"{"loggedIn":true,"authMethod":"third_party"}"#,
+                Account::Unknown,
+            ),
+            (r#"{"loggedIn":true}"#, Account::Unknown),
+            (r#"{"authMethod":"claude.ai"}"#, Account::Unknown),
             ("error: unknown command 'auth'", Account::Unknown),
+            ("", Account::Unknown),
         ] {
             assert_eq!(claude_account(said.as_bytes()), account, "{said}");
         }
+    }
+
+    #[test]
+    fn the_host_socket_keeps_the_account_state_without_the_plan() {
+        let signed_in = r#""SignedIn""#;
+        assert_eq!(
+            serde_json::to_string(&Account::SignedIn(Some("Max"))).unwrap(),
+            signed_in
+        );
+        assert_eq!(
+            serde_json::from_str::<Account>(signed_in).unwrap(),
+            Account::SignedIn(None)
+        );
+    }
+
+    #[test]
+    fn codex_reports_a_sign_in_without_a_plan() {
         for (said, account) in [
-            ("WARNING: old\nLogged in using ChatGPT\n", Account::SignedIn),
-            ("Not logged in\n", Account::SignedOut),
+            ("Logged in using ChatGPT\n", Account::SignedIn(None)),
             (
-                "Logged in using an API key - sk-fake***0\n",
+                "WARNING: something else\nLogged in using ChatGPT\n",
+                Account::SignedIn(None),
+            ),
+            ("Not logged in\n", Account::SignedOut),
+            ("API key configured - sk-fake***00000\n", Account::ApiKey),
+            (
+                "Logged in using an API key - sk-fake***00000\n",
                 Account::ApiKey,
             ),
+            ("Logged in using access token\n", Account::Unknown),
+            ("Error checking login status: denied\n", Account::Unknown),
             ("", Account::Unknown),
         ] {
-            assert_eq!(codex_account(said), account, "{said}");
+            assert_eq!(
+                codex_account(said.as_bytes(), b"warning"),
+                account,
+                "{said}"
+            );
+            assert_eq!(
+                codex_account(b"warning", said.as_bytes()),
+                account,
+                "{said}"
+            );
         }
     }
 }

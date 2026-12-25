@@ -1,7 +1,7 @@
 //! What someone sees who skipped the welcome, or has no CLI yet.
 use super::{Shell, click};
 use crate::{
-    accounts::{Provider, Status},
+    accounts::{Account, Provider},
     shell::{Startup, welcome::Step},
     spaces::{Project, Settings},
     theme::Theme,
@@ -80,8 +80,8 @@ fn come_back(cx: &mut VisualTestContext) {
 /// Sets both rows, then returns what Globe looked at again on return.
 fn looked_at_on_return(
     shell: &Entity<Shell>,
-    claude: Status,
-    codex: Status,
+    claude: Account,
+    codex: Account,
     cx: &mut VisualTestContext,
 ) -> Vec<Provider> {
     let accounts = shell.read_with(cx, |shell, _| shell.subscriptions.clone());
@@ -96,8 +96,8 @@ fn looked_at_on_return(
 
 #[gpui::test]
 fn returning_to_globe_looks_again_for_what_was_missing_or_signed_out(cx: &mut TestAppContext) {
+    use Account::{Missing, SignedIn, SignedOut};
     use Provider::{Claude, Codex};
-    use Status::{Missing, SignedIn, SignedOut};
     let data = tempfile::tempdir().unwrap();
     let (shell, cx) = open(cx, data.path(), "Atlas");
     let in_ = SignedIn(None);
@@ -151,12 +151,12 @@ fn with_no_cli_the_accounts_page_says_to_install_one(cx: &mut TestAppContext) {
         });
         cx.run_until_parked();
     };
-    report(Status::Missing, Status::Missing, cx);
+    report(Account::Missing, Account::Missing, cx);
     assert!(cx.debug_bounds("needs-cli").is_some());
     // The answer stays on screen while Globe looks again.
     come_back(cx);
     assert!(cx.debug_bounds("needs-cli").is_some());
-    report(Status::SignedOut, Status::Missing, cx);
+    report(Account::SignedOut, Account::Missing, cx);
     assert!(cx.debug_bounds("needs-cli").is_none());
     assert!(cx.debug_bounds("sign-in-Claude Code").is_some());
 }

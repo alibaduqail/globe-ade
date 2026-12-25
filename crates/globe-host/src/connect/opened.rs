@@ -161,7 +161,11 @@ async fn pass(window: &Async<UnixStream>, far: &mut Sealed) {
         let text = far::read(window, THERE).await.ok()??;
         Some((text, window))
     }));
-    let write = async |text: String| far::write(window, &text).await;
+    let write = async |text: Option<String>| match text {
+        Some(text) => far::write(window, &text).await,
+        None => far::write_activity(window).await,
+    };
+    let mut reported = far.received();
     let mut writing = None;
     let mut next: Option<String> = None;
     let mut stuck = Timer::never();
@@ -187,10 +191,16 @@ async fn pass(window: &Async<UnixStream>, far: &mut Sealed) {
             match &mut writing {
                 None => match far.poll_text(cx) {
                     Poll::Ready(Ok(Some(text))) => {
-                        writing = Some(Box::pin(write(text)));
+                        reported = far.received();
+                        writing = Some(Box::pin(write(Some(text))));
                         moved = true;
                     }
                     Poll::Ready(_) => return Poll::Ready(()),
+                    Poll::Pending if reported != far.received() => {
+                        reported = far.received();
+                        writing = Some(Box::pin(write(None)));
+                        moved = true;
+                    }
                     Poll::Pending => {}
                 },
                 Some(work) => {
@@ -218,3 +228,54 @@ async fn pass(window: &Async<UnixStream>, far: &mut Sealed) {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod progress_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use futures_lite::AsyncReadExt;
+    use globe_connect::testing::{Kept, Streams, household, known};
+    use std::thread;
+
+    #[test]
+    fn a_window_hears_progress_before_a_full_text_arrives() {
+        let streams = Streams::default();
+        let here = Kept::new(known("computer"), household());
+        let there = Kept::new(known("server"), household());
+        let relay = Arc::new(streams.relay());
+        let opened = Opened::new(relay.clone(), here.members.clone());
+        let (window, host) = UnixStream::pair().unwrap();
+        let device = there.members.id().to_owned();
+        let carrying = thread::spawn(move || opened.carry(host, &device));
+        let window = Async::new(window).unwrap();
+        let first = async_io::block_on(async {
+            let stream = streams.opened.recv().await.unwrap();
+            let (mut computer, _) = globe_connect::accept(&relay, &there.members, &stream)
+                .await
+                .unwrap();
+            let sending = thread::spawn(move || {
+                async_io::block_on(computer.send("a".repeat(2 << 20))).unwrap();
+                computer
+            });
+            let mut header = [0; 4];
+            (&window).read_exact(&mut header).await.unwrap();
+            // Drain the text so that the sender can finish on either implementation.
+            let first = u32::from_be_bytes(header);
+            if first == u32::MAX {
+                assert_eq!(
+                    far::read(&window, far::BACK).await.unwrap().unwrap().len(),
+                    2 << 20
+                );
+            } else {
+                let mut text = vec![0; first as usize];
+                (&window).read_exact(&mut text).await.unwrap();
+            }
+            let _computer = sending.join().unwrap();
+            first
+        });
+        drop(window);
+        carrying.join().unwrap();
+        assert_eq!(first, u32::MAX);
+    }
+}

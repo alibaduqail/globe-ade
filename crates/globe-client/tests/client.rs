@@ -259,6 +259,18 @@ fn silence_ends_a_connection_and_a_quick_try_follows() {
 }
 
 #[test]
+fn sealed_pieces_keep_a_connection_alive_between_whole_messages() {
+    let mut tested = Tested::connected();
+    for _ in 0..3 {
+        tested.wait(Duration::from_secs(10));
+        assert_eq!(tested.reach, Reach::Connected);
+        tested.client.heard(tested.now);
+    }
+    tested.wait(SILENCE_LIMIT);
+    assert!(matches!(tested.reach, Reach::Waiting(_)));
+}
+
+#[test]
 fn a_computer_that_drops_every_connection_is_not_hammered() {
     let mut tested = Tested::connected();
     let start = tested.now;

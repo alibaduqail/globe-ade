@@ -19,6 +19,8 @@ export { TIMINGS, type Clock, type ConnectionState, type Refusal } from './link.
 
 export type SocketEvents = {
   message(data: unknown): void;
+  /** A sealed piece arrived before the full message was ready. */
+  activity?(): void;
   /** `refusal` says why there is no use in trying again. */
   close(refusal?: Refusal): void;
 };

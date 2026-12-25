@@ -806,6 +806,7 @@ fn nothing_waits_for_a_computer_that_never_answers() {
             globe_engine::engine::Carrier {
                 outgoing,
                 incoming: ours,
+                activity: None,
             }
         };
         let window = Window::open(here.path(), Auth::Channel, dial);

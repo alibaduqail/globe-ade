@@ -49,6 +49,8 @@ use uuid::Uuid;
 pub struct Carrier {
     pub outgoing: Sender<String>,
     pub incoming: Receiver<String>,
+    /// Signals from a sealed carrier that a piece arrived.
+    pub activity: Option<Receiver<()>>,
 }
 
 /// Another computer, for [`Engine::far`].
@@ -366,6 +368,7 @@ struct Driver {
 enum Event {
     Asked(Ask),
     Heard(String),
+    Activity,
     /// The connection is over.
     Over,
     Due,
@@ -397,7 +400,15 @@ async fn next(asked: &Receiver<Ask>, carrier: Option<&Carrier>, due: Option<Inst
             None => future::pending().await,
         }
     };
-    future::or(ask, future::or(due, heard)).await
+    let activity = async {
+        if let Some(activity) = carrier.and_then(|carrier| carrier.activity.as_ref())
+            && activity.recv().await.is_ok()
+        {
+            return Event::Activity;
+        }
+        future::pending().await
+    };
+    future::or(ask, future::or(activity, future::or(due, heard))).await
 }
 
 impl Driver {
@@ -430,6 +441,7 @@ impl Driver {
                 Event::Asked(Ask::End) => break,
                 Event::Asked(ask) => self.asked(ask),
                 Event::Heard(text) => self.client.received(now, &text),
+                Event::Activity => self.client.heard(now),
                 Event::Over => {
                     self.carrier = None;
                     self.client.closed(now);

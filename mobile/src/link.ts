@@ -38,7 +38,11 @@ export type LinkDeps = { clock: Clock; random(): number };
 
 export type LinkRules<Data> = {
   /** Opens one socket. A close with a refusal ends the retries. */
-  open(events: { message(data: Data): void; close(refusal?: Refusal): void }): { close(): void };
+  open(events: {
+    message(data: Data): void;
+    activity(): void;
+    close(refusal?: Refusal): void;
+  }): { close(): void };
   message(data: Data): void;
   /** Asks for a sign of life. `answered` is for when it came over this socket. */
   ping(answered: () => void): void;
@@ -131,6 +135,16 @@ export function createLink<Data>({ clock, random }: LinkDeps, rules: LinkRules<D
     try {
       const opened = rules.open({
         message: (data) => mine === generation && rules.message(data),
+        activity: () => {
+          if (mine !== generation) return;
+          if (probing) {
+            probing = false;
+            cancel('probe');
+            if (foreground) keepAlive();
+          } else {
+            heard();
+          }
+        },
         close(refusal) {
           if (mine !== generation) return;
           if (refusal) refuse(refusal);
@@ -208,6 +222,12 @@ export function createLink<Data>({ clock, random }: LinkDeps, rules: LinkRules<D
     });
   }
 
+  function heard() {
+    if (state.phase === 'connected' && foreground && !probing) {
+      after('silence', timings.silence, lose);
+    }
+  }
+
   return {
     state: () => state,
     /** Starts over, with whatever `open` leads to now. */
@@ -233,11 +253,7 @@ export function createLink<Data>({ clock, random }: LinkDeps, rules: LinkRules<D
       if (mine === generation && foreground) keepAlive();
     },
     /** Something arrived. */
-    heard() {
-      if (state.phase === 'connected' && foreground && !probing) {
-        after('silence', timings.silence, lose);
-      }
-    },
+    heard,
     setForeground(next: boolean) {
       if (next === foreground) return;
       foreground = next;

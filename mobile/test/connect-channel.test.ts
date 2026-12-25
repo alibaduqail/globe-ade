@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { createConnection, type SocketEvents } from '../src/connection.ts';
 import { decode, encode, join } from '../src/connect/bytes.ts';
 import { openChannel, type PipeEvents, type SignedList } from '../src/connect/channel.ts';
 import { checkList, mergeList, type Device, type Entry } from '../src/connect/list.ts';
@@ -21,7 +22,7 @@ import {
   type Member,
 } from './connect-fixtures.ts';
 import { PIECE, computerEnd } from './connect-responder.ts';
-import { settle } from './support.ts';
+import { HELLO, fakeClock, settle } from './support.ts';
 
 const fixture = (name: string) => JSON.parse(readFileSync(new URL(name, FOLDER), 'utf8'));
 const bytesOf = (text: string) => new Uint8Array(Buffer.from(text, 'base64url'));
@@ -33,7 +34,13 @@ function signed(entries: Entry[]): SignedList {
 }
 
 /** This phone's end, with the relay's side in the test's hands. */
-function opener(who: Member, copy: SignedList, to: Device, random = fixedRandom('opener')) {
+function opener(
+  who: Member,
+  copy: SignedList,
+  to: Device,
+  random = fixedRandom('opener'),
+  eventsToApp?: SocketEvents,
+) {
   let events!: PipeEvents;
   const self = {
     sent: [] as (string | Uint8Array)[],
@@ -68,8 +75,15 @@ function opener(who: Member, copy: SignedList, to: Device, random = fixedRandom(
       };
     },
     {
-      message: (text) => void self.texts.push(text as string),
-      close: (refusal) => void (self.ended = { refusal }),
+      ...eventsToApp,
+      message(text) {
+        self.texts.push(text as string);
+        eventsToApp?.message(text);
+      },
+      close(refusal) {
+        self.ended = { refusal };
+        eventsToApp?.close(refusal);
+      },
     },
   );
   return self;
@@ -172,9 +186,20 @@ test('every recorded message that is wrong ends the channel', async () => {
 });
 
 /** A phone and a computer with one list, and a relay that carries every message. */
-async function pair(options: { reports?: boolean; phoneList?: SignedList; who?: Member } = {}) {
+async function pair(options: {
+  reports?: boolean;
+  phoneList?: SignedList;
+  who?: Member;
+  events?: SocketEvents;
+} = {}) {
   const both = list().add(phone, phone).add(computer, phone).add(server, phone);
-  const end = opener(options.who ?? phone, options.phoneList ?? signed(both.entries), computer.device);
+  const end = opener(
+    options.who ?? phone,
+    options.phoneList ?? signed(both.entries),
+    computer.device,
+    undefined,
+    options.events,
+  );
   const heard: string[] = [];
   /** What the computer sent and the relay has not passed on. */
   const outbox: Uint8Array[] = [];
@@ -201,6 +226,45 @@ async function pair(options: { reports?: boolean; phoneList?: SignedList; who?: 
   await carry();
   return { end, other, heard, outbox, carry };
 }
+
+test('slow pieces keep Globe Connect alive before a complete message arrives', async () => {
+  const clock = fakeClock();
+  let events!: SocketEvents;
+  let id = 0;
+  const connection = createConnection(
+    { clock, random: () => 0, newId: () => String(++id), open: () => assert.fail('used Tailscale') },
+    {
+      state() {},
+      hello() {},
+      connected() {},
+      paired() {},
+      push() {},
+      invalid: () => assert.fail('invalid message'),
+    },
+  );
+  let socket!: Awaited<ReturnType<typeof pair>>['end']['socket'];
+  connection.connect({
+    channel(to) {
+      events = to;
+      return { send: (text) => socket.send(text), close: () => socket.close() };
+    },
+  });
+  const { end, other, outbox, carry } = await pair({ events });
+  socket = end.socket;
+  other.say(JSON.stringify(HELLO));
+  await carry();
+  assert.equal(connection.state().phase, 'connected');
+
+  other.say(JSON.stringify({ type: 'future_message', text: 'x'.repeat(PIECE * 2) }));
+  assert.equal(outbox.length, 3);
+  for (const bytes of outbox.splice(0)) {
+    clock.advance(8_000);
+    assert.equal(connection.state().phase, 'connected');
+    end.receive(bytes);
+  }
+  clock.advance(15_000);
+  assert.equal(connection.state().phase, 'waiting');
+});
 
 test('text of any length goes both ways', async () => {
   const { end, other, heard, carry } = await pair();

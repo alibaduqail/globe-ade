@@ -14,7 +14,7 @@ Each project has its own space with pinned chats, a default model and a map of h
 
 Get the latest version from the [releases page](https://github.com/alibaduqail/globe-ade/releases/latest). You can explore the file map without signing in to an agent.
 
-**Mac with Apple silicon**
+**Mac with Apple silicon, macOS 12 or newer**
 
 1. Download `globe-…-macos-arm64.zip`, open it, and move **Globe ADE** to your Applications folder.
 2. Open it. The app is not notarized by Apple, so macOS refuses the first time.
@@ -25,10 +25,12 @@ Get the latest version from the [releases page](https://github.com/alibaduqail/g
 The program needs glibc 2.39 or newer, as in Ubuntu 24.04 and Debian 13, and a Vulkan driver.
 
 ```sh
-sudo apt install sqlite3 libvulkan1 mesa-vulkan-drivers libwayland-client0 libxkbcommon0 libxkbcommon-x11-0 libfontconfig1 libfreetype6
-tar -xzf globe-*-linux-x86_64.tar.gz
-./globe-*-linux-x86_64/globe
+sudo apt install xz-utils sqlite3 libvulkan1 mesa-vulkan-drivers libwayland-client0 libxkbcommon0 libxkbcommon-x11-0 libfontconfig1 libfreetype6
+tar -xf globe-*-linux-x86_64.tar.xz
+./globe-*-linux-x86_64/install.sh
 ```
+
+Then open **Globe ADE** from your apps. The script copies the program to `~/.local/bin/globe-ade` and adds its launcher and icon, for your account only. To update, do the same with a newer archive. To try Globe without installing it, run `./globe-*-linux-x86_64/globe` in place of the last line.
 
 Linux shortcuts use Ctrl in place of Command; for example, Ctrl+N opens a new thread and Ctrl+, opens settings. Globe looks for Claude Code and Codex in `/usr/bin`, `/usr/local/bin`, and `~/.local/bin`.
 
@@ -50,6 +52,8 @@ cargo run --locked
 ```
 
 The first build can take five to ten minutes, because it optimizes the interface libraries. Later builds take seconds. To open your build from Finder, run `scripts/bundle.sh` in the same folder. It creates `target/release/Globe ADE.app`.
+
+The `target` folder grows with every build, to 50 GB after some weeks. Run `scripts/clean.sh` now and then. It keeps the libraries, so the next build stays short. [CONTRIBUTING.md](CONTRIBUTING.md) says how to send a change.
 
 </details>
 

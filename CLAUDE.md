@@ -37,7 +37,7 @@ Rules that follow:
 
 ## Why GPUI
 
-GPUI is the native Rust UI framework from Zed. An experiment on 2026-12-19 built the same shell in GPUI 0.3.0 and ran both under the same stream. It is on the local branch `experiment/gpui-shell`, under `experiments/gpui-shell/`.
+GPUI is the native Rust UI framework from Zed. An experiment on 2026-12-19 built the same shell in GPUI 0.3.0 and ran both under the same stream. It is on the branch `experiment/gpui-shell`, which exists only on the owner’s Mac, under `experiments/gpui-shell/`.
 
 - GPUI kept 60 displayed frames per second in every run, including 10,000 chunks per second into one unbroken paragraph on a busy machine.
 - Tauri kept 60 on a quiet machine and fell to between 30 and 52 while scrolling when the machine was busy.
@@ -46,7 +46,7 @@ GPUI is the native Rust UI framework from Zed. An experiment on 2026-12-19 built
 - GPUI is pre-1.0, so its API will change.
 - GPUI builds here without full Xcode, using the `runtime_shaders` and `font-kit` features of `gpui_platform`.
 
-A second experiment the same day measured what the text-heavy parts cost on GPUI. It is on the local branch `experiment/gpui-transcript`, under `experiments/gpui-transcript/`. It rendered one realistic agent reply: markdown, a 413-line Rust block, a 200-line diff, and coloured terminal output.
+A second experiment the same day measured what the text-heavy parts cost on GPUI. It is on the branch `experiment/gpui-transcript`, also only there, under `experiments/gpui-transcript/`. It rendered one realistic agent reply: markdown, a 413-line Rust block, a 200-line diff, and coloured terminal output.
 
 - `gpui-component` 1.0.0 (Apache-2.0, pins `gpui =0.3.0`) supplied markdown layout, syntax highlighting, drag selection across blocks, and a multi-line text input that handles input-method composition.
 - `gpui-rio` 0.1.0 (Apache-2.0) supplied a working terminal on a real PTY.
@@ -55,6 +55,8 @@ A second experiment the same day measured what the text-heavy parts cost on GPUI
 - Its estimate, a judgment and not a measurement: 2 to 4 more developer-weeks than a WebView for the transcript and composer, plus 1 to 3 weeks to harden the terminal.
 - Not tested: accessibility with VoiceOver, physical input-method typing, full-screen terminal programs, arbitrary markdown, several sessions at once.
 - Never copy code from Zed's own crates. They are GPL. GPUI itself is Apache-2.0.
+
+`experiments/scroll/index.html` is a page that tried out the scroll motion before it was built (D21 in SYSTEM_DESIGN.md).
 
 Tauri stays the fallback if GPUI's young libraries force a fork, or if accessibility cannot be met.
 
@@ -68,7 +70,8 @@ Run `. "$HOME/.cargo/env"` first in a fresh shell.
 - `scripts/perf.sh` prints the UI thread cost of startup, streaming, the waiting globe, saving, frames and the project graph. Compare two commits on the same machine, in alternating runs. `scripts/perf-launch.sh` times the real window.
 - `scripts/film.sh <out-dir> [ms,ms,…]` draws a scripted turn of a chat off screen and saves pictures of it, without opening a window.
 - `scripts/screenshot.sh "$PWD/.verify/globe/<name>.png"` saves a picture of the real window.
-- `scripts/package.sh` builds the archive that people download. To release, raise `version` in [Cargo.toml](Cargo.toml), add its section to [CHANGELOG.md](CHANGELOG.md), merge, then push a tag such as `v0.1.0`. The [release workflow](.github/workflows/release.yml) builds, starts and publishes the archives.
+- `scripts/package.sh` builds the archive that people download. To release, raise `version` in [Cargo.toml](Cargo.toml), add its section to [CHANGELOG.md](CHANGELOG.md), merge, start the [release workflow](.github/workflows/release.yml) by hand on `main` (`gh workflow run release.yml`), and push a tag such as `v0.1.0` once that run is green. The tag builds, starts and publishes the archives.
+- `scripts/clean.sh` frees most of the disk space of this checkout and keeps the built libraries. Each worktree has its own `target` folder, and Cargo removes nothing from it.
 - `scripts/open.sh` opens the app for the owner to try, and leaves it open. Use it whenever they ask to see the app.
 
 Use the `verify-globe` skill in `.claude/skills/` to prove any change a user can see.
@@ -96,7 +99,7 @@ The [CI workflow](.github/workflows/ci.yml) runs the tests below with `cargo tes
 | Write a shortcut once, as `secondary-`, for Command on macOS and Control on Linux. | [shortcuts.rs](crates/globe/src/shell/shortcuts.rs) binds them and reads their labels back. [Source rules](crates/globe-core/tests/source_rules.rs) reject `cmd-` and `⌘` elsewhere. A [shell test](crates/globe/src/shell/tests.rs) runs the app as Linux on any system. |
 | Write a fake CLI or Git hook in a test with `globe_testing::script`. | Linux can refuse to run a script that a test wrote itself, and macOS never does. The [helper](crates/globe-testing/src/lib.rs) makes the script read-only, so editing it in place fails everywhere. [Source rules](crates/globe-core/tests/source_rules.rs) reject making one executable by hand. |
 | Name the real value in a label. Never write "Default" or "space default". | [Source rules](crates/globe-core/tests/source_rules.rs) reject both. `models::name` gives the name of a model. |
-| Run `scripts/check.sh` before work is called done, and merge only when CI's `linux` check is green. | CI runs the same script, and GitHub refuses a merge into `main` without a green `linux`. macOS jobs can be cancelled when GitHub has no runner, so `linux` is the check to wait for. |
+| Run `scripts/check.sh` before work is called done, and merge only when CI's `linux` check is green. | CI runs the same script, and GitHub refuses a merge into `main` without a green `linux`, except from an administrator, which the owner is. macOS jobs can be cancelled when GitHub has no runner, so `linux` is the check to wait for. |
 | Keep unsafe Rust out of the workspace. | The workspace lint forbids `unsafe_code`. |
 | Keep experiments out of the app and GPUI out of `globe-core` and `globe-engine`. | Review imports and check `cargo tree --locked -p globe-core`. A [test](crates/globe-engine/tests/no_gpui.rs) reads the tree of `globe-engine`. |
 | Export from `globe-core` and `globe-engine` only what the app or the listener for the phone app calls. To add a parameter, change the function instead of adding a second one. | [callers.rs](crates/globe-core/tests/callers.rs) names each export that no crate uses outside tests. Helpers for tests go behind the `test-support` feature. |

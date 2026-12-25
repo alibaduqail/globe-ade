@@ -52,7 +52,7 @@ fn why_not(problem: Problem) -> &'static str {
             "One of your devices has a newer Globe. Update Globe on this computer, then sign in \
              again."
         }
-        _ => "Globe’s relay sent a device list that isn’t right. Sign in again.",
+        _ => "Globe Connect sent a device list that isn’t right. Sign in again.",
     }
 }
 
@@ -296,8 +296,8 @@ impl Worker {
         let kept = Members::join(&folder, arrival.keys, account, who, list)
             .map_err(|error| {
                 format!(
-                    "Globe couldn’t save this computer’s keys, so it didn’t join: {}. Remove it \
-                     on your other devices, then sign in again.",
+                    "Globe couldn’t save what this computer keeps for Globe Connect, so it didn’t join: \
+                     {}. Remove it on your other devices, then sign in again.",
                     error.kind()
                 )
             })

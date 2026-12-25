@@ -694,9 +694,12 @@ impl Render for GlobeConnect {
                  computer. A server can only be opened.",
             ))
             .child(self.state_view(cx))
-            .children(self.status.notice.as_deref().map(|notice| {
-                warning(text::plain(notice)).debug_selector(|| "connect-notice".into())
-            }))
+            .children(
+                self.status
+                    .notice
+                    .as_deref()
+                    .map(|notice| warning(notice).debug_selector(|| "connect-notice".into())),
+            )
             .children(self.requests_view(cx))
             .children(self.devices_view(cx))
             .children(self.account_view(cx))

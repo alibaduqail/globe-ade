@@ -23,8 +23,8 @@ use std::{
 const GOODBYE: Duration = Duration::from_secs(8);
 /// How often an entry is signed anew because another device was faster.
 const TRIES: u8 = 5;
-const BUSY: &str = "Globe’s relay can’t take this computer now. Globe goes on trying.";
-const JUNK: &str = "Globe’s relay sent something that isn’t right. Globe goes on trying.";
+const BUSY: &str = "Globe Connect can’t take this computer now. Globe goes on trying.";
+const JUNK: &str = "Globe Connect sent something that isn’t right. Globe goes on trying.";
 const NEWER: &str =
     "One of your devices has a newer Globe. Update Globe here, so that they can connect again.";
 const FORKED: &str = "Two different device lists were signed for your account, so no device can \
@@ -157,10 +157,7 @@ impl Worker {
             self.requests.clear();
             if !members.is_listed() {
                 self.forget();
-                self.notice = Some(
-                    "This computer was removed on another of your devices. Its keys are deleted."
-                        .into(),
-                );
+                self.notice = Some("This computer was removed on another of your devices.".into());
                 return Next::Rest;
             }
             let on = members.on();
@@ -404,7 +401,8 @@ impl Worker {
             }
             Said::Error { id: Some(id), code } => {
                 if line.deleting.take_if(|deleting| *deleting == id).is_some() {
-                    self.notice = Some("The relay didn’t delete the account. Try again.".into());
+                    self.notice =
+                        Some("Globe Connect didn’t delete the account. Try again.".into());
                 }
                 if let Some(sent) = line.sent.take_if(|sent| sent.id == id) {
                     self.not_added(line, sent, &code);
@@ -425,8 +423,8 @@ impl Worker {
         self.notice = Some(match sent.change {
             Change::Remove(id) => {
                 line.refused.insert(id);
-                "The device has no access to this computer, but the relay didn’t take the removal. \
-                 Globe tries again when it connects the next time."
+                "The device has no access to this computer, but Globe Connect didn’t take the \
+                 removal. Globe tries again when it connects the next time."
                     .into()
             }
             Change::Add(device) => {
@@ -470,8 +468,7 @@ impl Worker {
         self.state = State::SignedOut;
         if !told && self.notice.is_none() {
             self.notice = Some(
-                "This computer has left and its keys are deleted, but your other devices don’t \
-                 know it yet. Remove it on one of them."
+                "This computer has left, but your other devices don’t know it yet. Remove it on one of them."
                     .into(),
             );
         }

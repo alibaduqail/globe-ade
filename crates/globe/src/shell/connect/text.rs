@@ -5,27 +5,6 @@
 use globe_connect::list::Kind;
 use globe_host::connect::{Ask, Device, Fix, Request, State};
 
-/// Says what the host says in words for a person.
-pub(super) fn plain(text: &str) -> String {
-    const WORDS: &[(&str, &str)] = &[
-        (" and its keys are deleted", ""),
-        (" Its keys are deleted.", ""),
-        ("keys for Globe Connect", "keys"),
-        (
-            "this computer’s keys",
-            "what this computer keeps for Globe Connect",
-        ),
-        ("Globe’s relay", "Globe Connect"),
-        ("its relay", "Globe Connect"),
-        ("The relay", "Globe Connect"),
-        ("the relay", "Globe Connect"),
-    ];
-    let start = text.to_owned();
-    WORDS
-        .iter()
-        .fold(start, |text, (from, to)| text.replace(from, to))
-}
-
 /// Whether the browser may open this address to sign in. `page` is where the
 /// sign-in of this build is.
 pub(super) fn may_open(link: &str, page: Option<&str>) -> bool {
@@ -179,7 +158,7 @@ pub(super) fn standing(state: &State) -> Option<Standing> {
         ),
         State::Trouble { why, fix } => Standing {
             on: true,
-            text: plain(why),
+            text: why.clone(),
             warning: true,
             next: match fix {
                 Fix::Wait => Some(("Try now", Ask::Retry)),

@@ -354,11 +354,11 @@ struct Worker {
     report: Box<Report>,
 }
 
-const CANNOT_REACH: &str =
-    "Globe can’t reach its relay. Check this computer’s internet connection. Globe goes on trying.";
+const CANNOT_REACH: &str = "Globe can’t reach Globe Connect. Check this computer’s internet \
+     connection. Globe goes on trying.";
 const UNSAVED: &str = "Globe couldn’t save its devices on this computer. Until it can, a restart \
      undoes the last change: a device that you removed could connect again.";
-const NOT_CONNECTED: &str = "Globe isn’t connected to its relay now. Try again in a moment.";
+const NOT_CONNECTED: &str = "Globe isn’t connected to Globe Connect now. Try again in a moment.";
 
 impl Worker {
     /// What an earlier run kept.
@@ -375,8 +375,8 @@ impl Worker {
             }
             Err(error) => {
                 self.notice = Some(format!(
-                    "Globe couldn’t read this computer’s keys for Globe Connect. Sign in again. \
-                     ({})",
+                    "Globe couldn’t read what this computer keeps for Globe Connect. Sign in \
+                     again. ({})",
                     error.kind()
                 ));
             }
@@ -477,8 +477,8 @@ impl Worker {
         if let Some(joined) = joined {
             if joined.members.leave().is_err() {
                 self.notice = Some(
-                    "Globe couldn’t delete this computer’s keys. Remove this computer on one of \
-                     your other devices."
+                    "Globe couldn’t delete what this computer keeps for Globe Connect. Remove this \
+                     computer on one of your other devices."
                         .into(),
                 );
             }

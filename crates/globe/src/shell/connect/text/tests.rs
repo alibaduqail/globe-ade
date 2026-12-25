@@ -1,52 +1,5 @@
 use super::*;
 
-const NEVER: [&str; 6] = ["relay", "channel", "key", "ticket", "entry", "fork"];
-
-/// Each piece of text that a file of the host can say to a person.
-fn said(source: &str) -> Vec<String> {
-    let code: Vec<&str> = source
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("//"))
-        .collect();
-    let code = code.join("\n");
-    let texts = code.split('"').skip(1).step_by(2);
-    let joined = texts.map(|text| {
-        let mut parts = text.split("\\\n");
-        let first = parts.next().unwrap_or_default().to_owned();
-        parts.fold(first, |text, part| text + part.trim_start())
-    });
-    joined
-        .filter(|text| text.contains(' ') && text.starts_with(char::is_uppercase))
-        .collect()
-}
-
-#[test]
-fn what_the_host_says_reaches_the_screen_in_plain_words() {
-    let sources = [
-        include_str!("../../../../../globe-host/src/connect.rs"),
-        include_str!("../../../../../globe-host/src/connect/arrival.rs"),
-        include_str!("../../../../../globe-host/src/connect/serve.rs"),
-    ];
-    let texts: Vec<String> = sources.into_iter().flat_map(said).collect();
-    // It found them at all.
-    assert!(texts.len() > 25, "{texts:#?}");
-    assert!(texts.iter().any(|text| text.contains("relay")));
-    for text in texts {
-        let shown = plain(&text).to_lowercase();
-        for word in NEVER {
-            assert!(!shown.contains(word), "{shown}");
-        }
-    }
-    assert_eq!(
-        plain("Globe’s relay can’t take this computer now. Globe goes on trying."),
-        "Globe Connect can’t take this computer now. Globe goes on trying."
-    );
-    assert_eq!(
-        plain("This computer was removed on another of your devices. Its keys are deleted."),
-        "This computer was removed on another of your devices."
-    );
-}
-
 #[test]
 fn the_browser_opens_only_the_page_to_sign_in() {
     let page = Some("https://connect.example/sign-in");

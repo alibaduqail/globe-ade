@@ -110,7 +110,7 @@ fn scenes() -> Vec<(&'static str, Status)> {
         (
             "13-trouble-wait",
             trouble(
-                "Globe can’t reach its relay. Check this computer’s internet connection. Globe goes on trying.",
+                "Globe can’t reach Globe Connect. Check this computer’s internet connection. Globe goes on trying.",
                 Fix::Wait,
             ),
         ),

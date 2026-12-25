@@ -7,7 +7,7 @@ use crate::{
     models::{self, Catalog, Entry, Group, Model, State},
     motion::reduce_motion,
     press::{Fixed, Press},
-    ui::{ACCENT, ON_ACCENT, button},
+    ui::{self, ACCENT, ON_ACCENT, button},
 };
 use globe_core::runtime::ACCOUNTS;
 use gpui::{prelude::*, *};
@@ -30,7 +30,6 @@ const INSET: Pixels = px(6.);
 const CORNER: Pixels = px(16.);
 /// Space kept between the popover and the window's edge.
 const MARGIN: Pixels = px(8.);
-const MUTED: u32 = 0x928e9f;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Picked {
@@ -637,7 +636,7 @@ impl ModelPicker {
                 self.press(line.id(format!("typed {model:?}")), model, picker)
                     .debug_selector(move || format!("model-typed-{place}"))
                     .aria_label(label.clone())
-                    .when(on, |el| el.bg(rgba(0xffffff12)))
+                    .when(on, |el| el.bg(ui::HOVER))
                     .child(logo::mark(model.provider, px(16.)))
                     .child(div().min_w_0().truncate().child(label))
                     .into_any_element()
@@ -646,12 +645,12 @@ impl ModelPicker {
                 .items_end()
                 .pb(px(6.))
                 .text_size(px(12.))
-                .text_color(rgb(MUTED))
+                .text_color(ui::MUTED)
                 .child(name.clone())
                 .into_any_element(),
             Kind::Note(provider, text) => line
                 .debug_selector(|| "model-note".into())
-                .text_color(rgb(MUTED))
+                .text_color(ui::MUTED)
                 .children(provider.map(|provider| logo::mark(provider, px(16.))))
                 .map(|line| match text.split_once(" Open ") {
                     Some((what, _)) if text.contains(ACCOUNTS) => {
@@ -685,7 +684,7 @@ impl ModelPicker {
                         .left(px(9.))
                         .right(px(9.))
                         .h(px(1.))
-                        .bg(rgba(0xffffff14)),
+                        .bg(ui::BORDER),
                 )
             })
             .child(line)
@@ -732,7 +731,7 @@ impl ModelPicker {
                 .justify_center()
                 .rounded(px(7.))
                 .when(held(version) && !is_current, |el| {
-                    el.bg(rgba(0xffffff1f)).text_color(rgb(0xf0edf7))
+                    el.bg(ui::SELECTED).text_color(ui::STRONG)
                 })
                 .when(is_current, |el| {
                     el.bg(ACCENT)
@@ -752,7 +751,7 @@ impl ModelPicker {
                 &newest.model,
                 picker,
             )
-            .when(row_held, |el| el.bg(rgba(0xffffff0e)))
+            .when(row_held, |el| el.bg(ui::HOVER))
             .child(logo::mark(provider, px(16.)));
         if newest.number.is_none() {
             // The name is the only thing to mark, so it stands in for the version.
@@ -776,7 +775,7 @@ impl ModelPicker {
                 // Wide enough for a bold number, so choosing one does not push the others along.
                 .min_w(px(33.))
                 .text_size(px(12.5))
-                .text_color(rgb(if i == 0 { 0xdcd8e7 } else { MUTED }));
+                .text_color(if i == 0 { ui::TEXT } else { ui::MUTED });
             chip(self.press(el, &version.model, picker), version).children(version.number.clone())
         });
         line.child(
@@ -831,7 +830,7 @@ impl ModelPicker {
                             .debug_selector(|| "effort-none".into())
                             .text_center()
                             .text_size(px(12.5))
-                            .text_color(rgb(MUTED))
+                            .text_color(ui::MUTED)
                             .child(reason),
                     ),
                 );
@@ -922,7 +921,7 @@ impl ModelPicker {
                         .items_center()
                         .pl(px(15.))
                         .text_size(px(12.))
-                        .text_color(rgb(if self.on_effort { 0xdcd8e7 } else { MUTED }))
+                        .text_color(if self.on_effort { ui::TEXT } else { ui::MUTED })
                         .child("Effort"),
                 )
                 .child(slider),
@@ -1008,7 +1007,7 @@ impl Render for ModelPicker {
                                     .data(include_bytes!("../../../assets/search.svg"))
                                     .size(px(15.))
                                     .flex_shrink_0()
-                                    .text_color(rgb(MUTED)),
+                                    .text_color(ui::MUTED),
                             )
                             .child(
                                 div().flex_1().min_w_0().child(

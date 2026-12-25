@@ -2,7 +2,7 @@
 //! the active space's colour. The top of the fill breaks up into pixels.
 use crate::{
     models::{Catalog, Model},
-    ui::{ACCENT, ON_ACCENT},
+    ui::{self, ACCENT, ON_ACCENT},
 };
 use gpui::{prelude::*, *};
 use std::time::Duration;
@@ -152,8 +152,8 @@ pub(crate) fn track(gauge: &Gauge, fade: Option<Fade>) -> Div {
                     (true, true) => el.text_color(ON_ACCENT),
                     (true, false) => el.text_color(Rgba::from(ON_ACCENT).opacity(0.8)),
                     (false, _) => el
-                        .text_color(rgb(0xa9a5b5))
-                        .hover(|el| el.text_color(rgb(0xf0edf7))),
+                        .text_color(ui::MUTED)
+                        .hover(|el| el.text_color(ui::STRONG)),
                 })
                 .child(div().min_w_0().truncate().child(name(level)))
         });
@@ -197,11 +197,7 @@ pub(crate) fn track(gauge: &Gauge, fade: Option<Fade>) -> Div {
         }
         _ => filled(track, now).into_any_element(),
     };
-    div()
-        .relative()
-        .rounded(CORNER)
-        .bg(rgba(0xffffff0f))
-        .child(track)
+    div().relative().rounded(CORNER).bg(ui::HOVER).child(track)
 }
 
 #[cfg(test)]

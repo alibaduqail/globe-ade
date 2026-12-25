@@ -41,7 +41,7 @@ fn without_code(text: &str) -> String {
     // An indented line is code only where no paragraph is open.
     let mut open = false;
     for line in text.lines() {
-        let bare = line.trim_start_matches(|c| c == '>' || c == ' ' || c == '\t');
+        let bare = line.trim_start_matches(['>', ' ', '\t']);
         let mark = bare.chars().next().filter(|c| *c == '`' || *c == '~');
         let run = mark.map_or(0, |mark| bare.chars().take_while(|c| *c == mark).count());
         let rest = bare.get(run..).unwrap_or("");

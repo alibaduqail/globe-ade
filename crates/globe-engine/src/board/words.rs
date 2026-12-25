@@ -429,3 +429,86 @@ fn sub_role(id: TaskId, task: &Task, git: bool) -> Vec<String> {
     }
     lines
 }
+
+// Tools.
+
+pub(super) const NOT_FOR_MAIN: &str =
+    "Only a sub-agent reports a task. Use task_review to finish it, send it back or drop it.";
+pub(super) const NOT_FOR_SUB: &str = "Only the main agent can do that. Say what you need with board_post and mention @main, or call task_report with `blocked`.";
+pub(super) const NOTED: &str = "Noted in the project memory.";
+pub(super) const ASKED: &str = "The user is asked. The answer comes as your next prompt, so end your turn if nothing else is left to do.";
+pub(super) const REPORTED: &str = "Reported to the main agent. End your turn now.";
+
+pub(super) fn assigned(id: u64, name: &str) -> String {
+    format!(
+        "Task {id} is {name}'s. Globe starts it as soon as there is room, and prompts you when it is reported. Don't wait for it in this turn."
+    )
+}
+
+pub(super) fn left_unread(left: usize) -> Option<String> {
+    (left > 0).then(|| format!("{left} more unread. Call board_read again."))
+}
+
+pub(super) fn left_after(left: usize, last: u64) -> Option<String> {
+    (left > 0).then(|| format!("{left} more follow. Call board_read with `after`: {last}."))
+}
+
+pub(super) fn left_before(left: usize) -> Option<String> {
+    (left > 0).then(|| format!("{left} earlier ones. Call board_read with `after`: 0."))
+}
+
+pub(super) fn tool(name: &str) -> &'static str {
+    match name {
+        "board_read" => {
+            "Read the board. Without arguments: the open tasks, and what is new for you since you last read. With `task`: the last posts of that task. With `after` alone: #main-chat from that post on. At most 20 posts."
+        }
+        "board_post" => {
+            "Write on the board. The main agent writes in #main-chat, or in a task to prompt its sub-agent. A sub-agent writes in its own task, and mentions @main to prompt the main agent."
+        }
+        "task_assign" => {
+            "Give one task to a seat. Its agent starts in a new chat and knows only what you write here."
+        }
+        "task_review" => "Close a reported task, send it back with what is missing, or drop it.",
+        "ask_user" => {
+            "Ask the user to choose. It reaches their phone. The answer comes as your next prompt."
+        }
+        "task_report" => {
+            "Report your task: `ready` when it is finished, `blocked` when you can't go on. This prompts the main agent."
+        }
+        "remember" => {
+            "Add a short note to the project memory, which every new chat of this project gets. For lasting facts and wishes of the user, not for progress."
+        }
+        "memory_save" => {
+            "Replace the whole project memory, at most 16 KB. Use it to shorten or correct the memory. What you leave out is gone."
+        }
+        _ => "",
+    }
+}
+
+pub(super) fn field(tool: &str, name: &str) -> &'static str {
+    match (tool, name) {
+        ("board_post", "task") => {
+            "The number of the task to write in. Leave it out for #main-chat, or for your own task if you have one."
+        }
+        (_, "task") => "The number of the task.",
+        (_, "after") => "Only posts with a higher number than this.",
+        (_, "seat") => "The name of the seat.",
+        (_, "title") => "One line, at most 120 characters.",
+        ("task_assign", "text") => {
+            "The whole task: what to do, what to know, and the finish line. At most 16 KB."
+        }
+        ("task_review", "text") => "Why, or what is missing.",
+        ("task_report", "text") => {
+            "What you changed, how you checked it and what is unproven. Or what you need to go on."
+        }
+        ("memory_save", _) => "The whole new memory, in Markdown.",
+        (_, "text") => "What to say, in Markdown. At most 16 KB.",
+        (_, "verdict") => {
+            "`done` closes a ready task. `send_back` starts its agent again. `drop` gives it up."
+        }
+        (_, "options") => "2 to 4 answers of at most 40 characters each.",
+        (_, "state") => "`ready` or `blocked`.",
+        (_, "note") => "One fact or wish.",
+        _ => "",
+    }
+}

@@ -9,14 +9,17 @@
     clippy::indexing_slicing
 )]
 
+mod conductor;
 mod log;
 mod mention;
 mod state;
 #[cfg(test)]
 mod tests;
+mod tools;
 mod words;
 
 use crate::{models::Model, saved_file};
+pub use conductor::{Seen, Step};
 use globe_core::runtime::Permissions;
 use log::Log;
 use serde::{Deserialize, Serialize};
@@ -25,12 +28,13 @@ pub use state::{
 };
 use state::{Entry, TEXT, fits};
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     fs, io,
     io::Write,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
+pub use tools::{Who, tools};
 use uuid::Uuid;
 
 /// An agent that the user defined for a space.
@@ -90,6 +94,7 @@ impl Team {
 
 /// The board of one space. One host at a time may have it open.
 pub struct Board {
+    space: String,
     folder: PathBuf,
     log: Log,
     state: State,
@@ -99,6 +104,10 @@ pub struct Board {
     user: String,
     /// Without Git, all agents share the project's folder.
     git: bool,
+    /// The steps and alerts that this run of Globe handed out.
+    given: BTreeSet<u64>,
+    /// What the last run left open is dealt with.
+    recovered: bool,
 }
 
 impl Board {
@@ -118,6 +127,7 @@ impl Board {
         }
         state.last = read.last;
         Ok(Self {
+            space: space.into(),
             folder,
             log,
             state,
@@ -125,6 +135,8 @@ impl Board {
             team: Team::default(),
             user: String::new(),
             git: true,
+            given: BTreeSet::new(),
+            recovered: false,
         })
     }
 
@@ -177,6 +189,16 @@ impl Board {
         saved.map_err(|_| words::UNSAVED.to_owned())?;
         self.state.apply(&entry);
         Ok(entry.seq)
+    }
+
+    /// A post by an agent, marked if it mentions the user.
+    fn post(&self, task: Option<TaskId>, text: String) -> Fact {
+        let needs_user = mention::mentions(&text, &self.user);
+        Fact::Posted {
+            task,
+            text,
+            needs_user,
+        }
     }
 
     /// The project memory. The user can edit the file, so it is read each time.

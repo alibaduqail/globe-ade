@@ -603,10 +603,14 @@ impl State {
                     By::Task(id) => Agent::Task(id),
                     _ => Agent::Main,
                 };
+                // One that is in no turn still gets a prompt for what it read.
+                let turn = self.running.contains(&who);
                 let mut word = false;
                 if let Some(unread) = self.unread_mut(who) {
                     for entry in entries {
-                        word |= unread.remove(entry) == Some(true);
+                        if turn || unread.get(entry) == Some(&false) {
+                            word |= unread.remove(entry) == Some(true);
+                        }
                     }
                 }
                 // It learned in the middle of a turn what a prompt would have said.
@@ -650,9 +654,11 @@ impl State {
     /// The agent has new word for a task that waited for one.
     fn resume_task(&mut self, who: Agent) {
         if let Agent::Task(id) = who
-            && let Some(TaskState::Assigned | TaskState::Blocked) = self.state_of(id)
+            && let Some(task) = self.tasks.get_mut(&id)
+            && task.thread.is_some()
+            && matches!(task.state, TaskState::Assigned | TaskState::Blocked)
         {
-            self.set_state(id, TaskState::Working);
+            task.state = TaskState::Working;
         }
     }
 

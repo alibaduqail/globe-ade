@@ -14,7 +14,7 @@ use globe_core::{git::checkout_root, session};
 use globe_engine::{
     archive::Saving,
     board::{
-        Agent, Board, Brief, End, Fact, Refusal, Say, Seat, Seen, Step, TaskState, Team, Told,
+        Agent, Board, Brief, End, Fact, Refusal, Say, Seat, Seen, Step, TaskState, Team, Told, Who,
     },
     engine::{Accepted, Engine, Pending, Rejection, Settings, ThreadHandle},
     thread::{Action, Thread},
@@ -330,7 +330,6 @@ struct Look {
     busy: bool,
     error: Option<String>,
     asks: Option<RequestId>,
-    place: Option<(String, String)>,
 }
 
 impl Look {
@@ -352,15 +351,36 @@ impl Look {
             asks: thread
                 .request_id()
                 .filter(|_| thread.summary().needs_attention),
-            place: thread.branch_name().map(|branch| {
-                let folder = thread.working_directory();
-                (branch.to_owned(), folder.display().to_string())
-            }),
         }
     }
 }
 
+/// Notes where a task's agent works, once its worktree is there.
+fn place(board: &mut Board, who: Agent, thread: &ThreadHandle) -> Result<(), String> {
+    let Agent::Task(task) = who else {
+        return Ok(());
+    };
+    let known = board.state().tasks.get(&task);
+    if known.is_none_or(|known| known.place.is_some()) {
+        return Ok(());
+    }
+    let place = thread.read(|thread| {
+        let folder = thread.working_directory().display().to_string();
+        thread
+            .branch_name()
+            .map(|branch| (branch.to_owned(), folder))
+    });
+    place.map_or(Ok(()), |(branch, folder)| {
+        board.see(Seen::Placed {
+            task,
+            branch,
+            folder,
+        })
+    })
+}
+
 fn ended(turn: &session::Turn, how: &Outcome, error: Option<&str>) -> (End, String) {
+    let error = turn.reason.as_deref().or(error);
     let error = error.unwrap_or_default().to_owned();
     match how {
         Outcome::Completed => {
@@ -374,7 +394,7 @@ fn ended(turn: &session::Turn, how: &Outcome, error: Option<&str>) -> (End, Stri
         }
         Outcome::Failed { errors } if errors.is_empty() => (End::Failed, error),
         Outcome::Failed { errors } => (End::Failed, errors.join(" ")),
-        // The program ended by itself, and the thread says why.
+        // The program ended by itself, and the turn says why.
         Outcome::Abandoned if !error.is_empty() => (End::Failed, error),
         Outcome::Interrupted | Outcome::Abandoned => (End::Stopped, String::new()),
     }
@@ -552,6 +572,10 @@ impl Keeper {
         let thread = thread.ok_or(STRANGER)?;
         let mut open = self.open.values_mut();
         let open = open.find(|open| open.project == project).ok_or(STRANGER)?;
+        // Its report can come before the prompt it answers is noted as sent.
+        if let Who::Agent(who) = who {
+            place(&mut open.board, who, &thread)?;
+        }
         let answer = open.board.call(who, tool, arguments)?;
         if tool == "memory_save"
             && let Some(version) = open.board.brief().version()
@@ -909,6 +933,15 @@ impl Keeper {
                 false => Ok(()),
             };
         };
+        let (opened, failed) = handle.read(|t| (t.record().opened(), t.error().is_some()));
+        if !opened && !failed {
+            // No agent runs there. Only a prompt that went out just before a
+            // restart can have an end that the board wasn't told.
+            if running(open) {
+                drop(handle.opened());
+            }
+            return Ok(());
+        }
         let known = open.followed.get(&who).filter(|f| f.thread == thread);
         if known.is_none() {
             // Turns that ended before this host, or before the board, are over.
@@ -931,17 +964,7 @@ impl Keeper {
             return Ok(());
         };
         let look = handle.read(|t| Look::at(t, followed.ended));
-        if let Agent::Task(task) = who
-            && let Some((branch, folder)) = look.place
-            && let Some(known) = open.board.state().tasks.get(&task)
-            && known.place.is_none()
-        {
-            open.board.see(Seen::Placed {
-                task,
-                branch,
-                folder,
-            })?;
-        }
+        place(&mut open.board, who, &handle)?;
         for (by_user, ended) in look.turns {
             let at = followed.ended;
             if followed.began <= at {

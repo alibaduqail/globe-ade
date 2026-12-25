@@ -3,10 +3,10 @@ use super::{
     Target,
     command::{bounded, text},
     validate,
-    worktree::head,
 };
+use crate::login_shell;
 use serde_json::Value;
-use std::{env, ffi::OsStr, path::PathBuf, process::Command, time::Duration};
+use std::{ffi::OsStr, path::PathBuf, process::Command, time::Duration};
 
 #[cfg(test)]
 mod tests;
@@ -94,7 +94,7 @@ fn repository(url: &str) -> Result<String, String> {
 }
 
 fn local(target: &Target) -> Result<Snapshot, String> {
-    validate(target)?;
+    let place = validate(target)?;
     let url = text(
         &target.root,
         &["remote", "get-url", "--all", "origin"].map(OsStr::new),
@@ -102,8 +102,8 @@ fn local(target: &Target) -> Result<Snapshot, String> {
     .map_err(|_| ORIGIN)?;
     Ok(Snapshot {
         repo: repository(&url)?,
-        head: head(&target.root)?,
-        branch: target.tree.branch.clone(),
+        head: place.head()?,
+        branch: place.on_branch()?.to_owned(),
         pr: None,
     })
 }
@@ -141,13 +141,8 @@ struct Gh(PathBuf);
 
 impl Gh {
     fn find() -> Result<Self, String> {
-        let path = env::var_os("PATH").unwrap_or_default();
-        ["/opt/homebrew/bin", "/usr/local/bin"]
-            .into_iter()
-            .map(PathBuf::from)
-            .chain(env::split_paths(&path).filter(|p| p.is_absolute()))
-            .map(|dir| dir.join("gh"))
-            .find(|p| p.is_file())
+        login_shell::wait();
+        login_shell::find("gh")
             .map(Self)
             .ok_or_else(|| "Install the GitHub CLI (gh) and run gh auth login.".into())
     }
@@ -156,6 +151,7 @@ impl Gh {
         let mut cmd = Command::new(&self.0);
         cmd.current_dir("/")
             .env("PWD", "/")
+            .env("PATH", login_shell::agent_path())
             .env("GH_PROMPT_DISABLED", "1")
             .env("GH_NO_UPDATE_NOTIFIER", "1")
             .env_remove("GH_REPO")

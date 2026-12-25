@@ -1,4 +1,4 @@
-use super::{Chat, Record, Worker, click, open, wait};
+use super::{Chat, Record, Worker, begun, click, open, wait};
 use crate::{
     accounts::Provider,
     chat::Changed,
@@ -94,7 +94,7 @@ fn one_button_sends_stops_or_queues(cx: &mut TestAppContext) {
     w.simulate_input("first");
     let place = w.debug_bounds("send").unwrap();
     click(w, "send");
-    wait(&chat, w, |c| c.thread.can_queue() || !c.thread.busy());
+    wait(&chat, w, begun);
     assert_eq!(buttons(w), [false, true, false]);
     assert_eq!(w.debug_bounds("stop").unwrap(), place);
     w.simulate_input("second");
@@ -114,7 +114,7 @@ fn one_button_sends_stops_or_queues(cx: &mut TestAppContext) {
     chat.update(w, |c, _| c.shutdown());
 }
 
-fn program(dir: &Path) -> std::path::PathBuf {
+pub(super) fn program(dir: &Path) -> std::path::PathBuf {
     let path = dir.join("replay");
     let mut script = String::from(
         "#!/bin/sh\nset -eu\nwhile IFS= read -r line; do\nprintf '%s\\n' \"$line\" >> prompts\nwhile ! test -f release; do sleep 0.02; done\n",
@@ -144,7 +144,7 @@ fn queued_turns_wait_for_success_and_keep_the_new_draft(cx: &mut TestAppContext)
         chat.update(w, |c, _| c.thread.use_program(program(tmp.path())));
         w.simulate_input("first");
         click(w, "send");
-        wait(&chat, w, |c| c.thread.can_queue() || !c.thread.busy());
+        wait(&chat, w, begun);
         w.simulate_input("second");
         click(w, "queue");
         assert!(w.debug_bounds("queue-bar").is_some());
@@ -165,10 +165,10 @@ fn queued_turns_wait_for_success_and_keep_the_new_draft(cx: &mut TestAppContext)
         });
         if pause {
             assert_eq!(lines.lines().count(), 1);
-            click(w, "queue-edit");
-            chat.read_with(w, |c, cx| {
-                assert!(c.draft_field().unwrap().read(cx).value().contains("second"))
-            });
+            send_queued_as_selected_now(w);
+            wait(&chat, w, |c| !c.thread.busy());
+            let lines = fs::read_to_string(tmp.path().join("prompts")).unwrap();
+            assert!(lines.lines().nth(1).unwrap().contains("second"));
         } else {
             assert_eq!(lines.lines().count(), 3);
             assert!(lines.lines().nth(1).unwrap().contains("second"));
@@ -194,7 +194,7 @@ fn failed_turn_leaves_followup_for_review(cx: &mut TestAppContext) {
     chat.update(w, |c, _| c.thread.use_program(script));
     w.simulate_input("first");
     click(w, "send");
-    wait(&chat, w, |c| c.thread.can_queue() || !c.thread.busy());
+    wait(&chat, w, begun);
     w.simulate_input("follow-up");
     click(w, "queue");
     fs::write(tmp.path().join("release"), "").unwrap();
@@ -207,7 +207,7 @@ fn failed_turn_leaves_followup_for_review(cx: &mut TestAppContext) {
             .count(),
         1
     );
-    click(w, "queue-remove");
+    click(w, "queue-remove-0");
     assert!(w.debug_bounds("queue-bar").is_none());
 }
 
@@ -233,7 +233,7 @@ fn check_submission(cx: &mut TestAppContext, queued: bool) {
     chat.update(w, |c, _| c.thread.use_program(program(tmp.path())));
     w.simulate_input("first");
     click(w, "send");
-    wait(&chat, w, |c| c.thread.can_queue() || !c.thread.busy());
+    wait(&chat, w, begun);
     let cwd = chat.read_with(w, |c, _| c.working_directory());
     if !queued {
         fs::write(cwd.join("release"), "").unwrap();
@@ -272,14 +272,16 @@ fn check_submission(cx: &mut TestAppContext, queued: bool) {
     drop(change);
     let prompts = || fs::read_to_string(cwd.join("prompts")).unwrap();
     assert_eq!(prompts().lines().count(), 1);
-    if queued {
-        click(w, "queue-edit");
-    }
     chat.read_with(w, |c, cx| {
         assert_eq!(c.model(cx).id.as_deref(), Some("opus"));
-        assert_eq!(c.draft_value(cx).trim(), "private follow-up");
+        let back = if queued { "" } else { "private follow-up" };
+        assert_eq!(c.draft_value(cx).as_ref(), back);
     });
-    click(w, "send");
+    if queued {
+        send_queued_as_selected_now(w);
+    } else {
+        click(w, "send");
+    }
     wait(&chat, w, |c| !c.thread.busy());
     assert_eq!(prompts().lines().count(), 2);
     assert!(
@@ -292,6 +294,14 @@ fn check_submission(cx: &mut TestAppContext, queued: bool) {
     chat.update(w, |c, _| c.shutdown());
 }
 
+/// A queued message waits when the selection moved on. Saving it again takes the new one.
+fn send_queued_as_selected_now(w: &mut VisualTestContext) {
+    assert!(w.debug_bounds("queue-resume").is_none());
+    click(w, "queue-edit-0");
+    w.simulate_keystrokes("enter");
+    click(w, "queue-resume");
+}
+
 fn queue_behind_a_running_turn<'a>(
     cx: &'a mut TestAppContext,
     temp: &Path,
@@ -302,7 +312,7 @@ fn queue_behind_a_running_turn<'a>(
     chat.update(w, |c, _| c.thread.use_program(program(temp)));
     w.simulate_input("first");
     click(w, "send");
-    wait(&chat, w, |c| c.thread.can_queue() || !c.thread.busy());
+    wait(&chat, w, begun);
     w.simulate_input("deploy once");
     click(w, "queue");
     (chat, w)
@@ -582,7 +592,7 @@ fn a_level_reported_late_does_not_hold_back_a_queued_prompt(cx: &mut TestAppCont
     chat.update(w, |c, _| c.thread.use_program(program(tmp.path())));
     w.simulate_input("first");
     click(w, "send");
-    wait(&chat, w, |c| c.thread.can_queue() || !c.thread.busy());
+    wait(&chat, w, begun);
     w.simulate_input("second");
     click(w, "queue");
     set(w, Some("high"));
@@ -664,60 +674,140 @@ fn permissions(chat: &Entity<Chat>, w: &VisualTestContext) -> Permissions {
     chat.read_with(w, |c, _| c.thread.record().permissions)
 }
 
+/// The mode each launch of [`recorded_program`] was given, and whether it resumed.
+fn launches(dir: &Path) -> Vec<(String, bool)> {
+    let args = fs::read_to_string(dir.join("args")).unwrap();
+    let mut launches: Vec<(String, bool)> = Vec::new();
+    let mut words = args.lines();
+    while let Some(word) = words.next() {
+        match word {
+            "--permission-mode" => launches.push((words.next().unwrap().into(), false)),
+            "--resume" => launches.last_mut().unwrap().1 = true,
+            _ => {}
+        }
+    }
+    launches
+}
+
+fn choose(w: &mut VisualTestContext, row: &'static str) {
+    click(w, "choose-permissions");
+    click(w, row);
+    w.run_until_parked();
+    // Asked once in each thread.
+    if w.debug_bounds("bypass-yes").is_some() {
+        click(w, "bypass-yes");
+    }
+    assert!(w.debug_bounds("permissions-menu").is_none());
+}
+
+fn send(chat: &Entity<Chat>, w: &mut VisualTestContext, text: &str) {
+    w.simulate_input(text);
+    click(w, "send");
+    wait(chat, w, |c| !c.thread.busy());
+}
+
 #[gpui::test]
-fn a_thread_keeps_the_permissions_its_first_prompt_was_sent_with(cx: &mut TestAppContext) {
+fn a_thread_can_change_its_permissions_after_the_first_prompt(cx: &mut TestAppContext) {
     cx.update(crate::initialize);
     cx.executor().allow_parking();
-    for (row, chosen, mode) in [
-        (None, Permissions::Manual, "manual"),
-        (Some("permissions-auto"), Permissions::Auto, "auto"),
-        (
-            Some("permissions-bypass"),
-            Permissions::Bypass,
-            "bypassPermissions",
-        ),
-    ] {
-        let tmp = tempfile::tempdir().unwrap();
-        let storage = tmp.path().join("support");
-        let mut worker = Worker::start(storage.clone());
-        let (chat, w) = open(cx, Record::new(tmp.path().into()), &worker);
-        fs::write(tmp.path().join("release"), "").unwrap();
-        chat.update(w, |c, _| c.thread.use_program(recorded_program(tmp.path())));
-        w.simulate_input("go");
-        if let Some(row) = row {
-            click(w, "choose-permissions");
-            click(w, row);
-            assert!(w.debug_bounds("permissions-menu").is_none());
-        }
-        assert_eq!(permissions(&chat, w), chosen);
-        // The menu gives the keyboard back to the draft, which it left alone.
-        w.simulate_input(" on");
-        chat.read_with(w, |c, cx| assert_eq!(c.draft_value(cx).as_ref(), "go on"));
-        click(w, "send");
-        wait(&chat, w, |c| !c.thread.busy());
-        assert!(w.debug_bounds("choose-permissions").is_none());
-        chat.update(w, |c, _| c.shutdown());
-        worker.finish();
+    let tmp = tempfile::tempdir().unwrap();
+    let storage = tmp.path().join("support");
+    let mut worker = Worker::start(storage.clone());
+    let (chat, w) = open(cx, Record::new(tmp.path().into()), &worker);
+    fs::write(tmp.path().join("release"), "").unwrap();
+    chat.update(w, |c, _| c.thread.use_program(recorded_program(tmp.path())));
+    send(&chat, w, "one");
 
-        // Reopening the thread starts a new process with the same permissions.
-        let worker = Worker::start(storage.clone());
-        let saved = History::new(storage).load(tmp.path()).unwrap().remove(0);
-        let (chat, w) = open(cx, saved, &worker);
-        assert!(w.debug_bounds("choose-permissions").is_none());
-        chat.update(w, |c, _| c.thread.use_program(tmp.path().join("replay")));
-        w.simulate_input("again");
-        click(w, "send");
-        wait(&chat, w, |c| !c.thread.busy());
-        let args = fs::read_to_string(tmp.path().join("args")).unwrap();
-        let args: Vec<_> = args.lines().collect();
-        let modes: Vec<_> = args
-            .windows(2)
-            .filter(|pair| pair[0] == "--permission-mode")
-            .map(|pair| pair[1])
-            .collect();
-        assert_eq!(modes, [mode, mode]);
-        chat.update(w, |c, _| c.shutdown());
-    }
+    // The button stays, and the idle agent doesn't outlive the mode it started with.
+    w.simulate_input("two");
+    choose(w, "permissions-auto");
+    assert_eq!(permissions(&chat, w), Permissions::Auto);
+    // The menu gives the keyboard back to the draft, which it left alone.
+    w.simulate_input("!");
+    chat.read_with(w, |c, cx| {
+        assert!(c.thread.agent().is_none());
+        assert_eq!(c.draft_value(cx).as_ref(), "two!");
+    });
+    send(&chat, w, "");
+    choose(w, "permissions-bypass");
+    send(&chat, w, "three");
+    chat.update(w, |c, _| c.shutdown());
+    worker.finish();
+
+    // Reopening keeps the last choice.
+    let worker = Worker::start(storage.clone());
+    let saved = History::new(storage).load(tmp.path()).unwrap().remove(0);
+    let (chat, w) = open(cx, saved, &worker);
+    assert!(w.debug_bounds("choose-permissions").is_some());
+    assert_eq!(permissions(&chat, w), Permissions::Bypass);
+    chat.update(w, |c, _| c.thread.use_program(tmp.path().join("replay")));
+    send(&chat, w, "four");
+    choose(w, "permissions-manual");
+    send(&chat, w, "five");
+
+    let expected = [
+        ("manual", false),
+        ("auto", true),
+        ("bypassPermissions", true),
+        ("bypassPermissions", true),
+        ("manual", true),
+    ];
+    assert_eq!(
+        launches(tmp.path()),
+        expected.map(|(m, r)| (m.to_owned(), r))
+    );
+    chat.update(w, |c, _| c.shutdown());
+}
+
+#[gpui::test]
+fn a_new_mode_leaves_the_running_reply_alone_and_pauses_the_queue(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let tmp = tempfile::tempdir().unwrap();
+    let worker = Worker::start(tmp.path().join("support"));
+    let (chat, w) = open(cx, Record::new(tmp.path().into()), &worker);
+    chat.update(w, |c, _| c.thread.use_program(recorded_program(tmp.path())));
+    choose(w, "permissions-bypass");
+    w.simulate_input("first");
+    click(w, "send");
+    wait(&chat, w, begun);
+    w.simulate_input("second");
+    click(w, "queue");
+    assert!(w.debug_bounds("permissions-next").is_none());
+
+    choose(w, "permissions-manual");
+    assert_eq!(permissions(&chat, w), Permissions::Manual);
+    // The reply goes on under Bypass, and the button says the new mode comes next.
+    assert!(w.debug_bounds("permissions-next").is_some());
+    chat.read_with(w, |c, _| {
+        assert!(c.thread.busy() && c.thread.agent().is_some());
+        assert!(c.thread.queue().paused());
+    });
+    // A narrow pane still says so.
+    w.simulate_resize(size(px(330.), px(484.)));
+    w.run_until_parked();
+    assert!(w.debug_bounds("permissions-label").is_none());
+    assert!(w.debug_bounds("permissions-next").is_some());
+    w.simulate_resize(size(px(740.), px(520.)));
+
+    fs::write(tmp.path().join("release"), "").unwrap();
+    wait(&chat, w, |c| !c.thread.busy());
+    assert!(w.debug_bounds("permissions-next").is_none());
+    // The queued prompt was written for Bypass, so it waits.
+    let prompts = fs::read_to_string(tmp.path().join("prompts")).unwrap();
+    assert_eq!(prompts.lines().count(), 1);
+    assert!(w.debug_bounds("queue-bar").is_some());
+    assert!(w.debug_bounds("queue-resume").is_none());
+    chat.read_with(w, |c, _| assert!(c.thread.agent().is_none()));
+
+    send_queued_as_selected_now(w);
+    wait(&chat, w, |c| !c.thread.busy());
+    let expected = [("bypassPermissions", false), ("manual", true)];
+    assert_eq!(
+        launches(tmp.path()),
+        expected.map(|(m, r)| (m.to_owned(), r))
+    );
+    chat.update(w, |c, _| c.shutdown());
 }
 
 #[gpui::test]
@@ -740,8 +830,7 @@ fn codex_receives_the_permissions_of_the_thread(cx: &mut TestAppContext) {
         .replace("on-request", "never");
     globe_testing::script(&program, &script);
     chat.update(w, |c, _| c.thread.use_program(program));
-    click(w, "choose-permissions");
-    click(w, "permissions-bypass");
+    choose(w, "permissions-bypass");
     w.simulate_input("go");
     click(w, "send");
     wait(&chat, w, |c| !c.thread.busy());
@@ -811,6 +900,60 @@ fn the_permissions_menu_closes_without_a_choice_and_works_from_the_keyboard(
 }
 
 #[gpui::test]
+fn bypass_asks_once_in_each_thread_before_it_turns_on(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let tmp = tempfile::tempdir().unwrap();
+    let worker = Worker::start(tmp.path().join("support"));
+    let (chat, w) = open(cx, Record::new(tmp.path().into()), &worker);
+    let marked = |w: &mut VisualTestContext| chat.read_with(w, |c, _| c.summary().bypass);
+
+    // Neither closing the question nor its first answer turns it on.
+    for no in ["escape", "enter", "down down enter"] {
+        click(w, "choose-permissions");
+        click(w, "permissions-bypass");
+        w.run_until_parked();
+        assert!(w.debug_bounds("bypass-warning").is_some());
+        assert_eq!(permissions(&chat, w), Permissions::Manual);
+        w.simulate_keystrokes(no);
+        w.run_until_parked();
+        // Enter alone answers nothing.
+        w.simulate_keystrokes("escape");
+        assert!(w.debug_bounds("permissions-menu").is_none(), "{no}");
+        assert_eq!(permissions(&chat, w), Permissions::Manual, "{no}");
+    }
+    // The second click of a double click lands on nothing that says yes.
+    click(w, "choose-permissions");
+    let row = w.debug_bounds("permissions-bypass").unwrap().center();
+    w.simulate_click(row, Modifiers::default());
+    w.run_until_parked();
+    w.simulate_click(row, Modifiers::default());
+    w.run_until_parked();
+    assert_eq!(permissions(&chat, w), Permissions::Manual);
+    w.simulate_keystrokes("escape");
+    assert!(!marked(w));
+
+    click(w, "choose-permissions");
+    w.simulate_keystrokes("down down down enter");
+    w.run_until_parked();
+    w.simulate_keystrokes("down enter");
+    w.run_until_parked();
+    assert_eq!(permissions(&chat, w), Permissions::Bypass);
+    assert!(marked(w));
+    // The keyboard is back in the draft, and the same thread doesn't ask again.
+    w.simulate_input("typed");
+    assert_eq!(
+        chat.read_with(w, |c, cx| c.draft_value(cx).to_string()),
+        "typed"
+    );
+    choose(w, "permissions-manual");
+    click(w, "choose-permissions");
+    click(w, "permissions-bypass");
+    w.run_until_parked();
+    assert_eq!(permissions(&chat, w), Permissions::Bypass);
+}
+
+#[gpui::test]
 fn permissions_that_change_during_the_worktree_check_hold_the_prompt_back(cx: &mut TestAppContext) {
     cx.update(crate::initialize);
     cx.executor().allow_parking();
@@ -843,8 +986,11 @@ fn permissions_that_change_during_the_worktree_check_hold_the_prompt_back(cx: &m
 }
 
 #[gpui::test]
-fn a_thread_that_already_has_messages_never_offers_permissions(cx: &mut TestAppContext) {
+fn a_thread_with_messages_starts_on_manual_and_an_archived_one_has_no_button(
+    cx: &mut TestAppContext,
+) {
     cx.update(crate::initialize);
+    cx.executor().allow_parking();
     let tmp = tempfile::tempdir().unwrap();
     let worker = Worker::start(tmp.path().join("support"));
     let mut record = Record::new(tmp.path().into());
@@ -863,6 +1009,8 @@ fn a_thread_that_already_has_messages_never_offers_permissions(cx: &mut TestAppC
     let record: Record = serde_json::from_value(saved).unwrap();
     let (chat, w) = open(cx, record, &worker);
     assert_eq!(permissions(&chat, w), Permissions::Manual);
-    assert!(w.debug_bounds("choose-model").is_some());
+    assert!(w.debug_bounds("choose-permissions").is_some());
+    w.update(|window, cx| chat.update(cx, |c, cx| c.toggle_archive(window, cx)));
+    w.run_until_parked();
     assert!(w.debug_bounds("choose-permissions").is_none());
 }

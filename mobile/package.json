@@ -2,6 +2,7 @@
   "name": "globe-mobile",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "main": "index.ts",
   "packageManager": "pnpm@11.20.0",
@@ -15,6 +16,8 @@
     "check": "pnpm typecheck && pnpm test"
   },
   "dependencies": {
+    "@expo/vector-icons": "^15.1.1",
+    "@react-navigation/bottom-tabs": "^7.24.0",
     "@react-navigation/elements": "^2.9.49",
     "@react-navigation/native": "^7.5.5",
     "@react-navigation/native-stack": "^7.22.0",

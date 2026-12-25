@@ -3,6 +3,7 @@ name = "globe"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [lints]
@@ -12,6 +13,8 @@ workspace = true
 gpui.workspace = true
 gpui-rio = "=0.1.0"
 gpui-base = "=1.0.0"
+# GPUI builds it already, to check the names in web addresses.
+icu_normalizer = "2"
 gpui-component = "=1.0.0"
 globe-core = { path = "../globe-core" }
 globe-engine = { path = "../globe-engine" }
@@ -25,13 +28,14 @@ ignore = "0.4"
 memchr = "2"
 # The zone files of the system say what time a post was written here.
 jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
-image = { version = "0.25", default-features = false }
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
 notify = "9"
 # The pairing code on screen. Only its squares are used, which Globe draws.
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
 regex = "1"
-rustix = { version = "1", features = ["process", "fs", "system"] }
+rustix = { version = "1", features = ["process", "fs", "system", "termios"] }
 serde.workspace = true
+signal-hook = { version = "0.4", default-features = false, features = ["iterator"] }
 serde_json.workspace = true
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 uuid = { version = "1", features = ["v4", "v5"] }
@@ -39,7 +43,7 @@ tempfile = "3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["NSData"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSData", "NSString"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSWorkspace", "NSAccessibility", "NSApplication", "NSDockTile", "NSImage", "NSImageView", "NSView", "NSControl", "NSResponder"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

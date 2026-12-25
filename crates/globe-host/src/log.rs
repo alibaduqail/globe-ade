@@ -1,5 +1,5 @@
-//! A short log for the person who asks why an agent stopped: starts, stops and
-//! crashes. Never a prompt, a reply, tool text, a code, a key or the path of a
+//! A short log for the person who asks why an agent stopped: starts and stops.
+//! What went wrong inside is in `crash.log`. Never a prompt, a reply, tool text, a code, a key or the path of a
 //! project.
 
 use std::{
@@ -33,20 +33,5 @@ impl Log {
         if let Ok(mut file) = file {
             let _ = file.write_all(line.as_bytes());
         }
-    }
-
-    /// Writes where a panic happened. Its words are left out, since they can
-    /// quote what was being read.
-    pub fn catch_panics(&self) {
-        let log = self.clone();
-        std::panic::set_hook(Box::new(move |panic| {
-            let place = panic.location().map(|at| {
-                // The end of the path. The start names the user's folders.
-                let mut parts: Vec<_> = at.file().rsplit('/').take(3).collect();
-                parts.reverse();
-                format!("{}:{}", parts.join("/"), at.line())
-            });
-            log.line(&format!("panic at {}", place.as_deref().unwrap_or("?")));
-        }));
     }
 }

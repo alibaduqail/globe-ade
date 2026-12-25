@@ -1,21 +1,26 @@
-use crate::{accounts::Provider, models::Model, saved_file, thread::Submission};
+pub use crate::store::{History, Listing};
+use crate::{
+    accounts::Provider,
+    models::Model,
+    thread::{Message, Queue, opening},
+};
 use globe_core::{
     git::Worktree,
     runtime::Permissions,
-    session::{Event, Process, Session, SessionId},
+    session::{Outcome, Picture, Session, SessionId, TurnState},
 };
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, VecDeque},
-    fs, io,
-    path::{Path, PathBuf},
+    collections::BTreeMap,
+    path::PathBuf,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tempfile::NamedTempFile;
 use uuid::Uuid;
 
 const UNTITLED: &str = "New thread";
+/// Names a thread whose first prompt only shows something.
+const WORDLESS: &str = "About a picture";
 const SETTLE_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 pub fn millis(time: SystemTime) -> u64 {
@@ -23,16 +28,78 @@ pub fn millis(time: SystemTime) -> u64 {
         .map_or(0, |age| age.as_millis() as u64)
 }
 
-/// Names a thread after the first words of its prompt.
+/// The longest name a prompt gives a thread, in characters.
+const LONGEST_NAME: usize = 64;
+
+/// How people start a request. The words after them tell two threads apart.
+const OPENERS: [&[&str]; 19] = [
+    &["can", "you"],
+    &["could", "you"],
+    &["would", "you"],
+    &["will", "you"],
+    &["i", "want", "you", "to"],
+    &["i", "need", "you", "to"],
+    &["i'd", "like", "you", "to"],
+    &["i", "would", "like", "you", "to"],
+    &["please"],
+    &["pls"],
+    &["ok"],
+    &["okay"],
+    &["so"],
+    &["hey"],
+    &["hi"],
+    &["hello"],
+    &["claude"],
+    &["codex"],
+    &["now"],
+];
+
+/// `words` without what people start a request with, unless that is all there is.
+fn past_openers<'a>(words: &'a [&'a str]) -> &'a [&'a str] {
+    let plain = |word: &str| {
+        let word = word.trim_end_matches([',', '.', '!', ':']);
+        word.to_lowercase().replace('’', "'")
+    };
+    let mut rest = words;
+    while let Some(opener) = OPENERS.iter().find(|opener| {
+        rest.len() > opener.len() && opener.iter().zip(rest).all(|(a, b)| *a == plain(b))
+    }) {
+        rest = &rest[opener.len()..];
+    }
+    rest
+}
+
+/// Names a thread after the first words of its prompt that say something.
 fn summary(prompt: &str) -> String {
-    prompt
-        .split_whitespace()
-        .take(12)
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(64)
-        .collect()
+    let words: Vec<_> = prompt.split_whitespace().take(32).collect();
+    let rest = past_openers(&words);
+    let mut name = String::new();
+    for word in rest.iter().take(12) {
+        let length = name.chars().count() + 1 + word.chars().count();
+        if !name.is_empty() && length > LONGEST_NAME {
+            break;
+        }
+        if !name.is_empty() {
+            name.push(' ');
+        }
+        name.extend(word.chars().take(LONGEST_NAME));
+    }
+    let capital = |word: &&str| word.starts_with(char::is_uppercase);
+    match name.chars().next() {
+        // The capital goes with the sentence.
+        Some(first) if words.first().is_some_and(capital) => {
+            let start = first.len_utf8();
+            first.to_uppercase().chain(name[start..].chars()).collect()
+        }
+        _ => name,
+    }
+}
+
+fn named_after(prompt: &str) -> String {
+    match summary(opening(prompt)) {
+        name if name.is_empty() => WORDLESS.into(),
+        name => name,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -75,6 +142,42 @@ pub struct Origin {
     pub linked_root: Option<PathBuf>,
 }
 
+/// What a list needs of a transcript that is only on disk.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Outline {
+    turns: usize,
+    last: Option<TurnState>,
+    /// Why the last turn was cut off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+impl Outline {
+    pub fn of(session: &Session) -> Self {
+        let turns = session.turns();
+        Self {
+            turns: turns.len(),
+            last: turns.last().map(|turn| turn.state.clone()),
+            reason: turns.last().and_then(|turn| turn.reason.clone()),
+        }
+    }
+
+    /// Globe went away in the middle of the last turn.
+    pub fn cut_off(&self) -> bool {
+        self.last.as_ref().is_some_and(|last| {
+            !matches!(last, TurnState::Finished(_)) && last.without_process() == Outcome::Abandoned
+        })
+    }
+
+    /// As it is once nothing runs any more.
+    pub fn settled(mut self) -> Self {
+        if let Some(last) = &mut self.last {
+            *last = TurnState::Finished(last.without_process());
+        }
+        self
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -96,33 +199,48 @@ pub struct Record {
     /// Done for now. The next prompt reopens the thread.
     #[serde(default)]
     pub settled: bool,
+    /// Something ended that the user has not seen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) unread: bool,
     /// When the thread last sent a prompt, finished a turn or was reopened.
     /// Zero means unknown, and loading replaces it with the file's time.
     #[serde(default)]
     pub updated_ms: u64,
-    /// The unsent text of a thread that has no turns yet.
+    /// The text in the composer, not sent yet.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub draft: String,
-    /// The prompts that wait for a reply to end. After a restart they wait for
-    /// the user.
-    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
-    pub(crate) queued: VecDeque<Submission>,
+    /// The pictures beside it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub draft_pictures: Vec<Picture>,
+    /// The prompts that wait for a reply to end. A build that was never released
+    /// called them `queued`.
+    #[serde(default, alias = "queued", skip_serializing_if = "Queue::is_empty")]
+    pub(crate) queue: Queue,
+    /// The transcript, which is saved apart from the rest. It is empty until
+    /// [`Record::opened`].
+    #[serde(skip)]
     pub session: Session,
+    /// Stands in for the transcript while that is only on disk.
+    #[serde(default, skip_serializing)]
+    pub(crate) outline: Option<Outline>,
     #[serde(default)]
     pub model: Option<Model>,
     /// The effort level chosen for this thread. Without one, the model's own level applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    /// Set in the composer before the first prompt, and kept from then on.
+    /// Chosen in the composer. It applies to the prompts sent after the choice.
     #[serde(default)]
     pub permissions: Permissions,
     #[serde(default)]
     pub sources: BTreeMap<usize, Source>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deliveries: Vec<Delivery>,
-    /// When the file this came from was last written.
+    /// When the file of an earlier build was written that this is a copy of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) copied_ms: Option<u64>,
+    /// It was read from a file, so an engine that reads the project finds it.
     #[serde(skip)]
-    pub saved: Option<SystemTime>,
+    pub(crate) saved: bool,
 }
 
 impl Record {
@@ -138,16 +256,20 @@ impl Record {
             archived: false,
             pinned: false,
             settled: false,
+            unread: false,
             updated_ms: 0,
             draft: String::new(),
-            queued: VecDeque::new(),
+            draft_pictures: Vec::new(),
+            queue: Queue::default(),
             session: Session::new(),
+            outline: None,
             model: None,
             effort: None,
             permissions: Permissions::default(),
             sources: BTreeMap::new(),
             deliveries: Vec::new(),
-            saved: None,
+            copied_ms: None,
+            saved: false,
         }
     }
 
@@ -170,14 +292,71 @@ impl Record {
         self
     }
 
+    /// Notes the branch that this thread's folder is on. Returns whether it is
+    /// another one.
+    pub(crate) fn follow_branch(&mut self, name: &str) -> bool {
+        match &mut self.worktree {
+            Some(tree) if tree.branch != name => {
+                tree.branch = name.to_owned();
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// The change id of the remote message that started this turn.
     pub fn prompt_id(&self, turn: usize) -> Option<&str> {
         let found = self.deliveries.iter().find(|d| d.turn == Some(turn))?;
         Some(&found.id)
     }
 
+    /// Whether the transcript has been read from disk. A new thread has nothing
+    /// to read.
+    pub fn opened(&self) -> bool {
+        self.outline.is_none()
+    }
+
+    pub(crate) fn open_with(&mut self, session: Session) {
+        self.session = session;
+        self.outline = None;
+    }
+
     pub fn unsent(&self) -> bool {
-        self.session.turns().is_empty()
+        match &self.outline {
+            Some(outline) => outline.turns == 0,
+            None => self.session.turns().is_empty(),
+        }
+    }
+
+    /// The outline, also of a transcript that is here.
+    pub(crate) fn outlined(&self) -> Outline {
+        let outline = self.outline.clone();
+        outline.unwrap_or_else(|| Outline::of(&self.session))
+    }
+
+    pub(crate) fn last_turn(&self) -> Option<&TurnState> {
+        match &self.outline {
+            Some(outline) => outline.last.as_ref(),
+            None => self.session.turns().last().map(|turn| &turn.state),
+        }
+    }
+
+    /// Why the last turn was cut off, if it was and somebody knew.
+    pub(crate) fn cut_off_reason(&self) -> Option<&str> {
+        match &self.outline {
+            Some(outline) => outline.reason.as_deref(),
+            None => self.session.turns().last()?.reason.as_deref(),
+        }
+    }
+
+    /// The last turn did not get to its end, so there is something left to do.
+    pub(crate) fn unfinished(&self) -> bool {
+        matches!(
+            self.last_turn(),
+            Some(TurnState::Finished(
+                Outcome::Abandoned | Outcome::Failed { .. }
+            ))
+        )
     }
 
     pub fn untitled(&self) -> bool {
@@ -185,7 +364,25 @@ impl Record {
     }
 
     pub fn drafted(&self) -> bool {
-        self.unsent() && !self.draft.trim().is_empty()
+        self.unsent() && self.has_draft()
+    }
+
+    /// Something in the composer waits to be sent.
+    pub(crate) fn has_draft(&self) -> bool {
+        !(self.draft.trim().is_empty() && self.draft_pictures.is_empty())
+    }
+
+    /// All that is in the composer.
+    pub fn draft_message(&self) -> Message {
+        Message {
+            text: self.draft.clone(),
+            pictures: self.draft_pictures.clone(),
+        }
+    }
+
+    pub(crate) fn set_draft(&mut self, Message { text, pictures }: Message) {
+        self.draft = text;
+        self.draft_pictures = pictures;
     }
 
     /// A new thread the user has not written in, named or pinned. Choosing a
@@ -193,6 +390,7 @@ impl Record {
     pub fn bare(&self) -> bool {
         self.unsent()
             && !self.drafted()
+            && self.queue.is_empty()
             && self.untitled()
             && self.origin.is_none()
             && !self.pinned
@@ -209,14 +407,14 @@ impl Record {
     /// The title. A draft without one goes by its first words.
     pub fn heading(&self) -> Cow<'_, str> {
         if self.untitled() && self.drafted() {
-            summary(&self.draft).into()
+            named_after(&self.draft).into()
         } else {
             self.title.as_str().into()
         }
     }
 
     pub fn name_after(&mut self, prompt: &str) {
-        self.title = summary(prompt);
+        self.title = named_after(prompt);
     }
 
     /// Records activity, which also reopens a settled thread.
@@ -232,7 +430,7 @@ impl Record {
             && u128::from(now_ms.saturating_sub(self.updated_ms)) >= SETTLE_AFTER.as_millis()
     }
 
-    /// The record without its session, which a link sends apart.
+    /// The record without its transcript.
     pub(crate) fn head(&self) -> Self {
         Self {
             session: Session::new(),
@@ -240,7 +438,8 @@ impl Record {
         }
     }
 
-    /// Whether everything but the session is the same.
+    /// Whether everything but the transcript is the same. The queue's state is
+    /// no part of a record, only its prompts are.
     pub(crate) fn same_head(&self, other: &Self) -> bool {
         // Every field is named, so that a new one can't be missed.
         let Self {
@@ -255,14 +454,18 @@ impl Record {
             pinned,
             settled,
             updated_ms,
+            unread,
             draft,
-            queued,
+            draft_pictures,
+            queue,
             session: _,
+            outline: _,
             model,
             effort,
             permissions,
             sources,
             deliveries,
+            copied_ms,
             saved: _,
         } = self;
         *origin == other.origin
@@ -276,20 +479,16 @@ impl Record {
             && *pinned == other.pinned
             && *settled == other.settled
             && *updated_ms == other.updated_ms
+            && *unread == other.unread
             && *draft == other.draft
-            && *queued == other.queued
+            && *draft_pictures == other.draft_pictures
+            && queue.same_prompts(&other.queue)
             && *model == other.model
             && *effort == other.effort
             && *permissions == other.permissions
             && *sources == other.sources
             && *deliveries == other.deliveries
-    }
-
-    /// An agent that was running when this was written is gone.
-    pub(crate) fn end_lost_process(&mut self) {
-        if self.session.process() == Process::Running {
-            self.session.apply(Event::ProcessExited { code: None });
-        }
+            && *copied_ms == other.copied_ms
     }
 
     pub(crate) fn valid_id(&self) -> bool {
@@ -297,456 +496,29 @@ impl Record {
     }
 }
 
-pub struct History {
-    root: PathBuf,
-}
-
-impl History {
-    pub fn new(root: PathBuf) -> Self {
-        Self {
-            root: root.join("threads/v1"),
-        }
-    }
-
-    fn directory(&self, project: &Path) -> PathBuf {
-        let key = Uuid::new_v5(&Uuid::NAMESPACE_URL, project.as_os_str().as_encoded_bytes());
-        self.root.join(key.to_string())
-    }
-
-    pub fn save(&self, record: &Record) -> Result<(), String> {
-        if !record.valid_id() {
-            return Err("Invalid thread id".into());
-        }
-        let directory = self.directory(&record.project);
-        let path = directory.join(format!("{}.json", record.id));
-        write_snapshot(&directory, &path, record)
-            .map_err(|error| format!("Couldn’t save thread at {}: {error}", path.display()))
-    }
-
-    pub fn import(&self, record: &Record, updated_ms: i64) -> io::Result<bool> {
-        if !record.valid_id() {
-            return Err(io::Error::other("Invalid thread id"));
-        }
-        let directory = self.directory(&record.project);
-        let path = directory.join(format!("{}.json", record.id));
-        if path.try_exists()? {
-            return Ok(false);
-        }
-        let temp = snapshot(&directory, record)?;
-        if updated_ms > 0
-            && let Some(time) = UNIX_EPOCH.checked_add(Duration::from_millis(updated_ms as u64))
-        {
-            temp.as_file().set_modified(time)?;
-        }
-        match temp.persist_noclobber(path) {
-            Ok(_) => Ok(true),
-            Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-            Err(e) => Err(e.error),
-        }
-    }
-
-    pub fn load(&self, project: &Path) -> Result<Vec<Record>, String> {
-        self.list(project).map(|listing| listing.records)
-    }
-
-    /// Like `load`, and also counts what it left out.
-    pub fn list(&self, project: &Path) -> Result<Listing, String> {
-        let directory = self.directory(project);
-        let entries = match fs::read_dir(&directory) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Listing::default()),
-            Err(error) => return Err(format!("Couldn’t open {}: {error}", directory.display())),
-        };
-        let mut records = Vec::new();
-        let mut unreadable = 0;
-        for entry in entries {
-            let path = match entry {
-                Ok(entry) => entry.path(),
-                Err(error) => {
-                    eprintln!("Couldn’t read entry in {}: {error}", directory.display());
-                    unreadable += 1;
-                    continue;
-                }
-            };
-            if path.extension().is_none_or(|ext| ext != "json") {
-                continue;
-            }
-            match read_snapshot(&path, project) {
-                Ok(saved) => records.push(saved),
-                Err(error) => {
-                    eprintln!("Couldn’t load thread at {}: {error}", path.display());
-                    unreadable += 1;
-                }
-            }
-        }
-        records.sort_unstable_by(|(a, left), (b, right)| {
-            b.cmp(a).then_with(|| left.id.cmp(&right.id))
-        });
-        Ok(Listing {
-            records: records.into_iter().map(|(_, record)| record).collect(),
-            unreadable,
-            folder: directory,
-        })
-    }
-}
-
-/// A project's threads, and how many of its files couldn't be read into one.
-#[derive(Default)]
-pub struct Listing {
-    pub records: Vec<Record>,
-    /// Those files stay where they are, in `folder`.
-    pub unreadable: usize,
-    pub folder: PathBuf,
-}
-
-fn write_snapshot(directory: &Path, path: &Path, record: &Record) -> io::Result<()> {
-    snapshot(directory, record)?.persist(path)?;
-    Ok(())
-}
-
-fn snapshot(directory: &Path, record: &Record) -> io::Result<NamedTempFile> {
-    let temp = saved_file::prepare(directory, |file| Ok(serde_json::to_writer(file, record)?))?;
-    temp.as_file().sync_all()?;
-    Ok(temp)
-}
-
-fn read_snapshot(path: &Path, project: &Path) -> io::Result<(SystemTime, Record)> {
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_file() {
-        return Err(io::Error::other("Expected a regular file"));
-    }
-    let mut record: Record = serde_json::from_slice(&fs::read(path)?)?;
-    if record.project != project
-        || !record.valid_id()
-        || path.file_stem() != Some(record.id.as_ref())
-        || record.worktree.as_ref().is_some_and(|tree| {
-            !tree
-                .subdir
-                .components()
-                .all(|part| matches!(part, std::path::Component::Normal(_)))
-                || !project.ends_with(&tree.subdir)
-        })
-    {
-        return Err(io::Error::other("Thread id or project path mismatch"));
-    }
-    // Snapshots predating model selection contain Claude sessions only.
-    if record.sources.is_empty() && !record.session.turns().is_empty() {
-        record.model.get_or_insert_with(Model::default);
-        if let Some(info) = record.session.info() {
-            record.sources.insert(
-                record.session.turns().len() - 1,
-                Source {
-                    model: Model::default(),
-                    session: Some(info.id.clone()),
-                    resolved: info.model.clone(),
-                },
-            );
-        }
-    }
-    record.end_lost_process();
-    let saved = metadata.modified()?;
-    record.saved = Some(saved);
-    if record.updated_ms == 0 {
-        record.updated_ms = millis(saved);
-    }
-    Ok((saved, record))
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{History, Record};
-    use globe_core::{
-        claude::{self, Decoder},
-        runtime::Permissions,
-        session::{BlockState, Command, Event, Outcome, Process, Session, Status, TurnState},
-    };
-    use serde_json::Value;
-    use std::{
-        fs,
-        path::Path,
-        time::{Duration, SystemTime},
-    };
+    use super::summary;
 
     #[test]
-    fn an_unsent_permission_choice_survives_a_save_and_is_not_vacant() {
-        let root = tempfile::tempdir().unwrap();
-        let history = History::new(root.path().to_owned());
-        let project = Path::new("/a/globe");
-        for permissions in [Permissions::Auto, Permissions::Bypass] {
-            let mut record = Record::new(project.to_owned());
-            record.permissions = permissions;
-            history.save(&record).unwrap();
+    fn a_name_starts_where_the_prompt_says_something_and_ends_with_a_word() {
+        for (prompt, name) in [
+            ("can you look at saturday again", "look at saturday again"),
+            ("ok so, mum called and said the", "mum called and said the"),
+            ("Please run the tests", "Run the tests"),
+            ("Could you please explain é", "Explain é"),
+            ("I’d like you to add élan", "Add élan"),
+            ("Fix the footer", "Fix the footer"),
+            // Nothing else to go by.
+            ("can you", "can you"),
+            ("please", "please"),
+        ] {
+            assert_eq!(summary(prompt), name);
         }
-        let records = history.load(project).unwrap();
-        assert_eq!(records.len(), 2);
-        for record in records {
-            assert_ne!(record.permissions, Permissions::Manual);
-            assert!(!record.vacant());
-            assert!(!record.bare());
-        }
-    }
-
-    #[test]
-    fn threads_are_isolated_by_project_and_sorted_by_last_save() {
-        let root = tempfile::tempdir().unwrap();
-        let history = History::new(root.path().to_owned());
-        let project = Path::new("/a/globe");
-        let other = Path::new("/b/globe");
-        assert!(history.load(project).unwrap().is_empty());
-        let mut first = Record::new(project.to_owned());
-        let second = Record::new(project.to_owned());
-        history.save(&first).unwrap();
-        history.save(&second).unwrap();
-        history.save(&Record::new(other.to_owned())).unwrap();
-
-        // Make the ordering independent of filesystem timestamp precision.
-        let second_path = history
-            .directory(project)
-            .join(format!("{}.json", second.id));
-        fs::File::options()
-            .write(true)
-            .open(second_path)
-            .unwrap()
-            .set_modified(SystemTime::UNIX_EPOCH)
-            .unwrap();
-        first.title = "Review résumé".into();
-        first.archived = true;
-        history.save(&first).unwrap();
-
-        let reopened = History::new(root.path().to_owned());
-        let records = reopened.load(project).unwrap();
-        assert_eq!(records.len(), 2);
-        assert_eq!(records[0].id, first.id);
-        assert_eq!(records[0].title, first.title);
-        assert!(records[0].archived);
-        assert_eq!(records[1].id, second.id);
-        assert_eq!(reopened.load(other).unwrap().len(), 1);
-    }
-
-    #[test]
-    fn snapshots_without_an_activity_time_take_it_from_the_file() {
-        let root = tempfile::tempdir().unwrap();
-        let history = History::new(root.path().to_owned());
-        let record = Record::new("/a".into());
-        let mut data = serde_json::to_value(&record).unwrap();
-        for field in ["settled", "updated_ms"] {
-            assert!(data.as_object_mut().unwrap().remove(field).is_some());
-        }
-        let directory = history.directory(&record.project);
-        let path = directory.join(format!("{}.json", record.id));
-        fs::create_dir_all(&directory).unwrap();
-        fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
-        let written = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        let file = fs::File::options().write(true).open(&path).unwrap();
-        file.set_modified(written).unwrap();
-
-        let load = || history.load(&record.project).unwrap().remove(0);
-        let mut restored = load();
-        assert_eq!(restored.updated_ms, 1_700_000_000_000);
-        assert!(!restored.settled);
-        // Saving again changes the file's time but not the activity.
-        restored.settled = true;
-        history.save(&restored).unwrap();
-        assert_eq!(load().updated_ms, 1_700_000_000_000);
-        assert!(load().settled);
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn a_failed_replacement_preserves_the_last_private_snapshot() {
-        use std::os::unix::{ffi::OsStringExt, fs::PermissionsExt};
-
-        let root = tempfile::tempdir().unwrap();
-        let history = History::new(root.path().to_owned());
-        let mut record = Record::new("/a".into());
-        history.save(&record).unwrap();
-        let directory = history.directory(&record.project);
-        let path = directory.join(format!("{}.json", record.id));
-        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
-        let before = fs::read(&path).unwrap();
-        // Paths containing invalid UTF-8 cannot be serialized as JSON.
-        record.project = std::ffi::OsString::from_vec(vec![0xff]).into();
-        assert!(super::write_snapshot(&directory, &path, &record).is_err());
-        assert_eq!(fs::read(&path).unwrap(), before);
-        assert_eq!(fs::read_dir(directory).unwrap().count(), 1);
-    }
-
-    #[test]
-    fn bad_snapshots_do_not_hide_or_overwrite_valid_threads() {
-        let root = tempfile::tempdir().unwrap();
-        let history = History::new(root.path().to_owned());
-        let project = Path::new("/a");
-        let mut record = Record::new(project.to_owned());
-        history.save(&record).unwrap();
-        let directory = history.directory(project);
-        fs::write(directory.join("broken.json"), "{").unwrap();
-        fs::write(directory.join(".tmp"), "partial").unwrap();
-        let foreign = Record::new("/b".into());
-        fs::write(
-            directory.join(format!("{}.json", foreign.id)),
-            serde_json::to_vec(&foreign).unwrap(),
-        )
-        .unwrap();
-        record.id = "../escape".into();
-        assert!(history.save(&record).is_err());
-        let records = history.load(project).unwrap();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].project, project);
-        assert_eq!(
-            fs::read_to_string(directory.join("broken.json")).unwrap(),
-            "{"
-        );
-    }
-
-    fn replay_until(record: &mut Record, fixture: &str, stop: impl Fn(&Event) -> bool) {
-        let mut decoder = Decoder::new();
-        for line in fixture.lines() {
-            let entry: Value = serde_json::from_str(line).unwrap();
-            let message = entry["msg"].to_string();
-            let events = match entry["dir"].as_str() {
-                Some("in") => vec![Event::Sent(
-                    claude::parse_host_line(&message).unwrap().command,
-                )],
-                Some("out") => decoder.decode(claude::parse(&message).unwrap()),
-                _ => continue,
-            };
-            for event in events {
-                let done = stop(&event);
-                record.session.apply(event);
-                if done {
-                    return;
-                }
-            }
-        }
-        panic!("missing target event");
-    }
-
-    fn round_trip(record: &Record) -> Session {
-        let root = tempfile::tempdir().unwrap();
-        let history = History::new(root.path().to_owned());
-        history.save(record).unwrap();
-        history
-            .load(&record.project)
-            .unwrap()
-            .pop()
-            .unwrap()
-            .session
-    }
-
-    #[test]
-    fn deeply_nested_tool_input_survives_a_thread_snapshot() {
-        use globe_core::session::{BlockContent, ToolCallId};
-
-        let mut record = Record::new("/a".into());
-        let nested = format!("{}0{}", "[".repeat(120), "]".repeat(120));
-        record.session.apply(Event::BlockCompleted {
-            block: serde_json::from_str("1").unwrap(),
-            content: BlockContent::ToolCall {
-                call: ToolCallId::new("call"),
-                name: "Inspect".into(),
-                input: serde_json::from_str(&nested).unwrap(),
-            },
-            aborted: false,
-        });
-        record.session.apply(Event::TurnFinished {
-            outcome: Outcome::Completed,
-        });
-        assert_eq!(round_trip(&record).turns(), record.session.turns());
-    }
-
-    #[test]
-    fn preserves_completed_tool_results_and_agent_identity_for_resume() {
-        let mut record = Record::new("/a".into());
-        replay_until(
-            &mut record,
-            include_str!("../../../fixtures/claude-code/tool.jsonl"),
-            |e| matches!(e, Event::TurnFinished { .. }),
-        );
-        let last = record.session.apply(Event::ProcessExited { code: Some(0) });
-        let mut restored = round_trip(&record);
-        assert_eq!(restored.info(), record.session.info());
-        assert_eq!(restored.turns(), record.session.turns());
-        assert_eq!(restored.process(), Process::Exited { code: Some(0) });
-        assert!(restored.apply(Event::ProcessStarted) > last);
-        assert_eq!(restored.status(), Status::Idle);
-    }
-
-    #[test]
-    fn legacy_threads_resume_only_on_claude_even_in_a_codex_space() {
-        use crate::{accounts::Provider, models::Model};
-        let root = tempfile::tempdir().unwrap();
-        let history = History::new(root.path().to_owned());
-        let mut legacy = Record::new("/previous".into());
-        replay_until(
-            &mut legacy,
-            include_str!("../../../fixtures/claude-code/text.jsonl"),
-            |e| matches!(e, Event::TurnFinished { .. }),
-        );
-        let mut data = serde_json::to_value(&legacy).unwrap();
-        for field in ["model", "sources", "pinned"] {
-            data.as_object_mut().unwrap().remove(field);
-        }
-        let dir = history.directory(&legacy.project);
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            dir.join(format!("{}.json", legacy.id)),
-            serde_json::to_vec(&data).unwrap(),
-        )
-        .unwrap();
-        let restored = history.load(&legacy.project).unwrap().remove(0);
-        assert_eq!(restored.session.turns(), legacy.session.turns());
-        assert_eq!(restored.model, Some(Model::default()));
-        assert_eq!(
-            restored.resume(&Model::default()).as_ref(),
-            Some(&legacy.session.info().unwrap().id)
-        );
-        assert!(
-            restored
-                .resume(&Model {
-                    provider: Provider::Codex,
-                    ..Model::default()
-                })
-                .is_none()
-        );
-        assert!(!restored.pinned);
-    }
-
-    #[test]
-    fn an_unexpected_quit_abandons_work_and_discards_stale_permissions() {
-        let mut record = Record::new("/a".into());
-        replay_until(
-            &mut record,
-            include_str!("../../../fixtures/claude-code/permission-allow.jsonl"),
-            |e| matches!(e, Event::RequestOpened { .. }),
-        );
-        assert_eq!(record.session.status(), Status::WaitingOnUser);
-        record
-            .session
-            .apply(Event::Sent(Command::Prompt("next".into())));
-        let restored = round_trip(&record);
-        assert_eq!(restored.status(), Status::Exited);
-        assert!(restored.requests().is_empty());
-        assert_eq!(restored.turns().len(), 2);
-        assert!(
-            restored
-                .turns()
-                .iter()
-                .all(|turn| turn.state == TurnState::Finished(Outcome::Abandoned))
-        );
-        assert_eq!(restored.info(), record.session.info());
-    }
-
-    #[test]
-    fn quitting_mid_reply_keeps_the_streamed_text() {
-        let mut record = Record::new("/a".into());
-        replay_until(
-            &mut record,
-            include_str!("../../../fixtures/claude-code/text.jsonl"),
-            |e| matches!(e, Event::BlockDelta { .. }),
-        );
-        let restored = round_trip(&record);
-        let partial = &restored.turns()[0].items[0];
-        assert_eq!(partial.state, BlockState::Aborted);
-        assert_eq!(partial.content, record.session.turns()[0].items[0].content);
+        let long =
+            "Rename every configuration parameter throughout the documentation, then translate";
+        let name = summary(long);
+        assert_eq!(name, "Rename every configuration parameter throughout the");
+        assert_eq!(summary(&"é".repeat(200)).chars().count(), 64);
     }
 }

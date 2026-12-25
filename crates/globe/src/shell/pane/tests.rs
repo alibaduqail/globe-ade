@@ -202,8 +202,8 @@ fn a_scrolled_thread_list_opens_the_row_under_the_pointer(cx: &mut TestAppContex
         })
     };
     // The title bar, the space and "New thread" take 128 px above the list.
-    let first = point(px(100.), px(128. + 17.));
-    let row = px(38.);
+    let first = point(px(100.), px(128. + 24.));
+    let row = px(52.);
     cx.simulate_click(first + point(px(0.), row * 2.), Modifiers::default());
     assert_eq!(selected(cx), chats[2]);
     for (scroll, index) in [(-100., 102), (-60., 162), (30., 132)] {
@@ -246,10 +246,14 @@ fn a_button_that_appeared_under_the_pointer_redraws_when_the_pointer_leaves(
     let chat = add_threads(&shell, cx, ["A"].map(String::from).into_iter()).remove(0);
     let row = cx.debug_bounds("thread-0").unwrap().center();
     cx.simulate_click(row, Modifiers::default());
-    // Clicking Rename puts Save in its place, and no button sees the pointer enter.
-    let button = cx.debug_bounds("archive").unwrap().center();
-    let rename = cx.debug_bounds("rename").unwrap().center();
-    cx.simulate_click(rename, Modifiers::default());
+    // Renaming puts Save where the terminal's icon was, and no button sees the
+    // pointer enter.
+    let button = cx.debug_bounds("terminal").unwrap().center();
+    for name in ["thread-name", "rename"] {
+        let place = cx.debug_bounds(name).unwrap().center();
+        cx.simulate_click(place, Modifiers::default());
+        cx.run_until_parked();
+    }
     cx.simulate_event(ScrollEvent {
         position: button,
         ..Default::default()

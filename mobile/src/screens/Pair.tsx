@@ -122,6 +122,11 @@ export function PairScreen({ link, onLinkUsed }: { link: string | null; onLinkUs
                 tone="quiet"
                 onPress={() => {
                   start();
+                  if (client.cancelPairing()) {
+                    setProblem(
+                      'Your computer may already list this phone. If it does, remove it there.',
+                    );
+                  }
                   setStep({ name: 'form' });
                 }}
               />
@@ -134,7 +139,7 @@ export function PairScreen({ link, onLinkUsed }: { link: string | null; onLinkUs
                 <Text style={type.title}>{visible(step.host.name)}</Text>
                 <Text style={type.small}>{step.url.replace(/^wss?:\/\/|\/ws$/g, '')}</Text>
               </View>
-              <Notice text={WARNING} tone="warning" inset />
+              <Notice text={WARNING} tone="warning" />
               <Text style={type.small}>This phone’s name on the computer</Text>
               <TextInput
                 accessibilityLabel="This phone’s name on the computer"
@@ -152,7 +157,7 @@ export function PairScreen({ link, onLinkUsed }: { link: string | null; onLinkUs
           {step.name === 'form' ? (
             <>
               {shown ? (
-                <Notice text={`${shown.message} ${nextStep(shown)}`.trim()} tone="warning" inset />
+                <Notice text={`${shown.message} ${nextStep(shown)}`.trim()} tone="warning" />
               ) : null}
               <Text style={type.body}>
                 On your computer, open Globe’s settings and turn on Phone access. Then scan the code
@@ -188,7 +193,7 @@ export function PairScreen({ link, onLinkUsed }: { link: string | null; onLinkUs
                 onSubmitEditing={submitTyped}
                 style={[styles.input, styles.code]}
               />
-              {problem ? <Notice text={problem} tone="warning" inset /> : null}
+              {problem ? <Notice text={problem} tone="warning" /> : null}
               <Button label="Continue" onPress={submitTyped} disabled={!address.trim()} />
             </>
           ) : null}
@@ -247,22 +252,24 @@ function Scanner({ found, cancel }: { found: (data: string) => void; cancel: () 
 
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: colors.background },
-  body: { padding: 20, gap: 12 },
-  title: { fontSize: 28, fontWeight: '700', color: colors.text, marginBottom: 4 },
+  body: { padding: 20, gap: 14 },
+  title: { fontSize: 30, fontWeight: '800', letterSpacing: -0.6, color: colors.text, marginBottom: 4 },
   scanTitle: { paddingHorizontal: 20, paddingTop: 12 },
   or: { marginTop: 16 },
   input: {
-    minHeight: 48,
-    borderRadius: 12,
-    paddingHorizontal: 14,
+    minHeight: 50,
+    borderRadius: 25,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: '#ffffff26',
+    paddingHorizontal: 18,
     paddingVertical: 10,
     fontSize: 16,
     color: colors.text,
     backgroundColor: colors.raised,
   },
   code: { fontFamily: mono, letterSpacing: 1 },
-  card: { padding: 16, borderRadius: 14, backgroundColor: colors.raised, gap: 4 },
+  card: { padding: 16, borderRadius: 20, backgroundColor: colors.raised, gap: 4 },
   wait: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 20, gap: 14 },
   center: { textAlign: 'center' },
-  camera: { flex: 1, margin: 20, borderRadius: 18, overflow: 'hidden', backgroundColor: '#000' },
+  camera: { flex: 1, margin: 20, borderRadius: 26, overflow: 'hidden', backgroundColor: '#000' },
 });

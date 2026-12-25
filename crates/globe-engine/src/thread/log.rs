@@ -11,8 +11,13 @@ use std::{
     sync::Arc,
 };
 
-const KEPT: usize = 2000;
+/// Minutes of a streaming reply, so that a phone that was away for a while
+/// doesn't start over. That is about 1 MiB of small records.
+const KEPT: usize = 20_000;
 const KEPT_BYTES: usize = 1 << 20;
+/// What the input or the output of a tool counts for at most. A phone is sent no
+/// more of it, so one long output must not empty the log.
+const TOOL_BYTES: usize = 4 << 10;
 
 /// What a client shows above a turn's items.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,6 +25,8 @@ pub struct TurnHeader {
     pub prompt: Option<String>,
     /// The change id of the message that sent the prompt, if a remote client did.
     pub prompt_id: Option<String>,
+    /// How many pictures the prompt shows.
+    pub pictures: usize,
     pub state: TurnState,
 }
 
@@ -79,17 +86,21 @@ impl Before {
         let turns = session.turns();
         let (part, bytes) = match event {
             Event::Sent(Command::Prompt(text)) => (Part::Turns, text.len()),
-            Event::Sent(Command::Interrupt) | Event::TurnStarted { .. } => (Part::Turns, 0),
+            Event::Sent(Command::Interrupt) | Event::TurnStarted { .. } | Event::TurnUnprompted => {
+                (Part::Turns, 0)
+            }
             Event::BlockStarted { block, .. } => (Part::Block(*block), 0),
             Event::BlockDelta { block, text } => (Part::Delta(*block), text.len()),
             Event::BlockCompleted { block, content, .. } => {
                 let bytes = match content {
                     BlockContent::Text(text) | BlockContent::Thinking(text) => text.len(),
-                    BlockContent::ToolCall { input, .. } => input.to_string().len(),
+                    BlockContent::ToolCall { input, .. } => input.to_string().len().min(TOOL_BYTES),
                 };
                 (Part::Block(*block), bytes)
             }
-            Event::ToolFinished { call, output, .. } => (Part::Tool(call.clone()), output.len()),
+            Event::ToolFinished { call, output, .. } => {
+                (Part::Tool(call.clone()), output.len().min(TOOL_BYTES))
+            }
             Event::TurnFinished { .. } | Event::ProcessExited { .. } => (Part::Ends, 0),
             _ => (Part::Nothing, 0),
         };
@@ -242,6 +253,7 @@ fn header(record: &Record, turn: usize) -> Option<TurnHeader> {
     Some(TurnHeader {
         prompt: found.prompt.clone(),
         prompt_id: record.prompt_id(turn).map(str::to_owned),
+        pictures: found.pictures.len(),
         state: found.state.clone(),
     })
 }

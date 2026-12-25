@@ -118,3 +118,19 @@ impl Icon {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Icon;
+
+    /// Twelve pictures of 1024 pixels were an eighth of the download, and 50 MB of
+    /// memory while Settings showed them.
+    #[test]
+    fn the_artwork_is_as_large_as_the_dock_draws_it() {
+        for icon in Icon::ALL {
+            // A PNG file gives its width and height right after its signature.
+            let size = &icon.artwork().1[16..24];
+            assert_eq!(size, [0, 0, 1, 0, 0, 0, 1, 0], "{}", icon.name());
+        }
+    }
+}

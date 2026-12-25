@@ -1,27 +1,38 @@
-//! Each space keeps its own transcript, graph camera and theme. Only the
-//! foreground folder is watched. Returning to a space refreshes its graph.
+//! Each space keeps its own transcript, graph camera and theme. Folders are
+//! watched by what shows their files, and only while it is on screen.
 
 use crate::{
     chat::Chat,
+    glyph::{self, Glyph},
     graph::Graph,
     history::Record,
     icon::Icon,
     models::{Catalog, Model},
-    motion::reduce_motion,
+    motion::{self, Motion, reduce_motion},
+    placement::Placement,
     press::{Fixed, Press},
-    spaces::{Intent, Project, Settings, Swipe},
-    theme::{self, Accent, Theme},
+    spaces::{Intent, Project, Saver, Settings, Swipe},
+    text_size::{LargerText, SmallerText, TextSize, UsualTextSize},
+    theme::{self, Theme},
+    ui::{self, button},
     work::{self, Part},
 };
+use globe_core::login_shell;
 use globe_engine::engine::{Engine, Feed};
 use gpui::{prelude::*, *};
 pub(crate) use host::{At, Claim};
 use pane::{Pane, reusable};
 use phone::PhoneAccess;
 use settings::Panel;
-pub(crate) use sidebar::SpaceTip;
 pub(crate) use startup::Startup;
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Instant};
+use std::{
+    cell::Cell,
+    collections::BTreeMap,
+    path::PathBuf,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use subscriptions::Subscriptions;
 
 actions!(
@@ -39,37 +50,71 @@ actions!(
         SettleThread,
         PreviousSpace,
         NextSpace,
+        NextThread,
+        NextWaiting,
+        PreviousThread,
+        PaneLeft,
+        PaneRight,
         EditSpace,
+        AllowRequest,
+        DenyRequest,
+        StopReply,
+        TakeBack,
+        ShowShortcuts,
         Quit,
         StopAndQuit
     ]
 );
 
+/// The keys that allow a request, as its button shows them.
+pub(crate) fn allow_keys(cx: &App) -> String {
+    shortcuts::label(&AllowRequest, cx)
+}
+
+/// The keys that decline a request, as its button shows them.
+pub(crate) fn deny_keys(cx: &App) -> String {
+    shortcuts::label(&DenyRequest, cx)
+}
+
+/// The keys that settle a thread, as a menu shows them.
+pub(crate) fn settle_keys(cx: &App) -> String {
+    shortcuts::label(&SettleThread, cx)
+}
+
+/// The keys that open the terminal, as a tooltip shows them.
+pub(crate) fn terminal_keys(cx: &App) -> String {
+    shortcuts::label(&ToggleTerminal, cx)
+}
+
 pub(crate) fn register_menu(cx: &mut App) {
     shortcuts::bind(cx);
-    // The window answers both first. These are for when it isn't in front, as
-    // when it is minimized.
-    cx.on_action(|_: &Quit, cx| ask_shell(cx, |shell, w, cx| shell.quit(&Quit, w, cx)));
-    cx.on_action(|_: &StopAndQuit, cx| {
-        ask_shell(cx, |shell, w, cx| shell.stop_and_quit(&StopAndQuit, w, cx));
-    });
+    cx.on_action(|_: &Quit, cx| leave::quit(cx));
+    cx.on_action(|_: &StopAndQuit, cx| leave::stop_and_quit(cx));
     cx.set_menus([Menu::new("globe").items([
         MenuItem::action("Command bar…", OpenCommands),
         MenuItem::action("New thread", NewThread),
+        MenuItem::action("Next thread", NextThread),
+        MenuItem::action("Previous thread", PreviousThread),
+        MenuItem::action("Next thread that needs you", NextWaiting),
         MenuItem::action("Main Chat", OpenMainChat),
         MenuItem::action("Show or hide threads", ToggleThreads),
         MenuItem::action("Settle or reopen thread", SettleThread),
         MenuItem::action("Toggle terminal", ToggleTerminal),
+        MenuItem::action("Find in thread…", reading::Find),
+        MenuItem::action("Larger text", LargerText),
+        MenuItem::action("Smaller text", SmallerText),
+        MenuItem::action("Usual text size", UsualTextSize),
         MenuItem::action("Import projects…", ImportProjects),
         MenuItem::action("Welcome to Globe…", ShowWelcome),
         MenuItem::action("Toggle sidebar", ToggleSidebar),
         MenuItem::action("Next space", NextSpace),
         MenuItem::action("Previous space", PreviousSpace),
-        MenuItem::action("Space profile…", EditSpace),
+        MenuItem::action("Edit space…", EditSpace),
         MenuItem::action("Settings…", OpenSettings),
+        MenuItem::action("Keyboard shortcuts", ShowShortcuts),
         MenuItem::separator(),
         MenuItem::action("Stop All Agents and Quit", StopAndQuit),
-        MenuItem::action("Quit globe", Quit),
+        MenuItem::action("Quit Globe", Quit),
     ])]);
 }
 
@@ -87,35 +132,12 @@ fn shared(project: &Project) -> globe_engine::engine::Space {
     }
 }
 
-/// The shell that decides what quitting does to the agents.
-struct Front(AnyWindowHandle, WeakEntity<Shell>);
-
-impl Global for Front {}
-
-/// Brings the window to the front and has its shell answer. Without one there
-/// is nothing to ask.
-fn ask_shell(
-    cx: &mut App,
-    answer: impl FnOnce(&mut Shell, &mut Window, &mut Context<Shell>) + 'static,
-) {
-    // The window may be the one that is passing the action on.
-    cx.defer(move |cx| {
-        let front = cx.try_global::<Front>().map(|f| (f.0, f.1.clone()));
-        let asked = front.is_some_and(|(window, shell)| {
-            let asked = window.update(cx, |_, window, cx| {
-                window.activate_window();
-                shell.update(cx, |shell, cx| answer(shell, window, cx))
-            });
-            matches!(asked, Ok(Ok(())))
-        });
-        if !asked {
-            cx.quit();
-        }
-    });
-}
-
 const SIDEBAR_TOP: Pixels = px(44.);
 const CARD_INSET: Pixels = px(8.);
+/// As many removed spaces as Globe remembers.
+const REMEMBERED: usize = 20;
+/// Moving a window tells of every step on the way.
+const WINDOW_RESTS: Duration = Duration::from_millis(500);
 
 fn fit_sidebar(width: Pixels, viewport: Pixels) -> Pixels {
     let room = viewport - CARD_INSET - px(448.);
@@ -135,8 +157,14 @@ struct Space {
     page: Page,
     threads: Vec<Entity<Chat>>,
     pane_scroll: ScrollHandle,
+    /// How wide the row of panes was when it last drew.
+    pane_room: Rc<Cell<Pixels>>,
     column: Entity<Pane>,
+    list_scroll: ScrollHandle,
     selected: usize,
+    /// The sidebar has yet to scroll to the thread that was opened without a
+    /// click on its row.
+    reveal: bool,
     restore_latest: bool,
     show_settled: bool,
     show_archived: bool,
@@ -199,23 +227,29 @@ pub struct Shell {
     /// Owns every thread and what saves them, or holds copies of the host's.
     engine: Engine,
     host: host::Host,
-    watcher: Option<(PathBuf, Task<()>)>,
     grain: Arc<RenderImage>,
     welcome: Option<welcome::Step>,
     placeholder: bool,
-    importing: Option<&'static str>,
+    new_project: Option<new_project::Form>,
+    importing: Option<imports::Import>,
     panel: Option<Panel>,
     commands: Option<commands::Commands>,
     scan: Option<Task<()>>,
     picker: Option<imports::Picker>,
     profile: Option<profile::Editor>,
     dial: dial::Dial,
+    /// The page of Settings that is open.
+    page_scroll: ScrollHandle,
     focus: FocusHandle,
     subscriptions: Entity<Subscriptions>,
     phone: Entity<PhoneAccess>,
     swipe: Swipe,
+    /// The allow key has been pressed and not yet let go.
+    /// The key of the last answer, until it comes up.
+    answer_down: Option<String>,
     slide: Option<Slide>,
     error: Option<&'static str>,
+    crashed: Option<startup::Crash>,
     unread: unread::Unread,
     /// What agents write after `@` to reach the user.
     username: String,
@@ -233,6 +267,16 @@ pub struct Shell {
     side_focus: FocusHandle,
     /// The panel has no room beside the chat, so it hides it.
     covered: bool,
+    saver: Saver,
+    /// Where the window is, for the next start.
+    placement: Option<Placement>,
+    placement_rests: Option<Task<()>>,
+    removed: Vec<Project>,
+    question: Option<leave::Question>,
+    undo: Option<undo::Undo>,
+    notify: notify::Notify,
+    text_size: TextSize,
+    motion: Motion,
 }
 
 impl Shell {
@@ -249,6 +293,7 @@ impl Shell {
             damage,
             settings,
             worker,
+            crashed,
             threads,
             phone,
             host,
@@ -258,7 +303,6 @@ impl Shell {
             Some(_) => Engine::linked(worker),
             None => Engine::new(worker),
         };
-        let unclean = claim.as_ref().is_some_and(|claim| claim.unclean);
         let host = host::Host::new(host, claim);
         if !test {
             // Decoding the artwork for the Dock takes longer than building the
@@ -273,8 +317,8 @@ impl Shell {
             switcher: Self::pane(Self::switcher, cx),
             icon: settings.icon,
             sidebar_width: settings.sidebar_width,
-            // A collapsed sidebar would hide what couldn't be read.
-            sidebar_collapsed: settings.sidebar_collapsed && damage.is_none(),
+            // A collapsed sidebar would hide what went wrong.
+            sidebar_collapsed: settings.sidebar_collapsed && damage.is_none() && crashed.is_none(),
             sidebar_drag_offset: None,
             peek: None,
             finder: None,
@@ -284,10 +328,10 @@ impl Shell {
             engine,
             host,
             preferences,
-            watcher: None,
             grain: theme::dither(),
             welcome: None,
             placeholder: first_run,
+            new_project: None,
             importing: None,
             panel: None,
             commands: None,
@@ -295,11 +339,14 @@ impl Shell {
             picker: None,
             profile: None,
             dial: dial::Dial::new(cx),
+            page_scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             subscriptions: cx.new(Subscriptions::new),
             swipe: Swipe::default(),
+            answer_down: None,
             slide: None,
             error: None,
+            crashed,
             unread: unread::Unread::new(damage),
             username: settings.username,
             name_field: None,
@@ -310,27 +357,44 @@ impl Shell {
             side_list: Self::pane(Self::side_tasks, cx),
             side_focus: cx.focus_handle(),
             covered: false,
+            saver: Saver::new(cx.background_executor().clone()),
+            placement: settings.window,
+            placement_rests: None,
+            removed: settings.removed,
+            question: None,
+            undo: None,
+            notify: notify::Notify::new(settings.notify),
+            text_size: settings.text_size,
+            motion: settings.motion,
         };
+        cx.set_global(this.text_size);
+        this.motion.choose(cx);
         for project in settings.projects {
             this.insert(project, window, cx);
         }
         this.share_spaces();
-        // A window that didn't close may have died drawing its last thread.
-        if unclean {
-            for space in &mut this.spaces {
-                space.restore_latest = false;
-            }
+        if !test {
+            // After the spaces, which can't supply an agent's program.
+            login_shell::learn();
+            crate::open::look_for_editor(cx);
+            crate::models::refresh(cx);
         }
         for (index, reply) in threads {
             this.receive_threads(index, reply, window, cx);
         }
-        // Opening a folder below saves the spaces, which clears the message.
-        let load_error = this.error;
         Self::settle_idle_threads(cx);
         // Outside the settings, only a chat shows model names, and it draws itself.
         crate::models::share(&this.engine, cx);
         this.follow_engine(window, cx);
         this.link(window, cx);
+        this.follow_saves(cx);
+        let shell = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            let asks = shell.update(cx, |shell, cx| shell.stays_open(window, cx));
+            !asks.unwrap_or(false)
+        });
+        cx.observe_window_bounds(window, |this, window, cx| this.follow_window(window, cx))
+            .detach();
         cx.observe_global::<Catalog>(|shell, cx| {
             crate::models::share(&shell.engine, cx);
             if shell.panel.is_some() {
@@ -338,31 +402,47 @@ impl Shell {
             }
         })
         .detach();
+        cx.observe_window_activation(window, |_, _, cx| Self::see(cx))
+            .detach();
+        cx.observe_window_appearance(window, |_, _, cx| Self::see(cx))
+            .detach();
         cx.on_release(Self::shutdown).detach();
         cx.on_app_quit(|this, cx| {
             this.shutdown(cx);
             async {}
         })
         .detach();
-        cx.set_global(Front(window.window_handle(), cx.weak_entity()));
         Self::follow_return(window, cx);
+        Self::follow_attention(window, cx);
         if let Some(preferences) = &this.preferences {
-            let folder = startup::scratch_folder(preferences);
-            cx.set_global(crate::chat::scratch::Scratch(folder));
+            let folders = startup::scratch_folders(preferences);
+            cx.set_global(crate::chat::scratch::Scratch(folders));
         }
-        let paths: Vec<_> = std::env::args_os()
-            .skip(1)
-            .map(PathBuf::from)
-            .filter(|p| !test && p.is_dir())
-            .collect();
+        let named = std::env::args_os().skip(1).filter(|_| !cfg!(test));
+        let named = named.filter(|word| !word.as_encoded_bytes().starts_with(b"-"));
+        let (paths, missing): (Vec<_>, Vec<_>) = named.map(PathBuf::from).partition(|p| p.is_dir());
+        if !missing.is_empty() {
+            this.error = Some("Couldn’t find the folder that Globe was started with");
+        }
         if first_run && paths.is_empty() {
             this.welcome_step(welcome::Step::Accounts, window, cx);
         } else {
             this.activate(window, cx);
             this.open_folders(paths, window, cx);
         }
-        this.error = this.error.or(load_error);
         this
+    }
+
+    /// Someone who left for the system's settings may have asked for more contrast,
+    /// or for less motion.
+    fn see(cx: &mut App) {
+        let looks = ui::look_again();
+        if looks {
+            crate::live::colour_code(cx);
+        }
+        if motion::look_again(cx) || looks {
+            cx.refresh_windows();
+        }
     }
 
     fn pane(
@@ -405,6 +485,40 @@ impl Shell {
         .detach();
     }
 
+    /// Hears how each save of the spaces ended.
+    fn follow_saves(&self, cx: &mut Context<Self>) {
+        let outcomes = self.saver.outcomes.clone();
+        cx.spawn(async move |this, cx| {
+            while let Ok(outcome) = outcomes.recv().await {
+                let heard = this.update(cx, |shell, cx| {
+                    let failed = outcome.err().map(|error| error.kind().to_string());
+                    if shell.unread.unsaved != failed {
+                        // A hidden sidebar would hide what went wrong.
+                        shell.sidebar_collapsed &= failed.is_none();
+                        shell.unread.unsaved = failed;
+                        cx.notify();
+                    }
+                });
+                if heard.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn follow_window(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let place = Some(Placement::of(window, cx));
+        if self.placement == place {
+            return;
+        }
+        self.placement = place;
+        self.placement_rests = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(WINDOW_RESTS).await;
+            let _ = this.update(cx, |shell, _| shell.save());
+        }));
+    }
+
     /// Gives a test shell somewhere to save.
     #[cfg(test)]
     fn use_storage(&mut self, root: PathBuf, cx: &App) {
@@ -413,11 +527,19 @@ impl Shell {
     }
 
     fn shutdown(&mut self, cx: &mut App) {
+        self.notify.closing = true;
+        if self.placement_rests.take().is_some() {
+            self.save();
+        }
+        self.saver.finish();
         // Phones first, so that none asks a stopping engine for anything.
         self.phone.update(cx, |phone, _| phone.shutdown());
         // A copy that is closed while it is linked closes the host's thread too,
         // so the link goes first.
         if self.host.apart() {
+            for chat in self.spaces.iter().flat_map(|space| &space.threads) {
+                chat.update(cx, |chat, _| chat.leave_queue());
+            }
             self.host.leave(&self.engine);
         } else {
             self.engine.shutdown();
@@ -454,9 +576,13 @@ impl Shell {
             page: Page::Chat,
             threads: vec![chat],
             pane_scroll: ScrollHandle::new(),
+            pane_room: Rc::default(),
             column: Self::pane(Self::space_column, cx),
+            list_scroll: ScrollHandle::new(),
             selected: 0,
-            restore_latest: true,
+            reveal: false,
+            // The thread on screen may be what Globe can't draw.
+            restore_latest: self.crashed.is_none(),
             show_settled: false,
             show_archived: false,
             board,
@@ -497,22 +623,24 @@ impl Shell {
                 sidebar_width: self.sidebar_width,
                 sidebar_collapsed: self.sidebar_collapsed,
                 username: self.username.clone(),
+                notify: self.notify.on,
+                text_size: self.text_size,
+                motion: self.motion,
                 projects: self.spaces.iter().map(|s| s.project.clone()).collect(),
+                window: self.placement.clone(),
+                removed: self.removed.clone(),
             };
-            self.error = snapshot.save(file).err().map(|_| "Couldn’t save spaces");
+            self.saver.save(file.clone(), snapshot);
         }
     }
 
+    /// Shows the folder of the selected thread in the graph of its space.
     fn watch_selected(&mut self, cx: &mut Context<Self>) {
-        if cx.background_executor().is_test() {
-            return;
-        }
         let space = &self.spaces[self.active];
-        let root = space.threads[space.selected].read(cx).working_directory();
-        if self.watcher.as_ref().is_none_or(|(path, _)| path != &root) {
-            let task = space.graph.update(cx, |g, cx| g.watch(root.clone(), cx));
-            self.watcher = Some((root, task));
-        }
+        let chat = space.threads[space.selected].read(cx);
+        let (root, working) = (chat.working_directory(), chat.summary().busy);
+        let graph = space.graph.clone();
+        graph.update(cx, |graph, cx| graph.follow(root, working, cx));
     }
 
     fn activate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -593,6 +721,12 @@ impl Shell {
     }
 
     fn open_folders(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        // While a new project is on screen, the picker asks where it goes.
+        if let (Some(form), Some(path)) = (&mut self.new_project, paths.first()) {
+            form.put_in(path);
+            cx.notify();
+            return;
+        }
         self.add_projects(paths, Default::default(), window, cx);
     }
 
@@ -604,6 +738,8 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let count = self.spaces.len();
+        let space = &self.spaces[self.active];
+        let from = space.threads[space.selected].clone();
         let mut opened = false;
         let mut target = self.active;
         for path in paths {
@@ -615,26 +751,30 @@ impl Shell {
             }
             if self.placeholder && !opened {
                 self.spaces.remove(0).shutdown(cx);
-                self.watcher = None;
             }
             opened = true;
             target = if let Some(i) = self.spaces.iter().position(|s| s.project.root == root) {
                 i
             } else {
                 let i = self.spaces.len();
-                self.insert(
-                    Project {
-                        profile: profiles.remove(&root).unwrap_or_default(),
+                let profile = profiles.remove(&root);
+                let known = self.removed.iter().position(|p| p.root == root);
+                let mut project = match known {
+                    Some(known) => self.removed.remove(known),
+                    None => Project {
+                        profile: Default::default(),
                         root,
-                        theme: Theme::for_space(i),
+                        theme: self.free_theme(),
                         last_thread: None,
                         groups: Default::default(),
                         used_ms: 0,
                         seen: 0,
                     },
-                    window,
-                    cx,
-                );
+                };
+                if let Some(profile) = profile {
+                    project.profile = profile;
+                }
+                self.insert(project, window, cx);
                 self.load_threads(i, window, cx);
                 // The host has to know the space before it hears of its board.
                 self.share_spaces();
@@ -645,6 +785,8 @@ impl Shell {
         if !opened {
             return;
         }
+        // A request typed before there was a project belongs in the project.
+        let typed = from.update(cx, |chat, cx| chat.take_scratch_draft(window, cx));
         if self.placeholder {
             self.active = target;
             self.finish_welcome(window, cx);
@@ -657,14 +799,33 @@ impl Shell {
         } else {
             self.switch(target, window, cx);
         }
+        if let Some(text) = typed {
+            self.new_thread(window, cx);
+            let space = &self.spaces[self.active];
+            let chat = space.threads[space.selected].clone();
+            chat.update(cx, |chat, cx| chat.give_draft(&text, window, cx));
+        }
+    }
+
+    /// Colours that no other space has, as long as there are some.
+    fn free_theme(&self) -> Theme {
+        let count = self.spaces.len();
+        let mut themes = (count..count + Theme::USUAL).map(Theme::for_space);
+        let used = |theme: &Theme| self.spaces.iter().any(|s| s.project.theme == *theme);
+        themes
+            .find(|theme| !used(theme))
+            .unwrap_or_else(|| Theme::for_space(count))
     }
 
     fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let result = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
-            multiple: true,
-            prompt: Some("Open in Globe".into()),
+            multiple: self.new_project.is_none(),
+            prompt: Some(match self.new_project {
+                Some(_) => "Choose".into(),
+                None => "Open in Globe".into(),
+            }),
         });
         cx.spawn_in(window, async move |this, cx| {
             let paths = result.await;
@@ -672,10 +833,13 @@ impl Shell {
                 let _ = this.update(cx, |shell, cx| match paths {
                     Ok(Ok(Some(folders))) => shell.open_folders(folders, window, cx),
                     Ok(Ok(None)) => {}
-                    _ => {
-                        shell.error = Some("Couldn’t open folder");
+                    Ok(Err(error)) => {
+                        shell.error = Some(no_picker(&error.to_string()));
+                        shell.sidebar_collapsed = false;
                         cx.notify();
                     }
+                    // The picker went away with the app.
+                    Err(_) => {}
                 });
             });
         })
@@ -686,21 +850,31 @@ impl Shell {
         self.spaces.iter().position(|s| s.id() == space)
     }
 
-    fn remove(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.spaces.len() == 1 {
+    fn remove(&mut self, space: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.find(space).filter(|_| self.spaces.len() > 1) else {
             return;
-        }
+        };
         self.slide = None;
         self.profile = None;
-        self.spaces.remove(self.active).shutdown(cx);
+        let space = self.spaces.remove(index);
+        space.shutdown(cx);
+        if self.active > index {
+            self.active -= 1;
+        }
         self.active = self.active.min(self.spaces.len() - 1);
+        let root = space.project.root.clone();
+        self.removed.retain(|project| project.root != root);
+        self.removed.push(space.project);
+        let extra = self.removed.len().saturating_sub(REMEMBERED);
+        self.removed.drain(..extra);
+        self.offer_space(root, index, cx);
         self.activate(window, cx);
         self.save();
         cx.notify();
     }
 
     fn on_swipe(&mut self, e: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.commands.is_some() || cx.has_active_drag() {
+        if self.commands.is_some() || self.question.is_some() || cx.has_active_drag() {
             return;
         }
         if self.sidebar_drag_offset.is_some() {
@@ -724,10 +898,29 @@ impl Shell {
         {
             return;
         }
+        // What is open in a chat scrolls sideways itself, or has nothing to do with spaces.
+        // So does a wide table in a reply.
+        let over_page = self.sidebar_collapsed || e.position.x >= self.sidebar_size(window).width;
+        let scrolls_itself = |&chat: &usize| {
+            let chat = space.threads[chat].read(cx);
+            !chat.shows_only_chat(cx) || chat.has_table(e.position, cx)
+        };
+        if page == Some(Page::Chat)
+            && !over_peek
+            && over_page
+            && space.panes(cx).iter().any(scrolls_itself)
+        {
+            return;
+        }
         let now = cx.background_executor().now();
         let over_globe =
             page == Some(Page::Graph) && !over_peek && space.graph.read(cx).contains(e.position);
-        match self.swipe.feed(e, now, over_globe) {
+        let linux = cx.platform_info().os == OperatingSystem::Linux;
+        let swiped = ScrollEvent {
+            delta: Swipe::distance(e.delta, linux),
+            ..e.clone()
+        };
+        match self.swipe.feed(&swiped, now, over_globe) {
             Intent::Rotate => space.graph.update(cx, |g, cx| g.scroll(e, now, cx)),
             Intent::Pass => return,
             Intent::Preview(dx) => {
@@ -796,7 +989,7 @@ impl Shell {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(0x1b1b1f))
+            .bg(ui::CARD)
             .rounded(px(12.))
             .shadow_lg()
             .overflow_hidden();
@@ -817,10 +1010,10 @@ impl Shell {
                     window.zoom_window();
                 }
             })
-            .h(px(53.))
+            .h(ui::HEADER)
             .flex_shrink_0()
             .border_b_1()
-            .border_color(rgba(0xffffff13))
+            .border_color(ui::BORDER)
             .flex()
             .items_center()
             .pl(px(23.))
@@ -830,10 +1023,10 @@ impl Shell {
                 div()
                     .truncate()
                     .max_w(relative(0.28))
-                    .text_color(rgb(0xaaa7b7))
+                    .text_color(ui::MUTED)
                     .child(space.project.name()),
             )
-            .child(div().text_color(rgb(0xaaa7b7)).child("   /   "))
+            .child(div().text_color(ui::MUTED).child("   /   "))
             .child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
@@ -841,14 +1034,8 @@ impl Shell {
             )
             .child(div().flex_1())
             .child(
-                div()
-                    .id("back")
-                    .debug_selector(|| "back".into())
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .cursor_pointer()
-                    .text_color(rgb(0xbab8cc))
-                    .hover(|s| s.text_color(white()))
-                    .child("Back to thread")
+                button("back", "Back to chat")
+                    .small()
                     .acts_on(Fixed)
                     .on_click(cx.listener(|this, _, window, cx| this.show(Page::Chat, window, cx))),
             );
@@ -858,7 +1045,6 @@ impl Shell {
                     .flex_1()
                     .min_h_0()
                     .pb(px(10.))
-                    .bg(rgb(0x17171e))
                     .child(space.graph.clone()),
             )
             .child(
@@ -866,8 +1052,7 @@ impl Shell {
                     .text_center()
                     .pb(px(18.))
                     .text_size(px(12.))
-                    .text_color(rgb(0xaba9b7))
-                    .bg(rgb(0x17171e))
+                    .text_color(ui::MUTED)
                     .child("Two-finger scroll to spin  ·  Click to stop  ·  Hover for a path"),
             )
     }
@@ -923,7 +1108,13 @@ impl Shell {
         }
     }
 
-    fn sidebar_rail(&self, sidebar: Size<Pixels>, frame: &SlideFrame, window: &Window) -> Div {
+    fn sidebar_rail(
+        &self,
+        sidebar: Size<Pixels>,
+        frame: &SlideFrame,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let panels = div()
             .relative()
             .flex_1()
@@ -944,6 +1135,10 @@ impl Shell {
             .flex_col()
             .pb(px(10.))
             .child(panels)
+            .when(!self.sidebar_collapsed, |rail| {
+                let bar = self.undo_bar(cx);
+                rail.children(bar.map(|bar| bar.mx(px(14.)).my(px(6.))))
+            })
             .child(
                 div()
                     .h(px(42.))
@@ -953,10 +1148,21 @@ impl Shell {
     }
 }
 
+/// Why there is no folder picker, and what to do about it.
+fn no_picker(error: &str) -> &'static str {
+    if error.contains("xdg-desktop-portal") {
+        "This desktop has no folder picker. Install xdg-desktop-portal-gtk and sign in again, or \
+         start Globe in a terminal with a folder: globe ~/my-project"
+    } else {
+        "Couldn’t open the folder picker. Try again, or start Globe in a terminal with a folder: \
+         globe ~/my-project"
+    }
+}
+
 fn window_button(
     id: &'static str,
     label: &'static str,
-    symbol: &'static str,
+    icon: Glyph,
     action: fn(&mut Window),
 ) -> Stateful<Div> {
     div()
@@ -969,7 +1175,6 @@ fn window_button(
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(20.))
         .text_color(rgb(0xe8e8ed))
         .cursor_pointer()
         .hover(|button| button.bg(rgba(0xffffff22)))
@@ -982,17 +1187,17 @@ fn window_button(
             cx.stop_propagation();
             action(window);
         })
-        .child(symbol)
+        .child(icon.draw(px(18.), rgb(0xe8e8ed)))
 }
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         work::drew(Part::Window);
         // Every way to change the space or its theme ends in a render, so the colour follows here.
-        let ink = self.spaces[self.active].project.theme.palette().ink;
-        if cx.global::<Accent>().0 != ink {
-            cx.set_global(Accent(ink));
-        }
+        ui::enter(match self.welcome {
+            Some(_) => welcome::THEME,
+            None => self.spaces[self.active].project.theme,
+        });
         let viewport = window.viewport_size();
         let width = self.sidebar_size(window).width;
         let collapsed = self.sidebar_collapsed && self.panel.is_none();
@@ -1011,8 +1216,8 @@ impl Render for Shell {
             .font_family(".SystemUIFont")
             .text_color(rgb(0xf2f2f4))
             .track_focus(&self.focus)
-            .on_action(cx.listener(Self::quit))
-            .on_action(cx.listener(Self::stop_and_quit))
+            .children(self.question_view(cx))
+            .map(|root| Self::text_size_keys(root, cx))
             .when(
                 cfg!(target_os = "linux")
                     && matches!(window.window_decorations(), Decorations::Client { .. })
@@ -1029,55 +1234,28 @@ impl Render for Shell {
                                 .child(window_button(
                                     "window-minimize",
                                     "Minimize",
-                                    "−",
+                                    glyph::MINUS,
                                     |window| window.minimize_window(),
                                 ))
                                 .child(window_button(
                                     "window-maximize",
                                     "Maximize or restore",
-                                    "□",
+                                    glyph::BOX,
                                     |window| window.zoom_window(),
                                 ))
-                                .child(window_button("window-close", "Close", "×", |window| {
-                                    window.remove_window()
-                                })),
+                                .child(window_button(
+                                    "window-close",
+                                    "Close",
+                                    glyph::CLOSE,
+                                    leave::close,
+                                )),
                         )
                         .with_priority(2),
                     )
                 },
             );
-        if let Some(stage) = self.importing {
-            return root
-                .bg(rgb(0x1b1b1f))
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(15.))
-                .child(
-                    self.spaces[self.active]
-                        .project
-                        .theme
-                        .backdrop(&self.grain, None),
-                )
-                .child(
-                    svg()
-                        .data(include_bytes!("../../../assets/globe-mark.svg"))
-                        .size(px(68.))
-                        .text_color(rgb(0xd1ffed)),
-                )
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(24.))
-                        .child("Importing projects"),
-                )
-                .child(
-                    div()
-                        .debug_selector(|| "import-progress".into())
-                        .text_size(px(14.))
-                        .child(stage),
-                );
+        if let Some(import) = &self.importing {
+            return self.import_view(import, root, cx);
         }
         if let Some(step) = self.welcome {
             return root
@@ -1086,49 +1264,63 @@ impl Render for Shell {
                         (welcome::Step::Accounts, "enter") => {
                             this.welcome_step(welcome::Step::Projects, w, cx)
                         }
-                        (welcome::Step::Projects, "escape") => {
-                            this.welcome_step(welcome::Step::Accounts, w, cx)
+                        (welcome::Step::Projects, "enter")
+                            if this.picker.as_ref().is_none_or(|p| p.selected().is_empty()) =>
+                        {
+                            this.choose_folder(w, cx)
                         }
+                        (welcome::Step::Projects, "escape") => {
+                            if !this
+                                .picker
+                                .as_mut()
+                                .is_some_and(imports::Picker::close_options)
+                            {
+                                this.welcome_step(welcome::Step::Accounts, w, cx)
+                            }
+                        }
+                        (welcome::Step::New, "escape") => this.leave_new_project(w, cx),
                         _ => return,
                     }
                     cx.stop_propagation();
                 }))
                 .child(self.welcome_view(step, viewport, cx));
         }
-        root = root.on_action(cx.listener(|this, _: &OpenSettings, w, cx| {
-            this.commands = None;
-            this.open_settings(w, cx)
-        }));
+        let asking = self.question.is_some();
+        if !asking {
+            root = root
+                .on_action(cx.listener(|this, _: &OpenSettings, w, cx| {
+                    this.commands = None;
+                    this.open_settings(w, cx)
+                }))
+                .on_action(cx.listener(|this, _: &ShowShortcuts, w, cx| {
+                    this.commands = None;
+                    this.open_panel(Panel::Shortcuts, w, cx);
+                }))
+                .capture_action(cx.listener(|this, _: &OpenCommands, w, cx| {
+                    cx.stop_propagation();
+                    if this.panel.is_some() {
+                        this.close_settings(w, cx);
+                    }
+                    this.toggle_commands(w, cx);
+                }));
+            root = Self::undo_key(root, cx);
+        }
         if let Some(panel) = self.panel {
             let ink = self.spaces[self.active].project.theme.palette().ink;
             return root
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                    if event.keystroke.key == "escape" {
-                        if this.profile.is_some() {
-                            this.escape_profile(window, cx);
-                        } else {
-                            this.close_settings(window, cx);
-                        }
-                        cx.stop_propagation();
-                    }
-                }))
+                .when(!asking, |root| Self::settings_keys(root, cx))
                 .child(self.settings_view(panel, viewport, width, cx))
                 .child(self.title_bar(width, ink, cx))
                 .child(self.sidebar_handle(width, cx));
         }
-        root = root.capture_action(cx.listener(|this, _: &OpenCommands, w, cx| {
-            cx.stop_propagation();
-            this.toggle_commands(w, cx);
-        }));
-        if self.commands.is_none() {
+        if self.commands.is_none() && !asking {
             root = root
                 .on_action(cx.listener(|this, _: &ShowWelcome, w, cx| {
                     this.slide = None;
                     this.welcome_step(welcome::Step::Accounts, w, cx);
                 }))
                 .on_action(cx.listener(|this, _: &ImportProjects, w, cx| {
-                    this.open_settings(w, cx);
-                    this.select_panel(Panel::Import, w, cx);
+                    this.open_panel(Panel::Import, w, cx);
                 }))
                 .on_action(cx.listener(|this, _: &ToggleSidebar, w, cx| this.toggle_sidebar(w, cx)))
                 .on_action(cx.listener(|this, _: &ToggleTerminal, w, cx| {
@@ -1164,6 +1356,9 @@ impl Render for Shell {
                         cx.stop_propagation();
                     }
                 }));
+            root = Self::keyboard(root, cx);
+            root = Self::answer_keys(root, cx);
+            root = Self::reading_keys(root, cx);
         }
         let listener = cx.listener(Self::on_swipe);
         root = root.child(
@@ -1189,7 +1384,7 @@ impl Render for Shell {
                     .size_full()
                     .flex()
                     .when(!collapsed, |s| {
-                        s.child(self.sidebar_rail(size(width, viewport.height), &frame, window))
+                        s.child(self.sidebar_rail(size(width, viewport.height), &frame, window, cx))
                     })
                     .child(
                         div()
@@ -1205,6 +1400,14 @@ impl Render for Shell {
             )
             .when(collapsed, |s| {
                 s.child(self.peek_view(size(width, viewport.height), &frame, window, cx))
+                    // In the free strip above the card.
+                    .children(self.undo_bar(cx).map(|bar| {
+                        let room = viewport.width - width - px(130.);
+                        bar.absolute()
+                            .top(px(4.))
+                            .left(width)
+                            .max_w(room.clamp(px(180.), px(320.)))
+                    }))
             })
             .child(self.title_bar(width, frame.palette.ink, cx))
             .when(!collapsed && self.slide.is_none(), |s| {
@@ -1215,16 +1418,22 @@ impl Render for Shell {
     }
 }
 
+mod answer_keys;
 mod board;
 mod commands;
 mod dial;
 mod finder;
 mod host;
 mod imports;
+mod keyboard;
+mod leave;
+mod new_project;
+mod notify;
 mod pane;
 mod peek;
 mod phone;
 mod profile;
+mod reading;
 mod settings;
 mod shortcuts;
 mod sidebar;
@@ -1236,6 +1445,7 @@ mod team;
 mod thread_groups;
 mod thread_menu;
 mod threads;
+mod undo;
 mod unread;
 mod username;
 mod welcome;

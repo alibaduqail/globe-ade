@@ -9,7 +9,7 @@ use crate::{
     live::chunks::Body,
     logo, models,
     press::{Press, Serial},
-    theme::Accent,
+    ui::{self, Shade, button},
 };
 use globe_core::readable::visible;
 use globe_engine::board::{Agent, By, Fact, Post, Seat, TaskId, TaskState};
@@ -18,36 +18,11 @@ use gpui_component::text::{TextView, TextViewState};
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use std::rc::Rc;
 
-pub(super) const MUTED: u32 = 0xa5a1b3;
 const AVATAR: f32 = 30.;
 const GAP: f32 = 11.;
 /// A longer post shows its start until the user asks for the rest.
 const START_BYTES: usize = 2200;
 const START_LINES: usize = 26;
-
-pub(super) fn small(id: &'static str, title: impl Into<SharedString>) -> Stateful<Div> {
-    let title = title.into();
-    div()
-        .id(id)
-        .debug_selector(move || id.into())
-        .role(Role::Button)
-        .aria_label(title.clone())
-        .tab_index(0)
-        .focus_visible(|s| s.border_1().border_color(rgba(0xffffffb0)))
-        .flex()
-        .items_center()
-        .justify_center()
-        .flex_shrink_0()
-        .h(px(25.))
-        .px(px(10.))
-        .rounded(px(7.))
-        .text_size(px(12.))
-        .cursor_pointer()
-        .text_color(rgb(0xe6e4ee))
-        .bg(rgba(0xffffff17))
-        .hover(|s| s.opacity(0.82))
-        .child(title)
-}
 
 /// Whether an agent is in a turn.
 pub(super) fn dot(working: bool) -> Div {
@@ -56,24 +31,24 @@ pub(super) fn dot(working: bool) -> Div {
         .flex_shrink_0()
         .rounded_full()
         .map(|dot| match working {
-            true => dot.bg(rgb(0x7fd6a4)),
-            false => dot.border_1().border_color(rgba(0xffffff70)),
+            true => dot.bg(ui::GOOD),
+            false => dot.border_1().border_color(ui::FAINT),
         })
 }
 
-pub(super) fn state_color(state: TaskState) -> u32 {
+pub(super) fn state_color(state: TaskState) -> Shade {
     match state {
-        TaskState::Assigned => 0xcecad9,
-        TaskState::Working => 0x7fd6a4,
-        TaskState::Ready => 0xf2c66d,
-        TaskState::Blocked => 0xffaca9,
-        TaskState::Done | TaskState::Dropped => 0x9a96a6,
+        TaskState::Assigned => ui::MUTED,
+        TaskState::Working => ui::GOOD,
+        TaskState::Ready => ui::WARNING,
+        TaskState::Blocked => ui::DANGER,
+        TaskState::Done | TaskState::Dropped => ui::FAINT,
     }
 }
 
 /// A filled dot is a task that somebody has to do something for, or is doing.
 pub(super) fn state_dot(state: TaskState, working: bool) -> Div {
-    let color = rgb(state_color(state));
+    let color = state_color(state);
     let filled = working || !matches!(state, TaskState::Assigned | TaskState::Dropped);
     let dot = div().size(px(8.)).flex_shrink_0().rounded_full();
     match filled {
@@ -189,8 +164,8 @@ pub(super) fn blocks(
         .w_full()
         .min_w_0()
         .overflow_hidden()
-        .text_size(px(14.))
-        .line_height(px(21.));
+        .text_size(ui::pt(14.))
+        .line_height(ui::pt(21.));
     for part in 0..shown {
         let words = body.part(part);
         let key = (name.clone(), part);
@@ -239,8 +214,8 @@ pub(super) fn signed(
     let quiet = |text: String| {
         div()
             .flex_shrink_0()
-            .text_size(px(12.))
-            .text_color(rgb(MUTED))
+            .text_size(ui::pt(12.))
+            .text_color(ui::MUTED)
             .child(text)
     };
     div()
@@ -264,7 +239,7 @@ pub(super) fn signed(
                             div()
                                 .min_w_0()
                                 .truncate()
-                                .text_size(px(14.))
+                                .text_size(ui::pt(14.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(name),
                         )
@@ -303,7 +278,8 @@ impl Channel {
             let title = if open { "Show less" } else { "Show more" };
             column.child(
                 div().flex().pt(px(6.)).child(
-                    small("show-more", title)
+                    button("show-more", title)
+                        .small()
                         .acts_on(Serial(seq as usize))
                         .on_click(cx.listener(|this, seq: &Serial, _, cx| {
                             this.show_whole(seq.0 as u64, cx);
@@ -355,9 +331,9 @@ impl Channel {
                 return line
                     .pl(px(18. + AVATAR + GAP))
                     .py(px(4.))
-                    .text_size(px(12.))
-                    .line_height(px(17.))
-                    .text_color(rgb(MUTED))
+                    .text_size(ui::pt(12.))
+                    .line_height(ui::pt(17.))
+                    .text_color(ui::MUTED)
                     .child(format!("{text} · {time}"))
                     .into_any_element();
             }
@@ -385,7 +361,7 @@ impl Channel {
                 let (text, choices) = asked(board, seq, &post.fact);
                 let words = self.text(seq, post.by, &text, false, window, cx);
                 let buttons = (answer != rows::Answer::Skipped)
-                    .then(|| options(&self.board, seq, &choices, answer, cx));
+                    .then(|| options(&self.board, seq, &choices, answer));
                 let content = div()
                     .flex()
                     .flex_col()
@@ -399,8 +375,8 @@ impl Channel {
             } => {
                 let words = if removed {
                     div()
-                        .text_size(px(13.))
-                        .text_color(rgb(MUTED))
+                        .text_size(ui::pt(13.))
+                        .text_color(ui::MUTED)
                         .child("You removed this post.")
                 } else {
                     let text = rows::says(&post.fact).unwrap_or_default().to_owned();
@@ -412,7 +388,6 @@ impl Channel {
                     Fact::Posted { needs_user, .. } => (None, needs_user),
                     _ => (None, false),
                 };
-                let accent = cx.global::<Accent>().0;
                 let joined = joined && moved.is_none();
                 let aside = moved.map(|to| chip(to, post.by));
                 let row = self.written(joined, &post, aside, words.into_any_element(), cx);
@@ -427,7 +402,7 @@ impl Channel {
                                 .pb(px(8.))
                                 .my(px(3.))
                                 .rounded(px(9.))
-                                .bg(accent.opacity(0.1))
+                                .bg(ui::SELECTED)
                                 .child(row),
                         )
                         .into_any_element();
@@ -441,7 +416,7 @@ impl Channel {
 
     fn day(&self, date: Date) -> Div {
         let name = day_name(date, &self.zone);
-        let rule = || div().flex_1().h(px(1.)).bg(rgba(0xffffff14));
+        let rule = || div().flex_1().h(px(1.)).bg(ui::BORDER);
         div()
             .debug_selector(|| "board-day".into())
             .flex()
@@ -449,8 +424,8 @@ impl Channel {
             .gap(px(10.))
             .pt(px(12.))
             .pb(px(4.))
-            .text_size(px(12.))
-            .text_color(rgb(MUTED))
+            .text_size(ui::pt(12.))
+            .text_color(ui::MUTED)
             .child(rule())
             .child(name)
             .child(rule())
@@ -491,15 +466,15 @@ impl Channel {
             .gap(px(5.))
             .rounded(px(11.))
             .border_1()
-            .border_color(rgba(0xffffff1c))
+            .border_color(ui::BORDER)
             .bg(rgba(0xffffff0a))
             .cursor_pointer()
-            .hover(|s| s.bg(rgba(0xffffff14)))
+            .hover(|s| s.bg(ui::HOVER))
             .child(
                 div()
                     .line_clamp(2)
-                    .text_size(px(14.))
-                    .line_height(px(19.))
+                    .text_size(ui::pt(14.))
+                    .line_height(ui::pt(19.))
                     .font_weight(FontWeight::MEDIUM)
                     .child(title),
             )
@@ -508,18 +483,13 @@ impl Channel {
                     .flex()
                     .items_center()
                     .gap(px(7.))
-                    .text_size(px(12.))
-                    .text_color(rgb(MUTED))
+                    .text_size(ui::pt(12.))
+                    .text_color(ui::MUTED)
                     .child(state_dot(state, working))
                     .child(who(board, agent))
                     .child(div().flex_shrink_0().child(format!("· {doing}")))
                     .child(div().flex_1())
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_color(cx.global::<Accent>().0)
-                            .child(count),
-                    ),
+                    .child(div().flex_shrink_0().text_color(ui::ACCENT).child(count)),
             )
             .acts_on((board_id(&self.board), Serial(id.0 as usize)))
             .on_click(
@@ -552,14 +522,14 @@ impl Channel {
             .my(px(8.))
             .pl(px(13.))
             .border_l_2()
-            .border_color(cx.global::<Accent>().0.opacity(0.75))
+            .border_color(ui::ACCENT)
             .flex()
             .flex_col()
             .gap(px(5.))
             .child(
                 div()
-                    .text_size(px(12.))
-                    .text_color(rgb(MUTED))
+                    .text_size(ui::pt(12.))
+                    .text_color(ui::MUTED)
                     .child(heading),
             )
             .child(words)
@@ -593,9 +563,9 @@ fn chip(to: TaskState, by: By) -> Div {
         .flex_shrink_0()
         .px(px(7.))
         .rounded(px(5.))
-        .bg(rgb(state_color(to)).opacity(0.16))
-        .text_size(px(11.))
-        .text_color(rgb(state_color(to)))
+        .bg(Rgba::from(state_color(to)).opacity(0.16))
+        .text_size(ui::pt(11.))
+        .text_color(state_color(to))
         .child(words)
 }
 

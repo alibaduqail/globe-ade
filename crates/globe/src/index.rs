@@ -3,13 +3,13 @@
 //! References are matched as text, so this follows ordinary code and not every construct a compiler
 //! accepts. A reference only becomes a link when it resolves to a listed file.
 
-use ignore::WalkBuilder;
+use crate::files::Listing;
 use regex::{Captures, Regex};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     ffi::OsStr,
     fs::{self, File, Metadata},
-    io::{self, Read as _},
+    io::Read as _,
     mem,
     os::unix::fs::MetadataExt as _,
     path::{Component, Path, PathBuf},
@@ -19,8 +19,6 @@ use std::{
 
 /// The most files a snapshot lists.
 const MAX_FILES: usize = 320;
-/// The most files and folders a scan looks at before it stops.
-const MAX_VISITED: usize = 20_000;
 /// How much of each file is searched for references.
 const MAX_SOURCE_BYTES: u64 = 128 * 1024;
 
@@ -30,7 +28,9 @@ pub(crate) struct Snapshot {
     pub files: Vec<PathBuf>,
     /// Indices into `files`, from the file that holds the reference to the file it names.
     pub links: Vec<(usize, usize)>,
-    /// Whether the folder has more files than are listed.
+    /// How many files of the folder could be listed.
+    pub total: usize,
+    /// Whether there are even more, which nobody counted.
     pub limited: bool,
 }
 
@@ -39,8 +39,8 @@ type Sources = HashMap<PathBuf, (Option<Stamp>, Source)>;
 
 /// A project folder, and what earlier scans found written in its files.
 ///
-/// Only the text of a file is remembered. Every scan lists the folder and resolves the references
-/// again, because both depend on more than the files that changed.
+/// Only the text of a file is remembered. Every scan resolves the references again, because they
+/// depend on more than the files that changed.
 pub(crate) struct Index {
     root: PathBuf,
     sources: Sources,
@@ -54,12 +54,11 @@ impl Index {
         }
     }
 
-    /// Lists the files under the folder and links the ones that reference each other.
+    /// Picks files from the list of the folder and links the ones that reference each other.
     ///
-    /// Files that cannot be read are listed without links. Only an unreadable folder is an error.
-    pub(crate) fn scan(&mut self) -> io::Result<Snapshot> {
-        fs::read_dir(&self.root)?;
-        let (files, limited) = list(&self.root);
+    /// Files that cannot be read are listed without links.
+    pub(crate) fn scan(&mut self, listing: &Listing) -> Snapshot {
+        let (files, total) = pick(listing);
         let mut known = mem::take(&mut self.sources);
         for path in &files {
             if let Some(language) = Language::of(path)
@@ -69,18 +68,19 @@ impl Index {
             }
         }
         let links = links(&files, &self.sources);
-        Ok(Snapshot {
+        Snapshot {
             files,
             links,
-            limited,
-        })
+            total,
+            limited: listing.limit().is_some(),
+        }
     }
 }
 
 /// Scans `root` with nothing remembered.
 #[cfg(test)]
-pub(crate) fn scan(root: &Path) -> io::Result<Snapshot> {
-    Index::new(root.to_owned()).scan()
+pub(crate) fn scan(root: &Path) -> Result<Snapshot, String> {
+    Ok(Index::new(root.to_owned()).scan(&Listing::of(root)?))
 }
 
 /// Identifies one state of a file's contents.
@@ -191,57 +191,35 @@ fn is_skipped(name: &OsStr) -> bool {
     name.starts_with('.') || NOISY_FOLDERS.contains(&&*name)
 }
 
-/// Whether a change to `path`, relative to the project folder, can change what a scan returns.
-///
-/// It says yes when it is not sure, such as for a path that an ignore file covers.
-pub(crate) fn affects_scan(path: &Path) -> bool {
-    // Ignore files are hidden, but they decide what the folder around them lists.
-    let place = if path.ends_with(".git/info/exclude") {
-        path.ancestors().nth(3).unwrap_or(path)
-    } else if path.ends_with(".gitignore") || path.ends_with(".ignore") {
-        folder_of(path)
-    } else {
-        path
-    };
-    !place.iter().any(is_skipped)
-}
-
-/// Returns the sorted files to show, and whether any were left out.
-fn list(root: &Path) -> (Vec<PathBuf>, bool) {
-    let walk = WalkBuilder::new(root)
-        .require_git(false)
-        .sort_by_file_name(|a, b| a.cmp(b))
-        .filter_entry(|entry| {
-            // An ignore file can re-include a hidden file, such as with `!.env`.
-            entry.depth() == 0 || !is_skipped(entry.file_name())
-        })
-        .build();
-    let mut files = Vec::new();
-    let mut limited = false;
-    for (visited, entry) in walk.enumerate() {
-        if visited == MAX_VISITED {
-            limited = true;
-            break;
-        }
-        if let Ok(entry) = entry
-            && entry.file_type().is_some_and(|kind| kind.is_file())
-            && let Ok(path) = entry.path().strip_prefix(root)
-            && is_listed(path)
-        {
-            files.push(path.to_path_buf());
-        }
-    }
-    if files.len() > MAX_FILES {
-        limited = true;
-        // Code comes before data, and files near the root come before deep ones.
+/// Returns the sorted files to show, and how many there were to pick from.
+fn pick(listing: &Listing) -> (Vec<PathBuf>, usize) {
+    let files = listing.paths.iter().filter(|path| {
+        !path.iter().any(is_skipped) && is_listed(path) && !listing.links.contains_key(*path)
+    });
+    let mut files: Vec<_> = files.collect();
+    let total = files.len();
+    if total > MAX_FILES {
+        // Code comes before data, and files near the root come before deep ones. The folders at
+        // the root take turns, so that each of them is on the map.
+        files.sort_by_cached_key(|path| {
+            (
+                Language::of(path).is_none(),
+                path.components().count(),
+                *path,
+            )
+        });
+        let mut turns = HashMap::new();
         files.sort_by_cached_key(|path| {
             let is_data = Language::of(path).is_none();
-            (is_data, path.components().count(), path.clone())
+            let part = path.parent().and_then(|folder| folder.iter().next());
+            let turn = turns.entry((is_data, part)).or_insert(0);
+            *turn += 1;
+            (is_data, *turn)
         });
         files.truncate(MAX_FILES);
     }
     files.sort();
-    (files, limited)
+    (files.into_iter().cloned().collect(), total)
 }
 
 fn is_listed(path: &Path) -> bool {
@@ -940,11 +918,10 @@ fn imported_names(list: &str) -> impl Iterator<Item = &str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Index, MAX_FILES, Snapshot, Source, affects_scan, scan};
+    use super::{Index, Listing, MAX_FILES, Snapshot, Source, scan};
     use std::{
         env,
         fs::{self, File, FileTimes, Permissions},
-        io::ErrorKind,
         os::unix::fs::{PermissionsExt as _, symlink},
         path::{Path, PathBuf},
         process, thread,
@@ -969,6 +946,10 @@ mod tests {
 
         fn scan(&self) -> Snapshot {
             scan(&self.0).unwrap()
+        }
+
+        fn rescan(&self, index: &mut Index) -> Snapshot {
+            index.scan(&Listing::of(&self.0).unwrap())
         }
 
         /// The links as `from -> to`, in order.
@@ -1034,8 +1015,7 @@ mod tests {
 
     #[test]
     fn a_missing_folder_is_an_error() {
-        let error = scan(Path::new("/nonexistent/globe")).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::NotFound);
+        assert!(scan(Path::new("/nonexistent/globe")).is_err());
     }
 
     #[test]
@@ -1047,8 +1027,23 @@ mod tests {
 
         let snapshot = project.scan();
         assert_eq!(snapshot.files.len(), MAX_FILES);
-        assert!(snapshot.limited);
+        assert_eq!(snapshot.total, MAX_FILES + 2);
         assert_eq!(project.links(), ["z/deep/a.js -> z/deep/b.js"]);
+    }
+
+    #[test]
+    fn every_folder_of_a_large_project_is_on_the_map() {
+        let names: Vec<_> = ["apps", "web", "zebra"]
+            .iter()
+            .flat_map(|top| (0..MAX_FILES).map(move |n| format!("{top}/src/{n}.ts")))
+            .collect();
+        let files: Vec<_> = names.iter().map(|name| (name.as_str(), "")).collect();
+        let snapshot = Project::new("fair", &files).scan();
+        assert_eq!(snapshot.files.len(), MAX_FILES);
+        for top in ["apps", "web", "zebra"] {
+            let shown = snapshot.files.iter().filter(|path| path.starts_with(top));
+            assert!(shown.count() >= MAX_FILES / 3, "{top}");
+        }
     }
 
     #[test]
@@ -1387,12 +1382,12 @@ mod tests {
         ];
 
         let mut index = Index::new(root.clone());
-        index.scan().unwrap();
+        project.rescan(&mut index);
         let mut results = Vec::new();
         for (step, change) in steps {
             thread::sleep(pause);
             change();
-            let snapshot = index.scan().unwrap();
+            let snapshot = project.rescan(&mut index);
             assert_eq!(snapshot, project.scan(), "{step}");
             results.push(snapshot);
         }
@@ -1423,48 +1418,18 @@ mod tests {
         );
         thread::sleep(Duration::from_millis(30));
         let mut index = Index::new(project.0.clone());
-        index.scan().unwrap();
+        project.rescan(&mut index);
         // Forget what the files say without telling the index that they changed.
         for (_, source) in index.sources.values_mut() {
             *source = Source::Paths(Vec::new());
         }
-        assert_eq!(index.scan().unwrap().links, []);
+        assert_eq!(project.rescan(&mut index).links, []);
         fs::write(project.0.join("b.js"), "import './c.js'").unwrap();
-        assert_eq!(index.scan().unwrap().links, [(1, 2)]);
+        assert_eq!(project.rescan(&mut index).links, [(1, 2)]);
         // The clock may not have ticked since that write, so nothing is assumed about it yet.
         assert!(index.sources[Path::new("b.js")].0.is_none());
         fs::remove_file(project.0.join("c.js")).unwrap();
-        index.scan().unwrap();
+        project.rescan(&mut index);
         assert_eq!(index.sources.len(), 2);
-    }
-
-    #[test]
-    fn only_paths_a_scan_never_lists_are_skipped() {
-        for path in [
-            "",
-            "src",
-            "src/lib.rs",
-            "debug.log",
-            ".gitignore",
-            "src/.gitignore",
-            "src/.ignore",
-            ".git/info/exclude",
-            "nested/.git/info/exclude",
-        ] {
-            assert!(affects_scan(Path::new(path)), "{path}");
-        }
-        for path in [
-            ".git/index",
-            ".git/refs/heads/main",
-            "target/debug/app",
-            "web/node_modules/x/index.js",
-            "node_modules/x/.gitignore",
-            ".venv/lib/.gitignore",
-            "target/x/.git/info/exclude",
-            ".env",
-            ".next/server.js",
-        ] {
-            assert!(!affects_scan(Path::new(path)), "{path}");
-        }
     }
 }

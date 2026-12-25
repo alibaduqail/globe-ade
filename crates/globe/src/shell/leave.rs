@@ -1,0 +1,355 @@
+//! Asks before Globe quits or a space goes while agents are at work there. The
+//! agents of a host can also go on without the window.
+use super::{Shell, Space, host::Says};
+use crate::ui::{self, button};
+use gpui::{prelude::*, *};
+use gpui_component::FocusTrapElement as _;
+use std::time::{Duration, Instant};
+
+/// A second click on what opened the question must not answer it.
+const SETTLE: Duration = Duration::from_millis(500);
+/// As many threads as the question names.
+const NAMED: usize = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Leave {
+    Quit,
+    Remove(EntityId),
+}
+
+pub(super) struct Question {
+    leave: Leave,
+    asked: Instant,
+    focus: FocusHandle,
+    previous: Option<FocusHandle>,
+}
+
+/// What would stop, in the order of the sidebar.
+#[derive(Default)]
+struct Work {
+    working: usize,
+    waiting: usize,
+    names: Vec<String>,
+}
+
+impl Work {
+    fn of<'a>(spaces: impl Iterator<Item = &'a Space>, cx: &App) -> Self {
+        let mut work = Self::default();
+        for space in spaces {
+            for thread in &space.threads {
+                thread.read(cx).with_summary(|chat| {
+                    if !chat.at_work {
+                        return;
+                    }
+                    if chat.needs_attention {
+                        work.waiting += 1;
+                    } else {
+                        work.working += 1;
+                    }
+                    let name = space.project.name();
+                    work.names.push(format!("{name}  ·  {}", chat.title));
+                });
+            }
+        }
+        work
+    }
+
+    fn count(&self) -> usize {
+        self.working + self.waiting
+    }
+
+    /// Such as "2 agents are still working and 1 is waiting for your answer."
+    fn sentence(&self) -> String {
+        let agents = |count| if count == 1 { "agent is" } else { "agents are" };
+        match (self.working, self.waiting) {
+            (0, 0) => "The agents have finished.".into(),
+            (n, 0) => format!("{n} {} still working.", agents(n)),
+            (0, n) => format!("{n} {} waiting for your answer.", agents(n)),
+            (n, m) => format!(
+                "{n} {} still working and {m} {} waiting for your answer.",
+                agents(n),
+                if m == 1 { "is" } else { "are" }
+            ),
+        }
+    }
+}
+
+/// Quits, unless a window has something to ask first.
+pub(super) fn quit(cx: &mut App) {
+    quit_unless(cx, Shell::asks_to_quit);
+}
+
+/// Quits, and ends the agents of the host too.
+pub(super) fn stop_and_quit(cx: &mut App) {
+    quit_unless(cx, |shell, _, _| {
+        shell.host.stop = true;
+        false
+    });
+}
+
+fn quit_unless(
+    cx: &mut App,
+    asks: impl Fn(&mut Shell, &mut Window, &mut Context<Shell>) -> bool + 'static,
+) {
+    // The window that a key came from is in use until this returns.
+    cx.defer(move |cx| {
+        for window in cx.windows() {
+            let asks = window.update(cx, |root, window, cx| {
+                let view = match root.downcast::<gpui_component::Root>() {
+                    Ok(root) => root.read(cx).view().clone(),
+                    Err(view) => view,
+                };
+                let shell = view.downcast::<Shell>().ok();
+                shell.is_some_and(|shell| shell.update(cx, |s, cx| asks(s, window, cx)))
+            });
+            if asks.unwrap_or(false) {
+                return;
+            }
+        }
+        cx.quit();
+    });
+}
+
+/// Closes a window as its close button does.
+pub(super) fn close(window: &mut Window) {
+    window.on_next_frame(|window, cx| {
+        let root = window.root::<gpui_component::Root>().flatten();
+        let shell = root.and_then(|root| root.read(cx).view().clone().downcast::<Shell>().ok());
+        let stays = |shell: Entity<Shell>| shell.update(cx, |s, cx| s.stays_open(window, cx));
+        if !shell.is_some_and(stays) {
+            cx.quit();
+        }
+    });
+    window.refresh();
+}
+
+impl Shell {
+    /// Whether closing the window has to wait for the user. The agents of a host
+    /// go on without it, so that asks nothing.
+    pub(super) fn stays_open(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        !self.host.apart() && self.asks_to_quit(window, cx)
+    }
+
+    /// Whether quitting now would end something, or leave it running unseen.
+    fn has_work(&self, cx: &App) -> bool {
+        Work::of(self.spaces.iter(), cx).count() > 0
+            || self.host.apart()
+                && (self.engine.working() > 0
+                    || self.phone.read(cx).is_on()
+                    // It isn't linked while it still finishes its turns, so they
+                    // aren't counted.
+                    || self.host.says == Says::Updating)
+    }
+
+    /// Whether Globe has to stay open until the user has answered.
+    pub(super) fn asks_to_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.has_work(cx) {
+            self.host.stop = true;
+            return false;
+        }
+        self.ask(Leave::Quit, window, cx);
+        // It may be behind other windows, or in the Dock.
+        window.activate_window();
+        true
+    }
+
+    /// Removes a space. If agents are at work there, asks first.
+    pub(super) fn remove_or_ask(
+        &mut self,
+        space: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.find(space) else {
+            return;
+        };
+        if Work::of(self.spaces[index..=index].iter(), cx).count() > 0 {
+            self.ask(Leave::Remove(space), window, cx);
+        } else if !self.just_took(cx) {
+            self.remove(space, window, cx);
+        }
+    }
+
+    fn ask(&mut self, leave: Leave, window: &mut Window, cx: &mut Context<Self>) {
+        let previous = match self.question.take() {
+            Some(question) => question.previous,
+            None => window.focused(cx),
+        };
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        self.question = Some(Question {
+            leave,
+            asked: cx.background_executor().now(),
+            focus,
+            previous,
+        });
+        cx.notify();
+    }
+
+    fn stay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(question) = self.question.take() else {
+            return;
+        };
+        match question.previous {
+            Some(focus) => focus.focus(window, cx),
+            None => self.focus_page(window, cx),
+        }
+        cx.notify();
+    }
+
+    fn go(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        let Some(question) = self.question.take_if(|q| now - q.asked >= SETTLE) else {
+            return;
+        };
+        match question.leave {
+            Leave::Quit => {
+                self.host.stop = true;
+                cx.quit();
+            }
+            Leave::Remove(space) => self.remove(space, window, cx),
+        }
+        cx.notify();
+    }
+
+    /// Closes the window. The host goes on.
+    fn keep_working(&mut self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        if self.question.take_if(|q| now - q.asked >= SETTLE).is_some() {
+            cx.quit();
+        }
+    }
+
+    pub(super) fn question_view(&self, cx: &mut Context<Self>) -> Option<Deferred> {
+        let question = self.question.as_ref()?;
+        let goes_on = question.leave == Leave::Quit && self.host.apart();
+        let (title, does, spaces, consequence, answer) = match question.leave {
+            Leave::Quit if goes_on => (
+                "Quit Globe?".to_owned(),
+                "Quitting stops",
+                &self.spaces[..],
+                "Or close only the window. Then the work goes on while this computer is awake, \
+                 and the next window shows it.",
+                "Stop everything and quit",
+            ),
+            Leave::Quit => (
+                "Quit Globe?".to_owned(),
+                "Quitting stops",
+                &self.spaces[..],
+                "Globe keeps your threads and what the agents wrote so far.",
+                "Quit",
+            ),
+            Leave::Remove(space) => {
+                let index = self.find(space)?;
+                (
+                    format!("Remove {}?", self.spaces[index].project.name()),
+                    "Removing the space stops",
+                    &self.spaces[index..=index],
+                    "Your files and threads stay. Add the folder again to get the threads back.",
+                    "Remove",
+                )
+            }
+        };
+        let work = Work::of(spaces.iter(), cx);
+        let mut happens = match self.host.says {
+            Says::Updating if goes_on => {
+                "Agents that started before the update may still be working.".to_owned()
+            }
+            _ if goes_on && work.count() == 0 => String::new(),
+            _ => work.sentence(),
+        };
+        if work.count() > 0 {
+            let them = if work.count() == 1 { "it" } else { "them" };
+            happens = format!("{happens} {does} {them}.");
+        }
+        if goes_on && self.phone.read(cx).is_on() {
+            let and = if happens.is_empty() { "" } else { " " };
+            happens = format!("{happens}{and}Phone access is on, and stopping ends it.");
+        }
+        let more = work.names.len().saturating_sub(NAMED);
+        let names = work.names.into_iter().take(NAMED);
+        let names = names.chain((more > 0).then(|| format!("and {more} more")));
+        let card =
+            div()
+                .id("question")
+                .debug_selector(|| "question".into())
+                .role(Role::AlertDialog)
+                .aria_label(title.clone())
+                .track_focus(&question.focus)
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" {
+                        this.stay(window, cx);
+                    }
+                    cx.stop_propagation();
+                }))
+                .w(px(420.))
+                .max_w(relative(0.92))
+                .p(px(22.))
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .rounded(px(14.))
+                .border_1()
+                .border_color(ui::BORDER)
+                .bg(ui::RAISED)
+                .shadow_lg()
+                .text_size(px(13.))
+                .line_height(px(19.))
+                .text_color(ui::TEXT)
+                .child(
+                    div()
+                        .text_size(px(17.))
+                        .line_height(px(22.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ui::STRONG)
+                        .child(title),
+                )
+                .child(happens)
+                .child(
+                    div().flex().flex_col().gap(px(2.)).children(
+                        names.map(|name| div().truncate().text_color(ui::MUTED).child(name)),
+                    ),
+                )
+                .child(consequence)
+                .child(
+                    div()
+                        .mt(px(4.))
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(
+                            button("question-stay", "Cancel")
+                                .acts_on(crate::press::Fixed)
+                                .on_click(cx.listener(|this, _, window, cx| this.stay(window, cx))),
+                        )
+                        .when(goes_on, |row| {
+                            let keep = button("question-keep", "Close window, keep working");
+                            row.child(
+                                keep.acts_on(crate::press::Fixed)
+                                    .on_click(cx.listener(|this, _, _, cx| this.keep_working(cx))),
+                            )
+                        })
+                        .child(
+                            button("question-go", answer)
+                                .danger()
+                                .acts_on(answer)
+                                .on_click(cx.listener(|this, _, window, cx| this.go(window, cx))),
+                        ),
+                )
+                .focus_trap("question-keys", &question.focus);
+        Some(
+            deferred(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .bg(black().opacity(0.5))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(card),
+            )
+            .with_priority(3),
+        )
+    }
+}

@@ -6,12 +6,12 @@ import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { useCallback, useEffect, useState } from 'react';
 import { Alert, Linking } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
+import { HomeScreen } from './src/screens/Home.tsx';
+import { ModelScreen } from './src/screens/Model.tsx';
 import { NewThreadScreen } from './src/screens/NewThread.tsx';
 import { PairScreen } from './src/screens/Pair.tsx';
 import type { Routes } from './src/screens/routes.ts';
-import { SettingsScreen } from './src/screens/Settings.tsx';
 import { ThreadScreen } from './src/screens/Thread.tsx';
-import { ThreadsScreen } from './src/screens/Threads.tsx';
 import { useClient, useReduceMotion } from './src/ui/phone.ts';
 import { colors } from './src/ui/theme.ts';
 
@@ -22,9 +22,9 @@ const theme = {
   colors: {
     ...DarkTheme.colors,
     background: colors.background,
-    card: colors.deep,
+    card: colors.background,
     text: colors.text,
-    primary: colors.unread,
+    primary: colors.tint,
     border: colors.line,
   },
 };
@@ -64,18 +64,31 @@ export default function App() {
           screenOptions={{
             animation: reduceMotion ? 'fade' : 'default',
             headerBackButtonDisplayMode: 'minimal',
+            headerShadowVisible: false,
+            headerTintColor: colors.text,
           }}
         >
           {paired ? (
             <>
-              <Stack.Screen name="Threads" component={ThreadsScreen} options={{ title: 'Globe' }} />
+              <Stack.Screen name="Home" component={HomeScreen} options={{ headerShown: false }} />
               <Stack.Screen name="Thread" component={ThreadScreen} />
               <Stack.Screen
                 name="NewThread"
                 component={NewThreadScreen}
                 options={{ title: 'New thread' }}
               />
-              <Stack.Screen name="Settings" component={SettingsScreen} />
+              <Stack.Screen
+                name="Model"
+                component={ModelScreen}
+                options={{
+                  title: 'Model and effort',
+                  headerShown: false,
+                  presentation: 'formSheet',
+                  sheetAllowedDetents: [0.72, 1],
+                  sheetGrabberVisible: true,
+                  contentStyle: { backgroundColor: colors.background },
+                }}
+              />
             </>
           ) : (
             <Stack.Screen name="Pair" options={{ headerShown: false }}>

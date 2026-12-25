@@ -1,15 +1,11 @@
 //! The panel beside a chat: the tasks of the space, or the thread of one.
-use super::{
-    Place,
-    post::{self, MUTED},
-    rail::tasks,
-    rows::doing,
-    talk::Spot,
-};
+use super::{Place, post, rail::tasks, rows::doing, talk::Spot};
 use crate::{
     chat::threads::ThreadsPanel,
+    glyph,
     press::{Fixed, Press, Serial},
     shell::{CARD_INSET, Page, Shell, pane::reusable, status::Mark},
+    ui::{self, button},
     work::{self, Part},
 };
 use globe_core::readable::visible;
@@ -67,10 +63,10 @@ impl Shell {
             }
         };
         let bar = div()
-            .h(px(53.))
+            .h(ui::HEADER)
             .flex_shrink_0()
             .border_b_1()
-            .border_color(rgba(0xffffff13))
+            .border_color(ui::BORDER)
             .pl(px(18.))
             .pr(px(14.))
             .flex()
@@ -83,9 +79,9 @@ impl Shell {
                     .child("Threads"),
             )
             .child(
-                post::small("side-close", "×")
-                    .aria_label("Close threads")
-                    .text_size(px(15.))
+                button("side-close", "Close threads")
+                    .icon(glyph::CLOSE)
+                    .quiet()
                     .acts_on(Fixed)
                     .on_click(cx.listener(|this, _, w, cx| this.show_side(None, w, cx))),
             );
@@ -117,7 +113,7 @@ impl Shell {
                     .w(px(WIDTH))
                     .flex_shrink_0()
                     .border_l_1()
-                    .border_color(rgba(0xffffff13)),
+                    .border_color(ui::BORDER),
             )
     }
 
@@ -177,7 +173,7 @@ impl Shell {
                 .p(px(18.))
                 .text_size(px(13.))
                 .line_height(px(20.))
-                .text_color(rgb(MUTED))
+                .text_color(ui::MUTED)
                 .child(words)
                 .into_any_element();
         }
@@ -223,7 +219,7 @@ impl Shell {
             .gap(px(10.))
             .rounded(px(9.))
             .cursor_pointer()
-            .hover(|s| s.bg(rgba(0xffffff12)))
+            .hover(|s| s.bg(ui::HOVER))
             .when(!task.state.open(), |row| row.opacity(0.62))
             .child(post::state_dot(task.state, working))
             .child(
@@ -242,7 +238,7 @@ impl Shell {
                             .flex()
                             .gap(px(5.))
                             .text_size(px(12.))
-                            .text_color(rgb(MUTED))
+                            .text_color(ui::MUTED)
                             .child(post::who(board, agent))
                             .child(div().flex_shrink_0().child(format!("· {doing}"))),
                     ),
@@ -290,8 +286,10 @@ impl Shell {
             .gap(px(8.))
             .rounded(px(9.))
             .cursor_pointer()
-            .when(selected, |row| row.bg(rgba(0xffffff2b)))
-            .hover(|s| s.bg(rgba(0xffffff26)))
+            .map(|row| match selected {
+                true => row.bg(ui::SIDE_SELECTED),
+                false => row.hover(|s| s.bg(ui::SIDE_HOVER)),
+            })
             .child(crate::logo::mark(seat.model.provider, px(15.)))
             .child(div().flex_1().min_w_0().truncate().child(name))
             .children(mark.map(|mark| mark.icon(px(14.), cx)))

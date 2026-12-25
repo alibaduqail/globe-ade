@@ -14,6 +14,9 @@ These show at once, without any motion:
 - a final reply that differs from the text that streamed
 - tables and HTML, once the text above them has started
 - everything, with macOS Reduce Motion. The globe then holds still, and files still light up.
+- words before the last 120 that wait to sharpen
+
+**Working · 12 s** beside the globe says how long the agent has worked, also with Reduce Motion. While another app is in front, the globe draws once a second.
 
 ## Checks
 
@@ -23,4 +26,4 @@ These show at once, without any motion:
 - `scripts/perf.sh globe_wait` prints the cost of one frame of the spin and of the words.
 - Judge the motion itself in the real window with a real agent.
 
-The selector of the row is `waiting`.
+The selectors are `waiting` for the row and `working` for its words.

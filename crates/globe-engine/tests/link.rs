@@ -6,23 +6,25 @@
 mod common;
 
 use async_channel::Receiver;
-use common::{HALF, replay, talker};
+use common::{HALF, offering, replay, talker};
 use globe_core::{
     runtime::{Permissions, Update},
-    session::Event,
+    session::{Event, Picture, Retry, Task, TaskId},
 };
 use globe_engine::{
     archive::Worker,
-    engine::{Accepted, Engine, Feed, Left, LinkError, Settings, Space, Status, ThreadHandle},
+    engine::{
+        Accepted, Engine, Feed, Left, LinkError, Notice, Settings, Space, Status, ThreadHandle,
+    },
     history::{History, Record},
     models::Model,
-    thread::{Action, Done, Reply, State, Thread},
+    thread::{Action, Done, Message, Refusal, Reply, State, Thread},
 };
 use std::{
     fs,
     io::Write,
     net::Shutdown,
-    os::unix::net::UnixStream,
+    os::unix::{fs::PermissionsExt, net::UnixStream},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread::{self, JoinHandle},
@@ -112,7 +114,7 @@ struct Window {
 
 impl Window {
     fn new(host: &Host) -> Self {
-        let engine = Engine::linked(Some(Worker::start(host.dir.path().join("support"))));
+        let engine = Engine::linked(Some(Worker::read_only(host.dir.path().join("support"))));
         engine.set_spaces(vec![Host::space(host.dir.path())]);
         let feed = engine.feed();
         let (socket, serving) = host.serve();
@@ -181,16 +183,28 @@ fn view(thread: &Thread) -> String {
         "{:#?}",
         (
             serde_json::to_value(thread.record()).unwrap(),
-            thread.record().session.requests(),
+            serde_json::to_value(&thread.record().session).unwrap(),
+            (
+                thread.record().session.requests(),
+                thread.record().session.background(),
+                thread.record().session.retry(),
+                thread.record().session.status(),
+            ),
             (
                 thread.queue().prompts().collect::<Vec<_>>(),
-                thread.queue().taken(),
+                thread.queue().previews().collect::<Vec<_>>(),
                 thread.queue().paused(),
                 thread.queue().sending(),
             ),
             (thread.error(), thread.session_lost(), thread.save_error()),
             (thread.pending(), thread.stopping(), thread.agent()),
             (thread.preparing(), thread.state().label(), thread.busy()),
+            (
+                thread.can_queue(),
+                thread.folder_gone(),
+                thread.awaits_commit()
+            ),
+            thread.summary(),
         )
     )
 }
@@ -209,7 +223,8 @@ fn a_link_cut_while_ten_agents_stream_loses_and_repeats_nothing() {
     let mut window = Window::new(&host);
     let threads: Vec<_> = (0..10).map(|_| window.thread(&host)).collect();
     for (i, (copy, _)) in threads.iter().enumerate() {
-        copy.desk(Action::Submit(format!("Prompt {i}"))).unwrap();
+        copy.desk(Action::Submit(format!("Prompt {i}").into()))
+            .unwrap();
     }
     for (copy, _) in &threads {
         until(copy, |t| text(t).contains(HALF));
@@ -245,11 +260,11 @@ fn a_window_that_stops_reading_is_dropped_and_holds_nothing_up() {
     let hello = serde_json::json!({"Hello": {"build": BUILD}});
     let hold = serde_json::json!({"Hold": {
         "id": owner.id(), "project": host.project(), "default_model": Model::default(),
-        "have": null, "record": null, "draft": null,
+        "has": {"All": null}, "wants": false, "record": null, "draft": null,
     }});
     writeln!(socket, "{hello}\n{hold}").unwrap();
 
-    let phone = owner.watch(None);
+    let phone = owner.watch(None).unwrap();
     let told = |wanted: &str| {
         let wanted = Some(wanted.to_owned());
         loop {
@@ -371,8 +386,14 @@ fn an_engine_that_comes_back_with_less_replaces_the_copy() {
     turn("First", &owner);
     let (unsent, _) = window.thread(&host);
     owner.drain_saves();
-    let file = host.saved_file(copy.id());
-    let earlier = fs::read(&file).unwrap();
+    let folder = host.saved_folder(copy.id());
+    let files = || {
+        let files = fs::read_dir(&folder).unwrap();
+        files.map(|file| file.unwrap().path())
+    };
+    let earlier: Vec<_> = files()
+        .map(|path| (fs::read(&path).unwrap(), path))
+        .collect();
     turn("Second", &owner);
 
     // The engine goes, and the window keeps what it had and refuses changes.
@@ -394,14 +415,17 @@ fn an_engine_that_comes_back_with_less_replaces_the_copy() {
     );
 
     // The next engine never saw the second turn, as after a crash.
-    fs::write(&file, earlier).unwrap();
+    files().for_each(|path| fs::remove_file(path).unwrap());
+    for (bytes, path) in earlier {
+        fs::write(path, bytes).unwrap();
+    }
     host.restart();
     window.relink(&host);
     let owner = host.engine.thread(copy.id()).unwrap_or_else(|| {
         panic!("the restarted engine has the thread");
     });
+    until(&copy, |t| t.record().session.turns().len() == 1);
     same(&copy, &owner);
-    assert_eq!(copy.read(|t| t.record().session.turns().len()), 1);
     // The new engine has what was typed, for a thread it had never saved.
     unsent.drain_saves();
     let owner = host.engine.thread(unsent.id()).unwrap();
@@ -410,18 +434,408 @@ fn an_engine_that_comes_back_with_less_replaces_the_copy() {
 }
 
 impl Host {
-    fn saved_file(&self, id: &str) -> PathBuf {
-        fn find(folder: &Path, name: &str) -> Option<PathBuf> {
-            fs::read_dir(folder).ok()?.flatten().find_map(|entry| {
-                let path = entry.path();
-                match path.is_dir() {
-                    true => find(&path, name),
-                    false => path.ends_with(name).then_some(path),
-                }
-            })
-        }
-        find(self.dir.path(), &format!("{id}.json")).unwrap()
+    fn saved_folder(&self, id: &str) -> PathBuf {
+        let projects = fs::read_dir(self.dir.path().join("support/threads/v2")).unwrap();
+        let mut folders = projects.map(|project| project.unwrap().path().join(id));
+        folders.find(|folder| folder.exists()).unwrap()
     }
+
+    /// Quits with one finished turn in a thread, and starts again. Its transcript
+    /// is only on disk then.
+    fn with_a_saved_thread(&mut self) -> String {
+        self.release("go0");
+        let record = Record::new(self.project());
+        let owner = self.engine.adopt(record, Model::default());
+        owner.desk(Action::Submit("First".into())).unwrap();
+        until(&owner, done);
+        self.engine.shutdown();
+        fs::remove_file(self.project().join("go0")).unwrap();
+        self.restart();
+        owner.id().to_owned()
+    }
+}
+
+impl Window {
+    /// Lists the saved threads, as a window does when it starts.
+    fn list(&self, host: &Host) {
+        self.engine.load(&host.project(), Model::default()).unwrap();
+    }
+
+    fn pair(&self, host: &Host, id: &str) -> (ThreadHandle, ThreadHandle) {
+        let copy = self.engine.thread(id).unwrap();
+        copy.drain_saves();
+        (copy, host.engine.thread(id).unwrap())
+    }
+}
+
+fn opened(thread: &Thread) -> bool {
+    thread.record().opened()
+}
+
+#[test]
+fn a_transcript_comes_when_the_window_wants_it_or_the_thread_goes_on() {
+    let mut host = Host::new(None);
+    let id = host.with_a_saved_thread();
+    let window = Window::new(&host);
+    window.list(&host);
+    let (copy, owner) = window.pair(&host, &id);
+    assert!(!copy.read(opened) && !owner.read(opened));
+    assert_eq!(copy.state(), State::Done);
+    // The rest of the thread is not held up by it.
+    copy.desk(Action::Rename("Renamed".into())).unwrap();
+    same(&copy, &owner);
+    assert!(!owner.read(opened));
+
+    // Another client reads it, which is nothing to this window yet.
+    assert!(owner.opened().recv_blocking().is_err());
+    copy.drain_saves();
+    assert!(!copy.read(opened));
+    copy.take_news();
+    copy.desk(Action::OpenTranscript).unwrap();
+    until_news(&copy, |notice| matches!(notice, Notice::Opened));
+    assert_eq!(copy.read(|t| t.record().session.turns().len()), 1);
+    same(&copy, &owner);
+
+    // Another client goes on with a thread that this window only lists.
+    host.engine.shutdown();
+    host.restart();
+    let window = Window::new(&host);
+    window.list(&host);
+    let (copy, owner) = window.pair(&host, &id);
+    let settings = Settings {
+        model: Model::default(),
+        effort: None,
+        permissions: Permissions::Manual,
+    };
+    let sent = host
+        .engine
+        .send_prompt("p", &id, "Second", settings.clone(), &settings, true);
+    sent.recv_blocking().unwrap().unwrap();
+    until(&copy, |t| text(t).contains("Second"));
+    assert_eq!(copy.read(|t| t.record().session.turns().len()), 2);
+    assert!(copy.busy());
+    host.release("go");
+    until(&copy, done);
+    same(&copy, &owner);
+}
+
+/// Follows a copy until it hears this.
+fn until_news(copy: &ThreadHandle, wanted: impl Fn(&Notice) -> bool) {
+    let wake = copy.wake();
+    while !copy.take_news().notices.iter().any(&wanted) {
+        wake.recv_blocking().unwrap();
+    }
+}
+
+#[test]
+fn a_prompt_waits_for_the_transcript_and_goes_on_from_it() {
+    let mut host = Host::new(None);
+    let mut record = Record::new(host.project());
+    // Long enough to see it wait.
+    let long = "reply ".repeat(2_000_000);
+    record.session.import_exchange("Go".into(), long);
+    let id = record.id.clone();
+    host.history().save(&record).unwrap();
+    host.restart();
+    let window = Window::new(&host);
+    window.list(&host);
+    let (copy, owner) = window.pair(&host, &id);
+    host.release("go");
+    copy.desk(Action::Submit("And now?".into())).unwrap();
+    assert_eq!(copy.preparing(), Some("Opening…"));
+    until(&copy, |t| {
+        done(t) && opened(t) && t.record().session.turns().len() == 2
+    });
+    same(&copy, &owner);
+}
+
+#[test]
+fn a_transcript_that_cannot_be_read_says_so_in_the_window_and_stays() {
+    let mut host = Host::new(None);
+    let id = host.with_a_saved_thread();
+    let snapshot = host.saved_folder(&id).join("snapshot.json");
+    let good = fs::read(&snapshot).unwrap();
+    fs::write(&snapshot, "{").unwrap();
+    let window = Window::new(&host);
+    window.list(&host);
+    let (copy, owner) = window.pair(&host, &id);
+    copy.desk(Action::OpenTranscript).unwrap();
+    until_news(&copy, |notice| matches!(notice, Notice::Opened));
+    assert!(!copy.read(opened));
+    assert!(copy.error().unwrap().contains("read this conversation"));
+    copy.desk(Action::Rename("Broken".into())).unwrap();
+    same(&copy, &owner);
+    assert_eq!(fs::read(&snapshot).unwrap(), b"{");
+
+    // Showing it again tries again.
+    fs::write(&snapshot, good).unwrap();
+    copy.desk(Action::OpenTranscript).unwrap();
+    until(&copy, opened);
+    same(&copy, &owner);
+}
+
+#[test]
+fn a_transcript_wanted_with_no_engine_comes_with_the_next_link() {
+    let mut host = Host::new(None);
+    let id = host.with_a_saved_thread();
+    let mut window = Window::new(&host);
+    window.list(&host);
+    let (copy, owner) = window.pair(&host, &id);
+    window.cut();
+    copy.desk(Action::OpenTranscript).unwrap();
+    assert!(!copy.read(opened) && copy.error().is_none());
+    window.relink(&host);
+    until(&copy, opened);
+    same(&copy, &owner);
+}
+
+#[test]
+fn a_grant_for_the_session_is_given_and_ended_over_a_link() {
+    let host = Host::new(Some(&offering()));
+    host.release("release");
+    let window = Window::new(&host);
+    let (copy, owner) = window.thread(&host);
+    let ask = |text: &str| {
+        copy.desk(Action::Submit(text.into())).unwrap();
+        until(&copy, |t| t.request_id().is_some());
+        copy.request_id().unwrap()
+    };
+    let grants = |thread: &ThreadHandle| thread.read(|t| t.allowed().to_vec());
+    let request = ask("Commit");
+    copy.desk(Action::AllowForSessionAtTheComputer { request })
+        .unwrap();
+    until(&copy, done);
+    same(&copy, &owner);
+    assert_eq!(grants(&copy).len(), 1);
+    assert_eq!(grants(&copy), grants(&owner));
+    copy.desk(Action::AskAgain).unwrap();
+    assert!(grants(&copy).is_empty() && grants(&owner).is_empty());
+
+    // The mode of a started thread changes from the window too, and what runs
+    // keeps its own.
+    let request = ask("Again");
+    let auto = Action::ChangePermissionsAtTheComputer(Permissions::Auto);
+    copy.desk(auto).unwrap();
+    assert_eq!(
+        copy.read(Thread::still_running_on),
+        Some(Permissions::Manual)
+    );
+    let reply = Reply::Allow {
+        choices: Vec::new(),
+    };
+    copy.desk(Action::Answer { request, reply }).unwrap();
+    until(&copy, done);
+    same(&copy, &owner);
+    assert_eq!(copy.read(Thread::still_running_on), None);
+}
+
+/// The engine keeps a queued prompt back while the window rewrites it. A window
+/// that dies meanwhile leaves the old words, which nobody wants sent any more.
+#[test]
+fn a_prompt_that_a_dead_window_was_rewriting_waits_for_the_user() {
+    let host = Host::new(None);
+    let mut window = Window::new(&host);
+    let (copy, owner) = window.thread(&host);
+    copy.desk(Action::Submit("First".into())).unwrap();
+    until(&copy, |t| text(t).contains(HALF));
+    copy.desk(Action::Enqueue("Second".into())).unwrap();
+    copy.desk(Action::HoldQueued(Some(0))).unwrap();
+    window.cut();
+    host.release("go");
+    until(&owner, |t| !t.busy());
+    assert_eq!(owner.read(|t| t.record().session.turns().len()), 1);
+    assert!(owner.read(|t| t.queue().paused() && t.queue().len() == 1));
+
+    // The next window can send it on.
+    window.relink(&host);
+    same(&copy, &owner);
+    copy.desk(Action::ResumeQueue).unwrap();
+    until(&copy, |t| t.record().session.turns().len() == 2 && done(t));
+    same(&copy, &owner);
+}
+
+/// The window makes a picture ready, and the engine keeps the file, sends it and
+/// deletes it.
+#[test]
+fn a_picture_goes_over_the_link_to_the_engine_that_sends_it() {
+    let host = Host::new(None);
+    let mut window = Window::new(&host);
+    let (copy, owner) = window.thread(&host);
+    let folder = owner.read(Thread::pictures_folder).unwrap();
+    assert_eq!(copy.read(Thread::pictures_folder), Some(folder.clone()));
+    let picture = |file: &str| Picture {
+        file: file.into(),
+        width: 1,
+        height: 1,
+    };
+    let message = |text: &str, file: &str| Message {
+        text: text.into(),
+        pictures: vec![picture(file)],
+    };
+    for file in ["a.png", "b.png", "c.png"] {
+        copy.save_picture(file, file.into()).unwrap();
+        assert_eq!(fs::read(folder.join(file)).unwrap(), file.as_bytes());
+    }
+    let private = fs::metadata(folder.join("a.png")).unwrap();
+    assert_eq!(private.permissions().mode() & 0o777, 0o600);
+    // No name leads out of the folder.
+    for file in ["../a.png", "/a.png", "", "a/b.png"] {
+        assert!(copy.save_picture(file, Vec::new()).is_err(), "{file}");
+    }
+
+    copy.desk(Action::Submit(message("First", "a.png")))
+        .unwrap();
+    until(&copy, |t| text(t).contains(HALF));
+    copy.desk(Action::Enqueue(message("Second", "b.png")))
+        .unwrap();
+    same(&copy, &owner);
+    let queued = |t: &Thread| t.queue().message(0).cloned();
+    assert_eq!(copy.read(queued), Some(message("Second", "b.png")));
+    // One that the user takes out again is gone. One that a prompt shows stays.
+    copy.desk(Action::KeepDraft(message("Third", "c.png")))
+        .unwrap();
+    copy.desk(Action::KeepDraft(message("Third", "a.png")))
+        .unwrap();
+    copy.desk(Action::Discard(picture("c.png"))).unwrap();
+    host.release("go");
+    until(&copy, |t| t.record().session.turns().len() == 2 && done(t));
+    same(&copy, &owner);
+    let shown = |t: &Thread| {
+        let turns = t.record().session.turns().iter();
+        turns.map(|turn| turn.pictures.clone()).collect::<Vec<_>>()
+    };
+    let sent = vec![vec![picture("a.png")], vec![picture("b.png")]];
+    assert_eq!(copy.read(shown), sent);
+    assert!(folder.join("a.png").exists() && folder.join("b.png").exists());
+    assert!(!folder.join("c.png").exists());
+
+    // Without a link none is lost: the window says that it wasn't kept, and the
+    // draft that names one goes with the next link.
+    window.cut();
+    assert!(copy.save_picture("d.png", Vec::new()).is_err());
+    copy.desk(Action::KeepDraft(message("Later", "a.png")))
+        .unwrap();
+    window.relink(&host);
+    same(&copy, &owner);
+    let draft = owner.read(|t| t.record().draft_message());
+    assert_eq!(draft, message("Later", "a.png"));
+}
+
+/// What runs in the background is no part of a transcript, so a window that
+/// links again has to hear of it.
+#[test]
+fn background_work_shows_in_the_next_window_and_stops_from_there() {
+    let host = Host::new(None);
+    let mut window = Window::new(&host);
+    let (copy, owner) = window.thread(&host);
+    copy.desk(Action::Submit("Build".into())).unwrap();
+    host.release("go");
+    until(&copy, done);
+    let build = Task {
+        id: TaskId::new("t"),
+        description: "Build".into(),
+        call: None,
+    };
+    let retry = Retry {
+        reason: "It is overloaded.".into(),
+        attempt: Some((1, 10)),
+    };
+    let tasks = vec![build];
+    owner.feed([
+        Update::Event(Event::Background { tasks }),
+        Update::Event(Event::Retrying(retry)),
+    ]);
+    window.cut();
+    window.relink(&host);
+    same(&copy, &owner);
+    assert_eq!(copy.state(), State::Background);
+    assert!(copy.read(|t| t.at_work() && !t.busy()));
+    assert_eq!(copy.desk(Action::ToggleArchive), Err(Refusal::Busy));
+    copy.desk(Action::Stop).unwrap();
+    same(&copy, &owner);
+    assert!(copy.stopping());
+}
+
+/// The window readies a new worktree with Setup, also one that a phone made
+/// while no window was open. The window after it does not do it again.
+#[test]
+fn a_window_hears_once_of_a_worktree_made_while_none_was_open() {
+    let host = Host::new(None);
+    repository(&host.project());
+    let mut window = Window::new(&host);
+    let (copy, owner) = window.thread(&host);
+    window.cut();
+    host.release("go");
+    owner.desk(Action::Submit("Hello".into())).unwrap();
+    // Only looks, because what it took would be heard.
+    let wake = owner.wake();
+    while !owner.read(done) {
+        wake.recv_blocking().unwrap();
+    }
+    assert!(owner.read(|t| t.record().worktree().is_some()));
+    window.relink(&host);
+    same(&copy, &owner);
+    until_news(&copy, |notice| matches!(notice, Notice::Moved));
+    window.cut();
+    window.relink(&host);
+    same(&copy, &owner);
+    assert!(!copy.moved_unheard());
+}
+
+/// Nobody has to have a window open for a reply to be new.
+#[test]
+fn a_reply_that_nobody_saw_is_unread_in_the_next_window_and_after_a_restart() {
+    let mut host = Host::new(None);
+    let mut window = Window::new(&host);
+    let (copy, owner) = window.thread(&host);
+    copy.desk(Action::Submit("Hello".into())).unwrap();
+    until(&copy, |t| text(t).contains(HALF));
+    window.cut();
+    host.release("go");
+    until(&owner, done);
+    window.relink(&host);
+    same(&copy, &owner);
+    let unread = |thread: &ThreadHandle| thread.read(|t| t.summary().unread);
+    assert!(unread(&copy));
+    window.engine.leave(Left::Bye);
+    host.engine.shutdown();
+
+    host.restart();
+    let again = Window::new(&host);
+    let record = host.saved().remove(0);
+    let copy = again.engine.adopt(record, Model::default());
+    copy.drain_saves();
+    let owner = host.engine.thread(copy.id()).unwrap();
+    assert!(unread(&copy) && unread(&owner));
+    copy.desk(Action::MarkRead).unwrap();
+    same(&copy, &owner);
+    owner.drain_saves();
+    assert!(!unread(&owner));
+    host.engine.shutdown();
+    host.restart();
+    assert!(!unread(&host.engine.thread(copy.id()).unwrap()));
+}
+
+/// The first prompt can wait for a copy of the project, and what is written
+/// meanwhile joins the queue.
+#[test]
+fn a_prompt_joins_the_queue_while_the_first_is_on_its_way() {
+    let host = Host::new(None);
+    let window = Window::new(&host);
+    repository(&host.project());
+    let (copy, owner) = window.thread(&host);
+    let held = host.engine.hold_steps();
+    copy.desk(Action::Submit("First".into())).unwrap();
+    until(&copy, |t| t.preparing().is_some());
+    same(&copy, &owner);
+    assert!(copy.can_queue());
+    copy.desk(Action::Submit("Second".into())).unwrap();
+    same(&copy, &owner);
+    assert_eq!(copy.queue().len(), 1);
+    drop(held);
+    host.release("go");
+    until(&copy, |t| t.record().session.turns().len() == 2 && done(t));
+    same(&copy, &owner);
 }
 
 #[test]
@@ -522,7 +936,7 @@ fn a_prompt_that_waited_is_there_after_a_restart_and_goes_once() {
         let prompts: Vec<_> = t
             .queue()
             .prompts()
-            .map(|(_, text)| text.to_owned())
+            .map(|(_, message)| message.text.clone())
             .collect();
         (prompts, t.queue().paused())
     };
@@ -532,7 +946,7 @@ fn a_prompt_that_waited_is_there_after_a_restart_and_goes_once() {
     assert_eq!(owner.read(waiting).0.len(), 1);
 
     host.release("go");
-    owner.desk(Action::ResumeQueue { first: 0 }).unwrap();
+    owner.desk(Action::ResumeQueue).unwrap();
     until(&owner, |t| done(t) && t.record().session.turns().len() == 2);
     owner.drain_saves();
     host.engine.shutdown();
@@ -574,7 +988,7 @@ fn alike(thread: &Thread) -> String {
                 .prompts()
                 .map(|(_, text)| text)
                 .collect::<Vec<_>>(),
-            (thread.queue().taken(), thread.queue().paused()),
+            (thread.queue().len(), thread.queue().paused()),
             (thread.error(), thread.stopping(), thread.state().label()),
         )
     )
@@ -593,6 +1007,12 @@ fn git(path: &Path, args: &[&str]) {
     assert!(status.success(), "git {args:?}");
 }
 
+/// Makes the folder a repository with a commit.
+fn repository(path: &Path) {
+    git(path, &["init", "-b", "main"]);
+    git(path, &["commit", "--allow-empty", "-m", "start"]);
+}
+
 /// Every desktop action, on a thread in this process and on a copy of one.
 /// Each step must answer and end the same, and the copy must agree with its
 /// thread after each.
@@ -600,8 +1020,7 @@ fn git(path: &Path, args: &[&str]) {
 fn every_action_does_the_same_to_a_copy() {
     let run = |linked: bool| {
         let host = Host::new(None);
-        git(&host.project(), &["init", "-b", "main"]);
-        git(&host.project(), &["commit", "--allow-empty", "-m", "start"]);
+        repository(&host.project());
         let window = linked.then(|| Window::new(&host));
         let make = || match &window {
             Some(window) => window.thread(&host),
@@ -637,7 +1056,12 @@ fn every_action_does_the_same_to_a_copy() {
         step(Action::SetDefault(model.clone()), now);
         step(Action::SetModel(model), now);
         step(Action::SetEffort("high".into()), now);
-        step(Action::SetPermissions(Permissions::Manual), now);
+        step(
+            Action::ChangePermissionsAtTheComputer(Permissions::Auto),
+            now,
+        );
+        step(Action::AskAgain, now);
+        step(Action::OpenTranscript, now);
         step(Action::KeepDraft("A draft".into()), now);
         step(Action::Rename("A name".into()), now);
         step(Action::TogglePin, now);
@@ -653,19 +1077,23 @@ fn every_action_does_the_same_to_a_copy() {
         step(Action::Enqueue("Second".into()), now);
         step(Action::Enqueue("Third".into()), now);
         step(Action::Enqueue("Fourth".into()), now);
-        step(Action::RemoveQueued { first: 0 }, now);
-        step(Action::RemoveQueued { first: 0 }, now);
-        step(Action::Stop, &|t| t.stopping());
+        step(Action::RemoveQueued(0), now);
+        step(Action::RemoveQueued(0), now);
+        step(Action::HoldQueued(Some(2)), now);
+        let text = "Fifth".into();
+        step(Action::RewriteQueued { number: 2, text }, now);
+        step(Action::HoldQueued(None), now);
+        // The turn says so only once the agent was told.
+        step(Action::Stop, &|t| {
+            t.record().session.status() == globe_core::session::Status::Interrupting
+        });
         step(Action::Save, now);
         step(Action::SaveIfDirty, now);
         host.release("go0");
         until(&copy, |t| !t.busy());
         settle(&copy, &owner);
         step(Action::MarkRead, now);
-        let first = owner.read(|t| t.queue().taken());
-        step(Action::TakeQueued { first }, now);
-        let first = owner.read(|t| t.queue().taken());
-        step(Action::ResumeQueue { first }, now);
+        step(Action::ResumeQueue, now);
         host.release("go");
         until(&copy, |t| !t.busy() && t.queue().is_empty());
         settle(&copy, &owner);

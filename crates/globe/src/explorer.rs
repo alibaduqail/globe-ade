@@ -1,25 +1,29 @@
 //! A folder browser and a read-only preview share the chat's working directory.
 use crate::{
-    files,
+    files::{
+        Edited, Folder, Listing,
+        preview::{Content, Preview, preview},
+    },
+    glyph,
+    live::Coloured,
+    open::{self, Kind, Task as Handover},
     press::{Fixed, Press, Subject},
+    search::Key,
+    ui::{self, button},
 };
 use gpui::{prelude::*, *};
 use gpui_component::input::{
-    Editor, EditorState, Enter, Input, InputEvent, InputState, MoveDown, MoveUp,
+    Editor, EditorState, Enter, Input, InputEvent, InputState, MoveDown, MoveUp, Search,
 };
-use std::path::PathBuf;
+use std::{
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 #[derive(Clone)]
 pub(crate) struct Attach(pub PathBuf);
 impl EventEmitter<Attach> for Explorer {}
-
-// Replacing a scan or closing a preview drops its GPUI task. A late result
-// can no longer update the view, even when reopening the same file.
-enum Load<T> {
-    Pending { _task: Task<()> },
-    Ready(T),
-    Failed(String),
-}
 
 #[derive(Clone, Hash, PartialEq, Eq)]
 struct Entry {
@@ -31,131 +35,367 @@ impl Subject for Entry {}
 
 pub(crate) struct Explorer {
     cwd: PathBuf,
+    /// The name of the project. The folder of a worktree only has an id.
+    name: String,
     window: AnyWindowHandle,
     search: Entity<InputState>,
-    files: Load<Vec<PathBuf>>,
+    folder: Entity<Folder>,
+    /// The list that the rows were made from.
+    shown: Option<Arc<Listing>>,
+    /// Looks for what is typed. Typing on drops it, so that no late result shows.
+    finding: Option<Task<()>>,
     directory: PathBuf,
     rows: Vec<Entry>,
     cursor: usize,
     scroll: UniformListScrollHandle,
-    preview: Option<(PathBuf, Load<Entity<EditorState>>)>,
+    preview: Option<Opened>,
     preview_focus: FocusHandle,
 }
 
+/// The file on screen.
+struct Opened {
+    path: PathBuf,
+    /// Loading again keeps what is shown until there is something newer.
+    view: Option<View>,
+    /// How large the file is and how much of it is shown.
+    note: String,
+    cut: bool,
+    wrap: bool,
+    /// Why another program didn't get it.
+    refused: Option<String>,
+    // Opening something else drops it. A late result can no longer update the
+    // view, even when reopening the same file.
+    _task: Task<()>,
+}
+
+enum View {
+    Text(Entity<EditorState>),
+    Picture {
+        image: Arc<RenderImage>,
+        clear: bool,
+    },
+    Nothing(String),
+    Failed(String),
+}
+
+/// Text that somebody wrote in paragraphs, each of them one long line.
+fn is_prose(path: &Path) -> bool {
+    let end = path.extension().unwrap_or_default().to_ascii_lowercase();
+    let prose = ["", "adoc", "markdown", "md", "org", "rst", "tex", "txt"];
+    prose.iter().any(|prose| end == *prose)
+}
+
+/// `src/app.ts:42` names a line of a file, as compilers write it.
+fn split_line(query: &str) -> (&str, Option<usize>) {
+    let mut path = query;
+    let mut line = None;
+    // A column can come after the line.
+    for _ in 0..2 {
+        let Some((before, number)) = path.rsplit_once(':') else {
+            break;
+        };
+        let Ok(number) = number.parse::<usize>() else {
+            break;
+        };
+        (path, line) = (before, Some(number.max(1)));
+    }
+    (path, line)
+}
+
+/// The bytes of a line, counted from 1.
+fn line_range(text: &str, line: usize) -> Option<Range<usize>> {
+    let mut start = 0;
+    for (i, content) in text.split('\n').enumerate() {
+        if i + 1 == line {
+            return Some(start..start + content.len());
+        }
+        start += content.len() + 1;
+    }
+    None
+}
+
 impl Explorer {
-    pub(crate) fn new(cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(
+        cwd: PathBuf,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search all files"));
         cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
+                this.cursor = 0;
+                this.scroll = UniformListScrollHandle::new();
                 this.filter(cx);
             }
         })
         .detach();
-        Self {
-            files: Self::scan(cwd.clone(), cx),
+        let folder = Folder::at(&cwd, cx);
+        cx.observe(&folder, |this, _, cx| this.listed(cx)).detach();
+        cx.subscribe(&folder, |this, _, Edited(paths), cx| {
+            if let Some(opened) = &this.preview
+                && paths.as_ref().is_none_or(|p| p.contains(&opened.path))
+            {
+                this.reload(cx);
+            }
+        })
+        .detach();
+        cx.on_release(|this, cx| this.drop_picture(cx)).detach();
+        let mut this = Self {
             cwd,
+            name,
             window: window.window_handle(),
             search,
+            folder,
+            shown: None,
+            finding: None,
             directory: PathBuf::new(),
             rows: Vec::new(),
             cursor: 0,
             scroll: UniformListScrollHandle::new(),
             preview: None,
             preview_focus: cx.focus_handle(),
-        }
+        };
+        // The graph may have listed the folder already, and says nothing more.
+        this.listed(cx);
+        this
     }
 
     pub(crate) fn focus_handle(&self, cx: &App) -> FocusHandle {
         match &self.preview {
-            Some((_, Load::Ready(editor))) => editor.focus_handle(cx),
+            Some(Opened {
+                view: Some(View::Text(editor)),
+                ..
+            }) => editor.focus_handle(cx),
             Some(_) => self.preview_focus.clone(),
             None => self.search.focus_handle(cx),
         }
     }
 
-    fn scan(root: PathBuf, cx: &mut Context<Self>) -> Load<Vec<PathBuf>> {
-        let task = cx.spawn(async move |this, cx| {
-            let result = cx.background_spawn(async move { files::scan(&root) }).await;
-            let _ = this.update(cx, |this, cx| {
-                this.files = match result {
-                    Ok(paths) => Load::Ready(paths),
-                    Err(error) => Load::Failed(error),
-                };
-                this.filter(cx);
-            });
-        });
-        Load::Pending { _task: task }
+    /// Goes to the search of what is on screen: the words of a file, or the files.
+    pub(crate) fn find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.preview.as_ref().map(|opened| &opened.view) {
+            Some(Some(View::Text(editor))) => {
+                editor.focus_handle(cx).focus(window, cx);
+                window.dispatch_action(Box::new(Search), cx);
+            }
+            Some(_) => self.back(window, cx),
+            None => self.search.update(cx, |search, cx| {
+                search.select_all(window, cx);
+                search.focus(window, cx);
+            }),
+        }
+    }
+
+    /// The folder has a new list.
+    fn listed(&mut self, cx: &mut Context<Self>) {
+        let listing = self.folder.read(cx).listing.clone();
+        let same = match (&self.shown, &listing) {
+            (Some(shown), Some(listing)) => shown == listing,
+            _ => false,
+        };
+        let had = std::mem::replace(&mut self.shown, listing);
+        if same {
+            return;
+        }
+        if let (Some(opened), Some(had), Some(now)) = (&self.preview, had, &self.shown)
+            && had.paths.binary_search(&opened.path).is_ok()
+            && now.paths.binary_search(&opened.path).is_err()
+        {
+            // It is gone, and the text on screen should not look as if it weren't.
+            self.reload(cx);
+        }
+        self.filter(cx);
     }
 
     pub(crate) fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.load(path, None, false, cx);
+    }
+
+    /// Opens a file with a line of it in view, counted from 1.
+    pub(crate) fn open_at(&mut self, path: PathBuf, line: usize, cx: &mut Context<Self>) {
+        self.load(path, Some(line), false, cx);
+    }
+
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        if let Some(opened) = &self.preview {
+            self.load(opened.path.clone(), None, true, cx);
+        }
+    }
+
+    fn load(&mut self, path: PathBuf, line: Option<usize>, again: bool, cx: &mut Context<Self>) {
         let root = self.cwd.clone();
         let window = self.window;
         let relative = path.clone();
         let task = cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move { files::preview(&root, &relative) })
-                .await;
+            let read = async move {
+                let found = preview(&root, &relative);
+                let range = match (&found, line) {
+                    (
+                        Ok(Preview {
+                            content: Content::Text(text),
+                            ..
+                        }),
+                        Some(line),
+                    ) => line_range(text, line),
+                    _ => None,
+                };
+                let colours = match &found {
+                    Ok(Preview {
+                        content: Content::Text(text),
+                        ..
+                    }) => Some(Coloured::new(&relative, text)),
+                    _ => None,
+                };
+                (found, range, colours)
+            };
+            let (found, range, colours) = cx.background_spawn(read).await;
             let _ = window.update(cx, |_, window, cx| {
                 this.update(cx, |this, cx| {
-                    let Some((_, content)) = &mut this.preview else {
-                        return;
-                    };
-                    *content = match result {
-                        Ok(text) => {
-                            let editor = cx.new(|cx| {
-                                EditorState::new(window, cx)
-                                    .line_number(true)
-                                    .soft_wrap(false)
-                                    .placeholder("Empty file")
-                                    .default_value(text)
-                            });
-                            if this.preview_focus.is_focused(window) {
-                                editor.focus_handle(cx).focus(window, cx);
-                            }
-                            Load::Ready(editor)
-                        }
-                        Err(error) => Load::Failed(error),
-                    };
-                    cx.notify();
+                    let missing = line.filter(|_| range.is_none());
+                    this.show(found, range, colours, window, cx);
+                    if let (Some(line), Some(opened)) = (missing, &mut this.preview)
+                        && matches!(opened.view, Some(View::Text(_)))
+                    {
+                        opened.note = format!("Line {line} is not shown  ·  {}", opened.note);
+                    }
                 })
             });
         });
-        self.preview = Some((path, Load::Pending { _task: task }));
+        if again && let Some(opened) = &mut self.preview {
+            opened._task = task;
+            return;
+        }
+        self.drop_picture(cx);
+        self.preview = Some(Opened {
+            wrap: is_prose(&path),
+            path,
+            view: None,
+            note: String::new(),
+            cut: false,
+            refused: None,
+            _task: task,
+        });
         cx.notify();
     }
 
-    fn filter(&mut self, cx: &mut Context<Self>) {
-        self.cursor = 0;
-        self.scroll = UniformListScrollHandle::new();
-        self.rows.clear();
-        cx.notify();
-        let Load::Ready(paths) = &self.files else {
+    fn show(
+        &mut self,
+        found: Result<Preview, String>,
+        line: Option<Range<usize>>,
+        colours: Option<Coloured>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.drop_picture(cx);
+        let Some(opened) = &mut self.preview else {
             return;
         };
-        let query = self.search.read(cx).value().trim().to_lowercase();
+        cx.notify();
+        let (content, note) = match found {
+            Ok(preview) => {
+                opened.cut = preview.cut;
+                (preview.content, preview.note)
+            }
+            Err(error) => {
+                (opened.note, opened.cut) = (String::new(), false);
+                opened.view = Some(View::Failed(error));
+                return;
+            }
+        };
+        opened.note = note;
+        let text = match content {
+            Content::Text(text) => text,
+            Content::Picture { image, clear } => {
+                opened.view = Some(View::Picture { image, clear });
+                return;
+            }
+            Content::Nothing(why) => {
+                opened.view = Some(View::Nothing(why));
+                return;
+            }
+        };
+        let styles = colours.map(|colours| colours.styles()).unwrap_or_default();
+        if let Some(View::Text(editor)) = &opened.view {
+            // The file changed while someone reads it. Stay at the same place.
+            editor.update(cx, |editor, cx| {
+                if editor.value() != text {
+                    let place = editor.scroll_offset();
+                    editor.set_value(text, window, cx);
+                    // The old ones went with the old text.
+                    editor.create_decorations_collection(styles, cx);
+                    editor.set_scroll_offset(place, cx);
+                }
+            });
+            return;
+        }
+        let wrap = opened.wrap;
+        let editor = cx.new(|cx| {
+            let mut editor = EditorState::new(window, cx)
+                .line_number(true)
+                .soft_wrap(wrap)
+                .searchable(true)
+                .placeholder("Empty file")
+                .default_value(text);
+            editor.create_decorations_collection(styles, cx);
+            if let Some(line) = line {
+                editor.set_selected_range_with_direction(line, true, cx);
+            }
+            editor
+        });
+        if self.preview_focus.is_focused(window) {
+            editor.focus_handle(cx).focus(window, cx);
+        }
+        opened.view = Some(View::Text(editor));
+    }
+
+    /// Gives back the memory that a picture takes on the graphics card.
+    fn drop_picture(&mut self, cx: &mut App) {
+        if let Some(opened) = &mut self.preview
+            && matches!(opened.view, Some(View::Picture { .. }))
+            && let Some(View::Picture { image, .. }) = opened.view.take()
+        {
+            cx.drop_image(image, None);
+        }
+    }
+
+    fn filter(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+        self.finding = None;
+        let Some(listing) = self.shown.clone() else {
+            self.rows.clear();
+            return;
+        };
+        let typed = self.search.read(cx).value();
+        let query = Key::new(split_line(typed.trim()).0);
         if !query.is_empty() {
-            self.rows.extend(
-                paths
-                    .iter()
-                    .filter(|path| path.to_string_lossy().to_lowercase().contains(&query))
-                    .map(|path| Entry {
-                        path: path.clone(),
+            let find = async move { listing.find(&query) };
+            self.finding = Some(cx.spawn(async move |this, cx| {
+                let found = cx.background_spawn(find).await;
+                let _ = this.update(cx, |this, cx| {
+                    let rows = found.into_iter().map(|path| Entry {
+                        path,
                         folder: false,
-                    }),
-            );
+                    });
+                    this.set_rows(rows.collect());
+                    this.finding = None;
+                    cx.notify();
+                });
+            }));
             return;
         }
         // The sorted paths group each directory's descendants together.
+        let mut rows = Vec::<Entry>::new();
         let mut files = Vec::new();
-        for path in paths {
+        for path in &listing.paths {
             let Ok(relative) = path.strip_prefix(&self.directory) else {
                 continue;
             };
             let mut parts = relative.iter();
             let Some(first) = parts.next() else { continue };
             if parts.next().is_some() {
-                if self.rows.last().and_then(|row| row.path.file_name()) != Some(first) {
-                    self.rows.push(Entry {
+                if rows.last().and_then(|row| row.path.file_name()) != Some(first) {
+                    rows.push(Entry {
                         path: self.directory.join(first),
                         folder: true,
                     });
@@ -167,7 +407,25 @@ impl Explorer {
                 });
             }
         }
-        self.rows.extend(files);
+        rows.extend(files);
+        self.set_rows(rows);
+    }
+
+    /// The cursor stays on its file when others come and go.
+    fn set_rows(&mut self, rows: Vec<Entry>) {
+        let on = self.rows.get(self.cursor).filter(|_| self.cursor > 0);
+        let place = on.and_then(|on| rows.iter().position(|row| row == on));
+        let last = rows.len().saturating_sub(1);
+        self.cursor = place.unwrap_or(self.cursor.min(last));
+        self.rows = rows;
+    }
+
+    fn enter(&mut self, directory: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.directory = directory;
+        self.cursor = 0;
+        self.scroll = UniformListScrollHandle::new();
+        self.filter(cx);
+        self.focus_handle(cx).focus(window, cx);
     }
 
     fn step(&mut self, forward: bool, cx: &mut Context<Self>) {
@@ -183,13 +441,15 @@ impl Explorer {
 
     fn choose(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
         if entry.folder {
-            self.directory.clone_from(&entry.path);
-            self.filter(cx);
-        } else {
-            if let Some(i) = self.rows.iter().position(|row| row == entry) {
-                self.cursor = i;
-            }
-            self.open(entry.path.clone(), cx);
+            return self.enter(entry.path.clone(), window, cx);
+        }
+        if let Some(i) = self.rows.iter().position(|row| row == entry) {
+            self.cursor = i;
+        }
+        let typed = self.search.read(cx).value();
+        match split_line(typed.trim()).1 {
+            Some(line) => self.open_at(entry.path.clone(), line, cx),
+            None => self.open(entry.path.clone(), cx),
         }
         self.focus_handle(cx).focus(window, cx);
     }
@@ -203,6 +463,7 @@ impl Explorer {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
+        let link = self.shown.as_ref().and_then(|l| l.links.get(&entry.path));
         div()
             .id(format!("entry-{path}"))
             .debug_selector(|| format!("explorer-row-{i}"))
@@ -212,30 +473,48 @@ impl Explorer {
             .flex()
             .items_center()
             .w_full()
-            .h(px(33.))
+            .h(ui::pt(33.))
             .px(px(10.))
             .gap(px(6.))
             .rounded(px(7.))
             .cursor_pointer()
-            .when(self.cursor == i, |s| s.bg(rgba(0xb9a2ff26)))
-            .hover(|s| s.bg(rgba(0xffffff18)))
+            .map(|s| match self.cursor == i {
+                true => s.bg(ui::SELECTED),
+                false => s.hover(|s| s.bg(ui::HOVER)),
+            })
             .child(
-                div()
-                    .w(px(14.))
-                    .text_color(rgb(0xcebbff))
-                    .child(if entry.folder { "▸" } else { "" }),
+                div().w(ui::pt(16.)).flex_shrink_0().children(
+                    match (entry.folder, link) {
+                        (true, _) => Some(glyph::FILES),
+                        (_, Some(_)) => Some(glyph::AWAY),
+                        _ => None,
+                    }
+                    .map(|icon| icon.draw(ui::pt(16.), ui::ACCENT)),
+                ),
             )
             .child(
                 div()
                     .min_w_0()
-                    .flex_1()
+                    .when(link.is_none(), |s| s.flex_1())
                     .truncate()
-                    .text_ellipsis_middle()
-                    .when(entry.folder, |s| {
-                        s.text_color(rgb(0xd5cafc)).font_weight(FontWeight::MEDIUM)
+                    .map(|s| match searching {
+                        // The name is at the end.
+                        true => s.text_ellipsis_start(),
+                        false => s.text_ellipsis_middle(),
                     })
+                    .when(entry.folder, |s| s.font_weight(FontWeight::MEDIUM))
                     .child(if searching { path } else { name }),
             )
+            .children(link.map(|target| {
+                div()
+                    .debug_selector(|| format!("explorer-link-{i}"))
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .text_ellipsis_start()
+                    .text_color(ui::MUTED)
+                    .child(format!("link to {}", ui::path(target)))
+            }))
             .acts_on(entry.clone())
             .on_click(move |entry, window, cx| {
                 view.update(cx, |this, cx| this.choose(entry, window, cx))
@@ -247,11 +526,7 @@ impl Explorer {
         let location = if searching {
             "Search results".to_owned()
         } else if self.directory.as_os_str().is_empty() {
-            self.cwd
-                .file_name()
-                .unwrap_or(self.cwd.as_os_str())
-                .to_string_lossy()
-                .into_owned()
+            self.name.clone()
         } else {
             self.directory.display().to_string()
         };
@@ -271,35 +546,43 @@ impl Explorer {
                 button("explorer-refresh", "Refresh")
                     .acts_on(Fixed)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.files = Self::scan(this.cwd.clone(), cx);
-                        this.filter(cx);
+                        this.folder.update(cx, |folder, _| folder.look_again());
                     })),
             );
         let location = bar()
             .when(!searching && self.directory.parent().is_some(), |s| {
                 s.child(
-                    button("explorer-up", "↑  Up")
+                    button("explorer-up", "Up one folder")
+                        .icon(glyph::UP)
+                        .small()
                         .acts_on(self.directory.clone())
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.directory.pop();
-                            this.filter(cx);
-                            this.focus_handle(cx).focus(window, cx);
+                            let above = this.directory.parent().unwrap_or(Path::new(""));
+                            this.enter(above.to_owned(), window, cx);
                         })),
                 )
             })
             .child(
                 div()
+                    .debug_selector(|| "explorer-place".into())
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_ellipsis_middle()
+                    .text_ellipsis_start()
                     .child(location),
             )
-            .when(
-                matches!(&self.files, Load::Ready(paths) if paths.len() == files::MAX_FILES),
-                |s| s.child(format!("First {} files only", files::MAX_FILES)),
-            )
-            .text_color(rgb(0xbab5ca));
+            .text_color(ui::MUTED);
+        let limit = self.shown.as_ref().and_then(|listing| listing.limit());
+        let limit = limit.map(|text| {
+            div()
+                .debug_selector(|| "explorer-limit".into())
+                .flex_shrink_0()
+                .px(px(18.))
+                .py(px(8.))
+                .text_size(ui::pt(12.))
+                .text_color(ui::WARNING)
+                .child(text)
+        });
         let view = cx.entity();
         let body = div()
             .id("explorer-list")
@@ -307,17 +590,14 @@ impl Explorer {
             .min_h_0()
             .overflow_hidden()
             .px(px(8.));
-        let body = match &self.files {
-            Load::Pending { .. } => body.child("Loading files…"),
-            Load::Failed(error) => body.child(error_label(error)),
-            Load::Ready(_) if self.rows.is_empty() => body
-                .debug_selector(|| "explorer-empty".into())
-                .child(if searching {
-                    "No matching files."
-                } else {
-                    "No files in this folder."
-                }),
-            Load::Ready(_) => body.role(Role::ListBox).aria_label("Files").child(
+        let note = |text: &'static str| div().px(px(10.)).text_color(ui::MUTED).child(text);
+        let folder = self.folder.read(cx);
+        let body = if let Some(error) = &folder.error {
+            body.child(error_label(error))
+        } else if self.shown.is_none() {
+            body.child(note("Loading files…"))
+        } else if !self.rows.is_empty() {
+            body.role(Role::ListBox).aria_label("Files").child(
                 uniform_list("explorer-rows", self.rows.len(), move |range, _, cx| {
                     let this = view.read(cx);
                     range
@@ -326,7 +606,15 @@ impl Explorer {
                 })
                 .track_scroll(&self.scroll)
                 .size_full(),
-            ),
+            )
+        } else if self.finding.is_some() {
+            body.child(note("Searching…"))
+        } else {
+            body.debug_selector(|| "explorer-empty".into())
+                .child(note(match searching {
+                    true => "No matching files.",
+                    false => "No files in this folder.",
+                }))
         };
         div()
             .size_full()
@@ -343,31 +631,141 @@ impl Explorer {
             .child(toolbar)
             .child(location)
             .child(body)
+            .children(limit)
     }
 
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.drop_picture(cx);
         self.preview = None;
         self.focus_handle(cx).focus(window, cx);
         cx.notify();
     }
-}
 
-impl Render for Explorer {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let panel = div()
-            .debug_selector(|| "explorer".into())
-            .size_full()
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .text_size(px(13.))
-            .text_color(rgb(0xeeeaf6));
-        let Some((path, content)) = &self.preview else {
-            return panel.id("explorer-browser").child(self.browser(cx));
+    /// Gives the file on screen to the program that the system has for it.
+    fn hand_over(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let (root, file) = (self.cwd.clone(), path.to_owned());
+        cx.spawn(async move |this, cx| {
+            let check = async move { open::check(&root, &file) };
+            let checked = cx.background_spawn(check).await;
+            let _ = this.update(cx, |this, cx| {
+                let done = checked.and_then(|task| open::start(task, cx));
+                this.report(done, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn report(&mut self, done: Result<(), String>, cx: &mut Context<Self>) {
+        if let Some(opened) = &mut self.preview {
+            opened.refused = done.err();
+            cx.notify();
+        }
+    }
+
+    /// Opens the file where the cursor is.
+    fn edit(&mut self, editor: open::Editor, path: &Path, cx: &mut Context<Self>) {
+        let line = match self
+            .preview
+            .as_ref()
+            .and_then(|opened| opened.view.as_ref())
+        {
+            Some(View::Text(text)) => text.read(cx).cursor_position().line as usize + 1,
+            _ => 1,
         };
+        let line = (line > 1).then_some(line);
+        let done = open::start(Handover::Edit(editor, self.cwd.join(path), line), cx);
+        self.report(done, cx);
+    }
+
+    /// What can be done with the file, and how much of it is on screen.
+    fn actions(&self, opened: &Opened, cx: &mut Context<Self>) -> Div {
+        let path = &opened.path;
+        let text = matches!(opened.view, Some(View::Text(_)));
+        let failed = matches!(opened.view, None | Some(View::Failed(_)));
+        let editor = open::editor(cx).filter(|_| text);
+        let kind = open::kind(path);
+        let link = self
+            .shown
+            .as_ref()
+            .is_some_and(|l| l.links.contains_key(path));
+        let can_open = !failed && !link && (kind.is_some() || editor.is_none());
+        div()
+            .flex()
+            .flex_wrap()
+            .flex_shrink_0()
+            .items_center()
+            .px(px(12.))
+            .py(px(7.))
+            .gap(px(6.))
+            .child(
+                div()
+                    .debug_selector(|| "explorer-note".into())
+                    .flex_1()
+                    .min_w(ui::pt(150.))
+                    .text_size(ui::pt(12.))
+                    .text_color(if opened.cut { ui::WARNING } else { ui::MUTED })
+                    .child(opened.note.clone()),
+            )
+            .when(text, |s| {
+                s.child(
+                    button("explorer-wrap", "Wrap lines")
+                        .small()
+                        .selected(opened.wrap)
+                        .acts_on(path.clone())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if let Some(opened) = &mut this.preview
+                                && let Some(View::Text(editor)) = &opened.view
+                            {
+                                opened.wrap = !opened.wrap;
+                                let wrap = opened.wrap;
+                                editor.update(cx, |e, cx| e.set_soft_wrap(wrap, window, cx));
+                                cx.notify();
+                            }
+                        })),
+                )
+            })
+            .when(can_open, |s| {
+                let title = match kind {
+                    Some(Kind::Page) => "Open in browser",
+                    _ => "Open",
+                };
+                s.child(
+                    button("explorer-open", title)
+                        .small()
+                        .when(kind.is_none(), |button| {
+                            button.off("Globe doesn’t open programs, scripts or unknown files")
+                        })
+                        .acts_on(path.clone())
+                        .on_click(cx.listener(|this, path: &PathBuf, _, cx| {
+                            this.hand_over(path, cx);
+                        })),
+                )
+            })
+            .children(editor.map(|editor| {
+                button("explorer-edit", editor.title)
+                    .small()
+                    .acts_on(path.clone())
+                    .on_click(cx.listener(move |this, path: &PathBuf, _, cx| {
+                        this.edit(editor.clone(), path, cx);
+                    }))
+            }))
+            .child(
+                button("explorer-show", open::SHOW)
+                    .small()
+                    .acts_on(path.clone())
+                    .on_click(cx.listener(|this, path: &PathBuf, _, cx| {
+                        let done = open::start(Handover::Show(this.cwd.join(path)), cx);
+                        this.report(done, cx);
+                    })),
+            )
+    }
+
+    fn file(&self, opened: &Opened, cx: &mut Context<Self>) -> Stateful<Div> {
+        let path = &opened.path;
         let toolbar = bar()
             .child(
-                button("explorer-back", "‹  Files")
+                button("explorer-back", "‹ Files")
+                    .name("Back to files")
                     .acts_on(Fixed)
                     .on_click(cx.listener(|this, _, w, cx| this.back(w, cx))),
             )
@@ -376,44 +774,49 @@ impl Render for Explorer {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_ellipsis_middle()
+                    .text_ellipsis_start()
                     .child(path.display().to_string()),
             )
             .child(
-                button("explorer-refresh", "Refresh")
-                    .acts_on(Fixed)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if let Some((path, _)) = &this.preview {
-                            this.open(path.clone(), cx);
-                            this.preview_focus.focus(window, cx);
-                        }
-                    })),
-            )
-            .when(matches!(content, Load::Ready(_)), |s| {
-                s.child(
-                    button("explorer-attach", "Add to chat")
-                        .bg(rgb(0x51476f))
-                        .acts_on(path.clone())
-                        .on_click(
-                            cx.listener(|_, path: &PathBuf, _, cx| cx.emit(Attach(path.clone()))),
-                        ),
-                )
-            });
+                button("explorer-attach", "Add to chat")
+                    .main()
+                    .acts_on(path.clone())
+                    .on_click(
+                        cx.listener(|_, path: &PathBuf, _, cx| cx.emit(Attach(path.clone()))),
+                    ),
+            );
         let viewer = div().flex_1().min_h_0().overflow_hidden().p(px(8.));
-        let viewer = match content {
-            Load::Pending { .. } => viewer.child("Opening file…"),
-            Load::Failed(error) => viewer.child(error_label(error)),
-            Load::Ready(editor) => viewer.debug_selector(|| "explorer-preview".into()).child(
+        let note = |text: String| div().px(px(10.)).text_color(ui::MUTED).child(text);
+        let viewer = match &opened.view {
+            None => viewer.child(note("Opening file…".into())),
+            Some(View::Failed(error)) => viewer.child(error_label(error)),
+            Some(View::Nothing(why)) => viewer
+                .debug_selector(|| "explorer-nothing".into())
+                .child(note(why.clone())),
+            Some(View::Picture { image, clear }) => viewer
+                .debug_selector(|| "explorer-picture".into())
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    img(ImageSource::Render(image.clone()))
+                        .max_w_full()
+                        .max_h_full()
+                        .object_fit(ObjectFit::ScaleDown)
+                        // Most drawings with a clear ground are made for paper.
+                        .when(*clear, |s| s.bg(white())),
+                ),
+            Some(View::Text(editor)) => viewer.debug_selector(|| "explorer-preview".into()).child(
                 Editor::new(editor)
                     .readonly(true)
                     .bordered(false)
                     .h(relative(1.))
-                    .font_family("Menlo")
-                    .text_size(px(12.))
+                    .font_family(ui::code(cx))
+                    .text_size(ui::pt(12.))
                     .aria_label("File preview"),
             ),
         };
-        panel
+        div()
             .id(format!("preview-{}", path.display()))
             .track_focus(&self.preview_focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -423,7 +826,34 @@ impl Render for Explorer {
                 }
             }))
             .child(toolbar)
+            .child(self.actions(opened, cx))
+            .children(opened.refused.as_deref().map(|why| {
+                error_label(why)
+                    .debug_selector(|| "explorer-refused".into())
+                    .pb(px(6.))
+            }))
             .child(viewer)
+    }
+}
+
+impl Render for Explorer {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The folder is followed for as long as this is drawn in every frame.
+        let folder = self.folder.clone();
+        window.use_keyed_state("explorer-files", cx, |_, cx| {
+            folder.update(cx, |folder, cx| folder.need(cx))
+        });
+        match &self.preview {
+            Some(opened) => self.file(opened, cx),
+            None => self.browser(cx).id("explorer-browser"),
+        }
+        .debug_selector(|| "explorer".into())
+        .size_full()
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .text_size(ui::pt(13.))
+        .text_color(ui::STRONG)
     }
 }
 
@@ -432,153 +862,18 @@ fn bar() -> Div {
         .flex()
         .flex_shrink_0()
         .items_center()
-        .h(px(44.))
+        .h(ui::pt(44.))
         .px(px(12.))
         .gap(px(8.))
-}
-
-fn button(id: &'static str, label: &'static str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .debug_selector(|| id.into())
-        .role(Role::Button)
-        .aria_label(label)
-        .flex()
-        .items_center()
-        .flex_shrink_0()
-        .h(px(28.))
-        .px(px(10.))
-        .rounded(px(7.))
-        .bg(rgba(0xffffff0d))
-        .cursor_pointer()
-        .hover(|s| s.bg(rgba(0xffffff26)))
-        .child(label)
 }
 
 fn error_label(message: &str) -> Div {
     div()
         .debug_selector(|| "explorer-error".into())
-        .text_color(rgb(0xffafa8))
+        .px(px(10.))
+        .text_color(ui::DANGER)
         .child(message.to_owned())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::Explorer;
-    use gpui::{AppContext, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
-    use gpui_component::Root;
-    use std::{fs, path::Path};
-    use tempfile::tempdir;
-
-    fn browser<'a>(
-        cx: &'a mut TestAppContext,
-        root: &Path,
-    ) -> (Entity<Explorer>, &'a mut VisualTestContext) {
-        let root = root.to_owned();
-        cx.update(crate::initialize);
-        let (host, cx) = cx.add_window_view(move |window, cx| {
-            let explorer = cx.new(|cx| Explorer::new(root, window, cx));
-            explorer.read(cx).focus_handle(cx).focus(window, cx);
-            Root::new(explorer, window, cx)
-        });
-        let explorer = host.read_with(cx, |host, _| {
-            host.view().clone().downcast::<Explorer>().unwrap()
-        });
-        cx.simulate_resize(size(px(420.), px(420.)));
-        cx.run_until_parked();
-        (explorer, cx)
-    }
-
-    fn click(cx: &mut VisualTestContext, selector: &'static str) {
-        let bounds = cx
-            .debug_bounds(selector)
-            .unwrap_or_else(|| panic!("missing {selector}"));
-        assert!(
-            cx.debug_bounds("explorer")
-                .unwrap()
-                .contains(&bounds.center())
-        );
-        cx.simulate_click(bounds.center(), Modifiers::default());
-        cx.run_until_parked();
-    }
-
-    #[gpui::test]
-    fn navigate_search_and_reference_a_file_at_minimum_size(cx: &mut TestAppContext) {
-        let dir = tempdir().unwrap();
-        let root = dir.path();
-        fs::create_dir(root.join("src")).unwrap();
-        fs::write(root.join("README"), "hello").unwrap();
-        fs::write(root.join("src/a.rs"), "first").unwrap();
-        fs::write(root.join("src/b.rs"), "second").unwrap();
-        let (view, cx) = browser(cx, root);
-        let mut events = cx.events(&view);
-        click(cx, "explorer-row-0");
-        click(cx, "explorer-up");
-        cx.simulate_input("SRC/");
-        cx.simulate_keystrokes("down enter");
-        cx.run_until_parked();
-        let preview = cx.debug_bounds("explorer-preview").unwrap();
-        assert!(preview.size.height > px(300.));
-        assert!(preview.top() >= cx.debug_bounds("explorer-attach").unwrap().bottom());
-        cx.simulate_keystrokes("secondary-a x secondary-a secondary-c");
-        assert_eq!(
-            cx.read_from_clipboard().unwrap().text().as_deref(),
-            Some("second")
-        );
-        click(cx, "explorer-attach");
-        assert_eq!(events.try_recv().unwrap().0, Path::new("src/b.rs"));
-        assert!(events.try_recv().is_err());
-        cx.simulate_keystrokes("escape");
-        assert!(cx.debug_bounds("explorer-search").is_some());
-        cx.simulate_input("missing");
-        assert!(cx.debug_bounds("explorer-empty").is_some());
-    }
-
-    #[gpui::test]
-    fn refresh_recovers_an_unavailable_folder_and_shows_the_preview_limit(cx: &mut TestAppContext) {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("worktree");
-        let (_, cx) = browser(cx, &root);
-        assert!(cx.debug_bounds("explorer-error").is_some());
-        fs::create_dir(&root).unwrap();
-        fs::write(root.join("large.txt"), "example text\n".repeat(12000)).unwrap();
-        click(cx, "explorer-refresh");
-        click(cx, "explorer-row-0");
-        cx.simulate_keystrokes("secondary-a secondary-c");
-        assert!(
-            cx.read_from_clipboard()
-                .unwrap()
-                .text()
-                .unwrap()
-                .contains("Preview limited")
-        );
-    }
-
-    #[gpui::test]
-    fn refresh_and_quick_open_show_only_the_latest_result(cx: &mut TestAppContext) {
-        let dir = tempdir().unwrap();
-        let root = dir.path();
-        let (view, cx) = browser(cx, root);
-        assert!(cx.debug_bounds("explorer-empty").is_some());
-        fs::write(root.join("file"), "hello").unwrap();
-        click(cx, "explorer-refresh");
-        click(cx, "explorer-row-0");
-        assert!(cx.debug_bounds("explorer-preview").is_some());
-        fs::write(root.join("file"), [0, 1]).unwrap();
-        click(cx, "explorer-refresh");
-        assert!(cx.debug_bounds("explorer-error").is_some());
-        assert!(cx.debug_bounds("explorer-attach").is_none());
-        fs::write(root.join("ok"), "").unwrap();
-        view.update(cx, |this, cx| {
-            this.open("file".into(), cx);
-            this.open("ok".into(), cx);
-        });
-        cx.run_until_parked();
-        let mut events = cx.events(&view);
-        click(cx, "explorer-attach");
-        assert_eq!(events.try_recv().unwrap().0, Path::new("ok"));
-        assert!(cx.debug_bounds("explorer-error").is_none());
-        click(cx, "explorer-back");
-        assert!(cx.debug_bounds("explorer-search").is_some());
-    }
-}
+mod tests;

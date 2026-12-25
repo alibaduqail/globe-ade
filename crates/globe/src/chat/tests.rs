@@ -4,6 +4,7 @@ use crate::{
     history::{History, Record},
 };
 use globe_core::session::{Ask, ItemContent};
+use globe_engine::thread::Thread;
 use gpui::{AppContext, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
 use gpui_component::Root;
 use std::{
@@ -29,11 +30,37 @@ pub(super) fn open<'a>(
 }
 
 pub(super) fn click(cx: &mut VisualTestContext, name: &'static str) {
+    // A request takes an answer only once it could have been seen.
+    if matches!(name, "allow" | "deny" | "allow-session" | "read-on") {
+        settle(cx);
+    }
+    // In a small window that takes some reading first.
+    while name == "allow" && cx.debug_bounds("read-on").is_some() {
+        click(cx, "read-on");
+        settle(cx);
+    }
     let position = cx
         .debug_bounds(name)
         .unwrap_or_else(|| panic!("missing {name}"))
         .center();
     cx.simulate_click(position, Modifiers::default());
+}
+
+pub(super) fn settle(cx: &mut VisualTestContext) {
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(600));
+    cx.run_until_parked();
+}
+
+/// Presses a line of the menu that the thread's name opens, or the button of the
+/// same name if the bar shows one.
+pub(super) fn pick(cx: &mut VisualTestContext, name: &'static str) {
+    if cx.debug_bounds(name).is_none() {
+        click(cx, "thread-name");
+        cx.run_until_parked();
+    }
+    click(cx, name);
 }
 
 fn wait(chat: &Entity<Chat>, cx: &mut VisualTestContext, condition: impl Fn(&Chat) -> bool) {
@@ -50,6 +77,27 @@ fn wait(chat: &Entity<Chat>, cx: &mut VisualTestContext, condition: impl Fn(&Cha
     }
     // The engine is ahead of the window until the window has heard.
     cx.run_until_parked();
+}
+
+/// The agent has the prompt, or it came to nothing.
+fn begun(chat: &Chat) -> bool {
+    let open = |thread: &Thread| thread.record().session.turn_open();
+    chat.thread.read(open) || !chat.thread.busy()
+}
+
+/// Waits for something outside the chat, such as a file that a shell writes.
+fn wait_for(
+    cx: &mut VisualTestContext,
+    what: &str,
+    mut ready: impl FnMut(&mut VisualTestContext) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(75);
+    while !ready(cx) {
+        assert!(Instant::now() < deadline, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+        cx.executor().advance_clock(Duration::from_millis(20));
+        cx.run_until_parked();
+    }
 }
 
 #[gpui::test]
@@ -389,9 +437,14 @@ fn release_over_replacement(
     assert!(view.debug_bounds("request").is_some());
 }
 
+mod allowed;
+mod background;
 mod composer;
+mod follow;
+mod pictures;
 mod readable;
 mod replies;
+mod typing;
 mod worktrees;
 
 #[gpui::test]
@@ -402,11 +455,11 @@ fn a_repository_created_later_offers_github_when_the_user_returns(cx: &mut TestA
     let shown = chat.clone();
     let (_, cx) = cx.add_window_view(move |w, cx| Root::new(shown, w, cx));
     cx.run_until_parked();
-    assert!(cx.debug_bounds("github").is_none());
+    assert!(!chat.read_with(cx, |chat, cx| chat.offers("github", cx)));
     fs::create_dir(project.path().join(".git")).unwrap();
     cx.update(|w, cx| chat.update(cx, |chat, cx| chat.focus(w, cx)));
     cx.run_until_parked();
-    assert!(cx.debug_bounds("github").is_some());
+    assert!(chat.read_with(cx, |chat, cx| chat.offers("github", cx)));
 }
 
 #[gpui::test]

@@ -1,16 +1,19 @@
 use super::{
-    EditSpace, NewThread, OpenMainChat, OpenSettings, Page, SettleThread, Shell, ToggleSidebar,
-    ToggleThreads,
+    EditSpace, ImportProjects, NewThread, NextWaiting, OpenMainChat, OpenSettings, Page,
+    SettleThread, Shell, ShowShortcuts, ToggleSidebar, ToggleTerminal, ToggleThreads,
     board::{Place, Spot},
+    settings::Panel,
     shortcuts,
+    status::{self, Mark},
 };
 use crate::{
-    chat::{Chat, Tool},
+    chat::{Chat, State, Tool},
+    history::millis,
     palette::{Entry, Palette, Pick},
     press::{Fixed, Press},
 };
 use gpui::{prelude::*, *};
-use std::path::PathBuf;
+use std::{cmp::Reverse, path::PathBuf, time::SystemTime};
 
 enum Destination {
     Space(PathBuf),
@@ -18,14 +21,27 @@ enum Destination {
     New,
     Talk(Spot),
     Threads,
+    Waiting,
     Add,
     Settings,
+    Panel(Panel),
+    Welcome,
     Profile,
     Graph,
     Sidebar,
     Open(Tool),
     Changes,
     Settle,
+    Back,
+    Model,
+    ResumeQueue,
+    EditQueued(usize),
+    RemoveQueued(usize),
+    Permissions,
+    Pictures,
+    Pin,
+    Rename,
+    Archive,
 }
 
 pub(super) struct Commands {
@@ -67,24 +83,45 @@ impl Shell {
                 Destination::Talk(Spot::Needs),
             );
         }
+        if self.needing(cx) > 0 {
+            let title = "Next thread that needs you";
+            add(title, &keys(&NextWaiting), Destination::Waiting);
+        }
         add("Add project", "Action", Destination::Add);
-        add("Space profile", &keys(&EditSpace), Destination::Profile);
+        add("Edit space", &keys(&EditSpace), Destination::Profile);
         add("Settings", &keys(&OpenSettings), Destination::Settings);
+        let pages = [
+            (Panel::Spaces, "Action · Settings".to_owned()),
+            (Panel::Import, keys(&ImportProjects)),
+            (Panel::Subscriptions, "Action · Settings".to_owned()),
+            (Panel::Phone, "Action · Settings".to_owned()),
+            (Panel::Notifications, "Action · Settings".to_owned()),
+            (Panel::Shortcuts, keys(&ShowShortcuts)),
+        ];
+        for (panel, detail) in pages {
+            add(panel.title(), &detail, Destination::Panel(panel));
+        }
+        add("Welcome to Globe", "Action", Destination::Welcome);
         add("Project graph", "Action", Destination::Graph);
         add(
             "Toggle sidebar",
             &keys(&ToggleSidebar),
             Destination::Sidebar,
         );
-        let cwd = current.can_open_tool().then(|| current.working_directory());
+        if current.tool_open(cx) || self.spaces[self.active].page == Page::Graph {
+            add("Back to chat", "Action", Destination::Back);
+        }
+        let cwd = current
+            .can_open_tool(cx)
+            .then(|| current.working_directory());
         if cwd.is_some() {
             add(
                 "Toggle terminal",
-                "Action · Control + backtick",
+                &keys(&ToggleTerminal),
                 Destination::Open(Tool::Terminal),
             );
             add(
-                "Run space commands",
+                "Run commands",
                 "Action · Setup, build and launch",
                 Destination::Open(Tool::Run),
             );
@@ -96,7 +133,7 @@ impl Shell {
                     Destination::Open(Tool::GitHub),
                 );
             }
-            if facts.branch.is_some() && !facts.busy {
+            if facts.branch.is_some() && !facts.busy && !current.reviewing(cx) {
                 add("Review changes", "Action · Git", Destination::Changes);
             }
         }
@@ -108,14 +145,55 @@ impl Shell {
             };
             add(title, &keys(&SettleThread), Destination::Settle);
         }
-        for space in &self.spaces {
+        if current.can_resume_queue(cx) {
+            add(
+                "Resume queue",
+                "Action · Messages that wait",
+                Destination::ResumeQueue,
+            );
+        }
+        if let Some(number) = current.first_queued() {
+            let edit = Destination::EditQueued(number);
+            add("Edit queued message", "Action · The next one", edit);
+            let remove = Destination::RemoveQueued(number);
+            add("Remove queued message", "Action · The next one", remove);
+        }
+        if current.can_open_tool(cx) {
+            add("Choose model", "Action", Destination::Model);
+        }
+        if current.can_change_permissions(cx) {
+            add("Choose permissions", "Action", Destination::Permissions);
+        }
+        if current.can_open_tool(cx) {
+            add("Add pictures or files", "Action", Destination::Pictures);
+        }
+        // An empty new thread has no row to pin or archive.
+        let preparing = matches!(facts.state, State::Preparing(_));
+        if facts.open() && !preparing && !facts.vacant {
+            let title = if facts.pinned { "Unpin" } else { "Pin" };
+            add(&format!("{title} thread"), "Action", Destination::Pin);
+        }
+        if current.can_rename() {
+            add("Rename thread", "Action", Destination::Rename);
+        }
+        if !facts.at_work && !facts.vacant {
+            let title = if facts.archived { "Restore" } else { "Archive" };
+            add(&format!("{title} thread"), "Action", Destination::Archive);
+        }
+        let now = millis(SystemTime::now());
+        // Equal matches keep this order: the space on screen, then the ones used last.
+        let mut spaces: Vec<_> = (0..self.spaces.len()).collect();
+        spaces.sort_by_key(|&i| (i != self.active, Reverse(self.spaces[i].project.used_ms)));
+        for &i in &spaces {
+            let space = &self.spaces[i];
+            let twins = space.twins(cx);
             let name = space.project.name();
             add(
                 &name,
-                &format!("Space · {}", space.project.root.display()),
+                &format!("Space · {}", crate::ui::path(&space.project.root)),
                 Destination::Space(space.project.root.clone()),
             );
-            for thread in &space.threads {
+            for (i, thread) in space.threads.iter().enumerate() {
                 let chat = thread.read(cx).summary();
                 if chat.vacant || space.hides(thread.read(cx), cx) {
                     continue;
@@ -127,15 +205,14 @@ impl Shell {
                 } else if chat.drafted {
                     "Draft"
                 } else {
-                    "Thread"
+                    // Its line says that it holds unsent text.
+                    let mark = Mark::of(&chat).filter(|mark| *mark != Mark::Draft);
+                    mark.map_or("Thread", Mark::label)
                 };
-                let branch = chat
-                    .branch
-                    .as_ref()
-                    .map_or_else(String::new, |b| format!(" · {b}"));
+                let line = status::line(&chat, twins.get(&i), now);
                 add(
                     &chat.title,
-                    &format!("{kind} · {name}{branch}"),
+                    &format!("{kind} · {name} · {line}"),
                     Destination::Thread(thread.clone()),
                 );
             }
@@ -186,6 +263,11 @@ impl Shell {
             Some(Destination::Threads) => self.toggle_side(w, cx),
             Some(Destination::Add) => self.choose_folder(w, cx),
             Some(Destination::Settings) => self.open_settings(w, cx),
+            Some(Destination::Panel(panel)) => self.open_panel(*panel, w, cx),
+            Some(Destination::Welcome) => {
+                self.slide = None;
+                self.welcome_step(super::welcome::Step::Accounts, w, cx);
+            }
             Some(Destination::Profile) => self.open_profile(w, cx),
             Some(Destination::Graph) => self.show(Page::Graph, w, cx),
             Some(Destination::Sidebar) => self.toggle_sidebar(w, cx),
@@ -194,17 +276,8 @@ impl Shell {
                     self.switch(i, w, cx);
                 }
             }
-            Some(Destination::Thread(thread)) => {
-                if let Some(i) = self
-                    .spaces
-                    .iter()
-                    .position(|space| space.threads.contains(thread))
-                {
-                    self.switch(i, w, cx);
-                    self.spaces[i].uncover(thread, cx);
-                    self.select_thread(thread.entity_id(), w, cx);
-                }
-            }
+            Some(Destination::Thread(thread)) => self.open_thread(thread, w, cx),
+            Some(Destination::Waiting) => self.next_waiting(w, cx),
             _ => {
                 let space = &self.spaces[self.active];
                 if !space
@@ -219,9 +292,25 @@ impl Shell {
                     (Some(Destination::Open(tool)), _) => chat.open_tool(*tool, w, cx),
                     (Some(Destination::Changes), _) => chat.open_review(w, cx),
                     (Some(Destination::Settle), _) => chat.toggle_settled(cx),
-                    (_, Pick::File(path)) => chat.open_file(path.clone(), w, cx),
+                    (Some(Destination::Back), _) => chat.leave_tool(w, cx),
+                    (Some(Destination::Model), _) => chat.choose_model(w, cx),
+                    (Some(Destination::ResumeQueue), _) => chat.resume_queue(w, cx),
+                    (Some(&Destination::EditQueued(number)), _) => {
+                        chat.rewrite_queued(number, w, cx);
+                    }
+                    (Some(&Destination::RemoveQueued(number)), _) => chat.remove_queued(number, cx),
+                    (Some(Destination::Permissions), _) => chat.choose_permissions(w, cx),
+                    (Some(Destination::Pictures), _) => chat.choose_pictures(w, cx),
+                    (Some(Destination::Pin), _) => chat.toggle_pin(cx),
+                    (Some(Destination::Rename), _) => chat.start_rename(w, cx),
+                    (Some(Destination::Archive), _) => chat.toggle_archive(w, cx),
+                    (_, Pick::File(path)) => chat.open_file(path.clone(), None, w, cx),
                     _ => {}
                 });
+                // Archiving takes the composer away, and the focus with it.
+                if matches!(action, Some(Destination::Archive)) {
+                    self.focus_page(w, cx);
+                }
             }
         }
     }

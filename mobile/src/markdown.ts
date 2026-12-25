@@ -5,7 +5,7 @@ import { marked, type Token } from 'marked';
 import { visible } from './present.ts';
 
 /** The source of each top-level block, with the blank lines that follow it. */
-export type Blocks = { text: string; raws: string[] };
+export type Blocks = { source: string; text: string; raws: string[] };
 
 export function lex(text: string): Token[] {
   return marked.lexer(text);
@@ -26,16 +26,17 @@ function split(text: string): string[] {
  * ponytail: a link reference defined in another block stays plain text.
  */
 export function blocks(source: string, previous?: Blocks): Blocks {
+  // Most of a thread is the same text as at the last streamed word.
+  if (previous?.source === source) return previous;
   const text = source.replace(/\r\n?/g, '\n');
-  if (previous?.text === text) return previous;
   if (previous && text.startsWith(previous.text)) {
     const kept = previous.raws.slice(0, -2);
     const head = kept.join('');
     if (kept.length && text.startsWith(head)) {
-      return { text, raws: [...kept, ...split(text.slice(head.length))] };
+      return { source, text, raws: [...kept, ...split(text.slice(head.length))] };
     }
   }
-  return { text, raws: split(text) };
+  return { source, text, raws: split(text) };
 }
 
 // The ones agents write. Any other stays as typed.

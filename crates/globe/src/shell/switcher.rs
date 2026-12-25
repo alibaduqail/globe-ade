@@ -4,9 +4,11 @@ use super::{
     Shell,
     board::{Place, Spot, badge},
     shortcuts,
-    sidebar::SpaceTip,
 };
-use crate::press::{Fixed, Press};
+use crate::{
+    press::{Fixed, Press},
+    ui::{self, Tip},
+};
 use gpui::{prelude::*, *};
 use std::{
     cmp::Reverse,
@@ -39,7 +41,7 @@ impl Shell {
         let mut order: Vec<_> = (0..count).collect();
         order.sort_by_cached_key(|&i| {
             let space = &self.spaces[i];
-            let mark = space.mark(cx);
+            let mark = space.tally(cx).first();
             (
                 i != self.active,
                 mark.is_none(),
@@ -95,7 +97,7 @@ impl Shell {
                         .debug_selector(|| "more-spaces".into())
                         .role(Role::Button)
                         .aria_label(format!("All spaces, {hidden} not shown"))
-                        .tooltip(|_, cx| cx.new(|_| SpaceTip("All spaces".into())).into())
+                        .tooltip(Tip::view("All spaces"))
                         .w(px(MORE))
                         .h(px(30.))
                         .flex()
@@ -104,8 +106,8 @@ impl Shell {
                         .rounded(px(9.))
                         .cursor_pointer()
                         .text_size(px(12.))
-                        .text_color(rgba(0xffffffc9))
-                        .hover(|s| s.bg(rgba(0xffffff32)).text_color(white()))
+                        .text_color(ui::SIDE_MUTED)
+                        .hover(|s| s.bg(ui::SIDE_HOVER).text_color(white()))
                         .child(format!("+{hidden}"))
                         .acts_on(Fixed)
                         .on_click(cx.listener(|this, _, w, cx| this.open_finder(w, cx))),
@@ -129,7 +131,7 @@ impl Shell {
             .role(Role::Button)
             .aria_selected(selected)
             .aria_label(tip.clone())
-            .tooltip(move |_, cx| cx.new(|_| SpaceTip(tip.clone())).into())
+            .tooltip(Tip::view(tip))
             .w(px(CELL))
             .h(px(32.))
             .flex_shrink_0()
@@ -139,8 +141,10 @@ impl Shell {
             .justify_center()
             .rounded(px(9.))
             .cursor_pointer()
-            .when(selected, |s| s.bg(rgba(0xffffff26)))
-            .hover(|s| s.bg(rgba(0xffffff32)))
+            .map(|s| match selected {
+                true => s.bg(ui::SIDE_SELECTED),
+                false => s.hover(|s| s.bg(ui::SIDE_HOVER)),
+            })
             .child(
                 svg()
                     .data(include_bytes!("../../../../assets/chat.svg"))
@@ -165,13 +169,13 @@ impl Shell {
         let space = &self.spaces[i];
         let selected = self.active == i && self.talk.is_none();
         let symbol = space.project.symbol();
-        let mark = self.space_mark(i, cx);
+        let tally = self.space_tally(i, cx);
         let mut tip = space.project.name();
-        if let Some(mark) = mark {
-            tip.push_str(&format!(" · {}", mark.label()));
+        if tally.first().is_some() {
+            tip.push_str(&format!(" · {}", tally.words()));
         }
         if selected {
-            tip.push_str(" · Edit profile");
+            tip.push_str(" · Edit space");
         } else if i < 9 {
             tip.push_str(&format!("  {}", shortcuts::space_label(i, cx)));
         }
@@ -182,7 +186,7 @@ impl Shell {
             .role(Role::Button)
             .aria_selected(selected)
             .aria_label(tip.clone())
-            .tooltip(move |_, cx| cx.new(|_| SpaceTip(tip.clone())).into())
+            .tooltip(Tip::view(tip))
             .w(px(CELL))
             .h(px(32.))
             .flex_shrink_0()
@@ -198,26 +202,20 @@ impl Shell {
             } else {
                 13.
             }))
-            .text_color(rgba(0xffffffc9))
-            .when(selected, |s| s.bg(rgba(0xffffff26)).text_color(white()))
-            .hover(|s| s.bg(rgba(0xffffff32)).text_color(white()))
+            .text_color(ui::SIDE_MUTED)
+            .map(|s| match selected {
+                true => s.bg(ui::SIDE_SELECTED).text_color(white()),
+                false => s.hover(|s| s.bg(ui::SIDE_HOVER).text_color(white())),
+            })
             .child(symbol)
-            .when_some(mark, |s, mark| {
-                s.child(
-                    div()
-                        .debug_selector(move || format!("space-status-{i}"))
-                        .absolute()
-                        .top(px(-3.))
-                        .right(px(-1.))
-                        .size(px(15.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded_full()
-                        .bg(rgb(0x272032))
-                        .child(mark.icon(px(11.), cx)),
-                )
-            });
+            .children(tally.badge(cx).map(|badge| {
+                div()
+                    .debug_selector(move || format!("space-status-{i}"))
+                    .absolute()
+                    .top(px(-3.))
+                    .right(px(-1.))
+                    .child(badge)
+            }));
         let id = space.id();
         if selected {
             button

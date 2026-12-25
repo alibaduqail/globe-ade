@@ -5,10 +5,12 @@ use super::{
     rows::{self, Answer, Row},
 };
 use crate::{
+    glyph,
     live::chunks::Body,
     models::{self, Catalog},
     press::{Fixed, Press, Serial},
-    theme::{Accent, ON_ACCENT},
+    text_size::TextSize,
+    ui::{self, button},
     work::{self, Part},
 };
 use globe_engine::board::{Agent, Fact, TaskState};
@@ -78,6 +80,8 @@ impl Channel {
         cx.observe_in(&board, window, |this, _, window, cx| this.sync(window, cx))
             .detach();
         cx.observe_global::<Catalog>(|_, cx| cx.notify()).detach();
+        cx.observe_global::<TextSize>(|this, _| this.list.remeasure())
+            .detach();
         // A chat fills from the bottom. A thread starts with its prompt.
         let from = match place {
             Place::Main => ListAlignment::Bottom,
@@ -209,7 +213,7 @@ impl Channel {
         let bar = div()
             .flex_shrink_0()
             .border_b_1()
-            .border_color(rgba(0xffffff13))
+            .border_color(ui::BORDER)
             .px(px(18.))
             .flex();
         let board = self.board.read(cx);
@@ -221,7 +225,7 @@ impl Channel {
                 let working = board.state().is_some_and(running);
                 let model = models::name(&board.team().main.model, cx);
                 return bar
-                    .h(px(53.))
+                    .h(ui::HEADER)
                     .items_center()
                     .gap(px(10.))
                     .child(
@@ -239,7 +243,7 @@ impl Channel {
                             .items_center()
                             .gap(px(6.))
                             .text_size(px(12.))
-                            .text_color(rgb(post::MUTED))
+                            .text_color(ui::MUTED)
                             .child(post::dot(working))
                             .child(post::who(board, Agent::Main))
                             .child(div().flex_shrink_0().child(format!(
@@ -250,7 +254,7 @@ impl Channel {
             }
         };
         let Some(task) = board.task(id) else {
-            return bar.h(px(53.));
+            return bar.h(ui::HEADER);
         };
         let title = globe_core::readable::visible(&task.title).into_owned();
         let open = task.state.open();
@@ -268,19 +272,21 @@ impl Channel {
                         .flex_1()
                         .min_w_0()
                         .text_size(px(12.))
-                        .text_color(rgb(0xffcc81))
+                        .text_color(ui::WARNING)
                         .child(format!(
                             "{name} gets no more turns for it. Its branch stays."
                         )),
                 )
                 .child(
-                    post::small("drop-yes", "Drop it")
-                        .bg(rgba(0xffaca938))
+                    button("drop-yes", "Drop it")
+                        .small()
+                        .danger()
                         .acts_on(Serial(id.0 as usize))
                         .on_click(cx.listener(|this, _, _, cx| this.drop_task(cx))),
                 )
                 .child(
-                    post::small("drop-no", "Keep it")
+                    button("drop-no", "Keep it")
+                        .small()
                         .acts_on(Fixed)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.asks_to_drop = false;
@@ -290,17 +296,19 @@ impl Channel {
         } else {
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(6.))
                 .child(
+                    // The buttons go below before the agent's name is cut.
                     div()
-                        .flex_1()
+                        .flex_auto()
                         .min_w_0()
                         .flex()
                         .items_center()
                         .gap(px(6.))
                         .text_size(px(12.))
-                        .text_color(rgb(post::MUTED))
+                        .text_color(ui::MUTED)
                         .child(post::state_dot(task.state, working))
                         .child(
                             div()
@@ -316,30 +324,39 @@ impl Channel {
                                 ),
                         ),
                 )
-                .when_some(task.thread.clone(), |row, thread| {
-                    row.child(
-                        post::small("open-task-chat", "Open chat")
-                            .acts_on(thread)
-                            .on_click(cx.listener(|_, thread: &String, _, cx| {
-                                cx.emit(Go::Thread(thread.clone()));
-                            })),
-                    )
-                })
-                .when(open, |row| {
-                    let dropping = board.dropping(id);
-                    row.child(
-                        post::small(
-                            "drop-task",
-                            if dropping { "Dropping…" } else { "Drop task" },
-                        )
-                        .when(dropping, |button| button.opacity(0.5))
-                        .acts_on(Serial(id.0 as usize))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.asks_to_drop = !dropping;
-                            cx.notify();
-                        })),
-                    )
-                })
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(6.))
+                        .when_some(task.thread.clone(), |row, thread| {
+                            row.child(
+                                button("open-task-chat", "Open chat")
+                                    .small()
+                                    .acts_on(thread)
+                                    .on_click(cx.listener(|_, thread: &String, _, cx| {
+                                        cx.emit(Go::Thread(thread.clone()));
+                                    })),
+                            )
+                        })
+                        .when(open, |row| {
+                            let dropping = board.dropping(id);
+                            row.child(
+                                button(
+                                    "drop-task",
+                                    if dropping { "Dropping…" } else { "Drop task" },
+                                )
+                                .small()
+                                .when(dropping, |button| button.off("The task is being dropped"))
+                                .acts_on(Serial(id.0 as usize))
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.asks_to_drop = true;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                        }),
+                )
         };
         let branch = task.place.as_ref().map(|(branch, _)| {
             let branch = globe_core::readable::visible(branch).into_owned();
@@ -347,7 +364,7 @@ impl Channel {
                 .debug_selector(|| "task-branch".into())
                 .truncate()
                 .text_size(px(12.))
-                .text_color(rgb(post::MUTED))
+                .text_color(ui::MUTED)
                 .child(format!("On branch {branch}"))
         });
         bar.flex_col()
@@ -359,10 +376,10 @@ impl Channel {
                     .items_start()
                     .gap(px(8.))
                     .child(
-                        post::small("task-back", "‹")
-                            .aria_label("Back")
-                            .px(px(9.))
-                            .text_size(px(15.))
+                        button("task-back", "Back")
+                            .small()
+                            .quiet()
+                            .icon(glyph::BACK)
                             .acts_on(Fixed)
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(Go::Back))),
                     )
@@ -401,8 +418,8 @@ impl Channel {
             return centered.items_center().child(
                 div()
                     .debug_selector(|| "board-loading".into())
-                    .text_size(px(13.))
-                    .text_color(rgb(post::MUTED))
+                    .text_size(ui::pt(13.))
+                    .text_color(ui::MUTED)
                     .child(words),
             );
         }
@@ -418,24 +435,24 @@ impl Channel {
             .max_w(px(560.))
             .child(
                 div()
-                    .text_size(px(24.))
+                    .text_size(ui::pt(24.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(format!("Tell {name} what you want done")),
             )
             .child(
                 div()
-                    .text_size(px(14.))
-                    .line_height(px(21.))
-                    .text_color(rgb(0xc9c6d3))
+                    .text_size(ui::pt(14.))
+                    .line_height(ui::pt(21.))
+                    .text_color(ui::TEXT)
                     .child(format!(
                         "It runs this space’s work. {model} answers your first message."
                     )),
             )
             .child(
                 div()
-                    .text_size(px(13.))
-                    .line_height(px(20.))
-                    .text_color(rgb(post::MUTED))
+                    .text_size(ui::pt(13.))
+                    .line_height(ui::pt(20.))
+                    .text_color(ui::MUTED)
                     .child(seats),
             )
     }
@@ -452,9 +469,9 @@ impl Channel {
         let note = |id: &'static str, text: String| {
             div()
                 .debug_selector(move || id.into())
-                .text_size(px(12.))
-                .line_height(px(17.))
-                .text_color(rgb(post::MUTED))
+                .text_size(ui::pt(12.))
+                .line_height(ui::pt(17.))
+                .text_color(ui::MUTED)
                 .child(text)
         };
         let refused = self.refusal(cx).map(|why| {
@@ -464,8 +481,8 @@ impl Channel {
                 .role(Role::Status)
                 .max_h(px(68.))
                 .overflow_y_scroll()
-                .text_size(px(13.))
-                .text_color(rgb(0xffafa8))
+                .text_size(ui::pt(13.))
+                .text_color(ui::DANGER)
                 .child(why)
         });
         let board = self.board.read(cx);
@@ -485,7 +502,6 @@ impl Channel {
         let typed = !self.draft.read(cx).value().trim().is_empty();
         let sending = self.sending.is_some();
         let ready = typed && !sending && self.can_write(cx);
-        let accent = cx.global::<Accent>().0;
         let name = Self::reader(board, self.place);
         let send = div()
             .id("board-send")
@@ -494,13 +510,13 @@ impl Channel {
             .aria_label("Send")
             .tab_index(0)
             .focus_visible(|s| s.border_2().border_color(white()))
-            .size(px(28.))
+            .size(ui::pt(28.))
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()
             .rounded_full()
-            .bg(accent)
+            .bg(ui::ACCENT)
             .when(!ready, |button| button.opacity(0.35))
             .when(ready, |button| {
                 button.cursor_pointer().hover(|button| button.opacity(0.85))
@@ -508,8 +524,8 @@ impl Channel {
             .child(
                 svg()
                     .data(crate::chat::composer::ARROW)
-                    .size(px(14.))
-                    .text_color(rgb(ON_ACCENT)),
+                    .size(ui::pt(14.))
+                    .text_color(ui::ON_ACCENT),
             )
             .acts_on(Fixed)
             .on_click(cx.listener(|this, _, w, cx| this.send(w, cx)));
@@ -538,9 +554,9 @@ impl Channel {
                     .items_end()
                     .gap(px(10.))
                     .border_1()
-                    .border_color(rgba(0xffffff26))
+                    .border_color(ui::BORDER)
                     .rounded(px(14.))
-                    .bg(rgb(0x26262c))
+                    .bg(ui::RAISED)
                     .pl(px(12.))
                     .pr(px(9.))
                     .py(px(8.))
@@ -556,7 +572,7 @@ impl Channel {
                                     .bordered(false)
                                     .aria_label(format!("Message {name}"))
                                     .w_full()
-                                    .text_size(px(14.)),
+                                    .text_size(ui::pt(14.)),
                             ),
                     )
                     .child(send),
@@ -588,8 +604,17 @@ impl Render for Channel {
             .flex()
             .flex_col()
             .child(self.header(cx))
-            .child(body)
-            .child(self.composer(cx))
+            .child(
+                ui::reading(
+                    div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .child(body)
+                        .child(self.composer(cx)),
+                )
+                .into_any_element(),
+            )
     }
 }
 
@@ -605,39 +630,29 @@ pub(super) fn relist<T: PartialEq>(list: &ListState, old: &[T], new: &[T]) {
 }
 
 /// The options of a question, and what the user chose.
-pub(super) fn options(
-    board: &Entity<Board>,
-    seq: u64,
-    options: &[String],
-    answer: Answer,
-    cx: &App,
-) -> Div {
-    let accent = cx.global::<Accent>().0;
+pub(super) fn options(board: &Entity<Board>, seq: u64, options: &[String], answer: Answer) -> Div {
     let row = div().flex().flex_wrap().gap(px(7.)).pt(px(3.));
     row.children(options.iter().enumerate().map(|(i, option)| {
         let text = globe_core::readable::visible(option).into_owned();
         let picked = matches!(answer, Answer::Chosen(at) | Answer::Sending(at) if at == i);
         let label = match (picked, answer) {
-            (true, Answer::Chosen(_)) => format!("✓ {text}"),
-            (true, _) => format!("{text}…"),
+            (true, Answer::Sending(_)) => format!("{text}…"),
             _ => text.clone(),
         };
-        let button = post::small("answer", label)
-            .debug_selector(move || format!("answer-{seq}-{i}"))
-            .h(px(28.))
-            .px(px(12.));
+        let button = button(SharedString::from(format!("answer-{seq}-{i}")), label);
         if answer != Answer::Open {
+            let why = match picked {
+                true => "You chose this",
+                false => "This was not chosen",
+            };
             return button
-                .cursor_default()
-                .tab_stop(false)
-                .when(picked, |b| b.border_1().border_color(accent.opacity(0.6)))
-                .when(!picked, |b| b.opacity(0.4))
+                .when(picked, |b| b.border_color(ui::ASKS).text_color(ui::STRONG))
+                .off(why)
                 .into_any_element();
         }
         let board = board.downgrade();
         button
-            .when(i == 0, |b| b.bg(accent).text_color(rgb(ON_ACCENT)))
-            .aria_label(text.clone())
+            .when(i == 0, |b| b.main())
             .acts_on(((board.entity_id(), Serial(seq as usize)), text))
             .on_click(move |((_, Serial(seq)), _), _, cx| {
                 let _ = board.update(cx, |board, cx| board.answer(*seq as u64, i, cx));

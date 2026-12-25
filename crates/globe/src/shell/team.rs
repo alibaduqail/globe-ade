@@ -1,13 +1,15 @@
 //! Who works in a space, in its profile: the main agent, the seats it can give
 //! work to, and how far it goes by itself. Nothing applies before Save.
-use super::{board::Board, settings::button};
+use super::board::Board;
 use crate::{
-    chat::permissions,
+    chat::{permissions, scratch::OpenAccounts},
     effort::{self, Gauge},
+    glyph::{self, Glyph},
     logo,
     model_picker::{ModelPicker, Picked, popover},
     models::{self, Model},
-    press::{Fixed, Press, Serial},
+    press::{Fixed, Serial},
+    ui::{self, button},
 };
 use globe_core::runtime::Permissions;
 use globe_engine::accounts::Provider;
@@ -22,8 +24,6 @@ use std::ops::RangeInclusive;
 
 mod memory;
 
-const NOTE: u32 = 0xaaa9b5;
-pub(super) const AMBER: u32 = permissions::WARNING;
 /// What a new seat is called, with the first free number.
 const NAME: &str = "Sub-agent ";
 const AT_ONCE: RangeInclusive<usize> = 1..=9;
@@ -33,6 +33,7 @@ const TURN_STEP: usize = 10;
 /// The memory was saved, so the profile can close.
 pub(super) struct Kept;
 impl EventEmitter<Kept> for TeamEditor {}
+impl EventEmitter<OpenAccounts> for TeamEditor {}
 
 /// Which agent a control belongs to: the main one, or a seat by its key.
 type Who = Option<usize>;
@@ -242,6 +243,10 @@ impl TeamEditor {
                 Picked::Done => {
                     this.close(window, cx);
                 }
+                Picked::Accounts => {
+                    this.close(window, cx);
+                    cx.emit(OpenAccounts);
+                }
                 Picked::Model(model) => {
                     this.follows &= who.is_some();
                     let levels = Gauge::read(model, None, cx).map(|gauge| gauge.levels);
@@ -277,7 +282,7 @@ impl TeamEditor {
         };
         let (current, provider) = (seat.permissions, seat.model.provider);
         let (this, back) = (cx.entity().downgrade(), self.focus.clone());
-        let pick = move |choice, cx: &mut App| {
+        let pick = move |choice, _: &mut Window, cx: &mut App| {
             let _ = this.update(cx, |this, cx| {
                 if let Some(seat) = this.seat_mut(who) {
                     seat.permissions = choice;
@@ -285,7 +290,8 @@ impl TeamEditor {
                 }
             });
         };
-        let menu = permissions::menu(current, provider, back, window, cx, pick);
+        let items = permissions::choices(current, provider, pick);
+        let menu = permissions::menu("Permissions", items, back, window, cx);
         cx.subscribe(&menu, |this, from, _: &DismissEvent, cx| {
             if matches!(&this.open, Some((_, Open::Permissions(open))) if *open == from) {
                 this.open = None;
@@ -315,15 +321,8 @@ impl TeamEditor {
             Some(row) => row.seat(cx).label(),
             None => self.edited(cx).main.label(),
         };
-        let control = |what: &'static str, sign: &'static str, label: String| {
-            button(SharedString::from(id(what)), sign)
-                .debug_selector(move || id(what))
-                .role(Role::Button)
-                .aria_label(label)
-                .tab_index(0)
-                .focus_visible(|s| s.border_1().border_color(rgba(0xffffffb0)))
-                .relative()
-                .h(px(32.))
+        let control = |what: &'static str, label: String| {
+            button(SharedString::from(id(what)), label).h(px(32.))
         };
         let subject = Serial(who.map_or(0, |key| key + 1));
         let model_name = models::name(&seat.model, cx);
@@ -336,33 +335,25 @@ impl TeamEditor {
             Some((_, Open::Permissions(menu))) => (None, Some(menu)),
             None => (None, None),
         };
-        let model = control(
-            "model",
-            "",
-            format!("Model of {title}: {model_name} {level}"),
-        )
-        .flex_1()
-        .min_w_0()
-        .justify_start()
-        .children(picker.map(popover))
-        .child(logo::mark(seat.model.provider, px(14.)).mr(px(7.)))
-        .child(div().min_w_0().truncate().child(model_name))
-        .when(!level.is_empty(), |button| {
-            button
-                .children(
-                    gauge
-                        .as_ref()
-                        .map(|gauge| effort::glyph(gauge, cx).mx(px(7.))),
-                )
-                .child(div().flex_shrink_0().text_color(rgb(NOTE)).child(level))
-        })
-        .acts_on(subject)
-        .on_click(cx.listener(move |this, _, w, cx| this.choose_model(who, w, cx)));
+        let model = control("model", format!("Model of {title}: {model_name} {level}"))
+            .flex_1()
+            .min_w_0()
+            .justify_start()
+            .children(picker.map(popover))
+            .child(logo::mark(seat.model.provider, px(14.)).mr(px(7.)))
+            .child(div().min_w_0().truncate().child(model_name))
+            .when(!level.is_empty(), |button| {
+                button
+                    .children(gauge.as_ref().map(|gauge| effort::glyph(gauge).mx(px(7.))))
+                    .child(div().flex_shrink_0().text_color(ui::MUTED).child(level))
+            })
+            .acts_on(subject)
+            .on_click(cx.listener(move |this, _, w, cx| this.choose_model(who, w, cx)));
         let full = seat.permissions == Permissions::Bypass;
         let name = permissions::name(seat.permissions);
-        let permissions = control("permissions", "", format!("Permissions of {title}: {name}"))
+        let permissions = control("permissions", format!("Permissions of {title}: {name}"))
             .children(menu.map(|menu| permissions::above(menu, window)))
-            .when(full, |button| button.text_color(rgb(AMBER)))
+            .when(full, |button| button.text_color(ui::WARNING))
             .child(permissions::mark(seat.permissions).mr(px(7.)))
             .child(name)
             .acts_on(subject)
@@ -386,8 +377,9 @@ impl TeamEditor {
         let heading = match row {
             None => heading,
             Some(_) => heading.child(
-                control("remove", "×", format!("Remove {title}"))
-                    .px(px(11.))
+                button(SharedString::from(id("remove")), format!("Remove {title}"))
+                    .icon(glyph::CLOSE)
+                    .quiet()
                     .acts_on(subject)
                     .on_click(cx.listener(move |this, _, w, cx| {
                         this.rows.retain(|row| Some(row.key) != who);
@@ -401,7 +393,7 @@ impl TeamEditor {
             .p(px(11.))
             .rounded(px(12.))
             .border_1()
-            .border_color(rgba(0xffffff17))
+            .border_color(ui::BORDER)
             .bg(rgba(0xffffff08))
             .flex()
             .flex_col()
@@ -411,7 +403,7 @@ impl TeamEditor {
                 card.child(
                     div()
                         .text_size(px(12.))
-                        .text_color(rgb(NOTE))
+                        .text_color(ui::MUTED)
                         .child("The main agent. It reads what you write and gives out the work."),
                 )
             })
@@ -420,7 +412,7 @@ impl TeamEditor {
                 card.child(
                     div()
                         .text_size(px(12.))
-                        .text_color(rgb(AMBER))
+                        .text_color(ui::WARNING)
                         .child("Never asks you. It may merge and push."),
                 )
             })
@@ -436,26 +428,22 @@ impl TeamEditor {
         cx: &mut Context<Self>,
     ) -> Div {
         let value = *number(&mut self.team);
-        let side = |name: &'static str, sign: &'static str, to: usize| {
+        let side = |name: &'static str, sign: Glyph, to: usize| {
             let to = to.clamp(*range.start(), *range.end());
             let stuck = to == value;
-            button(SharedString::from(format!("{id}-{name}")), sign)
-                .debug_selector(move || format!("{id}-{name}"))
-                .role(Role::Button)
-                .aria_label(format!("{words}: {name}"))
-                .tab_index(0)
-                .focus_visible(|s| s.border_1().border_color(rgba(0xffffffb0)))
-                .w(px(30.))
-                .px_0()
-                .when(stuck, |button| button.opacity(0.35).cursor_default())
+            let key = SharedString::from(format!("{id}-{name}"));
+            button(key, format!("{words}: {name}"))
+                .icon(sign)
+                .tip(name)
+                .when(stuck, |button| button.off("It goes no further"))
                 .acts_on(Fixed)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     *number(&mut this.team) = to;
                     cx.notify();
                 }))
         };
-        let less = side("less", "−", value.saturating_sub(step));
-        let more = side("more", "+", value.saturating_add(step));
+        let less = side("less", glyph::MINUS, value.saturating_sub(step));
+        let more = side("more", glyph::PLUS, value.saturating_add(step));
         div()
             .flex()
             .items_center()
@@ -523,7 +511,7 @@ impl Render for TeamEditor {
                         .mt(px(3.))
                         .text_size(px(13.))
                         .line_height(px(19.))
-                        .text_color(rgb(NOTE))
+                        .text_color(ui::MUTED)
                         .child(words),
                 )
         };
@@ -545,16 +533,14 @@ impl Render for TeamEditor {
                 div()
                     .debug_selector(|| "team-problem".into())
                     .text_size(px(13.))
-                    .text_color(rgb(AMBER))
+                    .text_color(ui::WARNING)
                     .child(why)
             }))
             .child(
                 div().flex().child(
-                    button("add-seat", "+ Add a sub-agent")
-                        .debug_selector(|| "add-seat".into())
-                        .role(Role::Button)
-                        .tab_index(0)
-                        .focus_visible(|s| s.border_1().border_color(rgba(0xffffffb0)))
+                    button("add-seat", "Add a sub-agent")
+                        .child(glyph::PLUS.draw(px(14.), ui::STRONG).mr(px(6.)))
+                        .child("Add a sub-agent")
                         .acts_on(Fixed)
                         .on_click(cx.listener(|this, _, w, cx| this.add_seat(w, cx))),
                 ),

@@ -11,7 +11,9 @@ mod environment;
 mod explorer;
 mod files;
 mod flow;
+mod fonts;
 mod github;
+mod glyph;
 mod graph;
 mod groups;
 mod icon;
@@ -22,21 +24,36 @@ mod migration;
 mod model_picker;
 mod models;
 mod motion;
+mod open;
 mod palette;
+mod pictures;
+mod placement;
 mod press;
 mod readable;
 mod review;
 mod runner;
+mod search;
 mod shell;
 mod spaces;
 mod split;
 mod terminal;
+mod text_size;
 mod theme;
+mod ui;
 mod work;
 
 use globe_engine::{archive, history, saved_file};
 use gpui::{prelude::*, *};
 use shell::{Shell, Startup};
+use signal_hook::{
+    consts::{SIGINT, SIGTERM},
+    iterator::Signals,
+    low_level,
+};
+
+/// A Linux desktop finds the launcher and icon of a window by this name. It is
+/// also the bundle identifier on macOS.
+const APP_ID: &str = "app.globe-ade.globe";
 
 fn initialize(cx: &mut App) {
     // A linked engine wakes the window from a thread the test scheduler does
@@ -45,13 +62,26 @@ fn initialize(cx: &mut App) {
     if std::env::var_os("GLOBE_TEST_LINKED").is_some() {
         cx.background_executor().allow_parking();
     }
+    if cfg!(target_os = "linux") {
+        fonts::add_missing(cx);
+    }
+    // Notifications on Linux carry this name.
+    cx.set_app_identity(APP_ID, "Globe ADE");
     gpui_component::init(cx);
     gpui_component::Theme::change(gpui_component::ThemeMode::Dark, None, cx);
+    ui::look_again();
     // The library's black menus stand out against the rest of Globe.
     gpui_component::Theme::update(cx, |theme| {
         theme.colors.popover = rgb(0x18171d).into();
+        // Behind code. Its own grey is warmer than the card.
+        theme.colors.muted = ui::RAISED.into();
+        // Its own grey for the headings of a table can hardly be read.
+        theme.colors.table_head_foreground = ui::MUTED.into();
+        // Its own is as white as the text around a link.
+        theme.colors.link = ui::LINK.into();
+        theme.colors.link_hover = ui::STRONG.into();
     });
-    cx.set_global(theme::Accent::default());
+    live::colour_code(cx);
     models::initialize(cx);
     // Last, because the later binding wins and gpui-component binds shortcuts too.
     shell::register_menu(cx);
@@ -84,6 +114,9 @@ fn report_launch(started: std::time::Instant, window: &Window) {
 fn begin() -> (Startup, bool) {
     let preferences = spaces::Settings::path();
     let data = preferences.as_deref().and_then(std::path::Path::parent);
+    if let Some(data) = data {
+        globe_host::crash::log_to(data);
+    }
     let claim = match data.map(shell::Claim::take) {
         // A second window reads and saves nothing.
         Some(Ok(None)) => return (Startup::begin(None), true),
@@ -99,10 +132,39 @@ fn begin() -> (Startup, bool) {
         build,
         program: Some(program),
     });
-    let mut startup = Startup::begin(preferences);
-    startup.host = host.filter(|_| claim.is_some());
-    startup.claim = claim;
+    let startup = match host.zip(claim) {
+        Some((host, claim)) => Startup::linked(preferences, host, Some(claim)),
+        None => Startup::begin(preferences),
+    };
     (startup, false)
+}
+
+/// Closes the window in good order when another program asks Globe to end, such as
+/// `kill`, Control-C in `cargo run` or a Linux desktop that logs out. Left alone,
+/// these signals end the process at once, as a crash does. Agents at work go on,
+/// unless the host gets the signal too.
+fn quit_on_signals(cx: &App) {
+    let Ok(mut signals) = Signals::new([SIGINT, SIGTERM]) else {
+        return;
+    };
+    let (ask, asked) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        let mut again = false;
+        for signal in signals.forever() {
+            if again {
+                // Quitting got stuck, and whoever asks means it.
+                let _ = low_level::emulate_default_handler(signal);
+            }
+            again = true;
+            let _ = ask.try_send(());
+        }
+    });
+    cx.spawn(async move |cx| {
+        if asked.recv().await.is_ok() {
+            cx.update(|cx| cx.quit());
+        }
+    })
+    .detach();
 }
 
 /// Starts the app and blocks until it quits.
@@ -111,18 +173,21 @@ pub fn run() {
     let (startup, already_open) = begin();
     gpui_platform::application().run(move |cx: &mut App| {
         initialize(cx);
+        quit_on_signals(cx);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
-        let bounds = Bounds::centered(None, size(px(1320.), px(840.)), cx);
-        cx.open_window(
+        let (bounds, display_id) = placement::choose(startup.placement(), cx);
+        let opened = cx.open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(720.), px(500.))),
+                window_bounds: Some(bounds),
+                display_id,
+                window_min_size: Some(placement::LEAST),
                 titlebar: Some(TitlebarOptions {
                     title: Some("globe".into()),
                     appears_transparent: true,
                     traffic_light_position: Some(point(px(10.), px(15.))),
                 }),
                 window_background: WindowBackgroundAppearance::Blurred,
+                app_id: Some(APP_ID.into()),
                 ..Default::default()
             },
             move |window, cx| {
@@ -144,8 +209,41 @@ pub fn run() {
                 }
                 cx.new(|cx| gpui_component::Root::new(shell, window, cx))
             },
-        )
-        .detach_and_log_err(cx);
+        );
+        cx.spawn(async move |_| {
+            if let Err(error) = opened.await {
+                eprintln!("Globe couldn’t open a window: {error:#}");
+                if cfg!(target_os = "linux") {
+                    eprintln!(
+                        "Check that you are signed in to a desktop, and that a graphics driver \
+                         with Vulkan is installed, such as mesa-vulkan-drivers."
+                    );
+                }
+                // Nothing is open that could be lost.
+                std::process::exit(1);
+            }
+        })
+        .detach();
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::APP_ID;
+
+    #[test]
+    fn the_launcher_the_bundle_and_the_window_share_one_name() {
+        let launcher = include_str!("../../../assets/linux/app.globe-ade.globe.desktop");
+        for key in ["Icon", "StartupWMClass"] {
+            assert!(launcher.contains(&format!("\n{key}={APP_ID}\n")), "{key}");
+        }
+        for script in [
+            include_str!("../../../assets/linux/install.sh"),
+            include_str!("../../../scripts/bundle.sh"),
+            include_str!("../../../scripts/package.sh"),
+        ] {
+            assert!(script.contains(APP_ID));
+        }
+    }
 }

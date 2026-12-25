@@ -51,7 +51,8 @@ export function settleOutcome(item: OutboxItem, reply: Reply): OutboxItem {
   }
   if (reply.kind !== 'error' || reply.error.code !== 'outcome_unknown') return item;
   const { id, message } = item;
-  // A queued prompt that the computer forgot never ran: it was held in memory.
+  // A queued prompt that the computer forgot never ran: the user
+  // removed it there, or the computer stopped before it was saved.
   return { id, message, state: item.state === 'queued' ? 'not_sent' : 'unknown' };
 }
 

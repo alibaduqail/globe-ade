@@ -8,28 +8,33 @@
 mod common;
 
 use common::{Computer, Keys, Phone, Watched, git};
-use globe_core::session::{Command, Event, Outcome};
+use globe_core::{
+    runtime::Permissions,
+    session::{Command, Event, Outcome},
+};
 use globe_engine::{
     accounts::Provider,
     engine::{Space, ThreadHandle},
     history::Record,
     models::{Catalog, Entry, Group, Model, State},
+    thread::Action,
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, path::PathBuf, time::Duration};
 
 /// Says what is put in its inbox, one numbered file after the other. Each
 /// process takes the next inbox.
+/// Every loop ends once the test's folder is gone, or the script would outlive it.
 const PUPPET: &str = r#"#!/bin/sh
 i=1
-while ! mkdir "@DIR@/agent-$i" 2>/dev/null; do i=$((i+1)); done
+while [ -d "@DIR@" ] && ! mkdir "@DIR@/agent-$i" 2>/dev/null; do i=$((i+1)); done
 inbox="@DIR@/agent-$i"
 exec 3<&0
 (while IFS= read -r line <&3; do
   case "$line" in *'"type":"user"'*) printf '%s\n' '@INIT@' ;; esac
   printf '%s\n' "$line" >> "$inbox/received"
 done) &
-while ! grep -qs '"type":"user"' "$inbox/received"; do sleep 0.01; done
+while [ -d "$inbox" ] && ! grep -qs '"type":"user"' "$inbox/received"; do sleep 0.01; done
 n=1
 while [ -d "$inbox" ]; do
   if [ -f "$inbox/$n" ]; then cat "$inbox/$n"; n=$((n+1)); else sleep 0.01; fi
@@ -496,6 +501,13 @@ fn tests_input() -> Value {
     json!({"command": "cargo test", "description": "Run the tests"})
 }
 
+/// Waits for the agent's request, which a new watch starts with.
+fn asking(thread: &ThreadHandle) {
+    while thread.read(|thread| thread.record().session.requests().is_empty()) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// `thread-1` with its agent waiting to be allowed to run the tests.
 fn waiting_for_permission(name: &'static str) -> Replay {
     let mut replay = Replay::new(name);
@@ -503,6 +515,7 @@ fn waiting_for_permission(name: &'static str) -> Replay {
     let [start, whole] = claude::call(0, "Bash", &tests_input());
     let ask = claude::ask("request-1", 0, "Bash", &tests_input(), "Run the tests");
     replay.start(&thread, RUN_TESTS, 1, &[start, whole, ask]);
+    asking(&thread);
     replay
 }
 
@@ -672,7 +685,29 @@ fn stream_reply() {
 #[test]
 fn permission_allowed() {
     let mut replay = waiting_for_permission("permission-allowed");
-    replay.to(10);
+    replay.to(11);
+    let passed = claude::output(0, "test result: ok. 12 passed", false);
+    replay.say(1, &[passed]);
+    replay.finish();
+}
+
+#[test]
+fn allowed_for_session() {
+    let mut replay = Replay::new("allowed-for-session");
+    let thread = replay.asked();
+    let [start, whole] = claude::call(0, "Bash", &tests_input());
+    let mut ask = claude::ask("request-1", 0, "Bash", &tests_input(), "Run the tests");
+    ask["request"]["permission_suggestions"] = json!([{"type": "addRules", "behavior": "allow",
+        "destination": "localSettings", "rules": [{"toolName": "Bash", "ruleContent": "cargo test"}]}]);
+    replay.start(&thread, RUN_TESTS, 1, &[start, whole, ask]);
+    asking(&thread);
+    replay.to(8);
+    // The person at the computer allows the tests for the session. The phone
+    // was never told that this was on offer.
+    let request = globe_core::session::RequestId::new("request-1");
+    let allow = Action::AllowForSessionAtTheComputer { request };
+    thread.desk(allow).unwrap();
+    replay.to(9);
     let passed = claude::output(0, "test result: ok. 12 passed", false);
     replay.say(1, &[passed]);
     replay.finish();
@@ -681,7 +716,7 @@ fn permission_allowed() {
 #[test]
 fn permission_denied() {
     let mut replay = waiting_for_permission("permission-denied");
-    replay.to(10);
+    replay.to(11);
     let declined = claude::output(0, "The user declined this request.", true);
     replay.say(1, &[declined]);
     replay.finish();
@@ -690,7 +725,7 @@ fn permission_denied() {
 #[test]
 fn permission_closed() {
     let mut replay = waiting_for_permission("permission-closed");
-    replay.to(7);
+    replay.to(8);
     // The person at the computer answers first.
     let engine = &replay.computer.engine;
     let thread = replay.names.last().unwrap().1.clone();
@@ -714,7 +749,8 @@ fn question_answered() {
     let [start, whole] = claude::call(0, "AskUserQuestion", &input);
     let ask = claude::ask("request-2", 0, "AskUserQuestion", &input, "");
     replay.start(&thread, "Add the toggle.", 1, &[start, whole, ask]);
-    replay.to(10);
+    asking(&thread);
+    replay.to(11);
     replay.say(1, &[claude::output(0, "Answered.", false)]);
     replay.finish();
 }
@@ -724,6 +760,24 @@ fn stop() {
     let mut replay = replying("stop", "Rewriting every file");
     replay.to(11);
     replay.say(1, &[claude::interrupted()]);
+    replay.finish();
+}
+
+#[test]
+fn permissions_changed() {
+    let mut replay = Replay::new("permissions-changed");
+    let thread = replay.asked();
+    let choose = |mode| {
+        let chosen = thread.desk(Action::ChangePermissionsAtTheComputer(mode));
+        chosen.unwrap();
+    };
+    choose(Permissions::Bypass);
+    let block = claude::start(0, json!({"type": "text"}));
+    let so_far = claude::text(0, "Running the tests.");
+    replay.start(&thread, RUN_TESTS, 1, &[block, so_far]);
+    replay.to(7);
+    // The person at the computer chooses Manual while the reply runs.
+    choose(Permissions::Manual);
     replay.finish();
 }
 
@@ -841,7 +895,7 @@ fn catalog() -> Catalog {
     };
     let mut catalog = Catalog::loading();
     catalog.accept(Provider::Claude, Ok(vec![claude]));
-    let missing = "Not installed. Open Settings → AI subscriptions.";
+    let missing = "Not installed. Open Settings → Accounts.";
     catalog.accept(Provider::Codex, Err(missing));
     catalog
 }

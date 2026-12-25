@@ -2,8 +2,9 @@
 // request, so a changed request is a new card: a finger already down on the old
 // buttons does nothing.
 
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
+  AccessibilityInfo,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -11,13 +12,14 @@ import {
   View,
   useWindowDimensions,
 } from 'react-native';
-import { denyLabel, inputFields, visible } from '../present.ts';
+import { denyLabel, inputFields, requestTitle, visible } from '../present.ts';
 import type { Answer, OpenRequest } from '../protocol.ts';
 import { Button } from '../ui/common.tsx';
+import { Icon } from '../ui/Icon.tsx';
 import { CHROME_SCALE, colors, type } from '../ui/theme.ts';
 
-/** A second tap meant for the last card must not answer the next one. */
-const ARM_MS = 500;
+/** A second tap meant for what was here before must not press what replaced it. */
+export const ARM_MS = 500;
 
 export function RequestCard({
   request,
@@ -25,8 +27,8 @@ export function RequestCard({
   where,
   count,
   live,
+  sending,
   reason,
-  accent,
   answer,
 }: {
   request: OpenRequest;
@@ -35,12 +37,17 @@ export function RequestCard({
   where: string;
   count: number;
   live: boolean;
+  /** The answer on its way, until the computer has taken it. */
+  sending: Answer['kind'] | undefined;
   /** Text that goes with a denial, if the user typed one. */
   reason: string | undefined;
-  accent: string;
   answer: (answer: Answer) => void;
 }) {
   const shownAt = useRef(Date.now());
+  const title = requestTitle(request, agent);
+  // A request can come while the reader is anywhere on the screen.
+  useEffect(() => AccessibilityInfo.announceForAccessibility(title), [title]);
+  const open = live && !sending;
   const [choices, setChoices] = useState<string[][]>([]);
   const { height, fontScale } = useWindowDimensions();
   const [more, setMore] = useState(false);
@@ -95,9 +102,7 @@ export function RequestCard({
         {/* The heading is capped, so that large text leaves room for what gets allowed. */}
         <View>
           <Text accessibilityRole="header" maxFontSizeMultiplier={CHROME_SCALE} style={type.title}>
-            {request.kind === 'permission'
-              ? `Allow ${agent} to use ${visible(request.tool)}?`
-              : `${agent} asks`}
+            {title}
           </Text>
           <Text maxFontSizeMultiplier={CHROME_SCALE} style={type.small}>
             {where}
@@ -133,18 +138,27 @@ export function RequestCard({
                   <Pressable
                     key={option.label}
                     accessibilityRole={question.multi_select ? 'checkbox' : 'radio'}
-                    accessibilityState={{ checked: on, disabled: !live }}
-                    // Without this VoiceOver reads the drawn circle or box aloud.
+                    accessibilityState={{ checked: on, disabled: !open }}
                     accessibilityLabel={visible(
                       [option.label, option.description].filter(Boolean).join(', '),
                     )}
-                    disabled={!live}
+                    disabled={!open}
                     onPress={() => choose(i, option.label, question.multi_select)}
                     style={[styles.option, on && styles.on]}
                   >
-                    <Text maxFontSizeMultiplier={CHROME_SCALE} style={type.body}>
-                      {question.multi_select ? (on ? '☑' : '☐') : on ? '◉' : '○'}
-                    </Text>
+                    <Icon
+                      name={
+                        question.multi_select
+                          ? on
+                            ? 'checkbox'
+                            : 'square-outline'
+                          : on
+                            ? 'radio-button-on'
+                            : 'radio-button-off'
+                      }
+                      size={20}
+                      color={on ? colors.link : colors.muted}
+                    />
                     <View style={styles.optionText}>
                       <Text style={type.body}>{visible(option.label)}</Text>
                       {option.description ? (
@@ -174,17 +188,22 @@ export function RequestCard({
       {/* Large text needs the whole width for each button. */}
       <View style={[styles.buttons, fontScale > 1.3 && styles.stacked]}>
         <Button
-          label={denyLabel(request.deny_text, reason)}
+          label={sending === 'deny' ? 'Sending…' : denyLabel(request.deny_text, reason)}
           tone="danger"
-          disabled={!live}
+          disabled={!open}
           style={fontScale > 1.3 ? null : styles.grow}
           onPress={() => send({ kind: 'deny', ...(reason ? { message: reason } : {}) })}
         />
         <Button
-          label={request.kind === 'permission' ? 'Allow once' : 'Answer'}
+          label={
+            sending && sending !== 'deny'
+              ? 'Sending…'
+              : request.kind === 'permission'
+                ? 'Allow once'
+                : 'Answer'
+          }
           tone="primary"
-          accent={accent}
-          disabled={!live || !ready}
+          disabled={!open || !ready}
           style={fontScale > 1.3 ? null : styles.grow}
           onPress={() =>
             send(request.kind === 'permission' ? { kind: 'allow' } : { kind: 'choices', choices })
@@ -199,15 +218,15 @@ const styles = StyleSheet.create({
   card: {
     flexShrink: 1,
     gap: 8,
-    padding: 12,
-    borderRadius: 16,
-    borderWidth: 1,
-    borderColor: colors.requestLine,
-    backgroundColor: colors.request,
+    padding: 16,
+    borderRadius: 26,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: '#ffffff26',
+    backgroundColor: colors.raised,
   },
   scroll: { flexGrow: 0, flexShrink: 1 },
   content: { gap: 10 },
-  input: { gap: 8, padding: 10, borderRadius: 10, backgroundColor: colors.code },
+  input: { gap: 8, padding: 12, borderRadius: 14, backgroundColor: colors.background },
   question: { gap: 6 },
   option: {
     minHeight: 44,
@@ -216,11 +235,11 @@ const styles = StyleSheet.create({
     gap: 10,
     paddingHorizontal: 12,
     paddingVertical: 8,
-    borderRadius: 10,
-    backgroundColor: colors.chip,
+    borderRadius: 14,
+    backgroundColor: colors.background,
   },
   optionText: { flex: 1 },
-  on: { backgroundColor: colors.primary },
+  on: { backgroundColor: colors.chosen },
   more: { textAlign: 'center' },
   buttons: { flexDirection: 'row', gap: 8 },
   stacked: { flexDirection: 'column-reverse' },

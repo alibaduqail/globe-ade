@@ -57,6 +57,12 @@ pub enum HostMessage {
         cursor: Cursor,
         changes: Vec<Change>,
     },
+    /// The status, ahead of the transcript that a new watch starts with. It lets
+    /// a phone on a slow link answer a request before the rest is in.
+    EarlyStatus {
+        watch: MessageId,
+        status: Status,
+    },
     Status {
         watch: MessageId,
         status: Status,

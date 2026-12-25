@@ -1,14 +1,24 @@
 //! A group stores IDs in pane order. Sidebar rows and panes share the same chat entities.
-use super::{Page, Shell, Space, pane::reusable, sidebar::SpaceTip, status::Mark};
+use super::{
+    Page, Shell, Space,
+    pane::reusable,
+    status::{self, Mark, Twins},
+};
 use crate::{
     chat::{self, Chat, State},
+    glyph,
+    history::millis,
     press::Press,
+    ui::{self, Tip, button},
     work::{self, Part},
 };
 use gpui::{prelude::*, *};
-use std::collections::HashSet;
+use std::{collections::HashSet, time::SystemTime};
 
 pub(super) const DROP_HINT: u32 = 0xf2f1f7;
+/// Every thread has a second line, so its row never changes height under the
+/// pointer.
+const THREAD: Pixels = px(49.);
 const GROUP_GAP: Pixels = px(2.);
 const GROUP_HEADER: Pixels = px(26.);
 /// The padding and the border of a group, on one side.
@@ -27,6 +37,24 @@ impl Row {
             Self::Group(items) => items[0],
         }
     }
+
+    pub(super) fn holds(&self, index: usize) -> bool {
+        match self {
+            Self::Thread(i) => *i == index,
+            Self::Group(items) => items.contains(&index),
+        }
+    }
+
+    /// The list places rows without laying out the ones out of view, so this
+    /// must match what `thread_row` and `group_row` draw.
+    pub(super) fn height(&self) -> Pixels {
+        match self {
+            Self::Thread(_) => THREAD,
+            Self::Group(items) => {
+                GROUP_HEADER + GROUP_EDGE * 2. + (GROUP_GAP + THREAD) * items.len() as f32
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -38,20 +66,6 @@ struct DragThread {
 struct Preview {
     title: String,
     offset: Point<Pixels>,
-}
-
-fn split_icon() -> Div {
-    div()
-        .flex()
-        .flex_shrink_0()
-        .items_center()
-        .justify_center()
-        .w(px(16.))
-        .h(px(13.))
-        .rounded(px(3.))
-        .border_1()
-        .border_color(rgba(0xffffffca))
-        .child(div().w(px(1.)).h_full().bg(rgba(0xffffffca)))
 }
 
 impl Render for Preview {
@@ -77,7 +91,7 @@ impl Render for Preview {
                     .text_color(white())
                     .font_family(".SystemUIFont")
                     .text_size(px(13.))
-                    .child(split_icon())
+                    .child(glyph::SPLIT.draw(px(16.), white()))
                     .child(div().truncate().child(self.title.clone())),
             )
     }
@@ -92,23 +106,6 @@ impl Space {
                     .position(|thread| thread.read(cx).id() == id)
             })
             .collect()
-    }
-
-    fn thread_height(&self, i: usize, cx: &App) -> Pixels {
-        let chat = self.threads[i].read(cx);
-        let branched = chat.with_summary(|chat| chat.branch.is_some());
-        px(if branched { 49. } else { 35. })
-    }
-
-    /// The list places rows without laying out the ones out of view, so this
-    /// must match what `thread_row` and `group_row` draw.
-    pub(super) fn row_height(&self, row: &Row, cx: &App) -> Pixels {
-        match row {
-            Row::Thread(i) => self.thread_height(*i, cx),
-            Row::Group(items) => items.iter().fold(GROUP_HEADER + GROUP_EDGE * 2., |sum, i| {
-                sum + GROUP_GAP + self.thread_height(*i, cx)
-            }),
-        }
     }
 
     pub(super) fn panes(&self, cx: &App) -> Vec<usize> {
@@ -268,6 +265,7 @@ impl Shell {
         let space = &self.spaces[index];
         let panes = space.panes(cx);
         if panes.len() < 2 {
+            space.threads[space.selected].update(cx, |chat, cx| chat.stand_back(false, cx));
             return div()
                 .size_full()
                 .child(reusable(&space.threads[space.selected], window));
@@ -275,19 +273,7 @@ impl Shell {
         let first = space.threads[panes[0]].entity_id();
         let second = space.threads[panes[1]].entity_id();
         let space_id = space.id();
-        let action = |id: &'static str, label: &'static str| {
-            div()
-                .id(id)
-                .debug_selector(move || id.into())
-                .role(Role::Button)
-                .aria_label(label)
-                .cursor_pointer()
-                .px(px(9.))
-                .py(px(4.))
-                .rounded(px(6.))
-                .hover(|s| s.bg(rgba(0xffffff14)).text_color(white()))
-                .child(label)
-        };
+        let action = |id: &'static str, label: &'static str| button(id, label).small().quiet();
         let bar = div()
             .h(px(36.))
             .flex_shrink_0()
@@ -296,11 +282,11 @@ impl Shell {
             .items_center()
             .gap(px(8.))
             .border_b_1()
-            .border_color(rgba(0xffffff12))
+            .border_color(ui::BORDER)
             .text_size(px(12.))
-            .text_color(rgb(0xcac5dd))
-            .child(split_icon())
-            .child(format!("{} threads", panes.len()))
+            .text_color(ui::MUTED)
+            .child(glyph::SPLIT.draw(px(16.), ui::MUTED))
+            .child(format!("Split view · {} threads", panes.len()))
             .child(div().flex_1())
             .when(panes.len() == 2, |s| {
                 s.child(
@@ -320,7 +306,7 @@ impl Shell {
                 )
             })
             .child(
-                action("close-split", "Ungroup")
+                action("close-split", "Close split view")
                     .acts_on(first)
                     .on_click(cx.listener(|this, _, w, cx| this.ungroup(w, cx))),
             );
@@ -332,16 +318,25 @@ impl Shell {
             .w_full()
             .overflow_x_scroll()
             .track_scroll(&space.pane_scroll);
+        let selected = panes.iter().position(|i| *i == space.selected);
         for (pos, i) in panes.into_iter().enumerate() {
             let thread = &space.threads[i];
-            let focus = thread.update(cx, |chat, cx| chat.pane_focus(window, cx));
+            let front = selected == Some(pos);
+            let focus = thread.update(cx, |chat, cx| {
+                chat.stand_back(!front, cx);
+                chat.pane_focus(window, cx)
+            });
             strip = strip.child(
                 div()
                     .id(("pane", thread.entity_id()))
                     .debug_selector(move || format!("thread-pane-{pos}"))
                     .track_focus(&focus)
-                    .flex_1()
-                    .min_w(px(424.))
+                    .relative()
+                    .flex_grow(1.)
+                    .flex_shrink_0()
+                    .flex_basis(px(424.))
+                    // The smallest window has less room than that.
+                    .max_w_full()
                     .h_full()
                     .overflow_hidden()
                     .when(pos > 0, |s| s.border_l_1().border_color(rgb(0x4a4656)))
@@ -354,13 +349,53 @@ impl Shell {
                                 _ => format!("split-{pos}"),
                             })
                             .child(reusable(thread, window)),
-                    ),
+                    )
+                    .when(front, |pane| {
+                        pane.child(
+                            div()
+                                .debug_selector(|| "pane-in-front".into())
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
+                                .h(px(2.))
+                                .bg(ui::ACCENT),
+                        )
+                    }),
             );
         }
-        div().size_full().flex().flex_col().child(bar).child(strip)
+        // A narrower window can leave the selected pane outside, and the keyboard
+        // with it. This runs before the strip takes its place.
+        let (scroll, room) = (space.pane_scroll.clone(), space.pane_room.clone());
+        let keep_in_view = canvas(
+            move |bounds, _, _| {
+                if room.replace(bounds.size.width) != bounds.size.width
+                    && let Some(at) = selected
+                {
+                    scroll.scroll_to_item(at);
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+        div()
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .child(keep_in_view)
+            .child(bar)
+            .child(strip)
     }
 
-    pub(super) fn group_row(&self, index: usize, items: &[usize], cx: &mut Context<Self>) -> Div {
+    pub(super) fn group_row(
+        &self,
+        index: usize,
+        items: &[usize],
+        twins: &Twins,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let space = &self.spaces[index];
         let active = space.page == Page::Chat && items.contains(&space.selected);
         let mut group = div()
@@ -378,6 +413,8 @@ impl Shell {
         let header = div()
             .id(("group", first))
             .debug_selector(|| format!("thread-group-{}", items[0]))
+            .role(Role::Button)
+            .aria_label(format!("Split view, {} threads", items.len()))
             .flex()
             .items_center()
             .gap(px(8.))
@@ -385,17 +422,17 @@ impl Shell {
             .h(GROUP_HEADER)
             .flex_shrink_0()
             .text_size(px(12.))
-            .text_color(rgba(0xffffffde))
+            .text_color(ui::SIDE_MUTED)
             .cursor_pointer()
-            .child(split_icon())
-            .child("Thread group")
+            .child(glyph::SPLIT.draw(px(16.), ui::SIDE_MUTED))
+            .child("Split view")
             .child(div().flex_1())
             .child(items.len().to_string())
             .acts_on(first)
             .on_click(cx.listener(|this, first, w, cx| this.select_thread(*first, w, cx)));
         group = group.child(self.drop_target(header, index, items[0], cx));
         for &i in items {
-            group = group.child(self.thread_row(index, i, true, cx));
+            group = group.child(self.thread_row(index, i, true, twins, cx));
         }
         group
     }
@@ -472,6 +509,7 @@ impl Shell {
         index: usize,
         i: usize,
         grouped: bool,
+        twins: &Twins,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         work::drew(Part::ThreadRow);
@@ -480,18 +518,28 @@ impl Shell {
         let id = thread.entity_id();
         let chat = thread.read(cx).summary();
         let mark = Mark::of(&chat);
-        let state = chat.state.label();
+        let state = status::state(&chat);
         let title = chat.title.to_string();
-        let branch = chat.branch.as_ref().map(|branch| branch.to_string());
+        let now = millis(SystemTime::now());
+        let line = status::line(&chat, twins.get(&i), now);
+        let waits = chat.needs_attention;
+        let waiting = rgb(chat::color(State::Waiting));
         let lifted = self.lifted == Some(id) && cx.has_active_drag();
         let menu_for = thread.clone();
         let row = div()
             .id(("thread", id))
             .debug_selector(move || format!("thread-{i}"))
             .role(Role::Button)
-            .aria_label(format!("{title}, {state}"))
+            .aria_label(match chat.bypass {
+                true => format!("{title}, {state}, {line}, never asks for permission"),
+                false => format!("{title}, {state}, {line}"),
+            })
+            // It would lie over the menu that a right click opens.
+            .when(self.thread_menu.is_none(), |row| {
+                row.tooltip(Tip::view(status::tip(&chat, now, cx)))
+            })
             .w_full()
-            .h(space.thread_height(i, cx))
+            .h(THREAD)
             .flex_shrink_0()
             .px(px(10.))
             .flex()
@@ -499,10 +547,10 @@ impl Shell {
             .gap(px(8.))
             .rounded(px(8.))
             .cursor_pointer()
-            .hover(|s| s.bg(rgba(0xffffff19)))
+            .when(waits, |s| s.bg(waiting.opacity(0.16)))
             .when(chat.drafted, |s| {
                 let ink = rgb(chat::color(State::Draft));
-                s.relative().bg(ink.opacity(0.16)).child(
+                s.relative().child(
                     div()
                         .debug_selector(move || format!("draft-line-{i}"))
                         .absolute()
@@ -514,8 +562,9 @@ impl Shell {
                         .bg(ink),
                 )
             })
-            .when(space.page == Page::Chat && space.selected == i, |s| {
-                s.bg(rgba(0xffffff26))
+            .map(|s| match space.page == Page::Chat && space.selected == i {
+                true => s.bg(ui::SIDE_SELECTED),
+                false => s.hover(|s| s.bg(ui::SIDE_HOVER)),
             })
             .when(lifted, |s| s.opacity(0.45))
             .child(
@@ -524,22 +573,33 @@ impl Shell {
                     .min_w_0()
                     .overflow_hidden()
                     .child(div().truncate().child(title.clone()))
-                    .when_some(branch, |s, b| {
-                        s.child(
-                            div()
-                                .truncate()
-                                .text_size(px(11.))
-                                .text_color(rgba(0xffffffaa))
-                                .child(b),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .debug_selector(move || format!("thread-line-{i}"))
+                            .truncate()
+                            .text_size(px(11.))
+                            .map(|s| match waits {
+                                true => s.text_color(waiting),
+                                false => s.text_color(ui::SIDE_MUTED),
+                            })
+                            .child(line),
+                    ),
             )
+            .when(chat.bypass, |row| {
+                row.child(
+                    div()
+                        .id(("thread-bypass", id))
+                        .debug_selector(move || format!("thread-bypass-{i}"))
+                        .flex_shrink_0()
+                        .tooltip(Tip::view("Never asks for permission"))
+                        .child(chat::never_asks(px(13.))),
+                )
+            })
             .children(mark.map(|mark| {
                 div()
                     .id(("thread-status", id))
                     .debug_selector(move || format!("thread-status-{i}"))
                     .flex_shrink_0()
-                    .tooltip(move |_, cx| cx.new(|_| SpaceTip(state.into())).into())
                     .child(mark.icon(px(15.), cx))
             }))
             .on_mouse_down(
@@ -566,19 +626,18 @@ impl Shell {
                     .id(("detach-thread", id))
                     .debug_selector(move || format!("detach-thread-{i}"))
                     .role(Role::Button)
-                    .aria_label("Remove from group")
-                    .tooltip(|_, cx| cx.new(|_| SpaceTip("Remove from group".into())).into())
+                    .aria_label("Remove from split view")
+                    .tooltip(Tip::view("Remove from split view"))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_center()
                     .rounded(px(5.))
-                    .size(px(21.))
-                    .text_size(px(15.))
+                    .size(px(24.))
                     .opacity(0.6)
                     .group_hover("thread-row", |s| s.opacity(1.))
                     .hover(|s| s.bg(rgba(0xffffff26)))
-                    .child("×")
+                    .child(glyph::CLOSE.draw(px(16.), white()))
                     .acts_on(id)
                     .on_click(cx.listener(|this, id, w, cx| {
                         cx.stop_propagation();

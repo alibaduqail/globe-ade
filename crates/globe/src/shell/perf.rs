@@ -10,6 +10,7 @@ use crate::{
     history::{History, Record},
     spaces::{Project, Settings},
     theme::Theme,
+    work::{Part, count},
 };
 use globe_core::session::{BlockId, BlockKind, Event, Session};
 use gpui::{
@@ -82,7 +83,7 @@ fn conversation(bytes: usize) -> Session {
     session
 }
 
-/// Spaces and threads on disk, in the format released builds wrote.
+/// Spaces and threads on disk, as Globe saves them.
 struct Store {
     dir: tempfile::TempDir,
     projects: Vec<PathBuf>,
@@ -102,12 +103,13 @@ impl Store {
         // Sizes and skew follow a real store: a median near 9 KB, a mean near
         // 24 KB, and one space that holds about a seventh of the threads.
         const KB: [usize; 8] = [2, 4, 7, 9, 12, 20, 45, 90];
+        let history = History::new(root.clone());
         for i in 0..threads {
             let project = if i % 7 == 0 { 0 } else { i % spaces };
             let mut record = Record::new(projects[project].clone());
             record.title = format!("Thread {i}");
             record.session = conversation(KB[i % KB.len()] * 1024 * scale);
-            write_released(&root, &record);
+            history.save(&record).unwrap();
         }
         Settings {
             projects: projects
@@ -139,20 +141,6 @@ impl Store {
     }
 }
 
-fn write_released(root: &Path, record: &Record) {
-    let key = uuid::Uuid::new_v5(
-        &uuid::Uuid::NAMESPACE_URL,
-        record.project.as_os_str().as_encoded_bytes(),
-    );
-    let dir = root.join("threads/v1").join(key.to_string());
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(
-        dir.join(format!("{}.json", record.id)),
-        serde_json::to_vec(record).unwrap(),
-    )
-    .unwrap();
-}
-
 /// A test context that shapes real glyphs on macOS instead of using the test font.
 fn context() -> TestAppContext {
     let dispatcher = TestDispatcher::new(0);
@@ -180,6 +168,8 @@ fn launch<'a>(
     let shell = root.read_with(cx, |root, _| {
         root.view().clone().downcast::<Shell>().unwrap()
     });
+    // Globe draws less behind another app.
+    cx.update(|window, _| window.activate_window());
     (shell, cx)
 }
 
@@ -379,7 +369,14 @@ fn globe_wait() {
     let mut cx = context();
     let (chat, view) = waiting(&mut cx);
     (0..60).for_each(|_| tick(view, 16));
-    let spin: Vec<_> = (0..120).map(|_| cost(|| tick(view, 30)).0).collect();
+    let mut spin = Vec::new();
+    let rows = count(Part::MessageRow, || {
+        spin.extend((0..120).map(|_| cost(|| tick(view, 30)).0));
+    });
+    assert!(
+        rows >= 120,
+        "the globe stood still, so this measured nothing"
+    );
     report("globe_wait", &spin);
     let id = block(9_000_000);
     let begin = Event::BlockStarted {
@@ -545,18 +542,18 @@ fn write_launch_store() {
 
 #[test]
 #[ignore = "measurement"]
-fn archive_load() {
+fn list_threads() {
     let store = Store::new(28, 357, 1);
     let history = History::new(store.root());
     let samples: Vec<_> = (0..9)
         .map(|_| {
             cost(|| {
                 for project in &store.projects {
-                    history.load(project).unwrap();
+                    history.list(project).unwrap();
                 }
             })
             .0
         })
         .collect();
-    report("load_records_today", &samples);
+    report("list_threads_today", &samples);
 }

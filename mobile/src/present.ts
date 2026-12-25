@@ -1,10 +1,22 @@
 // What the screens show, worked out without a screen: order, labels and which
 // buttons make sense. No function here has a side effect.
 
+import type { Act, ActReply } from './acts.ts';
 import type { ClientState, ThreadView } from './client.ts';
-import type { Refusal, Reply } from './connection.ts';
+import type { ConnectionState, Refusal } from './connection.ts';
 import type { OutboxItem } from './outbox.ts';
-import type { ModelGroup, ModelRef, Settings, Thread, ThreadState, Turn } from './protocol.ts';
+import type {
+  Answer,
+  ModelGroup,
+  ModelRef,
+  OpenRequest,
+  Permissions,
+  Settings,
+  Status,
+  Thread,
+  ThreadState,
+  Turn,
+} from './protocol.ts';
 import { isRunning, mainThreads } from './threads.ts';
 
 // Characters that draw nothing, look like a space, or reorder the text around
@@ -42,15 +54,31 @@ export function providerName(provider: string): string {
   return visible(provider);
 }
 
-export type Section = { title: 'Needs you' | 'Running' | 'Recent'; data: Thread[] };
+export type Section = { title: 'Needs you' | 'Running' | 'Recent' | 'Settled'; data: Thread[] };
 
-/** The main list in the plan's three groups. `space` narrows it to one space. */
-export function sections(threads: Thread[], space: string | null): Section[] {
-  const main = mainThreads(threads).filter((t) => !space || t.space === space);
+/**
+ * The main list in the plan's three groups, then the settled threads, which the
+ * screen keeps folded. `space` narrows it to one space, and `find` to titles
+ * and branches that contain it.
+ */
+export function sections(threads: Thread[], space: string | null, find = ''): Section[] {
+  const wanted = find.trim().toLowerCase();
+  const shown = threads.filter(
+    (t) =>
+      (!space || t.space === space) &&
+      `${t.title}\n${t.branch ?? ''}`.toLowerCase().includes(wanted),
+  );
+  const main = mainThreads(shown);
   const groups: Section[] = [
     { title: 'Needs you', data: main.filter((t) => t.needs_attention) },
     { title: 'Running', data: main.filter((t) => !t.needs_attention && isRunning(t.state)) },
     { title: 'Recent', data: main.filter((t) => !t.needs_attention && !isRunning(t.state)) },
+    {
+      title: 'Settled',
+      data: shown
+        .filter((t) => t.settled && !t.archived)
+        .sort((a, b) => b.active_ms - a.active_ms),
+    },
   ];
   return groups.filter((group) => group.data.length > 0);
 }
@@ -177,15 +205,46 @@ export function denyLabel(how: 'sent' | 'queued', text: string | undefined): str
   return how === 'sent' ? 'Deny and send' : 'Deny and queue';
 }
 
-/** Why an answer or a stop didn't count, or `null` if it did. */
-export function replyNotice(reply: Reply, what: 'answer' | 'stop'): string | null {
-  if (reply.kind === 'result') return null;
+/** The question a request puts to the user. */
+export function requestTitle(request: OpenRequest, agent: string): string {
+  return request.kind === 'permission'
+    ? `Allow ${agent} to use ${visible(request.tool)}?`
+    : `${agent} asks`;
+}
+
+/** Said aloud once the computer has taken an answer. */
+export const TAKEN: Record<Answer['kind'], string> = {
+  allow: 'Allowed',
+  deny: 'Denied',
+  choices: 'Answered',
+};
+
+/** What to say while nobody knows yet whether it arrived. */
+export function lostNotice({ message }: Act): string {
+  const what = message.op === 'answer' ? 'your answer arrived' : 'the turn was stopped';
+  return `The connection dropped. Globe will check whether ${what}.`;
+}
+
+/**
+ * Why an answer or a stop didn't count, or `null` if it did. After a dropped
+ * connection the user can't know, so then it says that it did, too.
+ */
+export function replyNotice(reply: ActReply, what: 'answer' | 'stop'): string | null {
+  if (reply.kind === 'result') {
+    if (!reply.dropped) return null;
+    return what === 'answer' ? 'Your answer arrived.' : 'The turn was stopped.';
+  }
   const lead = what === 'answer' ? 'Your answer didn’t count.' : 'The turn wasn’t stopped.';
   if (reply.kind === 'not_sent') return `${lead} You’re offline.`;
   if (reply.kind === 'lost') {
     return what === 'answer'
       ? 'The connection dropped. Your answer may not have arrived.'
       : 'The connection dropped. Stop may not have arrived.';
+  }
+  if (reply.dropped && reply.error.code === 'outcome_unknown') {
+    return what === 'answer'
+      ? 'Your answer didn’t arrive. Answer again.'
+      : 'Stop didn’t arrive. Press it again.';
   }
   if (reply.error.code === 'turn_ended') return null;
   if (reply.error.code === 'request_closed') {
@@ -221,6 +280,17 @@ export function nextStep({ code, update }: Refusal): string {
     default:
       return 'Try again. If it keeps happening, restart Globe on your computer.';
   }
+}
+
+/** What a thread's heading says until the thread is up to date, if it is on its way. */
+export function comingLabel(phase: ConnectionState['phase']): string | null {
+  if (phase === 'connecting') return 'Connecting…';
+  return phase === 'connected' ? 'Catching up…' : null;
+}
+
+/** Whether **Try now** can help. `late` once the wait has lasted a few seconds. */
+export function canTryNow(phase: ConnectionState['phase'], late: boolean): boolean {
+  return phase === 'waiting' || phase === 'offline' || (phase === 'connecting' && late);
 }
 
 /** Where a list stands: how far down, how tall its rows are, how tall it is. */
@@ -290,6 +360,34 @@ export const PERMISSIONS = {
   },
 } as const;
 
+/**
+ * What a thread's screen says about permissions. A reply that runs on other ones
+ * than the next prompt gets both named, Manual too. Otherwise Manual, the mode a
+ * thread starts on, goes unsaid. What was allowed on the computer is said
+ * whatever the mode, since the mode alone would no longer be true.
+ */
+export function permissionNotes(
+  status: Pick<Status, 'settings' | 'running_permissions' | 'allowed_for_session'> | null,
+) {
+  if (!status) return [];
+  const note = (prefix: string, mode: Permissions) => ({
+    text: `${prefix}${PERMISSIONS[mode].label}`,
+    bypass: mode === 'bypass',
+  });
+  const next = status.settings.permissions;
+  const running = status.running_permissions;
+  const notes =
+    running && running !== next
+      ? [note('This reply: ', running), note('Next: ', next)]
+      : next === 'manual' && !status.allowed_for_session
+        ? []
+        : [note('', next)];
+  if (status.allowed_for_session) {
+    notes.push({ text: 'Some steps run without asking', bypass: false });
+  }
+  return notes;
+}
+
 /** The colors of the computer's states. */
 export const STATE_COLORS: Record<ThreadState, string> = {
   preparing: '#c8bafb',
@@ -306,22 +404,24 @@ export const STATE_COLORS: Record<ThreadState, string> = {
 
 const HEX = /^#[0-9a-f]{6}$/i;
 
-/** A space's two colors, checked, and the one bright color drawn from them. */
+/** A space's two colors, checked. */
 export function spaceColors(colors: string[] | undefined) {
   const [first, second] = colors ?? [];
-  // Globe's first space, for a space that is gone or has colors this can't read.
-  const top = first && HEX.test(first) ? first : '#ffaf8c';
-  const bottom = second && HEX.test(second) ? second : '#bba6ff';
-  // As the computer mixes it: the warm color, a fifth of the cool, then white.
-  const channel = (at: number) => {
-    const warm = parseInt(top.slice(at, at + 2), 16);
-    const cool = parseInt(bottom.slice(at, at + 2), 16);
-    const mixed = warm * 0.8 + cool * 0.2;
-    return Math.round(mixed * 0.75 + 255 * 0.25)
-      .toString(16)
-      .padStart(2, '0');
+  return {
+    // Globe's first space, for a space that is gone or has colors this can't read.
+    top: first && HEX.test(first) ? first : '#ffaf8c',
+    bottom: second && HEX.test(second) ? second : '#bba6ff',
   };
-  return { top, bottom, accent: `#${channel(1)}${channel(3)}${channel(5)}` };
+}
+
+/** How long ago, as short as a list row needs: `now`, `5m`, `2h`, `3d`. */
+export function ago(at: number, now: number): string {
+  if (at === 0) return '';
+  const minutes = Math.floor(Math.max(0, now - at) / 60_000);
+  if (minutes < 1) return 'now';
+  if (minutes < 60) return `${minutes}m`;
+  if (minutes < 24 * 60) return `${Math.floor(minutes / 60)}h`;
+  return `${Math.floor(minutes / (24 * 60))}d`;
 }
 
 /** `3:42 PM` for today, and the date with it for any other day. */
@@ -330,4 +430,10 @@ export function timeLabel(at: number, now: number): string {
   const time = date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
   if (date.toDateString() === new Date(now).toDateString()) return time;
   return `${date.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${time}`;
+}
+
+/** The computer keeps the pictures of a prompt and says only how many there are. */
+export function picturesNote(count: number): string {
+  if (count === 0) return '';
+  return count === 1 ? '1 picture, on your computer' : `${count} pictures, on your computer`;
 }

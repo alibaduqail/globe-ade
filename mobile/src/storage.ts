@@ -1,7 +1,7 @@
 // What the phone keeps. The pairing, with its key, goes in protected storage.
 // The thread cache is bounded and each entry is written in one step.
 
-import type { Thread } from './protocol.ts';
+import type { Thread, Turn } from './protocol.ts';
 import type { ThreadCopy, ThreadList } from './threads.ts';
 
 export type Store = {
@@ -69,6 +69,8 @@ export function createDrafts(store: Store) {
 
 export function createCache(store: Store) {
   const index = () => readJson<string[]>(store, INDEX) ?? [];
+  /** Each turn as it was last written. One that didn't change keeps its object. */
+  const written = new WeakMap<Turn, string>();
   /** A cache that can't be written is only a slower start next time. */
   const attempt = (write: () => void) => {
     try {
@@ -89,14 +91,21 @@ export function createCache(store: Store) {
     readThread: (id: string) => readJson<ThreadCopy>(store, entry(id)),
     /** Turns and cursor go in one value, so they can't disagree. */
     writeThread(id: string, copy: ThreadCopy) {
-      let kept = copy;
-      let text = JSON.stringify(kept);
-      // The oldest turns go first. They can be loaded again.
-      while (text.length > CACHE_LIMITS.threadChars && kept.turns.length > 1) {
-        kept = { ...kept, turns: kept.turns.slice(1), earlier: true };
-        text = JSON.stringify(kept);
+      const { turns, ...rest } = copy;
+      const kept: string[] = [];
+      let room = CACHE_LIMITS.threadChars - JSON.stringify({ ...rest, turns: [] }).length;
+      // The oldest turns are left out. They can be loaded again.
+      for (const turn of [...turns].reverse()) {
+        const text = written.get(turn) ?? JSON.stringify(turn);
+        written.set(turn, text);
+        room -= text.length + 1;
+        if (room < 0) break;
+        kept.unshift(text);
       }
-      if (text.length > CACHE_LIMITS.threadChars) return deleteThread(id);
+      if (room < 0 && !kept.length) return deleteThread(id);
+      const earlier = rest.earlier || kept.length < turns.length;
+      const head = JSON.stringify({ ...rest, earlier });
+      const text = `${head.slice(0, -1)},"turns":[${kept.join(',')}]}`;
       attempt(() => {
         const ids = [id, ...index().filter((other) => other !== id)];
         // The index first, so `clear` also finds an entry left by a crash.

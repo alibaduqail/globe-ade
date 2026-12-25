@@ -1,233 +1,102 @@
-use super::{Chat, Page};
+use super::{Chat, Page, scratch::OpenAccounts};
 use crate::{
     history::Source,
-    live::Update,
-    press::{Fixed, Press},
+    live::{Live, Update},
+    press::Fixed,
+    ui::{self, button},
 };
 use globe_engine::thread::Thread;
 use gpui::{prelude::*, *};
-use gpui_component::input::{Input, Textarea};
+use gpui_component::input::Textarea;
 
-pub(super) fn button(name: &'static str, title: impl Into<SharedString>) -> Stateful<Div> {
-    div()
-        .id(name)
-        .debug_selector(move || name.into())
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .flex()
-        .items_center()
-        .justify_center()
-        .flex_shrink_0()
-        .h(px(29.))
-        .px(px(11.))
-        .rounded(px(8.))
-        .text_size(px(13.))
-        .cursor_pointer()
-        .text_color(rgb(0xdddce5))
-        .bg(rgba(0xffffff0c))
-        .hover(|s| s.opacity(0.8))
-        .child(title.into())
-}
+/// Where a file can be dropped, all of which leads to the composer.
+const CHAT: &str = "chat";
 
 impl Chat {
-    fn header(&self, cx: &mut Context<Self>) -> Div {
-        let bar = div()
-            .h(px(53.))
-            .flex_shrink_0()
-            .border_b_1()
-            .border_color(rgba(0xffffff13))
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .pl(px(21.))
-            .pr(px(14.))
-            .text_size(px(13.));
-        if let Some(input) = &self.rename {
-            return bar
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
-                    if event.keystroke.key == "escape" {
-                        this.finish_rename(false, w, cx);
-                    }
-                }))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(Input::new(input).aria_label("Thread name")),
-                )
-                .child(
-                    button("rename-cancel", "Cancel")
-                        .acts_on(Fixed)
-                        .on_click(cx.listener(|this, _, w, cx| this.finish_rename(false, w, cx))),
-                )
-                .child(
-                    button("rename-save", "Save")
-                        .acts_on(Fixed)
-                        .on_click(cx.listener(|this, _, w, cx| this.finish_rename(true, w, cx))),
-                );
-        }
-        let (project, title, pinned) = self.thread.read(|thread| {
-            let record = thread.record();
-            let folder = record.project.file_name().unwrap_or_default();
-            let project = folder.to_string_lossy().to_string();
-            (project, record.title.clone(), record.pinned)
-        });
-        bar.on_mouse_down(MouseButton::Left, |e, w, _| {
-            if e.click_count == 2 {
-                w.zoom_window()
-            }
-        })
-        .child(
-            container_query(move |size, _, _| {
-                div()
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    // A narrow split pane has no room for both names.
-                    .when(size.width >= px(240.), |s| {
-                        s.child(
-                            div()
-                                .truncate()
-                                .max_w(relative(0.4))
-                                .text_color(rgb(0xaaa7b7))
-                                .child(project.clone()),
-                        )
-                        .child(div().text_color(rgb(0x888593)).child("/"))
-                    })
-                    .child(
-                        div()
-                            .debug_selector(|| "thread-title".into())
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title.clone()),
-                    )
-            })
-            .flex_1()
-            .w(px(0.))
-            .h_full(),
-        )
-        .children(Self::threads_button(cx))
-        .when(
-            self.thread.read(Thread::open) && self.thread.preparing().is_none(),
-            |bar| {
-                let title = if pinned { "Unpin" } else { "Pin" };
-                bar.child(
-                    button("pin", title)
-                        .when(pinned, |b| b.text_color(rgb(0xd5c0ff)))
-                        .acts_on(title)
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_pin(cx))),
-                )
-            },
-        )
-        .child(
-            button("rename", "Rename")
-                .acts_on(Fixed)
-                .on_click(cx.listener(|this, _, w, cx| {
-                    if this.thread.preparing().is_none() {
-                        this.start_rename(w, cx);
-                    }
-                })),
-        )
-        .when(self.thread.read(Thread::can_settle), |s| {
-            let title = if self.thread.settled() {
-                "Reopen"
-            } else {
-                "Settle"
-            };
-            s.child(
-                button("settle", title)
-                    .acts_on(title)
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_settled(cx))),
-            )
-        })
-        .when(!self.thread.busy(), |s| {
-            let title = if self.thread.archived() {
-                "Restore"
-            } else {
-                "Archive"
-            };
-            s.child(
-                button("archive", title)
-                    .acts_on(title)
-                    .on_click(cx.listener(|this, _, w, cx| this.toggle_archive(w, cx))),
-            )
-        })
-    }
-
-    fn welcome(&self, cx: &mut Context<Self>) -> Div {
+    fn welcome(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let heading = div()
-            .flex_1()
-            .min_h_0()
-            .overflow_hidden()
+            // In the middle if it fits, and otherwise its start shows first.
+            .my_auto()
             .flex()
             .flex_col()
-            .justify_center()
+            .flex_shrink_0()
             .gap(px(10.))
             .child(
                 div()
-                    .text_color(rgb(0xb6abdf))
-                    .text_size(px(13.))
+                    .text_color(ui::MUTED)
+                    .text_size(ui::pt(13.))
                     .font_weight(FontWeight::MEDIUM)
                     .child(self.thread.choice().provider.name()),
             )
             .child(
                 div()
-                    .text_size(px(28.))
+                    .text_size(ui::pt(28.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("What are we working on?"),
             );
         let scratch = self.in_scratch(cx);
-        heading
-            .child(div().text_size(px(13.)).text_color(rgb(0xaaa7b7)).child(
-                if self.thread.read(|thread| thread.record().worktree().is_some()) {
-                    "The agent will work on this thread’s branch in its own folder."
-                } else if self.thread.repository() {
-                    "Sending or opening a tool creates an isolated branch from HEAD. Uncommitted edits stay here."
-                } else if scratch {
-                    "This chat works in a scratch folder, not in one of your projects."
-                } else {
-                    "The agent can read and change files directly in this folder."
-                },
-            ))
-            .map(|column| {
-                if scratch {
-                    return column.child(self.open_project_button(cx));
-                }
-                column.child(
-                    div()
-                        .truncate()
-                        .text_size(px(12.))
-                        .text_color(rgb(0xaaa7b7))
-                        .child(self.working_directory().display().to_string()),
-                )
-            })
+        let text = heading.children(self.folder_notes(scratch)).map(|column| {
+            if scratch {
+                return column.child(self.open_project_button(cx));
+            }
+            column.child(
+                div()
+                    .truncate()
+                    .text_ellipsis_start()
+                    .text_size(ui::pt(12.))
+                    .text_color(ui::MUTED)
+                    .child(ui::path(&self.working_directory())),
+            )
+        });
+        div()
+            .id("welcome-text")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .child(text)
     }
 
     fn composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let draft = self.draft(window, cx);
+        let focus = draft.focus_handle(cx);
         let root = div()
             .debug_selector(|| "composer".into())
+            .key_context("Conversation")
+            .group_drag_over::<ExternalPaths>(CHAT, |s| s.border_color(ui::ACCENT))
+            // All of the box is the place to write. The buttons in it keep their
+            // presses, and the pane around it would take the focus.
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                focus.focus(window, cx);
+                window.prevent_default();
+            })
             .flex()
             .flex_col()
             .flex_shrink_0()
             .border_1()
-            .border_color(rgba(0xffffff22))
+            .border_color(ui::BORDER)
             .rounded(px(16.))
-            .bg(rgb(0x26262c))
+            .bg(ui::RAISED)
             .px(px(14.))
             .py(px(12.))
             .gap(px(9.))
-            .children(self.queue_bar(cx));
-        self.with_mentions(root, cx)
+            .children(self.queue_bar(cx))
+            .children(self.pictures_bar(cx));
+        let root = self.with_recall(root, cx);
+        let chat = cx.entity().downgrade();
+        Self::choice_keys(self.with_mentions(root, window, cx), cx)
             .child(
                 Textarea::new(&draft)
                     .appearance(false)
                     .bordered(false)
                     .aria_label("Message agent")
+                    .on_paste(move |item, window, cx| {
+                        chat.update(cx, |chat, cx| chat.paste(item, window, cx))
+                            .unwrap_or_default()
+                    })
                     .w_full()
-                    .text_size(px(15.)),
+                    .text_size(ui::pt(15.)),
             )
             .child(self.composer_row(cx))
     }
@@ -235,6 +104,7 @@ impl Chat {
 
 impl Render for Chat {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.forget_card();
         self.draft(window, cx);
         match &self.page {
             Page::Review(view) => return div().size_full().child(view.clone()),
@@ -246,7 +116,7 @@ impl Render for Chat {
                     .flex()
                     .justify_center()
                     .items_center()
-                    .text_color(rgb(0xaaa7b7))
+                    .text_color(ui::MUTED)
                     .gap(px(16.))
                     .child("Reading branches…")
                     .child(
@@ -275,6 +145,14 @@ impl Render for Chat {
 }
 
 impl Chat {
+    /// Brings the end of the transcript into view. Only for what the user sends now: a queued
+    /// message shows above the composer, so queueing it or sending it later leaves them reading.
+    pub(super) fn show_end(&self, cx: &mut Context<Self>) {
+        if let Some(shown) = &self.shown {
+            shown.live.update(cx, Live::follow);
+        }
+    }
+
     fn conversation(
         &mut self,
         window: &mut Window,
@@ -282,7 +160,7 @@ impl Chat {
         show_tools: bool,
     ) -> Div {
         let empty = self.unsent();
-        if self.needs_sync && !empty {
+        if self.needs_sync && !empty && self.thread.opened_here() {
             let live = self.live(window, cx);
             let (model, session, sources) = self.thread.read(|thread| {
                 let record = thread.record();
@@ -300,6 +178,7 @@ impl Chat {
                 sources: &sources,
                 next: Some(&next),
                 folder: &folder,
+                pictures: self.thread.read(Thread::pictures_folder),
                 arrived: self.unshown.take(),
             };
             live.update(cx, |live, cx| live.sync(update, cx));
@@ -317,23 +196,46 @@ impl Chat {
             .flex_col()
             .when(empty, |body| body.flex_1().min_h_0())
             .w_full()
-            .max_w(px(900.))
+            .max_w(ui::pt(900.))
             .px(inset)
             .pb(inset)
             .gap(px(10.));
+        let outgoing = self.outgoing_view();
         if empty {
-            body = body.child(self.welcome(cx));
+            // Where the transcript is about to show it.
+            body = body.child(match outgoing {
+                Some(outgoing) => {
+                    let outgoing = outgoing.flex_1().min_h_0().overflow_hidden();
+                    outgoing.pt(px(26.)).into_any_element()
+                }
+                None => self.welcome(cx).into_any_element(),
+            });
+        } else {
+            body = body.children(outgoing);
         }
         if let Some(error) = self.thread.error() {
             body = body.child(
                 div()
                     .id("error")
-                    .max_h(px(65.))
+                    .debug_selector(|| "thread-error".into())
+                    .max_h(ui::pt(65.))
                     .overflow_y_scroll()
-                    .text_size(px(13.))
-                    .text_color(rgb(0xffafa8))
+                    .text_size(ui::pt(13.))
+                    .text_color(ui::DANGER)
                     .child(error),
             );
+        }
+        if self.thread.read(Thread::needs_accounts) {
+            body = body.child(
+                div().flex().child(
+                    button("open-accounts", "Open Accounts")
+                        .acts_on(Fixed)
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenAccounts))),
+                ),
+            );
+        }
+        if self.thread.read(Thread::folder_gone) {
+            body = body.child(self.recreate_button(cx));
         }
         if self.thread.read(Thread::save_error) {
             body = body.child(
@@ -341,8 +243,8 @@ impl Chat {
                     .flex()
                     .items_center()
                     .gap(px(10.))
-                    .text_size(px(13.))
-                    .text_color(rgb(0xffafa8))
+                    .text_size(ui::pt(13.))
+                    .text_color(ui::DANGER)
                     .child("Couldn’t save thread.")
                     .child(
                         button("retry", "Retry")
@@ -355,39 +257,47 @@ impl Chat {
             body = body.child(
                 div()
                     .text_center()
-                    .text_color(rgb(0xbab6ca))
-                    .text_size(px(13.))
+                    .text_color(ui::MUTED)
+                    .text_size(ui::pt(13.))
                     .child("Archived · Restore this thread to continue."),
             );
         } else {
             if let Some(request) = self.request_panel(window, cx) {
-                body = body.child(request);
+                body = body.child(self.watch_card(request, window, cx));
             }
+            body = body.children(self.allowed_bar(window, cx));
             if self.thread.settled() && !self.thread.busy() {
                 body = body.child(
                     div()
                         .debug_selector(|| "settled-note".into())
                         .text_center()
-                        .text_color(rgb(0xbab6ca))
-                        .text_size(px(13.))
+                        .text_color(ui::MUTED)
+                        .text_size(ui::pt(13.))
                         .child("Settled · Your next message reopens this thread."),
                 );
             }
             body = body
+                .children(self.background_bar(cx))
+                .children(self.bring_bar(cx))
                 .children(self.handoff_bar(cx))
+                .children(self.again_bar(cx))
                 .child(self.composer(window, cx));
         }
+        body = body.children(self.checkout_line(cx));
         div()
             .size_full()
             .flex()
             .flex_col()
             .relative()
-            .child(self.header(cx))
-            .when(show_tools && !self.thread.archived(), |root| {
-                root.child(self.tool_bar(cx))
+            .when(!self.thread.archived(), |chat| {
+                chat.group(CHAT)
+                    .on_drag_move(super::attach::feel)
+                    .on_drop(cx.listener(|this, dropped: &ExternalPaths, window, cx| {
+                        this.attach(dropped.paths(), window, cx);
+                    }))
             })
-            .children(self.checkout_bar(cx))
-            .child(
+            .child(self.header(show_tools, window, cx))
+            .child(ui::reading(
                 div()
                     .flex()
                     .flex_col()
@@ -399,6 +309,6 @@ impl Chat {
                         el.child(div().w_full().flex_1().min_h_0().child(live))
                     })
                     .child(body),
-            )
+            ))
     }
 }

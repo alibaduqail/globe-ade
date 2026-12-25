@@ -69,12 +69,15 @@ impl Shell {
                     .item(item("Archive", archive).disabled(busy));
             }
             let menu = if grouped {
-                menu.item(item("Remove from group", |shell, thread, window, cx| {
-                    shell.detach_thread(thread.entity_id(), window, cx);
-                }))
+                menu.item(item(
+                    "Remove from split view",
+                    |shell, thread, window, cx| {
+                        shell.detach_thread(thread.entity_id(), window, cx);
+                    },
+                ))
             } else {
                 menu.item(
-                    item("Open beside current thread", |shell, thread, window, cx| {
+                    item("Open in split view", |shell, thread, window, cx| {
                         shell.split_with_current(thread.entity_id(), window, cx);
                     })
                     .disabled(!can_split),

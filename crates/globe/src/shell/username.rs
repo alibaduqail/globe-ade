@@ -1,8 +1,8 @@
 //! What agents write after `@` to reach the user.
-use super::{Shell, settings::button};
+use super::Shell;
 use crate::{
-    chat::permissions,
-    press::{Fixed, Press},
+    press::Fixed,
+    ui::{self, button},
 };
 use globe_engine::board::{Seat, Team};
 use gpui::{prelude::*, *};
@@ -93,12 +93,14 @@ impl Shell {
             )
         };
         let save = button("username-save", "Save")
-            .debug_selector(|| "username-save".into())
-            .role(Role::Button)
-            .tab_index(0)
-            .focus_visible(|s| s.border_1().border_color(rgba(0xffffffb0)))
+            .main()
             .h(px(32.))
-            .when(!ready, |button| button.opacity(0.35).cursor_default())
+            .when(!ready, |button| {
+                button.off(match &problem {
+                    Some(_) => "Agents can’t use this name",
+                    None => "This name is saved",
+                })
+            })
             .acts_on(Fixed)
             .on_click(cx.listener(|this, _, _, cx| this.save_name(cx)));
         let field = div()
@@ -115,7 +117,7 @@ impl Shell {
             .child(
                 div()
                     .line_height(px(20.))
-                    .text_color(rgb(0xb5b4bf))
+                    .text_color(ui::MUTED)
                     .child("What the agents of every space call you."),
             )
             .child(
@@ -123,12 +125,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(
-                        div()
-                            .text_size(px(16.))
-                            .text_color(rgb(0xaaa9b5))
-                            .child("@"),
-                    )
+                    .child(div().text_size(px(16.)).text_color(ui::MUTED).child("@"))
                     .child(field)
                     .child(save),
             )
@@ -136,7 +133,7 @@ impl Shell {
                 div()
                     .debug_selector(|| "username-problem".into())
                     .text_size(px(13.))
-                    .text_color(rgb(permissions::WARNING))
+                    .text_color(ui::WARNING)
                     .child(why)
             }))
             .when(problem.is_none(), |view| {
@@ -145,7 +142,7 @@ impl Shell {
                         .debug_selector(|| "username-note".into())
                         .text_size(px(13.))
                         .line_height(px(19.))
-                        .text_color(rgb(0xaaa9b5))
+                        .text_color(ui::MUTED)
                         .child(words),
                 )
             })

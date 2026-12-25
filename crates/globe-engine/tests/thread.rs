@@ -10,13 +10,13 @@ use common::{RESULT, replay};
 use globe_core::{
     claude,
     runtime::Update,
-    session::{Command, Decision, ItemContent, Outcome, TurnState},
+    session::{Command, Decision, Event, ItemContent, Outcome, Picture, Task, TurnState},
 };
 use globe_engine::{
     archive::Worker,
     history::{History, Record},
     models::{Catalog, Model},
-    thread::{Effect, Refusal, Reply, State, Thread},
+    thread::{Effect, Message, Refusal, Reply, State, Thread},
 };
 use std::fs;
 
@@ -66,13 +66,24 @@ impl Owner {
                         let saved = matches!(reply.recv_blocking(), Ok(Ok(())));
                         self.thread.saved(saved);
                     }
-                    Effect::Sent(text) => self.sent.push(text),
+                    Effect::Open(archive, transcript) => {
+                        let read = archive.open(transcript);
+                        self.thread.opened(&self.catalog, read);
+                    }
+                    Effect::Sent(prompt) => self.sent.push(prompt.text),
                     Effect::Record(reply) => {
                         let saved = reply.recv_blocking().unwrap();
                         self.thread.recorded(&self.catalog, saved);
                     }
-                    Effect::Changed | Effect::Taken { .. } | Effect::Declined(_) => {}
-                    Effect::Check(_) | Effect::Create(_) | Effect::Moved | Effect::Ready(_) => {
+                    Effect::Changed
+                    | Effect::Opened
+                    | Effect::Taken { .. }
+                    | Effect::Declined(_) => {}
+                    Effect::Check(_)
+                    | Effect::Create(_)
+                    | Effect::Look(_)
+                    | Effect::Moved
+                    | Effect::Ready(_) => {
                         panic!("a folder outside Git needs no step")
                     }
                 }
@@ -80,8 +91,30 @@ impl Owner {
         }
     }
 
-    fn submit(&mut self, text: &str) {
-        self.thread.submit(&self.catalog, text).unwrap();
+    /// Quits, and opens the thread again from its file.
+    fn restart(&mut self) {
+        self.thread.shutdown();
+        self.worker.finish();
+        let support = self.dir.path().join("support");
+        self.worker = Worker::start(support);
+        let listing = self.worker.archive.load(self.dir.path().into(), None);
+        let saved = listing.recv_blocking().unwrap().unwrap().records;
+        let archive = Some(self.worker.archive.clone());
+        self.thread = Thread::new(saved[0].clone(), archive, Model::default());
+        self.thread.use_program(self.dir.path().join("replay"));
+        self.agent = None;
+    }
+
+    /// Reads the transcript, as showing the thread does.
+    fn open(&mut self) {
+        assert!(!self.thread.record().opened());
+        self.thread.open_transcript();
+        self.carry_out();
+        assert!(self.thread.record().opened());
+    }
+
+    fn submit(&mut self, message: impl Into<Message>) {
+        self.thread.submit(&self.catalog, message).unwrap();
         self.carry_out();
     }
 
@@ -95,6 +128,12 @@ impl Owner {
                 self.carry_out();
             }
         }
+    }
+
+    /// Takes a picture out of the composer.
+    fn discard(&mut self, picture: &Picture) {
+        self.thread.discard(picture);
+        self.thread.drain_saves();
     }
 
     /// The lines the CLI was sent.
@@ -145,7 +184,7 @@ fn a_queued_prompt_goes_out_when_the_reply_ends() {
     let two = include_str!("../../../fixtures/claude-code/two-turns.jsonl");
     let mut owner = Owner::new(&replay(two, &[RESULT]));
     owner.submit("Reply with only the word: one.");
-    owner.run_until(Thread::can_queue);
+    owner.run_until(replying);
     owner.submit("Reply with only the word: two.");
     assert_eq!(owner.thread.queue().len(), 1);
     fs::write(owner.dir.path().join("release"), "").unwrap();
@@ -169,7 +208,7 @@ fn a_crash_as_a_queued_prompt_goes_out_is_told_from_one_that_only_waited() {
     let two = include_str!("../../../fixtures/claude-code/two-turns.jsonl");
     let mut owner = Owner::new(&replay(two, &[RESULT]));
     owner.submit("Reply with only the word: one.");
-    owner.run_until(Thread::can_queue);
+    owner.run_until(replying);
     owner.submit("Reply with only the word: two.");
     owner.thread.drain_saves();
     let waited = read_back(&owner);
@@ -194,6 +233,270 @@ fn a_crash_as_a_queued_prompt_goes_out_is_told_from_one_that_only_waited() {
     let quit = read_back(&owner);
     assert_eq!(quit.queue().len(), 1);
     assert!(!quit.queue().may_have_gone());
+}
+
+/// Such as a tool that needs a worktree, or files that can't be listed.
+#[test]
+fn a_notice_about_something_else_does_not_hold_the_queue() {
+    let two = include_str!("../../../fixtures/claude-code/two-turns.jsonl");
+    let mut owner = Owner::new(&replay(two, &[RESULT]));
+    owner.submit("Reply with only the word: one.");
+    owner.run_until(replying);
+    owner.submit("Reply with only the word: two.");
+    owner.thread.report("Open GitHub elsewhere.".into());
+    assert_eq!(owner.thread.error(), Some("Open GitHub elsewhere."));
+    fs::write(owner.dir.path().join("release"), "").unwrap();
+    let ended = |thread: &Thread| {
+        let first = &thread.record().session.turns()[0];
+        matches!(first.state, TurnState::Finished(_))
+    };
+    owner.run_until(ended);
+    assert!(!owner.thread.queue().paused());
+    owner.run_until(|thread| turns(thread) == 2 && !thread.busy());
+    assert_eq!(owner.thread.state(), State::Done);
+}
+
+#[test]
+fn a_queued_prompt_survives_a_restart_and_waits_for_the_user() {
+    let mut owner = Owner::new(&replay(TEXT, &[RESULT]));
+    owner.submit("What is a git worktree?");
+    owner.run_until(|thread| {
+        let begun = !thread.record().session.turns().is_empty();
+        begun && !reply(thread.record()).is_empty()
+    });
+    // The text leaves the draft and joins the queue in one save.
+    owner.thread.keep_draft("And a branch?");
+    owner.submit("And a branch?");
+    owner.submit("And a tag?");
+    assert_eq!(owner.thread.record().draft, "");
+    owner.restart();
+    assert!(!owner.thread.busy());
+    assert!(owner.thread.queue().paused());
+    assert_eq!(waiting(&owner.thread), ["And a branch?", "And a tag?"]);
+    assert_eq!(owner.received().len(), 1);
+
+    owner.thread.resume_queue(&owner.catalog).unwrap();
+    owner.carry_out();
+    owner.run_until(|thread| thread.queue().len() == 1);
+    owner.restart();
+    owner.open();
+    // The first one has its turn, so it does not wait any more.
+    assert_eq!(waiting(&owner.thread), ["And a tag?"]);
+    let turn = owner.thread.record().session.turns().last().unwrap();
+    assert_eq!(turn.prompt.as_deref(), Some("And a branch?"));
+
+    let catalog = owner.catalog.clone();
+    owner
+        .thread
+        .rewrite_queued(&catalog, 0, "And a note?")
+        .unwrap();
+    owner.restart();
+    assert_eq!(waiting(&owner.thread), ["And a note?"]);
+    owner.thread.remove_queued(&owner.catalog, 0).unwrap();
+    owner.restart();
+    assert!(owner.thread.queue().is_empty());
+}
+
+fn waiting(thread: &Thread) -> Vec<&str> {
+    let prompts = thread.queue().prompts();
+    prompts.map(|(_, message)| &*message.text).collect()
+}
+
+#[test]
+fn a_picture_goes_with_its_prompt_and_its_file_stays_while_a_message_shows_it() {
+    let mut owner = Owner::new(&replay(TEXT, &[RESULT]));
+    let folder = owner.thread.pictures_folder().unwrap();
+    fs::create_dir_all(&folder).unwrap();
+    let shows = |text: &str, file: &str| {
+        fs::write(folder.join(file), "a picture").unwrap();
+        Message {
+            text: text.into(),
+            pictures: vec![Picture {
+                file: file.into(),
+                width: 2,
+                height: 1,
+            }],
+        }
+    };
+    let (first, second) = (shows("", "a.png"), shows("Compare it", "b.png"));
+    owner.thread.keep_draft(first.clone().then(second.clone()));
+    assert_eq!(owner.thread.state(), State::Draft);
+    owner.submit(first.clone());
+    owner.run_until(replying);
+    assert_eq!(owner.thread.record().title, "About a picture");
+    assert_eq!(owner.thread.record().draft_message(), second);
+    owner.submit(second.clone());
+    assert_eq!(owner.thread.record().draft_message(), Message::default());
+
+    owner.restart();
+    owner.open();
+    let session = &owner.thread.record().session;
+    assert_eq!(session.turns()[0].pictures, first.pictures);
+    let catalog = owner.catalog.clone();
+    let queue = |owner: &Owner| -> Vec<_> {
+        let prompts = owner.thread.queue().prompts();
+        prompts.map(|(_, message)| message.clone()).collect()
+    };
+    assert_eq!(queue(&owner), std::slice::from_ref(&second));
+    // New words leave the picture where it is.
+    owner.thread.rewrite_queued(&catalog, 0, "").unwrap();
+    assert_eq!(queue(&owner)[0].pictures, second.pictures);
+
+    // Brought back into the composer and taken out again, as Edit message can.
+    owner.thread.keep_draft(first.clone());
+    owner.thread.keep_draft("");
+    owner.discard(&first.pictures[0]);
+    owner.discard(&second.pictures[0]);
+    assert!(folder.join("a.png").exists() && folder.join("b.png").exists());
+    owner.thread.remove_queued(&owner.catalog, 0).unwrap();
+    owner.thread.drain_saves();
+    assert!(folder.join("a.png").exists() && !folder.join("b.png").exists());
+}
+
+#[test]
+fn a_queued_message_is_rewritten_in_its_place_while_the_others_go_on() {
+    let once = replay(TEXT, &[RESULT]);
+    let always = once.replacen("set -eu\n", "set -eu\nwhile :; do\n", 1) + "done\n";
+    let mut owner = Owner::new(&always);
+    owner.submit("first");
+    owner.run_until(replying);
+    for text in ["second", "\n  third", "fourth"] {
+        owner.submit(text);
+    }
+    let catalog = owner.catalog.clone();
+    let queue = |owner: &Owner| {
+        let previews = owner.thread.queue().previews();
+        previews
+            .map(|(n, text, _)| (n, text.to_owned()))
+            .collect::<Vec<_>>()
+    };
+    let as_text = |list: &[(usize, &str)]| {
+        let list = list.iter().map(|&(n, text)| (n, text.to_owned()));
+        list.collect::<Vec<_>>()
+    };
+    assert_eq!(
+        queue(&owner),
+        as_text(&[(0, "second"), (1, "third"), (2, "fourth")])
+    );
+    owner.thread.hold_queued(&catalog, Some(1)).unwrap();
+    assert!(!owner.thread.queue().paused());
+    fs::write(owner.dir.path().join("release"), "").unwrap();
+    // The second goes out, and then the queue waits for the new words.
+    owner.run_until(|thread| turns(thread) == 2 && !thread.busy());
+    assert!(!owner.thread.queue().paused());
+    assert_eq!(queue(&owner), as_text(&[(1, "third"), (2, "fourth")]));
+    assert_eq!(
+        owner.thread.rewrite_queued(&catalog, 1, " "),
+        Err(Refusal::Empty)
+    );
+    owner
+        .thread
+        .rewrite_queued(&catalog, 1, "third, but better")
+        .unwrap();
+    owner.thread.hold_queued(&catalog, None).unwrap();
+    owner.carry_out();
+    owner.run_until(|thread| turns(thread) == 4 && !thread.busy());
+    let turns = owner.thread.record().session.turns();
+    let sent: Vec<_> = turns.iter().filter_map(|t| t.prompt.as_deref()).collect();
+    assert_eq!(sent, ["first", "second", "third, but better", "fourth"]);
+}
+
+/// In the recording a command ends in the background, and Claude Code replies to
+/// that by itself just as the next prompt arrives.
+#[test]
+fn the_queue_goes_on_after_a_turn_that_the_agent_started_itself() {
+    let crossed = include_str!("../../../fixtures/claude-code/background-prompt.jsonl");
+    let once = replay(crossed, &[RESULT]);
+    let always = once.replacen("set -eu\n", "set -eu\nwhile :; do\n", 1) + "done\n";
+    let mut owner = Owner::new(&always);
+    owner.submit("Run the build in the background.");
+    owner.run_until(replying);
+    owner.submit("Say hello.");
+    owner.submit("Say it again.");
+    fs::write(owner.dir.path().join("release"), "").unwrap();
+    let last = |thread: &Thread| {
+        let turn = thread.record().session.turns().last();
+        turn.is_some_and(|turn| turn.prompt.as_deref() == Some("Say it again."))
+    };
+    owner.run_until(|thread| {
+        assert!(!thread.queue().paused(), "nobody paused it");
+        last(thread) && !thread.busy()
+    });
+    let turns = owner.thread.record().session.turns();
+    let prompts: Vec<_> = turns.iter().map(|turn| turn.prompt.as_deref()).collect();
+    let build = Some("Run the build in the background.");
+    let hello = Some("Say hello.");
+    assert_eq!(prompts, [build, None, hello, Some("Say it again.")]);
+}
+
+/// Its editor can be open when the reply ends, and the command bar can remove it.
+#[test]
+fn removing_the_message_that_holds_the_queue_sends_the_next_one() {
+    let once = replay(TEXT, &[RESULT]);
+    let always = once.replacen("set -eu\n", "set -eu\nwhile :; do\n", 1) + "done\n";
+    let mut owner = Owner::new(&always);
+    owner.submit("first");
+    owner.run_until(replying);
+    for text in ["second", "third", "fourth"] {
+        owner.submit(text);
+    }
+    let catalog = owner.catalog.clone();
+    owner.thread.hold_queued(&catalog, Some(0)).unwrap();
+    fs::write(owner.dir.path().join("release"), "").unwrap();
+    owner.run_until(|thread| !thread.busy());
+    // Another one is held in its place, whether or not the first can go now.
+    owner.thread.set_held(true);
+    owner.thread.hold_queued(&catalog, Some(1)).unwrap();
+    owner.thread.set_held(false);
+    owner.thread.hold_queued(&catalog, Some(0)).unwrap();
+    let _ = owner.thread.resume_queue(&catalog);
+    owner.carry_out();
+    assert_eq!(waiting(&owner.thread), ["second", "third", "fourth"]);
+    owner.thread.remove_queued(&catalog, 0).unwrap();
+    owner.carry_out();
+    owner.run_until(|thread| turns(thread) == 3 && !thread.busy());
+    let turns = owner.thread.record().session.turns();
+    let sent: Vec<_> = turns.iter().filter_map(|t| t.prompt.as_deref()).collect();
+    assert_eq!(sent, ["first", "third", "fourth"]);
+}
+
+/// A crash while the worktree is made must lose neither the prompt nor what
+/// was typed meanwhile.
+#[test]
+fn words_typed_behind_a_prompt_on_its_way_are_still_the_draft() {
+    let mut owner = Owner::new(&replay(TEXT, &[RESULT]));
+    owner
+        .thread
+        .keep_draft(Message::from("first").then("and more".into()));
+    owner.submit("first");
+    assert_eq!(owner.thread.record().draft, "first\n\nand more");
+    assert_eq!(owner.thread.summary().title, "first");
+    assert!(!owner.thread.default_branch().contains("more"));
+    owner.run_until(|thread| turns(thread) == 1);
+    assert_eq!(owner.thread.record().draft, "and more");
+}
+
+#[test]
+fn a_queued_prompt_that_went_out_as_globe_quit_does_not_wait_too() {
+    let two = include_str!("../../../fixtures/claude-code/two-turns.jsonl");
+    let mut owner = Owner::new(&replay(two, &[]));
+    owner.submit("Reply with only the word: one.");
+    owner.run_until(replying);
+    owner.submit("Reply with only the word: two.");
+    owner.run_until(|thread| thread.queue().sending() || thread.queue().is_empty());
+    assert!(
+        owner.thread.queue().sending(),
+        "nobody has read that it went"
+    );
+    // The CLI says the rest and exits, and the owner reads none of it.
+    let (_, updates) = owner.agent.clone().unwrap();
+    while !updates.is_closed() {
+        std::thread::yield_now();
+    }
+    owner.restart();
+    owner.open();
+    assert_eq!(owner.thread.record().session.turns().len(), 2);
+    assert!(owner.thread.queue().is_empty());
 }
 
 #[test]
@@ -254,6 +557,149 @@ fn stop_interrupts_the_reply() {
     assert_eq!(owner.thread.state(), State::Stopped);
 }
 
+const HELPERS: &str = include_str!("../../../fixtures/claude-code/background-agents.jsonl");
+const BUILD: &str = include_str!("../../../fixtures/claude-code/background-command.jsonl");
+
+/// The agent has the prompt.
+fn replying(thread: &Thread) -> bool {
+    thread.record().session.turn_open()
+}
+
+fn turns(thread: &Thread) -> usize {
+    thread.record().session.turns().len()
+}
+
+#[test]
+fn stop_ends_a_turn_that_the_agent_started_itself() {
+    let own = include_str!("../../../fixtures/claude-code/background-interrupt.jsonl");
+    let mut owner = Owner::new(&replay(own, &[]));
+    owner.submit("Run the build in the background.");
+    owner.run_until(|thread| turns(thread) == 2 && thread.busy());
+    assert_eq!(owner.thread.state(), State::Running);
+    owner.thread.stop().unwrap();
+    owner.run_until(|thread| !thread.busy());
+    assert_eq!(owner.received().pop(), Some(Command::Interrupt));
+    assert_eq!(owner.thread.state(), State::Stopped);
+}
+
+#[test]
+fn a_subagent_that_asks_gets_its_answer_after_the_reply_is_over() {
+    // The first helper ends once the user has written another prompt.
+    let mut owner = Owner::new(&replay(HELPERS, &[(r#""status":"completed""#, "release")]));
+    owner.submit("Ask two helpers.");
+    owner.run_until(|thread| turns(thread) == 1 && !thread.busy());
+    assert_eq!(owner.thread.state(), State::Waiting);
+    let summary = owner.thread.summary();
+    assert!(summary.needs_attention && summary.at_work && !summary.busy);
+    // A queue isn't held up by it.
+    assert!(!owner.thread.can_queue());
+
+    fs::write(owner.dir.path().join("release"), "").unwrap();
+    owner.run_until(|thread| turns(thread) == 2 && !thread.busy());
+    let request = owner.thread.request_id().expect("it still asks");
+    let allow = Reply::Allow {
+        choices: Vec::new(),
+    };
+    owner
+        .thread
+        .answer(&owner.catalog, &request, allow)
+        .unwrap();
+    owner.carry_out();
+    owner.run_until(|thread| turns(thread) == 3 && !thread.busy());
+    assert_eq!(owner.thread.state(), State::Done);
+    assert!(matches!(
+        owner.received().pop(),
+        Some(Command::Answer { .. })
+    ));
+}
+
+#[test]
+fn a_thread_is_not_done_while_its_agent_still_runs_something() {
+    let mut owner = Owner::new(&replay(BUILD, &[(r#""status":"completed""#, "release")]));
+    owner.submit("Run the build in the background.");
+    owner.run_until(|thread| turns(thread) == 1 && !thread.busy());
+    assert_eq!(owner.thread.state(), State::Background);
+    let agent = owner.thread.agent().expect("it runs");
+    // Each of these would end the agent, and the build with it.
+    assert_eq!(owner.thread.toggle_archive(), Err(Refusal::Busy));
+    assert_eq!(owner.thread.toggle_settled(), Err(Refusal::Busy));
+    assert!(!owner.thread.settle_if_idle(u64::MAX, false));
+    owner.thread.set_effort("low".into());
+    let refused = owner.thread.submit(&owner.catalog, "And now?");
+    assert!(matches!(refused, Err(Refusal::Failed(why)) if why.contains("in the background")));
+    assert_eq!(owner.thread.agent(), Some(agent));
+    owner.carry_out();
+
+    fs::write(owner.dir.path().join("release"), "").unwrap();
+    owner.run_until(|thread| turns(thread) == 2 && !thread.busy());
+    assert_eq!(owner.thread.state(), State::Done);
+    owner.thread.toggle_archive().unwrap();
+}
+
+/// The list puts a thread that is at work in another place than one that failed.
+#[test]
+fn the_end_of_background_work_is_news_also_after_a_failed_reply() {
+    let mut owner = Owner::new("#!/bin/sh\n");
+    let task = serde_json::json!([{ "id": "t", "description": "Build" }]);
+    let tasks: Vec<Task> = serde_json::from_value(task).unwrap();
+    let started = [
+        Event::Sent(Command::Prompt("Build it".into())),
+        Event::Background { tasks },
+        Event::TurnFinished {
+            outcome: Outcome::Failed { errors: Vec::new() },
+        },
+    ];
+    let _ = owner
+        .thread
+        .receive(&owner.catalog, started.map(Update::Event));
+    owner.carry_out();
+    let summary = owner.thread.summary();
+    assert!(summary.at_work && summary.state == State::Failed);
+    let ended = Event::Background { tasks: Vec::new() };
+    let _ = owner.thread.receive(&owner.catalog, [Update::Event(ended)]);
+    assert!(!owner.thread.at_work());
+    let effects = owner.thread.take_effects();
+    assert!(effects.iter().any(|e| matches!(e, Effect::Changed)));
+}
+
+#[test]
+fn a_prompt_goes_out_while_something_runs_in_the_background() {
+    let script = replay(BUILD, &[(r#""status":"completed""#, "release")]);
+    // It takes the second prompt first.
+    let script = script.replacen(
+        "while [ ! -f release",
+        "IFS= read -r line\nprintf '%s\\n' \"$line\" >> received\nwhile [ ! -f release",
+        1,
+    );
+    let mut owner = Owner::new(&script);
+    owner.submit("Run the build in the background.");
+    owner.run_until(|thread| turns(thread) == 1 && !thread.busy());
+    owner.submit("And now?");
+    owner.run_until(|thread| turns(thread) == 2);
+    assert_eq!(owner.received().len(), 2);
+}
+
+#[test]
+fn a_reply_that_was_cut_off_says_why_after_a_restart_and_beside_an_open_tool() {
+    let mut owner = Owner::new("#!/bin/sh\nread -r prompt\nexit 3\n");
+    owner.submit("What is a git worktree?");
+    owner.run_until(|thread| !thread.busy());
+    let says_why = |owner: &Owner| {
+        assert_eq!(owner.thread.state(), State::CutOff);
+        let turns = owner.thread.record().session.turns();
+        let reason = turns[0].reason.as_deref().unwrap();
+        assert!(reason.contains("with code 3"), "{reason}");
+    };
+    says_why(&owner);
+    owner.thread.open_folder().unwrap();
+    let _ = owner.thread.take_effects();
+    says_why(&owner);
+    owner.restart();
+    assert_eq!(owner.thread.state(), State::CutOff);
+    owner.open();
+    says_why(&owner);
+}
+
 #[test]
 fn shutdown_during_a_reply_keeps_what_the_agent_said() {
     // The CLI says all but the result, then exits. The owner reads only the start.
@@ -301,4 +747,74 @@ fn a_session_that_cannot_be_resumed_asks_for_a_fresh_start() {
     owner.thread.start_fresh(index).unwrap();
     assert!(!owner.thread.session_lost() && owner.thread.error().is_none());
     assert_eq!(owner.thread.record().resume(&Model::default()), None);
+}
+
+#[test]
+fn a_thread_that_waited_when_globe_closed_says_so_and_is_never_settled_alone() {
+    let ask = include_str!("../../../fixtures/claude-code/permission-allow.jsonl");
+    let mut owner = Owner::new(&replay(ask, &[]));
+    owner.submit("Create hello.txt");
+    owner.run_until(|thread| thread.request_id().is_some());
+    let note = |owner: &Owner| owner.thread.summary().note.unwrap_or_default().into_owned();
+    let asked = "Create hello.txt containing only \"hi\" and verify it?";
+    assert_eq!(note(&owner), asked);
+    // Two starts, because the first one reads what the second one saved.
+    for _ in 0..2 {
+        owner.restart();
+        assert_eq!(owner.thread.state(), State::CutOff);
+        assert_eq!(note(&owner), "Closed before you answered.");
+        assert!(!owner.thread.settle_if_idle(u64::MAX, false));
+        owner.open();
+    }
+    assert!(owner.thread.mark_read());
+    owner.carry_out();
+    assert!(!owner.thread.settle_if_idle(u64::MAX, false));
+}
+
+#[test]
+fn a_reply_nobody_read_stays_unread_after_a_restart() {
+    let mut owner = Owner::new(&replay(TEXT, &[]));
+    owner.submit("What is a git worktree?");
+    owner.run_until(|thread| !thread.busy());
+    owner.restart();
+    assert!(owner.thread.summary().unread);
+    assert!(!owner.thread.settle_if_idle(u64::MAX, false));
+    assert!(owner.thread.mark_read());
+    owner.carry_out();
+    owner.restart();
+    assert!(!owner.thread.summary().unread);
+    assert!(owner.thread.settle_if_idle(u64::MAX, false));
+}
+
+#[test]
+fn a_reply_that_a_crash_cut_off_is_unread() {
+    let mut owner = Owner::new(&replay(TEXT, &[RESULT]));
+    owner.submit("What is a git worktree?");
+    owner.run_until(|thread| !thread.record().session.turns().is_empty());
+    owner.thread.save();
+    owner.carry_out();
+    // Another start reads what is there, and nobody shut this one down.
+    let disk = History::new(owner.dir.path().join("support"));
+    let record = disk.list(owner.dir.path()).unwrap().records.remove(0);
+    let thread = Thread::new(record, None, Model::default());
+    assert_eq!(thread.state(), State::CutOff);
+    assert!(thread.summary().unread);
+}
+
+#[test]
+fn a_list_can_tell_what_a_thread_is_doing_and_what_was_left_in_it() {
+    let mut owner = Owner::new(&replay(TEXT, &[RESULT]));
+    owner.submit("What is a git worktree?");
+    owner.run_until(|thread| !thread.record().session.turns().is_empty());
+    assert_eq!(owner.thread.summary().note.as_deref(), Some("Thinking"));
+    owner
+        .thread
+        .enqueue(&owner.catalog, "And a branch?")
+        .unwrap();
+    owner.carry_out();
+    owner.thread.keep_draft("also the footer");
+    owner.restart();
+    let summary = owner.thread.summary();
+    assert!(summary.unsent && !summary.drafted);
+    assert_eq!(summary.queued, 1);
 }

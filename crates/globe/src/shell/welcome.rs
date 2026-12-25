@@ -1,7 +1,9 @@
-use super::{Shell, settings::button};
+use super::{Shell, imports::Picker};
 use crate::{
-    press::{Fixed, Press},
+    glyph,
+    press::Fixed,
     theme::{Grain, Hue, Theme},
+    ui::{self, button},
 };
 use gpui::{prelude::*, *};
 
@@ -9,7 +11,14 @@ use gpui::{prelude::*, *};
 pub(super) enum Step {
     Accounts,
     Projects,
+    New,
 }
+
+pub(super) const THEME: Theme = Theme {
+    top: Hue::Lagoon,
+    bottom: Hue::Iris,
+    grain: Grain::MIDDLE,
+};
 
 impl Shell {
     pub(super) fn welcome_view(
@@ -23,15 +32,16 @@ impl Shell {
         let card_width = (width * 0.52).clamp(px(448.), px(660.));
         let margin = if compact { px(12.) } else { width * 0.065 };
         let artwork = (width - card_width - margin).min(viewport.height * 0.72);
-        let theme = Theme {
-            top: Hue::Lagoon,
-            bottom: Hue::Iris,
-            grain: Grain::default(),
-        };
         let (title, height) = match step {
-            Step::Accounts => ("AI subscriptions", px(486.)),
+            Step::Accounts => ("Accounts", px(656.)),
+            // Someone without a project has nothing to import.
+            Step::Projects if self.picker.as_ref().is_some_and(Picker::nothing) => {
+                ("Your first project", px(486.))
+            }
             Step::Projects => ("Import projects", px(656.)),
+            Step::New => ("New project", px(486.)),
         };
+        let ready = self.subscriptions.read(cx).ready();
         let heading = div()
             .flex()
             .flex_shrink_0()
@@ -40,18 +50,21 @@ impl Shell {
             .text_size(px(if compact { 22. } else { 27. }))
             .font_weight(FontWeight::SEMIBOLD)
             .child(title)
-            .when(step == Step::Accounts || self.picker.is_some(), |s| {
-                s.child(
-                    action("welcome-refresh", "Refresh")
-                        .acts_on(Fixed)
-                        .on_click(cx.listener(move |this, _, _, cx| match step {
-                            Step::Accounts => {
-                                this.subscriptions.update(cx, |view, cx| view.refresh(cx))
-                            }
-                            Step::Projects => this.refresh_projects(cx),
-                        })),
-                )
-            });
+            .when(
+                step == Step::Accounts || (step == Step::Projects && self.picker.is_some()),
+                |s| {
+                    s.child(
+                        button("welcome-refresh", "Refresh")
+                            .acts_on(Fixed)
+                            .on_click(cx.listener(move |this, _, _, cx| match step {
+                                Step::Accounts => {
+                                    this.subscriptions.update(cx, |view, cx| view.refresh(cx))
+                                }
+                                _ => this.refresh_projects(cx),
+                            })),
+                    )
+                },
+            );
         let card = div()
             .debug_selector(|| "welcome-card".into())
             .w(card_width)
@@ -64,13 +77,13 @@ impl Shell {
             .py(px(if compact { 12. } else { 32. }))
             .rounded(px(20.))
             .border_1()
-            .border_color(rgba(0xffffff1c))
-            .bg(rgb(0x1b1b1f))
+            .border_color(ui::BORDER)
+            .bg(ui::CARD)
             .shadow_lg()
             .text_size(px(14.))
             .child(heading)
             .when_some(self.error, |s, message| {
-                s.child(div().text_color(rgb(0xffbba3)).child(message))
+                s.child(div().text_color(ui::DANGER).child(message))
             });
         let footer = div()
             .flex()
@@ -85,59 +98,71 @@ impl Shell {
                     .min_h_0()
                     .overflow_y_scroll()
                     .child(self.subscriptions.clone());
-                let next = div()
-                    .id("welcome-next")
-                    .debug_selector(|| "welcome-next".into())
-                    .role(Role::Button)
-                    .aria_label("Continue")
-                    .cursor_pointer()
-                    .rounded(px(9.))
-                    .flex()
-                    .items_center()
-                    .text_size(px(14.))
-                    .child("Continue  →")
+                // Going on without an agent works, but it isn't what the page is for.
+                let (label, name) = match ready {
+                    Some(false) => ("Do this later  →", "Do this later"),
+                    _ => ("Continue  →", "Continue"),
+                };
+                let next = button("welcome-next", label)
+                    .name(name)
+                    .when(ready != Some(false), ui::Button::main)
                     .h(px(36.))
-                    .px(px(19.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .bg(rgb(0xd5cafc))
-                    .text_color(rgb(0x231b34))
-                    .hover(|s| s.bg(rgb(0xe4dcff)))
+                    .px(px(18.))
+                    .text_size(px(14.))
                     .acts_on(Fixed)
                     .on_click(
                         cx.listener(|this, _, w, cx| this.welcome_step(Step::Projects, w, cx)),
                     );
                 let footer = footer
                     .text_size(px(13.))
-                    .text_color(rgb(0xb9b7c5))
-                    .child("You can sign in later in Settings.")
+                    .text_color(ui::MUTED)
+                    .child("You can also do this later, in Settings.")
                     .child(next);
                 (accounts.into_any_element(), footer)
             }
             Step::Projects => {
+                let nothing = self.picker.as_ref().is_some_and(Picker::nothing);
                 let projects = match &self.picker {
+                    Some(_) if nothing => first_project(cx),
                     Some(picker) => picker.view(cx),
                     None => div()
                         .flex_1()
-                        .text_color(rgb(0xb5b4bf))
+                        .text_color(ui::MUTED)
                         .child("Looking for local projects…"),
                 };
-                let back = action("welcome-back", "←  Back")
-                    .bg(transparent_black())
+                let back = button("welcome-back", "←  Back")
+                    .quiet()
                     .acts_on(Fixed)
                     .on_click(
                         cx.listener(|this, _, w, cx| this.welcome_step(Step::Accounts, w, cx)),
                     );
-                let open = action("welcome-open", "Open folder…")
+                let skip = button("welcome-skip", "Skip for now")
+                    .quiet()
                     .acts_on(Fixed)
-                    .on_click(cx.listener(|this, _, w, cx| this.choose_folder(w, cx)));
-                let skip = action("welcome-skip", "Skip for now")
-                    .bg(transparent_black())
+                    .on_click(cx.listener(|this, _, w, cx| this.skip_welcome(w, cx)));
+                let ways = div().flex().gap(px(8.));
+                let ways = match nothing {
+                    true => ways,
+                    false => ways.child(new_button(cx)).child(open_button(cx)),
+                };
+                (
+                    projects.into_any_element(),
+                    footer.child(back).child(ways.child(skip)),
+                )
+            }
+            Step::New => {
+                let back = button("welcome-back", "←  Back")
+                    .quiet()
                     .acts_on(Fixed)
-                    .on_click(cx.listener(|this, _, w, cx| this.finish_welcome(w, cx)));
-                let footer = footer
-                    .child(back)
-                    .child(div().flex().gap(px(8.)).child(open).child(skip));
-                (projects.into_any_element(), footer)
+                    .on_click(cx.listener(|this, _, w, cx| this.leave_new_project(w, cx)));
+                let footer = footer.child(back);
+                match &self.new_project {
+                    Some(form) => (
+                        self.new_project_view(form, cx).into_any_element(),
+                        footer.child(self.new_project_button(form, cx)),
+                    ),
+                    None => (div().into_any_element(), footer),
+                }
             }
         };
 
@@ -148,7 +173,7 @@ impl Shell {
             .flex()
             .justify_center()
             .bg(rgb(0x19182c))
-            .child(theme.backdrop(&self.grain, None))
+            .child(THEME.backdrop(&self.grain, None))
             .child(
                 div()
                     .relative()
@@ -157,20 +182,65 @@ impl Shell {
                     .pr(margin)
                     .flex()
                     .items_center()
-                    .child(brand(step, artwork))
+                    .child(brand(step, ready == Some(true), artwork))
                     .child(card.child(body).child(footer)),
             )
     }
 }
 
-fn action(id: &'static str, label: &'static str) -> Stateful<Div> {
-    button(id, label)
-        .debug_selector(move || id.into())
-        .role(Role::Button)
-        .aria_label(label)
+fn open_button(cx: &mut Context<Shell>) -> ui::Button {
+    button("welcome-open", "Open folder…")
+        .acts_on(Fixed)
+        .on_click(cx.listener(|this, _, w, cx| this.choose_folder(w, cx)))
 }
 
-fn brand(step: Step, width: Pixels) -> Div {
+fn new_button(cx: &mut Context<Shell>) -> ui::Button {
+    button("welcome-new", "New project…")
+        .acts_on(Fixed)
+        .on_click(cx.listener(|this, _, w, cx| this.welcome_step(Step::New, w, cx)))
+}
+
+/// The two ways to begin, for someone whose computer has no project Globe knows.
+fn first_project(cx: &mut Context<Shell>) -> Div {
+    let way = |title, text, button: ui::Button| {
+        div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(6.))
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title),
+            )
+            .child(div().text_color(ui::MUTED).child(text))
+            .child(button.mt(px(6.)))
+    };
+    div()
+        .debug_selector(|| "first-project".into())
+        .flex_1()
+        .flex()
+        .flex_col()
+        .gap(px(26.))
+        .child(
+            div().text_color(ui::MUTED).child(
+                "A project is a folder with your files. Agents read and change what is in it.",
+            ),
+        )
+        .child(way(
+            "Starting from nothing?",
+            "Give your project a name, and Globe makes the folder.",
+            new_button(cx).main(),
+        ))
+        .child(way(
+            "Have files already?",
+            "Open the folder they are in, such as the one of your website.",
+            open_button(cx),
+        ))
+}
+
+fn brand(step: Step, ready: bool, width: Pixels) -> Div {
     let size = width * 0.63;
     let mark = div()
         .size(size)
@@ -204,7 +274,7 @@ fn brand(step: Step, width: Pixels) -> Div {
                 .size(size * 0.54)
                 .text_color(rgb(0xd1ffed)),
         );
-    let label = |text, number, active: bool| {
+    let label = |text, number: AnyElement, active: bool| {
         div()
             .flex()
             .items_center()
@@ -226,6 +296,11 @@ fn brand(step: Step, width: Pixels) -> Div {
             .child(text)
     };
     let accounts = step == Step::Accounts;
+    // A tick for a step that was only passed would be a lie.
+    let first = match ready && !accounts {
+        true => glyph::CHECK.draw(px(16.), ui::STRONG).into_any_element(),
+        false => "1".into_any_element(),
+    };
     div()
         .flex_1()
         .flex()
@@ -245,12 +320,8 @@ fn brand(step: Step, width: Pixels) -> Div {
                 .flex()
                 .items_center()
                 .gap(px(10.))
-                .child(label(
-                    "Accounts",
-                    if accounts { "1" } else { "✓" },
-                    accounts,
-                ))
+                .child(label("Accounts", first, accounts))
                 .child(div().w(px(24.)).h(px(1.)).bg(rgba(0xffffff59)))
-                .child(label("Projects", "2", !accounts)),
+                .child(label("Projects", "2".into_any_element(), !accounts)),
         )
 }

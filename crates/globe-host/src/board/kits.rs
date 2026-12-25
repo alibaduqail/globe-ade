@@ -61,6 +61,8 @@ pub(super) struct Kits {
     program: PathBuf,
     socket: String,
     folder: PathBuf,
+    /// The user's own settings of Claude Code.
+    own_settings: PathBuf,
     held: Mutex<Held>,
 }
 
@@ -70,6 +72,11 @@ impl Kits {
             program,
             socket,
             folder,
+            own_settings: std::env::var_os("CLAUDE_CONFIG_DIR")
+                .map(PathBuf::from)
+                .or_else(|| Some(std::env::home_dir()?.join(".claude")))
+                .unwrap_or_default()
+                .join("settings.json"),
             held: Mutex::default(),
         }
     }
@@ -152,6 +159,7 @@ impl Outfit for Kits {
             }),
             delegates: who == Who::Agent(Agent::Main),
             folder: self.folder.clone(),
+            own_settings: self.own_settings.clone(),
         };
         (kit, version)
     }

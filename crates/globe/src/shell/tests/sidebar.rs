@@ -2,10 +2,10 @@
 use super::{click, drag, finish_slide, setup};
 use crate::{
     chat::Chat,
-    history::{Listing, Record},
+    history::{Listing, Record, millis},
     shell::{Shell, thread_groups::DROP_HINT},
 };
-use globe_core::session::{Ask, Command, Event, Outcome};
+use globe_core::session::{Ask, BlockContent, Command, Event, Outcome};
 use gpui::{
     Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px, rgb, size,
 };
@@ -55,6 +55,8 @@ pub(in crate::shell) fn question() -> Event {
             tool: "Bash".into(),
             input: serde_json::json!({}),
             description: None,
+            grants: Vec::new(),
+            why: Default::default(),
         },
     }
 }
@@ -105,12 +107,14 @@ fn threads_that_need_the_user_come_first_and_a_seen_reply_goes_quiet(cx: &mut Te
     let [asks, works] = [3, 2].map(|i| chat(&shell, w, 0, i));
     assert!(w.debug_bounds("other-threads").is_none());
     feed(&asks, w, vec![prompt(), started(), question()]);
-    feed(&works, w, vec![prompt()]);
+    // What it holds goes out, so no unsent text is left in it.
+    let second = Event::Sent(Command::Prompt("second".into()));
+    feed(&works, w, vec![second]);
     let order = [
-        "draft-threads",
-        "thread-1",
         "waiting-threads",
         "thread-3",
+        "draft-threads",
+        "thread-1",
         "running-threads",
         "thread-2",
     ];
@@ -129,7 +133,8 @@ fn threads_that_need_the_user_come_first_and_a_seen_reply_goes_quiet(cx: &mut Te
     assert!(w.debug_bounds("thread-1").is_some());
     assert!(w.debug_bounds("thread-status-1").is_none());
     // A reply that ends on screen was seen.
-    feed(&works, w, vec![prompt(), finished()]);
+    feed(&works, w, vec![prompt()]);
+    feed(&works, w, vec![finished()]);
     assert!(!works.read_with(w, |chat, _| chat.summary().unread));
 }
 
@@ -172,15 +177,51 @@ fn the_switcher_keeps_recent_spaces_and_swipes_between_them(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn a_swipe_over_a_table_scrolls_it_and_stays_in_the_space(cx: &mut TestAppContext) {
+    let (shell, w) = setup(cx);
+    let _dir = add_spaces(&shell, w, &["a", "b"]);
+    w.update(|_, cx| cx.set_reduce_motion(true));
+    let reader = chat(&shell, w, 0, 0);
+    let cells = "| a_long_heading_of_a_column ".repeat(12);
+    let table = format!("{cells}|\n{}|\n{cells}|", "|---".repeat(12));
+    let block = serde_json::from_value(1.into()).unwrap();
+    let content = BlockContent::Text(table);
+    let aborted = false;
+    let reply = Event::BlockCompleted {
+        block,
+        content,
+        aborted,
+    };
+    feed(&reader, w, vec![prompt(), reply, finished()]);
+    let active = |w: &VisualTestContext| shell.read_with(w, |s, _| s.active);
+    let swipe = |position, w: &mut VisualTestContext| {
+        let delta = super::touchpad(w, -100., 0.);
+        w.simulate_event(gpui::ScrollEvent {
+            position,
+            delta,
+            touch_phase: gpui::TouchPhase::Started,
+            ..Default::default()
+        });
+        w.run_until_parked();
+        active(w)
+    };
+    let row = w.debug_bounds("live-answer").unwrap();
+    assert_eq!(swipe(row.center(), w), 0);
+    // Below it, a swipe is one between spaces.
+    let below = point(row.center().x, row.bottom() + px(40.));
+    assert_eq!(swipe(below, w), 1);
+}
+
+#[gpui::test]
 fn a_space_that_was_never_opened_ranks_by_its_newest_thread(cx: &mut TestAppContext) {
     let (shell, w) = setup(cx);
     let _dir = add_spaces(&shell, w, &["a", "b"]);
-    let saved = SystemTime::now() + Duration::from_secs(3600);
+    let used = millis(SystemTime::now() + Duration::from_secs(3600));
     w.update(|window, cx| {
         shell.update(cx, |s, cx| {
             let mut record = Record::new(s.spaces[1].project.root.clone());
             record.title = "Saved".into();
-            record.saved = Some(saved);
+            record.updated_ms = used;
             let listing = Listing {
                 records: vec![record],
                 ..Default::default()

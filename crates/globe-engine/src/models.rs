@@ -1,7 +1,7 @@
 //! The models each provider offers. The provider's own CLI is the only source, so nothing here
 //! lists a model by name.
 use crate::accounts::{self, Provider};
-use globe_core::{claude, process::stop_group, runtime::CLAUDE_EFFORTS};
+use globe_core::{claude, login_shell, process::stop_group, runtime::CLAUDE_EFFORTS};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -63,8 +63,8 @@ pub struct Entry {
     pub older: bool,
 }
 
-const NOT_INSTALLED: &str = "Not installed. Open Settings → AI subscriptions.";
-const NOT_LOADED: &str = "Couldn’t load models. You can still enter a model ID.";
+const NOT_INSTALLED: &str = "Not installed. Open Settings → Accounts.";
+const NOT_LOADED: &str = "Couldn’t load models. Type an ID above.";
 
 /// A name for `&'static str` that keeps serde from borrowing it from the input.
 type Reason = &'static str;
@@ -273,19 +273,7 @@ pub fn load(provider: Provider, known: Vec<Entry>, publish: &Lists) -> Result<()
     match provider {
         Provider::Claude => ask(
             provider,
-            // Keep the user's hooks and plugins out while listing models.
-            &[
-                "--print",
-                "--setting-sources",
-                "",
-                "--strict-mcp-config",
-                "--no-session-persistence",
-                "--input-format",
-                "stream-json",
-                "--output-format",
-                "stream-json",
-                "--verbose",
-            ],
+            &[&claude::ARGS[..], &["--no-session-persistence"]].concat(),
             publish,
             move |stdin, stdout, publish| survey(stdin, stdout, &known, publish),
         ),
@@ -308,6 +296,7 @@ fn ask(
     publish: &Lists,
     talk: impl FnOnce(ChildStdin, BufReader<ChildStdout>, &dyn Fn(Vec<Group>)) + Send + 'static,
 ) -> Result<(), &'static str> {
+    login_shell::wait();
     let program = provider.program().ok_or(NOT_INSTALLED)?;
     let failed = NOT_LOADED;
     let mut child = accounts::command(program)

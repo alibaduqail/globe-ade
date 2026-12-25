@@ -1,13 +1,12 @@
 //! The CLIs Globe drives, and how to start one outside a project. Signing in is
 //! the window's job.
 
+use globe_core::login_shell;
 use serde::{Deserialize, Serialize};
 use std::{
     path::PathBuf,
     process::{Command, Stdio},
 };
-
-const CHILD_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Provider {
@@ -32,18 +31,14 @@ impl Provider {
         }
     }
 
-    /// The CLI in a trusted install location.
+    /// The CLI that the user's own terminal finds, or one in a usual install
+    /// folder. A project can't supply it.
     pub fn program(self) -> Option<PathBuf> {
         let name = match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
         };
-        ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
-            .into_iter()
-            .map(PathBuf::from)
-            .chain(dirs::home_dir().map(|home| home.join(".local/bin")))
-            .map(|folder| folder.join(name))
-            .find(|path| path.is_absolute() && path.is_file())
+        login_shell::find(name)
     }
 }
 
@@ -53,7 +48,7 @@ pub fn command(program: PathBuf) -> Command {
     command
         .current_dir("/")
         .env("PWD", "/")
-        .env("PATH", CHILD_PATH)
+        .env("PATH", login_shell::agent_path())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

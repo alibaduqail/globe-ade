@@ -5,7 +5,7 @@ use super::{
     channel::{Channel, Go},
 };
 use crate::{
-    shell::{Shell, Space, Swipe, shared},
+    shell::{Shell, Swipe, shared},
     spaces::Project,
 };
 use globe_engine::board::Told;
@@ -17,13 +17,6 @@ pub(in crate::shell) enum Spot {
     /// What waits for the user, in every space.
     Needs,
     At(Place),
-}
-
-impl Space {
-    /// How many things in this space wait for the user.
-    pub(in crate::shell) fn needs(&self, cx: &App) -> usize {
-        self.glance.needs + self.waiting(cx).count()
-    }
 }
 
 impl Shell {
@@ -111,7 +104,7 @@ impl Shell {
         let board = space.board.clone();
         let channel = cx.new(|cx| Channel::new(board, place, window, cx));
         cx.subscribe_in(&channel, window, |shell, _, go: &Go, window, cx| {
-            shell.go(go, window, cx);
+            shell.follow(go, window, cx);
         })
         .detach();
         self.spaces[index].places.insert(place, channel.clone());
@@ -197,7 +190,7 @@ impl Shell {
         }
     }
 
-    fn go(&mut self, go: &Go, window: &mut Window, cx: &mut Context<Self>) {
+    fn follow(&mut self, go: &Go, window: &mut Window, cx: &mut Context<Self>) {
         let side = self.talk.is_none();
         match go {
             Go::Back if side => self.show_side(Some(Side::Tasks), window, cx),

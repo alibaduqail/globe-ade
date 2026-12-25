@@ -11,6 +11,7 @@ use crate::{
 };
 use async_channel::{Receiver, Sender};
 use globe_core::{
+    login_shell,
     runtime::Permissions,
     session::{Ask, Question, RequestId, TurnState},
 };
@@ -104,7 +105,7 @@ struct Outcome {
 }
 
 /// The first result of every change since the engine started, and of every
-/// prompt on record.
+/// prompt on record, sent or still waiting.
 // ponytail: one small entry for each change of a run. Cap it if a run sees millions.
 #[derive(Default)]
 pub(super) struct Outcomes(HashMap<String, Outcome>);
@@ -122,10 +123,10 @@ impl Outcomes {
                 waiting: Vec::new(),
             });
         }
-        // Still there, so asking again must not queue it twice.
-        for (id, asked) in record.queued.iter().filter_map(|next| next.id.as_ref()) {
-            self.0.entry(id.clone()).or_insert_with(|| Outcome {
-                verdict: Some(verdict(&record.id, Ok(*asked))),
+        for (id, _) in record.queue.prompts() {
+            let Some(id) = id else { continue };
+            self.0.entry(id.into()).or_insert_with(|| Outcome {
+                verdict: Some(Ok(Accepted::Queued)),
                 waiting: Vec::new(),
             });
         }
@@ -273,7 +274,7 @@ impl Engine {
             let handle = self.handle(slot);
             let sent = handle.client(|inner, catalog| {
                 let id = Some((change.to_owned(), Delivered::Thread));
-                inner.thread.submit_as(catalog, text, id)
+                inner.thread.submit_as(catalog, text.into(), id)
             });
             self.tell_desk(Feed::Created(handle));
             sent.err().map(|refusal| Err(refusal.into()))
@@ -286,7 +287,7 @@ impl Engine {
         if lock(&self.0.program).is_some() {
             return true;
         }
-        provider.program().is_some()
+        provider.program().is_some() || login_shell::asking()
     }
 
     /// Runs a change on a thread that is here.
@@ -387,12 +388,16 @@ fn prompt(
     if *seen != shown {
         return Err(Rejection::SettingsChanged);
     }
+    // Once a thread has started, only the person at the computer changes what its
+    // agent may do. A client's prompt goes under the mode the thread shows.
+    if !thread.record().unsent() && settings.permissions != shown.permissions {
+        return Err(Rejection::SettingsChanged);
+    }
     if !thread.can_launch(settings.model.provider) {
         return Err(Rejection::ProviderMissing);
     }
     if settings.permissions != shown.permissions {
-        // Fixed by the first prompt.
-        let set = thread.set_permissions(settings.permissions);
+        let set = thread.set_first_permissions(settings.permissions);
         set.map_err(|_| Rejection::SettingsChanged)?;
     }
     if settings.model != shown.model {
@@ -404,7 +409,11 @@ fn prompt(
             None => thread.clear_effort(),
         }
     }
-    thread.submit_as(catalog, text, Some((change.into(), Delivered::Prompt)))?;
+    thread.submit_as(
+        catalog,
+        text.into(),
+        Some((change.into(), Delivered::Prompt)),
+    )?;
     if queued {
         return Ok(Some(Accepted::Queued));
     }

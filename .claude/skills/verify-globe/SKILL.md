@@ -1,11 +1,11 @@
 ---
 name: verify-globe
-description: Drive the globe desktop app (a native macOS GPUI app) to prove a change works. Use after changing anything a user can see or do in the app, before saying the work is done.
+description: Drive the globe desktop app (a native GPUI app for macOS and Linux) to prove a change works. Use after changing anything a user can see or do in the app, before saying the work is done.
 ---
 
 # Verify globe
 
-globe is a native macOS app drawn with GPUI. It has no browser, no dev server and no debug port. There are three ways to drive it. Use the first and one of the others for anything visible.
+globe is a native app for macOS and Linux, drawn with GPUI. It has no browser, no dev server and no debug port. There are three ways to drive it. Use the first and one of the others for anything visible. The first works on both systems, and the scripts of the others only on macOS. A fourth way opens it for the owner.
 
 ## Launch
 
@@ -60,7 +60,7 @@ This builds the app, starts it, saves a picture of its window and quits the copy
 - The window shows on the owner's screen for about two seconds. Keep launches few.
 - There is no way yet to click or type in the real window from a script. Prove interaction with a headless test and appearance with a screenshot. Say so in your report when a claim rests on only one of the two.
 
-### 3. Open it for the owner
+### 4. Open it for the owner
 
 ```sh
 scripts/open.sh

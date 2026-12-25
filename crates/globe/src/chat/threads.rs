@@ -1,7 +1,7 @@
 //! The button that opens the space's threads beside the chat. The shell owns
 //! that panel.
-use super::{Chat, view::button};
-use crate::press::{Fixed, Press};
+use super::Chat;
+use crate::{press::Fixed, ui::button};
 use gpui::{prelude::*, *};
 
 /// Whether the panel is open in the active space. Without a message board
@@ -23,10 +23,8 @@ impl Chat {
     pub(super) fn threads_button(cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let open = cx.try_global::<ThreadsPanel>()?.0;
         let button = button("threads", "Threads")
-            .role(Role::Button)
-            .aria_label("Threads")
-            .aria_expanded(open)
-            .when(open, |button| button.bg(rgba(0xffffff26)))
+            .small()
+            .selected(open)
             .acts_on(Fixed)
             .on_click(cx.listener(|_, _, _, cx| cx.emit(ToggleThreads)));
         Some(button)

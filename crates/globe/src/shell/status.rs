@@ -1,31 +1,192 @@
 //! The marks that say what a thread or a space is doing.
-use super::{Shell, Space};
+use super::{NextWaiting, Shell, Space, shortcuts};
 use crate::{
-    chat::{State, Summary, color},
+    chat::{Chat, State, Summary, color},
     motion::reduce_motion,
+    press::Fixed,
+    ui::{self, button},
 };
 use gpui::{prelude::*, *};
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 /// The first one wins when a space has several.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Mark {
     Waiting,
-    Running,
     Failed,
+    CutOff,
     Done,
+    Running,
     Stopped,
     Draft,
 }
 
+/// How many threads of a space show each mark.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Tally([usize; Mark::ALL.len()]);
+
+impl Tally {
+    /// The most urgent mark, and how many threads need the user.
+    pub fn first(&self) -> Option<Mark> {
+        Mark::ALL
+            .into_iter()
+            .find(|&mark| self.0[mark as usize] > 0)
+    }
+
+    pub fn waiting(&self) -> usize {
+        self.0[Mark::Waiting as usize]
+    }
+
+    /// Every mark in words, such as "2 need you, 1 running".
+    pub fn words(&self) -> String {
+        let counted = Mark::ALL.into_iter().filter_map(|mark| {
+            let count = self.0[mark as usize];
+            let word = match mark {
+                Mark::Waiting => return (count > 0).then(|| need_you(count)),
+                Mark::Failed => "failed",
+                Mark::CutOff => "cut off",
+                Mark::Done => "finished",
+                Mark::Running => "running",
+                Mark::Stopped => "stopped",
+                Mark::Draft => "with unsent text",
+            };
+            (count > 0).then(|| format!("{count} {word}"))
+        });
+        counted.collect::<Vec<_>>().join(", ")
+    }
+
+    /// The first mark, or the number of threads that need the user when it is
+    /// more than one.
+    pub fn badge(&self, cx: &App) -> Option<Div> {
+        let mark = self.first()?;
+        let badge = div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .h(px(15.))
+            .min_w(px(15.))
+            .rounded_full();
+        let count = self.waiting();
+        Some(match count {
+            0 | 1 => badge
+                .bg(rgb(0x272032))
+                .child(mark.icon(px(if count == 1 { 13. } else { 11. }), cx)),
+            _ => badge
+                .debug_selector(|| "needs-you-count".into())
+                .px(px(3.))
+                .bg(rgb(color(State::Waiting)))
+                .text_color(ui::ON_ACCENT)
+                .text_size(px(10.))
+                .line_height(px(15.))
+                .font_weight(FontWeight::BOLD)
+                .child(count.to_string()),
+        })
+    }
+}
+
+fn need_you(count: usize) -> String {
+    match count {
+        1 => "1 needs you".into(),
+        _ => format!("{count} need you"),
+    }
+}
+
+/// How long ago something was, in one unit. An hour is the finest, because the
+/// sidebar doesn't draw again just for this.
+fn age(then_ms: u64, now_ms: u64) -> Option<String> {
+    if then_ms == 0 {
+        return None;
+    }
+    let hours = now_ms.saturating_sub(then_ms) / (60 * 60 * 1000);
+    let days = hours / 24;
+    let (count, unit) = match (hours, days) {
+        (0, _) => return Some("In the last hour".into()),
+        (_, 0) => (hours, "hour"),
+        (_, 1..7) => (days, "day"),
+        (_, 7..60) => (days / 7, "week"),
+        (_, 60..365) => (days / 30, "month"),
+        _ => (days / 365, "year"),
+    };
+    let s = if count == 1 { "" } else { "s" };
+    Some(format!("{count} {unit}{s} ago"))
+}
+
+/// What tells a thread apart from others with the same title, by its index.
+pub(super) type Twins = HashMap<usize, String>;
+
+/// The second line of a thread: what it is about now, or else when it was last
+/// used and its branch. A branch that Globe named repeats the title, so only
+/// the tooltip has it.
+pub(super) fn line(chat: &Summary, twin: Option<&String>, now_ms: u64) -> String {
+    let mut parts: Vec<String> = twin.cloned().into_iter().collect();
+    if let Some(note) = &chat.note {
+        // It is no sentence beside its neighbours, which have no full stop.
+        parts.push(note.trim_end_matches('.').to_owned());
+        return parts.join(" · ");
+    }
+    if chat.drafted {
+        parts.push("Not sent yet".into());
+    }
+    if chat.unsent {
+        parts.push("Unsent text".into());
+    }
+    if chat.queued > 0 {
+        parts.push(format!("{} queued", chat.queued));
+    }
+    if !(chat.unsent || chat.queued > 0) {
+        parts.extend(age(chat.used_ms, now_ms));
+        let branch = chat.branch.as_deref();
+        parts.extend(branch.filter(|b| !b.starts_with("globe/")).map(Into::into));
+    }
+    if parts.is_empty() {
+        parts.push("Nothing sent yet".into());
+    }
+    parts.join(" · ")
+}
+
+/// One word for a thread, the same one that a space and the command bar use.
+pub(super) fn state(chat: &Summary) -> &'static str {
+    match Mark::of(chat) {
+        Some(Mark::Draft) if chat.unsent => "Unsent text",
+        Some(mark) => mark.label(),
+        None => chat.state.label(),
+    }
+}
+
+/// Everything about a thread that its row has no room for.
+pub(super) fn tip(chat: &Summary, now_ms: u64, cx: &App) -> String {
+    let mut lines = vec![chat.title.to_string()];
+    lines.extend(chat.note.as_ref().map(ToString::to_string));
+    let state = [Some(state(chat).to_owned()), age(chat.used_ms, now_ms)];
+    lines.push(state.into_iter().flatten().collect::<Vec<_>>().join(" · "));
+    lines.push(crate::models::name(&chat.model, cx));
+    lines.extend(chat.branch.as_ref().map(ToString::to_string));
+    lines.join("\n")
+}
+
 impl Mark {
+    const ALL: [Self; 7] = [
+        Self::Waiting,
+        Self::Failed,
+        Self::CutOff,
+        Self::Done,
+        Self::Running,
+        Self::Stopped,
+        Self::Draft,
+    ];
+
     /// A thread whose last reply the user has seen has nothing to report.
     pub fn of(chat: &Summary) -> Option<Self> {
         Some(match chat.state {
             State::Waiting => Self::Waiting,
-            State::Preparing(_) | State::Running | State::Stopping => Self::Running,
+            State::Preparing(_) | State::Running | State::Stopping | State::Background => {
+                Self::Running
+            }
             State::Error | State::Failed => Self::Failed,
+            State::CutOff => Self::CutOff,
             State::Done if chat.unread => Self::Done,
+            State::Done if chat.unsent => Self::Draft,
             State::Done => return None,
             State::Stopped => Self::Stopped,
             State::Draft => Self::Draft,
@@ -38,6 +199,7 @@ impl Mark {
             Self::Waiting => "Needs you",
             Self::Running => "Running",
             Self::Failed => "Failed",
+            Self::CutOff => "Cut off",
             Self::Done => "Finished",
             Self::Stopped => "Stopped",
             Self::Draft => "Draft",
@@ -54,7 +216,7 @@ impl Mark {
                 include_bytes!("../../../../assets/status/running.svg"),
                 color(State::Running),
             ),
-            Self::Failed => (
+            Self::Failed | Self::CutOff => (
                 include_bytes!("../../../../assets/status/failed.svg"),
                 color(State::Failed),
             ),
@@ -90,25 +252,100 @@ impl Mark {
 impl Shell {
     /// What a list of spaces shows for one of them. The thread list already
     /// marks the finished threads of the space on screen.
-    pub(super) fn space_mark(&self, index: usize, cx: &App) -> Option<Mark> {
-        let mark = self.spaces[index].mark(cx);
-        mark.filter(|&mark| index != self.active || mark < Mark::Done)
+    pub(super) fn space_tally(&self, index: usize, cx: &App) -> Tally {
+        let mut tally = self.spaces[index].tally(cx);
+        if index == self.active {
+            tally.0[Mark::Done as usize] = 0;
+        }
+        tally
+    }
+
+    /// How many threads and posts need the user, in every space.
+    pub(super) fn needing(&self, cx: &App) -> usize {
+        self.spaces.iter().map(|space| space.needs(cx)).sum()
+    }
+
+    /// With the sidebar hidden, this is all that shows a thread waits.
+    pub(super) fn needing_button(&self, cx: &mut Context<Self>) -> Option<ui::Button> {
+        let count = Some(self.needing(cx)).filter(|&count| count > 0)?;
+        let words = need_you(count);
+        let keys = shortcuts::label(&NextWaiting, cx);
+        Some(
+            button("needs-you", words.clone())
+                .name(format!("{words}, open the next one"))
+                .tip(format!("Next thread that needs you  {keys}"))
+                .small()
+                .child(Mark::Waiting.icon(px(13.), cx))
+                .child(div().ml(px(5.)).child(words))
+                .acts_on(Fixed)
+                .on_click(cx.listener(|this, _, w, cx| this.next_waiting(w, cx))),
+        )
     }
 }
 
 impl Space {
-    /// The most urgent thing going on in the space, if anything is.
-    pub(super) fn mark(&self, cx: &App) -> Option<Mark> {
-        if self.glance.needs > 0 {
-            return Some(Mark::Waiting);
+    /// How many things in this space wait for the user, also on its board.
+    pub(super) fn needs(&self, cx: &App) -> usize {
+        let waits = |chat: &&Entity<Chat>| chat.read(cx).with_summary(|c| c.needs_attention);
+        self.glance.needs + self.threads.iter().filter(waits).count()
+    }
+
+    /// What is going on in the space, and what ended that nobody has seen.
+    pub(super) fn tally(&self, cx: &App) -> Tally {
+        let mut tally = Tally::default();
+        tally.0[Mark::Waiting as usize] = self.glance.needs;
+        for thread in &self.threads {
+            let mark = thread.read(cx).with_summary(|chat| {
+                let shown = !chat.archived && (chat.at_work || chat.unread);
+                shown.then(|| Mark::of(&chat)).flatten()
+            });
+            if let Some(mark) = mark {
+                tally.0[mark as usize] += 1;
+            }
         }
-        let mark = |chat: Summary| {
-            let shown = !chat.archived && (chat.busy || chat.unread);
-            shown.then(|| Mark::of(&chat)).flatten()
-        };
-        self.threads
-            .iter()
-            .filter_map(|thread| thread.read(cx).with_summary(mark))
-            .min()
+        tally
+    }
+
+    /// Threads with the same title go by their model, and by their branch where
+    /// that is the same too. Only the end of a branch that Globe named differs.
+    pub(super) fn twins(&self, cx: &App) -> Twins {
+        let mut titles = HashMap::<String, Vec<usize>>::new();
+        for (i, thread) in self.threads.iter().enumerate() {
+            let title = thread
+                .read(cx)
+                .with_summary(|chat| (!chat.vacant).then(|| chat.title.to_string()));
+            titles.entry(title.unwrap_or_default()).or_default().push(i);
+        }
+        titles.remove("");
+        let mut twins = Twins::new();
+        for alike in titles.into_values().filter(|alike| alike.len() > 1) {
+            let summaries: Vec<_> = alike
+                .iter()
+                .map(|&i| self.threads[i].read(cx).summary())
+                .collect();
+            let models: Vec<_> = summaries
+                .iter()
+                .map(|c| crate::models::name(&c.model, cx))
+                .collect();
+            for (at, chat) in summaries.iter().enumerate() {
+                let same = models.iter().filter(|model| **model == models[at]).count();
+                let branch = chat.branch.as_deref().filter(|_| same > 1);
+                let mut words = vec![];
+                if same < models.len() {
+                    words.push(models[at].clone());
+                }
+                words.extend(branch.map(|branch| match branch.strip_prefix("globe/") {
+                    Some(ours) => format!("#{}", ours.rsplit('-').next().unwrap_or(ours)),
+                    None => branch.to_owned(),
+                }));
+                if !words.is_empty() {
+                    twins.insert(alike[at], words.join(" · "));
+                }
+            }
+        }
+        twins
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -3,15 +3,16 @@
 use super::{
     Board, Need, Place,
     channel::{options, relist},
-    post::{self, MUTED},
+    post,
     rows::{Answer, says},
     talk::Spot,
 };
 use crate::{
-    chat::{Chat, State},
+    chat::Chat,
     live::chunks::Body,
-    press::{Press, Serial},
+    press::Serial,
     shell::{Shell, pane::Pane},
+    ui::{self, button},
     work::{self, Part},
 };
 use globe_core::readable::visible;
@@ -65,8 +66,8 @@ impl Shell {
                     Item::Question(board.clone(), seq, answer)
                 }
             }));
-            let threads = space.waiting(cx);
-            items.extend(threads.map(|chat| Item::Thread(chat.clone())));
+            let threads = space.waiting(cx).into_iter();
+            items.extend(threads.map(|i| Item::Thread(space.threads[i].clone())));
             if items.len() == head {
                 items.pop();
             }
@@ -85,10 +86,10 @@ impl Shell {
         relist(&page.list, &page.items, &items);
         page.items = items;
         let bar = div()
-            .h(px(53.))
+            .h(ui::HEADER)
             .flex_shrink_0()
             .border_b_1()
-            .border_color(rgba(0xffffff13))
+            .border_color(ui::BORDER)
             .px(px(18.))
             .flex()
             .items_center()
@@ -123,7 +124,7 @@ impl Shell {
                             div()
                                 .text_size(px(14.))
                                 .line_height(px(21.))
-                                .text_color(rgb(0xc9c6d3))
+                                .text_color(ui::TEXT)
                                 .child(
                                     "Questions, mentions and chats that wait for a permission \
                                      show up here, from every space.",
@@ -201,12 +202,13 @@ impl Shell {
                             .child(
                                 div()
                                     .text_size(px(12.))
-                                    .text_color(rgb(MUTED))
+                                    .text_color(ui::MUTED)
                                     .child("This chat waits for your answer"),
                             ),
                     )
                     .child(
-                        post::small("need-thread", "Open chat")
+                        button("need-thread", "Open chat")
+                            .small()
                             .acts_on(chat.entity_id())
                             .on_click(cx.listener(|this, chat, w, cx| {
                                 this.open_waiting(*chat, w, cx);
@@ -254,7 +256,7 @@ impl Shell {
         let bytes: usize = (0..start).map(|i| body.bytes(i)).sum();
         let short = lines <= LINES && bytes <= LINES * 60;
         let words = words.when(answer.is_none(), |words| {
-            words.max_h(px(21. * LINES as f32))
+            words.max_h(ui::pt(21. * LINES as f32))
         });
         let cut = start < body.len() || answer.is_none() && !short;
         let open = match (place, cut) {
@@ -262,12 +264,10 @@ impl Shell {
             (Place::Main, _) => "Open in #main-chat",
             (Place::Task(_), _) => "Open its thread",
         };
-        let open = post::small("need-open", open)
-            .debug_selector(move || format!("need-open-{seq}"))
-            .h(px(28.))
+        let open = button(SharedString::from(format!("need-open-{seq}")), open)
             // Not one of the answers beside it.
-            .bg(transparent_black())
-            .text_color(rgb(MUTED))
+            .quiet()
+            .text_color(ui::MUTED)
             .when(answer.is_none(), |s| s.ml(px(-10.)))
             .acts_on((id, Serial(seq as usize)))
             .on_click(
@@ -279,7 +279,7 @@ impl Shell {
                 }),
             );
         let buttons = match answer {
-            Some(answer) => options(board, seq, &choices, answer, cx),
+            Some(answer) => options(board, seq, &choices, answer),
             None => div().flex().pt(px(3.)),
         };
         let content = div()
@@ -292,7 +292,7 @@ impl Shell {
             .min_w_0()
             .truncate()
             .text_size(px(12.))
-            .text_color(rgb(MUTED))
+            .text_color(ui::MUTED)
             .child(name);
         line.debug_selector(move || format!("need-{seq}"))
             .child(post::signed(
@@ -315,15 +315,5 @@ impl Shell {
             self.turn_talk(i, Spot::Needs, window, cx);
             self.select_thread(chat, window, cx);
         }
-    }
-}
-
-impl crate::shell::Space {
-    /// The chats that can't go on without the user.
-    pub(super) fn waiting(&self, cx: &App) -> impl Iterator<Item = &Entity<Chat>> {
-        self.threads.iter().filter(|thread| {
-            let chat = thread.read(cx);
-            chat.with_summary(|chat| chat.state == State::Waiting && !chat.archived)
-        })
     }
 }

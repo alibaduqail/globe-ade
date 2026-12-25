@@ -1,6 +1,14 @@
 pub(crate) mod chunks;
+mod colours;
 mod drift;
+mod find;
+mod globe;
+mod links;
+mod output;
+mod paging;
 mod reveal;
+mod shown;
+mod steps;
 
 use crate::{
     accounts::Provider,
@@ -10,22 +18,35 @@ use crate::{
     logo,
     models::Catalog,
     motion::reduce_motion,
-    press::{Fixed, Press, Serial},
-    readable::Piece,
+    pictures,
+    press::Fixed,
+    readable::{Found, Piece, found_ground, marked, with_words},
+    text_size,
+    ui::{self, button},
     work::{self, Part},
 };
 use chunks::{Body, Rows};
+pub(crate) use colours::{Coloured, install as colour_code};
 use drift::{Drift, Drifting, Frame, OVERSCAN, Page};
+use find::Find;
+pub(crate) use find::Look;
 use globe_core::{
-    readable::{blocks, summary, visible},
+    readable::{Block, Work, blocks, exchange, summary, visible},
     session::{
-        BlockId, BlockState, Item, ItemContent, Outcome, Session, Status, ToolInput, TurnState,
+        BlockId, BlockState, Item, ItemContent, Picture, Session, Status, ToolCall, ToolCallId,
+        ToolInput, TurnState,
     },
 };
 use gpui::{prelude::*, *};
 use gpui_base::TextSelection;
-use gpui_component::text::{TextView, TextViewState};
+use gpui_component::text::{RangeHighlight, TextView, TextViewState, TextViewStyle};
+pub(crate) use links::OpenFile;
+use links::{Asked, Target};
+use output::printed;
+use paging::Jump;
+pub(crate) use paging::Way;
 use reveal::{Next, ROOM, Reveal, Words};
+use shown::{Shown, Side};
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
@@ -33,11 +54,12 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
+use steps::{Steps, is_step, speaks};
 
-/// The widest column of text.
-const COLUMN: f32 = 740.;
+/// The widest column of text, at the usual text size.
+pub(crate) const COLUMN: f32 = 740.;
 /// The least room beside the text. The map takes it up on the right.
 const GUTTER: f32 = 54.;
 /// The part of the gutter that reacts to the mouse.
@@ -45,6 +67,8 @@ const MAP_WIDTH: f32 = 42.;
 
 pub(crate) struct Live {
     list: ListState,
+    /// The text size that the rows were laid out for.
+    scale: f32,
     drift: Rc<RefCell<Drift>>,
     /// While the map is dragged, how far below the top of the viewport it was grabbed.
     scrub: Option<f32>,
@@ -52,6 +76,15 @@ pub(crate) struct Live {
     sections: Vec<Section>,
     /// Where the agent works, to name the files of its calls from.
     folders: Vec<PathBuf>,
+    /// The thread's folder. Paths in a reply are in it, or they lead nowhere.
+    folder: Arc<Path>,
+    pictures: PathBuf,
+    /// Where the mouse button went down, in the conversation.
+    pressed: Option<Point<Pixels>>,
+    /// The address of a link that waits for a second look.
+    asked: Option<Asked>,
+    /// The calls that wait for the user to allow them.
+    asking: Vec<ToolCallId>,
     finished_turns: usize,
     finished_sections: usize,
     /// The text of the last row, when the last frame showed one.
@@ -59,10 +92,24 @@ pub(crate) struct Live {
     reveal: Reveal,
     /// Where this frame draws the row that waits for the reply.
     room: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Why the reply waits, beside the globe.
+    retry: Option<SharedString>,
+    /// The turn that the agent works on, and when it began if this chat saw that.
+    working: Option<(usize, Option<Instant>)>,
+    /// Where this frame draws tables, which scroll sideways themselves.
+    tables: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     /// Where this frame draws the words that move.
     words: Words,
+    /// When the small globe started to turn. It moves in the frames that the
+    /// large one asks for, and asks for none.
+    born: Instant,
     /// Wakes the view for the next frame of a slow motion.
     timer: Option<Task<()>>,
+    /// Where the next frame goes.
+    jump: Option<Jump>,
+    /// The last key went down a page, maybe to the end.
+    paged: bool,
+    find: Option<Find>,
 }
 
 /// What a chat shows, for [`Live::sync`].
@@ -73,6 +120,8 @@ pub(crate) struct Update<'a> {
     pub next: Option<&'a Source>,
     /// Where the agent works.
     pub folder: &'a Path,
+    /// Where the pictures of the prompts are, if they were saved.
+    pub pictures: Option<PathBuf>,
     /// When the oldest news came, or `None` if all of it is from before the chat was shown.
     pub arrived: Option<Instant>,
 }
@@ -92,10 +141,14 @@ impl Selection {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Key {
+    /// What the prompt shows, above its words.
+    Pictures(usize),
     Prompt(usize),
     Author(usize),
+    /// The steps from this one on, up to the next text.
+    Steps(BlockId),
     Item(BlockId),
     Notice(usize),
     /// The room for the globe while the agent works.
@@ -106,18 +159,85 @@ struct Section {
     key: Key,
     start: usize,
     body: Body,
+    pictures: Vec<Picture>,
     details: Option<Details>,
+    steps: Option<Steps>,
+    /// Its rows are left out, because the steps it belongs to are closed.
+    folded: bool,
+    /// It is under the line of several steps.
+    nested: bool,
     author: Option<Source>,
     /// Who will write the reply, until the agent says who does.
     next: Option<Source>,
+    version: Option<Version>,
+}
+
+/// What of an item its section shows, apart from text that streams into it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Version {
+    state: BlockState,
     // Completing the block and receiving its tool result are separate events.
-    version: Option<(BlockState, bool)>,
+    finished: bool,
+    refused: bool,
+    /// The call has a result, and what it started still runs.
+    background: bool,
+    /// It waits for the user to allow it.
+    asking: bool,
+    /// How much a subagent has said and done.
+    work: usize,
+}
+
+impl Version {
+    const STREAMING: Self = Self {
+        state: BlockState::Streaming,
+        finished: false,
+        refused: false,
+        background: false,
+        asking: false,
+        work: 0,
+    };
+
+    fn of(item: &Item, session: &Session) -> Self {
+        fn steps(work: &[Arc<Item>], session: &Session) -> usize {
+            let step = |item: &Arc<Item>| match &item.content {
+                // One that waits counts for less than one that goes on.
+                ItemContent::ToolCall(call) => {
+                    let asks = session.asking().any(|asking| *asking == call.call);
+                    2 - usize::from(asks)
+                        + usize::from(call.result.is_some())
+                        + steps(&call.work, session)
+                }
+                _ => 1,
+            };
+            work.iter().map(step).sum()
+        }
+        let call = match &item.content {
+            ItemContent::ToolCall(call) => Some(call),
+            _ => None,
+        };
+        Self {
+            state: item.state,
+            finished: call.is_some_and(|call| call.result.is_some()),
+            refused: call.is_some_and(ToolCall::refused),
+            background: call.is_some_and(|call| {
+                let tasks = session.background().iter();
+                tasks
+                    .filter_map(|task| task.call.as_ref())
+                    .any(|c| *c == call.call)
+            }),
+            asking: call.is_some_and(|call| session.asking().any(|asking| *asking == call.call)),
+            work: call.map_or(0, |call| steps(&call.work, session)),
+        }
+    }
 }
 
 struct Details {
     title: SharedString,
     /// What a tool call did, for the closed row.
     summary: SharedString,
+    /// Nothing for thinking.
+    work: Option<Work>,
+    files: Vec<String>,
     /// The rows of a complete tool input. Thinking, and input that is still
     /// arriving, are in the section's body.
     input: Vec<Piece>,
@@ -126,8 +246,18 @@ struct Details {
     unopened: Option<Arc<Item>>,
     output: Option<Body>,
     finished: bool,
+    background: bool,
+    /// It waits for the user to allow it.
+    asking: bool,
+    /// The agent has moved on, also when the step never finished.
+    over: bool,
     error: bool,
+    /// It never ran.
+    refused: bool,
+    /// The user is why.
     declined: bool,
+    /// It was a question, and the user chose an answer.
+    answered: bool,
 }
 
 impl Section {
@@ -136,7 +266,11 @@ impl Section {
             key,
             start: 0,
             body: Body::default(),
+            pictures: Vec::new(),
             details: None,
+            steps: None,
+            folded: false,
+            nested: false,
             author: None,
             next: None,
             version: None,
@@ -144,13 +278,19 @@ impl Section {
     }
 
     fn len(&self) -> usize {
+        if self.folded {
+            return 0;
+        }
+        if let Some(steps) = &self.steps {
+            return steps.shown().into();
+        }
         if let Some(d) = &self.details {
             if !d.expanded {
                 return 1;
             }
             return 1 + d.input.len() + self.body.len() + d.output.as_ref().map_or(0, Body::len);
         }
-        if matches!(self.key, Key::Author(_) | Key::Wait) {
+        if matches!(self.key, Key::Pictures(_) | Key::Author(_) | Key::Wait) {
             return 1;
         }
         self.body.len()
@@ -163,13 +303,18 @@ impl Section {
     /// Space above a row of this section.
     fn gap(&self, part: usize) -> f32 {
         match self.key {
-            Key::Prompt(_) if part == 0 => 26.,
+            // The words come right after what they are about.
+            Key::Prompt(_) if !self.pictures.is_empty() && part == 0 => 8.,
+            Key::Pictures(_) | Key::Prompt(_) if part == 0 => 26.,
+            Key::Pictures(_) => 0.,
             Key::Prompt(_) => 2.,
             Key::Author(_) => 20.,
             Key::Notice(_) => 12.,
             Key::Wait => 0.,
             Key::Item(_) if self.details.is_none() => self.body.row(part).gap.into(),
-            Key::Item(_) if part == 0 => 9.,
+            Key::Steps(_) => 6.,
+            Key::Item(_) if part == 0 && self.nested => 1.,
+            Key::Item(_) if part == 0 => 6.,
             Key::Item(_) => 0.,
         }
     }
@@ -183,16 +328,21 @@ impl Section {
         let weight = |body: &Body, part: usize| (body.bytes(part) as f32 / 180.).min(0.9);
         let (height, color, density) = match (&self.key, &self.details) {
             (Key::Prompt(_), _) => (text(&self.body, part, 24.) + 24., 0xcbabff, 1.),
+            (Key::Pictures(_), _) => (pictures::HEIGHT, 0xcbabff, 0.6),
             (Key::Author(_), _) => (24., 0xffab80, 0.3),
             (Key::Notice(_), _) => (text(&self.body, part, 24.), 0xffbf9f, 0.6),
             (Key::Wait, _) => (ROOM, 0, 0.),
+            (Key::Steps(_), _) => {
+                let color = self.steps.as_ref().map_or(0, Steps::color);
+                (26., color, 0.45)
+            }
             (Key::Item(_), Some(details)) if part == 0 => {
                 let color = match (details.error, details.declined) {
                     (_, true) => 0xffbf9f,
                     (true, _) => 0xffafbc,
                     _ => 0x87dcbd,
                 };
-                (35., color, 0.45)
+                (26., color, 0.45)
             }
             (Key::Item(_), Some(details)) => match details.input.get(part - 1) {
                 Some(piece) => {
@@ -229,12 +379,13 @@ impl Section {
         }
     }
 
-    fn update_item(&mut self, item: &Arc<Item>, folders: &[&Path]) -> Option<usize> {
-        let result = match &item.content {
-            ItemContent::ToolCall(tool) => tool.result.as_ref(),
-            _ => None,
-        };
-        let version = (item.state, result.is_some());
+    fn update_item(
+        &mut self,
+        item: &Arc<Item>,
+        session: &Session,
+        folders: &[&Path],
+    ) -> Option<usize> {
+        let version = Version::of(item, session);
         let settled = item.state != BlockState::Streaming;
         if settled && self.version == Some(version) {
             return None;
@@ -260,14 +411,26 @@ impl Section {
             ItemContent::Thinking(_) => "Thinking".into(),
             ItemContent::ToolCall(tool) => visible(&tool.name).into_owned().into(),
         };
-        let (mut did, mut declined) = (String::new(), false);
+        let (mut did, mut declined, mut error) = (String::new(), false, false);
+        let (mut work, mut files, mut answered) = (None, Vec::new(), false);
         if let ItemContent::ToolCall(tool) = &item.content {
+            work = Some(Work::of(&tool.name));
+            files = tool.files().into_iter().map(str::to_owned).collect();
             if let ToolInput::Complete(input) = &tool.input {
                 did = summary(input, folders);
             }
-            declined = tool.declined && result.is_some_and(|r| r.is_error);
+            answered = !tool.answers.is_empty();
+            if answered {
+                did = visible(&tool.answers.join(" · ")).replace('\n', " ");
+            }
+            declined = tool.declined && version.refused;
+            error = tool.result.as_ref().is_some_and(|r| r.is_error) && !version.refused;
         }
-        let expanded = self.details.as_ref().is_some_and(|d| d.expanded);
+        // What was asked and answered stays readable without a click.
+        let expanded = match &self.details {
+            Some(details) if details.answered == answered => details.expanded,
+            _ => answered,
+        };
         // Keep settled blocks only. Holding a streaming one would make the
         // session copy its text for the next delta.
         let unopened = (settled && !expanded).then(|| item.clone());
@@ -275,21 +438,29 @@ impl Section {
         self.details = Some(Details {
             title,
             summary: did.into(),
+            work,
+            files,
             input: Vec::new(),
             expanded,
             unopened,
             output: None,
-            finished: result.is_some(),
-            error: result.is_some_and(|r| r.is_error) && !declined,
+            finished: version.finished,
+            background: version.background,
+            asking: version.asking,
+            over: false,
+            error,
+            refused: version.refused,
+            answered,
             declined,
         });
         if fill {
-            self.fill_details(item, folders);
+            let asking: Vec<_> = session.asking().cloned().collect();
+            self.fill_details(item, folders, &asking);
         }
         Some(first_changed_row)
     }
 
-    fn fill_details(&mut self, item: &Item, folders: &[&Path]) {
+    fn fill_details(&mut self, item: &Item, folders: &[&Path], asking: &[ToolCallId]) {
         match &item.content {
             ItemContent::Text(_) => {}
             ItemContent::Thinking(text) => self.body.extend(text, false),
@@ -297,38 +468,47 @@ impl Section {
                 if let ToolInput::Partial(text) = &tool.input {
                     self.body.extend(text, false);
                 }
+                if !tool.work.is_empty() {
+                    self.body = Body::plain(&steps::told(&tool.work, folders, asking));
+                }
                 if let Some(details) = &mut self.details {
-                    if let ToolInput::Complete(input) = &tool.input {
-                        details.input = pieces(input, folders);
+                    let ToolInput::Complete(input) = &tool.input else {
+                        details.output = tool
+                            .result
+                            .as_ref()
+                            .map(|r| Body::plain(&printed(&r.output)));
+                        return;
+                    };
+                    let asked = (details.work == Some(Work::Question))
+                        .then(|| exchange(input, &tool.answers))
+                        .flatten();
+                    // The answers are all that the output of a question holds.
+                    if asked.is_none() || tool.answers.is_empty() {
+                        details.output = tool
+                            .result
+                            .as_ref()
+                            .map(|r| Body::plain(&printed(&r.output)));
                     }
-                    details.output = tool.result.as_ref().map(|r| Body::plain(&r.output));
+                    details.input = pieces(asked.unwrap_or_else(|| blocks(input, folders)));
                 }
             }
         }
     }
 }
 
-/// A complete tool input, cut into pieces that are each short enough to draw alone.
-fn pieces(input: &serde_json::Value, folders: &[&Path]) -> Vec<Piece> {
-    let cut = blocks(input, folders).into_iter().flat_map(|block| {
+/// Blocks cut into pieces that are each short enough to draw alone.
+pub(crate) fn pieces(blocks: Vec<Block>) -> Vec<Piece> {
+    let cut = with_words(blocks).into_iter().flat_map(|(block, words)| {
         let body = Body::plain(&block.text);
-        let mut name = block.name.map(SharedString::from);
+        let mut name = block.name.clone().map(SharedString::from);
         // An empty text still gets a piece, for its name.
         (0..body.len().max(1)).map(move |i| {
-            let text = if body.len() == 0 {
-                SharedString::default()
+            let place = if body.len() == 0 {
+                0..0
             } else {
-                body.part(i)
+                body.place(i).0
             };
-            let text = match text.strip_suffix('\n') {
-                Some(line) => line.to_owned().into(),
-                None => text,
-            };
-            Piece {
-                tone: block.tone,
-                name: name.take(),
-                text,
-            }
+            Piece::new(&block, &words, place, name.take())
         })
     });
     cut.collect()
@@ -340,19 +520,53 @@ impl Live {
         list.set_follow_mode(FollowMode::Tail);
         Self {
             list,
+            scale: 1.,
             drift: Rc::default(),
             scrub: None,
             selection: None,
             sections: Vec::new(),
             folders: Vec::new(),
+            pictures: PathBuf::new(),
+            folder: Path::new("").into(),
+            pressed: None,
+            asked: None,
+            asking: Vec::new(),
             finished_turns: 0,
             finished_sections: 0,
             tail: None,
             reveal: Reveal::new(graph, cx.background_executor().now()),
             room: Rc::default(),
+            retry: None,
+            working: None,
+            tables: Rc::default(),
             words: Words::default(),
+            born: cx.background_executor().now(),
             timer: None,
+            jump: None,
+            paged: false,
+            find: None,
         }
+    }
+
+    /// Whether a table is drawn at `place`.
+    pub(crate) fn has_table(&self, place: Point<Pixels>) -> bool {
+        self.tables
+            .borrow()
+            .iter()
+            .any(|table| table.contains(&place))
+    }
+
+    /// Whether the end of the conversation is out of view.
+    fn more_below(&self) -> bool {
+        // The list knows where it was just scrolled to, and the last frame doesn't.
+        let drift = self.drift.borrow();
+        drift.offset_of(self.list.logical_scroll_top()) + 1. < drift.limit()
+    }
+
+    /// Returns to the end of the transcript and follows what arrives there.
+    pub(crate) fn follow(&mut self, cx: &mut Context<Self>) {
+        self.list.set_follow_mode(FollowMode::Tail);
+        cx.notify();
     }
 
     fn section(&mut self, next: &mut usize, key: Key) -> &mut Section {
@@ -378,7 +592,9 @@ impl Live {
     /// The bands of the given rows, at the width of the last frame.
     fn bands(&self, rows: Range<usize>) -> Vec<Band> {
         let width = f32::from(self.drift.borrow().viewport().size.width);
-        let width = (width - 2. * GUTTER).clamp(1., COLUMN);
+        // Larger text fills a line like the usual size does in a narrower column.
+        let width = (width - 2. * GUTTER).max(1.) / self.scale;
+        let width = width.min(COLUMN);
         let first = self.sections.partition_point(|s| s.end() <= rows.start);
         let mut bands = Vec::with_capacity(rows.len());
         for section in &self.sections[first..] {
@@ -386,7 +602,11 @@ impl Live {
             if parts.start >= rows.end {
                 break;
             }
-            bands.extend(parts.map(|row| section.band(row - section.start, width)));
+            bands.extend(parts.map(|row| {
+                let mut band = section.band(row - section.start, width);
+                band.height *= self.scale;
+                band
+            }));
         }
         bands
     }
@@ -397,20 +617,40 @@ impl Live {
             sources,
             next: writer,
             folder,
+            pictures,
             arrived,
         } = update;
+        self.pictures = pictures.unwrap_or_default();
         let now = cx.background_executor().now();
         let folders = session.info().map(|info| Path::new(&info.cwd));
         let folders: Vec<_> = [folder].into_iter().chain(folders).collect();
         self.folders = folders.iter().map(|folder| folder.to_path_buf()).collect();
+        if *self.folder != *folder {
+            self.folder = folder.into();
+        }
+        self.asking = session.asking().cloned().collect();
         let old = self.list.item_count();
         let mut first_changed_row = self.waiting_row().unwrap_or(old);
         let mut next = self.finished_sections;
+        let in_background = session.background_turn();
+        self.retry = session.retry().map(|retry| match retry.attempt {
+            Some((n, of)) => format!("{} Trying again ({n} of {of})…", retry.reason).into(),
+            None => format!("{} Trying again…", retry.reason).into(),
+        });
         for (i, turn) in session.turns().iter().enumerate().skip(self.finished_turns) {
             if let Some(prompt) = &turn.prompt {
-                let section = self.section(&mut next, Key::Prompt(i));
-                if section.body.len() == 0 {
-                    section.body = Body::plain(prompt);
+                if !turn.pictures.is_empty() {
+                    let section = self.section(&mut next, Key::Pictures(i));
+                    if section.pictures.is_empty() {
+                        section.pictures.clone_from(&turn.pictures);
+                    }
+                }
+                if turn.pictures.is_empty() || !prompt.trim().is_empty() {
+                    let section = self.section(&mut next, Key::Prompt(i));
+                    if section.body.len() == 0 {
+                        section.body = Body::plain(prompt);
+                        section.pictures.clone_from(&turn.pictures);
+                    }
                 }
             }
             let running = !matches!(turn.state, TurnState::Finished(_));
@@ -424,15 +664,48 @@ impl Live {
                 }
             }
             let last = i + 1 == session.turns().len();
-            for item in &turn.items {
+            // Where the steps at hand start, and whether one of them changed.
+            let mut steps = None;
+            for (n, item) in turn.items.iter().enumerate() {
+                if speaks(item) {
+                    if let Some((at, touched)) = steps.take()
+                        && self.sum_up(at, next, false, touched)
+                    {
+                        first_changed_row = first_changed_row.min(self.sections[at].start);
+                    }
+                } else if steps.is_none() && is_step(item) {
+                    let run = turn.items[n..].iter().take_while(|item| !speaks(item));
+                    let count = run.filter(|item| is_step(item)).count();
+                    let at = next;
+                    let first = self.sections.get(at + 1);
+                    let first = first.and_then(|section| section.details.as_ref());
+                    let first_is_open = first.is_some_and(|step| step.expanded);
+                    let section = self.section(&mut next, Key::Steps(item.block));
+                    let head = section.steps.get_or_insert_default();
+                    let grew = head.grow(count, first_is_open);
+                    if grew {
+                        first_changed_row = first_changed_row.min(section.start);
+                    }
+                    steps = Some((at, grew));
+                }
+                let head = steps.and_then(|(at, _)| self.sections[at].steps.as_ref());
+                let folded = head.is_some_and(Steps::folds);
+                let nested = head.is_some_and(Steps::shown);
                 let section = self.section(&mut next, Key::Item(item.block));
+                if (section.folded, section.nested) != (folded, nested) {
+                    (section.folded, section.nested) = (folded, nested);
+                    first_changed_row = first_changed_row.min(section.start);
+                }
                 let streamed = section
                     .version
-                    .is_none_or(|(state, _)| state == BlockState::Streaming);
-                let Some(row) = section.update_item(item, &folders) else {
+                    .is_none_or(|version| version.state == BlockState::Streaming);
+                let Some(row) = section.update_item(item, session, &folders) else {
                     continue;
                 };
                 first_changed_row = first_changed_row.min(row);
+                if let Some((_, touched)) = &mut steps {
+                    *touched = true;
+                }
                 if !last {
                     continue;
                 }
@@ -447,23 +720,17 @@ impl Live {
                     _ => {}
                 }
             }
-            if let TurnState::Finished(outcome) = &turn.state {
-                let notice = match outcome {
-                    Outcome::Completed if turn.items.is_empty() => Some("No reply".to_owned()),
-                    Outcome::Completed => None,
-                    Outcome::Failed { errors } if errors.is_empty() => {
-                        Some("Turn failed".to_owned())
-                    }
-                    Outcome::Failed { errors } => Some(errors.join("\n")),
-                    Outcome::Abandoned => {
-                        Some("Session ended before the reply finished.".to_owned())
-                    }
-                    Outcome::Interrupted => Some("Stopped".to_owned()),
-                };
-                if let Some(text) = notice {
-                    self.section(&mut next, Key::Notice(i)).body = Body::plain(&text);
+            if let Some((at, touched)) = steps
+                && self.sum_up(at, next, running, touched)
+            {
+                first_changed_row = first_changed_row.min(self.sections[at].start);
+            }
+            if matches!(turn.state, TurnState::Finished(_)) {
+                if let Some(text) = find::notice(turn) {
+                    self.section(&mut next, Key::Notice(i)).body = Body::plain(&visible(&text));
                 }
-                if i == self.finished_turns {
+                // A step that still runs in the background can change after its turn.
+                if i == self.finished_turns && in_background.is_none_or(|turn| i < turn) {
                     self.finished_turns += 1;
                     self.finished_sections = next;
                 }
@@ -475,6 +742,12 @@ impl Live {
                 text && item.state == BlockState::Streaming
             });
             let works = session.status() == Status::Working;
+            let number = session.turns().len();
+            if !works {
+                self.working = None;
+            } else if self.working.is_none_or(|(turn, _)| turn != number) {
+                self.working = Some((number, arrived.map(|_| now)));
+            }
             self.reveal
                 .wait(works && !writes, turn.items.is_empty(), now);
         }
@@ -491,6 +764,7 @@ impl Live {
             self.list.remeasure_items(first_changed_row..common);
         }
         self.map_rows(first_changed_row.min(common)..old, count);
+        self.look_again(session, cx);
         cx.notify();
     }
 
@@ -503,20 +777,20 @@ impl Live {
         block: BlockId,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some((text, section)) = session
-            .turns()
-            .last()
-            .and_then(|turn| turn.items.last())
-            .filter(|item| item.block == block && item.state == BlockState::Streaming)
-            .and_then(|item| match &item.content {
-                ItemContent::Text(text) => Some(text),
-                _ => None,
-            })
-            .zip(self.sections.last_mut().filter(|section| {
-                section.key == Key::Item(block)
-                    && section.version == Some((BlockState::Streaming, false))
-            }))
-        else {
+        let grows = |section: &&mut Section| {
+            section.key == Key::Item(block) && section.version == Some(Version::STREAMING)
+        };
+        let item = session.turns().last().and_then(|turn| turn.items.last());
+        let item = item.filter(|item| item.block == block && item.state == BlockState::Streaming);
+        let text = match item.map(|item| &item.content) {
+            Some(ItemContent::Text(text)) => text,
+            Some(ItemContent::Thinking(text)) => return self.keep(text, grows),
+            Some(ItemContent::ToolCall(tool)) if let ToolInput::Partial(text) = &tool.input => {
+                return self.keep(text, grows);
+            }
+            _ => return false,
+        };
+        let Some(section) = self.sections.last_mut().filter(grows) else {
             return false;
         };
         let Some(row) = section
@@ -532,7 +806,9 @@ impl Live {
         self.list.remeasure_items(row..row + 1);
         let end = section.end();
         if end > row + 1 {
-            // The next paragraph has started. Only this view shows it.
+            // The next paragraph has started. Only this view shows it, in a row that has no text
+            // view yet. The old one is done.
+            self.tail = None;
             self.list.splice(row + 1..row + 1, end - row - 1);
             self.map_rows(row..row + 1, end);
             cx.notify();
@@ -540,8 +816,25 @@ impl Live {
         }
         if let Some(tail) = self.tail.as_ref().and_then(WeakEntity::upgrade) {
             let text = section.body.part(section.body.len() - 1);
-            tail.update(cx, |tail, cx| tail.set_text(&text, cx));
+            let shown = Shown::new(text, &self.folder);
+            tail.update(cx, |tail, cx| tail.set_text(&shown.text, cx));
         }
+        true
+    }
+
+    /// Takes what arrives for a step that is closed, so that it is there when someone opens it.
+    /// Its row shows none of that, so nothing is drawn. Returns whether the step is closed.
+    fn keep(&mut self, text: &str, grows: impl Fn(&&mut Section) -> bool) -> bool {
+        // The row where the globe waits comes after the last step.
+        let mut sections = self.sections.iter_mut().rev();
+        let section = sections.find(|section| section.key != Key::Wait);
+        let Some(section) = section.filter(grows) else {
+            return false;
+        };
+        if section.details.as_ref().is_none_or(|step| step.expanded) {
+            return false;
+        }
+        section.body.extend(text, false);
         true
     }
 
@@ -555,6 +848,7 @@ impl Live {
     fn advance(&mut self, window: &Window, cx: &mut Context<Self>) {
         let now = cx.background_executor().now();
         self.room.set(None);
+        self.tables.borrow_mut().clear();
         self.reveal
             .begin(reduce_motion(cx), window.scale_factor(), now, cx);
         let count = self.list.item_count();
@@ -582,7 +876,11 @@ impl Live {
     /// Asks for the next frame of the globe and the words, if they still move.
     fn schedule(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.timer = None;
-        match self.reveal.next() {
+        let worked = self.worked(cx).map(|time| {
+            let into = Duration::from_nanos(time.subsec_nanos().into());
+            Duration::from_secs(1) - into
+        });
+        match self.reveal.next(!window.is_window_active(), worked) {
             Some(Next::Frame) => window.request_animation_frame(),
             Some(Next::In(wait)) => {
                 self.timer = Some(cx.spawn(async move |live, cx| {
@@ -591,6 +889,25 @@ impl Live {
                 }));
             }
             None => {}
+        }
+    }
+
+    /// How long the agent has worked on this turn, if the chat saw it start.
+    fn worked(&self, cx: &App) -> Option<Duration> {
+        let (_, since) = self.working?;
+        Some(
+            cx.background_executor()
+                .now()
+                .saturating_duration_since(since?),
+        )
+    }
+
+    /// What the agent is at, in words, for people who can't see the globe turn.
+    fn status(&self, cx: &App) -> String {
+        match self.worked(cx).map(|time| time.as_secs()) {
+            None | Some(0) => "Working".into(),
+            Some(time @ 1..60) => format!("Working · {time} s"),
+            Some(time) => format!("Working · {} min {} s", time / 60, time % 60),
         }
     }
 
@@ -628,50 +945,71 @@ impl Live {
                 let (room, words) = (live.room.get(), std::mem::take(&mut live.words));
                 live.reveal.paint_globe(room, origin, &words, window, cx);
                 live.schedule(window, cx);
+                live.settle_page(cx);
             }),
         ]
     }
 
     fn toggle(&mut self, index: usize, cx: &mut Context<Self>) {
-        let section = &mut self.sections[index];
-        let start = section.start + 1;
-        let before = section.len() - 1;
-        let Some(details) = &mut section.details else {
-            return;
+        let start = self.sections[index].start + 1;
+        let last = match &self.sections[index].steps {
+            Some(steps) => index + steps.span(),
+            None => index,
         };
-        details.expanded = !details.expanded;
-        if let Some(item) = details.unopened.take() {
-            let folders: Vec<_> = self.folders.iter().map(PathBuf::as_path).collect();
-            section.fill_details(&item, &folders);
+        let old = self.sections[last].end();
+        if last > index {
+            self.fold(index);
+        } else {
+            let section = &mut self.sections[index];
+            let Some(details) = &mut section.details else {
+                return;
+            };
+            details.expanded = !details.expanded;
+            if let Some(item) = details.unopened.take() {
+                let folders: Vec<_> = self.folders.iter().map(PathBuf::as_path).collect();
+                section.fill_details(&item, &folders, &self.asking);
+            }
         }
-        let after = section.len() - 1;
-        self.list.pause_following_tail();
-        self.list.splice(start..start + before, after);
-        let mut offset = start + after;
+        let mut offset = self.sections[index].end();
         for section in &mut self.sections[index + 1..] {
             section.start = offset;
             offset = section.end();
         }
-        self.map_rows(start..start + before, start + after);
+        let end = self.sections[last].end();
+        self.list.pause_following_tail();
+        self.list.splice(start..old, end - start);
+        self.map_rows(start..old, end);
         self.selection = None;
         cx.notify();
     }
 
     fn row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         work::drew(Part::MessageRow);
+        let turn = match reduce_motion(cx) {
+            true => 0.,
+            false => {
+                let now = cx.background_executor().now();
+                globe::turned(now.saturating_duration_since(self.born).as_secs_f32())
+            }
+        };
         let section_ix = self.sections.partition_point(|s| s.start <= index) - 1;
         let section = &self.sections[section_ix];
         let part = index - section.start;
+        let found = self.marks(section, part);
         let row = div()
             .flex()
             .flex_col()
             .w_full()
-            .max_w(px(COLUMN))
+            .max_w(ui::pt(COLUMN))
             .pt(px(section.gap(part)))
-            .text_size(px(15.))
-            .line_height(px(24.))
+            .text_size(ui::pt(15.))
+            .line_height(ui::pt(24.))
+            .when(section.nested, |row| row.pl(ui::pt(23.)))
             .text_color(rgb(0xe8e6f0));
         let content = match section.key {
+            Key::Pictures(_) => row
+                .items_end()
+                .child(pictures::shown(&section.pictures, &self.pictures)),
             Key::Prompt(_) => row.items_end().child(
                 div()
                     .max_w(relative(0.9))
@@ -679,9 +1017,9 @@ impl Live {
                     .py(px(12.))
                     .rounded(px(17.))
                     .rounded_br(px(5.))
-                    .bg(rgb(0x393547))
-                    .text_color(rgb(0xf7f5fd))
-                    .child(section.body.part(part)),
+                    .bg(ui::BUBBLE)
+                    .text_color(ui::STRONG)
+                    .child(marked(section.body.part(part), &found)),
             ),
             Key::Author(_) => {
                 let (provider, label) = match section.author.as_ref().or(section.next.as_ref()) {
@@ -695,41 +1033,70 @@ impl Live {
                 row.flex_row()
                     .items_center()
                     .gap(px(8.))
-                    .text_size(px(14.))
+                    .text_size(ui::pt(14.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(logo::mark(provider, px(17.)))
+                    .child(logo::mark(provider, ui::pt(17.)))
                     .child(div().min_w_0().truncate().child(label))
             }
             Key::Notice(_) => row
-                .text_size(px(13.))
+                .text_size(ui::pt(13.))
                 .text_color(rgb(0xffbf9f))
-                .child(section.body.part(part)),
+                .child(marked(section.body.part(part), &found)),
             Key::Wait => {
                 let room = self.room.clone();
                 let height = self.reveal.room(cx.background_executor().now());
-                row.h(px(height.unwrap_or_default())).child(
-                    canvas(|_, _, _| (), move |bounds, _, _, _| room.set(Some(bounds))).size_full(),
-                )
+                row.h(px(height.unwrap_or_default()))
+                    .relative()
+                    .child(
+                        canvas(|_, _, _| (), move |bounds, _, _, _| room.set(Some(bounds)))
+                            .size_full(),
+                    )
+                    .child({
+                        let (name, color, text) = match self.retry.clone() {
+                            Some(why) => ("retry", ui::WARNING, why),
+                            None => ("working", ui::MUTED, self.status(cx).into()),
+                        };
+                        div()
+                            .debug_selector(move || name.into())
+                            .absolute()
+                            .inset_0()
+                            .left(px(ROOM + 4.))
+                            .flex()
+                            // Lower than the name of the file that faces the reader.
+                            .items_end()
+                            .pb(px(16.))
+                            .text_size(ui::pt(13.))
+                            .line_height(ui::pt(20.))
+                            .text_color(color)
+                            .opacity(self.reveal.body())
+                            .child(text)
+                    })
             }
-            Key::Item(_) => match &section.details {
-                Some(details) if part == 0 => row.child(details.header(section_ix, cx.entity())),
+            Key::Steps(_) => row.child(section.steps_row(section_ix, turn, cx)),
+            Key::Item(block) => match &section.details {
+                Some(details) if part == 0 => row.child(details.header(section_ix, turn, cx)),
                 Some(details) => {
                     let offset = part - 1;
                     let inputs = details.input.len() + section.body.len();
                     let mono = |text: SharedString, error: bool| {
                         div()
-                            .font_family("Menlo")
-                            .text_size(px(13.))
-                            .line_height(px(20.))
-                            .when(error, |el| el.text_color(rgb(0xffafbc)))
-                            .child(text)
+                            .font_family(ui::code(cx))
+                            .text_size(ui::pt(13.))
+                            .line_height(ui::pt(20.))
+                            .when(error, |el| el.text_color(ui::DANGER))
+                            .child(marked(text, &found))
                     };
                     let (label, content, padding) = if let Some(piece) = details.input.get(offset) {
-                        ("Input", piece.view().line_height(px(20.)), 3.)
+                        ("Input", piece.view(&found, cx).line_height(ui::pt(20.)), 3.)
                     } else if offset < inputs {
                         let text = section.body.part(offset - details.input.len());
                         let text = visible(&text).into_owned().into();
-                        ("Input", mono(text, false), 6.)
+                        let label = if details.input.is_empty() {
+                            "Input"
+                        } else {
+                            "Steps"
+                        };
+                        (label, mono(text, false), 6.)
                     } else {
                         let output = details.output.as_ref().expect("output row");
                         (
@@ -741,16 +1108,17 @@ impl Live {
                     row.child(
                         div()
                             .debug_selector(|| "live-detail".into())
-                            .bg(rgb(0x141419))
+                            .bg(ui::SUNKEN)
                             .px(px(14.))
                             .py(px(padding))
                             .when(
-                                details.output.is_some() && (offset == 0 || offset == inputs),
+                                details.output.is_some()
+                                    && [0, details.input.len(), inputs].contains(&offset),
                                 |el| {
                                     el.child(
                                         div()
-                                            .text_color(rgb(0xaaa7b7))
-                                            .text_size(px(12.))
+                                            .text_color(ui::MUTED)
+                                            .text_size(ui::pt(12.))
                                             .child(label),
                                     )
                                 },
@@ -759,37 +1127,85 @@ impl Live {
                     )
                 }
                 None => {
-                    let text = section.body.part(part);
+                    let (text, shape) = (section.body.part(part), section.body.row(part));
+                    let shown = Shown::new(text.clone(), &self.folder);
                     let state = window.use_keyed_state(("live-body", index), cx, |_, cx| {
-                        TextViewState::markdown(&text, cx)
+                        TextViewState::markdown(&shown.text, cx)
                     });
-                    let watched = match section.key {
-                        Key::Item(block) => self.reveal.watches(block),
-                        _ => false,
-                    };
+                    let watched = self.reveal.watches(block);
+                    let old = window.use_keyed_state(("live-found", index), cx, |_, _| Vec::new());
+                    let changed = *old.read(cx) != found;
                     state.update(cx, |state, cx| {
-                        state.set_text(&text, cx);
+                        state.set_text(&shown.text, cx);
                         state.set_hit_testable(watched, cx);
+                        if changed {
+                            mark(state, &shown, &found, cx);
+                        }
                     });
+                    if changed {
+                        old.update(cx, |old, _| *old = found);
+                    }
                     if watched {
-                        let (range, fence) = section.body.place(part);
+                        let (range, repeated) = section.body.place(part);
                         self.reveal.add_row(reveal::Row {
                             part,
                             state: state.clone(),
                             range,
-                            fence,
-                            code: section.body.row(part).code,
+                            repeated,
+                            shown,
+                            code: shape.code,
                         });
                     }
                     if section_ix + 1 == self.sections.len() && index + 1 == section.end() {
                         self.tail = Some(state.downgrade());
                     }
-                    row.debug_selector(|| "live-answer".into()).child(
-                        TextView::new(&state)
-                            .link(|_, _| None)
-                            .image_source(|_| ImageSource::from("disabled-image"))
-                            .w_full(),
-                    )
+                    let live = cx.weak_entity();
+                    let folder = || self.folder.clone();
+                    let view = TextView::new(&state)
+                        .link({
+                            let folder = folder();
+                            move |link, _| Target::of(&link.url, &folder).map(|_| link.clone())
+                        })
+                        .link_tooltip({
+                            let folder = folder();
+                            move |address, window, cx| {
+                                ui::Tip::view(Self::link_tip(&folder, address))(window, cx)
+                            }
+                        })
+                        .on_link_click({
+                            let folder = folder();
+                            move |address, event, _, cx| {
+                                let ClickEvent::Mouse(click) = event else {
+                                    return;
+                                };
+                                let _ = live.update(cx, |live, cx| {
+                                    live.click_link(text.clone(), &folder, address, &click.up, cx);
+                                });
+                            }
+                        })
+                        .image_source({
+                            let folder = folder();
+                            move |address| links::picture(address, &folder, block)
+                        })
+                        .style(match shape.table {
+                            true => table_style(),
+                            false => reply_style(),
+                        })
+                        .w_full();
+                    let row = row.debug_selector(|| "live-answer".into());
+                    match shape.table {
+                        true => {
+                            let tables = self.tables.clone();
+                            let place = canvas(
+                                |_, _, _| (),
+                                move |bounds, _, _, _| tables.borrow_mut().push(bounds),
+                            );
+                            row.relative()
+                                .child(place.absolute().size_full())
+                                .child(view)
+                        }
+                        false => row.child(view),
+                    }
                 }
             },
         };
@@ -817,17 +1233,23 @@ impl Live {
                 .id("waiting")
                 .debug_selector(|| "waiting".into())
                 .role(Role::Status)
-                .aria_label("Working")
+                .aria_label(self.retry.clone().unwrap_or_else(|| "Working".into()))
                 .into_any_element();
         }
         row.into_any_element()
     }
 
     /// Prepares the motion for a frame, before the list lays its rows out.
-    fn begin(&mut self, bounds: Bounds<Pixels>, window: &Window, cx: &App) {
+    fn begin(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let scale = text_size::scale(cx);
+        let rescaled = std::mem::replace(&mut self.scale, scale) != scale;
+        if rescaled {
+            self.list.remeasure();
+        }
+        let resized = rescaled || self.drift.borrow().viewport().size.width != bounds.size.width;
+        let jumped = self.land(bounds, window, cx);
         let mouse = window.mouse_position();
         let height = f32::from(bounds.size.height);
-        let resized = self.drift.borrow().viewport().size.width != bounds.size.width;
         let frame = Frame {
             now: cx.background_executor().now(),
             focus_y: match bounds.contains(&mouse) {
@@ -835,7 +1257,7 @@ impl Live {
                 false => height * 0.45,
             },
             following: self.list.is_following_tail(),
-            still: self.scrub.is_some() || resized || reduce_motion(cx),
+            still: self.scrub.is_some() || resized || jumped || reduce_motion(cx),
         };
         self.drift.borrow_mut().begin(bounds, frame);
         if resized {
@@ -844,8 +1266,19 @@ impl Live {
         }
     }
 
+    /// Whether the mouse button went down at the same place in the conversation. Text that has
+    /// moved there since is not what the user pressed.
+    fn pressed_at(&self, up: Point<Pixels>) -> bool {
+        let offset = px(self.drift.borrow().offset());
+        self.pressed.is_some_and(|down| {
+            let way = up + point(px(0.), offset) - down;
+            way.x.abs() < px(4.) && way.y.abs() < px(4.)
+        })
+    }
+
     fn press(&mut self, event: &MouseDownEvent) {
         let drift = self.drift.borrow();
+        self.pressed = Some(event.position + point(px(0.), px(drift.offset())));
         let bounds = drift.viewport();
         let extends = event.modifiers.shift;
         if event.button != MouseButton::Left || drift.drawn().is_empty() {
@@ -965,13 +1398,13 @@ impl Live {
                         .rounded(px(8.))
                         .px(px(10.))
                         .py(px(5.))
-                        .bg(rgb(0x393547))
-                        .text_color(rgb(0xf7f5fd))
-                        .text_size(px(12.))
-                        .line_height(px(18.))
+                        .bg(ui::RAISED)
+                        .text_color(ui::STRONG)
+                        .text_size(ui::pt(12.))
+                        .line_height(ui::pt(18.))
                         .child(SharedString::from(title.to_owned())),
                 )
-                .child(div().h(px(2.)).w(px(31.)).bg(rgb(0xe5dcff))),
+                .child(div().h(px(2.)).w(px(31.)).bg(ui::ACCENT)),
         )
     }
 
@@ -979,6 +1412,8 @@ impl Live {
     fn map(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let view = cx.entity();
         let drift = self.drift.clone();
+        let column = COLUMN * text_size::scale(cx);
+        let marks = self.match_rows();
         let drag = cx.listener(|this, event: &MouseMoveEvent, _, cx| {
             if event.dragging() {
                 this.drag_map(event.position, cx);
@@ -993,7 +1428,7 @@ impl Live {
             move |bounds, window, cx| view.update(cx, |live, cx| live.begin(bounds, window, cx)),
             move |bounds, _, window, cx| {
                 let width = f32::from(bounds.size.width);
-                let gutter = ((width - COLUMN) / 2.).max(GUTTER);
+                let gutter = ((width - column) / 2.).max(GUTTER);
                 let rail = Bounds::from_corners(
                     point(bounds.right() - px(gutter), bounds.top()),
                     bounds.bottom_right(),
@@ -1003,6 +1438,7 @@ impl Live {
                     && mouse.x >= bounds.right() - px(MAP_WIDTH)
                     && !reduce_motion(cx);
                 drift.borrow().paint(rail, hovered, window);
+                drift.borrow().paint_marks(&marks, rail, window);
                 window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture {
                         press(event, window, cx);
@@ -1022,73 +1458,6 @@ impl Live {
         )
         .absolute()
         .size_full()
-    }
-}
-
-impl Details {
-    fn header(&self, index: usize, view: Entity<Live>) -> impl IntoElement {
-        div()
-            .id(("live-disclosure", index))
-            .debug_selector(move || format!("live-disclosure-{index}"))
-            .flex()
-            .items_center()
-            .gap(px(9.))
-            .h(px(35.))
-            .w_full()
-            .px(px(12.))
-            .rounded(px(8.))
-            .bg(rgb(0x28282f))
-            .hover(|s| s.bg(rgb(0x32323c)))
-            .cursor_pointer()
-            .text_size(px(13.))
-            .text_color(rgb(0xc3c1cf))
-            .child(
-                div()
-                    .w(px(10.))
-                    .text_color(rgb(0xbaaef2))
-                    .child(if self.expanded { "⌄" } else { "›" }),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .max_w(relative(0.5))
-                    .truncate()
-                    .child(self.title.clone()),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .when(!self.summary.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .debug_selector(|| "live-summary".into())
-                                .truncate()
-                                .font_family("Menlo")
-                                .text_size(px(12.))
-                                .text_color(rgb(0x9996a8))
-                                .child(self.summary.clone()),
-                        )
-                    }),
-            )
-            .when(self.finished, |el| {
-                let status = |name: &'static str, color: u32, label: &'static str| {
-                    div()
-                        .debug_selector(move || name.into())
-                        .flex_shrink_0()
-                        .text_color(rgb(color))
-                        .child(label)
-                };
-                el.child(match (self.declined, self.error) {
-                    (true, _) => status("live-declined", 0xffbf9f, "Declined"),
-                    (false, true) => status("live-failed", 0xffafbc, "Failed"),
-                    (false, false) => status("live-done", 0x87dcbd, "✓"),
-                })
-            })
-            .acts_on(Serial(index))
-            .on_click(move |&Serial(index), _, cx| {
-                view.update(cx, |live, cx| live.toggle(index, cx))
-            })
     }
 }
 
@@ -1156,7 +1525,18 @@ impl Render for Live {
                         ),
                 )
             })
-            .when(!self.list.is_following_tail(), |el| {
+            .children(self.find_bar(cx))
+            .children(self.asked_card(cx).map(|card| {
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom(px(48.))
+                    .flex()
+                    .justify_center()
+                    .child(card)
+            }))
+            .when(!self.list.is_following_tail() && self.more_below(), |el| {
                 el.child(
                     div()
                         .absolute()
@@ -1166,32 +1546,57 @@ impl Render for Live {
                         .flex()
                         .justify_center()
                         .child(
-                            div()
-                                .id("latest")
-                                .debug_selector(|| "latest".into())
-                                .rounded_full()
-                                .px(px(12.))
-                                .py(px(6.))
-                                .bg(rgb(0x393547))
-                                .hover(|s| s.bg(rgb(0x504961)))
-                                .text_color(rgb(0xf7f5fd))
-                                .text_size(px(12.))
-                                .cursor_pointer()
-                                .child("↓  Latest")
-                                .acts_on(Fixed)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.list.set_follow_mode(FollowMode::Tail);
-                                    cx.notify();
-                                })),
+                            // Words scroll by behind it, so it has a ground of its own.
+                            div().rounded_full().bg(ui::RAISED).shadow_md().child(
+                                button("latest", "↓  Latest")
+                                    .name("Go to the end")
+                                    .rounded_full()
+                                    .acts_on(Fixed)
+                                    .on_click(cx.listener(|this, _, _, cx| this.follow(cx))),
+                            ),
                         ),
                 )
             })
     }
 }
 
+/// Marks what a search found in a row of a reply.
+fn mark(
+    state: &mut TextViewState,
+    shown: &Shown,
+    found: &[Found],
+    cx: &mut Context<TextViewState>,
+) {
+    let text = state.rendered_text();
+    let marks = found.iter().filter_map(|(place, here)| {
+        let source = shown.at(place.start, Side::After)..shown.at(place.end, Side::Before);
+        let place = text.range_for_source(source)?;
+        Some(RangeHighlight::new(place, found_ground(*here)))
+    });
+    let marks: Vec<_> = marks.collect();
+    // Places that no longer fit the text are not worth a word.
+    let _ = state.set_range_highlights(marks, cx);
+}
+
+/// The library gives code a size in pixels, which would stay when the text around it grows.
+fn reply_style() -> TextViewStyle {
+    TextViewStyle::default().code_block(StyleRefinement::default().text_size(ui::pt(13.)))
+}
+
+/// A table that is too wide scrolls, instead of breaking the numbers in its cells.
+fn table_style() -> TextViewStyle {
+    let mut table = StyleRefinement::default();
+    table.overflow.x = Some(Overflow::Scroll);
+    reply_style()
+        .table(table)
+        .table_cell(StyleRefinement::default().text_color(ui::TEXT))
+}
+
 #[cfg(test)]
 #[cfg(target_os = "macos")]
 mod film;
+#[cfg(test)]
+mod reading_tests;
 #[cfg(test)]
 mod reveal_tests;
 #[cfg(test)]

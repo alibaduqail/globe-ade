@@ -8,14 +8,66 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, BufRead, Read, Write};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
+use crate::runtime::ACCOUNTS;
 use crate::session::{
-    Ask, BlockContent, BlockId, BlockKind, Choice, Command, Decision, Event, Outcome, Question,
-    RequestId, Session, SessionId, ToolCallId,
+    Ask, BlockContent, BlockId, BlockKind, Choice, Command, Decision, Event, Grant, Outcome,
+    Question, RequestId, Retry, Session, SessionId, Task, TaskId, ToolCallId, Why,
 };
+
+/// How every Claude Code of ours starts, also one that only lists models.
+///
+/// In a folder that somebody else wrote, its `.claude/settings.json` can name a
+/// command that prints the API key and a server for the requests. With `--print`
+/// the CLI uses both before the first reply and asks nobody. So only the user's
+/// own settings count. Safe mode keeps out the rest: hooks, plugins, skills, MCP
+/// servers and `CLAUDE.md`.
+pub const ARGS: [&str; 10] = [
+    "--print",
+    "--setting-sources",
+    "user",
+    "--safe-mode",
+    "--strict-mcp-config",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+];
+
+/// [`ARGS`] for an agent that gets tools of Globe's, which safe mode would switch
+/// off. No settings file counts here, and Globe passes [`own_settings`] itself.
+pub(crate) fn args_with_tools() -> impl Iterator<Item = &'static str> {
+    let args = ARGS.into_iter().filter(|arg| *arg != "--safe-mode");
+    args.map(|arg| if arg == "user" { "" } else { arg })
+}
+
+/// What the user's own settings in `file` say, without what safe mode keeps out.
+/// `foreign` names variables that would tie the agent to another CLI.
+pub(crate) fn own_settings(file: &Path, foreign: &[&str]) -> serde_json::Map<String, Value> {
+    let read = std::fs::read(file).ok();
+    let read = read.and_then(|text| serde_json::from_slice(&text).ok());
+    let mut own: serde_json::Map<_, _> = read.unwrap_or_default();
+    for custom in [
+        "agent",
+        "enabledPlugins",
+        "extraKnownMarketplaces",
+        "hooks",
+        "outputStyle",
+        "pluginConfigs",
+        "statusLine",
+    ] {
+        own.remove(custom);
+    }
+    if let Some(Value::Object(env)) = own.get_mut("env") {
+        env.retain(|name, _| !foreign.contains(&name.as_str()));
+    }
+    own
+}
 
 /// One stdout line, parsed. A line of a type this module does not know still
 /// parses, and decodes to [`Event::Unrecognized`].
@@ -25,7 +77,40 @@ pub struct Incoming(Parsed);
 #[derive(Debug)]
 enum Parsed {
     Known(Wire),
-    Unknown(String),
+    Unknown {
+        kind: String,
+        /// The id, if it is a request, which the CLI waits to have answered.
+        request: Option<String>,
+    },
+}
+
+impl Incoming {
+    /// The id of the host's own request that this line answers.
+    pub(crate) fn answers(&self) -> Option<&str> {
+        match &self.0 {
+            Parsed::Known(Wire::ControlResponse { response }) => Some(&response.request_id),
+            _ => None,
+        }
+    }
+
+    /// The answer to a request that this module does not know, without which the
+    /// agent would wait for ever.
+    pub(crate) fn refusal(&self) -> Option<String> {
+        let Parsed::Unknown {
+            request: Some(request),
+            ..
+        } = &self.0
+        else {
+            return None;
+        };
+        let line = HostWire::ControlResponse {
+            response: Reply::Error {
+                request_id: request.clone(),
+                error: "Globe can't answer this request.".to_owned(),
+            },
+        };
+        Some(serde_json::to_string(&line).expect("host lines hold only strings and JSON values"))
+    }
 }
 
 /// The line is not JSON.
@@ -49,7 +134,12 @@ pub fn parse(line: &str) -> Result<Incoming, NotJson> {
         return Ok(Incoming(Parsed::Known(wire)));
     }
     let value: Value = serde_json::from_str(line).map_err(NotJson)?;
-    Ok(Incoming(Parsed::Unknown(kind_of(&value))))
+    let request = value["request_id"].as_str();
+    let request = request.filter(|_| value["type"] == "control_request");
+    Ok(Incoming(Parsed::Unknown {
+        kind: kind_of(&value),
+        request: request.map(str::to_owned),
+    }))
 }
 
 /// Names a line this module does not know by its discriminating fields, such
@@ -80,6 +170,8 @@ fn kind_of(value: &Value) -> String {
 #[derive(Debug, Default)]
 pub struct Decoder {
     next_block: u64,
+    /// What runs in the background, as the CLI last listed it.
+    tasks: Vec<Task>,
     /// Blocks that streamed, by the API message they belong to, in the order
     /// they started.
     messages: HashMap<String, Vec<StreamedBlock>>,
@@ -97,6 +189,7 @@ impl Decoder {
     /// process takes over the session.
     pub fn restart(&mut self) {
         self.messages.clear();
+        self.tasks.clear();
     }
 
     pub fn new() -> Self {
@@ -114,7 +207,7 @@ impl Decoder {
     pub fn decode(&mut self, incoming: Incoming) -> Vec<Event> {
         let wire = match incoming.0 {
             Parsed::Known(wire) => wire,
-            Parsed::Unknown(kind) => return vec![Event::Unrecognized { kind }],
+            Parsed::Unknown { kind, .. } => return vec![Event::Unrecognized { kind }],
         };
         match wire {
             Wire::System(System::Init {
@@ -126,15 +219,105 @@ impl Decoder {
                 model,
                 cwd,
             }],
-            Wire::System(System::Status | System::ThinkingTokens) => Vec::new(),
+            Wire::System(System::ApiRetry {
+                attempt,
+                max_retries,
+                error_status,
+                error,
+            }) => vec![Event::Retrying(Retry {
+                reason: match (error.as_str(), error_status) {
+                    ("overloaded", _) => "Claude is overloaded.".to_owned(),
+                    ("authentication_failed", _) => {
+                        format!("Claude did not accept your sign-in. Check it under {ACCOUNTS}.")
+                    }
+                    (_, Some(status)) => format!("Claude had a problem (error {status})."),
+                    (_, None) => "No connection to Claude.".to_owned(),
+                },
+                attempt: Some((attempt, max_retries)),
+            })],
+            Wire::System(System::BackgroundTasksChanged { tasks }) => {
+                let known = std::mem::take(&mut self.tasks);
+                self.tasks = tasks
+                    .into_iter()
+                    .map(|task| task.with_call(&known))
+                    .collect();
+                vec![self.background()]
+            }
+            // The list comes first and doesn't say which call started what.
+            Wire::System(System::TaskStarted {
+                task_id,
+                tool_use_id: Some(call),
+            }) => match self.tasks.iter_mut().find(|t| t.id.as_str() == task_id) {
+                Some(task) => {
+                    task.call = Some(ToolCallId::new(call));
+                    vec![self.background()]
+                }
+                None => Vec::new(),
+            },
+            // The call that started it has a result already, which says that it
+            // runs. This one says how it went. A subagent that the main agent waits
+            // for isn't listed, and its call gets a result of its own.
+            Wire::System(System::TaskNotification {
+                task_id,
+                tool_use_id: Some(call),
+                status,
+                summary,
+            }) if self.tasks.iter().any(|t| t.id.as_str() == task_id) => {
+                vec![Event::ToolFinished {
+                    call: ToolCallId::new(call),
+                    output: match status.as_str() {
+                        "stopped" => "Stopped.".to_owned(),
+                        _ => summary,
+                    },
+                    // The user stopping it is no failure.
+                    is_error: status == "failed",
+                }]
+            }
+            Wire::System(
+                System::Status
+                | System::ThinkingTokens
+                | System::UiInvalidate
+                | System::TaskStarted { .. }
+                | System::TaskNotification { .. }
+                | System::TaskProgress
+                | System::TaskUpdated,
+            ) => Vec::new(),
+            // Its whole blocks follow, and those are enough for a subagent.
+            Wire::StreamEvent {
+                parent_tool_use_id: Some(_),
+                ..
+            } => Vec::new(),
             Wire::StreamEvent {
                 api_message_id,
                 event,
+                ..
             } => self
                 .stream_event(api_message_id, event)
                 .into_iter()
                 .collect(),
-            Wire::Assistant { message, aborted } => message
+            Wire::Assistant {
+                message,
+                aborted,
+                parent_tool_use_id: Some(parent),
+                ..
+            } => message
+                .content
+                .into_iter()
+                .map(|content| Event::SubagentBlock {
+                    parent: ToolCallId::new(parent.clone()),
+                    block: self.settle(&message.id),
+                    content: content.into(),
+                    aborted,
+                })
+                .collect(),
+            // The result repeats it as the reason that the turn failed.
+            Wire::Assistant {
+                is_api_error_message: true,
+                ..
+            } => Vec::new(),
+            Wire::Assistant {
+                message, aborted, ..
+            } => message
                 .content
                 .into_iter()
                 .map(|content| Event::BlockCompleted {
@@ -143,7 +326,11 @@ impl Decoder {
                     aborted,
                 })
                 .collect(),
-            Wire::User { message } => message
+            Wire::User {
+                message,
+                parent_tool_use_id,
+                tool_use_result,
+            } => message
                 .content
                 .into_iter()
                 .filter_map(|block| match block {
@@ -153,9 +340,16 @@ impl Decoder {
                         is_error,
                     } => Some(Event::ToolFinished {
                         call: ToolCallId::new(tool_use_id),
-                        output: content.into_text(),
+                        // The CLI's own words here are instructions for the model.
+                        output: match tool_use_result["isAsync"].as_bool() {
+                            Some(true) => "It works in the background.".to_owned(),
+                            _ => content.into_text(),
+                        },
                         is_error,
                     }),
+                    // The prompt that the main agent wrote for a subagent, which the
+                    // call that started it holds already.
+                    UserBlock::Text { .. } if parent_tool_use_id.is_some() => None,
                     UserBlock::Text { text } if INTERRUPTION_NOTES.contains(&text.as_str()) => None,
                     UserBlock::Text { .. } => Some(Event::Unrecognized {
                         kind: "user/text".to_owned(),
@@ -170,27 +364,53 @@ impl Decoder {
                         input,
                         tool_use_id,
                         description,
+                        permission_suggestions,
+                        blocked_path,
+                        decision_reason,
                     },
-            } => vec![Event::RequestOpened {
-                request: RequestId::new(request_id),
-                call: ToolCallId::new(tool_use_id),
-                ask: ask(tool_name, input, description),
-            }],
+            } => {
+                let stopped_at_path = blocked_path.is_some();
+                let why = Why {
+                    // What it says of every command it has to ask about.
+                    reason: decision_reason
+                        .as_str()
+                        .filter(|reason| *reason != "This command requires approval")
+                        .map(str::to_owned),
+                    path: blocked_path,
+                };
+                let grants = offered(&tool_name, &permission_suggestions, stopped_at_path);
+                vec![Event::RequestOpened {
+                    request: RequestId::new(request_id),
+                    call: ToolCallId::new(tool_use_id),
+                    ask: ask(tool_name, input, description, grants, Box::new(why)),
+                }]
+            }
             Wire::ControlCancelRequest { request_id } => vec![Event::RequestWithdrawn {
                 request: RequestId::new(request_id),
             }],
-            Wire::ControlResponse | Wire::RateLimitEvent => Vec::new(),
+            Wire::ControlResponse { .. } | Wire::RateLimitEvent => Vec::new(),
             Wire::Result(result) => {
                 let lost =
                     result.startup_failure_reason.as_deref() == Some("resume_target_not_found");
+                let own = result
+                    .origin
+                    .as_ref()
+                    .is_some_and(|o| o.kind == "task-notification");
                 let finished = Event::TurnFinished {
                     outcome: result.outcome(),
                 };
                 lost.then_some(Event::ResumeFailed)
                     .into_iter()
+                    .chain(own.then_some(Event::TurnUnprompted))
                     .chain([finished])
                     .collect()
             }
+        }
+    }
+
+    fn background(&self) -> Event {
+        Event::Background {
+            tasks: self.tasks.clone(),
         }
     }
 
@@ -269,6 +489,25 @@ pub(crate) const EDIT: [&str; 2] = ["old_string", "new_string"];
 /// The fields that best say what a call without a file or a command did.
 pub(crate) const SUMMARY: [&str; 5] = ["pattern", "url", "query", "description", "prompt"];
 
+/// The tool that asks the user something.
+pub(crate) const QUESTION: &str = "AskUserQuestion";
+
+/// The questions in the input of [`QUESTION`].
+pub(crate) fn questions(input: &Value) -> Option<Vec<Question>> {
+    input.get("questions")?;
+    let parsed = QuestionsInput::deserialize(input).ok()?;
+    Some(parsed.questions.into_iter().map(Into::into).collect())
+}
+
+/// What the user chose for each question of an answer that
+/// [`answer_questions`] made.
+pub(crate) fn answers(input: &Value) -> Option<Vec<String>> {
+    let answers = input.get("answers")?;
+    let chosen = questions(input)?.into_iter();
+    let chosen = chosen.map(|q| answers[&q.text].as_str().unwrap_or_default().to_owned());
+    Some(chosen.collect())
+}
+
 /// The files that a call's input names.
 pub(crate) fn files(input: &Value) -> impl Iterator<Item = &str> {
     FILES.into_iter().filter_map(|name| input[name].as_str())
@@ -279,37 +518,148 @@ const INTERRUPTION_NOTES: [&str; 2] = [
     "[Request interrupted by user for tool use]",
 ];
 
-fn ask(tool: String, input: Value, description: Option<String>) -> Ask {
-    if tool == "AskUserQuestion"
-        && let Ok(parsed) = QuestionsInput::deserialize(&input)
-    {
-        return Ask::Question {
-            questions: parsed.questions.into_iter().map(Into::into).collect(),
-            input,
+/// What the CLI's `permission_suggestions` would grant. A suggestion with a
+/// kind, value or field not listed here is left out whole, so nothing is sent
+/// back that the user wasn't shown.
+fn suggested(suggestion: &Value) -> Option<Vec<Grant>> {
+    let fields = suggestion.as_object()?;
+    let only = |known: &[&str]| {
+        let mut others = fields
+            .keys()
+            .filter(|k| *k != "type" && *k != "destination");
+        others.all(|k| known.contains(&k.as_str()))
+    };
+    let text = |value: &Value| value.as_str().filter(|t| !t.is_empty()).map(str::to_owned);
+    let grants: Vec<Grant> = match fields.get("type")?.as_str()? {
+        "addRules" if only(&["rules", "behavior"]) && suggestion["behavior"] == "allow" => {
+            let rules = suggestion["rules"].as_array()?.iter().map(|rule| {
+                let fields = rule.as_object()?;
+                let known = fields.keys().all(|k| k == "toolName" || k == "ruleContent");
+                let tool = text(&rule["toolName"]).filter(|_| known)?;
+                let rule = match fields.get("ruleContent") {
+                    Some(content) => Some(text(content)?),
+                    None => None,
+                };
+                Some(Grant::Tool { tool, rule })
+            });
+            rules.collect::<Option<_>>()?
+        }
+        "addDirectories" if only(&["directories"]) => {
+            let folders = suggestion["directories"].as_array()?.iter();
+            let folders = folders.map(|folder| Some(Grant::Folder(text(folder)?)));
+            folders.collect::<Option<_>>()?
+        }
+        "setMode" if only(&["mode"]) && suggestion["mode"] == "acceptEdits" => vec![Grant::Edits],
+        _ => return None,
+    };
+    Some(grants)
+}
+
+/// What to offer for a request. A `Bash` command is stopped at a path when it
+/// writes or reads outside what the session may. A rule for the command allows
+/// the command and not the path, so without something that covers the path the
+/// same command would be asked again.
+fn offered(tool: &str, suggestions: &[Value], stopped_at_path: bool) -> Vec<Grant> {
+    let grants: Vec<Grant> = suggestions.iter().filter_map(suggested).flatten().collect();
+    let covers_path = grants.iter().any(|grant| match grant {
+        Grant::Edits => true,
+        Grant::Tool { tool, .. } => ["Read", "Edit", "Write"].contains(&tool.as_str()),
+        _ => false,
+    });
+    if tool == "Bash" && stopped_at_path && !covers_path {
+        return Vec::new();
+    }
+    grants
+}
+
+/// The grants as the CLI's permission updates, for this session and no longer.
+fn permission_updates(grants: &[Grant]) -> Vec<Value> {
+    let mut updates = Vec::<Value>::new();
+    for grant in grants {
+        let (kind, list, item) = match grant {
+            Grant::Tool { tool, rule } => {
+                let mut item = json!({ "toolName": tool });
+                if let Some(rule) = rule {
+                    item["ruleContent"] = json!(rule);
+                }
+                ("addRules", "rules", item)
+            }
+            Grant::Folder(folder) => ("addDirectories", "directories", json!(folder)),
+            Grant::Edits => {
+                updates.push(json!({
+                    "type": "setMode", "mode": "acceptEdits", "destination": "session"
+                }));
+                continue;
+            }
+            // Codex's own, which Claude Code never offers.
+            Grant::Files(_) | Grant::Command { .. } | Grant::Host { .. } => continue,
         };
+        match updates.last_mut() {
+            Some(update) if update["type"] == kind => {
+                let items = update[list].as_array_mut().expect("written below");
+                items.push(item);
+            }
+            _ => {
+                let mut update = json!({ "type": kind, "destination": "session" });
+                update[list] = json!([item]);
+                if kind == "addRules" {
+                    update["behavior"] = json!("allow");
+                }
+                updates.push(update);
+            }
+        }
+    }
+    updates
+}
+
+fn ask(
+    tool: String,
+    input: Value,
+    description: Option<String>,
+    grants: Vec<Grant>,
+    why: Box<Why>,
+) -> Ask {
+    if tool == QUESTION
+        && let Some(questions) = questions(&input)
+    {
+        return Ask::Question { questions, input };
     }
     Ask::Permission {
         tool,
         input,
         description,
+        grants,
+        why,
     }
 }
 
 /// Encodes `command` as the line the host writes to stdin, without the
-/// newline. The agent reads `note` ahead of a prompt. `interrupt_id` names an
-/// interrupt, and is unused for other commands. Give each interrupt that is
-/// still open a different one.
-pub fn encode(command: &Command, note: Option<&str>, interrupt_id: &str) -> String {
+/// newline. `interrupt_id` names an interrupt, and is unused for other
+/// commands. Give each interrupt that is still open a different one. The agent
+/// reads `note` ahead of a prompt. `pictures` are what the prompt shows.
+pub fn encode(
+    command: &Command,
+    note: Option<&str>,
+    pictures: Vec<Image>,
+    interrupt_id: &str,
+) -> String {
     let line = match command {
-        Command::Prompt(text) => HostWire::User {
+        Command::Prompt(said) => HostWire::User {
             message: Prompt {
                 role: Role::User,
-                content: match note {
-                    None => Content::Text(text.clone()),
-                    Some(note) => Content::Blocks(vec![
-                        TextBlock::Text { text: note.into() },
-                        TextBlock::Text { text: text.clone() },
-                    ]),
+                content: match note.is_none() && pictures.is_empty() {
+                    true => PromptContent::Text(said.clone()),
+                    // The model does better with the pictures first.
+                    false => {
+                        let text = |text: &str| HostBlock::Text { text: text.into() };
+                        let shown = pictures
+                            .into_iter()
+                            .map(|source| HostBlock::Image { source });
+                        // The API refuses a block of text with nothing in it.
+                        let said = (!said.trim().is_empty()).then(|| text(said));
+                        let note = note.map(text).into_iter();
+                        PromptContent::Blocks(note.chain(shown).chain(said).collect())
+                    }
                 },
             },
         },
@@ -319,6 +669,11 @@ pub fn encode(command: &Command, note: Option<&str>, interrupt_id: &str) -> Stri
                 response: match decision {
                     Decision::Allow { input } => Behavior::Allow {
                         updated_input: input.clone(),
+                        updated_permissions: None,
+                    },
+                    Decision::AllowForSession { input, grants } => Behavior::Allow {
+                        updated_input: input.clone(),
+                        updated_permissions: Some(permission_updates(grants)),
                     },
                     Decision::Deny { message } => Behavior::Deny {
                         message: message.clone(),
@@ -329,6 +684,18 @@ pub fn encode(command: &Command, note: Option<&str>, interrupt_id: &str) -> Stri
         Command::Interrupt => HostWire::ControlRequest {
             request_id: interrupt_id.to_owned(),
             request: HostRequest::Interrupt,
+        },
+    };
+    serde_json::to_string(&line).expect("host lines hold only strings and JSON values")
+}
+
+/// The line that ends one background task. An interrupt ends subagents too, but
+/// it leaves commands running.
+pub(crate) fn stop_task(task: &TaskId, request_id: String) -> String {
+    let line = HostWire::ControlRequest {
+        request_id,
+        request: HostRequest::StopTask {
+            task_id: task.as_str().to_owned(),
         },
     };
     serde_json::to_string(&line).expect("host lines hold only strings and JSON values")
@@ -354,6 +721,7 @@ pub fn answer_questions(input: &Value, chosen: &[(&str, &str)]) -> Decision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostLine {
     pub command: Command,
+    pub pictures: Vec<Image>,
     /// The interrupt's id, to give [`encode`] when writing the line again.
     pub interrupt_id: Option<String>,
 }
@@ -361,17 +729,24 @@ pub struct HostLine {
 /// Reads back a line [`encode`] could have written. `None` for anything else.
 #[cfg(feature = "test-support")]
 pub fn parse_host_line(line: &str) -> Option<HostLine> {
+    let mut pictures = Vec::new();
     let (command, interrupt_id) = match serde_json::from_str(line).ok()? {
         HostWire::User { message } => {
-            let text = match message.content {
-                Content::Text(text) => text,
-                // The prompt comes last, after the note.
-                Content::Blocks(mut blocks) => {
-                    let TextBlock::Text { text } = blocks.pop()?;
-                    text
+            let mut said = String::new();
+            match message.content {
+                PromptContent::Text(text) => said = text,
+                PromptContent::Blocks(blocks) => {
+                    for block in blocks {
+                        // What the user said comes last, after a note.
+                        said.clear();
+                        match block {
+                            HostBlock::Image { source } => pictures.push(source),
+                            HostBlock::Text { text } => said = text,
+                        }
+                    }
                 }
-            };
-            (Command::Prompt(text), None)
+            }
+            (Command::Prompt(said), None)
         }
         HostWire::ControlResponse {
             response:
@@ -383,9 +758,21 @@ pub fn parse_host_line(line: &str) -> Option<HostLine> {
             Command::Answer {
                 request: RequestId::new(request_id),
                 decision: match response {
-                    Behavior::Allow { updated_input } => Decision::Allow {
-                        input: updated_input,
-                    },
+                    Behavior::Allow {
+                        updated_input: input,
+                        updated_permissions: None,
+                    } => Decision::Allow { input },
+                    Behavior::Allow {
+                        updated_input: input,
+                        updated_permissions: Some(updates),
+                    } => {
+                        if updates.iter().any(|u| u["destination"] != "session") {
+                            return None;
+                        }
+                        let grants = updates.iter().map(suggested).collect::<Option<Vec<_>>>()?;
+                        let grants = grants.concat();
+                        Decision::AllowForSession { input, grants }
+                    }
                     Behavior::Deny { message } => Decision::Deny { message },
                 },
             },
@@ -395,10 +782,14 @@ pub fn parse_host_line(line: &str) -> Option<HostLine> {
             request_id,
             request: HostRequest::Interrupt,
         } => (Command::Interrupt, Some(request_id)),
-        HostWire::ControlRequest { .. } => return None,
+        HostWire::ControlRequest { .. }
+        | HostWire::ControlResponse {
+            response: Reply::Error { .. },
+        } => return None,
     };
     Some(HostLine {
         command,
+        pictures,
         interrupt_id,
     })
 }
@@ -586,14 +977,23 @@ enum Wire {
     StreamEvent {
         api_message_id: String,
         event: StreamEvent,
+        parent_tool_use_id: Option<String>,
     },
     Assistant {
         message: AssistantMessage,
         #[serde(default)]
         aborted: bool,
+        /// Claude Code wrote this in place of the model.
+        #[serde(default)]
+        is_api_error_message: bool,
+        /// The call that started the subagent whose line this is.
+        parent_tool_use_id: Option<String>,
     },
     User {
         message: UserMessage,
+        parent_tool_use_id: Option<String>,
+        #[serde(default)]
+        tool_use_result: Value,
     },
     ControlRequest {
         request_id: String,
@@ -602,9 +1002,16 @@ enum Wire {
     ControlCancelRequest {
         request_id: String,
     },
-    ControlResponse,
+    ControlResponse {
+        response: Answered,
+    },
     RateLimitEvent,
     Result(TurnResult),
+}
+
+#[derive(Debug, Deserialize)]
+struct Answered {
+    request_id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -617,6 +1024,49 @@ enum System {
     },
     Status,
     ThinkingTokens,
+    UiInvalidate,
+    ApiRetry {
+        attempt: u32,
+        max_retries: u32,
+        /// Missing when no answer came at all.
+        error_status: Option<u16>,
+        error: String,
+    },
+    BackgroundTasksChanged {
+        tasks: Vec<ListedTask>,
+    },
+    TaskStarted {
+        task_id: String,
+        tool_use_id: Option<String>,
+    },
+    TaskProgress,
+    TaskUpdated,
+    TaskNotification {
+        task_id: String,
+        tool_use_id: Option<String>,
+        status: String,
+        #[serde(default)]
+        summary: String,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+struct ListedTask {
+    task_id: String,
+    #[serde(default)]
+    description: String,
+}
+
+impl ListedTask {
+    /// Keeps what an earlier list has learned about the task.
+    fn with_call(self, known: &[Task]) -> Task {
+        let known = known.iter().find(|task| task.id.as_str() == self.task_id);
+        Task {
+            call: known.and_then(|task| task.call.clone()),
+            id: TaskId::new(self.task_id),
+            description: self.description,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -749,6 +1199,13 @@ enum ControlRequest {
         input: Value,
         tool_use_id: String,
         description: Option<String>,
+        #[serde(default)]
+        permission_suggestions: Vec<Value>,
+        /// Present when a path, not only the tool, is what needs approval.
+        blocked_path: Option<String>,
+        /// Why the CLI asks, in words.
+        #[serde(default)]
+        decision_reason: Box<Value>,
     },
 }
 
@@ -797,7 +1254,18 @@ struct TurnResult {
     is_error: bool,
     terminal_reason: Option<String>,
     errors: Option<Vec<String>>,
+    /// The reply, or why there is none.
+    result: Option<String>,
+    api_error: Option<String>,
+    api_error_type: Option<String>,
     startup_failure_reason: Option<String>,
+    /// What started the turn, if it was no prompt of the host.
+    origin: Option<Origin>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Origin {
+    kind: String,
 }
 
 impl TurnResult {
@@ -805,10 +1273,26 @@ impl TurnResult {
         match self.terminal_reason.as_deref() {
             Some("aborted_streaming" | "aborted_tools") => Outcome::Interrupted,
             _ if self.is_error => Outcome::Failed {
-                errors: self.errors.unwrap_or_default(),
+                errors: self.reasons(),
             },
             _ => Outcome::Completed,
         }
+    }
+
+    fn reasons(self) -> Vec<String> {
+        if self.api_error.as_deref() == Some("no_credential") {
+            return vec![format!(
+                "Claude Code is signed out. Sign in under {ACCOUNTS}, then send your message again."
+            )];
+        }
+        let mut reasons = self.errors.unwrap_or_default();
+        if reasons.is_empty() {
+            reasons.extend(self.result.filter(|text| !text.trim().is_empty()));
+        }
+        if self.api_error_type.as_deref() == Some("authentication_error") {
+            reasons.push(format!("Check your sign-in under {ACCOUNTS}."));
+        }
+        reasons
     }
 }
 
@@ -832,21 +1316,53 @@ enum HostWire {
 #[derive(Debug, Serialize, Deserialize)]
 struct Prompt {
     role: Role,
-    content: Content,
+    content: PromptContent,
 }
 
-/// Plain text, unless a note goes ahead of the prompt.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(untagged)]
-enum Content {
+enum PromptContent {
     Text(String),
-    Blocks(Vec<TextBlock>),
+    Blocks(Vec<HostBlock>),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-enum TextBlock {
+enum HostBlock {
+    Image { source: Image },
     Text { text: String },
+}
+
+/// A picture inside a message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Image {
+    Base64 { media_type: String, data: String },
+}
+
+impl Image {
+    /// Reads the file of a picture. It is a PNG, or a JPEG by its name.
+    pub(crate) fn read(path: &Path) -> io::Result<Self> {
+        let jpeg = path.extension().is_some_and(|kind| kind == "jpg");
+        Ok(Self::Base64 {
+            media_type: if jpeg { "image/jpeg" } else { "image/png" }.to_owned(),
+            data: base64(&std::fs::read(path)?),
+        })
+    }
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for three in bytes.chunks(3) {
+        let byte = |i: usize| u32::from(three.get(i).copied().unwrap_or_default());
+        let bits = byte(0) << 16 | byte(1) << 8 | byte(2);
+        for i in 0..4 {
+            let digit = DIGITS[(bits >> (18 - 6 * i) & 63) as usize];
+            text.push(if i > three.len() { '=' } else { digit.into() });
+        }
+    }
+    text
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -862,6 +1378,10 @@ enum Reply {
         request_id: String,
         response: Behavior,
     },
+    Error {
+        request_id: String,
+        error: String,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -870,6 +1390,8 @@ enum Behavior {
     Allow {
         #[serde(rename = "updatedInput")]
         updated_input: Value,
+        #[serde(rename = "updatedPermissions", skip_serializing_if = "Option::is_none")]
+        updated_permissions: Option<Vec<Value>>,
     },
     Deny {
         message: String,
@@ -883,4 +1405,5 @@ enum HostRequest {
     Initialize,
     GetSettings,
     SetModel { model: String },
+    StopTask { task_id: String },
 }

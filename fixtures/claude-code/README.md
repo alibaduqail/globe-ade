@@ -6,6 +6,8 @@ These are examples, not a contract. Every statement below is true of these files
 
 Re-record with `scripts/record-claude-session.py fixtures/claude-code`. It spends a little of the signed-in account's usage, about two cents for all scenarios.
 
+The scenarios under "Without an account" were recorded on 2026-12-25 from version 2.1.358. There the installed CLI talks to [`stand_in_api.py`](../../scripts/stand_in_api.py) on the same machine, which answers in place of the Anthropic API. Every line that the CLI wrote is real. The model's words, the errors and the limit's headers are made up, so these files show what the CLI does with them and not what the service sends.
+
 ## File format
 
 One JSON object per line:
@@ -44,16 +46,39 @@ One JSON object per line:
 | `resume-1.jsonl`, `resume-2.jsonl` | Two processes. The second starts with `--resume <session id>` and remembers the first. |
 | `resume-missing.jsonl` | A process started with `--resume` and a session id that does not exist. |
 | `models.jsonl` | The host asks which models the account can use, switches to one and asks what it would run at. It sends no prompt, so no session starts. Recorded on 2026-12-22 from version 2.1.356. |
+| `session-rule-1.jsonl`, `session-rule-2.jsonl` | The host allows a command for the session with what the CLI suggests. The same command is not asked again, and a different one is. A redirect is asked again. The resumed process asks for the first command again. Recorded on 2026-12-24 from version 2.1.358. |
+| `session-edits-1.jsonl`, `session-edits-2.jsonl` | The host allows a `Write` for the session. The next `Write` and an `rm` are not asked. The resumed process asks for a `Write` again. Recorded on 2026-12-24 from version 2.1.358. |
+
+### Without an account
+
+| File | What happens |
+|---|---|
+| `usage-limit.jsonl` | The service refuses the prompt because the subscription's five-hour limit is reached. |
+| `api-error.jsonl` | The service calls the request invalid. |
+| `signed-out.jsonl` | The CLI has no sign-in. |
+| `pictures.jsonl` | A prompt with two pictures and words, then one with a picture alone. The stand-in for the API names a color only if a picture reached it. Claude Code passed both prompts on. |
+| `retry.jsonl` | The service is overloaded for the first three tries, and then answers. |
+| `refused-request.jsonl` | The agent asks to run a command. The host answers with an error, as for a request that it doesn't know. |
+| `subagent.jsonl` | The agent starts a subagent and waits for it. The subagent asks to run a command. |
+| `background-agents.jsonl` | The agent starts two subagents and ends its turn. The second one asks to run a command and gets its answer only after the first one has ended and the agent has reported on it. |
+| `background-command.jsonl` | The agent starts a command in the background and ends its turn. The command ends, and the CLI starts a turn by itself. |
+| `background-interrupt.jsonl` | The same. The host interrupts the turn that the CLI started. |
+| `background-prompt.jsonl` | The same. The host sends a prompt just as the CLI starts that turn. |
+| `background-stop.jsonl` | The agent leaves a subagent, which waits for an answer, and a command. The host interrupts, then stops the command. |
 
 ## How the CLI was started
 
 ```sh
-claude --print --model haiku --safe-mode --strict-mcp-config \
+claude --print --model haiku --setting-sources user --safe-mode --strict-mcp-config \
   --input-format stream-json --output-format stream-json \
   --include-partial-messages --verbose
 ```
 
 `models` adds `--no-session-persistence`. Scenarios in which the host answers a request, and the two that name a permission mode, add `--permission-prompt-tool stdio`. That flag changes what the session offers. With it, `init` lists 30 tools instead of 25. The extra ones are `AskUserQuestion`, `EnterPlanMode`, `ExitPlanMode`, `SendToProject` and `SendToProjectContext`.
+
+The scenarios without an account add `--permission-prompt-tool stdio --permission-mode manual`. They run with an empty settings folder and `TZ=UTC`.
+
+`--setting-sources user` keeps out the project's own `.claude/settings.json`, which can name a command and a server that the CLI would use without asking. Recordings made up to 2026-12-25 ran without it, in folders that have no such file.
 
 `--safe-mode` and `--strict-mcp-config` turn off the user's plugins, skills, hooks, and MCP servers. A normal session in a real project will have more tools and may emit messages these files do not contain.
 
@@ -84,7 +109,7 @@ claude --print --model haiku --safe-mode --strict-mcp-config \
 | `rate_limit_event` | | The account's rate-limit state. |
 | `result` | `success`, `error_during_execution` | The end of a turn. |
 
-- `init` is emitted at the start of every turn, not once per process. The 19 turns that started have 19 `init` lines.
+- `init` is emitted at the start of every turn, not once per process. The 29 turns that started have 29 `init` lines.
 - `uuid` and `session_id` are on most lines but not all. Lines the host writes have neither, and neither do `control_request`, `control_response` and `control_cancel_request`. A control line is tied to its exchange by `request_id`.
 - No line carries a sequence number. `result_index` numbers results within one process and says nothing about the lines between them. globe must number events itself as it reads them.
 
@@ -95,7 +120,7 @@ claude --print --model haiku --safe-mode --strict-mcp-config \
 - A tool call's input streams as fragments of JSON text in `input_json_delta.partial_json`. A fragment can split a string anywhere, including in the middle of a file path.
 - One model message with several blocks produces several `assistant` lines with the same `message.id`, one per block.
 - In every case here, the `assistant` line for a block arrives just before that block's `content_block_stop`.
-- Joining a block's deltas reproduces its `assistant` snapshot. This held for all 26 blocks in these files. The one thinking block has empty visible thinking, so joining real thinking text is not tested.
+- Joining a block's deltas reproduces its `assistant` snapshot. This held for all 54 blocks in these files. The one thinking block has empty visible thinking, so joining real thinking text is not tested.
 - Pace in `text.jsonl`: 24 chunks in 0.47 seconds, about 51 chunks per second and 13.5 characters per chunk.
 
 ### Tools
@@ -108,7 +133,7 @@ claude --print --model haiku --safe-mode --strict-mcp-config \
 
 ### Requests to the host
 
-- The request is a `control_request` with `request.subtype: "can_use_tool"`. All four requests here have `tool_name`, `display_name`, `input` and `tool_use_id`. The `Bash` requests also have `description` and `permission_suggestions`, and two of the three have `blocked_path`. Treat every field beyond the first four as optional.
+- The request is a `control_request` with `request.subtype: "can_use_tool"`. All 11 requests here have `tool_name`, `display_name`, `input` and `tool_use_id`. All but the question also have `description` and `permission_suggestions`, and the four for a command that redirects output have `blocked_path`. Treat every field beyond the first four as optional.
 - The request arrives around the end of the tool call's block. The model's message then finishes at once: `message_delta` and `message_stop` follow within 2 milliseconds, before the host has answered.
 - While the host decides, the CLI emits nothing. In `permission-allow.jsonl` there is a silent gap of 1.5 seconds between the request and the answer.
 - `--permission-mode` decides what is asked. `init` reports the mode as `permissionMode`: `auto` and `bypassPermissions` by the same name, and `default` when the flag is `manual` or absent. `claude --help` lists `manual` and not `default`.
@@ -119,6 +144,18 @@ claude --print --model haiku --safe-mode --strict-mcp-config \
 - To deny, the inner response is `{"behavior": "deny", "message": "<reason>"}`. The agent receives a `tool_result` with `is_error: true` and the reason as its content. The turn still ends in `result` with `subtype: "success"`, and the denial is listed in `permission_denials`.
 - The tool result's `tool_result_meta` records the decision: `accept` after an allow, `reject` after a deny.
 - A question to the user uses the same request, with `tool_name: "AskUserQuestion"`, `requires_user_interaction: true`, and the questions and their options in `input`. The host answers with `allow` and an `updatedInput` that repeats the input and adds `answers`, a map from each question's text to the chosen option's label.
+
+- The host can also answer with `{"subtype": "error", "request_id": "<from the request>", "error": "<why>"}`. The tool call then fails with that text and the agent goes on. The CLI answers a request that it doesn't know in the same form.
+
+### Allowing for the session
+
+- A request may carry `permission_suggestions`. To accept them, the host adds `updatedPermissions` to the allow answer, a list of the same objects.
+- Three kinds were seen. `addRules` has `rules`, each a `toolName` and a `ruleContent`, and a `behavior`. `addDirectories` has `directories`. `setMode` has a `mode`, here `acceptEdits`.
+- Each has a `destination`. The CLI suggests `localSettings` for a `Bash` rule, which writes a file into the project. The host sends `session` instead. With `session`, neither scenario left a `.claude` folder in the project.
+- The rule for `python3 -c "print(6 * 7)"` stopped the next request for that command and not one for `print(6 * 8)`.
+- `date > first.txt` came with `blocked_path`, a rule for the command and `addDirectories`. All of it was sent and the same command was asked again. The rule allows the command and nothing offered allows writing the file.
+- `setMode` `acceptEdits` changes the session's mode. The CLI says so in a `system` `status` line with `permissionMode`, and the next `init` reports `acceptEdits`. `rm second.txt` then ran unasked, although no `Write` was involved.
+- Neither a rule nor the mode outlived its process. `--resume` with `--permission-mode manual` asked again.
 
 ### Interrupt
 
@@ -151,6 +188,36 @@ The host writes `{"type": "control_request", "request_id": "<any>", "request": {
 
 - A turn that the process survives ends with exactly one `result`. It carries `subtype`, `is_error`, `terminal_reason`, `stop_reason`, `num_turns`, `result_index`, `total_cost_usd`, `usage` and `duration_ms`. A success also has the final text in `result`, equal to the last text block.
 
+### Subagents
+
+- The `Agent` tool runs in the background unless its input has `run_in_background: false`.
+- Every line about a subagent has `parent_tool_use_id`, the id of the `Agent` call that started it. On all other lines that field is null or missing. Its permission requests don't have the field, and carry `agent_id` instead.
+- A subagent's blocks come as whole `assistant` lines. None of them streamed.
+- With one that the agent waited for, its prompt came as a `user` line, its calls came, and its text did not. The text is in the result of the `Agent` call.
+
+### Work in the background
+
+- `system` `background_tasks_changed` lists everything that runs, each time something starts or ends. The list is empty when nothing does. `task_started` follows and says in `tool_use_id` which call started it. A subagent that the agent waits for has a `task_started` with `is_backgrounded: false`, and is not in the list.
+- The call that started it gets a result at once. For a subagent, `tool_use_result.isAsync` is true and the text is addressed to the model.
+- When it ends, `task_notification` has `tool_use_id`, a `status` and a `summary`. The status was `completed`, `failed` or `stopped`. The summary of a subagent that completed is its last text.
+- The `result` of the main turn comes while the rest goes on. A permission request that a subagent has open stays open: there is no `control_cancel_request`, and an answer sent later works.
+- After the end of a background task the CLI starts a turn by itself. Its `init` differs in nothing from that of a prompted turn. Its `result` has `origin: {"kind": "task-notification"}`, and the `result` of a prompted turn has no `origin`.
+- So a host that writes a prompt just before such an `init` can't tell which turn began. In `background-prompt.jsonl` the prompt's own turn is the one after.
+- An `interrupt` in such a turn ends it, and its `result` still has the `origin`.
+- An `interrupt` with no turn open ends every subagent. The requests they had open are withdrawn, `control_response` follows, and there is no `result` and no turn after it. Commands go on.
+- `{"subtype": "stop_task", "task_id": "<from the list>"}` ends one task. For a command that was all. A subagent that was ended this way made the CLI start a turn, in a test that is not recorded here.
+
+### When the service refuses
+
+- The turn ends with a `result` of `subtype: "success"`, `is_error: true` and `terminal_reason: "api_error"`. It has no `errors`. The reason is in `result`, in words for the user.
+- The same words come first as an `assistant` line with `is_api_error_message: true`. No `stream_event` precedes it. It is not a reply.
+- `api_error_status` holds the HTTP status and `api_error_type` the kind of error. `api_error` was `usage_limit_reached` for the limit and `no_credential` without a sign-in, where no request was made and the status is null.
+- A `rate_limit_event` precedes the refusal at a limit. `resetsAt` is in seconds since 1970. The words of the `result` name the same time in the time zone of the machine.
+- Without a sign-in the words are "Not logged in · Please run /login". That command exists only in the CLI's own terminal view.
+- The process stays alive and exits with 1 after stdin closes.
+- `system` `ui_invalidate` starts each of these files. It carries nothing about the session.
+- Before each new try the CLI writes `system` `api_retry` with `attempt`, `max_retries` (10), `retry_delay_ms`, `error_status` and `error`. For a status of 529 the `error` was `overloaded`. In tests that are not recorded here, a 401 gave `authentication_failed` and all ten tries took over three minutes, and a service that can't be reached gave `unknown` with a null status. Nothing else is written while the CLI waits.
+
 ## What this means for globe's model
 
 Four things are separate and need separate state:
@@ -162,12 +229,12 @@ Four things are separate and need separate state:
 
 ## What these recordings do not cover
 
-- Subagents, where `parent_tool_use_id` is set, and tools that run in parallel.
+- Tools that run in parallel, a subagent that starts another one, and a subagent that is given more work after it ended.
 - MCP tools, images, file attachments, hooks, and context compaction.
-- Failures after startup: an API error, a retry, a rate limit that blocks, a crash.
+- What the real service sends with an error or at a limit, a warning before a limit, and a crash.
 - A request to the host that is never answered and never interrupted.
 - Several requests open at once, plan approval, and a late answer to a withdrawn request.
-- Changing the model or the permission mode in the middle of a session.
+- Changing the model in the middle of a session, or a mode other than `acceptEdits`.
 - A model with long visible thinking, or a reply longer than a few hundred characters.
 - Any model but `haiku`, and a session started with the user's normal settings.
 
@@ -188,7 +255,8 @@ These files are committed, so the recorder removes what is personal before writi
 - Every timestamp is moved so the scenario starts at 2026-01-01T00:00:00Z. Gaps between timestamps are kept.
 - In `init`, the lists `plugins`, `skills`, `slash_commands` and `terminal_slash_commands` are emptied, and `messaging_socket_path` is replaced.
 - In the answers in `models.jsonl`, only `models`, `applied.model` and `applied.effort` are kept. The originals also hold the account and its settings.
-- In `rate_limit_event`, `rate_limit_info` keeps only `status` and `rateLimitType`.
+- In `rate_limit_event`, `rate_limit_info` keeps only `status` and `rateLimitType`. Without an account it is kept whole, because its figures are made up.
+- The ids of background tasks and their runs are renumbered too, and their times in milliseconds are moved. The user's number in the path of a task's output is 0.
 - A thinking block's `signature` holds the model's thinking in encrypted form. It is replaced with the word `scrubbed`.
 - In `result`, `credential_expires_at` is replaced with a fixed date.
 

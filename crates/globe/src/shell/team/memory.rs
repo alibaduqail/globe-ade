@@ -1,9 +1,9 @@
 //! The project memory as text to read and edit. Agents write in it too, so what
 //! the user types never replaces text that they have not seen.
-use super::{AMBER, NOTE};
 use crate::{
-    press::{Fixed, Press},
-    shell::{board::Board, settings::button},
+    press::Fixed,
+    shell::board::Board,
+    ui::{self, button},
 };
 use globe_core::readable::visible;
 use gpui::{prelude::*, *};
@@ -89,14 +89,14 @@ impl Memory {
             .debug_selector(|| "memory-changed".into())
             .p(px(11.))
             .rounded(px(10.))
-            .bg(rgb(AMBER).opacity(0.09))
+            .bg(Rgba::from(ui::WARNING).opacity(0.09))
             .flex()
             .flex_col()
             .gap(px(8.))
             .child(
                 div()
                     .text_size(px(13.))
-                    .text_color(rgb(AMBER))
+                    .text_color(ui::WARNING)
                     .child("The memory changed while you were editing. It now says:"),
             )
             .child(
@@ -118,27 +118,19 @@ impl Memory {
                     .gap(px(8.))
                     .child(
                         button("memory-theirs", "Use the new one")
-                            .debug_selector(|| "memory-theirs".into())
-                            .role(Role::Button)
-                            .tab_index(0)
                             .acts_on(Fixed)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let now = this.board.read(cx).memory().to_owned();
                                 this.take(now, window, cx);
                             })),
                     )
-                    .child(
-                        button("memory-mine", "Keep mine")
-                            .debug_selector(|| "memory-mine".into())
-                            .role(Role::Button)
-                            .tab_index(0)
-                            .acts_on(Fixed)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                // Save replaces what the user has just been shown.
-                                this.base = this.board.read(cx).memory().to_owned();
-                                cx.notify();
-                            })),
-                    ),
+                    .child(button("memory-mine", "Keep mine").acts_on(Fixed).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            // Save replaces what the user has just been shown.
+                            this.base = this.board.read(cx).memory().to_owned();
+                            cx.notify();
+                        }),
+                    )),
             )
     }
 }
@@ -151,12 +143,12 @@ impl Render for Memory {
                 .debug_selector(move || id.into())
                 .text_size(px(12.))
                 .line_height(px(18.))
-                .text_color(rgb(NOTE))
+                .text_color(ui::MUTED)
                 .child(words)
         };
         if board.memory_unreadable() {
             let why = "Globe can’t read the project memory, so it leaves the file alone.";
-            return div().child(note("memory-unreadable", why.into()).text_color(rgb(AMBER)));
+            return div().child(note("memory-unreadable", why.into()).text_color(ui::WARNING));
         }
         if board.state().is_none() {
             return div().child(note("memory-loading", "Reading the project memory…".into()));
@@ -185,9 +177,9 @@ impl Render for Memory {
                     .child(Textarea::new(&self.text).aria_label("Project memory")),
             )
             .child(
-                note("memory-size", words).when(size > LIMIT, |note| note.text_color(rgb(AMBER))),
+                note("memory-size", words).when(size > LIMIT, |note| note.text_color(ui::WARNING)),
             )
-            .children(refused.map(|why| note("memory-refused", why).text_color(rgb(0xffafa8))))
+            .children(refused.map(|why| note("memory-refused", why).text_color(ui::DANGER)))
             .when(self.conflict(cx) && !self.saving(cx), |s| {
                 s.child(self.choice(cx))
             })

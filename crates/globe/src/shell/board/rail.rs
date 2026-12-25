@@ -2,9 +2,11 @@
 //! and beside it what the chosen space has: its chat, its tasks and its agents.
 use super::{Place, Spot, post, rows::doing};
 use crate::{
-    logo, models,
+    chat::{self, State as ChatState},
+    glyph, logo, models,
     press::{Fixed, Press, Serial},
-    shell::{SIDEBAR_TOP, Shell, SpaceTip, pane::reusable},
+    shell::{SIDEBAR_TOP, Shell, pane::reusable},
+    ui::{self, Tip},
     work::{self, Part},
 };
 use globe_core::readable::visible;
@@ -40,8 +42,8 @@ pub(in crate::shell) fn badge(name: &'static str, count: usize) -> Div {
         .items_center()
         .justify_center()
         .rounded_full()
-        .bg(rgb(0xf5a3c4))
-        .text_color(rgb(0x331021))
+        .bg(rgb(chat::color(ChatState::Waiting)))
+        .text_color(ui::ON_ACCENT)
         .text_size(px(10.5))
         .font_weight(FontWeight::BOLD)
         .child(match count {
@@ -131,15 +133,8 @@ impl Shell {
                                     .child(space.project.name()),
                             ),
                     )
-                    .children(self.error.map(|message| {
-                        div()
-                            .px(px(9.))
-                            .pb(px(6.))
-                            .text_size(px(12.))
-                            .text_color(rgb(0xffd2c2))
-                            .child(message)
-                    }))
-                    .children(self.host_line(cx))
+                    .children(self.unread_notes(self.active, cx))
+                    .children(self.host_note(cx))
                     .child(
                         uniform_list("talk-lines", lines.len(), rows)
                             .flex_1()
@@ -196,9 +191,9 @@ impl Shell {
                     .role(Role::Button)
                     .aria_selected(selected)
                     .aria_label(tip.clone())
-                    .tooltip(move |_, cx| cx.new(|_| SpaceTip(tip.clone())).into())
+                    .tooltip(Tip::view(tip))
                     .tab_index(0)
-                    .focus_visible(|s| s.border_color(rgb(0xb9a7ff)))
+                    .focus_visible(|s| s.border_color(ui::ACCENT))
                     .relative()
                     .p(px(2.))
                     .rounded(px(12.))
@@ -251,8 +246,10 @@ impl Shell {
                 .gap(px(8.))
                 .rounded(px(8.))
                 .cursor_pointer()
-                .when(selected, |s| s.bg(rgba(0xffffff26)))
-                .hover(|s| s.bg(rgba(0xffffff1f)))
+                .map(|s| match selected {
+                    true => s.bg(ui::SIDE_SELECTED),
+                    false => s.hover(|s| s.bg(ui::SIDE_HOVER)),
+                })
         };
         let quiet = |text: &'static str| {
             div()
@@ -262,7 +259,7 @@ impl Shell {
                 .flex()
                 .items_end()
                 .text_size(px(12.))
-                .text_color(rgba(0xffffffb8))
+                .text_color(ui::SIDE_MUTED)
                 .child(text)
         };
         let space = &self.spaces[self.active];
@@ -281,7 +278,7 @@ impl Shell {
                         svg()
                             .data(include_bytes!("../../../../../assets/status/waiting.svg"))
                             .size(px(14.))
-                            .text_color(rgba(0xffffffd0)),
+                            .text_color(ui::SIDE_MUTED),
                     )
                     .child("Needs you")
                     .child(div().flex_1())
@@ -302,7 +299,7 @@ impl Shell {
                     div()
                         .w(px(14.))
                         .text_center()
-                        .text_color(rgba(0xffffffb8))
+                        .text_color(ui::SIDE_MUTED)
                         .child("#"),
                 )
                 .child("main-chat")
@@ -326,8 +323,8 @@ impl Shell {
                 let spot = Spot::At(Place::Task(id));
                 row(("task-line", id.0).into(), label, self.talk == Some(spot))
                     .debug_selector(move || format!("task-line-{id}"))
-                    .tooltip(move |_, cx| cx.new(|_| SpaceTip(tip.clone())).into())
-                    .when(!task.state.open(), |s| s.text_color(rgba(0xffffffa8)))
+                    .tooltip(Tip::view(tip))
+                    .when(!task.state.open(), |s| s.text_color(ui::SIDE_MUTED))
                     .child(
                         div()
                             .w(px(14.))
@@ -353,11 +350,12 @@ impl Shell {
                     .debug_selector(|| "older-tasks".into())
                     .aria_expanded(open)
                     .text_size(px(12.))
-                    .text_color(rgba(0xffffffba))
-                    .child(format!(
-                        "{}  Closed ({count})",
-                        if open { "⌄" } else { "›" }
-                    ))
+                    .text_color(ui::SIDE_MUTED)
+                    .child(
+                        if open { glyph::OPEN } else { glyph::CLOSED }
+                            .draw(px(14.), ui::SIDE_MUTED),
+                    )
+                    .child(format!("Closed ({count})"))
                     .acts_on(Fixed)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.older = !this.older;
@@ -412,7 +410,7 @@ impl Shell {
             false,
         )
         .debug_selector(move || format!("agent-{selector}"))
-        .tooltip(move |_, cx| cx.new(|_| SpaceTip(tip.clone())).into())
+        .tooltip(Tip::view(tip))
         .child(
             div()
                 .w(px(14.))

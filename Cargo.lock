@@ -2031,7 +2031,7 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "globe"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-channel",
  "async-tungstenite",
@@ -2048,6 +2048,7 @@ dependencies = [
  "gpui-rio",
  "gpui_platform",
  "gpui_platform_apple",
+ "icu_normalizer",
  "ignore",
  "image",
  "jiff 0.2.46",
@@ -2062,6 +2063,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "signal-hook",
  "tempfile",
  "toml 1.2.3+spec-1.1.0",
  "uuid",
@@ -2069,7 +2071,7 @@ dependencies = [
 
 [[package]]
 name = "globe-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-channel",
  "async-io",
@@ -2084,31 +2086,14 @@ dependencies = [
 
 [[package]]
 name = "globe-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-channel",
- "dirs",
+ "async-io",
+ "futures-lite",
  "globe-core",
  "globe-engine",
  "globe-testing",
- "serde",
- "serde_json",
- "tempfile",
- "uuid",
-]
-
-[[package]]
-name = "globe-host"
-version = "0.1.0"
-dependencies = [
- "async-channel",
- "async-tungstenite",
- "globe-core",
- "globe-engine",
- "globe-host",
- "globe-remote",
- "globe-testing",
- "nix",
  "rustix",
  "serde",
  "serde_json",
@@ -2117,8 +2102,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "globe-host"
+version = "0.2.0"
+dependencies = [
+ "async-channel",
+ "async-tungstenite",
+ "globe-core",
+ "globe-engine",
+ "globe-host",
+ "globe-remote",
+ "globe-testing",
+ "jiff 0.2.46",
+ "nix",
+ "rustix",
+ "serde",
+ "serde_json",
+ "signal-hook",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
 name = "globe-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2126,7 +2132,7 @@ dependencies = [
 
 [[package]]
 name = "globe-remote"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-channel",
  "async-io",
@@ -2148,7 +2154,7 @@ dependencies = [
 
 [[package]]
 name = "globe-testing"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "tempfile",
 ]
@@ -3040,6 +3046,9 @@ dependencies = [
  "icu_properties",
  "icu_provider",
  "smallvec",
+ "utf16_iter",
+ "utf8_iter",
+ "write16",
  "zerovec",
 ]
 
@@ -6682,6 +6691,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "09cc8ee72d2a9becf2f2febe0205bbed8fc6615b7cb429ad062dc7b7ddd036a9"
 
 [[package]]
+name = "utf16_iter"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c7de35d9d8757dbc1f5125dc8b51438c68b4430546a735c3a9b91aaaaf9a18a"
+dependencies = [
+ "utf_types",
+]
+
+[[package]]
 name = "utf8_iter"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7705,6 +7723,12 @@ name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
+
+[[package]]
+name = "write16"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d1890f4022759daae28ed4fe62859b1236caebfc61ede2f63ed4e695f3f6d936"
 
 [[package]]
 name = "writeable"

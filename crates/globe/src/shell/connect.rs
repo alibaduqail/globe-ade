@@ -35,6 +35,7 @@ pub(super) struct GlobeConnect {
     /// Across the link is the host, which does all of it.
     engine: Engine,
     status: Status,
+    reported: bool,
     /// Where the sign-in of this build is, up to its `?`.
     page: Option<String>,
     /// The person pressed the button to sign in, so the browser opens once.
@@ -166,6 +167,7 @@ impl GlobeConnect {
         Self {
             engine,
             status: Status::default(),
+            reported: false,
             page,
             signing_in: false,
             question: None,
@@ -177,6 +179,7 @@ impl GlobeConnect {
     /// Shows how things are now.
     pub fn report(&mut self, status: Status, cx: &mut Context<Self>) {
         self.status = status;
+        self.reported = true;
         if std::mem::take(&mut self.signing_in)
             && let Some(link) = self.link()
         {
@@ -218,9 +221,10 @@ impl GlobeConnect {
         self.status.state != State::NotSetUp
     }
 
-    /// Whether other devices can reach this computer over it.
-    pub fn is_on(&self) -> bool {
-        text::standing(&self.status.state).is_some_and(|standing| standing.on)
+    /// Whether the host says Globe Connect is switched on.
+    pub fn is_on(&self) -> Option<bool> {
+        self.reported
+            .then(|| text::standing(&self.status.state).is_some_and(|standing| standing.on))
     }
 
     /// The page closed, and what it asked with it.

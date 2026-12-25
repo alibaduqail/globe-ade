@@ -6,7 +6,7 @@ mod common;
 
 use common::{Tested, key, text};
 use globe_client::{Auth, Outcome, Reach, Told, Why, new_id};
-use globe_protocol::{ErrorCode, Op, Side, State, ThreadId, TurnState};
+use globe_protocol::{ErrorCode, Op, Response, Side, State, ThreadId, TurnState};
 use serde_json::Value;
 use std::{collections::HashMap, fs, path::Path};
 
@@ -116,6 +116,10 @@ impl Example {
             Op::ListModels => client.list_models(),
             Op::Unpair => client.unpair(),
             Op::Ping => client.retry(self.tested.now),
+            Op::ListChanges { thread } => assert!(client.list_changes(&thread).is_some()),
+            Op::ReadChange { thread, change } => {
+                assert!(client.read_change(&thread, change).is_some());
+            }
             Op::Outcome { of } => client.remember(of, None, false),
             change => {
                 let known = self.ids.get(id("id"));
@@ -281,6 +285,32 @@ fn a_thread_and_its_queue_are_organized() {
     assert_eq!(example.outcomes(), [Outcome::Done]);
     let status = &example.tested.status[&example.thread()];
     assert!(status.lost_session.is_none() && status.error.is_none());
+}
+
+#[test]
+fn what_an_agent_changed_is_read() {
+    let example = Example::play("changes");
+    assert!(example.tested.client.offers("changes"));
+    let read = example.tested.others.iter().filter_map(|told| match told {
+        Told::Read { result, .. } => Some(result),
+        _ => None,
+    });
+    let read: Vec<_> = read.collect();
+    let [
+        Ok(Response::ChangeList(list)),
+        Ok(Response::ChangeDiff(edited)),
+        Ok(Response::ChangeDiff(new)),
+        Ok(Response::ChangeDiff(icon)),
+        Err(gone),
+    ] = &read[..]
+    else {
+        panic!("{read:?}");
+    };
+    assert_eq!((list.files.len(), list.total), (5, 5));
+    assert!(edited.diff.contains("\n-    Theme::Light\n+"));
+    assert!(new.diff.ends_with("\n+The toggle saves what you pick.\n"));
+    assert!(icon.binary && icon.diff.is_empty());
+    assert_eq!(gone.code, ErrorCode::NotFound);
 }
 
 #[test]

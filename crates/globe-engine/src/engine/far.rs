@@ -11,6 +11,7 @@
     clippy::indexing_slicing
 )]
 
+mod changes;
 mod turns;
 mod unsent;
 
@@ -24,6 +25,7 @@ use crate::{
     },
 };
 use async_channel::{Receiver, Sender};
+use changes::Reader;
 use futures_lite::future;
 use globe_client::{Auth, Client, Out, Outcome, Reach, Told};
 use globe_core::{
@@ -93,6 +95,8 @@ pub(super) struct Port {
     reach: Mutex<Reach>,
     /// The computer lets others organize its threads, as far as is known.
     organize: AtomicBool,
+    /// It shows what their agents changed.
+    changes: AtomicBool,
     /// The spaces there are, by the project of their copies.
     spaces: Mutex<HashMap<PathBuf, SpaceId>>,
     driver: Mutex<Option<JoinHandle<()>>>,
@@ -103,6 +107,7 @@ enum Ask {
     Wish(String, Wish),
     Look(String, bool),
     Earlier(String),
+    Read(String, Reader),
     Retry,
     End,
 }
@@ -161,6 +166,7 @@ impl Engine {
                 asks,
                 reach: Mutex::new(Reach::Off),
                 organize: AtomicBool::new(false),
+                changes: AtomicBool::new(false),
                 spaces: Mutex::default(),
                 driver: Mutex::default(),
             }),
@@ -374,6 +380,7 @@ struct Driver {
     /// Each space ever seen, by the project of its copies.
     spaces: HashMap<PathBuf, SpaceId>,
     awaited: HashMap<MessageId, Awaited>,
+    reading: HashMap<MessageId, Reader>,
     /// The new threads whose first prompt is on its way.
     starting: HashSet<String>,
     /// Threads that may be one of those.
@@ -430,6 +437,7 @@ impl Driver {
             by_name: HashMap::new(),
             spaces: HashMap::new(),
             awaited: HashMap::new(),
+            reading: HashMap::new(),
             starting: HashSet::new(),
             unclear: Vec::new(),
             unsent,
@@ -558,6 +566,7 @@ impl Driver {
                     self.client.load_earlier(there);
                 }
             }
+            Ask::Read(copy, reader) => self.read(&copy, reader),
             Ask::Retry => self.client.retry(Instant::now()),
             Ask::End => {}
         }
@@ -801,6 +810,7 @@ impl Driver {
                 });
             }
             Told::Result { id, outcome } => self.result(&id, outcome),
+            Told::Read { id, result } => self.read_result(&id, result),
             // Nobody asked who is there.
             Told::Found(_) => {}
         }
@@ -833,6 +843,7 @@ impl Driver {
 
     fn reached(&mut self, reach: Reach) {
         let connected = reach == Reach::Connected;
+        self.reading_lost();
         if let Some(port) = &self.engine.0.far {
             *lock(&port.reach) = reach;
         }
@@ -840,6 +851,8 @@ impl Driver {
             if let Some(port) = &self.engine.0.far {
                 let organize = self.client.offers(protocol::ORGANIZE);
                 port.organize.store(organize, Ordering::Relaxed);
+                let changes = self.client.offers(protocol::CHANGES);
+                port.changes.store(changes, Ordering::Relaxed);
             }
             self.client.list_models();
         } else {

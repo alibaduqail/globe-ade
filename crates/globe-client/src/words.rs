@@ -1,11 +1,14 @@
 //! Text from the other computer that is drawn outside a reply. It can say
 //! anything, but it can't hide in it or fill the screen.
 
-use crate::limits::{ERROR_CHARS, NAME_CHARS};
-use globe_protocol::{Error, Host, Listing, ModelGroup, Space, State, Status, Thread};
+use crate::limits::{ERROR_CHARS, NAME_CHARS, PATH_CHARS};
+use globe_protocol::{
+    Error, Host, Listing, ModelGroup, Response, Space, State, Status, Thread,
+    limits::{CHANGED_FILES, DIFF_BYTES},
+};
 
 /// Changes the direction of the text around it, or ends its line.
-fn tricky(c: char) -> bool {
+pub fn tricky(c: char) -> bool {
     matches!(
         c,
         '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}'
@@ -66,6 +69,25 @@ pub fn models(groups: &mut [ModelGroup]) {
     }
 }
 
+/// A list of changes, or one of them. A diff keeps every character, because it
+/// has to say what is in the file.
+pub fn read(result: &mut Response) {
+    match result {
+        Response::ChangeList(list) => {
+            list.files.truncate(CHANGED_FILES);
+            for file in &mut list.files {
+                clean(&mut file.path, PATH_CHARS, false);
+            }
+        }
+        Response::ChangeDiff(diff) if diff.diff.len() > DIFF_BYTES => {
+            diff.diff
+                .truncate(diff.diff.floor_char_boundary(DIFF_BYTES));
+            diff.cut = true;
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,5 +103,26 @@ mod tests {
         let mut lines = "one\ntwo\u{7}".to_owned();
         clean(&mut lines, ERROR_CHARS, true);
         assert_eq!(lines, "one\ntwo");
+    }
+
+    #[test]
+    fn a_diff_and_a_list_have_an_end() {
+        let diff = globe_protocol::ChangeDiff {
+            diff: "é".repeat(DIFF_BYTES),
+            cut: false,
+            binary: false,
+        };
+        let mut result = Response::ChangeDiff(diff);
+        read(&mut result);
+        assert!(matches!(&result, Response::ChangeDiff(d) if d.cut && d.diff.len() == DIFF_BYTES));
+        let file = r#"{"id": "1", "path": "a\nb", "area": "working", "kind": "added"}"#;
+        let files = vec![serde_json::from_str(file).unwrap(); CHANGED_FILES + 1];
+        let mut result = Response::ChangeList(globe_protocol::ChangeList { files, total: 9 });
+        read(&mut result);
+        let Response::ChangeList(list) = result else {
+            unreachable!()
+        };
+        assert_eq!(list.files.len(), CHANGED_FILES);
+        assert!(list.files.iter().all(|file| file.path == "ab"));
     }
 }

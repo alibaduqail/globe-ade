@@ -21,7 +21,7 @@ The app uses `wss` only. It never falls back to an unencrypted address. Each tex
 The host speaks first:
 
 ```json
-{"type":"hello","protocol":{"min":1,"max":1},"host":{"id":"host-7f3a9c","name":"Studio computer"},"globe":"0.1.0","features":["organize"]}
+{"type":"hello","protocol":{"min":1,"max":1},"host":{"id":"host-7f3a9c","name":"Studio computer"},"globe":"0.1.0","features":["organize","changes"]}
 ```
 
 `hello` holds nothing secret. Before the app sends anything, it does these checks:
@@ -34,6 +34,7 @@ The host speaks first:
 | Feature | What it adds |
 | --- | --- |
 | `organize` | [Organize a thread and its queue](#organize) from afar |
+| `changes` | [Read what an agent changed](#read-changes) in its worktree |
 
 The host can send an `error` in place of `hello`, for example `too_many_connections`.
 
@@ -116,6 +117,8 @@ A push has `watch`, which is the `id` of the message that opened the watch. The 
 | `set_settled` | Settle or reopen. Needs `organize` | `done` |
 | `set_archived` | Archive or restore. Needs `organize` | `done` |
 | `start_fresh` | Go on without a lost session. Needs `organize` | `done` |
+| `list_changes` | The files an agent changed. Needs `changes` | `change_list` |
+| `read_change` | The diff of one of them. Needs `changes` | `change_diff` |
 | `outcome` | What became of an earlier change | `outcome` |
 | `ping` | Keep the connection alive | `done` |
 
@@ -303,6 +306,46 @@ The next three say what you want, so sending one twice does no harm. If the thre
 {"type":"reply","id":"00000000-0000-4000-8000-000000000036","result":{"kind":"done"}}
 ```
 
+### Read changes
+
+These two work only on a host that lists `changes`. They only read. Nothing here stages, commits, pushes or discards.
+
+`list_changes` returns what Git finds in the thread's worktree.
+
+```json
+{"id":"00000000-0000-4000-8000-000000000037","op":"list_changes","thread":"thread-1"}
+{"type":"reply","id":"00000000-0000-4000-8000-000000000037","result":{"kind":"change_list","files":[{"id":"82b363d7-f907-5334-a442-9c4b1c6b8c81","path":"src/theme.rs","area":"working","kind":"modified","added":1,"removed":1},{"id":"50fe6ce2-7611-51d6-9989-d96beef9a341","path":"icons/moon.png","area":"working","kind":"added","binary":true}],"total":2}}
+```
+
+| Field of a file | Meaning |
+| --- | --- |
+| `id` | Send it with `read_change`. Treat it as opaque |
+| `path` | A name to show, relative to the worktree. What can't be shown in it is replaced, so two files can look the same |
+| `area` | `working`: not staged. `staged`: ready to commit. `committed`: in the thread's own commits. One file can be in all three |
+| `kind` | `added`, `modified`, `deleted`, `type_changed` or `conflicted` |
+| `added`, `removed` | Lines. Absent if nobody counted them, as for a binary file or a new file over 1 MiB |
+| `binary` | True for a binary file. Otherwise absent |
+
+`files` has at most 500 entries. `total` says how many there are, so say when some are missing.
+
+`read_change` returns the diff of one file of the list, as unified diff text. The app sends the `id` and never a path.
+
+```json
+{"id":"00000000-0000-4000-8000-000000000038","op":"read_change","thread":"thread-1","change":"82b363d7-f907-5334-a442-9c4b1c6b8c81"}
+{"type":"reply","id":"00000000-0000-4000-8000-000000000038","result":{"kind":"change_diff","diff":"diff --git a/src/theme.rs b/src/theme.rs\n--- a/src/theme.rs\n+++ b/src/theme.rs\n@@ -1,3 +1,3 @@\n pub fn theme() -> Theme {\n-    Theme::Light\n+    saved_theme().unwrap_or(Theme::Light)\n }\n","cut":true}}
+```
+
+- `cut` is true when the diff goes on. It then ends after a whole line within 256 KiB. Say so.
+- `binary` is true for a binary file, and `diff` is empty.
+- `diff` can be empty for a new file with nothing in it. It can also have only a header, as when only the file's mode changed.
+- Text that is not UTF-8 is replaced.
+
+If the change is gone, or is of another kind by now, the reply is `not_found`. Ask for the list again. `failed` has a reason to show. A thread without a worktree works in the project's own folder and always gets `failed`.
+
+The host makes one list or diff of a connection after the other, and answers in that order. It replies `busy` to a fifth that waits, or when it makes three already for all connections.
+
+Git runs on the computer for these two. The host lets it run no program, hook or filter that the repository names, and fetch nothing. Only a filter in the user's own Git settings, such as Git LFS, still runs.
+
 ### outcome
 
 `of` is the `id` of an earlier change. The result holds the first reply to it, as `result` or `error`.
@@ -340,7 +383,7 @@ Send one every 5 seconds. If nothing arrives for 15 seconds, the connection is l
 {"type":"remove_space","watch":"00000000-0000-4000-8000-000000000010","space":"space-2"}
 ```
 
-A space has `id`, `name`, `symbol`, the two `colors` of its gradient, and `model`. Spaces and threads never carry a folder path. Tool input and request input come from the agent and can name files.
+A space has `id`, `name`, `symbol`, the two `colors` of its gradient, and `model`. Spaces and threads never carry a folder path. A list of changes has paths inside the worktree. Tool input and request input come from the agent and can name files.
 
 A thread has:
 
@@ -488,7 +531,7 @@ The `id` of a change is also its idempotency id. Never use one `id` for two diff
 
 | Operation | Safe to send again |
 | --- | --- |
-| `watch_threads`, `watch_thread`, `unwatch`, `load_earlier`, `list_models`, `ping`, `outcome` | Yes. They change nothing |
+| `watch_threads`, `watch_thread`, `unwatch`, `load_earlier`, `list_models`, `list_changes`, `read_change`, `ping`, `outcome` | Yes. They change nothing |
 | `sign_in`, `mark_read`, `unpair` | Yes |
 | `send_prompt`, `start_thread` | Yes, with the same `id`. The prompt runs once, and the host returns the first reply. This holds after Globe restarts, because Globe saves the id with the turn |
 | `answer` | Yes. Only the first valid answer counts. A later one gets `request_closed` |
@@ -517,7 +560,7 @@ An error has `code` and `message`. Act on `code`. Show `message` if you have not
 | `too_many_attempts` | Too many wrong codes | Stop trying. Ask the user to wait and show a new code |
 | `device_removed` | The key no longer works: removed, unpaired or unused for 30 days | Delete the key and cached threads. Offer to pair |
 | `version_mismatch` | Versions don't overlap | Say which side to update. Don't retry |
-| `not_found` | No such space, thread or request, or a queued prompt that has left the queue | Refresh the list |
+| `not_found` | No such space, thread, request or change, or a queued prompt that has left the queue | Refresh the list |
 | `archived` | The thread is archived | Offer to restore it, if the host lists `organize`. Otherwise say it can be restored on the computer |
 | `settings_changed` | `seen` no longer matches | Show the new settings and let the user send again |
 | `request_closed` | Someone answered first, or the agent withdrew it | Say the answer did not count |
@@ -531,7 +574,7 @@ An error has `code` and `message`. Act on `code`. Show `message` if you have not
 
 The `message` of `failed` comes from Globe on the computer. Like tool input, it can name files.
 
-A host sends `busy` also for a connection that already holds 16 watches, or has 32 changes waiting for a result.
+A host sends `busy` also for a connection that already holds 16 watches, or has 32 changes waiting for a result. For `list_changes` and `read_change`, see [Read changes](#read-changes).
 
 Two errors can come without a request, as `type` `error`:
 
@@ -583,6 +626,11 @@ The pairing code, device lifetime and ping times come from [T3 Code](https://git
 | Connections at once | 8 | Host |
 | Watches of one connection | 16 | Host |
 | Changes of one connection that wait for a result | 32 | Host |
+| Files in one list of changes | 500 | Host |
+| One diff | 256 KiB (262,144 bytes of UTF-8) | Host |
+| Time for one list or diff | 20 seconds | Host |
+| Lists and diffs at once | 1 for a connection, 3 for the host | Host |
+| Lists and diffs one connection waits for | 4 | Host |
 | Handshake and signing in, from the first byte | 10 seconds | Host |
 | One message to the app | 10 seconds and 1 second for each 32 KiB to send, or the host drops the connection | Host |
 
@@ -592,6 +640,7 @@ Neither side writes these to a log, a crash report or an analytics service:
 
 - Prompts and replies
 - Tool input and output, including request input
+- Changed files and their diffs
 - Pairing codes and device keys
 - Raw Tailscale output
 
@@ -620,6 +669,7 @@ Each file in `fixtures/remote-protocol/` is one exchange. Each line is `{"from":
 | `paused-queue` | Take a prompt out of a paused queue, then resume it |
 | `organize` | Rename, pin, archive, restore and settle |
 | `start-fresh` | Go on after a session is lost |
+| `changes` | List what an agent changed, and read three files |
 | `stop` | Stop a turn, then a late Stop |
 | `settings-changed` | A prompt with outdated settings |
 | `reconnect-changes` | Catch up from a cursor |

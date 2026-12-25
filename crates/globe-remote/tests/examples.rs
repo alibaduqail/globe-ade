@@ -20,7 +20,12 @@ use globe_engine::{
     thread::Action,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fs, path::PathBuf, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 /// Says what is put in its inbox, one numbered file after the other. Each
 /// process takes the next inbox.
@@ -754,6 +759,37 @@ fn prompt_queued() {
 fn organize() {
     let mut replay = Replay::new("organize");
     replay.asked();
+    replay.finish();
+}
+
+#[test]
+fn changes() {
+    let mut replay = Replay::new("changes");
+    let project = replay.computer.project();
+    let write = |root: &Path, file: &str, bytes: &[u8]| {
+        let file = root.join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, bytes).unwrap();
+    };
+    let light = b"pub fn theme() -> Theme {\n    Theme::Light\n}\n";
+    write(&project, "src/theme.rs", light);
+    let old = b"pub const DARK: bool = false;\n";
+    write(&project, "src/old_theme.rs", old);
+    git(&project, &["init", "-b", "main"]);
+    git(&project, &["add", "."]);
+    git(&project, &["commit", "-m", "Base"]);
+    let (thread, root) = replay.computer.branched(Record::new(project));
+    replay.known_as("thread-1", thread.id());
+    write(&root, "src/toggle.rs", b"pub struct Toggle;\n");
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-m", "Add a toggle"]);
+    git(&root, &["rm", "src/old_theme.rs"]);
+    let saved = b"pub fn theme() -> Theme {\n    saved_theme().unwrap_or(Theme::Light)\n}\n";
+    write(&root, "src/theme.rs", saved);
+    let notes = b"# Theme\n\nThe toggle saves what you pick.\n";
+    write(&root, "docs/theme.md", notes);
+    let icon = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+    write(&root, "icons/moon.png", icon);
     replay.finish();
 }
 

@@ -24,6 +24,7 @@ mod words;
 
 pub use changes::Outcome;
 pub use client::{Auth, Client, Out, Reach, Told, Why};
+pub use words::tricky;
 
 use globe_protocol::MessageId;
 use uuid::Uuid;

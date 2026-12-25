@@ -13,6 +13,8 @@ pub const SPACES: usize = 1_000;
 pub const THREADS: usize = 20_000;
 /// A name, a title or a branch, in characters.
 pub const NAME_CHARS: usize = 200;
+/// The path of a changed file, in characters.
+pub const PATH_CHARS: usize = 4_096;
 /// What an error says, in characters.
 pub const ERROR_CHARS: usize = 2_000;
 /// The watches that may start over on one connection because a push did not

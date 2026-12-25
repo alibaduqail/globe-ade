@@ -1,10 +1,10 @@
-{"from":"host","message":{"type":"hello","protocol":{"min":1,"max":1},"host":{"id":"host-7f3a9c","name":"Studio computer"},"globe":"0.1.0","features":["organize"]}}
+{"from":"host","message":{"type":"hello","protocol":{"min":1,"max":1},"host":{"id":"host-7f3a9c","name":"Studio computer"},"globe":"0.1.0","features":["organize","changes"]}}
 {"from":"app","message":{"id":"00000000-0000-4000-8000-000000000001","op":"sign_in","protocol":1,"device":"device-1","key":"example-device-key-not-real"}}
 {"from":"host","message":{"type":"reply","id":"00000000-0000-4000-8000-000000000001","result":{"kind":"done"}}}
 {"from":"app","message":{"id":"00000000-0000-4000-8000-000000000002","op":"watch_threads"}}
 {"from":"host","message":{"type":"reply","id":"00000000-0000-4000-8000-000000000002","result":{"kind":"done"}}}
 {"from":"host","message":{"type":"list","watch":"00000000-0000-4000-8000-000000000002","spaces":[{"id":"space-1","name":"paper-planes","symbol":"PP","colors":["#ffaf8c","#bba6ff"],"model":{"provider":"claude","id":"opus"}}],"threads":[{"id":"thread-1","space":"space-1","title":"Add a dark mode toggle","branch":"globe/add-a-dark-mode-togg","state":"done","pinned":false,"settled":false,"archived":false,"unread":false,"needs_attention":false,"active_ms":1798000000000}]}}
 {"from":"host","message":{"type":"error","error":{"code":"device_removed","message":"This phone is no longer paired. Pair it again."}}}
-{"from":"host","message":{"type":"hello","protocol":{"min":1,"max":1},"host":{"id":"host-7f3a9c","name":"Studio computer"},"globe":"0.1.0","features":["organize"]}}
+{"from":"host","message":{"type":"hello","protocol":{"min":1,"max":1},"host":{"id":"host-7f3a9c","name":"Studio computer"},"globe":"0.1.0","features":["organize","changes"]}}
 {"from":"app","message":{"id":"00000000-0000-4000-8000-000000000003","op":"sign_in","protocol":1,"device":"device-1","key":"example-device-key-not-real"}}
 {"from":"host","message":{"type":"reply","id":"00000000-0000-4000-8000-000000000003","error":{"code":"device_removed","message":"This phone is no longer paired. Pair it again."}}}

@@ -154,6 +154,17 @@ impl Computer {
         self.engine.adopt(record, Model::default())
     }
 
+    /// A thread with a worktree of its own, and where that is. The project has
+    /// to be a Git repository with a commit.
+    pub fn branched(&self, record: Record) -> (ThreadHandle, PathBuf) {
+        let archive = self.engine.archive().unwrap();
+        let branch = "globe/changes".to_owned();
+        let made = archive.create(&record, branch, None).recv_blocking();
+        let record = record.in_worktree(made.unwrap().unwrap().tree);
+        let root = archive.worktree_root(&record);
+        (self.engine.adopt(record, Model::default()), root)
+    }
+
     pub fn stop_listening(&mut self) {
         self.listener = None;
     }

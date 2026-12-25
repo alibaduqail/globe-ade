@@ -18,7 +18,7 @@ mod window;
 pub use far::{Carrier, Computer, Far, Look};
 pub use globe_client::{Auth, Reach, Why};
 pub use link::LinkError;
-pub use remote::{Accepted, Answer, Organize, Pending, Rejection, Settings, Verdict};
+pub use remote::{Accepted, Answer, Organize, Pending, Rejection, Settings, Verdict, changes};
 pub use serve::{Left, command, end};
 pub use watch::{Cursor, ListChange, ListWatch, Push, Start, Status, ThreadWatch, Waiting};
 pub use window::{Greeted, greet};
@@ -212,6 +212,7 @@ struct Shared {
     /// New for each engine, so that an old cursor cannot name new events.
     run: String,
     outcomes: Mutex<remote::Outcomes>,
+    jobs: changes::Jobs,
     #[cfg(feature = "test-support")]
     program: Mutex<Option<PathBuf>>,
     archive: Option<Archive>,
@@ -317,6 +318,7 @@ impl Engine {
         Self(Arc::new(Shared {
             run: Uuid::new_v4().to_string(),
             outcomes: Mutex::default(),
+            jobs: changes::Jobs::default(),
             #[cfg(feature = "test-support")]
             program: Mutex::default(),
             archive,

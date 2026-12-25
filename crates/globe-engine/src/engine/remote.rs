@@ -3,6 +3,8 @@
 //! whose reply it lost. Prompts and new threads keep their id in the saved
 //! record, so a retry after a restart can't send twice either.
 
+pub mod changes;
+
 use super::{Engine, Feed, Inner, ThreadHandle, lock};
 use crate::{
     history::{Delivered, Delivery, Record},

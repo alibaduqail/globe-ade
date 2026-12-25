@@ -992,6 +992,65 @@ fn a_new_thread_never_shows_twice() {
 // What never happens here
 
 /// One of each action. A new one has to be added here to compile.
+#[test]
+fn what_an_agent_changed_there_is_read_here() {
+    let pair = Pair::with(&replay(TEXT, &[]), |computer| {
+        let project = computer.project();
+        computer::git(&project, &["init", "-b", "main"]);
+        computer::git(&project, &["commit", "--allow-empty", "-m", "Base"]);
+        let mut record = Record::new(project);
+        record.session.import_exchange("Hi".into(), "Hello".into());
+        let (_, root) = computer.branched(record);
+        fs::write(root.join("new.txt"), "First.\n").unwrap();
+    });
+    let thread = pair.window.only_thread();
+    assert!(thread.shows_changes());
+    // Nobody has to look at the thread for it.
+    let list = within(thread.list_changes().recv())
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let [file] = &list.files[..] else {
+        panic!("{list:?}");
+    };
+    assert_eq!((file.path.as_str(), file.added), ("new.txt", Some(1)));
+    let read = || {
+        within(thread.read_change(file.id.clone()).recv())
+            .unwrap()
+            .unwrap()
+    };
+    assert!(read().unwrap().diff.ends_with("\n+First.\n"));
+
+    // The answer never comes, and the one who waits hears so.
+    pair.road.cut_at(Cut::Unheard("change_diff"));
+    let lost = read().unwrap_err();
+    assert_eq!(lost.message, "Studio can’t be reached.");
+    assert!(pair.road.was_cut());
+    let new = pair.new_thread();
+    assert!(!new.shows_changes());
+}
+
+#[test]
+fn an_older_globe_is_never_asked_for_changes() {
+    let here = tempfile::tempdir().unwrap();
+    let (dial, dials) = puppet();
+    let window = Window::open(here.path(), Auth::Channel, dial);
+    let end = within(dials.recv()).unwrap().unwrap();
+    end.greet_as(&["organize"], &["thread-1"]);
+    window.connected();
+    let thread = window.only_thread();
+    assert!(!thread.shows_changes());
+    let refused = within(thread.list_changes().recv()).unwrap().unwrap();
+    assert_eq!(
+        refused.unwrap_err().message,
+        "Update Globe on your computer to do that."
+    );
+    window.engine.shutdown();
+    while let Ok(text) = end.incoming.recv_blocking() {
+        assert!(!text.contains("list_changes"), "{text}");
+    }
+}
+
 fn actions(thread: &ThreadHandle) -> Vec<Action> {
     let request = globe_core::session::RequestId::new("request-1");
     let all = vec![

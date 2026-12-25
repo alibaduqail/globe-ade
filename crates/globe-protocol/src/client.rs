@@ -1,8 +1,8 @@
 //! What the phone sends.
 
 use crate::{
-    Cursor, DeviceId, DeviceKey, ErrorCode, HostMessage, MessageId, PairingCode, QueuedId,
-    RequestId, Settings, SpaceId, ThreadId, TurnId, VERSIONS, limits,
+    ChangeId, Cursor, DeviceId, DeviceKey, ErrorCode, HostMessage, MessageId, PairingCode,
+    QueuedId, RequestId, Settings, SpaceId, ThreadId, TurnId, VERSIONS, limits,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -109,6 +109,16 @@ pub enum Op {
         thread: ThreadId,
         turn: TurnId,
     },
+    // The next two are the feature `changes`. They only read.
+    /// Which files the agent changed in its worktree.
+    ListChanges {
+        thread: ThreadId,
+    },
+    /// The diff of one of them.
+    ReadChange {
+        thread: ThreadId,
+        change: ChangeId,
+    },
     /// Asks what became of an earlier change, after a lost connection.
     Outcome {
         of: MessageId,
@@ -117,7 +127,7 @@ pub enum Op {
 }
 
 /// Every `op` name, which tells an unknown operation from a broken message.
-const OPS: [&str; 22] = [
+const OPS: [&str; 24] = [
     "pair",
     "sign_in",
     "unpair",
@@ -138,6 +148,8 @@ const OPS: [&str; 22] = [
     "set_settled",
     "set_archived",
     "start_fresh",
+    "list_changes",
+    "read_change",
     "outcome",
     "ping",
 ];

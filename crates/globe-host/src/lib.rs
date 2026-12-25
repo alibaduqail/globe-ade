@@ -14,7 +14,11 @@ mod agents;
 mod host;
 mod log;
 pub mod phone;
+pub mod pipe;
 mod socket;
+// Nothing starts this listener until the board gives each agent a key.
+#[allow(dead_code)]
+mod tools;
 
 pub use host::{Options, main, run};
 pub use socket::{connect, socket_path};

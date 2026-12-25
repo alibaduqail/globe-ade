@@ -9,6 +9,11 @@ fn main() -> ExitCode {
     {
         return globe_host::main(data.into());
     }
+    if let [first, socket] = args.as_slice()
+        && first == "board"
+    {
+        return globe_host::pipe::main(socket.as_ref());
+    }
     globe::run();
     ExitCode::SUCCESS
 }

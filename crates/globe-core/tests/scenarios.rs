@@ -191,7 +191,7 @@ fn ask_question() {
         .find(|r| r.dir == "in" && r.msg["type"] == "control_response")
         .expect("the host answered");
     let encoded: serde_json::Value =
-        serde_json::from_str(&claude::encode(&answer, "")).expect("an encoded line is JSON");
+        serde_json::from_str(&claude::encode(&answer, None, "")).expect("an encoded line is JSON");
     assert_eq!(encoded, recorded.msg);
 
     let turn = only(replay.session.turns());

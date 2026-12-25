@@ -296,14 +296,21 @@ fn ask(tool: String, input: Value, description: Option<String>) -> Ask {
 }
 
 /// Encodes `command` as the line the host writes to stdin, without the
-/// newline. `interrupt_id` names an interrupt, and is unused for other
-/// commands. Give each interrupt that is still open a different one.
-pub fn encode(command: &Command, interrupt_id: &str) -> String {
+/// newline. The agent reads `note` ahead of a prompt. `interrupt_id` names an
+/// interrupt, and is unused for other commands. Give each interrupt that is
+/// still open a different one.
+pub fn encode(command: &Command, note: Option<&str>, interrupt_id: &str) -> String {
     let line = match command {
         Command::Prompt(text) => HostWire::User {
             message: Prompt {
                 role: Role::User,
-                content: text.clone(),
+                content: match note {
+                    None => Content::Text(text.clone()),
+                    Some(note) => Content::Blocks(vec![
+                        TextBlock::Text { text: note.into() },
+                        TextBlock::Text { text: text.clone() },
+                    ]),
+                },
             },
         },
         Command::Answer { request, decision } => HostWire::ControlResponse {
@@ -355,7 +362,17 @@ pub struct HostLine {
 #[cfg(feature = "test-support")]
 pub fn parse_host_line(line: &str) -> Option<HostLine> {
     let (command, interrupt_id) = match serde_json::from_str(line).ok()? {
-        HostWire::User { message } => (Command::Prompt(message.content), None),
+        HostWire::User { message } => {
+            let text = match message.content {
+                Content::Text(text) => text,
+                // The prompt comes last, after the note.
+                Content::Blocks(mut blocks) => {
+                    let TextBlock::Text { text } = blocks.pop()?;
+                    text
+                }
+            };
+            (Command::Prompt(text), None)
+        }
         HostWire::ControlResponse {
             response:
                 Reply::Success {
@@ -815,7 +832,21 @@ enum HostWire {
 #[derive(Debug, Serialize, Deserialize)]
 struct Prompt {
     role: Role,
-    content: String,
+    content: Content,
+}
+
+/// Plain text, unless a note goes ahead of the prompt.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+enum Content {
+    Text(String),
+    Blocks(Vec<TextBlock>),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum TextBlock {
+    Text { text: String },
 }
 
 #[derive(Debug, Serialize, Deserialize)]

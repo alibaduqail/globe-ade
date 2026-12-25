@@ -187,7 +187,7 @@ fn encoding_reproduces_every_recorded_stdin_line() {
                 Command::Interrupt => interrupts += 1,
             }
             let id = sent.interrupt_id.as_deref().unwrap_or_default();
-            let encoded: Value = serde_json::from_str(&claude::encode(&sent.command, id))
+            let encoded: Value = serde_json::from_str(&claude::encode(&sent.command, None, id))
                 .expect("encode writes JSON");
             assert_eq!(encoded, record.msg, "{name}");
         }

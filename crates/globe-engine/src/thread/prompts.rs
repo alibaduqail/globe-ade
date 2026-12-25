@@ -120,6 +120,7 @@ impl Thread {
                     &self.record.session,
                     resume,
                     settings.clone(),
+                    runtime::Kit::default(),
                 ),
                 Provider::Codex => runtime::start_codex(
                     program,
@@ -128,6 +129,7 @@ impl Thread {
                     resume,
                     model.backend.clone(),
                     settings.clone(),
+                    runtime::Kit::default(),
                 ),
             };
             self.agents += 1;

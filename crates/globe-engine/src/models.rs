@@ -273,10 +273,11 @@ pub fn load(provider: Provider, known: Vec<Entry>, publish: &Lists) -> Result<()
     match provider {
         Provider::Claude => ask(
             provider,
-            // Safe mode keeps the user's hooks and plugins from running just to list models.
+            // Keep the user's hooks and plugins out while listing models.
             &[
                 "--print",
-                "--safe-mode",
+                "--setting-sources",
+                "",
                 "--strict-mcp-config",
                 "--no-session-persistence",
                 "--input-format",
@@ -312,6 +313,7 @@ fn ask(
     let mut child = accounts::command(program)
         .args(args)
         .process_group(0)
+        .env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")
         .env_remove("CODEX_THREAD_ID")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

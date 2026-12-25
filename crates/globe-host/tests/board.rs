@@ -852,7 +852,8 @@ fn killed_at(point: &str, step: &str) {
             });
         }
         let mut tasks = window.state.tasks.values();
-        if tasks.any(|task| task.state == TaskState::Done) {
+        let done = tasks.any(|task| task.state == TaskState::Done);
+        if done && window.state.running.is_empty() {
             break;
         }
         assert!(
@@ -862,7 +863,6 @@ fn killed_at(point: &str, step: &str) {
         );
     }
     assert_eq!(deaths, 1, "{point} after {step} was never reached");
-    window.until("rest", |state| state.running.is_empty());
     assert_eq!(window.state.tasks.len(), 1);
     let thread = window.thread(Who::Main);
     window.engine.leave(Left::End { now: true });
@@ -1115,7 +1115,7 @@ fn the_longest_texts_go_through() {
     let mut fixture = Fixture::new();
     fixture.host();
     let mut window = Window::new(&fixture, &team(1));
-    // Each character takes two bytes in JSON.
+    // Each character takes two bytes in JSON. A board drops those that take more.
     let long = "\"".repeat(16 << 10);
     window.post(None, &long);
     let main = fixture.turn("main");
@@ -1126,7 +1126,19 @@ fn the_longest_texts_go_through() {
     assert!(read.contains(&long));
     let more = json!({"task": window.task("Long"), "after": 0});
     assert!(main.does("board_read", more).contains(&long));
+    // A prompt that is as full as they get.
+    let half = "\"".repeat(16_200);
+    let posts = window.state.posts.len();
+    for _ in 0..3 {
+        window.post(None, &half);
+    }
+    window.until("the posts", |state| state.posts.len() >= posts + 3);
     main.end("Bye.");
+    let main = fixture.turn("main");
+    assert_eq!(main.prompt.matches(&half).count(), 2);
+    assert!(main.prompt.contains("1 more unread."));
+    main.end("Bye.");
+    fixture.turn("main").end("Bye.");
     let builder = fixture.turn("builder");
     assert!(builder.prompt.contains(&long));
     // One byte more is refused with words, and the link and the pipe live on.

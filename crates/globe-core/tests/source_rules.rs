@@ -29,6 +29,7 @@ const RULES: &[Rule] = &[
             "globe-core/src/runtime.rs",
             "globe-engine/src/models.rs",
             "globe-host/src/tools/tests.rs",
+            "globe-host/tests/board.rs",
             "globe/tests/host.rs",
         ],
         instead: "Use `globe_core::process::capture`. A pipe can stay open after the command exits.",

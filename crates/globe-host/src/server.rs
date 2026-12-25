@@ -8,16 +8,22 @@ use crate::{
     log::Log,
     spaces::Spaces,
 };
+use futures_lite::FutureExt;
 use globe_engine::{
     accounts::{Account, Provider, account},
     engine::{self, Engine, Space},
     models::{self, Catalog, Model, State},
 };
+use rustix::{
+    io::Errno,
+    net::{RecvFlags, recv},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     io,
+    os::unix::net::UnixStream,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -99,7 +105,7 @@ fn hold<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Default)]
 struct Told {
     last: Option<connect::Status>,
-    followers: Vec<mpsc::Sender<connect::Status>>,
+    followers: Vec<async_channel::Sender<connect::Status>>,
 }
 
 #[derive(Default)]
@@ -234,11 +240,17 @@ impl Server {
         let mut told = hold(&self.told);
         told.last = Some(status.clone());
         told.followers
-            .retain(|follower| follower.send(status.clone()).is_ok());
+            .retain(|follower| follower.try_send(status.clone()).is_ok());
     }
 
     /// Carries out one ask. `tell` says whether the asker still listens.
-    pub fn answer(&self, ask: Ask, connect: &Connect, tell: &mut dyn FnMut(Answer) -> bool) {
+    pub fn answer(
+        &self,
+        ask: Ask,
+        connect: &Connect,
+        stream: &UnixStream,
+        tell: &mut dyn FnMut(Answer) -> bool,
+    ) {
         let answer = match ask {
             Ask::Status => Answer::Status(Status {
                 version: env!("CARGO_PKG_VERSION").into(),
@@ -256,25 +268,36 @@ impl Server {
                 connect.ask(ask);
                 Answer::Done(true)
             }
-            Ask::Follow => return self.follow(tell),
+            Ask::Follow => return self.follow(|| follows(stream), tell),
         };
         tell(answer);
     }
 
-    fn follow(&self, tell: &mut dyn FnMut(Answer) -> bool) {
-        let (sender, statuses) = mpsc::channel();
+    fn follow(&self, stays: impl Fn() -> bool, tell: &mut dyn FnMut(Answer) -> bool) {
+        let (sender, statuses) = async_channel::unbounded();
         {
             let mut told = hold(&self.told);
             if let Some(status) = &told.last {
-                let _ = sender.send(status.clone());
+                let _ = sender.try_send(status.clone());
             }
             told.followers.push(sender);
         }
-        for status in statuses {
-            if !tell(Answer::Connect(status)) {
-                break;
+        async_io::block_on(async {
+            while stays() {
+                let next = async { statuses.recv().await.ok() };
+                let check = async {
+                    async_io::Timer::after(Duration::from_millis(250)).await;
+                    None
+                };
+                if let Some(status) = next.or(check).await
+                    && !tell(Answer::Connect(status))
+                {
+                    break;
+                }
             }
-        }
+        });
+        statuses.close();
+        hold(&self.told).followers.retain(|one| !one.is_closed());
     }
 
     fn change(&self, change: impl FnOnce(&mut Spaces) -> Result<bool, String>) -> Answer {
@@ -309,6 +332,14 @@ impl Server {
         }
         answer
     }
+}
+
+/// A command sends no more data after its greeting. EOF means the terminal left.
+fn follows(stream: &UnixStream) -> bool {
+    matches!(
+        recv(stream, &mut [0], RecvFlags::PEEK | RecvFlags::DONTWAIT),
+        Err(Errno::AGAIN | Errno::INTR)
+    )
 }
 
 /// Puts what one CLI offers into the catalog, as it says it.
@@ -383,6 +414,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+    use std::sync::mpsc;
 
     fn idle_server() -> Server {
         Server {
@@ -402,7 +434,7 @@ mod tests {
         let (send, answers) = mpsc::channel();
         thread::scope(|scope| {
             scope.spawn(|| {
-                server.follow(&mut |answer| {
+                server.follow(|| true, &mut |answer| {
                     send.send(answer).unwrap();
                     false
                 });
@@ -418,5 +450,31 @@ mod tests {
                 matches!(first, Answer::Connect(status) if status.state == connect::State::Waiting)
             );
         });
+    }
+    #[test]
+    fn a_follower_that_disconnects_while_connect_is_quiet_lets_go() {
+        let server = Arc::new(idle_server());
+        server.tell(&connect::Status::default());
+        let engine = Engine::new(None);
+        let kept = server.clone();
+        engine.on_command(move |_, stream, tell| {
+            kept.follow(|| follows(stream), &mut |answer| {
+                tell(serde_json::to_value(answer).unwrap())
+            });
+        });
+        let (client, host) = UnixStream::pair().unwrap();
+        let (done, ended) = mpsc::channel();
+        let follower = thread::spawn(move || done.send(engine.serve(host, "test")).unwrap());
+        let mut answers =
+            engine::command(client, serde_json::to_value(Ask::Follow).unwrap()).unwrap();
+        assert!(answers.next().is_some());
+        drop(answers);
+        let left = ended.recv_timeout(Duration::from_secs(2));
+        let followers = hold(&server.told).followers.len();
+        // Let the old implementation exit even if its worker is still waiting.
+        server.tell(&connect::Status::default());
+        follower.join().unwrap();
+        assert!(left.is_ok(), "the disconnected follower is still waiting");
+        assert_eq!(followers, 0);
     }
 }

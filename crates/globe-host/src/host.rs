@@ -200,9 +200,9 @@ fn serve(options: Options) -> io::Result<()> {
 
     if let Some(server) = server.clone() {
         let connect = connect.clone();
-        engine.on_command(move |ask, tell| {
+        engine.on_command(move |ask, stream, tell| {
             if let Ok(ask) = serde_json::from_value(ask) {
-                server.answer(ask, &connect, &mut |answer| {
+                server.answer(ask, &connect, stream, &mut |answer| {
                     serde_json::to_value(answer).is_ok_and(&mut *tell)
                 });
             }

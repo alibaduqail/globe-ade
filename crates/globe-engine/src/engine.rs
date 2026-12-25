@@ -206,7 +206,12 @@ impl Lists {
 }
 
 type Asks = dyn Fn(serde_json::Value) + Send + Sync;
-type Commands = dyn Fn(serde_json::Value, &mut dyn FnMut(serde_json::Value) -> bool) + Send + Sync;
+type Commands = dyn Fn(
+        serde_json::Value,
+        &std::os::unix::net::UnixStream,
+        &mut dyn FnMut(serde_json::Value) -> bool,
+    ) + Send
+    + Sync;
 
 struct Shared {
     /// New for each engine, so that an old cursor cannot name new events.

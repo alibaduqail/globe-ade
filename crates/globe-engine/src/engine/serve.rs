@@ -115,7 +115,7 @@ impl Engine {
                 let commands = lock(&self.0.commands).clone();
                 let mut out = &stream;
                 if let Some(commands) = commands {
-                    commands(ask, &mut |answer| {
+                    commands(ask, &stream, &mut |answer| {
                         link::write(&mut out, &Down::Host(answer)).is_ok()
                     });
                 }
@@ -277,7 +277,7 @@ impl Engine {
     /// still reads them.
     pub fn on_command(
         &self,
-        commands: impl Fn(serde_json::Value, &mut dyn FnMut(serde_json::Value) -> bool)
+        commands: impl Fn(serde_json::Value, &UnixStream, &mut dyn FnMut(serde_json::Value) -> bool)
         + Send
         + Sync
         + 'static,

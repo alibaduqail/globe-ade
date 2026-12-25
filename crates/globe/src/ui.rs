@@ -300,7 +300,11 @@ impl RenderOnce for Button {
         let ready = self.off.is_none();
         let (rest, hover, pressed) = match self.kind {
             _ if !ready => (Shade(0xffffff0a, 0xffffff14), HOVER, HOVER),
-            _ if self.selected == Some(true) => (SELECTED, SELECTED, SELECTED),
+            _ if self.selected == Some(true) => {
+                // Stronger than a row, because the buttons beside it have a ground too.
+                let on = Shade(0xb9a2ff4a, 0xb9a2ff66);
+                (on, on, on)
+            }
             Kind::Plain => (
                 Shade(0xffffff12, 0xffffff1f),
                 Shade(0xffffff24, 0xffffff3d),

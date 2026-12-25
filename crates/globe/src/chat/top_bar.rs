@@ -226,6 +226,7 @@ impl Chat {
         .when(archived, |bar| {
             bar.child(
                 button("archive", "Restore")
+                    .small()
                     .acts_on(Fixed)
                     .on_click(cx.listener(|this, _, w, cx| this.toggle_archive(w, cx))),
             )
@@ -288,6 +289,7 @@ impl Chat {
         });
         shown.then(|| {
             button("git-changes", "Changes")
+                .small()
                 .mr(px(4.))
                 .acts_on(Fixed)
                 .on_click(cx.listener(|this, _, w, cx| this.open_review(w, cx)))

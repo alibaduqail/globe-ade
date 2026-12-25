@@ -4,8 +4,10 @@
 #![allow(clippy::unwrap_used)]
 
 use globe_core::runtime::Permissions;
+use globe_engine::accounts::Provider;
 use globe_engine::board::{
-    Agent, Board, End, Fact, Refusal, Seat, Seen, State, Step, TaskId, TaskState, Team, Who, tools,
+    Agent, Board, By, End, Fact, Refusal, Seat, Seen, State, Step, TaskId, TaskState, Team, Who,
+    tools,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -372,6 +374,76 @@ fn a_task_whose_seat_is_gone_is_blocked() {
 }
 
 #[test]
+fn a_post_keeps_the_name_and_provider_of_the_agent_that_wrote_it() {
+    let mut tester = Seat {
+        title: "PR tester".into(),
+        ..Seat::default()
+    };
+    tester.model.provider = Provider::Codex;
+    tester.name = tester.handle();
+    assert_eq!(tester.name, "codex-pr-tester");
+    let mut team = team(3, 40);
+    team.seats = vec![tester];
+    let mut host = Host::new(team, true).with_main();
+    let ids = [(); 2].map(|()| host.assign("codex-pr-tester"));
+    for step in host.steps() {
+        host.done(&step);
+    }
+    let post = |text: &str| json!({"text": text});
+    for id in ids {
+        host.does(sub(id), "board_post", post("On it."));
+    }
+    host.say(None, "How is it going?");
+    host.runs(MAIN);
+
+    // The user changes everything while they all work.
+    host.team.seats.clear();
+    host.team.main.title = "Boss".into();
+    host.team.main.model.provider = Provider::Codex;
+    host.board.set_team(host.team.clone(), "Sam", true).unwrap();
+    host.does(MAIN, "board_post", post("Well."));
+    host.ends(MAIN, End::Done);
+    host.say(None, "Good.");
+    host.runs(MAIN);
+    host.does(MAIN, "board_post", post("Thanks."));
+    host.does(
+        MAIN,
+        "board_post",
+        json!({"task": ids[0], "text": "Hurry."}),
+    );
+    host.ends(sub(ids[0]), End::Done);
+    host.runs(sub(ids[0]));
+    host.does(sub(ids[0]), "task_report", report("ready"));
+
+    let wrote = |host: &Host| {
+        let state = host.board.state();
+        let posts = state.posts.values().filter(|post| {
+            matches!(post.by, By::Main | By::Task(_))
+                && matches!(post.fact, Fact::Posted { .. } | Fact::Moved { .. })
+        });
+        let names = posts.map(|post| state.label(post.by, post.seat.as_ref().unwrap()));
+        names.collect::<Vec<_>>()
+    };
+    let names = [
+        "Codex PR tester",
+        "Codex PR tester (2)",
+        "Claude Orchestrator",
+        "Codex Boss",
+        "Codex Boss",
+        "Codex PR tester",
+    ];
+    assert_eq!(wrote(&host), names);
+    host.restart();
+    assert_eq!(wrote(&host), names);
+
+    let ask = json!({"text": "Which?", "options": ["A", "B"]});
+    host.does(MAIN, "ask_user", ask);
+    let asks =
+        |step: &Step| matches!(step, Step::Alert { title, .. } if title == "Codex Boss asks you");
+    assert!(host.board.steps().unwrap().iter().any(asks));
+}
+
+#[test]
 fn a_turn_without_a_report_goes_to_the_main_agent() {
     for (how, says) in [
         (End::Done, "ended without a report"),
@@ -596,7 +668,10 @@ fn the_devices_hear_what_needs_the_user_and_what_moved() {
     assert_eq!(heard(&mut host), []);
     assert_eq!(heard(&mut host), [(false, "A task started".into())]);
     host.does(sub(id), "board_post", json!({"text": "@SAM, look."}));
-    assert_eq!(heard(&mut host), [(true, "builder mentioned you".into())]);
+    assert_eq!(
+        heard(&mut host),
+        [(true, "Claude builder mentioned you".into())]
+    );
     host.does(sub(id), "board_post", json!({"text": "`@sam`"}));
     host.does(sub(id), "task_report", report("ready"));
     let ready = "A task is ready for review".to_owned();
@@ -608,7 +683,10 @@ fn the_devices_hear_what_needs_the_user_and_what_moved() {
         "ask_user",
         json!({"text": "Which?", "options": ["A", "B"]}),
     );
-    assert_eq!(heard(&mut host), [(true, "main asks you".into())]);
+    assert_eq!(
+        heard(&mut host),
+        [(true, "Claude Orchestrator asks you".into())]
+    );
 }
 
 #[test]
@@ -837,7 +915,10 @@ fn the_instructions_fit_the_role_and_end_with_the_memory() {
     );
 
     let main = host.board.brief().instructions(roles[0], "");
-    assert!(main.contains("- builder: Claude Code") && main.contains("ask_user before anything"));
+    assert!(
+        main.contains("- builder, which the user calls Claude builder: Claude Code")
+            && main.contains("ask_user before anything")
+    );
     assert!(main.contains("name that branch in the task") && main.contains("@Sam"));
     host.team.main.permissions = Permissions::Bypass;
     host.board

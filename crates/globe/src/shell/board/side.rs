@@ -205,12 +205,14 @@ impl Shell {
             .state()
             .is_some_and(|state| state.running.contains(&Agent::Task(id)));
         let title = visible(&task.title).into_owned();
-        let detail = format!("{} · {}", visible(&task.name), doing(task));
+        let agent = Agent::Task(id);
+        let doing = doing(task);
+        let label = format!("{title}, {}, {doing}", board.label(agent));
         div()
             .id(("side-task", id.0))
             .debug_selector(move || format!("side-task-{id}"))
             .role(Role::Button)
-            .aria_label(format!("{title}, {detail}"))
+            .aria_label(label)
             .tab_index(0)
             .focus_visible(|s| s.bg(rgba(0xffffff24)))
             .h(px(ROW))
@@ -237,10 +239,12 @@ impl Shell {
                     )
                     .child(
                         div()
-                            .truncate()
+                            .flex()
+                            .gap(px(5.))
                             .text_size(px(12.))
                             .text_color(rgb(MUTED))
-                            .child(detail),
+                            .child(post::who(board, agent))
+                            .child(div().flex_shrink_0().child(format!("· {doing}"))),
                     ),
             )
             .acts_on((space.id(), Serial(id.0 as usize)))
@@ -265,9 +269,11 @@ impl Shell {
         let chat = main.and_then(|id| space.threads.iter().find(|chat| chat.read(cx).id() == id));
         let mark = chat.and_then(|chat| chat.read(cx).with_summary(|chat| Mark::of(&chat)));
         let selected = space.page == Page::Chat && chat == space.threads.get(space.selected);
+        let seat = &space.board.read(cx).team().main;
+        let name = seat.label();
         let label = match mark {
-            Some(mark) => format!("Main agent, {}", mark.label()),
-            None => "Main agent".to_owned(),
+            Some(mark) => format!("{name}, main agent, {}", mark.label()),
+            None => format!("{name}, main agent"),
         };
         div()
             .id("main-agent")
@@ -286,13 +292,8 @@ impl Shell {
             .cursor_pointer()
             .when(selected, |row| row.bg(rgba(0xffffff2b)))
             .hover(|s| s.bg(rgba(0xffffff26)))
-            .child(
-                svg()
-                    .data(include_bytes!("../../../../../assets/chat.svg"))
-                    .size(px(15.))
-                    .text_color(rgba(0xffffffd8)),
-            )
-            .child(div().flex_1().child("Main agent"))
+            .child(crate::logo::mark(seat.model.provider, px(15.)))
+            .child(div().flex_1().min_w_0().truncate().child(name))
             .children(mark.map(|mark| mark.icon(px(14.), cx)))
             .acts_on((space.id(), main.map(str::to_owned)))
             .on_click(cx.listener(

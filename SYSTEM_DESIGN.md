@@ -312,7 +312,8 @@ Each space has one main agent and one message board. The user talks to the main 
 
 **Words**
 - **Main agent:** the one thread of a space that can hand out tasks. It runs on the provider, model and effort that the user picked for it.
-- **Seat:** a sub-agent the user defined for the space: a name, a provider, a model, an effort and permissions. `builder` on Codex and `tester` on Claude are two seats.
+- **Seat:** a sub-agent the user defined for the space: a name, a provider, a model, an effort and permissions.
+- **Label:** what an agent goes by on the screen and in alerts: its provider and the name the user gave it, like "Claude Orchestrator" or "Codex PR tester". Agents use the same words as a handle, `codex-pr-tester`. The main agent's handle is always `main`. Each post keeps the label, logo and model of the agent that wrote it, from the `took` entry of that agent's turn, so a later change of the team never signs old posts with another name.
 - **Task:** one piece of work for one seat, with a state. Globe starts a thread for each task, in a worktree of its own.
 - **Post:** one message on the board. It belongs to `#main-chat` or to one task. A task and its posts are what the screen calls a thread.
 - **Project memory:** a text that Globe gives to every new agent process of the space.

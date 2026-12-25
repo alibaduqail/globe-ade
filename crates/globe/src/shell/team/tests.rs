@@ -53,14 +53,14 @@ fn a_team_is_put_together_in_the_profile(cx: &mut TestAppContext) {
 
     click(cx, "add-seat");
     click(cx, "add-seat");
-    // The second one is called "reviewer" and its name is selected.
-    cx.simulate_input("builder");
+    // The second one is called "Sub-agent 2" and its name is selected.
+    cx.simulate_input("Sub-agent 1");
     assert!(shows(cx, "team-problem"));
     click(cx, "profile-save");
     assert!(shows(cx, "team-editor"), "two seats have one name");
     click(cx, "seat-name-1");
     cx.simulate_keystrokes("secondary-a");
-    cx.simulate_input("Tester");
+    cx.simulate_input("PR Tester");
     assert!(!shows(cx, "team-problem"));
 
     click(cx, "seat-permissions-1");
@@ -79,7 +79,11 @@ fn a_team_is_put_together_in_the_profile(cx: &mut TestAppContext) {
     let saved = Settings::load(&file).unwrap().projects.remove(1);
     let team = saved.profile.team.unwrap();
     assert_eq!((team.at_once, team.turns, team.seats.len()), (4, 30, 1));
-    assert_eq!(team.seats[0].name, "tester");
+    let seat = &team.seats[0];
+    assert_eq!(
+        (&*seat.title, &*seat.name),
+        ("PR Tester", "codex-pr-tester")
+    );
     assert_eq!(team.seats[0].permissions, Permissions::Bypass);
     assert_eq!(team.seats[0].model.provider, Provider::Codex);
     assert_eq!(team.main.permissions, Permissions::default());
@@ -87,6 +91,44 @@ fn a_team_is_put_together_in_the_profile(cx: &mut TestAppContext) {
         [Say::Team { team: sent, .. }] => assert_eq!(*sent, team),
         said => panic!("{said:?}"),
     }
+}
+
+#[gpui::test]
+fn each_agent_has_a_name_that_the_user_can_change(cx: &mut TestAppContext) {
+    let (shell, _, cx) = profile("", cx);
+    for _ in 0..3 {
+        click(cx, "add-seat");
+    }
+    // A name that nobody typed counts from one for each provider.
+    for seat in ["seat-model-1", "seat-model-2"] {
+        click(cx, seat);
+        click(cx, "model-gpt-6.3-astra");
+        cx.simulate_keystrokes("escape");
+    }
+    click(cx, "main-name");
+    cx.simulate_keystrokes("secondary-a");
+    cx.simulate_input("Boss");
+    click(cx, "seat-name-2");
+    cx.simulate_keystrokes("secondary-a backspace");
+    assert!(shows(cx, "team-problem"), "a seat has no name");
+    cx.simulate_input("Docs");
+    click(cx, "profile-save");
+    let team = shell.read_with(cx, |shell, _| shell.spaces[1].project.team());
+    let names = [&team.main].into_iter().chain(&team.seats);
+    let names: Vec<String> = names.map(|seat| seat.label()).collect();
+    assert_eq!(
+        names,
+        [
+            "Claude Boss",
+            "Claude Sub-agent 1",
+            "Codex Sub-agent 1",
+            "Codex Docs"
+        ]
+    );
+    assert_eq!(
+        (&*team.main.name, &*team.seats[1].name),
+        ("main", "codex-sub-agent-1")
+    );
 }
 
 #[gpui::test]

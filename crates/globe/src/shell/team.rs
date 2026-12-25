@@ -10,6 +10,7 @@ use crate::{
     press::{Fixed, Press, Serial},
 };
 use globe_core::runtime::Permissions;
+use globe_engine::accounts::Provider;
 use globe_engine::board::{Seat, Team};
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -23,8 +24,8 @@ mod memory;
 
 const NOTE: u32 = 0xaaa9b5;
 pub(super) const AMBER: u32 = permissions::WARNING;
-/// What a new seat is called, while the name is free.
-const NAMES: [&str; 3] = ["builder", "reviewer", "writer"];
+/// What a new seat is called, with the first free number.
+const NAME: &str = "Sub-agent ";
 const AT_ONCE: RangeInclusive<usize> = 1..=9;
 const TURNS: RangeInclusive<usize> = 10..=200;
 const TURN_STEP: usize = 10;
@@ -50,6 +51,7 @@ enum Open {
 
 pub(super) struct TeamEditor {
     user: String,
+    main: Entity<InputState>,
     /// As it was before the user changed anything.
     saved: Option<Team>,
     /// Without a team of its own the main agent runs on the model of the space.
@@ -94,6 +96,7 @@ impl TeamEditor {
         .detach();
         let mut this = Self {
             user,
+            main: name_field(&team.main, window, cx),
             follows: saved.is_none(),
             saved,
             team,
@@ -111,31 +114,19 @@ impl TeamEditor {
     }
 
     fn add(&mut self, seat: Seat, window: &mut Window, cx: &mut Context<Self>) {
-        let name = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Name")
-                .default_value(seat.name.clone())
-                .validate(|name, _| name.chars().count() <= 24)
-        });
-        cx.subscribe(&name, |_, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                cx.notify();
-            }
-        })
-        .detach();
+        let name = name_field(&seat, window, cx);
         let key = self.next;
         self.next += 1;
         self.rows.push(Row { key, name, seat });
     }
 
     fn add_seat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let taken = self.edited(cx);
-        let free = |name: &&str| *name != self.user && taken.seats.iter().all(|s| s.name != **name);
+        let model = self.team.main.model.clone();
         let seat = Seat {
-            name: NAMES.into_iter().find(free).unwrap_or_default().into(),
-            model: self.team.main.model.clone(),
-            effort: None,
+            title: self.free_name(model.provider, cx),
+            model,
             permissions: Permissions::Auto,
+            ..Seat::default()
         };
         self.add(seat, window, cx);
         if let Some(row) = self.rows.last() {
@@ -145,9 +136,34 @@ impl TeamEditor {
         cx.notify();
     }
 
+    /// "Sub-agent 1", or the next number that no seat of this provider has.
+    fn free_name(&self, provider: Provider, cx: &App) -> String {
+        let seats = self.rows.iter().map(|row| row.seat(cx));
+        let taken: Vec<String> = seats
+            .filter(|seat| seat.model.provider == provider)
+            .map(|seat| seat.title)
+            .collect();
+        let mut names = (1..).map(|n| format!("{NAME}{n}"));
+        let free = names.find(|name| !taken.contains(name));
+        free.unwrap_or_default()
+    }
+
+    /// Why this team can't be saved.
+    fn problem(&self, cx: &App) -> Option<String> {
+        let nameless = |row: &Row| row.name.read(cx).value().trim().is_empty();
+        if self.rows.iter().any(nameless) {
+            return Some("Give each sub-agent a name.".into());
+        }
+        self.edited(cx).check(&self.user).err()
+    }
+
     /// The team with the names as they are typed now.
     fn edited(&self, cx: &App) -> Team {
         let mut team = self.team.clone();
+        team.main.title = match self.main.read(cx).value().trim() {
+            "" => Team::default().main.title,
+            name => name.into(),
+        };
         team.seats = self.rows.iter().map(|row| row.seat(cx)).collect();
         team
     }
@@ -172,7 +188,7 @@ impl TeamEditor {
 
     pub fn save(&mut self, cx: &mut Context<Self>) -> Saved {
         let team = self.edited(cx);
-        if team.check(&self.user).is_err() {
+        if self.problem(cx).is_some() {
             // The page says what is wrong with it.
             return Saved::NotYet;
         }
@@ -186,6 +202,20 @@ impl TeamEditor {
         // A space that never had a team keeps following its model.
         let same = self.saved.is_none() && self.follows && team == plain;
         Saved::Team((!same).then_some(team))
+    }
+
+    /// A seat that still has its first name gets a free one of its new provider.
+    fn renumber(&self, who: Who, provider: Provider, window: &mut Window, cx: &mut Context<Self>) {
+        let row = self.rows.iter().find(|row| Some(row.key) == who);
+        let Some(row) = row.filter(|row| row.seat.model.provider != provider) else {
+            return;
+        };
+        let number = |name: &str| name.strip_prefix(NAME)?.parse::<u32>().ok();
+        if number(&row.name.read(cx).value()).is_some() {
+            let name = self.free_name(provider, cx);
+            row.name
+                .update(cx, |field, cx| field.set_value(name, window, cx));
+        }
     }
 
     /// Closes an open menu, and says whether there was one.
@@ -215,6 +245,7 @@ impl TeamEditor {
                 Picked::Model(model) => {
                     this.follows &= who.is_some();
                     let levels = Gauge::read(model, None, cx).map(|gauge| gauge.levels);
+                    this.renumber(who, model.provider, window, cx);
                     if let Some(seat) = this.seat_mut(who) {
                         seat.model = model.clone();
                         let known = |level: &String| levels.is_ok_and(|all| all.contains(level));
@@ -280,9 +311,9 @@ impl TeamEditor {
             None => format!("main-{what}"),
             Some(key) => format!("seat-{what}-{key}"),
         };
-        let title: SharedString = match row {
-            Some(row) => row.name.read(cx).value(),
-            None => "main".into(),
+        let title = match row {
+            Some(row) => row.seat(cx).label(),
+            None => self.edited(cx).main.label(),
         };
         let control = |what: &'static str, sign: &'static str, label: String| {
             button(SharedString::from(id(what)), sign)
@@ -337,36 +368,33 @@ impl TeamEditor {
             .acts_on(subject)
             .on_click(cx.listener(move |this, _, w, cx| this.choose_permissions(who, w, cx)));
         let heading = div().flex().items_center().gap(px(8.)).h(px(32.));
+        let field = row.map_or(&self.main, |row| &row.name);
+        let heading = heading
+            .child(logo::tile(seat.model.provider, px(26.)))
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(seat.model.provider.brand()),
+            )
+            .child(
+                div()
+                    .debug_selector(move || id("name"))
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(field).aria_label(format!("Name of {title}"))),
+            );
         let heading = match row {
-            None => heading
-                .child(div().font_weight(FontWeight::SEMIBOLD).child("main"))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(12.))
-                        .text_color(rgb(NOTE))
-                        .child("reads what you write and gives out the work"),
-                ),
-            Some(row) => heading
-                .child(
-                    div()
-                        .debug_selector(move || id("name"))
-                        .flex_1()
-                        .min_w_0()
-                        .child(Input::new(&row.name).aria_label("Name of the seat")),
-                )
-                .child(
-                    control("remove", "×", format!("Remove {title}"))
-                        .px(px(11.))
-                        .acts_on(subject)
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            this.rows.retain(|row| Some(row.key) != who);
-                            this.focus.focus(w, cx);
-                            cx.notify();
-                        })),
-                ),
+            None => heading,
+            Some(_) => heading.child(
+                control("remove", "×", format!("Remove {title}"))
+                    .px(px(11.))
+                    .acts_on(subject)
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.rows.retain(|row| Some(row.key) != who);
+                        this.focus.focus(w, cx);
+                        cx.notify();
+                    })),
+            ),
         };
         div()
             .debug_selector(move || id("agent"))
@@ -379,6 +407,14 @@ impl TeamEditor {
             .flex_col()
             .gap(px(8.))
             .child(heading)
+            .when(row.is_none(), |card| {
+                card.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(NOTE))
+                        .child("The main agent. It reads what you write and gives out the work."),
+                )
+            })
             .child(div().flex().gap(px(8.)).child(model).child(permissions))
             .when(full, |card| {
                 card.child(
@@ -437,20 +473,42 @@ impl TeamEditor {
     }
 }
 
+fn name_field(
+    seat: &Seat,
+    window: &mut Window,
+    cx: &mut Context<TeamEditor>,
+) -> Entity<InputState> {
+    let name = match seat.title.as_str() {
+        "" => &seat.name,
+        title => title,
+    };
+    let field = cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder("Name")
+            .default_value(name.to_owned())
+            .validate(|name, _| name.chars().count() <= 24)
+    });
+    cx.subscribe(&field, |_, _, event: &InputEvent, cx| {
+        if matches!(event, InputEvent::Change) {
+            cx.notify();
+        }
+    })
+    .detach();
+    field
+}
+
 impl Row {
     fn seat(&self, cx: &App) -> Seat {
-        // Whoever types "Builder" means "builder".
-        let name = self.name.read(cx).value().trim().to_lowercase();
-        Seat {
-            name,
-            ..self.seat.clone()
-        }
+        let mut seat = self.seat.clone();
+        seat.title = self.name.read(cx).value().trim().into();
+        seat.name = seat.handle();
+        seat
     }
 }
 
 impl Render for TeamEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let problem = self.edited(cx).check(&self.user).err();
+        let problem = self.problem(cx);
         let keys: Vec<Who> = self.rows.iter().map(|row| Some(row.key)).collect();
         let section = |title: &'static str, words: &'static str| {
             div()
@@ -479,8 +537,8 @@ impl Render for TeamEditor {
             .gap(px(11.))
             .child(section(
                 "Team",
-                "The main agent gives work to the seats. Each seat is an agent with a model \
-                 and permissions of its own.",
+                "The main agent gives work to the sub-agents. Each one has a name, a model and \
+                 permissions of its own. The board shows them by that name.",
             ))
             .children(agents)
             .children(problem.map(|why| {
@@ -492,7 +550,7 @@ impl Render for TeamEditor {
             }))
             .child(
                 div().flex().child(
-                    button("add-seat", "+ Add a seat")
+                    button("add-seat", "+ Add a sub-agent")
                         .debug_selector(|| "add-seat".into())
                         .role(Role::Button)
                         .tab_index(0)
@@ -511,7 +569,7 @@ impl Render for TeamEditor {
             ))
             .child(self.stepper(
                 "turns",
-                "Turns main takes before it asks you to go on",
+                "Turns the main agent takes before it asks you to go on",
                 TURN_STEP,
                 TURNS,
                 |team| &mut team.turns,

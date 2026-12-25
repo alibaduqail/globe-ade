@@ -24,6 +24,14 @@ impl Provider {
         }
     }
 
+    /// What its agents go by.
+    pub fn brand(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude",
+            Self::Codex => "Codex",
+        }
+    }
+
     /// The CLI in a trusted install location.
     pub fn program(self) -> Option<PathBuf> {
         let name = match self {

@@ -98,7 +98,7 @@ The round button sends a prompt. During a reply it stops the agent, or queues wh
 
 Each space has a **Main Chat**. Open it with the button in front of the spaces, or press **⇧⌘M** (Ctrl+Shift+M on Linux). Tell the main agent what you want done. It gives tasks to the other agents of the team, and each task has its own thread and, with Git, its own worktree.
 
-- Set up the team in the space’s profile. Each seat is an agent with a name, a model, an effort and permissions. Without seats, the main agent has nobody to give work to.
+- Set up the team in the space’s profile. Each sub-agent has a name, a model, an effort and permissions, and the board shows it with the logo of its provider: “Codex PR tester”. Without sub-agents, the main agent has nobody to give work to.
 - **Needs you** lists the questions, permission requests and mentions of all spaces. Set the name that agents mention you by under **Settings**, then **Your name**.
 - The **Project memory** in the profile is told to every new chat of the space. Agents can add to it.
 - The main agent asks you before it goes on after a number of turns that you set.

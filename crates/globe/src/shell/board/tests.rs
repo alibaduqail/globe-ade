@@ -12,7 +12,8 @@ use crate::shell::{
         sidebar::{feed, prompt, question, started},
     },
 };
-use globe_engine::board::{Agent, By, End, Entry, Fact, Say, TaskId, TaskState, Told};
+use globe_engine::accounts::Provider;
+use globe_engine::board::{Agent, By, End, Entry, Fact, Say, Seat, TaskId, TaskState, Team, Told};
 use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, px, size};
 
 pub(in crate::shell) mod script;
@@ -650,7 +651,8 @@ fn a_task_without_a_chat_yet_is_starting(cx: &mut TestAppContext) {
     let task = TaskId(script.assign("builder", "Health check"));
     let took = Fact::Took {
         to: Agent::Task(task),
-        seat: Some(Default::default()),
+        seat: Default::default(),
+        starts: true,
         entries: Vec::new(),
     };
     let step = script.add(By::Globe, took);
@@ -746,6 +748,66 @@ fn posts_in_a_row_show_their_author_once(cx: &mut TestAppContext) {
     assert_eq!(joined, [false, false, true, false, true]);
     click(cx, "task-card-5");
     assert!(shows(cx, "task-branch"));
+}
+
+#[gpui::test]
+fn an_agent_goes_by_the_seat_it_runs_as(cx: &mut TestAppContext) {
+    let (shell, mut script, cx) = open_talk(cx);
+    let mut seat = Seat {
+        name: "builder".into(),
+        title: "Builder".into(),
+        ..Seat::default()
+    };
+    let mut team = Team {
+        seats: vec![seat.clone()],
+        ..Team::default()
+    };
+    let board = board(&shell, cx, 1);
+    let set = |team: &Team, cx: &mut VisualTestContext| {
+        board.update(cx, |board, cx| board.set_team(team.clone(), "sam", cx));
+    };
+    let label = |id, cx: &VisualTestContext| {
+        board.read_with(cx, |board, _| board.label(Agent::Task(TaskId(id))))
+    };
+    set(&team, cx);
+    script.team = team.clone();
+    let task = script.assign("builder", "Health check");
+    hear(&shell, cx, script.news());
+    assert_eq!(label(task, cx), "Claude Builder");
+    script.start(task, "health-chat");
+    hear(&shell, cx, script.news());
+
+    // The one that works now is still Claude's.
+    seat.model.provider = Provider::Codex;
+    team.seats = vec![seat];
+    set(&team, cx);
+    assert_eq!(label(task, cx), "Claude Builder");
+    let next = script.assign("builder-2", "Docs");
+    hear(&shell, cx, script.news());
+    assert_eq!(label(next, cx), "Codex Builder (2)");
+    team.seats.clear();
+    set(&team, cx);
+    assert_eq!(label(next, cx), "builder-2");
+
+    // The logo changes in the middle of a run of posts, so the name comes again.
+    script.begin(Agent::Main, "one");
+    script.add(By::Main, posted("One.", false));
+    let (who, how, why) = (Agent::Main, End::Done, String::new());
+    script.add(By::Globe, Fact::Ended { who, how, why });
+    script.team.main.model.provider = Provider::Codex;
+    script.begin(Agent::Main, "two");
+    script.add(By::Main, posted("Two.", false));
+    script.add(By::Main, posted("Three.", false));
+    hear(&shell, cx, script.news());
+    let joined = shell.read_with(cx, |shell, cx| {
+        let rows = &shell.open_channel().unwrap().read(cx).rows;
+        let rows = rows.iter().filter_map(|row| match row {
+            Row::Post { joined, .. } => Some(*joined),
+            _ => None,
+        });
+        rows.collect::<Vec<_>>()
+    });
+    assert_eq!(joined[joined.len() - 3..], [false, false, true]);
 }
 
 #[gpui::test]

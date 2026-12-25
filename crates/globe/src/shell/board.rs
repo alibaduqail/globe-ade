@@ -2,7 +2,7 @@
 //! window adds what the host says to a [`State`] of its own and shows nothing as
 //! done before the host has said so.
 use globe_engine::{
-    board::{By, Entry, Fact, Say, State, Task, TaskId, Team, Told},
+    board::{Agent, By, Entry, Fact, Say, Seat, State, Task, TaskId, Team, Told},
     engine::Engine,
 };
 use globe_host::Asked;
@@ -86,7 +86,7 @@ impl Board {
     fn say(&mut self, say: Say) {
         #[cfg(test)]
         self.said.push(say.clone());
-        if let Ok(asked) = serde_json::to_value(Asked::Board(say)) {
+        if let Ok(asked) = serde_json::to_value(Asked::Board(say.into())) {
             self.engine.ask_host(asked);
         }
     }
@@ -132,6 +132,32 @@ impl Board {
     pub fn replaced(&self, thread: &str) -> bool {
         let state = self.state.as_ref();
         state.is_some_and(|state| state.replaced.contains(thread))
+    }
+
+    /// What an agent runs as. One that never had a turn is as the team has it.
+    pub fn seat(&self, who: Agent) -> Option<&Seat> {
+        let known = self.state.as_ref().and_then(|state| state.seat(who));
+        known.or_else(|| match who {
+            Agent::Main => Some(&self.team.main),
+            Agent::Task(id) => {
+                let name = &self.task(id)?.seat;
+                self.team.seats.iter().find(|seat| seat.name == *name)
+            }
+        })
+    }
+
+    /// What an agent goes by.
+    pub fn label(&self, who: Agent) -> String {
+        match (self.seat(who), self.state.as_ref(), who) {
+            (Some(seat), Some(state), _) => state.label(who.into(), seat),
+            (Some(seat), None, _) => seat.label(),
+            // Its seat was removed before it began.
+            (None, _, Agent::Task(id)) => self.task(id).map_or_else(
+                || "an agent".into(),
+                |task| globe_core::readable::visible(&task.name).into_owned(),
+            ),
+            (None, _, Agent::Main) => "main".into(),
+        }
     }
 
     pub fn task(&self, id: TaskId) -> Option<&Task> {

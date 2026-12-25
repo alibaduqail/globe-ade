@@ -58,7 +58,7 @@ impl Channel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let name = Self::reader(&board, place, cx);
+        let name = Self::reader(board.read(cx), place);
         let draft = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 8)
@@ -102,13 +102,11 @@ impl Channel {
     }
 
     /// The agent that reads what is written here.
-    fn reader(board: &Entity<Board>, place: Place, cx: &App) -> String {
+    fn reader(board: &Board, place: Place) -> String {
         match place {
-            Place::Main => "main".into(),
-            Place::Task(id) => match board.read(cx).task(id) {
-                Some(task) => globe_core::readable::visible(&task.name).into_owned(),
-                None => "the agent".into(),
-            },
+            // Its next turn runs as the team has it now.
+            Place::Main => board.team().main.label(),
+            Place::Task(id) => board.label(Agent::Task(id)),
         }
     }
 
@@ -243,8 +241,9 @@ impl Channel {
                             .text_size(px(12.))
                             .text_color(rgb(post::MUTED))
                             .child(post::dot(working))
-                            .child(div().truncate().child(format!(
-                                "{model} · {}",
+                            .child(post::who(board, Agent::Main))
+                            .child(div().flex_shrink_0().child(format!(
+                                "· {model} · {}",
                                 if working { "working" } else { "idle" }
                             ))),
                     );
@@ -258,7 +257,7 @@ impl Channel {
         let working = board
             .state()
             .is_some_and(|state| state.running.contains(&Agent::Task(id)));
-        let name = Self::reader(&self.board, self.place, cx);
+        let name = Self::reader(board, self.place);
         let actions = if self.asks_to_drop && open {
             div()
                 .flex()
@@ -306,8 +305,15 @@ impl Channel {
                         .child(
                             div()
                                 .debug_selector(|| "task-state".into())
-                                .truncate()
-                                .child(format!("{name} · {}", rows::doing(task))),
+                                .min_w_0()
+                                .flex()
+                                .gap(px(6.))
+                                .child(post::who(board, Agent::Task(id)))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .child(format!("· {}", rows::doing(task))),
+                                ),
                         ),
                 )
                 .when_some(task.thread.clone(), |row, thread| {
@@ -400,11 +406,12 @@ impl Channel {
                     .child(words),
             );
         }
-        let model = models::name(&board.team().main.model, cx);
+        let main = &board.team().main;
+        let (name, model) = (main.label(), models::name(&main.model, cx));
         let seats = match board.team().seats.len() {
-            0 => "It has no seats to give work to yet. Add some in the space’s profile.".into(),
-            1 => "It can give work to 1 seat, and reports back here.".to_owned(),
-            count => format!("It can give work to {count} seats, and reports back here."),
+            0 => "It has no sub-agents yet. Add some in the space’s profile.".into(),
+            1 => "It can give work to 1 sub-agent, and reports back here.".to_owned(),
+            count => format!("It can give work to {count} sub-agents, and reports back here."),
         };
         centered
             .debug_selector(|| "board-empty".into())
@@ -413,7 +420,7 @@ impl Channel {
                 div()
                     .text_size(px(24.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Tell main what you want done"),
+                    .child(format!("Tell {name} what you want done")),
             )
             .child(
                 div()
@@ -421,7 +428,7 @@ impl Channel {
                     .line_height(px(21.))
                     .text_color(rgb(0xc9c6d3))
                     .child(format!(
-                        "main is the agent that runs this space’s work. {model} answers your first message."
+                        "It runs this space’s work. {model} answers your first message."
                     )),
             )
             .child(
@@ -469,7 +476,9 @@ impl Channel {
             let how = rows::state_name(task.state).to_lowercase();
             return foot.children(refused).child(note(
                 "task-closed",
-                format!("This task is {how}, so nobody reads it any more. Write to main instead."),
+                format!(
+                    "This task is {how}, so nobody reads it any more. Write in Main Chat instead."
+                ),
             ));
         }
         let paused = board.state().is_some_and(|state| state.paused) && self.place == Place::Main;
@@ -477,7 +486,7 @@ impl Channel {
         let sending = self.sending.is_some();
         let ready = typed && !sending && self.can_write(cx);
         let accent = cx.global::<Accent>().0;
-        let name = Self::reader(&self.board, self.place, cx);
+        let name = Self::reader(board, self.place);
         let send = div()
             .id("board-send")
             .debug_selector(|| "board-send".into())

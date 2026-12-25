@@ -552,7 +552,7 @@ impl Window {
     }
 
     fn say(&self, say: Say) {
-        let asked = serde_json::to_value(Asked::Board(say)).unwrap();
+        let asked = serde_json::to_value(Asked::Board(say.into())).unwrap();
         self.engine.ask_host(asked);
     }
 
@@ -709,7 +709,11 @@ fn a_main_agent_hands_out_work_and_hears_how_each_task_went() {
         "{}",
         main.prompt
     );
-    assert!(main.agent.system().contains("- tester: Claude Code"));
+    assert!(
+        main.agent
+            .system()
+            .contains("- tester, which the user calls Claude tester")
+    );
     assert_eq!(main.agent.hello["delegates"], true);
     assert!(main.agent.tools().contains(&"task_assign"));
     main.assign("builder", "Build it");

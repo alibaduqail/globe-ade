@@ -36,7 +36,7 @@ use std::{
 #[derive(Serialize, Deserialize)]
 pub enum Asked {
     Phone(phone::Ask),
-    Board(Say),
+    Board(Box<Say>),
 }
 
 /// What the host says for itself, as `Feed::Host` brings it.

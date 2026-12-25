@@ -85,7 +85,9 @@ pub(super) fn no_seat(wanted: &str, team: &Team) -> String {
 }
 
 pub(super) fn seat_gone(seat: &str) -> String {
-    format!("The user removed the seat {seat}. Drop this task and give it to another seat.")
+    format!(
+        "The user removed or changed the seat {seat}. Drop this task and give it to another seat."
+    )
 }
 
 // What Globe tells the user.
@@ -296,7 +298,11 @@ pub(super) fn prompt(
 /// The title and text of an alert on the user's devices.
 pub(super) fn alert(state: &State, entry: u64) -> Option<(String, String)> {
     let post = state.posts.get(&entry)?;
-    let who = author(state, post.by);
+    let seat = post.seat.as_ref();
+    let who = seat.map_or_else(
+        || author(state, post.by).to_owned(),
+        |seat| state.label(post.by, seat),
+    );
     let about = post.task.and_then(|id| state.tasks.get(&id));
     let title = about.map_or("", |task| task.title.as_str());
     let (head, text) = match (&post.fact, state.questions.get(&entry)) {
@@ -379,7 +385,7 @@ fn memory_text(memory: &str) -> String {
 
 fn main_role(team: &Team, git: bool) -> Vec<String> {
     let mut lines = vec![
-        "You are the main agent of this project in Globe. The user talks to you. You hand the work to sub-agents, check it, and report back. Everybody writes to one board.".into(),
+        format!("You are the main agent of this project in Globe. The user talks to you, and sees you as {}. You hand the work to sub-agents, check it, and report back. Everybody writes to one board.", team.main.label()),
         String::new(),
         "- Hand work out with task_assign. Don't do it yourself.".into(),
         "- Give each task one clear finish line, and all that the sub-agent must know. It can't see this chat.".into(),
@@ -423,7 +429,12 @@ fn main_role(team: &Team, git: bool) -> Vec<String> {
                 .chain(id)
                 .chain(seat.effort.as_deref())
                 .collect();
-            format!("- {}: {}", seat.name, parts.join(", "))
+            format!(
+                "- {}, which the user calls {}: {}",
+                seat.name,
+                seat.label(),
+                parts.join(", ")
+            )
         }));
     }
     lines

@@ -213,7 +213,7 @@ impl Subscriptions {
             .py(px(20.))
             .border_b_1()
             .border_color(rgba(0xffffff16))
-            .child(logo::tile(provider));
+            .child(logo::tile(provider, px(40.)));
         let detail = match state {
             State::Idle | State::Checking => "Checking sign-in…".to_owned(),
             State::Ready(Status::SignedIn(plan)) => account(provider, *plan),

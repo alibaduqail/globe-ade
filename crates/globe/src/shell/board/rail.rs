@@ -2,7 +2,7 @@
 //! and beside it what the chosen space has: its chat, its tasks and its agents.
 use super::{Place, Spot, post, rows::doing};
 use crate::{
-    models,
+    logo, models,
     press::{Fixed, Press, Serial},
     shell::{SIDEBAR_TOP, Shell, SpaceTip, pane::reusable},
     work::{self, Part},
@@ -320,7 +320,7 @@ impl Shell {
                 let label = format!("{title}, {}", doing(task));
                 let tip = SharedString::from(format!(
                     "{title} · {} · {}",
-                    visible(&task.name),
+                    board.label(Agent::Task(id)),
                     doing(task)
                 ));
                 let spot = Spot::At(Place::Task(id));
@@ -369,7 +369,7 @@ impl Shell {
         }
     }
 
-    /// An agent, its model, and whether it works now. Its name opens its chat.
+    /// An agent and whether it works now. Its name opens its chat.
     fn agent_line(
         &self,
         seat: Option<&str>,
@@ -397,39 +397,31 @@ impl Shell {
             None => Some(&team.main),
             Some(name) => team.seats.iter().find(|seat| seat.name == name),
         };
-        let model = model.map(|seat| models::name(&seat.model, cx));
-        let name = SharedString::from(seat.unwrap_or("main").to_owned());
+        let Some(agent) = model else {
+            return Empty.into_any_element();
+        };
+        let (name, model) = (agent.label(), models::name(&agent.model, cx));
         let now = if working { "working" } else { "idle" };
-        let selector = name.clone();
+        let selector = seat.unwrap_or("main").to_owned();
+        let label = format!("{name}, {model}, {now}");
+        // The name needs the whole line.
+        let tip = SharedString::from(format!("{name} · {model} · {now}"));
         let line = row(
-            ElementId::Name(format!("agent-{name}").into()),
-            format!("{name}, {}, {now}", model.clone().unwrap_or_default()),
+            ElementId::Name(format!("agent-{selector}").into()),
+            label,
             false,
         )
         .debug_selector(move || format!("agent-{selector}"))
+        .tooltip(move |_, cx| cx.new(|_| SpaceTip(tip.clone())).into())
         .child(
             div()
                 .w(px(14.))
                 .flex()
                 .justify_center()
-                .child(post::dot(working)),
+                .child(logo::mark(agent.model.provider, px(14.))),
         )
-        .child(
-            div()
-                .flex_shrink_0()
-                .max_w(relative(0.55))
-                .truncate()
-                .child(name),
-        )
-        .children(model.map(|model| {
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_size(px(12.))
-                .text_color(rgba(0xffffff9c))
-                .child(model)
-        }));
+        .child(div().flex_1().min_w_0().truncate().child(name))
+        .child(post::dot(working));
         match thread {
             Some(thread) => line
                 .acts_on(thread)

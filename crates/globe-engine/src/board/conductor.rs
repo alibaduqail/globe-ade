@@ -107,7 +107,8 @@ fn next(state: &State, team: &Team, git: bool) -> Option<Fact> {
                 .is_some_and(|main| !main.gone && main.seat.permissions == team.main.permissions);
             return Some(Fact::Took {
                 to: Agent::Main,
-                seat: (!kept).then(|| team.main.clone()),
+                seat: team.main.clone(),
+                starts: !kept,
                 entries,
             });
         }
@@ -126,10 +127,18 @@ fn next(state: &State, team: &Team, git: bool) -> Option<Fact> {
         let entries = due(state, Agent::Task(id));
         let starts = task.thread.is_none();
         let seat = team.seats.iter().find(|seat| seat.name == task.seat);
+        // Only the provider that knows the task goes on with it.
+        let seat = match state.seat(Agent::Task(id)) {
+            Some(now) if !starts => seat
+                .filter(|seat| seat.model.same_provider(&now.model))
+                .or(Some(now)),
+            _ => seat,
+        };
         match (starts, seat) {
             // Only the main agent can say to try again.
             (true, _) if task.state != TaskState::Assigned => {}
-            (true, None) => {
+            (false, _) if entries.is_empty() => {}
+            (_, None) => {
                 return Some(Fact::Moved {
                     task: id,
                     to: TaskState::Blocked,
@@ -137,11 +146,11 @@ fn next(state: &State, team: &Team, git: bool) -> Option<Fact> {
                     needs_user: false,
                 });
             }
-            (false, _) if entries.is_empty() => {}
-            _ => {
+            (_, Some(seat)) => {
                 return Some(Fact::Took {
                     to: Agent::Task(id),
-                    seat: seat.filter(|_| starts).cloned(),
+                    seat: seat.clone(),
+                    starts,
                     entries,
                 });
             }

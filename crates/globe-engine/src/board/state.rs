@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fmt,
+    sync::Arc,
 };
 
 /// The most a post, a task or the project memory may hold, in bytes.
@@ -154,12 +155,13 @@ pub enum Fact {
         #[serde(default)]
         why: String,
     },
-    /// A step was handed out. The entry's number names it. With a seat, it
-    /// starts a thread, and without one, it is a prompt.
+    /// A step was handed out. The entry's number names it.
     Took {
         to: Agent,
-        #[serde(default)]
-        seat: Option<Seat>,
+        /// What the agent runs as, from this turn on.
+        seat: Seat,
+        /// It starts a thread. Otherwise it is a prompt.
+        starts: bool,
         /// The posts it brings.
         entries: Vec<u64>,
     },
@@ -208,10 +210,12 @@ pub struct Entry {
 }
 
 /// An entry that people and agents can read.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Post {
     pub at_ms: u64,
     pub by: By,
+    /// What the agent that wrote it ran as. The user can change the seat later.
+    pub seat: Option<Arc<Seat>>,
     /// Without one, it is in `#main-chat`.
     pub task: Option<TaskId>,
     pub fact: Fact,
@@ -258,6 +262,7 @@ pub struct Main {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Taken {
     pub to: Agent,
+    /// The seat, if it starts a thread.
     pub seat: Option<Seat>,
     pub entries: Vec<u64>,
 }
@@ -277,6 +282,8 @@ pub struct State {
     pub paused: bool,
     /// The agents that are in a turn. A closed task's agent can be one.
     pub running: BTreeSet<Agent>,
+    /// What each agent runs as, once it has had a turn.
+    seats: BTreeMap<Agent, Arc<Seat>>,
     pub(super) last: u64,
     /// The ids of what the user did.
     ids: HashSet<String>,
@@ -291,6 +298,26 @@ pub struct State {
 impl State {
     pub(super) fn knows(&self, id: &str) -> bool {
         self.ids.contains(id)
+    }
+
+    /// What the agent runs as. One that never had a turn has nothing yet.
+    pub fn seat(&self, who: Agent) -> Option<&Seat> {
+        self.seats.get(&who).map(|seat| &**seat)
+    }
+
+    /// What an agent goes by on the screen. A seat can have two tasks at once,
+    /// and the agent of the second one is "Codex PR tester (2)".
+    pub fn label(&self, by: By, seat: &Seat) -> String {
+        let label = seat.label();
+        let task = match by {
+            By::Task(id) => self.tasks.get(&id),
+            _ => None,
+        };
+        let number = task.and_then(|task| task.name.strip_prefix(&task.seat)?.strip_prefix('-'));
+        match number {
+            Some(number) => format!("{label} ({number})"),
+            None => label,
+        }
     }
 
     pub(super) fn open_task(&self, id: TaskId) -> Result<&Task, String> {
@@ -590,8 +617,14 @@ impl State {
                     _ => {}
                 }
             }
-            Fact::Took { to, seat, entries } => {
+            Fact::Took {
+                to,
+                seat,
+                starts,
+                entries,
+            } => {
                 self.running.insert(*to);
+                self.seats.insert(*to, Arc::new(seat.clone()));
                 let unread = self.unread_mut(*to);
                 let held = unread.map(|unread| {
                     let held = entries
@@ -601,7 +634,7 @@ impl State {
                 });
                 let taken = Taken {
                     to: *to,
-                    seat: seat.clone(),
+                    seat: starts.then(|| seat.clone()),
                     entries: held.unwrap_or_default(),
                 };
                 self.taken.insert(seq, taken);
@@ -719,9 +752,15 @@ impl State {
     }
 
     fn post(&mut self, entry: &Entry, task: Option<TaskId>) {
+        let agent = match entry.by {
+            By::Main => Some(Agent::Main),
+            By::Task(id) => Some(Agent::Task(id)),
+            By::User | By::Globe => None,
+        };
         let post = Post {
             at_ms: entry.at_ms,
             by: entry.by,
+            seat: agent.and_then(|agent| self.seats.get(&agent).cloned()),
             task,
             fact: entry.fact.clone(),
             removed: false,

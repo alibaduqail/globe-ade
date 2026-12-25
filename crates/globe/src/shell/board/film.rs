@@ -21,27 +21,29 @@ use std::{path::PathBuf, sync::Arc};
 
 const MINUTE: u64 = 60_000;
 
-fn seat(name: &str, provider: Provider, id: &str) -> Seat {
-    Seat {
-        name: name.into(),
+fn seat(title: &str, provider: Provider, id: &str) -> Seat {
+    let mut seat = Seat {
+        title: title.into(),
         model: Model {
             provider,
             id: Some(id.into()),
             ..Default::default()
         },
-        effort: None,
         permissions: Permissions::Auto,
-    }
+        ..Seat::default()
+    };
+    seat.name = seat.handle();
+    seat
 }
 
 fn team() -> Team {
     let mut team = Team {
         seats: vec![
-            seat("builder", Provider::Codex, "gpt-5.5-codex"),
-            seat("reviewer", Provider::Claude, "claude-sonnet-5-6"),
+            seat("Sub-agent 1", Provider::Codex, "gpt-5.5-codex"),
+            seat("Sub-agent 1", Provider::Claude, "claude-sonnet-5-6"),
             Seat {
                 permissions: Permissions::Bypass,
-                ..seat("writer", Provider::Claude, "claude-haiku-5-5")
+                ..seat("PR tester", Provider::Codex, "gpt-6.1-terra")
             },
         ],
         ..Team::default()
@@ -70,6 +72,7 @@ fn within(task: u64, text: &str) -> Fact {
 /// A day of work, and the task whose thread is worth a picture.
 fn story(script: &mut Script) -> u64 {
     script.now = super::post::now_ms() - 25 * 60 * MINUTE;
+    script.team = team();
     script.memory = "# Relay\n\n- Rust, axum and SQLite. No other services.\n- Run `cargo test` \
 and `cargo clippy` before you call work done.\n- Ask before anything reaches `main`.\n"
         .into();
@@ -92,9 +95,15 @@ and `cargo clippy` before you call work done.\n- Ask before anything reaches `ma
             false,
         ),
     );
-    let slow = script.assign("builder", "Let the write limit grow with the message");
+    let slow = script.assign(
+        "codex-sub-agent-1",
+        "Let the write limit grow with the message",
+    );
     script.start(slow, "builder-chat");
-    let health = script.assign("builder-2", "Add a health check that looks at the database");
+    let health = script.assign(
+        "claude-sub-agent-1",
+        "Add a health check that looks at the database",
+    );
     script.start(health, "health-chat");
     let place = Fact::Placed {
         task: TaskId(health),
@@ -142,7 +151,7 @@ and `cargo clippy` before you call work done.\n- Ask before anything reaches `ma
              I still have to test it against a locked file.",
         ),
     );
-    script.assign("writer", "Describe the health check in the README");
+    script.assign("codex-pr-tester", "Describe the health check in the README");
     script.add(
         By::User,
         posted("Nice. How far is the health check?", false),

@@ -94,7 +94,8 @@ fn start(state: &mut State, id: TaskId, idle: bool) {
     let who = Agent::Task(id);
     let took = Fact::Took {
         to: who,
-        seat: Some(Seat::default()),
+        seat: Seat::default(),
+        starts: true,
         entries: vec![],
     };
     let step = does(state, Globe, took);
@@ -282,15 +283,25 @@ fn seat_names_are_checked() {
             .collect(),
         ..Team::default()
     };
-    let longest = "a".repeat(24);
+    let longest = "a".repeat(32);
     assert_eq!(team(&["builder", "b_2-x", &longest]).check("sam"), Ok(()));
-    let over = "a".repeat(25);
+    let over = "a".repeat(33);
     for bad in [
         "", "Builder", "a b", "a.b", "é", &over, "main", "globe", "user", "all", "sam",
     ] {
         assert!(team(&[bad]).check("Sam").is_err(), "{bad}");
     }
     assert!(team(&["a", "a"]).check("sam").is_err());
+    for (title, good) in [
+        ("PR tester", true),
+        ("Prüfer", true),
+        (&"a".repeat(25), false),
+        ("two\nlines", false),
+    ] {
+        let mut team = team(&["a"]);
+        team.main.title = title.into();
+        assert_eq!(team.check("sam").is_ok(), good, "{title}");
+    }
 }
 
 #[test]

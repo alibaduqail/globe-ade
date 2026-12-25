@@ -3,16 +3,16 @@
 use super::{
     Board,
     channel::{Channel, Go, options},
-    rows::{self, Row, author, note, state_name},
+    rows::{self, Row, note, state_name},
 };
 use crate::{
     live::chunks::Body,
-    models,
+    logo, models,
     press::{Press, Serial},
-    theme::{Accent, HUES},
+    theme::Accent,
 };
 use globe_core::readable::visible;
-use globe_engine::board::{By, Fact, Post, TaskId, TaskState};
+use globe_engine::board::{Agent, By, Fact, Post, Seat, TaskId, TaskState};
 use gpui::{prelude::*, *};
 use gpui_component::text::{TextView, TextViewState};
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
@@ -82,17 +82,26 @@ pub(super) fn state_dot(state: TaskState, working: bool) -> Div {
     }
 }
 
-fn avatar(name: &str, by: By, accent: Rgba) -> Div {
+/// The logo of an agent's provider and what the agent goes by, on one line.
+pub(super) fn who(board: &Board, who: Agent) -> Div {
+    let mark = board.seat(who).map(|seat| seat.model.provider);
+    div()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .children(mark.map(|provider| logo::mark(provider, px(12.))))
+        .child(div().min_w_0().truncate().child(board.label(who)))
+}
+
+/// An agent shows the logo of its provider, and the user their first letter.
+fn avatar(name: &str, by: By, seat: Option<&Seat>) -> Div {
+    if let Some(seat) = seat {
+        return logo::tile(seat.model.provider, px(AVATAR));
+    }
     let color = match by {
-        By::User => rgb(0xe9e6f2),
-        By::Main => accent,
         By::Globe => rgba(0xffffff1f),
-        By::Task(_) => {
-            let sum = name
-                .bytes()
-                .fold(7usize, |sum, b| sum * 31 % 1009 + b as usize);
-            rgb(HUES[sum % HUES.len()].colors().1)
-        }
+        _ => rgb(0xe9e6f2),
     };
     let tile = div()
         .size(px(AVATAR))
@@ -203,19 +212,6 @@ pub(super) fn blocks(
     column
 }
 
-/// The model that writes as `by`, as the team has it now.
-fn model(board: &Board, by: By, cx: &App) -> Option<String> {
-    let seat = match by {
-        By::Main => &board.team().main,
-        By::Task(id) => {
-            let seat = &board.task(id)?.seat;
-            board.team().seats.iter().find(|s| s.name == *seat)?
-        }
-        _ => return None,
-    };
-    Some(models::name(&seat.model, cx))
-}
-
 /// A row with the author's picture and name, and `content` beside it.
 pub(super) fn signed(
     board: &Board,
@@ -225,12 +221,21 @@ pub(super) fn signed(
     content: AnyElement,
     cx: &App,
 ) -> Div {
-    let state = board.state();
-    let name = match post.by {
-        By::User if !board.user().is_empty() => board.user().to_owned(),
-        by => state.map(|state| author(state, by)).unwrap_or_default(),
+    let agent = match post.by {
+        By::Main => Some(Agent::Main),
+        By::Task(id) => Some(Agent::Task(id)),
+        By::User | By::Globe => None,
     };
-    let accent = cx.global::<Accent>().0;
+    // As it was when it wrote this, whatever the team is now.
+    let seat = post.seat.as_deref();
+    let name = match (agent, seat, board.state()) {
+        (Some(_), Some(seat), Some(state)) => state.label(post.by, seat),
+        (Some(agent), ..) => board.label(agent),
+        _ if post.by == By::Globe => "Globe".into(),
+        _ if board.user().is_empty() => "You".into(),
+        _ => board.user().to_owned(),
+    };
+    let seat = seat.or_else(|| board.seat(agent?));
     let quiet = |text: String| {
         div()
             .flex_shrink_0()
@@ -242,7 +247,7 @@ pub(super) fn signed(
         .flex()
         .gap(px(GAP))
         .pt(px(8.))
-        .child(avatar(&name, post.by, accent).mt(px(2.)))
+        .child(avatar(&name, post.by, seat).mt(px(2.)))
         .child(
             div()
                 .flex_1()
@@ -263,7 +268,7 @@ pub(super) fn signed(
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(name),
                         )
-                        .children(model(board, post.by, cx).map(quiet))
+                        .children(seat.map(|seat| quiet(models::name(&seat.model, cx))))
                         .child(quiet(when))
                         .children(aside),
                 )
@@ -460,13 +465,11 @@ impl Channel {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let board = self.board.read(cx);
-        let (name, title, doing) = board.task(id).map_or_else(Default::default, |task| {
-            (
-                visible(&task.name).into_owned(),
-                visible(&task.title).into_owned(),
-                rows::doing(task),
-            )
+        let (title, doing) = board.task(id).map_or_else(Default::default, |task| {
+            (visible(&task.title).into_owned(), rows::doing(task))
         });
+        let agent = Agent::Task(id);
+        let name = board.label(agent);
         let count = match replies {
             0 => "No replies".into(),
             1 => "1 reply".to_owned(),
@@ -508,12 +511,8 @@ impl Channel {
                     .text_size(px(12.))
                     .text_color(rgb(MUTED))
                     .child(state_dot(state, working))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .child(format!("{name} · {doing}")),
-                    )
+                    .child(who(board, agent))
+                    .child(div().flex_shrink_0().child(format!("· {doing}")))
                     .child(div().flex_1())
                     .child(
                         div()
@@ -538,14 +537,14 @@ impl Channel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let task = self.board.read(cx).task(id).cloned();
-        let Some(task) = task else {
+        let board = self.board.read(cx);
+        let Some(task) = board.task(id).cloned() else {
             return div();
         };
+        let (from, to) = (board.label(Agent::Main), board.label(Agent::Task(id)));
         let words = self.text(id.0, post.by, &task.text, true, window, cx);
         let heading = format!(
-            "Prompt from main to {} · {}",
-            visible(&task.name),
+            "Prompt from {from} to {to} · {}",
             time(post.at_ms, &self.zone)
         );
         div()
@@ -574,7 +573,7 @@ pub(super) fn asked(board: &Board, seq: u64, fact: &Fact) -> (String, Vec<String
         (Fact::Asked { text, options }, _) => (text.clone(), options.clone()),
         (_, Some(open)) => (open.text.clone(), open.options.clone()),
         (fact, None) => (
-            note(fact, "main").unwrap_or_default(),
+            note(fact, &board.label(Agent::Main)).unwrap_or_default(),
             vec!["Go on".into(), "Stop here".into()],
         ),
     }

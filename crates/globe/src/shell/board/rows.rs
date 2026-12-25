@@ -103,11 +103,11 @@ pub(super) fn rows(board: &Board, place: Place, zone: &TimeZone) -> Vec<Row> {
         Place::Task(_) => HashMap::new(),
     };
     let mut day = None;
-    let mut last: Option<(By, u64)> = None;
+    let mut last: Option<(&Post, u64)> = None;
     for (&seq, post) in &state.posts {
         let row = match place {
             Place::Main => in_chat(board, state, seq, post, &answers, &replies),
-            Place::Task(id) if post.task == Some(id) => in_task(state, id, seq, post),
+            Place::Task(id) if post.task == Some(id) => in_task(board, id, seq, post),
             Place::Task(_) => None,
         };
         let Some(mut row) = row else {
@@ -123,9 +123,11 @@ pub(super) fn rows(board: &Board, place: Place, zone: &TimeZone) -> Vec<Row> {
         if let Row::Post { joined, .. } | Row::Question { joined, .. } | Row::Card { joined, .. } =
             &mut row
         {
-            *joined = before
-                .is_some_and(|(by, at)| by == post.by && post.at_ms.saturating_sub(at) < RUN_MS);
-            last = Some((post.by, post.at_ms));
+            *joined = before.is_some_and(|(before, at)| {
+                (before.by, &before.seat) == (post.by, &post.seat)
+                    && post.at_ms.saturating_sub(at) < RUN_MS
+            });
+            last = Some((post, post.at_ms));
         }
         rows.push(row);
     }
@@ -178,8 +180,13 @@ fn in_chat(
     }
 }
 
-fn in_task(state: &State, id: TaskId, seq: u64, post: &Post) -> Option<Row> {
-    let name = |by| author(state, by);
+fn in_task(board: &Board, id: TaskId, seq: u64, post: &Post) -> Option<Row> {
+    let name = |by| match by {
+        By::User => "You".into(),
+        By::Globe => "Globe".into(),
+        By::Main => board.label(Agent::Main),
+        By::Task(id) => board.label(Agent::Task(id)),
+    };
     let agent = name(By::Task(id));
     let text = match &post.fact {
         Fact::Assigned { .. } => return Some(Row::Prompt(id)),
@@ -218,19 +225,6 @@ pub(super) fn note(fact: &Fact, agent: &str) -> Option<String> {
         },
         _ => return None,
     })
-}
-
-/// The name that an author goes by. The user is handled where it is drawn.
-pub(super) fn author(state: &State, by: By) -> String {
-    match by {
-        By::User => "You".into(),
-        By::Globe => "Globe".into(),
-        By::Main => "main".into(),
-        By::Task(id) => state.tasks.get(&id).map_or_else(
-            || "an agent".into(),
-            |task| globe_core::readable::visible(&task.name).into_owned(),
-        ),
-    }
 }
 
 /// What a task is doing. Its chat only exists once the first prompt is out.

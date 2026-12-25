@@ -43,11 +43,34 @@ pub use wire::{Say, Told};
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Seat {
+    /// What agents write after `@`, and what they give a task to.
     pub name: String,
+    /// What the user calls it, like "PR tester". Without one, it goes by `name`.
+    pub title: String,
     pub model: Model,
     /// Without one, the model runs at its own level.
     pub effort: Option<String>,
     pub permissions: Permissions,
+}
+
+impl Seat {
+    /// What it goes by on the screen, like "Codex PR tester".
+    pub fn label(&self) -> String {
+        let title = match self.title.as_str() {
+            "" => &self.name,
+            title => title,
+        };
+        format!("{} {title}", self.model.provider.brand())
+    }
+
+    /// The `name` that says the same as the label: `codex-pr-tester`. So a Claude
+    /// and a Codex seat can have the same title.
+    pub fn handle(&self) -> String {
+        let label = self.label().to_ascii_lowercase();
+        let words = label.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+        let words: Vec<&str> = words.filter(|word| !word.is_empty()).collect();
+        words.join("-")
+    }
 }
 
 /// Who works in a space.
@@ -67,6 +90,7 @@ impl Default for Team {
         Self {
             main: Seat {
                 name: "main".into(),
+                title: "Orchestrator".into(),
                 ..Seat::default()
             },
             seats: Vec::new(),
@@ -81,10 +105,16 @@ impl Team {
     pub fn check(&self, user: &str) -> Result<(), String> {
         let mut names = HashSet::from(["main", "globe", "user", "all"]);
         let user = user.to_lowercase();
+        for Seat { title, .. } in self.seats.iter().chain([&self.main]) {
+            let plain = |c: char| !c.is_control() && !words::breaks_line(c);
+            if title.chars().count() > 24 || !title.chars().all(plain) {
+                return Err("A name is one line of at most 24 characters.".into());
+            }
+        }
         for Seat { name, .. } in &self.seats {
             let fits = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || "-_".contains(c);
-            if !(1..=24).contains(&name.len()) || !name.chars().all(fits) {
-                return Err("Name a seat with 1 to 24 characters: a to z, 0 to 9, - and _.".into());
+            if !(1..=32).contains(&name.len()) || !name.chars().all(fits) {
+                return Err("Name a seat with 1 to 32 characters: a to z, 0 to 9, - and _.".into());
             }
             if *name == user || !names.insert(name) {
                 return Err(format!("The name {name} is taken. Choose another."));

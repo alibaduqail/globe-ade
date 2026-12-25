@@ -159,7 +159,7 @@ fn serve(options: Options) -> io::Result<()> {
     let (asked, said) = (phone.clone(), boards.clone());
     engine.on_window_ask(move |ask| match serde_json::from_value(ask) {
         Ok(Asked::Phone(ask)) => asked.ask(ask),
-        Ok(Asked::Board(say)) => said.say(say),
+        Ok(Asked::Board(say)) => said.say(*say),
         Err(_) => {}
     });
 

@@ -57,7 +57,9 @@ impl Shell {
             team.seats.iter().any(|seat| seat.name == name)
         };
         let space = self.spaces.iter().find(taken)?.project.name();
-        Some(format!("A seat in {space} has that name. Choose another."))
+        Some(format!(
+            "A sub-agent in {space} has that name. Choose another."
+        ))
     }
 
     fn save_name(&mut self, cx: &mut Context<Self>) {

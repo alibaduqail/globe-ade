@@ -65,10 +65,11 @@ impl Chat {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let accent = cx.global::<Accent>().0;
+        let ready = typed && self.is_reached(cx);
         round(id, name, px(32.))
             .bg(accent)
-            .when(!typed, |button| button.opacity(0.35))
-            .when(typed, |button| {
+            .when(!ready, |button| button.opacity(0.35))
+            .when(ready, |button| {
                 button.cursor_pointer().hover(|button| button.opacity(0.85))
             })
             .child(svg().data(ARROW).size(px(15.)).text_color(rgb(ON_ACCENT)))
@@ -97,7 +98,8 @@ impl Chat {
             .thread
             .read(|thread| thread.record().session.status() == Status::WaitingOnUser);
         let stopping = self.thread.stopping();
-        let moving = !stopping && !waiting && !reduce_motion(cx);
+        let reached = self.is_reached(cx);
+        let moving = !stopping && !waiting && reached && !reduce_motion(cx);
         let square = if small { px(8.) } else { px(10.) };
         let name = if stopping { "Stopping" } else { "Stop" };
         round("stop", name, if small { px(26.) } else { px(32.) })
@@ -137,6 +139,7 @@ impl Chat {
                     .bg(rgb(0xf0edf7))
                     .when(stopping, |square| square.opacity(0.4)),
             )
+            .when(!reached, |button| button.opacity(0.35))
             .when(!stopping, |button| {
                 button
                     .cursor_pointer()

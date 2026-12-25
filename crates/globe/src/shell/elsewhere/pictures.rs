@@ -10,11 +10,12 @@
 mod cloud;
 
 use crate::{
+    chat::Chat,
     shell::{
         Shell, Startup,
         host::{
             At,
-            elsewhere::computer::{ALLOW, Computer, TEXT, replay},
+            elsewhere::computer::{ALLOW, Computer, TEXT, git, replay},
         },
     },
     spaces::{Project, Settings},
@@ -22,11 +23,11 @@ use crate::{
 };
 use cloud::Cloud;
 use globe_connect::list::Kind;
-use globe_engine::{engine::Space, models::Model};
+use globe_engine::{engine::Space, history::Record, models::Model};
 use globe_host::connect::{Ask, Connect, Message, Setup, State, Status};
 use gpui::{
-    AnyWindowHandle, AppContext as _, Context, Entity, HeadlessAppContext, KeyDownEvent, Keystroke,
-    PlatformInput, Window, px, size,
+    AnyWindowHandle, App, AppContext as _, Context, Entity, HeadlessAppContext, KeyDownEvent,
+    Keystroke, PlatformInput, Window, px, size,
 };
 use std::{
     path::PathBuf,
@@ -140,7 +141,7 @@ impl Desk {
     }
 
     #[track_caller]
-    fn until<T>(&mut self, mut look: impl FnMut(&Shell, &gpui::App) -> Option<T>) -> T {
+    fn until<T>(&mut self, mut look: impl FnMut(&Shell, &App) -> Option<T>) -> T {
         let deadline = Instant::now() + Duration::from_secs(40);
         loop {
             if let Some(found) = self.act(|shell, _, cx| look(shell, cx)) {
@@ -240,6 +241,31 @@ fn link(state: &State) -> Option<String> {
         State::SigningIn { link } => Some(link.clone()),
         _ => None,
     }
+}
+
+fn title(chat: &Entity<Chat>, cx: &App) -> String {
+    chat.read(cx).summary().title.into_owned()
+}
+
+/// Adds a thread that has changed some files in its worktree.
+fn changed_files(computer: &Computer) {
+    let project = computer.project();
+    std::fs::create_dir(project.join("src")).unwrap();
+    let wing =
+        "/// Folds one wing of the plane.\npub fn fold(side: Side) {\n    bend(side, 90);\n}\n";
+    std::fs::write(project.join("src/wing.rs"), wing).unwrap();
+    git(&project, &["init", "-b", "main"]);
+    git(&project, &["add", "src"]);
+    git(&project, &["commit", "-m", "Base"]);
+    let mut record = Record::new(project);
+    record.title = "Fold the wings".into();
+    let (asked, said) = ("Fold the wings twice.", "Both wings are folded twice now.");
+    record.session.import_exchange(asked.into(), said.into());
+    let (_, root) = computer.branched(record);
+    let wing = wing.replace("90);\n", "90);\n    crease(side);\n    bend(side, 45);\n");
+    std::fs::write(root.join("src/wing.rs"), wing).unwrap();
+    std::fs::write(root.join("src/crease.rs"), "pub fn crease(side: Side) {}\n").unwrap();
+    std::fs::write(root.join("plan.png"), [0; 64]).unwrap();
 }
 
 #[test]
@@ -359,6 +385,26 @@ fn over_the_relay() {
     desk.reads("check out a second");
     desk.picture("08-back-with-the-whole-reply");
 
+    changed_files(&studio.computer);
+    let thread = desk.until(|shell, cx| {
+        let threads = &shell.spaces[shell.active].threads;
+        let branched = |chat: &&Entity<Chat>| title(chat, cx) == "Fold the wings";
+        Some(threads.iter().find(branched)?.entity_id())
+    });
+    desk.act(|shell, window, cx| shell.select_thread(thread, window, cx));
+    desk.reads("folded");
+    desk.act(|shell, window, cx| {
+        let space = &shell.spaces[shell.active];
+        let chat = space.threads[space.selected].clone();
+        chat.update(cx, |chat, cx| chat.open_review(window, cx));
+    });
+    desk.until(|shell, cx| {
+        let space = &shell.spaces[shell.active];
+        let says = space.threads[space.selected].read(cx).review_text(cx)?;
+        says.contains("+    crease(").then_some(())
+    });
+    desk.picture("09-what-the-agent-changed");
+
     at(&mut desk, "lighthouse");
     desk.reached(true);
     desk.prompt("Make a file");
@@ -367,13 +413,13 @@ fn over_the_relay() {
             .spaces
             .iter()
             .find(|s| s.project.name() == "lighthouse")?;
-        let waits = |chat: &Entity<crate::chat::Chat>| chat.read(cx).summary().needs_attention;
+        let waits = |chat: &Entity<Chat>| chat.read(cx).summary().needs_attention;
         space.threads.iter().any(waits).then_some(())
     });
-    desk.picture("09-it-asks");
+    desk.picture("10-it-asks");
     at(&mut desk, "kite-shop");
-    desk.picture("10-asks-from-another-space");
+    desk.picture("11-asks-from-another-space");
     desk.act(|shell, window, cx| shell.open_finder(window, cx));
-    desk.picture("11-asks-in-the-list");
+    desk.picture("12-asks-in-the-list");
     desk.act(|shell, _, cx| shell.shutdown(cx));
 }

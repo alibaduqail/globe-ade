@@ -11,6 +11,8 @@ use gpui::{prelude::*, *};
 /// Space between the model and the permissions.
 const GAP: Pixels = px(6.);
 
+const WITHOUT_SESSION: &str = "Go on without the old session";
+
 impl Chat {
     /// The model the next prompt goes to, as shown beside Send.
     pub(crate) fn model(&self, cx: &App) -> Model {
@@ -192,7 +194,40 @@ impl Chat {
         cx.notify();
     }
 
+    fn fresh_bar(&self, says: String, index: usize, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .text_size(px(12.))
+            .text_color(rgb(0xc6badf))
+            .flex_shrink_0()
+            .child(div().min_w_0().flex_1().child(says))
+            .child(
+                button("fresh-session", "Start fresh")
+                    .acts_on(Serial(index))
+                    .on_click(cx.listener(|this, &Serial(index), w, cx| {
+                        let fresh = this.thread.desk(Action::StartFresh(index));
+                        // Another computer that can't be reached says so.
+                        this.follow_quiet(cx);
+                        if fresh.is_ok() {
+                            this.focus(w, cx);
+                            cx.notify();
+                        }
+                    })),
+            )
+    }
+
     pub(super) fn handoff_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if self.computer.is_some() {
+            // All that another computer says of a session is that it is lost.
+            let turn = self.thread.read(|thread| {
+                let lost = thread.session_lost() && !thread.busy();
+                lost.then(|| thread.record().session.turns().len())
+            })?;
+            let offered = self.allows(&Action::StartFresh(turn));
+            return offered.then(|| self.fresh_bar(WITHOUT_SESSION.into(), turn, cx));
+        }
         let (index, last, lost, imported) = self.thread.read(|thread| {
             let record = thread.record();
             let (&index, last) = record.sources.last_key_value()?;
@@ -206,34 +241,13 @@ impl Chat {
                 return None;
             }
             let says = match lost {
-                true => "Go on without the old session".into(),
+                true => WITHOUT_SESSION.into(),
                 false => format!(
                     "Send to resume the original {} chat",
                     last.model.provider.name()
                 ),
             };
-            return Some(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .text_size(px(12.))
-                    .text_color(rgb(0xc6badf))
-                    .flex_shrink_0()
-                    .child(div().min_w_0().flex_1().child(says))
-                    .child(
-                        button("fresh-session", "Start fresh")
-                            .acts_on(Serial(index))
-                            .on_click(cx.listener(|this, &Serial(index), w, cx| {
-                                let fresh = this.thread.desk(Action::StartFresh(index));
-                                if fresh.is_ok() {
-                                    this.follow_quiet(cx);
-                                    this.focus(w, cx);
-                                    cx.notify();
-                                }
-                            })),
-                    ),
-            );
+            return Some(self.fresh_bar(says, index, cx));
         }
         Some(
             div()

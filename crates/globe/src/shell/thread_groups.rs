@@ -479,7 +479,7 @@ impl Shell {
         let thread = &space.threads[i];
         let id = thread.entity_id();
         let chat = thread.read(cx).summary();
-        let mark = Mark::of(&chat);
+        let (mark, known) = (Mark::of(&chat), space.is_reached(cx));
         let state = chat.state.label();
         let title = chat.title.to_string();
         let branch = chat.branch.as_ref().map(|branch| branch.to_string());
@@ -540,7 +540,7 @@ impl Shell {
                     .debug_selector(move || format!("thread-status-{i}"))
                     .flex_shrink_0()
                     .tooltip(move |_, cx| cx.new(|_| SpaceTip(state.into())).into())
-                    .child(mark.icon(px(15.), cx))
+                    .child(mark.icon(px(15.), known, cx))
             }))
             .on_mouse_down(
                 MouseButton::Right,

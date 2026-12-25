@@ -62,12 +62,22 @@ impl Chat {
                         .acts_on(first)
                         .on_click(cx.listener(|this, &Serial(first), w, cx| {
                             let taken = this.thread.desk(Action::TakeQueued { first });
-                            if let Ok(Done::Text(text)) = taken {
-                                this.append_draft(&text, w, cx);
-                                // Written as a follow-up, so it must not answer an open request.
-                                this.reply_to = None;
-                                this.focus(w, cx);
-                                cx.notify();
+                            match taken {
+                                Ok(Done::Text(text)) => {
+                                    this.append_draft(&text, w, cx);
+                                    // Written as a follow-up, so it must not answer an open request.
+                                    this.reply_to = None;
+                                    this.focus(w, cx);
+                                    cx.notify();
+                                }
+                                // Another computer gives it back later, or says why not.
+                                taken if this.computer.is_some() => {
+                                    this.follow_quiet(cx);
+                                    if taken == Ok(Done::Yes) {
+                                        this.focus(w, cx);
+                                    }
+                                }
+                                _ => {}
                             }
                         })),
                 )
@@ -76,6 +86,7 @@ impl Chat {
                         .acts_on(first)
                         .on_click(cx.listener(|this, &Serial(first), _, cx| {
                             let removed = this.thread.desk(Action::RemoveQueued { first });
+                            this.follow_quiet(cx);
                             if removed == Ok(Done::Yes) {
                                 cx.notify();
                             }

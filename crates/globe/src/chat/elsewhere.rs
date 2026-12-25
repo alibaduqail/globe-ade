@@ -41,6 +41,17 @@ impl Chat {
         }
     }
 
+    /// Whether a prompt can go now. One that can't still says why when it is sent.
+    pub(super) fn is_reached(&self, cx: &App) -> bool {
+        let computer = self.computer.as_ref();
+        computer.is_none_or(|computer| computer.read(cx).is_reached())
+    }
+
+    /// Whether the thread's computer can say what the agent changed there.
+    pub(crate) fn shows_changes(&self) -> bool {
+        self.computer.is_some() && self.thread.shows_changes()
+    }
+
     /// Whether the thread's computer can do this for a window elsewhere.
     pub(crate) fn allows(&self, action: &Action) -> bool {
         self.thread.allows(action)
@@ -58,7 +69,17 @@ impl Chat {
             "" => text.to_owned(),
             _ => format!("{typed}\n\n{text}"),
         };
-        draft.update(cx, |draft, cx| draft.set_value(both, window, cx));
+        draft.update(cx, |draft, cx| {
+            // Whoever is typing goes on where they are.
+            let at = match typed.trim() {
+                "" => both.len(),
+                _ => draft.cursor(),
+            };
+            draft.set_value(both, window, cx);
+            draft.set_selected_range(at..at, cx);
+        });
+        // Written as a prompt, so it must not answer an open request.
+        self.reply_to = None;
         self.keep_draft(cx);
     }
 

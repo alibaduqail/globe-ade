@@ -240,7 +240,7 @@ impl Shell {
                     .when(active, |s| s.font_weight(FontWeight::SEMIBOLD))
                     .child(space.project.name()),
             )
-            .children(mark.map(|mark| mark.icon(px(15.), cx)))
+            .children(mark.map(|mark| mark.icon(px(15.), space.is_reached(cx), cx)))
             .acts_on(id)
             .on_click(cx.listener(|this, id, window, cx| this.pick_space(*id, window, cx)))
     }

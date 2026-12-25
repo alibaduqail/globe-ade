@@ -166,7 +166,7 @@ impl Shell {
                         .justify_center()
                         .rounded_full()
                         .bg(rgb(0x272032))
-                        .child(mark.icon(px(11.), cx)),
+                        .child(mark.icon(px(11.), space.is_reached(cx), cx)),
                 )
             });
         let id = space.id();

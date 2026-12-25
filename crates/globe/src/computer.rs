@@ -68,6 +68,11 @@ impl Computer {
         cx.notify();
     }
 
+    /// What its threads show is how they are now, and a prompt can go there.
+    pub fn is_reached(&self) -> bool {
+        !self.gone && self.reach == Reach::Connected
+    }
+
     pub fn try_again(&mut self, cx: &mut Context<Self>) {
         if !self.gone {
             self.reach = Reach::Connecting;

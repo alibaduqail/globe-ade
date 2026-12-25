@@ -87,6 +87,9 @@ impl Shell {
                 add("Review changes", "Action · Git", Destination::Changes);
             }
         }
+        if current.shows_changes() {
+            add("Review changes", "Action · Git", Destination::Changes);
+        }
         if current.can_settle() {
             let title = if facts.settled {
                 "Reopen thread"

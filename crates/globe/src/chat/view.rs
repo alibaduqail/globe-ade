@@ -112,6 +112,13 @@ impl Chat {
             .w(px(0.))
             .h_full(),
         )
+        .when(self.shows_changes(), |bar| {
+            bar.child(
+                button("git-changes", "Changes")
+                    .acts_on(Fixed)
+                    .on_click(cx.listener(|this, _, w, cx| this.open_review(w, cx))),
+            )
+        })
         .when(
             self.thread.read(Thread::open)
                 && self.thread.preparing().is_none()

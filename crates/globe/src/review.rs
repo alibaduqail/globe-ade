@@ -1,16 +1,29 @@
-//! One review belongs to one checkout for its whole lifetime.
+//! One review belongs to one checkout for its whole lifetime. The checkout can
+//! be on another computer, and then it is only there to read.
+use crate::computer::Computer;
 use globe_core::git::{self, Area, Change, Changes, Target};
+use globe_engine::engine::ThreadHandle;
 use gpui::{prelude::*, *};
 use gpui_component::input::{InputEvent, InputState};
 use std::sync::Arc;
 
+mod elsewhere;
+mod files;
 mod view;
+
+use files::Files;
 
 pub(crate) struct Closed;
 impl EventEmitter<Closed> for Review {}
 
+#[derive(Clone)]
+pub(crate) enum Source {
+    Here(Target),
+    There(ThreadHandle, Entity<Computer>),
+}
+
 pub(crate) struct Review {
-    target: Target,
+    source: Source,
     focus: FocusHandle,
     message: Entity<InputState>,
     files: UniformListScrollHandle,
@@ -36,7 +49,7 @@ enum Phase {
 #[derive(Clone)]
 enum Job {
     Refresh,
-    Select(Arc<Changes>, usize),
+    Select(Files, usize),
     Stage(Change),
     Unstage(Change),
     Discard(Change, Arc<str>),
@@ -46,7 +59,7 @@ enum Job {
 }
 
 struct Snapshot {
-    changes: Arc<Changes>,
+    files: Files,
     staged: bool,
     index: usize,
     patch: Result<Patch, String>,
@@ -55,6 +68,8 @@ struct Snapshot {
 struct Patch {
     text: Arc<str>,
     rows: Arc<[(char, SharedString)]>,
+    /// What the rows don't say.
+    note: Option<&'static str>,
 }
 
 impl Patch {
@@ -79,13 +94,14 @@ impl Patch {
         Self {
             text: text.into(),
             rows: rows.into(),
+            note: None,
         }
     }
 }
 
 impl Snapshot {
     fn load(target: &Target, job: &Job, previous: Option<&Change>) -> Result<Self, String> {
-        let (changes, index) = if let Job::Select(changes, index) = job {
+        let (changes, index) = if let Job::Select(Files::Here(changes), index) = job {
             (changes.clone(), *index)
         } else {
             let changes = git::changes(target)?;
@@ -106,15 +122,19 @@ impl Snapshot {
             None => Ok(Patch::new(String::new())),
         };
         Ok(Self {
-            changes,
+            files: Files::Here(changes),
             staged,
             index,
             patch,
         })
     }
 
+    /// The change on screen, if it is one of this computer.
     fn file(&self) -> Option<&Change> {
-        self.changes.files.get(self.index)
+        match &self.files {
+            Files::Here(changes) => changes.files.get(self.index),
+            Files::There(_) => None,
+        }
     }
 }
 
@@ -160,7 +180,7 @@ impl Job {
 }
 
 impl Review {
-    pub fn new(target: Target, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(source: Source, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let message = cx.new(|cx| InputState::new(window, cx).placeholder("Commit message"));
         cx.subscribe(&message, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -168,8 +188,14 @@ impl Review {
             }
         })
         .detach();
+        if let Source::There(_, computer) = &source {
+            cx.observe_in(computer, window, |review, _, window, cx| {
+                review.follow(window, cx);
+            })
+            .detach();
+        }
         let mut review = Self {
-            target,
+            source,
             focus: cx.focus_handle(),
             message,
             files: UniformListScrollHandle::new(),
@@ -200,8 +226,22 @@ impl Review {
     }
 
     fn start(&mut self, job: Job, window: &mut Window, cx: &mut Context<Self>) {
-        let target = self.target.clone();
-        let previous = self.snapshot.as_ref().and_then(Snapshot::file).cloned();
+        let read = match &self.source {
+            Source::Here(target) => {
+                let (target, job) = (target.clone(), job.clone());
+                let previous = self.snapshot.as_ref().and_then(Snapshot::file).cloned();
+                cx.background_spawn(async move {
+                    let notice = job.apply(&target);
+                    let snapshot = Snapshot::load(&target, &job, previous.as_ref());
+                    (notice, snapshot)
+                })
+            }
+            Source::There(thread, computer) => {
+                let name = computer.read(cx).name.clone();
+                let load = self.ask(thread.clone(), name, &job);
+                cx.background_spawn(async move { (None, load.await) })
+            }
+        };
         self.notice = None;
         self.set_phase(
             match job {
@@ -210,16 +250,15 @@ impl Review {
             },
             cx,
         );
+        let asked = self.revision;
         cx.spawn_in(window, async move |this, cx| {
-            let (notice, snapshot, job) = cx
-                .background_spawn(async move {
-                    let notice = job.apply(&target);
-                    let snapshot = Snapshot::load(&target, &job, previous.as_ref());
-                    (notice, snapshot, job)
-                })
-                .await;
+            let (notice, snapshot) = read.await;
             let _ = cx.update(|window, cx| {
                 this.update(cx, |review, cx| {
+                    // Something else was asked for meanwhile.
+                    if review.revision != asked {
+                        return;
+                    }
                     if let Job::Commit(sent) = &job
                         && matches!(notice, Some(Ok(_)))
                         && &review.message.read(cx).value() == sent
@@ -231,7 +270,7 @@ impl Review {
                     review.notice = notice;
                     review.snapshot = match snapshot {
                         Ok(snapshot) => {
-                            if snapshot.file().is_some() {
+                            if snapshot.index < snapshot.files.len() {
                                 review
                                     .files
                                     .scroll_to_item(snapshot.index, ScrollStrategy::Nearest);
@@ -243,7 +282,7 @@ impl Review {
                         }
                         Err(error) => {
                             review.notice = Some(Err(error));
-                            None
+                            review.snapshot.take().filter(Snapshot::stays)
                         }
                     };
                     // A hook or remote ends what it prints with the reason.

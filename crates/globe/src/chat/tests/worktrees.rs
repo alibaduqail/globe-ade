@@ -692,3 +692,45 @@ fn branch(chat: &crate::chat::Chat) -> Option<String> {
     let read = |t: &globe_engine::thread::Thread| t.branch_name().map(str::to_owned);
     chat.thread.read(read)
 }
+
+#[gpui::test]
+fn archiving_ends_the_terminal_whoever_does_it(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().join("folder");
+    fs::create_dir(&cwd).unwrap();
+    let worker = Worker::start(temp.path().join("support"));
+    let (chat, w) = open(cx, Record::new(cwd.clone()), &worker);
+    let lives = |pid: &str| {
+        let mut kill = Command::new("/bin/kill");
+        kill.args(["-0", pid]).stderr(Stdio::null());
+        kill.status().unwrap().success()
+    };
+    for from_here in [true, false] {
+        click(w, "terminal");
+        assert!(w.debug_bounds("terminal-pane").is_some());
+        let file = cwd.join(format!("pid-{from_here}"));
+        w.simulate_input(&format!("echo $$ > {}", file.display()));
+        w.simulate_keystrokes("enter");
+        let read = || fs::read_to_string(&file).unwrap_or_default();
+        wait(&chat, w, |_| read().ends_with('\n'));
+        let pid = read();
+        assert!(lives(pid.trim()));
+        if from_here {
+            chat.update_in(w, |chat, window, cx| chat.toggle_archive(window, cx));
+        } else {
+            // The engine takes it for another device, and only tells the window.
+            chat.read_with(w, |chat, _| {
+                chat.thread.desk_with(|thread| thread.toggle_archive())
+            })
+            .unwrap();
+        }
+        wait(&chat, w, |chat| {
+            chat.thread.archived() && !chat.tools.in_use()
+        });
+        assert!(w.debug_bounds("terminal-pane").is_none());
+        wait(&chat, w, |_| !lives(pid.trim()));
+        chat.update_in(w, |chat, window, cx| chat.toggle_archive(window, cx));
+    }
+}

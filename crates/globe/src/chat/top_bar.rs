@@ -78,7 +78,12 @@ impl Chat {
                 }));
             }
         }
-        tools.push(line("show-folder", open::SHOW, |chat, _, cx| {
+        let title = if cfg!(target_os = "linux") {
+            "Show folder"
+        } else {
+            open::SHOW
+        };
+        tools.push(line("show-worktree", title, |chat, _, cx| {
             chat.hand_over(open::Task::Show, cx)
         }));
         if let Some(editor) = open::editor(cx) {

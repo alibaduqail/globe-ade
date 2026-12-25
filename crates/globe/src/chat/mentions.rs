@@ -300,3 +300,29 @@ impl Chat {
             .on_click(cx.listener(|this, path: &PathBuf, w, cx| this.choose_mention(path, w, cx)))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::{archive::Worker, chat::tests::open, files::Folder, history::Record};
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn a_list_with_missing_files_says_so(cx: &mut TestAppContext) {
+        cx.update(crate::initialize);
+        cx.executor().allow_parking();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("a.md"), "").unwrap();
+        let worker = Worker::start(tmp.path().join("support"));
+        let (_chat, w) = open(cx, Record::new(root.clone()), &worker);
+        w.simulate_input("@a.m");
+        w.run_until_parked();
+        assert!(w.debug_bounds("mention-0").is_some());
+        assert!(w.debug_bounds("mentions-limit").is_none());
+        let folder = w.update(|_, cx| Folder::at(&root, cx));
+        folder.update(w, |folder, cx| folder.cut(cx));
+        w.run_until_parked();
+        assert!(w.debug_bounds("mentions-limit").is_some());
+    }
+}

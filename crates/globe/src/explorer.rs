@@ -57,6 +57,7 @@ struct Opened {
     view: Option<View>,
     /// How large the file is and how much of it is shown.
     note: String,
+    cut: bool,
     wrap: bool,
     /// Why another program didn't get it.
     refused: Option<String>,
@@ -244,6 +245,7 @@ impl Explorer {
             path,
             view: None,
             note: String::new(),
+            cut: false,
             refused: None,
             _task: task,
         });
@@ -263,9 +265,12 @@ impl Explorer {
         };
         cx.notify();
         let (content, note) = match found {
-            Ok(Preview { content, note }) => (content, note),
+            Ok(preview) => {
+                opened.cut = preview.cut;
+                (preview.content, preview.note)
+            }
             Err(error) => {
-                opened.note = String::new();
+                (opened.note, opened.cut) = (String::new(), false);
                 opened.view = Some(View::Failed(error));
                 return;
             }
@@ -665,7 +670,7 @@ impl Explorer {
                     .flex_1()
                     .min_w(px(150.))
                     .text_size(px(12.))
-                    .text_color(ui::MUTED)
+                    .text_color(if opened.cut { ui::WARNING } else { ui::MUTED })
                     .child(opened.note.clone()),
             )
             .when(text, |s| {

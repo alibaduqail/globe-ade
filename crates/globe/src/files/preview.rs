@@ -35,11 +35,13 @@ pub(crate) struct Preview {
     pub content: Content,
     /// The size of the file, and how much of it is shown.
     pub note: String,
+    /// Whether more of the file is not shown.
+    pub cut: bool,
 }
 
 // Walk descriptors instead of reopening a canonical path. Even a directory changed
 // into a symlink after scanning must not redirect a preview outside the checkout.
-fn open_relative(root: &Path, path: &Path) -> io::Result<File> {
+pub(crate) fn open_relative(root: &Path, path: &Path) -> io::Result<File> {
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
     let mut dir = open(root, flags | OFlags::DIRECTORY, Mode::empty())?;
     let mut components = path.components().peekable();
@@ -95,6 +97,7 @@ fn read(root: &Path, relative: &Path) -> io::Result<Preview> {
             return Ok(Preview {
                 content: Content::Nothing(why),
                 note: String::new(),
+                cut: false,
             });
         }
         Some(Ok(target)) => return read(root, &target),
@@ -107,6 +110,7 @@ fn read(root: &Path, relative: &Path) -> io::Result<Preview> {
             return Ok(Preview {
                 content: Content::Nothing("This picture is too large to show here.".into()),
                 note: bytes(size),
+                cut: false,
             });
         }
         let mut data = Vec::new();
@@ -115,10 +119,12 @@ fn read(root: &Path, relative: &Path) -> io::Result<Preview> {
             Ok((picture, [width, height])) => Preview {
                 note: format!("{width} × {height}  ·  {}", bytes(size)),
                 content: picture,
+                cut: false,
             },
             Err(_) => Preview {
                 content: Content::Nothing("This picture is damaged, or it isn’t a picture.".into()),
                 note: bytes(size),
+                cut: false,
             },
         });
     }
@@ -130,6 +136,7 @@ fn read(root: &Path, relative: &Path) -> io::Result<Preview> {
                 "Globe shows text and pictures. This file is neither.".into(),
             ),
             note: bytes(size),
+            cut: false,
         });
     }
     let packed = data
@@ -166,6 +173,7 @@ fn read(root: &Path, relative: &Path) -> io::Result<Preview> {
     Ok(Preview {
         content: Content::Text(text),
         note,
+        cut,
     })
 }
 

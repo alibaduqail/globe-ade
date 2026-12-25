@@ -124,6 +124,22 @@ fn refresh_recovers_an_unavailable_folder(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_list_with_missing_files_says_so(cx: &mut TestAppContext) {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("a"), "").unwrap();
+    let (view, cx) = browser(cx, dir.path());
+    assert!(cx.debug_bounds("explorer-limit").is_none());
+    let folder = view.read_with(cx, |view, _| view.folder.clone());
+    folder.update(cx, |folder, cx| folder.cut(cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("explorer-limit").is_some());
+    cx.simulate_input("missing");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("explorer-empty").is_some());
+    assert!(cx.debug_bounds("explorer-limit").is_some());
+}
+
+#[gpui::test]
 fn a_cut_file_says_so_and_only_whole_lines_are_copied(cx: &mut TestAppContext) {
     let dir = tempdir().unwrap();
     let line = "7179509,Lima\n";

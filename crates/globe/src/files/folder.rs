@@ -153,6 +153,19 @@ impl Folder {
         self.complete && self.task.is_some() && !self.changes.lock().waiting()
     }
 
+    /// Shows the same files as a part of a larger folder.
+    #[cfg(test)]
+    pub fn cut(&mut self, cx: &mut Context<Self>) {
+        let paths = self.listing.as_ref().unwrap().paths.clone();
+        let limited = Listing {
+            paths,
+            limited: true,
+            ..Listing::default()
+        };
+        self.listing = Some(Arc::new(limited));
+        cx.notify();
+    }
+
     #[cfg(test)]
     pub fn touch(&self, path: &str) {
         self.changes.add([Path::new(path)]);

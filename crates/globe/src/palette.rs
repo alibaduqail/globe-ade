@@ -334,7 +334,7 @@ impl Render for Palette {
 
 #[cfg(test)]
 mod tests {
-    use super::{Candidate, Entry, Palette, Pick};
+    use super::{Candidate, Entry, Folder, Palette, Pick};
     use gpui::{AppContext, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
     use gpui_component::Root;
     use std::{fs, path::PathBuf};
@@ -423,6 +423,22 @@ mod tests {
         click(cx, "palette-file-src/test.rs");
         assert_eq!(events.try_recv().unwrap(), Pick::File("src/test.rs".into()));
         assert!(events.try_recv().is_err());
+    }
+
+    #[gpui::test]
+    fn a_new_list_replaces_the_files_and_says_when_some_are_missing(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("test.rs"), "").unwrap();
+        let (view, cx) = open(cx, Some(dir.path().to_owned()));
+        let folder = cx.update(|_, cx| Folder::at(dir.path(), cx));
+        assert_eq!(view.read_with(cx, |view, _| view.status.clone()), None);
+        folder.update(cx, |folder, cx| folder.cut(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            let status = view.status.as_deref().unwrap();
+            assert!(status.ends_with("Some are not listed."), "{status}");
+            assert_eq!(view.catalog.len(), view.commands + 1);
+        });
     }
 
     #[gpui::test]

@@ -40,3 +40,11 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# What people download. Both settings make the program a fifth smaller, and a full build
+# takes no longer. Leave out `strip`, because `crash.log` would lose the names of functions,
+# and `panic = "abort"`, because Globe recovers from an agent's thread that panics. Cargo
+# ignores that one in tests, so none would fail.
+[profile.release]
+lto = "thin"
+codegen-units = 1

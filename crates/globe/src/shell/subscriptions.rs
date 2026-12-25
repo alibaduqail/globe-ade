@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     accounts::{self, Provider, Status},
-    logo,
+    logo, models,
     press::{Fixed, Press},
 };
 use gpui::{prelude::*, *};
@@ -160,7 +160,16 @@ impl Subscriptions {
         };
         if news {
             *state = State::Ready(status);
+            Self::list_models(status, cx);
             cx.notify();
+        }
+    }
+
+    /// What a CLI lists can change with the sign-in, and the last list can be
+    /// from before the CLI was there.
+    fn list_models(status: Status, cx: &mut App) {
+        if matches!(status, Status::SignedIn(_) | Status::ApiKey) {
+            models::refresh(cx);
         }
     }
 
@@ -195,6 +204,7 @@ impl Subscriptions {
                     if result == Status::SignedOut && !cancelled.load(Ordering::Relaxed) {
                         State::Incomplete
                     } else {
+                        Self::list_models(result, cx);
                         State::Ready(result)
                     };
                 cx.notify();
@@ -218,7 +228,7 @@ impl Subscriptions {
             State::Idle | State::Checking => "Checking sign-in…".to_owned(),
             State::Ready(Status::SignedIn(plan)) => account(provider, *plan),
             State::Ready(Status::ApiKey) => "Using an API key".to_owned(),
-            State::Ready(Status::Missing) => "CLI not found".to_owned(),
+            State::Ready(Status::Missing) => "Not found where your terminal looks".to_owned(),
             State::Ready(Status::Unavailable) => "Couldn’t verify sign-in".to_owned(),
             State::Ready(Status::SignedOut) => "Signed out".to_owned(),
             State::SigningIn(job) if job.cancel.load(Ordering::Relaxed) => "Cancelling…".to_owned(),

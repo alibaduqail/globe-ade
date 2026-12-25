@@ -160,3 +160,23 @@ fn with_no_cli_the_accounts_page_says_to_install_one(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("needs-cli").is_none());
     assert!(cx.debug_bounds("sign-in-Claude Code").is_some());
 }
+
+#[gpui::test]
+fn a_new_sign_in_lists_the_models_again(cx: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (shell, cx) = open(cx, data.path(), "Atlas");
+    let accounts = shell.read_with(cx, |shell, _| shell.subscriptions.clone());
+    let mut report = |status| {
+        let asked = |cx: &mut VisualTestContext| {
+            cx.read_global(|catalog: &crate::models::Catalog, _| catalog.asked)
+        };
+        let before = asked(cx);
+        accounts.update(cx, |view, cx| view.checked(Provider::Claude, status, cx));
+        asked(cx) - before
+    };
+    assert_eq!(report(Status::Missing), 0);
+    assert_eq!(report(Status::SignedOut), 0);
+    assert_eq!(report(Status::SignedIn(Some("Pro"))), 1);
+    assert_eq!(report(Status::SignedIn(Some("Pro"))), 0, "nothing new");
+    assert_eq!(report(Status::ApiKey), 1);
+}

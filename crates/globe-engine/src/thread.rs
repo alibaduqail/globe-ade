@@ -7,7 +7,7 @@
 
 use crate::history::Delivery;
 use crate::{
-    archive::{Archive, Created},
+    archive::{Archive, Created, Saving},
     history::{Delivered, Record, Source},
     models::{Catalog, Model},
 };
@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -28,6 +29,7 @@ mod action;
 mod checkout;
 mod log;
 mod mirror;
+mod outfit;
 mod prompts;
 mod queue;
 mod requests;
@@ -40,6 +42,7 @@ use checkout::Preparation;
 pub use checkout::disk_lookups;
 pub use log::{Change, TurnHeader};
 pub(crate) use mirror::Live;
+pub use outfit::Outfit;
 pub use queue::Queue;
 pub use requests::{Reply, denial};
 pub(crate) use submission::Submission;
@@ -227,6 +230,9 @@ pub struct Thread {
     dirty: bool,
     last_save: Instant,
     executable: Option<PathBuf>,
+    outfit: Option<Arc<dyn Outfit>>,
+    /// The version of the project memory that the prompt on its way brings.
+    given: Option<String>,
     effects: Vec<Effect>,
     /// The provider refused to resume the session in the last source.
     lost: bool,
@@ -262,6 +268,8 @@ impl Thread {
             dirty: false,
             last_save: Instant::now(),
             executable: None,
+            outfit: None,
+            given: None,
             effects: Vec::new(),
             lost: false,
             flight: None,
@@ -577,13 +585,18 @@ impl Thread {
     }
 
     pub fn save(&mut self) {
+        if let Some(reply) = self.store() {
+            self.effects.push(Effect::Save(reply));
+        }
+    }
+
+    /// Saves, for a caller that has to know when it is on the disk.
+    pub(crate) fn store(&mut self) -> Option<Saving> {
         self.last_save = Instant::now();
         self.dirty = false;
         self.record.queued = self.queue.messages().clone();
-        if let Some(archive) = &self.archive {
-            let reply = archive.save(&self.record);
-            self.effects.push(Effect::Save(reply));
-        }
+        let archive = self.archive.as_ref()?;
+        Some(archive.save(&self.record))
     }
 
     pub fn save_if_dirty(&mut self) {
@@ -627,6 +640,10 @@ impl Thread {
                     resolved: resolved.clone(),
                 },
             );
+            // Not when the prompt went out: Codex can still refuse it unread.
+            if let Some(version) = self.given.take() {
+                self.record.memory = Some(version);
+            }
         }
         if let Event::Sent(Command::Prompt(text)) = &event
             && self.record.unsent()

@@ -51,6 +51,7 @@ fn host_process() -> ExitCode {
         idle: Duration::from_millis(idle),
         program: env::var_os(AGENT).map(PathBuf::from),
         tailscale: env::var_os(TAILSCALE).map_or_else(|| "/no-tailscale".into(), PathBuf::from),
+        bridge: None,
     })
 }
 

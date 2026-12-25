@@ -184,6 +184,12 @@ pub enum Fact {
     Removed {
         post: u64,
     },
+    /// Where the agent of a task works, once it has a worktree.
+    Placed {
+        task: TaskId,
+        branch: String,
+        folder: String,
+    },
     /// The user's devices were told of this entry.
     Alerted {
         entry: u64,
@@ -233,6 +239,8 @@ pub struct Task {
     pub text: String,
     pub state: TaskState,
     pub thread: Option<String>,
+    /// The branch and the folder of its worktree.
+    pub place: Option<(String, String)>,
     #[serde(skip)]
     pub(super) unread: Unread,
 }
@@ -413,6 +421,10 @@ impl State {
                     _ => no("That post can't be removed."),
                 }
             }
+            Fact::Placed { task, .. } => {
+                only(By::Globe, "say where a task is")?;
+                self.exists(Agent::Task(*task))
+            }
             Fact::Alerted { entry } => {
                 only(By::Globe, "alert the user")?;
                 match self.alerts.contains_key(entry) {
@@ -534,6 +546,7 @@ impl State {
                     text: text.clone(),
                     state: TaskState::Assigned,
                     thread: None,
+                    place: None,
                     unread: Unread::new(),
                 };
                 let id = TaskId(seq);
@@ -630,6 +643,15 @@ impl State {
                 self.unread.remove(post);
                 for task in self.tasks.values_mut() {
                     task.unread.remove(post);
+                }
+            }
+            Fact::Placed {
+                task,
+                branch,
+                folder,
+            } => {
+                if let Some(task) = self.tasks.get_mut(task) {
+                    task.place = Some((branch.clone(), folder.clone()));
                 }
             }
             Fact::Alerted { entry } => {

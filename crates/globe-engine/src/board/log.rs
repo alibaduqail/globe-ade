@@ -54,6 +54,15 @@ impl Log {
         Ok((log, read))
     }
 
+    pub(super) fn entries(&self) -> io::Result<Vec<Entry>> {
+        let bytes = match fs::read(&self.path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            bytes => bytes?,
+        };
+        let end = usize::try_from(self.end).unwrap_or(usize::MAX);
+        Ok(read(bytes.get(..end).unwrap_or(&bytes)).entries)
+    }
+
     /// Returns once the entry is on the disk. After an error it is not in the file.
     pub(super) fn append(&mut self, entry: &Entry) -> io::Result<()> {
         let mut line = serde_json::to_vec(entry)?;

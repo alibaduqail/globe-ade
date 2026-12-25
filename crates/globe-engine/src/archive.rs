@@ -5,6 +5,9 @@ use std::{path::PathBuf, thread};
 
 type Reply<T> = Sender<Result<T, String>>;
 
+/// Says when a record is on the disk, or why it isn't.
+pub type Saving = Receiver<Result<(), String>>;
+
 enum Job {
     Load(PathBuf, Reply<Listing>),
     Save(Box<Record>, Reply<()>),
@@ -135,7 +138,7 @@ impl Archive {
         rx
     }
 
-    pub fn save(&self, record: &Record) -> Receiver<Result<(), String>> {
+    pub fn save(&self, record: &Record) -> Saving {
         let (tx, rx) = async_channel::bounded(1);
         if !self.reads_only {
             let _ = self.queue.try_send(Job::Save(Box::new(record.clone()), tx));

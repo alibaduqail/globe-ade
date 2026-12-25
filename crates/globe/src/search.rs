@@ -26,6 +26,12 @@ pub(crate) fn matches(query: &Key, texts: &[&Key]) -> bool {
     words.all(|word| texts.iter().any(|text| text.0.contains(word)))
 }
 
+/// Whether a word of the name starts with the query.
+pub(crate) fn starts_a_word(query: &Key, name: &Key) -> bool {
+    let mut found = name.0.match_indices(&query.0);
+    found.any(|(at, _)| !name.0[..at].ends_with(char::is_alphanumeric))
+}
+
 /// How well something fits, the best first: its name, how its name starts, a
 /// part of its name, then the words around the name, such as its folder.
 pub(crate) fn rank(query: &Key, name: &Key, around: &Key) -> Option<u8> {

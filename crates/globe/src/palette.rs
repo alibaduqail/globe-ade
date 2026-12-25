@@ -145,7 +145,18 @@ impl Palette {
         self.results
             .extend(self.catalog.iter().enumerate().filter_map(
                 |(index, Candidate { title, detail, .. })| {
-                    Some((search::rank(&query, title, detail)?, index))
+                    let rank = search::rank(&query, title, detail)?;
+                    // A project has many files and only one action by that name, so
+                    // files wait behind the actions whose title has the word.
+                    let word = index < self.commands && search::starts_a_word(&query, title);
+                    let place = match rank {
+                        0 => 0,
+                        1 if index < self.commands => 1,
+                        2 if word => 2,
+                        1 => 3,
+                        rank => rank + 2,
+                    };
+                    Some((place, index))
                 },
             ));
         self.results.sort_unstable();
@@ -408,6 +419,24 @@ mod tests {
         click(cx, "palette-cancel");
         assert_eq!(events.try_recv().unwrap(), Pick::Cancel);
         assert!(events.try_recv().is_err());
+    }
+
+    #[gpui::test]
+    fn an_action_comes_before_the_files_with_its_word(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..9 {
+            fs::write(dir.path().join(format!("terminal{i}.rs")), "").unwrap();
+        }
+        let (view, cx) = open(cx, Some(dir.path().to_owned()));
+        let mut events = cx.events(&view);
+        cx.simulate_input("terminal");
+        cx.simulate_keystrokes("enter down enter down enter");
+        assert_eq!(events.try_recv().unwrap(), Pick::Index(2));
+        assert_eq!(events.try_recv().unwrap(), Pick::Index(0));
+        assert_eq!(
+            events.try_recv().unwrap(),
+            Pick::File("terminal0.rs".into())
+        );
     }
 
     #[gpui::test]

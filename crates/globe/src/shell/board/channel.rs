@@ -56,6 +56,7 @@ pub(in crate::shell) struct Channel {
     sending: Option<(String, String, Option<u64>)>,
     pub(super) rows: Vec<Row>,
     pub(super) list: ListState,
+    pub(super) width: Pixels,
     pub(super) actions: Actions,
     /// The long posts that show all of their text.
     pub(super) whole: HashSet<u64>,
@@ -116,6 +117,7 @@ impl Channel {
             sending: None,
             rows: Vec::new(),
             list,
+            width: px(0.),
             actions: Actions::default(),
             whole: HashSet::new(),
             bodies: HashMap::new(),
@@ -326,6 +328,8 @@ impl Channel {
 
 impl Render for Channel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The list borrows its layout state while drawing rows.
+        self.width = self.list.viewport_bounds().size.width;
         let body = if self.rows.is_empty() {
             self.empty(cx).into_any_element()
         } else {

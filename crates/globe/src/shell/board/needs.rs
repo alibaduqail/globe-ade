@@ -37,6 +37,7 @@ pub(in crate::shell) struct NeedsPage {
     pub pane: Entity<Pane>,
     items: Vec<Item>,
     list: ListState,
+    width: Pixels,
     /// The posts drawn so far, cut into blocks. A post never changes.
     bodies: HashMap<(EntityId, u64), Rc<Body>>,
 }
@@ -47,6 +48,7 @@ impl NeedsPage {
             pane,
             items: Vec::new(),
             list: ListState::new(0, ListAlignment::Top, px(200.)),
+            width: px(0.),
             bodies: HashMap::new(),
         }
     }
@@ -84,6 +86,7 @@ impl Shell {
     ) -> AnyElement {
         let items = self.waiting(cx);
         let page = &mut self.needs;
+        page.width = page.list.viewport_bounds().size.width;
         relist(&page.list, &page.items, &items);
         page.items = items;
         let bar = div()
@@ -307,7 +310,7 @@ impl Shell {
                 board.read(cx),
                 &entry,
                 post::when(entry.at_ms, &TimeZone::system()),
-                self.needs.list.viewport_bounds().size.width,
+                self.needs.width,
                 Some(aside),
                 content.into_any_element(),
                 cx,

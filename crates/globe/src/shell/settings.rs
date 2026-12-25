@@ -61,6 +61,9 @@ impl Shell {
         {
             return channel.update(cx, |channel, cx| channel.focus(window, cx));
         }
+        if self.panel.is_none() && self.covered {
+            return window.focus(&self.side_focus, cx);
+        }
         let space = &self.spaces[self.active];
         if self.panel.is_none()
             && self.talk.is_none()

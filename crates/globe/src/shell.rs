@@ -29,6 +29,7 @@ actions!(
     [
         OpenCommands,
         OpenMainChat,
+        ToggleThreads,
         OpenSettings,
         ImportProjects,
         ShowWelcome,
@@ -56,6 +57,7 @@ pub(crate) fn register_menu(cx: &mut App) {
         MenuItem::action("Command bar…", OpenCommands),
         MenuItem::action("New thread", NewThread),
         MenuItem::action("Main Chat", OpenMainChat),
+        MenuItem::action("Show or hide threads", ToggleThreads),
         MenuItem::action("Settle or reopen thread", SettleThread),
         MenuItem::action("Toggle terminal", ToggleTerminal),
         MenuItem::action("Import projects…", ImportProjects),
@@ -143,6 +145,8 @@ struct Space {
     glance: board::Glance,
     /// The places on the board that were opened, with their drafts.
     places: BTreeMap<board::Place, Entity<board::Channel>>,
+    /// What the panel beside the chat shows, if it is open.
+    side: Option<board::Side>,
 }
 
 impl Space {
@@ -222,6 +226,11 @@ pub struct Shell {
     /// The closed tasks show in it too.
     older: bool,
     needs: board::NeedsPage,
+    /// The tasks beside a chat.
+    side_list: Entity<Pane>,
+    side_focus: FocusHandle,
+    /// The panel has no room beside the chat, so it hides it.
+    covered: bool,
 }
 
 impl Shell {
@@ -295,6 +304,9 @@ impl Shell {
             talk_side: Self::pane(Self::talk_column, cx),
             older: false,
             needs: board::NeedsPage::new(Self::pane(Self::needs_page, cx)),
+            side_list: Self::pane(Self::side_tasks, cx),
+            side_focus: cx.focus_handle(),
+            covered: false,
         };
         for project in settings.projects {
             this.insert(project, window, cx);
@@ -447,6 +459,7 @@ impl Shell {
             board,
             glance: Default::default(),
             places: BTreeMap::new(),
+            side: None,
         });
     }
 
@@ -752,6 +765,10 @@ impl Shell {
         self.finder = None;
         self.talk = None;
         let space = &mut self.spaces[self.active];
+        // The user asked for something that the panel would hide.
+        if std::mem::take(&mut self.covered) {
+            space.side = None;
+        }
         self.swipe = Swipe::default();
         space.page = page;
         space.graph.update(cx, |g, _| g.stop());
@@ -780,12 +797,16 @@ impl Shell {
             .rounded(px(12.))
             .shadow_lg()
             .overflow_hidden();
+        self.covered = false;
         if let Some(spot) = self.talk {
             return card.child(self.talk_content(spot, window, cx));
         }
         let space = &self.spaces[index];
         if space.page == Page::Chat {
-            return card.child(self.thread_content(index, window, cx));
+            let chat = move |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| {
+                this.thread_content(index, w, cx)
+            };
+            return card.child(self.with_side(chat, window, cx));
         }
         let header = div()
             .on_mouse_down(MouseButton::Left, |event, window, _| {
@@ -1118,6 +1139,7 @@ impl Render for Shell {
                 }))
                 .on_action(cx.listener(|this, _: &NewThread, w, cx| this.new_thread(w, cx)))
                 .on_action(cx.listener(|this, _: &OpenMainChat, w, cx| this.toggle_talk(w, cx)))
+                .on_action(cx.listener(|this, _: &ToggleThreads, w, cx| this.toggle_side(w, cx)))
                 .on_action(cx.listener(|this, _: &SettleThread, w, cx| this.settle_current(w, cx)))
                 .on_action(cx.listener(|this, _: &EditSpace, w, cx| this.open_profile(w, cx)))
                 .on_action(cx.listener(|this, _: &NextSpace, w, cx| this.cycle(true, w, cx)))

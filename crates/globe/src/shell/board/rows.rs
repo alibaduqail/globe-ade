@@ -1,7 +1,7 @@
 //! What a place on the board shows, from top to bottom. Two lists of rows can be
 //! compared, so that a new entry only lays out again what it changed.
 use super::{Board, Place};
-use globe_engine::board::{Agent, By, End, Fact, Post, Refusal, State, TaskId, TaskState};
+use globe_engine::board::{Agent, By, End, Fact, Post, Refusal, State, Task, TaskId, TaskState};
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use std::collections::HashMap;
 
@@ -220,6 +220,14 @@ pub(super) fn author(state: &State, by: By) -> String {
             || "an agent".into(),
             |task| globe_core::readable::visible(&task.name).into_owned(),
         ),
+    }
+}
+
+/// What a task is doing. Its chat only exists once the first prompt is out.
+pub(super) fn doing(task: &Task) -> &'static str {
+    match (task.state, &task.thread) {
+        (TaskState::Working, None) => "Starting",
+        (state, _) => state_name(state),
     }
 }
 

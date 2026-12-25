@@ -1,6 +1,6 @@
 //! The sidebar and the card of Main Chat. On the left is a box for each space,
 //! and beside it what the chosen space has: its chat, its tasks and its agents.
-use super::{Place, Spot, post, rows::state_name};
+use super::{Place, Spot, post, rows::doing};
 use crate::{
     models,
     press::{Fixed, Press, Serial},
@@ -317,11 +317,11 @@ impl Shell {
                 let running = |state: &State| state.running.contains(&Agent::Task(id));
                 let working = board.state().is_some_and(running);
                 let title = visible(&task.title).into_owned();
-                let label = format!("{title}, {}", state_name(task.state));
+                let label = format!("{title}, {}", doing(task));
                 let tip = SharedString::from(format!(
                     "{title} · {} · {}",
                     visible(&task.name),
-                    state_name(task.state)
+                    doing(task)
                 ));
                 let spot = Spot::At(Place::Task(id));
                 row(("task-line", id.0).into(), label, self.talk == Some(spot))

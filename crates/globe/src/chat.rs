@@ -25,6 +25,7 @@ mod queue;
 mod requests;
 pub(crate) mod scratch;
 mod selection;
+pub(crate) mod threads;
 use checkout::Page;
 mod tools;
 mod view;
@@ -195,6 +196,8 @@ impl Chat {
             cx.notify();
         })
         .detach();
+        cx.observe_global::<threads::ThreadsPanel>(|_, cx| cx.notify())
+            .detach();
         let focus = cx.focus_handle();
         cx.on_focus_in(&focus, window, |_, _, cx| cx.emit(Focused))
             .detach();

@@ -2,13 +2,13 @@
 //! elsewhere, so each shortcut is written once and its label is read back from it.
 use super::{
     EditSpace, ImportProjects, NewThread, NextSpace, OpenCommands, OpenMainChat, OpenSettings,
-    PreviousSpace, Quit, SettleThread, ToggleSidebar, ToggleTerminal,
+    PreviousSpace, Quit, SettleThread, ToggleSidebar, ToggleTerminal, ToggleThreads,
 };
 use gpui::{Action, App, KeyBinding, Keystroke, Modifiers};
 use gpui_component::kbd::Kbd;
 
 pub(super) fn bind(cx: &mut App) {
-    let shortcuts: [(&str, Box<dyn Action>); 12] = [
+    let shortcuts: [(&str, Box<dyn Action>); 13] = [
         ("secondary-k", Box::new(OpenCommands)),
         ("secondary-,", Box::new(OpenSettings)),
         ("ctrl-`", Box::new(ToggleTerminal)),
@@ -20,6 +20,7 @@ pub(super) fn bind(cx: &mut App) {
         ("ctrl-shift-tab", Box::new(PreviousSpace)),
         ("secondary-shift-,", Box::new(EditSpace)),
         ("secondary-shift-m", Box::new(OpenMainChat)),
+        ("secondary-shift-t", Box::new(ToggleThreads)),
         ("secondary-q", Box::new(Quit)),
     ];
     let bindings = shortcuts.map(|(keys, action)| {

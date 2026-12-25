@@ -356,6 +356,12 @@ impl Shell {
     pub(super) fn follow_return(window: &mut Window, cx: &mut Context<Self>) {
         cx.observe_window_activation(window, |shell, window, cx| {
             shell.look(window, cx);
+            if window.is_window_active() && shell.talk.is_some() {
+                // No chat is on screen to look after a `git init`.
+                let space = &shell.spaces[shell.active];
+                let chat = space.threads[space.selected].clone();
+                chat.update(cx, |chat, cx| chat.look_for_repository(cx));
+            }
             let on_screen =
                 shell.welcome == Some(Step::Accounts) || shell.panel == Some(Panel::Subscriptions);
             if window.is_window_active() && on_screen {

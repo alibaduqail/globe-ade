@@ -108,6 +108,7 @@ impl Chat {
             .w(px(0.))
             .h_full(),
         )
+        .children(Self::threads_button(cx))
         .when(
             self.thread.read(Thread::open) && self.thread.preparing().is_none(),
             |bar| {

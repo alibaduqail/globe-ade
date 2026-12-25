@@ -2,8 +2,9 @@
 //! window asked of it.
 use super::{
     Board, Need, Place,
-    rows::{Answer, Row},
+    rows::{Answer, Row, doing},
 };
+use crate::history::Record;
 use crate::shell::{
     Shell, shared,
     tests::{
@@ -11,10 +12,11 @@ use crate::shell::{
         sidebar::{feed, prompt, question, started},
     },
 };
-use globe_engine::board::{By, Entry, Fact, Say, TaskId, TaskState, Told};
+use globe_engine::board::{Agent, By, Entry, Fact, Say, TaskId, TaskState, Told};
 use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, px, size};
 
 pub(super) mod script;
+use super::Side;
 use script::{Script, posted};
 
 /// A window that is linked to a host, with two spaces.
@@ -488,4 +490,167 @@ fn a_chat_that_waits_for_a_permission_is_listed_and_opens(cx: &mut TestAppContex
         assert_eq!((shell.active, shell.talk), (0, None));
         assert_eq!(shell.spaces[0].threads[shell.spaces[0].selected], chat);
     });
+}
+
+#[gpui::test]
+fn threads_open_beside_the_chat_and_are_kept_for_each_space(cx: &mut TestAppContext) {
+    let (shell, mut script, cx) = open_talk(cx);
+    let task = script.assign("builder", "Health check");
+    hear(&shell, cx, script.news());
+    let row = format!("side-task-{task}");
+    click(cx, "space-1");
+    let side = |shell: &Entity<Shell>, cx: &VisualTestContext| {
+        shell.read_with(cx, |shell, _| shell.side())
+    };
+    click(cx, "threads");
+    assert!(shows(cx, &row) && shows(cx, "composer"));
+    let [chat, panel] = ["composer", "threads-panel"].map(|id| cx.debug_bounds(id).unwrap());
+    assert!(chat.right() <= panel.left());
+    click(cx, "side-task-3");
+    assert!(shows(cx, "task-thread") && shows(cx, "task-prompt"));
+
+    // The box in the panel is the one that Main Chat shows for this task.
+    cx.simulate_input("From the panel");
+    click(cx, "talk");
+    click(cx, "task-line-3");
+    assert_eq!(draft(&shell, cx), "From the panel");
+    click(cx, "space-1");
+    assert_eq!(side(&shell, cx), Some(Side::Task(TaskId(task))));
+
+    click(cx, "space-0");
+    finish_slide(cx);
+    assert_eq!(side(&shell, cx), None);
+    cx.simulate_keystrokes("secondary-shift-t");
+    assert!(shows(cx, "side-empty"));
+    click(cx, "space-1");
+    finish_slide(cx);
+    assert!(shows(cx, "task-thread"));
+    click(cx, "task-back");
+    assert!(shows(cx, &row));
+    cx.simulate_keystrokes("escape");
+    assert_eq!(side(&shell, cx), None);
+    // The chat has the keyboard again.
+    cx.simulate_input("back");
+    shell.read_with(cx, |shell, cx| {
+        let space = &shell.spaces[1];
+        assert_eq!(
+            space.threads[space.selected].read(cx).summary().title,
+            "back"
+        );
+    });
+}
+
+#[gpui::test]
+fn in_a_narrow_window_threads_cover_the_chat(cx: &mut TestAppContext) {
+    let (shell, _, cx) = open_talk(cx);
+    click(cx, "space-1");
+    cx.simulate_resize(size(px(720.), px(500.)));
+    click(cx, "threads");
+    assert!(shows(cx, "side-empty") && !shows(cx, "composer"));
+    // Whatever the user opens next has to be on screen.
+    click(cx, "new-thread");
+    assert!(shows(cx, "composer") && !shows(cx, "threads-panel"));
+    assert_eq!(shell.read_with(cx, |shell, _| shell.side()), None);
+}
+
+#[gpui::test]
+fn the_main_agent_has_a_row_of_its_own(cx: &mut TestAppContext) {
+    let (shell, mut script, cx) = open_talk(cx);
+    click(cx, "space-1");
+    click(cx, "main-agent");
+    assert!(shows(cx, "main-chat"), "it has no chat yet");
+    click(cx, "space-1");
+
+    // The host starts the main agent in a thread of its own.
+    let (agent, root) = shell.read_with(cx, |shell, _| {
+        let mut record = Record::new(shell.spaces[1].project.root.clone());
+        record.title = "Main".into();
+        record.seat = Some(Default::default());
+        (record.id.clone(), record)
+    });
+    cx.update(|window, cx| {
+        shell.update(cx, |shell, cx| {
+            let space = &shell.spaces[1];
+            let (environment, graph) = (space.environment.clone(), space.graph.clone());
+            let chat = shell.chat(root, &Default::default(), environment, graph, window, cx);
+            shell.spaces[1].threads.push(chat);
+        });
+    });
+    script.begin(Agent::Main, &agent);
+    hear(&shell, cx, script.news());
+    let listed = shell.read_with(cx, |shell, _| shell.spaces[1].threads.len() - 1);
+    assert!(!shows(cx, &format!("thread-{listed}")));
+    click(cx, "main-agent");
+    shell.read_with(cx, |shell, cx| {
+        let space = &shell.spaces[1];
+        assert_eq!(space.threads[space.selected].read(cx).id(), agent);
+        assert_eq!(shell.talk, None);
+    });
+}
+
+#[gpui::test]
+fn the_host_hears_of_a_repository_made_while_the_space_was_open(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx);
+    let project = tempfile::tempdir().unwrap();
+    let folders = vec![project.path().to_owned()];
+    cx.update(|w, cx| shell.update(cx, |shell, cx| shell.open_folders(folders, w, cx)));
+    finish_slide(cx);
+    click(cx, "talk");
+    said(&shell, cx, 2);
+    let come_back = |cx: &mut VisualTestContext| {
+        cx.deactivate_window();
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        said(&shell, cx, 2)
+    };
+    assert_eq!(come_back(cx), []);
+    let mut git = std::process::Command::new("git");
+    let made = git.args(["init", "-q"]).arg(project.path()).status();
+    assert!(made.unwrap().success());
+    assert!(matches!(&come_back(cx)[..], [Say::Team { .. }]));
+    assert_eq!(come_back(cx), []);
+}
+
+#[gpui::test]
+fn a_task_without_a_chat_yet_is_starting(cx: &mut TestAppContext) {
+    let (shell, mut script, cx) = open_talk(cx);
+    let task = TaskId(script.assign("builder", "Health check"));
+    let took = Fact::Took {
+        to: Agent::Task(task),
+        seat: Some(Default::default()),
+        entries: Vec::new(),
+    };
+    let step = script.add(By::Globe, took);
+    hear(&shell, cx, script.news());
+    let now = |cx: &VisualTestContext| {
+        let board = board(&shell, cx, 1);
+        board.read_with(cx, |board, _| doing(board.task(task).unwrap()))
+    };
+    assert_eq!(now(cx), "Starting");
+    click(cx, "task-card-3");
+    assert!(!shows(cx, "open-task-chat"));
+    let thread = "a-chat".into();
+    script.add(By::Globe, Fact::Carried { step, thread });
+    hear(&shell, cx, script.news());
+    assert_eq!(now(cx), "Working");
+    assert!(shows(cx, "open-task-chat"));
+}
+
+#[gpui::test]
+fn a_memory_that_the_host_cannot_read_is_not_saved_over(cx: &mut TestAppContext) {
+    let (shell, mut script, cx) = open_talk(cx);
+    let why = "Globe couldn't read the project memory.";
+    hear(&shell, cx, [script.board(), script.refuse(None, why)]);
+    let board = board(&shell, cx, 1);
+    let unreadable = |cx: &VisualTestContext| {
+        board.read_with(cx, |board, _| board.unreadable().map(str::to_owned))
+    };
+    assert_eq!(unreadable(cx).as_deref(), Some(why));
+    said(&shell, cx, 1);
+    board.update(cx, |board, cx| board.save_memory("Mine".into(), cx));
+    assert_eq!(said(&shell, cx, 1), []);
+    // It can be read again.
+    script.memory = "Theirs".into();
+    hear(&shell, cx, [script.memory()]);
+    assert_eq!(unreadable(cx), None);
 }

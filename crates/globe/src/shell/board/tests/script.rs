@@ -52,8 +52,10 @@ impl Script {
     }
 
     pub fn assign(&mut self, name: &str, title: &str) -> u64 {
+        // The second task of a seat goes to `builder-2`.
+        let seat = name.trim_end_matches(|c: char| c == '-' || c.is_ascii_digit());
         let fact = Fact::Assigned {
-            seat: name.into(),
+            seat: seat.into(),
             name: name.into(),
             title: title.into(),
             text: format!("{title}. It is done when the tests pass."),

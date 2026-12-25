@@ -1,5 +1,6 @@
 use super::{
     EditSpace, NewThread, OpenMainChat, OpenSettings, Page, SettleThread, Shell, ToggleSidebar,
+    ToggleThreads,
     board::{Place, Spot},
     shortcuts,
 };
@@ -16,6 +17,7 @@ enum Destination {
     Thread(Entity<Chat>),
     New,
     Talk(Spot),
+    Threads,
     Add,
     Settings,
     Profile,
@@ -58,6 +60,12 @@ impl Shell {
         if self.host.apart() {
             let main = Destination::Talk(Spot::At(Place::Main));
             add("Main Chat", &keys(&OpenMainChat), main);
+            add("Threads", &keys(&ToggleThreads), Destination::Threads);
+            add(
+                "Needs you",
+                "Action · Every space",
+                Destination::Talk(Spot::Needs),
+            );
         }
         add("Add project", "Action", Destination::Add);
         add("Space profile", &keys(&EditSpace), Destination::Profile);
@@ -175,6 +183,7 @@ impl Shell {
         match action {
             Some(Destination::New) => self.new_thread(w, cx),
             Some(Destination::Talk(spot)) => self.show_talk(*spot, w, cx),
+            Some(Destination::Threads) => self.toggle_side(w, cx),
             Some(Destination::Add) => self.choose_folder(w, cx),
             Some(Destination::Settings) => self.open_settings(w, cx),
             Some(Destination::Profile) => self.open_profile(w, cx),

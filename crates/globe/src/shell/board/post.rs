@@ -464,10 +464,11 @@ impl Channel {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let board = self.board.read(cx);
-        let (name, title) = board.task(id).map_or_else(Default::default, |task| {
+        let (name, title, doing) = board.task(id).map_or_else(Default::default, |task| {
             (
                 visible(&task.name).into_owned(),
                 visible(&task.title).into_owned(),
+                rows::doing(task),
             )
         });
         let count = match replies {
@@ -479,10 +480,7 @@ impl Channel {
             .id(("task-card", id.0))
             .debug_selector(move || format!("task-card-{id}"))
             .role(Role::Button)
-            .aria_label(format!(
-                "Task: {title}, {name}, {}, {count}",
-                state_name(state)
-            ))
+            .aria_label(format!("Task: {title}, {name}, {doing}, {count}"))
             .tab_index(0)
             .focus_visible(|s| s.border_color(rgba(0xffffffb0)))
             .mt(px(4.))
@@ -518,7 +516,7 @@ impl Channel {
                         div()
                             .min_w_0()
                             .truncate()
-                            .child(format!("{name} · {}", state_name(state))),
+                            .child(format!("{name} · {doing}")),
                     )
                     .child(div().flex_1())
                     .child(

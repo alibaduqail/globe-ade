@@ -1,6 +1,9 @@
 //! What the shell does with the boards of its spaces: it hears for them, opens
 //! Main Chat over the active space, and knows which place is on screen.
-use super::{Board, Place, channel::Channel, channel::Go};
+use super::{
+    Board, Place, Side,
+    channel::{Channel, Go},
+};
 use crate::{
     shell::{Shell, Space, Swipe, shared},
     spaces::Project,
@@ -82,6 +85,9 @@ impl Shell {
         if self.talk.is_some() && (was != *now || i == self.active) {
             self.talk_side.update(cx, |_, cx| cx.notify());
         }
+        if i == self.active && self.side() == Some(Side::Tasks) {
+            self.side_list.update(cx, |_, cx| cx.notify());
+        }
         if self.talk == Some(Spot::Needs) {
             self.needs.pane.update(cx, |_, cx| cx.notify());
         }
@@ -116,13 +122,20 @@ impl Shell {
     fn place(&self) -> Option<Place> {
         match self.talk {
             Some(Spot::At(place)) => Some(place),
-            _ => None,
+            Some(Spot::Needs) => None,
+            None => match self.side()? {
+                Side::Task(id) => Some(Place::Task(id)),
+                Side::Tasks => None,
+            },
         }
     }
 
-    /// The view that takes what the user types while Main Chat is open.
+    /// The view that takes what the user types, unless that is a chat.
     pub(in crate::shell) fn open_channel(&self) -> Option<Entity<Channel>> {
-        self.spaces[self.active].places.get(&self.place()?).cloned()
+        let place = self
+            .place()
+            .filter(|_| self.talk.is_some() || self.covered)?;
+        self.spaces[self.active].places.get(&place).cloned()
     }
 
     /// Marks the mentions on screen as seen.
@@ -185,7 +198,10 @@ impl Shell {
     }
 
     fn go(&mut self, go: &Go, window: &mut Window, cx: &mut Context<Self>) {
+        let side = self.talk.is_none();
         match go {
+            Go::Back if side => self.show_side(Some(Side::Tasks), window, cx),
+            Go::To(Place::Task(id)) if side => self.show_side(Some(Side::Task(*id)), window, cx),
             Go::Back => self.show_talk(Spot::At(Place::Main), window, cx),
             Go::To(place) => self.show_talk(Spot::At(*place), window, cx),
             Go::Thread(id) => self.open_agent(id, window, cx),

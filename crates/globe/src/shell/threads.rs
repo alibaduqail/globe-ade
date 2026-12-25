@@ -1,6 +1,10 @@
 use super::{Page, Shell, Space, startup::Threads, thread_groups::Row};
 use crate::{
-    chat::{Changed, Chat, Focused, Settled, Summary, scratch::OpenProject},
+    chat::{
+        Changed, Chat, Focused, Settled, Summary,
+        scratch::OpenProject,
+        threads::{FoundRepository, ToggleThreads},
+    },
     history::{Listing, Record, millis},
     press::Press,
 };
@@ -260,6 +264,17 @@ impl Shell {
         .detach();
         cx.subscribe_in(&chat, window, |shell, _, _: &OpenProject, window, cx| {
             shell.choose_folder(window, cx);
+        })
+        .detach();
+        cx.subscribe_in(&chat, window, |shell, _, _: &ToggleThreads, window, cx| {
+            shell.toggle_side(window, cx);
+        })
+        .detach();
+        cx.subscribe(&chat, |shell, chat, _: &FoundRepository, cx| {
+            let mut spaces = shell.spaces.iter();
+            if let Some(space) = spaces.find(|space| space.threads.contains(&chat)) {
+                space.board.update(cx, |board, _| board.link());
+            }
         })
         .detach();
         // A streaming reply notifies the chat all the time. The sidebar only
@@ -562,7 +577,8 @@ impl Shell {
     /// Marks the replies on screen as seen.
     pub(super) fn mark_read(&self, cx: &mut Context<Self>) {
         let space = &self.spaces[self.active];
-        if self.panel.is_none() && self.talk.is_none() && space.page == Page::Chat {
+        let shown = self.panel.is_none() && self.talk.is_none() && !self.covered;
+        if shown && space.page == Page::Chat {
             for i in space.panes(cx) {
                 space.threads[i].update(cx, |chat, cx| chat.mark_read(cx));
             }

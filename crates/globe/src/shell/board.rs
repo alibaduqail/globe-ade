@@ -58,6 +58,8 @@ pub(super) struct Board {
     /// What the user did that the host hasn't answered.
     sent: Vec<(String, Fact)>,
     refused: Option<Refused>,
+    /// Why the host can't read the memory. Saving would replace what is there.
+    unreadable: Option<String>,
     #[cfg(test)]
     pub said: Vec<Say>,
 }
@@ -76,6 +78,7 @@ impl Board {
             read: BTreeSet::new(),
             sent: Vec::new(),
             refused: None,
+            unreadable: None,
             #[cfg(test)]
             said: Vec::new(),
         }
@@ -139,6 +142,10 @@ impl Board {
         self.saving.is_some()
     }
 
+    pub fn unreadable(&self) -> Option<&str> {
+        self.unreadable.as_deref()
+    }
+
     pub fn refused(&self) -> Option<&Refused> {
         self.refused.as_ref()
     }
@@ -186,6 +193,9 @@ impl Board {
     }
 
     pub fn save_memory(&mut self, text: String, cx: &mut Context<Self>) {
+        if self.unreadable.is_some() || self.state.is_none() {
+            return;
+        }
         self.refused = None;
         self.saving = Some(text.clone());
         self.say(Say::SaveMemory {
@@ -219,11 +229,13 @@ impl Board {
                     });
                 }
                 self.memory = memory;
+                self.unreadable = None;
             }
             Told::Entry { entry, .. } => self.add(&entry),
             Told::Memory { text, .. } => {
                 self.saving = None;
                 self.memory = text;
+                self.unreadable = None;
             }
             Told::Refused { id, why, .. } => {
                 let sent = match id {
@@ -233,7 +245,11 @@ impl Board {
                         None => return,
                     },
                     None => {
-                        self.saving = None;
+                        // It follows a board without a memory, and answers no save.
+                        let read = self.saving.take().is_some() || !self.memory.is_empty();
+                        if !read && self.state.is_some() {
+                            self.unreadable = Some(why.clone());
+                        }
                         None
                     }
                 };
@@ -307,10 +323,12 @@ mod needs;
 mod post;
 mod rail;
 mod rows;
+mod side;
 mod talk;
 pub(super) use channel::Channel;
 pub(super) use needs::NeedsPage;
 pub(super) use rail::badge;
+pub(super) use side::Side;
 pub(super) use talk::Spot;
 #[cfg(all(test, target_os = "macos"))]
 mod film;

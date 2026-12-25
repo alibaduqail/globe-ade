@@ -308,7 +308,7 @@ impl Channel {
                             div()
                                 .debug_selector(|| "task-state".into())
                                 .truncate()
-                                .child(format!("{name} · {}", rows::state_name(task.state))),
+                                .child(format!("{name} · {}", rows::doing(task))),
                         ),
                 )
                 .when_some(task.thread.clone(), |row, thread| {
@@ -380,12 +380,15 @@ impl Channel {
             .gap(px(8.));
         let board = self.board.read(cx);
         if board.state().is_none() {
+            // The host may not be able to read it at all.
+            let why = board.refused().filter(|refused| refused.sent.is_none());
+            let words = why.map_or("Reading the board…".into(), |refused| refused.why.clone());
             return centered.items_center().child(
                 div()
                     .debug_selector(|| "board-loading".into())
                     .text_size(px(13.))
                     .text_color(rgb(post::MUTED))
-                    .child("Reading the board…"),
+                    .child(words),
             );
         }
         let model = models::name(&board.team().main.model, cx);

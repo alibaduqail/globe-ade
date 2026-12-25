@@ -1,7 +1,7 @@
 //! Pictures of the message board, drawn off screen with the real fonts and
 //! views. A made-up host writes what is on it. Run it with `scripts/film-board.sh`.
 use super::{
-    Place,
+    Place, Side,
     talk::Spot,
     tests::script::{Script, posted},
 };
@@ -247,6 +247,13 @@ impl Film {
         });
     }
 
+    fn side(&mut self, side: Option<Side>) {
+        let shell = self.shell.clone();
+        self.act(move |window, cx| {
+            shell.update(cx, |shell, cx| shell.show_side(side, window, cx));
+        });
+    }
+
     fn take(&mut self, name: &str) {
         // The first frame measures what the second one shows.
         for _ in 0..3 {
@@ -288,6 +295,12 @@ fn film() {
         film.hear([other.board()]);
         film.show(Spot::Needs);
         film.take(&format!("needs{size}"));
+        film.show(Spot::At(Place::Main));
+        film.side(None);
+        film.side(Some(Side::Tasks));
+        film.take(&format!("side{size}"));
+        film.side(Some(Side::Task(TaskId(task))));
+        film.take(&format!("side-task{size}"));
         film.show(Spot::At(Place::Main));
         let shell = film.shell.clone();
         film.act(move |w, cx| shell.update(cx, |shell, cx| shell.turn_to(1, w, cx)));

@@ -171,6 +171,16 @@ impl Host {
         self.at.is_some()
     }
 
+    /// Lets a test act as a host that this window is linked to.
+    #[cfg(test)]
+    pub fn pretend(&mut self) {
+        self.at = Some(At {
+            data: "/nowhere".into(),
+            build: String::new(),
+            program: None,
+        });
+    }
+
     /// Ends the link as the window goes.
     pub fn leave(&mut self, engine: &Engine) {
         self.reaching = None;
@@ -233,6 +243,9 @@ impl Shell {
             return self.host.says;
         }
         self.phone.read(cx).report_again();
+        for space in &self.spaces {
+            space.board.update(cx, |board, _| board.link());
+        }
         // Those read before there was a link couldn't be settled yet.
         self.settle_every_idle(cx);
         match working {
@@ -439,6 +452,7 @@ mod tests {
                 last_thread: None,
                 groups: Default::default(),
                 used_ms: 0,
+                seen: 0,
             };
             Settings {
                 projects: vec![project],

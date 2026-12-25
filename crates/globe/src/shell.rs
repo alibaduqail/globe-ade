@@ -69,6 +69,20 @@ pub(crate) fn register_menu(cx: &mut App) {
     ])]);
 }
 
+/// A space as the engine and its other clients know it.
+fn shared(project: &Project) -> globe_engine::engine::Space {
+    globe_engine::engine::Space {
+        root: project.root.clone(),
+        name: project.name(),
+        symbol: project.profile.symbol.clone(),
+        colors: (
+            project.theme.top.colors().0,
+            project.theme.bottom.colors().0,
+        ),
+        model: project.profile.model.clone(),
+    }
+}
+
 /// The shell that decides what quitting does to the agents.
 struct Front(AnyWindowHandle, WeakEntity<Shell>);
 
@@ -122,6 +136,9 @@ struct Space {
     restore_latest: bool,
     show_settled: bool,
     show_archived: bool,
+    board: Entity<board::Board>,
+    /// What shows of the board while it is off screen.
+    glance: board::Glance,
 }
 
 impl Space {
@@ -192,6 +209,8 @@ pub struct Shell {
     slide: Option<Slide>,
     error: Option<&'static str>,
     unread: unread::Unread,
+    /// What agents write after `@` to reach the user.
+    username: String,
 }
 
 impl Shell {
@@ -260,6 +279,7 @@ impl Shell {
             slide: None,
             error: None,
             unread: unread::Unread::new(damage),
+            username: settings.username,
         };
         for project in settings.projects {
             this.insert(project, window, cx);
@@ -339,11 +359,13 @@ impl Shell {
                     }
                     Feed::Created(thread) => shell.show_created(&thread, window, cx),
                     Feed::Lost => shell.lost(window, cx),
-                    Feed::Host(said) => {
-                        if let Ok(globe_host::Said::Phone(status)) = serde_json::from_value(said) {
+                    Feed::Host(said) => match serde_json::from_value(said) {
+                        Ok(globe_host::Said::Phone(status)) => {
                             shell.phone.update(cx, |phone, cx| phone.report(status, cx));
                         }
-                    }
+                        Ok(globe_host::Said::Board(told)) => shell.hear_board(told, cx),
+                        Err(_) => {}
+                    },
                 });
                 if heard.is_err() {
                     break;
@@ -394,6 +416,7 @@ impl Shell {
             window,
             cx,
         );
+        let board = self.board(&project, window, cx);
         self.spaces.push(Space {
             project,
             environment,
@@ -406,6 +429,8 @@ impl Shell {
             restore_latest: true,
             show_settled: false,
             show_archived: false,
+            board,
+            glance: Default::default(),
         });
     }
 
@@ -416,24 +441,13 @@ impl Shell {
             chat.update(cx, |chat, cx| chat.set_space_default(model.clone(), cx));
         }
         self.save();
+        self.share_teams(cx);
         cx.notify();
     }
 
     /// Tells the engine what the spaces are, for its other clients.
     fn share_spaces(&self) {
-        let spaces = self.spaces.iter().map(|space| {
-            let project = &space.project;
-            globe_engine::engine::Space {
-                root: project.root.clone(),
-                name: project.name(),
-                symbol: project.profile.symbol.clone(),
-                colors: (
-                    project.theme.top.colors().0,
-                    project.theme.bottom.colors().0,
-                ),
-                model: project.profile.model.clone(),
-            }
-        });
+        let spaces = self.spaces.iter().map(|space| shared(&space.project));
         self.engine.set_spaces(spaces.collect());
     }
 
@@ -450,6 +464,7 @@ impl Shell {
                 icon: self.icon,
                 sidebar_width: self.sidebar_width,
                 sidebar_collapsed: self.sidebar_collapsed,
+                username: self.username.clone(),
                 projects: self.spaces.iter().map(|s| s.project.clone()).collect(),
             };
             self.error = snapshot.save(file).err().map(|_| "Couldn’t save spaces");
@@ -552,11 +567,15 @@ impl Shell {
                         last_thread: None,
                         groups: Default::default(),
                         used_ms: 0,
+                        seen: 0,
                     },
                     window,
                     cx,
                 );
                 self.load_threads(i, window, cx);
+                // The host has to know the space before it hears of its board.
+                self.share_spaces();
+                self.spaces[i].board.update(cx, |board, _| board.link());
                 i
             };
         }
@@ -1112,6 +1131,7 @@ impl Render for Shell {
     }
 }
 
+mod board;
 mod commands;
 mod dial;
 mod finder;

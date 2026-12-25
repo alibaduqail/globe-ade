@@ -3,7 +3,7 @@ use super::{CARD_INSET, Shell};
 use crate::history::{History, Record};
 use gpui::{Entity, TestAppContext, px, size};
 
-fn setup(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
+pub(super) fn setup(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
     cx.update(crate::initialize);
     let (root, cx) = cx.add_window_view(crate::root);
     let shell = root.read_with(cx, |root, _| {
@@ -225,7 +225,7 @@ use crate::theme::{Grain, Hue};
 use gpui::{Modifiers, ScrollDelta, ScrollEvent, TouchPhase, VisualTestContext, point};
 use std::{path::PathBuf, time::Duration};
 
-fn click(cx: &mut VisualTestContext, selector: &'static str) {
+pub(super) fn click(cx: &mut VisualTestContext, selector: &'static str) {
     let p = cx
         .debug_bounds(selector)
         .unwrap_or_else(|| panic!("missing {selector}"))
@@ -248,13 +248,13 @@ fn swipe(cx: &mut VisualTestContext, x: f32, y: f32, phase: TouchPhase) {
     });
 }
 
-fn finish_slide(cx: &mut VisualTestContext) {
+pub(super) fn finish_slide(cx: &mut VisualTestContext) {
     cx.executor().advance_clock(Duration::from_millis(380));
     cx.update(|w, cx| w.simulate_next_frame(cx));
     cx.run_until_parked();
 }
 
-fn add_project(cx: &mut VisualTestContext) {
+pub(super) fn add_project(cx: &mut VisualTestContext) {
     click(cx, "space-menu");
     click(cx, "open-folder");
     assert!(cx.did_prompt_for_paths());

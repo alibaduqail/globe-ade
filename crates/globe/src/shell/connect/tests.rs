@@ -75,7 +75,7 @@ fn show_page(cx: &mut VisualTestContext) {
     click(cx, "phone");
 }
 
-fn state(state: State) -> Status {
+pub(super) fn state(state: State) -> Status {
     Status {
         state,
         who: Some("octocat".into()),
@@ -83,7 +83,7 @@ fn state(state: State) -> Status {
     }
 }
 
-fn device(id: &str, by: Option<&str>) -> Device {
+pub(super) fn device(id: &str, by: Option<&str>) -> Device {
     Device {
         id: id.into(),
         name: id.into(),
@@ -96,7 +96,7 @@ fn device(id: &str, by: Option<&str>) -> Device {
     }
 }
 
-fn joined(devices: Vec<Device>) -> Status {
+pub(super) fn joined(devices: Vec<Device>) -> Status {
     let mac = Device {
         this: true,
         ..device("mac", None)
@@ -107,7 +107,7 @@ fn joined(devices: Vec<Device>) -> Status {
     }
 }
 
-fn request(join: u64) -> Request {
+pub(super) fn request(join: u64) -> Request {
     Request {
         join,
         device: "phone".into(),
@@ -119,14 +119,14 @@ fn request(join: u64) -> Request {
     }
 }
 
-fn asking(request: Request) -> Status {
+pub(super) fn asking(request: Request) -> Status {
     Status {
         requests: vec![request],
         ..joined(Vec::new())
     }
 }
 
-fn compare(round: u64, code: &str) -> Status {
+pub(super) fn compare(round: u64, code: &str) -> Status {
     state(State::Compare {
         round,
         code: code.into(),

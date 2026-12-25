@@ -105,7 +105,7 @@ impl Asking {
         self.connect.read(cx).ask(ask);
     }
 
-    fn look(&mut self, device: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn look(&mut self, device: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(request) = self.request(device) else {
             return;
         };

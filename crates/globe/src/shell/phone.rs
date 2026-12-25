@@ -638,13 +638,17 @@ impl PhoneAccess {
             .p(px(3.))
             .rounded_full()
             .bg(if on {
-                rgba(0x9d8cf5ff)
+                ui::ACCENT.into()
             } else {
                 rgba(0xffffff2e)
             })
             .when(on, |s| s.justify_end())
             .cursor_pointer()
-            .child(div().size(px(18.)).rounded_full().bg(rgb(0xffffff)))
+            .child(div().size(px(18.)).rounded_full().bg(if on {
+                ui::ON_ACCENT
+            } else {
+                ui::STRONG
+            }))
             .acts_on(if on { "turn off" } else { "turn on" })
             .on_click(cx.listener(move |this, _, _, cx| this.switch(!on, cx)));
         div()

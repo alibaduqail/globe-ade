@@ -504,7 +504,7 @@ impl GitHub {
                                     .min_w_0()
                                     .flex_1()
                                     .truncate()
-                                    .text_color(ui::ACCENT)
+                                    .text_color(ui::STRONG)
                                     .child(title),
                             )
                             .child(

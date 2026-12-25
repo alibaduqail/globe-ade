@@ -850,8 +850,8 @@ impl Live {
                     .py(px(12.))
                     .rounded(px(17.))
                     .rounded_br(px(5.))
-                    .bg(rgb(0x393547))
-                    .text_color(rgb(0xf7f5fd))
+                    .bg(ui::BUBBLE)
+                    .text_color(ui::STRONG)
                     .child(section.body.part(part)),
             ),
             Key::Author(_) => {
@@ -1156,13 +1156,13 @@ impl Live {
                         .rounded(px(8.))
                         .px(px(10.))
                         .py(px(5.))
-                        .bg(rgb(0x393547))
-                        .text_color(rgb(0xf7f5fd))
+                        .bg(ui::RAISED)
+                        .text_color(ui::STRONG)
                         .text_size(px(12.))
                         .line_height(px(18.))
                         .child(SharedString::from(title.to_owned())),
                 )
-                .child(div().h(px(2.)).w(px(31.)).bg(rgb(0xe5dcff))),
+                .child(div().h(px(2.)).w(px(31.)).bg(ui::ACCENT)),
         )
     }
 

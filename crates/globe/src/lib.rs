@@ -58,7 +58,6 @@ fn initialize(cx: &mut App) {
         // Its own grey for the headings of a table can hardly be read.
         theme.colors.table_head_foreground = ui::MUTED.into();
     });
-    cx.set_global(theme::Accent::default());
     models::initialize(cx);
     // Last, because the later binding wins and gpui-component binds shortcuts too.
     shell::register_menu(cx);

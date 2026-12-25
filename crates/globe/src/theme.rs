@@ -64,6 +64,8 @@ impl Hue {
 pub struct Grain(u8);
 
 impl Grain {
+    pub const MIDDLE: Self = Self(50);
+
     pub fn new(percent: u8) -> Self {
         Self(percent.min(100))
     }
@@ -90,7 +92,7 @@ impl Grain {
 
 impl Default for Grain {
     fn default() -> Self {
-        Self(50)
+        Self::MIDDLE
     }
 }
 
@@ -162,21 +164,6 @@ impl Theme {
 
     pub fn backdrop(self, tile: &Arc<RenderImage>, sidebar_width: Option<Pixels>) -> Div {
         self.palette().backdrop(tile, sidebar_width)
-    }
-}
-
-/// The active space's bright colour, for the controls of the chat it shows.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Accent(pub Rgba);
-
-/// Text and icons drawn on [`Accent`].
-pub(crate) const ON_ACCENT: u32 = 0x17171c;
-
-impl Global for Accent {}
-
-impl Default for Accent {
-    fn default() -> Self {
-        Self(Theme::for_space(0).palette().ink)
     }
 }
 
@@ -286,9 +273,9 @@ pub fn dither() -> Arc<RenderImage> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Grain, HUES, ON_ACCENT, SOLID, Theme, dither};
+    use super::{Grain, HUES, SOLID, Theme, dither};
     use crate::ui::{self, tests::contrast};
-    use gpui::{Rgba, rgb, rgba, white};
+    use gpui::{Rgba, rgba, white};
 
     #[test]
     fn dark_text_is_readable_on_every_space_colour() {
@@ -301,7 +288,7 @@ mod tests {
                 };
                 let ink = theme.palette().ink;
                 assert_eq!(ink.a, 1.);
-                let contrast = contrast(rgb(ON_ACCENT), ink);
+                let contrast = contrast(ui::ON_ACCENT.into(), ink);
                 assert!(contrast >= 4.5, "{top:?} {bottom:?}: {contrast}");
             }
         }

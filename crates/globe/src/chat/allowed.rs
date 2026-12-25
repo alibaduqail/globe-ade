@@ -57,7 +57,7 @@ impl Chat {
             .mt(px(4.))
             .pt(px(8.))
             .border_t_1()
-            .border_color(rgb(0x4a4558))
+            .border_color(ui::BORDER)
             .child(div().font_weight(FontWeight::SEMIBOLD).child(format!(
                 "“Allow for session” covers, while {provider} runs:"
             )))
@@ -134,7 +134,7 @@ impl Chat {
                 .py(px(9.))
                 .rounded(px(12.))
                 .border_1()
-                .border_color(rgb(0x645b79))
+                .border_color(ui::ASKS)
                 .text_size(px(13.))
                 .child(
                     div()

@@ -2,7 +2,7 @@
 //! the active space's colour. The top of the fill breaks up into pixels.
 use crate::{
     models::{Catalog, Model},
-    theme::{Accent, ON_ACCENT},
+    ui::{ACCENT, ON_ACCENT},
 };
 use gpui::{prelude::*, *};
 use std::time::Duration;
@@ -67,7 +67,7 @@ pub(crate) fn glyph(gauge: &Gauge, cx: &App) -> Div {
                     .min_h(px(3.))
                     .rounded_b(px(2.))
                     .when(lit == count, |el| el.rounded(px(2.)))
-                    .bg(cx.global::<Accent>().0),
+                    .bg(ACCENT),
             )
         })
 }
@@ -129,7 +129,7 @@ pub(crate) struct Fade {
 pub(crate) fn track(gauge: &Gauge, fade: Option<Fade>, cx: &App) -> Div {
     let (levels, lit) = (gauge.levels.clone(), gauge.lit());
     let count = levels.len() as f32;
-    let accent = cx.global::<Accent>().0;
+    let accent = Rgba::from(ACCENT);
     let filled = move |el: Div, share: f32| {
         let names = levels.iter().enumerate().rev().map(|(i, level)| {
             let current = i + 1 == lit;
@@ -149,8 +149,8 @@ pub(crate) fn track(gauge: &Gauge, fade: Option<Fade>, cx: &App) -> Div {
                     el.text_size(px(13.)).font_weight(FontWeight::SEMIBOLD)
                 })
                 .map(|el| match (covered, current) {
-                    (true, true) => el.text_color(rgb(ON_ACCENT)),
-                    (true, false) => el.text_color(rgb(ON_ACCENT).opacity(0.8)),
+                    (true, true) => el.text_color(ON_ACCENT),
+                    (true, false) => el.text_color(Rgba::from(ON_ACCENT).opacity(0.8)),
                     (false, _) => el
                         .text_color(rgb(0xa9a5b5))
                         .hover(|el| el.text_color(rgb(0xf0edf7))),

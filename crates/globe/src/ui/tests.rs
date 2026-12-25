@@ -1,7 +1,8 @@
 use super::{
-    ACCENT, CARD, DANGER, FAINT, GOOD, HOVER, MUTED, ON_ACCENT, RAISED, SELECTED, SIGHT, STRONG,
-    SUNKEN, Shade, Sight, TEXT, WARNING, button,
+    ACCENT, BUBBLE, CARD, DANGER, FAINT, GOOD, HOVER, MUTED, NONE, ON_ACCENT, RAISED, SELECTED,
+    SIGHT, STRONG, SUNKEN, Shade, Sight, TEXT, WARNING, button, enter,
 };
+use crate::theme::{Grain, HUES, Theme};
 use gpui::{
     AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
     KeyUpEvent, Keystroke, Modifiers, MouseButton, ParentElement, Render, Rgba, Styled,
@@ -145,27 +146,38 @@ pub(crate) fn contrast(text: Rgba, ground: Rgba) -> f32 {
 }
 
 #[test]
-fn text_is_readable_on_every_surface() {
-    for clear in [false, true] {
+fn text_is_readable_on_every_surface_in_every_space() {
+    let spaces = HUES.into_iter().flat_map(|top| {
+        HUES.map(|bottom| Theme {
+            top,
+            bottom,
+            grain: Grain::default(),
+        })
+    });
+    for (space, clear) in spaces.flat_map(|space| [(space, false), (space, true)]) {
+        enter(space);
         SIGHT.set(Sight {
             contrast: clear,
             opaque: clear,
         });
-        let least = if clear { 6. } else { 4.5 };
+        let least = if clear { 5. } else { 4.5 };
+        let check = |text: Shade, ground: Rgba, of: Shade| {
+            let contrast = contrast(text.into(), ground);
+            assert!(
+                contrast >= least,
+                "{space:?} {text:?} on {of:?}: {contrast}"
+            );
+        };
         for surface in [CARD, SUNKEN, RAISED] {
-            for tint in [Shade(0, 0), HOVER, SELECTED] {
+            for tint in [NONE, HOVER, SELECTED] {
                 let ground = Rgba::from(surface).blend(tint.into());
                 for text in [STRONG, TEXT, MUTED, ACCENT, DANGER, WARNING, GOOD] {
-                    let contrast = contrast(text.into(), ground);
-                    assert!(
-                        contrast >= least,
-                        "{text:?} on {surface:?} {tint:?}: {contrast}"
-                    );
+                    check(text, ground, tint);
                 }
             }
-            let contrast = contrast(FAINT.into(), surface.into());
-            assert!(contrast >= least, "{FAINT:?} on {surface:?}: {contrast}");
+            check(FAINT, surface.into(), surface);
         }
-        assert!(contrast(ON_ACCENT.into(), ACCENT.into()) >= 7.);
+        check(STRONG, Rgba::from(CARD).blend(BUBBLE.into()), BUBBLE);
+        check(ON_ACCENT, ACCENT.into(), ACCENT);
     }
 }

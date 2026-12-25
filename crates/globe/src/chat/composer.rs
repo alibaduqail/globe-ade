@@ -3,8 +3,7 @@ use super::{Chat, requests::Verdict};
 use crate::{
     motion::reduce_motion,
     press::{Press, Serial},
-    theme::{Accent, ON_ACCENT},
-    ui::Tip,
+    ui::{ACCENT, ON_ACCENT, Tip},
 };
 use globe_core::session::{Status, Turn, TurnState};
 use globe_engine::thread::Thread;
@@ -64,14 +63,13 @@ impl Chat {
         typed: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let accent = cx.global::<Accent>().0;
         round(id, name, px(32.))
-            .bg(accent)
+            .bg(ACCENT)
             .when(!typed, |button| button.opacity(0.35))
             .when(typed, |button| {
                 button.cursor_pointer().hover(|button| button.opacity(0.85))
             })
-            .child(svg().data(ARROW).size(px(15.)).text_color(rgb(ON_ACCENT)))
+            .child(svg().data(ARROW).size(px(15.)).text_color(ON_ACCENT))
             .acts_on(id)
             .on_click(cx.listener(|this, id, w, cx| match *id {
                 "reply" => {
@@ -92,7 +90,7 @@ impl Chat {
 
     /// `small` leaves room for the button that queues a draft or sends a reply.
     fn stop_button(&self, small: bool, cx: &mut Context<Self>) -> Stateful<Div> {
-        let accent = cx.global::<Accent>().0;
+        let accent = Rgba::from(ACCENT);
         let waiting = self
             .thread
             .read(|thread| thread.record().session.status() == Status::WaitingOnUser);

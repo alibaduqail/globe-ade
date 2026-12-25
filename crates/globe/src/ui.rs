@@ -5,62 +5,83 @@
 //! which a colour written as a number can't. The roles from [`STRONG`] to
 //! [`GOOD`] are for the solid card. Text on the space's colours takes the three
 //! that start with `SIDE`.
-use crate::press::{self, Subject};
+use crate::{
+    press::{self, Subject},
+    theme::Theme,
+};
 use gpui::{prelude::*, *};
 use gpui_component::ActiveTheme;
 use std::{cell::Cell, panic::Location, rc::Rc};
 
-/// A colour as RGBA, then the same with Increase Contrast on.
+/// A colour by what it is for.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Shade(u32, u32);
+pub(crate) enum Shade {
+    /// As RGBA, then the same with Increase Contrast on.
+    Fixed(u32, u32),
+    /// The bright colour of the space, this opaque, under the second colour.
+    Space(f32, u32),
+}
 
 /// Titles, and text that has to be read.
-pub(crate) const STRONG: Shade = Shade(0xf2f1f7ff, 0xffffffff);
+pub(crate) const STRONG: Shade = Shade::Fixed(0xf2f1f7ff, 0xffffffff);
 /// Everything else that is text.
-pub(crate) const TEXT: Shade = Shade(0xdddce5ff, 0xffffffff);
+pub(crate) const TEXT: Shade = Shade::Fixed(0xdddce5ff, 0xffffffff);
 /// Explanations, paths and other text beside what matters.
-pub(crate) const MUTED: Shade = Shade(0xb0adbdff, 0xe4e2ecff);
+pub(crate) const MUTED: Shade = Shade::Fixed(0xb0adbdff, 0xe4e2ecff);
 /// Text that may be overlooked, and what can't be pressed now.
-pub(crate) const FAINT: Shade = Shade(0x9f9badff, 0xc8c5d2ff);
+pub(crate) const FAINT: Shade = Shade::Fixed(0x9f9badff, 0xc8c5d2ff);
 
 /// The card that holds a page.
-pub(crate) const CARD: Shade = Shade(0x1b1b1fff, 0x1b1b1fff);
+pub(crate) const CARD: Shade = Shade::Fixed(0x1b1b1fff, 0x1b1b1fff);
 /// Lists, code and output, a little below the card.
-pub(crate) const SUNKEN: Shade = Shade(0x17171bff, 0x101013ff);
+pub(crate) const SUNKEN: Shade = Shade::Fixed(0x17171bff, 0x101013ff);
 /// Boxes on the card, such as the composer and a comment.
-pub(crate) const RAISED: Shade = Shade(0x26262cff, 0x26262cff);
+pub(crate) const RAISED: Shade = Shade::Fixed(0x26262cff, 0x26262cff);
 /// Lines between parts, and around boxes.
-pub(crate) const BORDER: Shade = Shade(0xffffff16, 0xffffff80);
+pub(crate) const BORDER: Shade = Shade::Fixed(0xffffff16, 0xffffff80);
 /// Behind the row under the pointer, unless it is selected.
-pub(crate) const HOVER: Shade = Shade(0xffffff12, 0xffffff24);
+pub(crate) const HOVER: Shade = Shade::Fixed(0xffffff12, 0xffffff24);
 /// Behind the selected row or tab.
-pub(crate) const SELECTED: Shade = Shade(0xb9a2ff30, 0xb9a2ff48);
+pub(crate) const SELECTED: Shade = Shade::Space(0.15, 0);
 
-/// The main action, links and marks. Text on it is [`ON_ACCENT`].
-pub(crate) const ACCENT: Shade = Shade(0xd5cafcff, 0xe4dcffff);
-pub(crate) const ON_ACCENT: Shade = Shade(0x231b34ff, 0x000000ff);
+/// The space's own colour, for the main action and for marks. Text on it is
+/// [`ON_ACCENT`]. Sentences and names don't take it, because in some spaces it
+/// is close to [`DANGER`] or [`WARNING`].
+pub(crate) const ACCENT: Shade = Shade::Space(1., 0);
+pub(crate) const ON_ACCENT: Shade = Shade::Fixed(0x17171cff, 0x000000ff);
+/// Behind what the user said.
+pub(crate) const BUBBLE: Shade = Shade::Space(0.16, 0);
+/// Around what waits for an answer.
+pub(crate) const ASKS: Shade = Shade::Space(0.45, 0);
 /// Errors, and what removes or ends something.
-pub(crate) const DANGER: Shade = Shade(0xffafa8ff, 0xffd2ceff);
+pub(crate) const DANGER: Shade = Shade::Fixed(0xffafa8ff, 0xffd2ceff);
 /// What the user should know before going on.
-pub(crate) const WARNING: Shade = Shade(0xf0ce84ff, 0xffe0a0ff);
+pub(crate) const WARNING: Shade = Shade::Fixed(0xf0ce84ff, 0xffe0a0ff);
 /// Done, added or signed in.
-pub(crate) const GOOD: Shade = Shade(0x9fe3bdff, 0xc0f5d6ff);
+pub(crate) const GOOD: Shade = Shade::Fixed(0x9fe3bdff, 0xc0f5d6ff);
 
 /// Second lines, headings and shortcuts in the sidebar.
-pub(crate) const SIDE_MUTED: Shade = Shade(0xffffffc4, 0xffffffff);
+pub(crate) const SIDE_MUTED: Shade = Shade::Fixed(0xffffffc4, 0xffffffff);
 /// Behind what the backdrop shows through.
-pub(crate) const NONE: Shade = Shade(0x00000000, 0x00000000);
+pub(crate) const NONE: Shade = Shade::Fixed(0x00000000, 0x00000000);
 /// Behind the sidebar row under the pointer, unless it is selected.
-pub(crate) const SIDE_HOVER: Shade = Shade(0xffffff19, 0xffffff33);
+pub(crate) const SIDE_HOVER: Shade = Shade::Fixed(0xffffff19, 0xffffff33);
 /// Behind the selected sidebar row. Dark, because the text on it is light.
-pub(crate) const SIDE_SELECTED: Shade = Shade(0x00000055, 0x00000099);
+pub(crate) const SIDE_SELECTED: Shade = Shade::Fixed(0x00000055, 0x00000099);
 
 /// The line along the top of a pane. One height, so that lines meet in a split.
 pub(crate) const HEADER: Pixels = px(44.);
 
 impl From<Shade> for Rgba {
-    fn from(Shade(usual, clear): Shade) -> Self {
-        rgba(if sight().contrast { clear } else { usual })
+    fn from(shade: Shade) -> Self {
+        let contrast = sight().contrast;
+        match shade {
+            Shade::Fixed(usual, clear) => rgba(if contrast { clear } else { usual }),
+            Shade::Space(part, over) => {
+                let part = if contrast { part * 1.5 } else { part };
+                SPACE.get().blend(rgba(over)).opacity(part.min(1.))
+            }
+        }
     }
 }
 
@@ -85,10 +106,16 @@ pub(crate) struct Sight {
     pub opaque: bool,
 }
 
+// One thread draws every window. Colours are read there by helpers that have no
+// context, so these aren't GPUI globals.
 thread_local! {
-    // One thread draws every window. Colours are read there by helpers that
-    // have no context, so this isn't a GPUI global.
     static SIGHT: Cell<Sight> = const { Cell::new(Sight { contrast: false, opaque: false }) };
+    static SPACE: Cell<Rgba> = Cell::new(Theme::for_space(0).palette().ink);
+}
+
+/// The shell says which space is on screen before it draws.
+pub(crate) fn enter(space: Theme) {
+    SPACE.set(space.palette().ink);
 }
 
 pub(crate) fn sight() -> Sight {
@@ -299,31 +326,31 @@ impl RenderOnce for Button {
 
         let ready = self.off.is_none();
         let (rest, hover, pressed) = match self.kind {
-            _ if !ready => (Shade(0xffffff0a, 0xffffff14), HOVER, HOVER),
+            _ if !ready => (Shade::Fixed(0xffffff0a, 0xffffff14), HOVER, HOVER),
             _ if self.selected == Some(true) => {
                 // Stronger than a row, because the buttons beside it have a ground too.
-                let on = Shade(0xb9a2ff4a, 0xb9a2ff66);
+                let on = Shade::Space(0.25, 0);
                 (on, on, on)
             }
             Kind::Plain => (
-                Shade(0xffffff12, 0xffffff1f),
-                Shade(0xffffff24, 0xffffff3d),
-                Shade(0xffffff0b, 0xffffff14),
+                Shade::Fixed(0xffffff12, 0xffffff1f),
+                Shade::Fixed(0xffffff24, 0xffffff3d),
+                Shade::Fixed(0xffffff0b, 0xffffff14),
             ),
             Kind::Main => (
                 ACCENT,
-                Shade(0xe4dcffff, 0xffffffff),
-                Shade(0xbfb2ecff, 0xcbbfffff),
+                Shade::Space(1., 0xffffff58),
+                Shade::Space(1., 0x00000028),
             ),
             Kind::Danger => (
-                Shade(0xff8f8626, 0xff8f8640),
-                Shade(0xff8f8640, 0xff8f8666),
-                Shade(0xff8f8618, 0xff8f8626),
+                Shade::Fixed(0xff8f8626, 0xff8f8640),
+                Shade::Fixed(0xff8f8640, 0xff8f8666),
+                Shade::Fixed(0xff8f8618, 0xff8f8626),
             ),
             Kind::Quiet => (
                 NONE,
-                Shade(0xffffff18, 0xffffff30),
-                Shade(0xffffff0b, 0xffffff14),
+                Shade::Fixed(0xffffff18, 0xffffff30),
+                Shade::Fixed(0xffffff0b, 0xffffff14),
             ),
         };
         let ink = match self.kind {
@@ -376,7 +403,7 @@ impl RenderOnce for Button {
             .px(px(side - 1.))
             .rounded(px(radius))
             .border_1()
-            .border_color(Shade(0x00000000, 0xffffffa0))
+            .border_color(Shade::Fixed(0x00000000, 0xffffffa0))
             .whitespace_nowrap()
             .text_size(px(size))
             .font_weight(FontWeight::MEDIUM)

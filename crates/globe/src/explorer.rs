@@ -234,9 +234,7 @@ impl Explorer {
                     .flex_1()
                     .truncate()
                     .text_ellipsis_middle()
-                    .when(entry.folder, |s| {
-                        s.text_color(ui::ACCENT).font_weight(FontWeight::MEDIUM)
-                    })
+                    .when(entry.folder, |s| s.font_weight(FontWeight::MEDIUM))
                     .child(if searching { path } else { name }),
             )
             .acts_on(entry.clone())

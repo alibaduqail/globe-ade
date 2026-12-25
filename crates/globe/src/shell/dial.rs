@@ -166,7 +166,9 @@ impl Shell {
             .aria_numeric_value(f64::from(percent))
             .on_a11y_action(AccessibleAction::Increment, adjust(1))
             .on_a11y_action(AccessibleAction::Decrement, adjust(-1))
-            .focus_visible(|s| s.bg(rgba(0xffffff0e)))
+            .border_2()
+            .border_color(transparent_black())
+            .focus_visible(|s| s.border_color(ui::ACCENT))
             .size(px(if compact { 76. } else { 94. }))
             .rounded_full()
             .cursor(if tracking {

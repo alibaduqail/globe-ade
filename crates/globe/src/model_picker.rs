@@ -7,7 +7,7 @@ use crate::{
     models::{self, Catalog, Entry, Group, Model, State},
     motion::reduce_motion,
     press::{Fixed, Press},
-    theme::{Accent, ON_ACCENT},
+    ui::{ACCENT, ON_ACCENT},
 };
 use gpui::{prelude::*, *};
 use gpui_component::input::{
@@ -296,7 +296,6 @@ impl ModelPicker {
         })
         .detach();
         cx.observe_global::<Catalog>(Self::reload).detach();
-        cx.observe_global::<Accent>(|_, cx| cx.notify()).detach();
         let mut picker = Self {
             search,
             current,
@@ -699,7 +698,6 @@ impl ModelPicker {
         let newest = &family.versions[0];
         let provider = newest.model.provider;
         let current = canonical(cx.global::<Catalog>(), &self.current);
-        let accent = cx.global::<Accent>().0;
         let held = |version: &Version| self.target() == Some(&version.model);
         let row_held = family.versions.iter().any(held);
         let chip = |el: Stateful<Div>, version: &Version| {
@@ -718,8 +716,8 @@ impl ModelPicker {
                     el.bg(rgba(0xffffff1f)).text_color(rgb(0xf0edf7))
                 })
                 .when(is_current, |el| {
-                    el.bg(accent)
-                        .text_color(rgb(ON_ACCENT))
+                    el.bg(ACCENT)
+                        .text_color(ON_ACCENT)
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(
                             div()

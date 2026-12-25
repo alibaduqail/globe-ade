@@ -144,6 +144,13 @@ impl Chat {
                             div()
                                 .id(SharedString::from(format!("choice-{i}-{j}")))
                                 .debug_selector(move || format!("choice-{i}-{j}"))
+                                .role(if multi {
+                                    Role::CheckBox
+                                } else {
+                                    Role::RadioButton
+                                })
+                                .aria_label(label.clone())
+                                .aria_toggled(selected.into())
                                 .flex_shrink_0()
                                 .cursor_pointer()
                                 .rounded(px(6.))
@@ -216,9 +223,9 @@ impl Chat {
                 .gap(px(10.))
                 .p(px(13.))
                 .rounded(px(12.))
-                .bg(rgb(0x302e39))
+                .bg(ui::RAISED)
                 .border_1()
-                .border_color(rgb(0x645b79))
+                .border_color(ui::ASKS)
                 .text_size(px(13.))
                 .child(crate::readable::with_more_below(
                     super::answer_keys::scroll_key(&request.id),

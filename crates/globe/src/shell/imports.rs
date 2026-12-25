@@ -187,7 +187,7 @@ impl Picker {
                         div()
                             .flex_shrink_0()
                             .text_size(px(11.))
-                            .text_color(ui::ACCENT)
+                            .text_color(ui::MUTED)
                             .child(sources.clone()),
                     ),
             )

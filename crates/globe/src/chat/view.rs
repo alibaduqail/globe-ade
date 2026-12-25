@@ -21,7 +21,7 @@ impl Chat {
             .gap(px(10.))
             .child(
                 div()
-                    .text_color(ui::ACCENT)
+                    .text_color(ui::MUTED)
                     .text_size(px(13.))
                     .font_weight(FontWeight::MEDIUM)
                     .child(self.thread.choice().provider.name()),

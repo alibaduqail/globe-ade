@@ -12,6 +12,12 @@ pub(super) enum Step {
     Projects,
 }
 
+pub(super) const THEME: Theme = Theme {
+    top: Hue::Lagoon,
+    bottom: Hue::Iris,
+    grain: Grain::MIDDLE,
+};
+
 impl Shell {
     pub(super) fn welcome_view(
         &self,
@@ -24,11 +30,6 @@ impl Shell {
         let card_width = (width * 0.52).clamp(px(448.), px(660.));
         let margin = if compact { px(12.) } else { width * 0.065 };
         let artwork = (width - card_width - margin).min(viewport.height * 0.72);
-        let theme = Theme {
-            top: Hue::Lagoon,
-            bottom: Hue::Iris,
-            grain: Grain::default(),
-        };
         let (title, height) = match step {
             Step::Accounts => ("AI subscriptions", px(486.)),
             Step::Projects => ("Import projects", px(656.)),
@@ -138,7 +139,7 @@ impl Shell {
             .flex()
             .justify_center()
             .bg(rgb(0x19182c))
-            .child(theme.backdrop(&self.grain, None))
+            .child(THEME.backdrop(&self.grain, None))
             .child(
                 div()
                     .relative()

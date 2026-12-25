@@ -374,6 +374,8 @@ impl Shell {
         let header = div()
             .id(("group", first))
             .debug_selector(|| format!("thread-group-{}", items[0]))
+            .role(Role::Button)
+            .aria_label(format!("Thread group, {} threads", items.len()))
             .flex()
             .items_center()
             .gap(px(8.))

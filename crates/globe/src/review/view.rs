@@ -119,7 +119,7 @@ impl Review {
                 |_, _, cx| cx.emit(Closed),
             ))
             .child(div().font_weight(FontWeight::SEMIBOLD).child("Changes"))
-            .child(label(branch).text_color(ui::ACCENT))
+            .child(label(branch).text_color(ui::MUTED))
             .child(match &self.phase {
                 Phase::Writing(stop) => {
                     let stopping = stop.stopped();
@@ -174,6 +174,9 @@ impl Review {
         div()
             .id(("git-file", index))
             .debug_selector(move || format!("git-file-{index}"))
+            .role(Role::ListBoxOption)
+            .aria_label(format!("{name}, {detail}"))
+            .aria_selected(index == snapshot.index)
             .w_full()
             .h(px(44.))
             .flex()

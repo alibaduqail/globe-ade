@@ -10,7 +10,7 @@ use crate::{
     motion::reduce_motion,
     press::{Fixed, Press},
     spaces::{Intent, Project, Settings, Swipe},
-    theme::{self, Accent, Theme},
+    theme::{self, Theme},
     ui::{self, button},
     work::{self, Part},
 };
@@ -869,10 +869,10 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         work::drew(Part::Window);
         // Every way to change the space or its theme ends in a render, so the colour follows here.
-        let ink = self.spaces[self.active].project.theme.palette().ink;
-        if cx.global::<Accent>().0 != ink {
-            cx.set_global(Accent(ink));
-        }
+        ui::enter(match self.welcome {
+            Some(_) => welcome::THEME,
+            None => self.spaces[self.active].project.theme,
+        });
         let viewport = window.viewport_size();
         let width = self.sidebar_size(window).width;
         let collapsed = self.sidebar_collapsed && self.panel.is_none();

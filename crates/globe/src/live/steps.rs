@@ -5,7 +5,6 @@
 use super::{Details, Live, Section, globe};
 use crate::{
     press::{Press, Serial},
-    theme::Accent,
     ui::{self, Shade},
 };
 use globe_core::{
@@ -26,8 +25,8 @@ const TOOL: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" heig
 fn icon(work: Option<Work>, turn: Option<f32>, cx: &App) -> AnyElement {
     let Some(work) = work else {
         let color = match turn {
-            Some(_) => cx.global::<Accent>().0,
-            None => ui::FAINT.into(),
+            Some(_) => ui::ACCENT,
+            None => ui::FAINT,
         };
         return globe::icon(turn.unwrap_or_default(), color.into()).into_any_element();
     };

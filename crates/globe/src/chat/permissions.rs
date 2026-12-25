@@ -3,8 +3,7 @@ use super::{Chat, Picker};
 use crate::{
     accounts::Provider,
     press::{Fixed, Press},
-    theme::Accent,
-    ui::Tip,
+    ui::{ACCENT, Tip},
 };
 use globe_core::runtime::Permissions;
 use globe_engine::thread::{Action, Thread};
@@ -225,8 +224,7 @@ fn row(permissions: Permissions, provider: Provider, chosen: bool, cx: &App) -> 
                 ),
         )
         .child(div().size(px(14.)).flex_shrink_0().when(chosen, |place| {
-            let accent = cx.global::<Accent>().0;
-            place.child(svg().data(CHOSEN).size(px(14.)).text_color(accent))
+            place.child(svg().data(CHOSEN).size(px(14.)).text_color(ACCENT))
         }))
 }
 

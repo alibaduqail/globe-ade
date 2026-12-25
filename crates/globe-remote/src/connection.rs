@@ -17,24 +17,34 @@ use async_tungstenite::{
 };
 use futures_lite::{AsyncReadExt, AsyncWriteExt, FutureExt, Stream, StreamExt, future::poll_fn};
 use globe_core::session::RequestId;
-use globe_engine::engine::{self, ListChange, Push, Start, Verdict};
+use globe_engine::{
+    engine::{self, ListChange, Push, Start, Verdict},
+    thread::Change,
+};
 use globe_protocol::{
     self as protocol, Body, ClientMessage, ErrorCode, HostMessage, MessageId, Op, Response,
     limits::{
-        CLIENT_MESSAGE_BYTES, PENDING_CHANGES, SILENCE_LIMIT, WATCHES, WRITE_BYTES_PER_SECOND,
-        WRITE_LIMIT,
+        CLIENT_MESSAGE_BYTES, PENDING_CHANGES, SILENCE_LIMIT, SNAPSHOT_BYTES, WATCHES,
+        WRITE_BYTES_PER_SECOND, WRITE_LIMIT,
     },
 };
 use std::{
     convert::Infallible,
     net::{Shutdown, TcpStream},
     pin::Pin,
-    task::Poll,
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
 
 /// How long a closing connection may take to hand over its last words.
 const LINGER: Duration = Duration::from_secs(1);
+
+/// How often a streaming reply goes out. Each message costs a phone data and
+/// keeps its radio awake.
+const PUSH_EVERY: Duration = Duration::from_millis(100);
+/// How many pushes wait for a phone that is still taking the last message, about
+/// half a minute of a streaming reply.
+const HELD: usize = 2048;
 
 /// How long a message of this many bytes may take to go out. A large one gets
 /// the time that a slow link needs for it.
@@ -68,13 +78,79 @@ enum Event {
     Answered(usize, Option<Verdict>),
     Listed(usize, Option<ListChange>),
     Pushed(usize, Option<Push>),
+    /// What was held may go now.
+    Due,
     /// The time to sign in, or to say something, has passed.
     Late,
 }
 
-struct Watch<T> {
+struct ListWatch {
     id: MessageId,
-    pushes: Pin<Box<Receiver<T>>>,
+    pushes: Pin<Box<Receiver<ListChange>>>,
+}
+
+/// A watch of one thread. What the engine pushes is joined here until it goes.
+struct ThreadWatch {
+    id: MessageId,
+    pushes: Pin<Box<Receiver<Push>>>,
+    held: Option<Push>,
+    /// How many pushes `held` is made of.
+    joined: usize,
+    /// When what is held goes, unless it can't wait.
+    due: Instant,
+    ended: bool,
+}
+
+/// Adds what came after `held` to it.
+fn join(held: &mut Push, next: Push) {
+    held.cursor = next.cursor;
+    held.status = next.status.or(held.status.take());
+    for change in next.changes {
+        if let Change::Append { turn, block, text } = &change
+            && let Some(Change::Append {
+                turn: same_turn,
+                block: same_block,
+                text: so_far,
+            }) = held.changes.last_mut()
+            && (turn, block) == (same_turn, same_block)
+        {
+            so_far.push_str(text);
+        } else {
+            held.changes.push(change);
+        }
+    }
+}
+
+impl ThreadWatch {
+    /// Takes in what the engine has pushed, so that it doesn't count a phone on
+    /// a slow link as one that fell behind.
+    fn collect(&mut self, context: &mut Context<'_>) {
+        while !self.ended && self.joined < HELD {
+            match self.pushes.as_mut().poll_next(context) {
+                Poll::Ready(Some(push)) => {
+                    self.joined += 1;
+                    match &mut self.held {
+                        Some(held) => join(held, push),
+                        None => self.held = Some(push),
+                    }
+                }
+                Poll::Ready(None) => self.ended = true,
+                Poll::Pending => break,
+            }
+        }
+    }
+
+    /// What goes to the phone now: a push, or nothing once the watch has ended.
+    /// A new status never waits, because it may hold a request.
+    fn next(&mut self, now: Instant) -> Option<Option<Push>> {
+        let urgent = |held: &Push| held.status.is_some() || self.ended || now >= self.due;
+        if self.held.as_ref().is_some_and(urgent) {
+            self.due = now + PUSH_EVERY;
+            self.joined = 0;
+            return Some(self.held.take());
+        }
+        (self.ended && self.held.is_none()).then_some(None)
+    }
 }
 
 /// A change, or a question about one, whose result has not come yet.
@@ -93,8 +169,8 @@ struct Connection<'a> {
     /// The paired phone, once it has signed in.
     device: Option<String>,
     deadline: Instant,
-    lists: Vec<Watch<ListChange>>,
-    threads: Vec<Watch<Push>>,
+    lists: Vec<ListWatch>,
+    threads: Vec<ThreadWatch>,
     waiting: Vec<Waiting>,
 }
 
@@ -195,6 +271,7 @@ impl Connection<'_> {
             match self.next().await {
                 Event::Ended(end) => return Err(end.into()),
                 Event::Late => return Err(Close::Now),
+                Event::Due => {}
                 Event::Frame(frame) => self.frame(frame).await?,
                 Event::Answered(index, verdict) => {
                     let Waiting { id, outcome, .. } = self.waiting.remove(index);
@@ -247,6 +324,9 @@ impl Connection<'_> {
             waiting,
             ..
         } = self;
+        let now = clock.now();
+        let due = threads.iter().map(|watch| watch.due);
+        let due = due.filter(|due| *due > now).min();
         poll_fn(|context| {
             if let Poll::Ready(end) = ended.as_mut().poll_next(context) {
                 return Poll::Ready(Event::Ended(end));
@@ -265,11 +345,19 @@ impl Connection<'_> {
                 }
             }
             for (index, watch) in threads.iter_mut().enumerate() {
-                if let Poll::Ready(push) = watch.pushes.as_mut().poll_next(context) {
+                watch.collect(context);
+                if let Some(push) = watch.next(clock.now()) {
                     return Poll::Ready(Event::Pushed(index, push));
                 }
             }
             Poll::Pending
+        })
+        .or(async {
+            match due {
+                Some(due) => clock.until(due).await,
+                None => std::future::pending().await,
+            }
+            Event::Due
         })
         .or(async {
             clock.until(deadline).await;
@@ -284,7 +372,12 @@ impl Connection<'_> {
         let text = serde_json::to_string(message).map_err(|_| Close::Now)?;
         let clock = &self.shared.clock;
         let deadline = clock.now() + write_limit(text.len());
-        let Self { socket, ended, .. } = self;
+        let Self {
+            socket,
+            ended,
+            threads,
+            ..
+        } = self;
         async {
             socket
                 .send(Message::text(text))
@@ -296,6 +389,10 @@ impl Connection<'_> {
             clock.until(deadline).await;
             Err(Close::Now)
         })
+        .or(poll_fn(|context| {
+            threads.iter_mut().for_each(|watch| watch.collect(context));
+            Poll::Pending
+        }))
         .await
     }
 
@@ -540,9 +637,16 @@ impl Connection<'_> {
             spaces: spaces
                 .filter_map(|space| convert::space(space, &catalog))
                 .collect(),
-            threads: watch.threads.iter().filter_map(convert::listed).collect(),
+            // The app lists no archived thread, and a long history of them
+            // would hold up everything after it on a slow link.
+            threads: watch
+                .threads
+                .iter()
+                .filter(|listed| !listed.summary.archived)
+                .filter_map(convert::listed)
+                .collect(),
         };
-        self.lists.push(Watch {
+        self.lists.push(ListWatch {
             id: id.clone(),
             pushes: Box::pin(watch.changes),
         });
@@ -598,13 +702,52 @@ impl Connection<'_> {
             run: after.run.as_str().to_owned(),
             seq: after.seq,
         });
-        let Some(watch) = handle.watch(after.as_ref()) else {
-            return refusal(id, ErrorCode::Failed);
+        let watch = |after| {
+            let watch = handle.watch(after).ok_or(ErrorCode::Failed)?;
+            let start = self.start(&id, &watch).ok_or(ErrorCode::NotFound)?;
+            Ok((watch, start))
         };
-        let Ok(cursor) = cursor(watch.cursor) else {
-            return refusal(id, ErrorCode::NotFound);
+        let (watch, start) = match watch(after.as_ref()) {
+            // Starting over can be less to send than all that was missed.
+            Ok((watched, start @ HostMessage::Changes { .. }))
+                if convert::size(&start) > SNAPSHOT_BYTES =>
+            {
+                match watch(None) {
+                    Ok((again, whole)) if convert::size(&whole) < convert::size(&start) => {
+                        (again, whole)
+                    }
+                    _ => (watched, start),
+                }
+            }
+            Ok(first) => first,
+            Err(code) => return refusal(id, code),
         };
-        let start = match watch.start {
+        let mut messages = vec![HostMessage::reply(id.clone(), Response::Done)];
+        let status = convert::status(&watch.status);
+        if let Some(status) = status.clone().filter(|s| !s.requests.is_empty()) {
+            let watch = id.clone();
+            messages.push(HostMessage::EarlyStatus { watch, status });
+        }
+        messages.push(start);
+        if let Some(status) = status {
+            let watch = id.clone();
+            messages.push(HostMessage::Status { watch, status });
+        }
+        self.threads.push(ThreadWatch {
+            id,
+            pushes: Box::pin(watch.pushes),
+            held: None,
+            joined: 0,
+            due: self.shared.clock.now(),
+            ended: false,
+        });
+        messages
+    }
+
+    /// The transcript that a watch starts with.
+    fn start(&self, id: &MessageId, watch: &engine::ThreadWatch) -> Option<HostMessage> {
+        let cursor = cursor(watch.cursor.clone()).ok()?;
+        Some(match &watch.start {
             Start::Snapshot(turns) => {
                 let newest_first = turns.iter().enumerate().rev();
                 let newest_first = newest_first.filter_map(|(position, (prompt_id, turn))| {
@@ -621,19 +764,9 @@ impl Connection<'_> {
             Start::Changes(changes) => HostMessage::Changes {
                 watch: id.clone(),
                 cursor,
-                changes: convert::changes(&changes),
+                changes: convert::changes(changes),
             },
-        };
-        let mut messages = vec![HostMessage::reply(id.clone(), Response::Done), start];
-        if let Some(status) = convert::status(&watch.status) {
-            let watch = id.clone();
-            messages.push(HostMessage::Status { watch, status });
-        }
-        self.threads.push(Watch {
-            id,
-            pushes: Box::pin(watch.pushes),
-        });
-        messages
+        })
     }
 
     fn load_earlier(
@@ -705,10 +838,112 @@ fn cursor(cursor: engine::Cursor) -> Result<protocol::Cursor, Close> {
 mod tests {
     use super::*;
 
+    fn append(block: u64, text: &str) -> Change {
+        Change::Append {
+            turn: 0,
+            block: serde_json::from_value(block.into()).unwrap(),
+            text: text.into(),
+        }
+    }
+
+    fn push(seq: u64, change: Change) -> Push {
+        Push {
+            cursor: engine::Cursor {
+                run: "run".into(),
+                seq,
+            },
+            changes: vec![change],
+            status: None,
+        }
+    }
+
+    fn watch(now: Instant) -> (async_channel::Sender<Push>, ThreadWatch) {
+        let (sender, pushes) = async_channel::unbounded();
+        let watch = ThreadWatch {
+            id: "00000000-0000-4000-8000-000000000001"
+                .to_owned()
+                .try_into()
+                .unwrap(),
+            pushes: Box::pin(pushes),
+            held: None,
+            joined: 0,
+            due: now,
+            ended: false,
+        };
+        (sender, watch)
+    }
+
+    fn waiting() -> engine::Status {
+        engine::Status {
+            state: globe_engine::thread::State::Waiting,
+            error: None,
+            paused: false,
+            queue: Vec::new(),
+            request: None,
+            decline_carries_reply: true,
+            model: globe_engine::models::Model::default(),
+            effort: None,
+            permissions: globe_core::runtime::Permissions::Manual,
+            running_permissions: None,
+            allowed_for_session: false,
+            unread: false,
+        }
+    }
+
+    fn collect(watch: &mut ThreadWatch) {
+        watch.collect(&mut Context::from_waker(std::task::Waker::noop()));
+    }
+
+    #[test]
+    fn a_streaming_reply_goes_out_joined() {
+        let now = Instant::now();
+        let (engine, mut watch) = watch(now);
+        engine.try_send(push(1, append(1, "The "))).unwrap();
+        collect(&mut watch);
+        let first = watch.next(now).unwrap().unwrap();
+        assert_eq!(first.changes, [append(1, "The ")], "the first one at once");
+
+        for (seq, change) in [
+            (2, append(1, "theme ")),
+            (3, append(1, "is ")),
+            (4, append(2, "It")),
+        ] {
+            engine.try_send(push(seq, change)).unwrap();
+            collect(&mut watch);
+            assert!(watch.next(now).is_none(), "too soon after the last");
+        }
+        let joined = watch.next(now + PUSH_EVERY).unwrap().unwrap();
+        assert_eq!(joined.cursor.seq, 4);
+        assert_eq!(joined.changes, [append(1, "theme is "), append(2, "It")]);
+        assert!(watch.next(now + 2 * PUSH_EVERY).is_none());
+
+        // It may hold a request, so it takes what is held along at once.
+        let last = now + PUSH_EVERY;
+        engine.try_send(push(5, append(2, " is"))).unwrap();
+        let mut asks = push(6, append(2, " here."));
+        asks.status = Some(waiting());
+        engine.try_send(asks).unwrap();
+        collect(&mut watch);
+        let urgent = watch.next(last).unwrap().unwrap();
+        assert_eq!(urgent.changes, [append(2, " is here.")]);
+        assert_eq!(urgent.status, Some(waiting()));
+    }
+
+    #[test]
+    fn what_is_held_goes_before_a_watch_ends() {
+        let now = Instant::now();
+        let (engine, mut watch) = watch(now + PUSH_EVERY);
+        engine.try_send(push(1, append(1, "The end"))).unwrap();
+        drop(engine);
+        collect(&mut watch);
+        assert!(watch.next(now).unwrap().is_some());
+        assert!(watch.next(now).unwrap().is_none());
+    }
+
     #[test]
     fn a_large_message_gets_the_time_a_slow_link_needs() {
         assert_eq!(write_limit(0), Duration::from_secs(10));
-        assert_eq!(write_limit(512 * 1024), Duration::from_secs(26));
+        assert_eq!(write_limit(SNAPSHOT_BYTES), Duration::from_secs(12));
         assert_eq!(write_limit(8 << 20), Duration::from_secs(266));
     }
 }

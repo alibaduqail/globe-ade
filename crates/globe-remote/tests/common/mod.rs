@@ -400,7 +400,9 @@ impl Phone {
         };
         let first = self.find(|message| message["watch"] == watched.id.as_str());
         watched.apply(&first);
-        watched.until(self, |watched| !watched.status.is_null());
+        watched.until(self, |watched| {
+            watched.kinds.iter().any(|kind| kind == "status")
+        });
         watched
     }
 }
@@ -436,7 +438,7 @@ impl Watched {
                 }
                 self.cursor = message["cursor"].clone();
             }
-            "status" => self.status = message["status"].clone(),
+            "early_status" | "status" => self.status = message["status"].clone(),
             other => panic!("{other} on a thread watch: {message}"),
         }
         self.kinds.push(kind);

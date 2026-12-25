@@ -14,7 +14,7 @@ use globe_engine::{
 use globe_protocol as protocol;
 use protocol::{
     Body, ErrorCode, Response,
-    limits::{SNAPSHOT_BYTES, TOOL_TEXT_BYTES},
+    limits::{OLDER_TOOL_TEXT_BYTES, SNAPSHOT_BYTES, TOOL_TEXT_BYTES},
 };
 use std::{collections::HashSet, fmt::Write};
 
@@ -154,15 +154,23 @@ fn header(
 
 /// Cuts a long output in its middle. Its start says what ran, and its end says
 /// how it went.
-fn middle(text: &str) -> (String, bool) {
-    if text.len() <= TOOL_TEXT_BYTES {
+fn middle(text: &str, most: usize) -> (String, bool) {
+    if text.len() <= most {
         return (text.to_owned(), false);
     }
     const MARK: &str = "\n…\n";
-    let half = (TOOL_TEXT_BYTES - MARK.len()) / 2;
+    let half = (most - MARK.len()) / 2;
     let start = &text[..text.floor_char_boundary(half)];
     let end = &text[text.ceil_char_boundary(text.len() - half)..];
     (format!("{start}{MARK}{end}"), true)
+}
+
+/// Cuts a long input at its end.
+fn clip(text: &mut String, most: usize) {
+    if text.len() > most {
+        text.truncate(text.floor_char_boundary(most - '…'.len_utf8()));
+        text.push('…');
+    }
 }
 
 /// The command or the files of a call, which say more than its JSON. Empty
@@ -187,10 +195,7 @@ fn input(call: &session::ToolCall) -> String {
             files.join("\n")
         }
     };
-    if text.len() > TOOL_TEXT_BYTES {
-        text.truncate(text.floor_char_boundary(TOOL_TEXT_BYTES - '…'.len_utf8()));
-        text.push('…');
-    }
+    clip(&mut text, TOOL_TEXT_BYTES);
     text
 }
 
@@ -214,7 +219,7 @@ fn item(item: &session::Item, over: bool) -> Option<protocol::Item> {
         ItemContent::ToolCall(call) => {
             let state = match &call.result {
                 Some(result) => {
-                    let (output, shortened) = middle(&result.output);
+                    let (output, shortened) = middle(&result.output, TOOL_TEXT_BYTES);
                     match result.is_error {
                         true => protocol::ToolState::Failed { output, shortened },
                         false => protocol::ToolState::Done { output, shortened },
@@ -248,6 +253,34 @@ pub(crate) fn turn(
     })
 }
 
+/// The bytes of JSON that this takes.
+pub(crate) fn size(value: &impl serde::Serialize) -> usize {
+    serde_json::to_vec(value).map_or(0, |json| json.len())
+}
+
+/// Shortens the older tool calls of a turn that is over a page on its own, as a
+/// long run of an agent is. The latest calls keep what they had.
+fn fit(turn: &mut protocol::Turn) {
+    let mut bytes = 0;
+    for item in turn.items.iter_mut().rev() {
+        bytes += size(item);
+        if bytes <= SNAPSHOT_BYTES {
+            continue;
+        }
+        let protocol::Content::Tool { input, state, .. } = &mut item.content else {
+            continue;
+        };
+        clip(input, OLDER_TOOL_TEXT_BYTES);
+        if let protocol::ToolState::Done { output, shortened }
+        | protocol::ToolState::Failed { output, shortened } = state
+        {
+            let (cut, was_cut) = middle(output, OLDER_TOOL_TEXT_BYTES);
+            *output = cut;
+            *shortened |= was_cut;
+        }
+    }
+}
+
 /// The turns of one page, oldest first, from turns given newest first. It ends
 /// at `most` turns or at [`SNAPSHOT_BYTES`], but always has the newest one.
 pub(crate) fn page(
@@ -258,8 +291,14 @@ pub(crate) fn page(
     let mut page: Vec<protocol::Turn> = newest_first
         .take(most)
         .enumerate()
+        .map(|(number, mut turn)| {
+            if number == 0 {
+                fit(&mut turn);
+            }
+            (number, turn)
+        })
         .take_while(|(number, turn)| {
-            bytes += serde_json::to_vec(turn).map_or(0, |json| json.len());
+            bytes += size(turn);
             *number == 0 || bytes <= SNAPSHOT_BYTES
         })
         .map(|(_, turn)| turn)
@@ -452,9 +491,9 @@ mod tests {
 
     #[test]
     fn a_long_output_keeps_its_start_and_its_end() {
-        assert_eq!(middle("short"), ("short".into(), false));
+        assert_eq!(middle("short", TOOL_TEXT_BYTES), ("short".into(), false));
         let long = format!("first line\n{}\nlast line", "é".repeat(TOOL_TEXT_BYTES));
-        let (cut, shortened) = middle(&long);
+        let (cut, shortened) = middle(&long, TOOL_TEXT_BYTES);
         assert!(shortened);
         assert!(cut.len() <= TOOL_TEXT_BYTES);
         assert!(cut.starts_with("first line\n"));

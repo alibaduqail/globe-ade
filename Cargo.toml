@@ -39,3 +39,11 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# globe-server is downloaded over SSH, so it is worth a slow build. A panic must
+# keep unwinding: the host catches one and saves.
+[profile.server]
+inherits = "release"
+strip = true
+lto = true
+codegen-units = 1

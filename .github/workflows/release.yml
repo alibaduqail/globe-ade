@@ -1,0 +1,67 @@
+# A pushed tag `v*` builds globe-server for Linux and drafts a release with it.
+# A person looks at the draft on GitHub and publishes it. Only then does
+# scripts/install-server.sh find it.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  server:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            machine: x86_64
+          - runner: ubuntu-24.04-arm
+            machine: aarch64
+    runs-on: ${{ matrix.runner }}
+    env:
+      TRIPLE: ${{ matrix.machine }}-unknown-linux-musl
+      # The compiler for the few parts in C.
+      TARGET_CC: musl-gcc
+      ARCHIVE: globe-server-${{ matrix.machine }}-linux.tar.gz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      # rust-toolchain.toml selects the compiler. No cache: what is in a release
+      # comes from this tag alone.
+      - run: rustup show && rustup target add "$TRIPLE"
+      - run: cargo build --profile server --locked -p globe-server --target "$TRIPLE"
+      - run: scripts/check-server.sh "target/$TRIPLE/server/globe-server"
+      - name: The tag must be the version in Cargo.toml
+        run: test "v$("target/$TRIPLE/server/globe-server" --version)" = "$GITHUB_REF_NAME"
+      - run: |
+          mkdir out
+          tar -C "target/$TRIPLE/server" --owner=0 --group=0 -czf "out/$ARCHIVE" globe-server
+          cd out
+          sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: server-${{ matrix.machine }}
+          path: out/
+          if-no-files-found: error
+
+  draft:
+    needs: server
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: out
+          merge-multiple: true
+      - run: cd out && sha256sum --check ./*.sha256
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "Globe $GITHUB_REF_NAME" --generate-notes out/* scripts/install-server.sh

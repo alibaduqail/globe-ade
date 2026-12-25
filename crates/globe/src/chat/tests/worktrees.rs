@@ -1,7 +1,8 @@
 use super::{History, Record, Worker, click, open, pick, wait, wait_for};
-use crate::chat::Tool;
+use crate::chat::{Action, Chat, Tool};
 use globe_core::process::{Leftovers, Limit, capture};
-use gpui::{TestAppContext, px, size};
+use gpui::{AppContext, TestAppContext, px, size};
+use gpui_component::Root;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -879,4 +880,110 @@ fn setup_runs_by_itself_in_a_new_worktree_once_the_user_says_so(cx: &mut TestApp
         }
         chat.update(w, |chat, _| chat.shutdown());
     }
+}
+
+fn move_to_worktree(chat: &Chat) {
+    let create = Action::CreateWorktree {
+        branch: "globe/mine".into(),
+        base: None,
+    };
+    chat.thread.desk(create).unwrap();
+}
+
+#[gpui::test]
+fn setup_that_ran_by_itself_does_not_keep_a_thread_open(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let temp = tempfile::tempdir().unwrap();
+    let root = project(temp.path());
+    let worker = Worker::start(temp.path().join("support"));
+    let (chat, w) = open(cx, Record::new(root), &worker);
+    chat.update(w, |chat, cx| {
+        chat.environment.update(cx, |space, _| {
+            space.setup = "while [ ! -e go ]; do sleep 0.01; done".into();
+            space.setup_worktrees = true;
+        });
+        move_to_worktree(chat);
+    });
+    let settles = |w: &mut gpui::VisualTestContext| {
+        chat.update(w, |chat, cx| chat.settle_if_idle(u64::MAX, cx))
+    };
+    wait(&chat, w, |chat| chat.summary().commands);
+    assert!(!settles(w), "Setup still runs");
+    let cwd = chat.read_with(w, |chat, _| chat.working_directory());
+    fs::write(cwd.join("go"), "").unwrap();
+    wait(&chat, w, |chat| !chat.summary().commands);
+    pick(w, "run");
+    w.run_until_parked();
+    w.simulate_input("true;");
+    assert!(!settles(w), "an edit isn't saved");
+    click(w, "run-save");
+    assert!(settles(w));
+}
+
+/// Such as one that a phone started. By the time somebody looks, the agent works
+/// in the folder, or has for days.
+#[gpui::test]
+fn a_thread_that_moved_unseen_offers_setup_and_does_not_run_it(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let temp = tempfile::tempdir().unwrap();
+    let root = project(temp.path());
+    let worker = Worker::start(temp.path().join("support"));
+    let archive = worker.archive.clone();
+    let (view, w) = cx.add_window_view(move |w, cx| {
+        let chat = cx.new(|cx| Chat::new(Record::new(root), Some(archive), cx));
+        chat.update(cx, |chat, cx| {
+            chat.environment.update(cx, |space, _| {
+                space.setup = "touch ready".into();
+                space.setup_worktrees = true;
+            });
+            move_to_worktree(chat);
+            while chat.thread.busy() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            chat.draft_focus(w, cx).focus(w, cx);
+        });
+        Root::new(chat, w, cx)
+    });
+    let chat = view.read_with(w, |r, _| r.view().clone().downcast::<Chat>().unwrap());
+    w.simulate_resize(size(px(740.), px(520.)));
+    wait_for(w, "the offer", |w| {
+        w.debug_bounds("commands-note").is_some()
+    });
+    let summary = chat.read_with(w, |chat, _| chat.summary());
+    assert!(!summary.commands);
+    let ready = chat.read_with(w, |chat, _| chat.working_directory().join("ready"));
+    click(w, "commands-note");
+    wait_for(w, "Run", |w| w.debug_bounds("run-missed").is_some());
+    assert!(!ready.exists());
+    click(w, "run-setup");
+    wait_for(w, "Setup", |w| {
+        ready.exists() && w.debug_bounds("run-setup").is_some()
+    });
+    assert!(w.debug_bounds("run-missed").is_none());
+    click(w, "tool-back");
+    w.run_until_parked();
+    assert!(w.debug_bounds("commands-note").is_none());
+}
+
+#[gpui::test]
+fn a_new_name_of_the_branch_that_changes_finds_is_the_threads(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let temp = tempfile::tempdir().unwrap();
+    let root = project(temp.path());
+    let worker = Worker::start(temp.path().join("support"));
+    let (chat, w) = open(cx, Record::new(root), &worker);
+    chat.update(w, |chat, _| move_to_worktree(chat));
+    wait(&chat, w, |chat| !chat.thread.busy());
+    click(w, "git-changes");
+    wait(&chat, w, |chat| !chat.thread.busy());
+    let cwd = chat.read_with(w, |chat, _| chat.working_directory());
+    git(&cwd, &["branch", "-m", "tidy/name"]);
+    click(w, "git-refresh");
+    wait(&chat, w, |chat| {
+        branch(chat).as_deref() == Some("tidy/name")
+    });
+    assert!(w.debug_bounds("git-review").is_some());
 }

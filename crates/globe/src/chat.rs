@@ -109,6 +109,8 @@ pub(crate) struct Chat {
     /// What to open once the thread's folder is ready.
     opening: Option<Opening>,
     tools: Tools,
+    /// The thread got its worktree before this chat was first on screen.
+    moved_unseen: bool,
     environment: Entity<crate::environment::Environment>,
     /// The graph of the space, which a waiting reply shows small.
     graph: Entity<Graph>,
@@ -169,6 +171,7 @@ impl Chat {
             folders: Default::default(),
             opening: None,
             tools: Tools::default(),
+            moved_unseen: false,
             environment,
             graph,
             card: None,
@@ -265,6 +268,7 @@ impl Chat {
         let _ = self.thread.desk(Action::LookForRepository);
         self.look_at_folders(cx);
         self.asked = self.thread.request_id();
+        self.moved_unseen = self.thread.moved_unheard();
         let wake = self.thread.wake();
         self.listening = Some(cx.spawn_in(window, async move |this, cx| {
             while wake.recv().await.is_ok() {
@@ -709,14 +713,6 @@ impl Chat {
         if self.thread.settled() {
             cx.emit(Settled);
         }
-    }
-
-    /// Settles a chat that has been idle. Returns whether it did, because only
-    /// the shell knows if the thread's row is on screen.
-    pub fn settle_if_idle(&mut self, now_ms: u64) -> bool {
-        let in_use = self.tools.in_use();
-        let settle = Action::SettleIfIdle { now_ms, in_use };
-        self.thread.desk(settle) == Ok(Done::Yes)
     }
 }
 

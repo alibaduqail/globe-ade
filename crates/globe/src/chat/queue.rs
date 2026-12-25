@@ -133,6 +133,9 @@ impl Chat {
 
     pub(crate) fn remove_queued(&mut self, number: usize, cx: &mut Context<Self>) {
         let mine = |rewriting: &mut Rewriting| rewriting.number == number;
+        // The next one may go out now.
+        self.hold();
+        self.expect_same_models(cx);
         if self.thread.desk(Action::RemoveQueued(number)).is_ok() {
             self.rewriting.take_if(mine);
             cx.notify();

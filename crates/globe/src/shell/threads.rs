@@ -259,7 +259,7 @@ impl Space {
         let mut moved = false;
         for (i, thread) in self.threads.iter().enumerate() {
             if i != self.selected && !self.grouped(thread.read(cx)) {
-                moved |= thread.update(cx, |chat, _| chat.settle_if_idle(now));
+                moved |= thread.update(cx, |chat, cx| chat.settle_if_idle(now, cx));
             }
         }
         moved

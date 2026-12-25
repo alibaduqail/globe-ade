@@ -78,12 +78,7 @@ impl Chat {
                 }));
             }
         }
-        let title = if cfg!(target_os = "linux") {
-            "Show folder"
-        } else {
-            open::SHOW
-        };
-        tools.push(line("show-worktree", title, |chat, _, cx| {
+        tools.push(line("show-worktree", open::SHOW, |chat, _, cx| {
             chat.hand_over(open::Task::Show, cx)
         }));
         if let Some(editor) = open::editor(cx) {
@@ -311,6 +306,7 @@ impl Chat {
         let (text, color) = match self.tools.note.clone()? {
             Note::Running(text) => (text, ui::GOOD),
             Note::Failed(text) => (text, ui::DANGER),
+            Note::NoSetup => ("Setup hasn’t run".into(), ui::WARNING),
         };
         Some(
             button("commands-note", text)

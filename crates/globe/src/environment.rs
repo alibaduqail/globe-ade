@@ -108,6 +108,8 @@ const COPY_ENV: &str = "cp \"$GLOBE_PROJECT/.env\" .";
 pub(crate) enum Note {
     Running(String),
     Failed(String),
+    /// Setup would have run by itself, had this thread been on screen then.
+    NoSetup,
 }
 
 pub(crate) struct RunPanel {
@@ -127,6 +129,8 @@ pub(crate) struct RunPanel {
     failed: Option<usize>,
     /// The project has a `.env` that this worktree lacks.
     lacks_env: bool,
+    /// Setup should have run by itself, and now the user has to say when.
+    missed: bool,
 }
 
 impl RunPanel {
@@ -211,6 +215,7 @@ impl RunPanel {
             shown: 0,
             failed: None,
             lacks_env: false,
+            missed: false,
         };
         this.look_for_env(cx);
         this
@@ -239,7 +244,16 @@ impl RunPanel {
             .filter(|(_, runner)| runner.read(cx).busy())
             .map(|((name, ..), _)| *name)
             .collect();
-        (!running.is_empty()).then(|| Note::Running(format!("{} running", running.join(", "))))
+        if !running.is_empty() {
+            return Some(Note::Running(format!("{} running", running.join(", "))));
+        }
+        self.missed.then_some(Note::NoSetup)
+    }
+
+    /// Whether a command runs, or the user has not saved what they wrote.
+    pub fn in_use(&self, cx: &App) -> bool {
+        let runs = self.runners.iter().any(|runner| runner.read(cx).busy());
+        runs || self.draft(cx) != *self.settings.read(cx)
     }
 
     /// The user has seen Run, so a failure is no news any more.
@@ -333,14 +347,18 @@ impl RunPanel {
     }
 
     /// Saves the commands, so that one worth running is still there tomorrow.
-    /// Overrides can hold a key, so only Save writes them to disk. What another
-    /// thread saved meanwhile stays, and Reload or Overwrite decides.
+    /// Overrides can hold a key, and Setup may run by itself in each new worktree,
+    /// so only Save writes those to disk. What another thread saved meanwhile
+    /// stays, and Reload or Overwrite decides.
     fn keep_commands(&mut self, cx: &mut Context<Self>) {
         let saved = self.settings.read(cx).clone();
-        let kept = Environment {
+        let mut kept = Environment {
             variables: saved.variables.clone(),
             ..self.draft(cx)
         };
+        if saved.setup_worktrees {
+            kept.setup.clone_from(&saved.setup);
+        }
         if self.base == saved && kept != saved {
             self.base = kept.clone();
             self.settings.update(cx, |settings, cx| {
@@ -373,6 +391,14 @@ impl RunPanel {
         }
     }
 
+    /// Leaves Setup to the user, when it is too late to run it unseen. The agent may
+    /// be at work in the folder.
+    pub fn offer_setup(&mut self, cx: &mut Context<Self>) {
+        let saved = self.settings.read(cx);
+        self.missed = saved.setup_worktrees && !saved.setup.trim().is_empty();
+        cx.notify();
+    }
+
     fn start(
         &mut self,
         index: usize,
@@ -383,6 +409,9 @@ impl RunPanel {
         self.shown = index;
         if self.failed == Some(index) {
             self.failed = None;
+        }
+        if index == 0 {
+            self.missed = false;
         }
         let project = self.project().unwrap_or_else(|| self.workspace.path());
         let project = ("GLOBE_PROJECT".to_owned(), project.display().to_string());
@@ -582,6 +611,11 @@ impl Render for RunPanel {
         let saved = self.settings.read(cx);
         let dirty = draft != *saved;
         let conflict = dirty && self.base != *saved;
+        let unsaved = saved.setup_worktrees && draft.setup != saved.setup;
+        let unsaved = unsaved.then(|| match saved.setup.trim() {
+            "" => "New worktrees run nothing until you save this Setup.".to_owned(),
+            saved => format!("Until you save this Setup, new worktrees run: {saved}"),
+        });
         let header = div()
             .flex()
             .items_center()
@@ -628,6 +662,16 @@ impl Render for RunPanel {
                         .child("Another thread saved changes. Reload discards your edits."),
                 )
             });
+        form = form.when(self.missed, |s| {
+            s.child(
+                div()
+                    .debug_selector(|| "run-missed".into())
+                    .text_color(ui::WARNING)
+                    .child(
+                        "Setup hasn’t run in this worktree. Run it when the agent isn’t at work.",
+                    ),
+            )
+        });
         for index in 0..COMMANDS.len() {
             form = form.child(self.command_row(index, &draft, error.is_some(), cx));
         }
@@ -668,6 +712,13 @@ impl Render for RunPanel {
                         })),
                 ),
             )
+            .children(unsaved.map(|unsaved| {
+                div()
+                    .debug_selector(|| "run-setup-unsaved".into())
+                    .truncate()
+                    .text_color(ui::MUTED)
+                    .child(unsaved)
+            }))
             .child(self.overrides(&draft, cx))
             .when_some(error, |s, error| {
                 s.child(
@@ -869,6 +920,34 @@ mod tests {
             settings.read_with(cx, |s, _| s.variables.clone()),
             "API_KEY=secret"
         );
+    }
+
+    #[gpui::test]
+    fn trying_another_setup_does_not_change_the_one_that_runs_by_itself(cx: &mut TestAppContext) {
+        let (dir, settings, cx) = open(cx);
+        let saved = |cx: &mut VisualTestContext| {
+            settings.read_with(cx, |s, _| (s.setup.clone(), s.build.clone()))
+        };
+        cx.simulate_input("echo safe");
+        // Turning it on keeps what is on screen, which is what will run.
+        click(cx, "run-setup-worktrees");
+        assert_eq!(saved(cx), ("echo safe".into(), String::new()));
+        click(cx, "run-setup-input");
+        cx.simulate_keystrokes("secondary-a");
+        cx.simulate_input("touch once");
+        cx.simulate_keystrokes("enter");
+        wait_for(cx, "Setup", |cx| {
+            dir.path().join("once").exists() && cx.debug_bounds("run-setup").is_some()
+        });
+        click(cx, "run-build-input");
+        cx.simulate_input("true");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(saved(cx), ("echo safe".into(), "true".into()));
+        assert!(cx.debug_bounds("run-setup-unsaved").is_some());
+        assert!(cx.debug_bounds("run-reload").is_none(), "no other thread");
+        click(cx, "run-save");
+        assert_eq!(saved(cx), ("touch once".into(), "true".into()));
+        assert!(cx.debug_bounds("run-setup-unsaved").is_none());
     }
 
     #[gpui::test]

@@ -6,7 +6,7 @@ use crate::{
     ui::{self, button},
 };
 use globe_core::git::Checked;
-use globe_engine::thread::{Action, Thread};
+use globe_engine::thread::{Action, Done, Thread};
 use gpui::{prelude::*, *};
 use std::path::PathBuf;
 
@@ -59,9 +59,16 @@ impl Tools {
         self.files.clone()
     }
 
-    /// Whether closing the tools could stop a process or lose an edit.
+    /// Whether something was opened here, so that an empty thread isn't dropped.
     pub fn in_use(&self) -> bool {
         self.terminal.is_some() || self.run.is_some()
+    }
+
+    /// Whether a process runs here or an edit isn't saved, so that the thread
+    /// doesn't settle by itself.
+    fn at_work(&self, cx: &App) -> bool {
+        let runs = |run: &Entity<RunPanel>| run.read(cx).in_use(cx);
+        self.terminal.is_some() || self.run.as_ref().is_some_and(runs)
     }
 }
 
@@ -219,12 +226,25 @@ impl Chat {
     }
 
     /// Runs Setup in the worktree the thread just moved to, if the space says so.
+    /// When that is no news any more, it only offers to.
     pub(super) fn set_up_worktree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let missed = std::mem::take(&mut self.moved_unseen);
         if self.environment.read(cx).setup_worktrees
             && let Some(panel) = self.run_panel(window, cx)
         {
-            panel.update(cx, |panel, cx| panel.set_up_worktree(cx));
+            panel.update(cx, |panel, cx| match missed {
+                true => panel.offer_setup(cx),
+                false => panel.set_up_worktree(cx),
+            });
         }
+    }
+
+    /// Settles a chat that has been idle. Returns whether it did, because only
+    /// the shell knows if the thread's row is on screen.
+    pub fn settle_if_idle(&mut self, now_ms: u64, cx: &App) -> bool {
+        let in_use = self.tools.at_work(cx);
+        let settle = Action::SettleIfIdle { now_ms, in_use };
+        self.thread.desk(settle) == Ok(Done::Yes)
     }
 
     pub(super) fn append_draft(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {

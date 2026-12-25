@@ -67,6 +67,18 @@ pub fn capture(
     if cancelled() {
         return Err(io::Error::other("Command cancelled."));
     }
+    capture_watched(command, timeout, limit, leftovers, |_| cancelled())
+}
+
+/// [`capture`] for a caller that looks at the running process, to decide whether
+/// it has to end.
+pub fn capture_watched(
+    command: &mut Command,
+    timeout: Duration,
+    limit: Limit,
+    leftovers: Leftovers,
+    mut cancelled: impl FnMut(Pid) -> bool,
+) -> io::Result<Output> {
     let deadline = Instant::now() + timeout;
     let mut child = command.process_group(0).spawn()?;
     let mut stdout = Vec::new();
@@ -83,7 +95,7 @@ pub fn capture(
             if exited {
                 return Ok(());
             }
-            if cancelled() {
+            if cancelled(pid) {
                 return Err(io::Error::other("Command cancelled."));
             }
             if Instant::now() >= deadline {

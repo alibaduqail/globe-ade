@@ -344,7 +344,7 @@ If the change is gone, or is of another kind by now, the reply is `not_found`. A
 
 The host makes one list or diff of a connection after the other, and answers in that order. It replies `busy` to a fifth that waits, or when it makes three already for all connections.
 
-Git runs on the computer for these two. The host lets it run no program, hook or filter that the repository names, and fetch nothing. Only a filter in the user's own Git settings, such as Git LFS, still runs.
+Git runs on the computer for these two. The commands that look at files don't get the repository's own settings, only a checked copy of the few that a right answer needs. So no program, hook or filter that the repository names runs, and Git fetches nothing. A filter in the user's own Git settings, such as Git LFS, still runs. Git may take 20 seconds and 1 GiB of memory. Past that the reply is `failed`.
 
 ### outcome
 

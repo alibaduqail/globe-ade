@@ -332,7 +332,8 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
   const organize = useCallback(
     async (what: Organize) => {
       setNotice(null);
-      setNotice(organizeNotice(await client.organize(id, what), what.op));
+      const text = organizeNotice(await client.organize(id, what), what.op);
+      setNotice(text === null ? null : { text });
     },
     [id],
   );
@@ -346,9 +347,10 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
     if (action === 'edit') {
       setNotice(null);
       try {
-        setNotice(organizeNotice(await client.takeBack(id, entry, text), 'take_back'));
+        const message = organizeNotice(await client.takeBack(id, entry, text), 'take_back');
+        setNotice(message === null ? null : { text: message });
       } catch {
-        setNotice('This phone couldn’t save the prompt, so it stays in the queue.');
+        setNotice({ text: 'This phone couldn’t save the prompt, so it stays in the queue.' });
       }
     } else {
       await organize({ op: 'remove_queued', entry });
@@ -397,7 +399,7 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
   const asks =
     status && (permissions.map((note) => note.text).join(', ') || PERMISSIONS.manual.label);
   const threadState = status?.state ?? thread?.state;
-  const acts = useMemo(
+  const organizeActs = useMemo(
     () => (organizes && thread && threadState ? threadActs(thread, threadState) : []),
     [organizes, thread, threadState],
   );
@@ -418,7 +420,7 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
           label: 'About this thread',
           icon: ['ellipsis', 'ellipsis-horizontal'],
           menu: [
-            ...acts.map(({ label, what, busy }) => ({
+            ...organizeActs.map(({ label, what, busy }) => ({
               label,
               detail: busy ? 'Stop the agent first' : undefined,
               onPress:
@@ -451,7 +453,7 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
         },
       ]),
     });
-  }, [navigation, title, spaceName, on, branch, word, color, asks, coming, space?.id, acts, connected, organize, reads, id]);
+  }, [navigation, title, spaceName, on, branch, word, color, asks, coming, space?.id, organizeActs, connected, organize, reads, id]);
 
   return (
     <KeyboardAvoidingView behavior="padding" keyboardVerticalOffset={header} style={styles.screen}>

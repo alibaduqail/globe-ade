@@ -39,14 +39,15 @@ test('only a computer that offers it is asked, and by the id of the file', async
   r.client.start();
   r.signIn();
   const list = r.client.listChanges('thread-1');
-  // A newer computer can add fields and words.
+  // The old name of a rename is kept, along with an unfamiliar area.
   const file = { ...FILE, area: 'stashed', kind: 'renamed', from: 'old.rs' };
   r.socket().reply('list_changes', { kind: 'change_list', files: [file], total: 7 });
   const reply = await list;
   assert.ok(reply.kind === 'result' && reply.result.kind === 'change_list');
   const { files, total } = reply.result;
-  assert.deepEqual([files, total], [[{ ...FILE, area: 'stashed', kind: 'renamed' }], 7]);
-  assert.equal(describe(files[0]!).kind, 'Changed');
+  assert.deepEqual([files, total], [[file], 7]);
+  assert.equal(describe(files[0]!).kind, 'Renamed');
+  assert.match(describe(files[0]!).spoken, /was old\.rs/);
   assert.deepEqual(fileRows(files).map((row) => row.key), ['Other', '1']);
 
   const diff = r.client.readChange('thread-1', '1');

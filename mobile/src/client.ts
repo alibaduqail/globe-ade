@@ -3,6 +3,7 @@
 // is for. `subscribe` and `getState` fit React's `useSyncExternalStore`.
 // Nothing here writes to a log.
 
+import type { Act, ActReply } from './acts.ts';
 import { encode, join } from './connect/bytes.ts';
 import { createAccount, type ConnectState } from './connect/account.ts';
 import type { Device } from './connect/list.ts';
@@ -162,6 +163,7 @@ function createScope(key: string) {
     spaces: each<Space>((space) => ({ ...space, id: id(space.id) })),
     threads: each<Thread>((one) => ({ ...one, id: id(one.id), space: id(one.space) })),
     outbox: each<OutboxItem>(item),
+    acts: each<Act>((act) => ({ ...act, message: { ...act.message, thread: id(act.message.thread) } })),
   };
 }
 
@@ -240,6 +242,7 @@ export function createClient(deps: ClientDeps) {
   const flatSpaces = createFlat<Space>();
   const flatThreads = createFlat<Thread>();
   const flatOutbox = createFlat<OutboxItem>();
+  const flatActs = createFlat<Act>();
 
   // The computers.
 
@@ -445,6 +448,7 @@ export function createClient(deps: ClientDeps) {
         ),
       ),
       outbox: flatOutbox(all.map(({ scope, computer }) => scope.outbox(computer.outbox))),
+      acts: flatActs(all.map(({ scope, computer }) => scope.acts(computer.acts))),
       lastContact,
     };
   }
@@ -660,14 +664,14 @@ export function createClient(deps: ClientDeps) {
     draft: drafts.get,
     setDraft: drafts.set,
 
-    async answer(thread: string, request: string, answer: Answer): Promise<Reply> {
+    answer(thread: string, request: string, answer: Answer): Promise<ActReply> | null {
       const { member, id } = find(thread);
-      return member?.computer.answer(id, request, answer) ?? notSent;
+      return member ? member.computer.answer(id, request, answer) : Promise.resolve(notSent);
     },
     /** `turn` is the running turn that the user sees. */
-    async stopTurn(thread: string, turn: string): Promise<Reply> {
+    stopTurn(thread: string, turn: string): Promise<ActReply> | null {
       const { member, id } = find(thread);
-      return member?.computer.stopTurn(id, turn) ?? notSent;
+      return member ? member.computer.stopTurn(id, turn) : Promise.resolve(notSent);
     },
     async markRead(thread: string): Promise<Reply> {
       const { member, id } = find(thread);

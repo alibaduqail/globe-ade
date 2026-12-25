@@ -114,6 +114,7 @@ export function createConnection(deps: ConnectionDeps, events: ConnectionEvents)
       return () => waiting.forEach((done) => done({ kind: 'lost' }));
     },
     state: events.state,
+    retryOffline: () => auth()?.kind === 'device',
     /** A code works once, so pairing is never tried again by itself. */
     final() {
       if (auth()?.kind !== 'pair') return null;

@@ -82,6 +82,7 @@ function client(computers: ComputerState[], extra: Partial<ClientState> = {}): C
     listLive: computers.some((one) => one.live),
     open: {},
     outbox: [],
+    acts: [],
     lastContact: null,
     ...extra,
   };

@@ -8,8 +8,10 @@
 export const TIMINGS = {
   lostRetry: 250,
   backoffFirst: 1_000,
-  backoffMax: 300_000,
-  stableAfter: 30_000,
+  backoffMax: 15_000,
+  stableAfter: 5_000,
+  crowdedMax: 300_000,
+  offlineRetry: 30_000,
   open: 15_000,
   ping: 5_000,
   silence: 15_000,
@@ -53,6 +55,8 @@ export type LinkRules<Data> = {
   final?(): Refusal | null;
   /** A pause between attempts that is always the same, while it is not `null`. */
   steady?(): number | null;
+  /** A direct connection may retry despite an offline report from the OS. */
+  retryOffline?(): boolean;
   timings?: { ping: number; silence: number };
 };
 
@@ -160,7 +164,7 @@ export function createLink<Data>({ clock, random }: LinkDeps, rules: LinkRules<D
   }
 
   /** The socket is gone, or has to go. */
-  function lose() {
+  function lose(crowded = false) {
     if (!wanted) return;
     const refusal = state.phase === 'connected' ? null : final();
     if (refusal) return refuse(refusal);
@@ -171,28 +175,35 @@ export function createLink<Data>({ clock, random }: LinkDeps, rules: LinkRules<D
       return;
     }
     const lostSession = state.phase === 'connected';
+    if (lostSession && rules.retryOffline?.()) online = true;
     if (lostSession && clock.now() - connectedAt >= timings.stableAfter) resetBackoff();
     const tell = drop();
     if (!online) {
-      setState({ phase: 'offline' });
+      goOffline();
     } else if (!foreground) {
       setState({ phase: 'waiting', retryAt: clock.now() });
     } else {
-      const delay = nextDelay(lostSession);
+      const delay = nextDelay(lostSession && !crowded, crowded);
       after('retry', delay, start);
       setState({ phase: 'waiting', retryAt: clock.now() + delay });
     }
     tell();
   }
 
-  function nextDelay(lostSession: boolean): number {
+  function goOffline() {
+    cancel('retry');
+    if (foreground && rules.retryOffline?.()) after('retry', timings.offlineRetry, start);
+    setState({ phase: 'offline' });
+  }
+
+  function nextDelay(lostSession: boolean, crowded: boolean): number {
     const steady = rules.steady?.() ?? null;
     if (steady !== null) return steady;
     if (lostSession && !quickRetryUsed) {
       quickRetryUsed = true;
       return timings.lostRetry;
     }
-    const ceiling = Math.min(timings.backoffMax, timings.backoffFirst * 2 ** (rung + 1));
+    const ceiling = Math.min(crowded ? timings.crowdedMax : timings.backoffMax, timings.backoffFirst * 2 ** (rung + 1));
     rung += 1;
     return (ceiling / 2) * (1 + random());
   }
@@ -264,7 +275,9 @@ export function createLink<Data>({ clock, random }: LinkDeps, rules: LinkRules<D
       }
       resetBackoff();
       if (state.phase === 'connected') {
-        if (probing || clock.now() - leftAt > timings.longBackground) probe();
+        const away = clock.now() - leftAt;
+        if (away > timings.silence && rules.retryOffline?.()) start();
+        else if (probing || away > timings.longBackground) probe();
         else keepAlive();
       } else if (state.phase === 'waiting' || state.phase === 'offline') {
         start();
@@ -285,13 +298,12 @@ export function createLink<Data>({ clock, random }: LinkDeps, rules: LinkRules<D
       }
       if (!next) {
         if (state.phase !== 'waiting') return;
-        cancel('retry');
-        setState({ phase: 'offline' });
+        goOffline();
         return;
       }
       resetBackoff();
       if (state.phase === 'waiting' || state.phase === 'offline') start();
-      else if (state.phase === 'connecting' && returned && !final()) start();
+      else if (state.phase === 'connecting' && (returned || rules.retryOffline?.()) && !final()) start();
     },
   };
 }

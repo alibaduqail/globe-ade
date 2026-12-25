@@ -10,6 +10,7 @@ import {
   type Reply,
   type Target,
 } from './connection.ts';
+import { createActs, type ActOp, type ActReply } from './acts.ts';
 import { createOutbox, type OutboxItem, type PromptOp } from './outbox.ts';
 import {
   LIMITS,
@@ -37,6 +38,8 @@ import {
 export type ThreadView = ThreadCopy & {
   /** False while what is shown may be old. */
   live: boolean;
+  /** A request can be answered once its status arrives. */
+  statusLive: boolean;
   /** Why the computer refused to show the thread. */
   error: HostError | null;
 };
@@ -74,6 +77,13 @@ export function createComputer(
   const open = new Map<string, Open>();
   const outbox = createOutbox(data, on.changed);
   const taken = createTaken(data, on.changed);
+  const acts = createActs(on.changed, ({ message }, reply) => {
+    const thread = open.get(message.thread);
+    if (message.op !== 'answer' || reply.kind !== 'result' || !thread?.view.status) return;
+    const { status } = thread.view;
+    const requests = status.requests.filter((request) => request.id !== message.request);
+    thread.view = { ...thread.view, status: { ...status, requests } };
+  });
   /** What the computer offered when it last said hello. */
   let features: readonly string[] = [];
 
@@ -93,7 +103,7 @@ export function createComputer(
         listWatch = null;
         for (const thread of open.values()) {
           thread.watch = null;
-          thread.view = { ...thread.view, live: false };
+          thread.view = { ...thread.view, live: false, statusLive: false };
         }
       }
       phase = next.phase;
@@ -106,14 +116,14 @@ export function createComputer(
     },
     connected() {
       on.connected();
-      // A listener may have opened a watch already, on hearing of the connection.
-      if (listOpen && !listWatch) watchList();
-      for (const [id, thread] of open) if (!thread.watch) watchThread(id, thread);
       for (const item of outbox.items()) {
         if (item.state !== 'queued' && item.state !== 'unknown') continue;
         connection.send(deps.newId(), { op: 'outcome', of: item.id }, (reply) =>
           outbox.answered(item.id, reply),
         );
+      }
+      for (const { id, lost } of acts.all()) {
+        if (lost) connection.send(deps.newId(), { op: 'outcome', of: id }, (reply) => acts.outcome(id, reply));
       }
       for (const { id, back } of taken.items()) {
         if (back) continue;
@@ -121,10 +131,13 @@ export function createComputer(
           cameBack(taken.answered(id, reply)),
         );
       }
+      // A listener may have opened a watch already, on hearing of the connection.
+      for (const [id, thread] of open) if (!thread.watch) watchThread(id, thread);
+      if (listOpen && !listWatch) watchList();
     },
     paired: on.paired,
     push(push) {
-      if (push.type === 'snapshot' || push.type === 'changes' || push.type === 'status') {
+      if (push.type === 'early_status' || push.type === 'snapshot' || push.type === 'changes' || push.type === 'status') {
         for (const [id, thread] of open) {
           if (thread.watch === push.watch) return applyToThread(id, thread, push);
         }
@@ -146,7 +159,7 @@ export function createComputer(
     list = null;
     listLive = false;
     for (const thread of open.values()) {
-      thread.view = { ...emptyCopy, live: false, error };
+      thread.view = { ...emptyCopy, live: false, statusLive: false, error };
     }
     try {
       cache.clear();
@@ -157,6 +170,7 @@ export function createComputer(
   function wipe(error: HostError | null) {
     lastContact = null;
     forgetChats(error);
+    acts.clear();
     // One store that fails must not keep the others from being emptied.
     for (const erase of [() => data.delete(CONTACT_KEY), outbox.clear, taken.clear]) {
       try {
@@ -167,6 +181,13 @@ export function createComputer(
 
   function request(op: Op): Promise<Reply> {
     return new Promise((resolve) => connection.send(deps.newId(), op, resolve));
+  }
+
+  function act(message: ActOp): Promise<ActReply> | null {
+    const id = deps.newId();
+    return acts.start(id, message, () =>
+      connection.send(id, message, (reply) => acts.replied(id, reply)),
+    );
   }
 
   function unwatch(watch: string) {
@@ -182,7 +203,7 @@ export function createComputer(
   function watchThread(id: string, thread: Open) {
     const watch = deps.newId();
     thread.watch = watch;
-    thread.view = { ...thread.view, live: false, error: null };
+    thread.view = { ...thread.view, live: false, statusLive: false, error: null };
     const after = thread.view.cursor ?? undefined;
     connection.send(watch, { op: 'watch_thread', thread: id, after }, (reply) => {
       if (reply.kind !== 'error' || thread.watch !== watch) return;
@@ -229,7 +250,8 @@ export function createComputer(
     }
     // A status ends the catching up that a new watch starts with.
     const live = thread.view.live || push.type === 'status';
-    thread.view = { ...thread.view, ...next, live };
+    const statusLive = thread.view.statusLive || live || push.type === 'early_status';
+    thread.view = { ...thread.view, ...next, live, statusLive };
     if (push.type !== 'changes' || clock.now() - thread.savedAt >= SAVE_EVERY) save(id, thread);
     seen(thread.view.turns);
     on.changed();
@@ -275,6 +297,9 @@ export function createComputer(
     /** The threads that are open, with the computer's own ids. */
     get open(): [string, ThreadView][] {
       return [...open].map(([id, thread]) => [id, thread.view]);
+    },
+    get acts() {
+      return acts.all();
     },
     get outbox(): readonly OutboxItem[] {
       return outbox.items();
@@ -325,7 +350,7 @@ export function createComputer(
           refs: 0,
           watch: null,
           savedAt: 0,
-          view: { ...cached, live: false, error: null },
+          view: { ...cached, live: false, statusLive: false, error: null },
         };
         open.set(id, thread);
         if (phase === 'connected') watchThread(id, thread);
@@ -375,14 +400,14 @@ export function createComputer(
       return submit({ ...item.message, ...update }, deps.newId(), item.id);
     },
     discard: (id: string) => outbox.remove(id),
-    answer(thread: string, requestId: string, answer: Answer): Promise<Reply> {
+    answer(thread: string, requestId: string, answer: Answer): Promise<ActReply> | null {
       if (answer.kind === 'deny' && byteLength(answer.message ?? '') > LIMITS.textBytes) {
         return Promise.resolve({ kind: 'error', error: tooLarge });
       }
-      return request({ op: 'answer', thread, request: requestId, answer });
+      return act({ op: 'answer', thread, request: requestId, answer });
     },
     /** `turn` is the running turn that the user sees. */
-    stopTurn: (thread: string, turn: string) => request({ op: 'stop', thread, turn }),
+    stopTurn: (thread: string, turn: string) => act({ op: 'stop', thread, turn }),
     markRead: (thread: string) => request({ op: 'mark_read', thread }),
 
     async organize(thread: string, what: Organize): Promise<Reply> {

@@ -213,6 +213,7 @@ const hostError = object({
 const changedFile = object({
   id: string,
   path: string,
+  from: optional(string),
   // Words and not a fixed set, so that a new one from a newer computer can be shown.
   area: string,
   kind: string,

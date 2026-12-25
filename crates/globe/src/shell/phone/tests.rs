@@ -340,6 +340,62 @@ fn it_connects_by_itself_once_tailscale_runs(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_failure_that_passes_shuts_no_phone_out(cx: &mut TestAppContext) {
+    let computer = Computer::new();
+    let (shell, cx) = computer.open(cx);
+    show_page(cx);
+    click(cx, "phone-switch");
+    let port = port(&shell, cx).unwrap();
+    let wait = |cx: &mut VisualTestContext| {
+        cx.executor().advance_clock(Duration::from_secs(30));
+        cx.run_until_parked();
+    };
+    let check_again = |cx: &mut VisualTestContext| {
+        click(cx, "appearance");
+        click(cx, "phone");
+    };
+
+    // The page looks again as it opens, and Tailscale stumbles once.
+    fs::write(computer.file("fail"), "it broke").unwrap();
+    check_again(cx);
+    assert!(ready(&shell, cx));
+    Phone::connect(port);
+    fs::remove_file(computer.file("fail")).unwrap();
+    wait(cx);
+    assert!(ready(&shell, cx));
+
+    // Twice in a row is no stumble. It still comes back by itself.
+    fs::write(computer.file("fail"), "it broke").unwrap();
+    check_again(cx);
+    assert!(ready(&shell, cx));
+    wait(cx);
+    assert_eq!(problem(&shell, cx), Some(Problem::Failed));
+    fs::remove_file(computer.file("fail")).unwrap();
+    wait(cx);
+    assert!(ready(&shell, cx));
+    Phone::connect(port);
+
+    // An open Funnel is never given a second look.
+    let public = json!({"AllowFunnel": {ADDRESS: true}});
+    fs::write(computer.file("serve.json"), public.to_string()).unwrap();
+    check_again(cx);
+    assert_eq!(problem(&shell, cx), Some(Problem::Funnel));
+}
+
+#[gpui::test]
+fn it_connects_by_itself_once_tailscale_is_signed_in(cx: &mut TestAppContext) {
+    let computer = Computer::new();
+    computer.status("NeedsLogin", &json!({"https": null}));
+    fs::write(computer.file("phone-access.json"), r#"{"on":true}"#).unwrap();
+    let (shell, cx) = computer.open(cx);
+    assert_eq!(problem(&shell, cx), Some(Problem::NotSignedIn));
+    computer.status("Running", &json!({"https": null}));
+    cx.executor().advance_clock(Duration::from_secs(30));
+    cx.run_until_parked();
+    assert!(ready(&shell, cx));
+}
+
+#[gpui::test]
 fn without_tailscale_the_page_says_to_install_it(cx: &mut TestAppContext) {
     let computer = Computer::new();
     fs::remove_file(computer.file("tailscale")).unwrap();

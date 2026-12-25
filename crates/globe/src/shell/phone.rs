@@ -29,8 +29,8 @@ use std::{
 const PORT: u16 = 8790;
 /// The empty modules a reader needs around a code.
 const QUIET: usize = 4;
-/// How soon to look again while Tailscale is not running, as after a restart
-/// of the computer when it comes up later than Globe.
+/// How soon to look again after a trouble that can pass by itself, as when
+/// Tailscale comes up later than Globe after a restart of the computer.
 const AGAIN: Duration = Duration::from_secs(30);
 /// The longest that quitting waits for Tailscale.
 const QUIT: Duration = Duration::from_secs(3);
@@ -160,6 +160,8 @@ pub(super) struct PhoneAccess {
     watching: Option<Task<()>>,
     /// Waits to look for Tailscale again.
     again: Option<Task<()>>,
+    /// The last check of a link that worked failed, so the next one decides.
+    doubted: bool,
     /// Counts the switch, so that what an earlier setting started is dropped.
     round: usize,
     switched: bool,
@@ -303,6 +305,7 @@ impl PhoneAccess {
             work: None,
             watching: None,
             again: None,
+            doubted: false,
             round: 0,
             switched: false,
         };
@@ -473,12 +476,24 @@ impl PhoneAccess {
             let Some(listener) = this.listener.as_ref().filter(|_| this.round == round) else {
                 return;
             };
-            this.again = matches!(published, Err(Problem::NotRunning)).then(|| {
+            let passing = matches!(
+                published,
+                Err(Problem::NotRunning | Problem::NotSignedIn | Problem::Failed)
+            );
+            this.again = passing.then(|| {
                 cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(AGAIN).await;
                     let _ = this.update(cx, |this, cx| this.publish(cx));
                 })
             });
+            // One slow answer from Tailscale must not shut out a phone that got in
+            // until now. Nobody may be at the computer to try again.
+            this.doubted = matches!(published, Err(Problem::Failed))
+                && matches!(this.link, Link::Ready(_))
+                && !this.doubted;
+            if this.doubted {
+                return;
+            }
             match published {
                 Ok(name) => {
                     listener.set_public_name(Some(&name));

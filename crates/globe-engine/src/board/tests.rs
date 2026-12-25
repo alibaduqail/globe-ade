@@ -13,9 +13,11 @@ use super::{
     By::{self, Globe, User},
     Seat,
     TaskState::{self, Assigned, Blocked, Done, Dropped, Ready, Working},
-    Team,
+    Team, Whom,
+    fact::*,
     mention::mentions,
-    state::*,
+    rules::TEXT,
+    state::{Post, State},
 };
 use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
 use tempfile::{TempDir, tempdir};
@@ -61,6 +63,7 @@ fn posted(task: Option<TaskId>, text: &str) -> Fact {
         task,
         text: text.into(),
         needs_user: false,
+        reply: None,
     }
 }
 
@@ -175,7 +178,12 @@ fn only_the_allowed_can_write_each_fact() {
     };
     let (own, wrong) = (By::Task(id), By::Task(other));
     let everybody = [User, Globe, MAIN, own, wrong];
-    let cells: [(Fact, &[By]); 10] = [
+    let mark = |emoji: &str| Fact::Reacted {
+        post,
+        emoji: emoji.into(),
+        on: true,
+    };
+    let cells: [(Fact, &[By]); 13] = [
         (posted(None, "Hi."), &[User, MAIN]),
         (posted(Some(id), "Hi."), &[User, MAIN, own]),
         (assigned("third"), &[MAIN]),
@@ -185,6 +193,9 @@ fn only_the_allowed_can_write_each_fact() {
         (asked(), &[MAIN]),
         (answer, &[User]),
         (Fact::Removed { post }, &[User]),
+        (mark("👍"), &[User]),
+        (mark("🦀"), &[]),
+        (Fact::Pinned { post, on: true }, &[User]),
         (Fact::Paused { why: "?".into() }, &[Globe]),
     ];
     for (fact, may) in cells {
@@ -367,6 +378,141 @@ fn a_mention_reaches_another_sub_agent_without_a_turn() {
     assert_eq!(state.unread(Agent::Main).get(&quiet), Some(&false));
 }
 
+fn answering(post: u64) -> Fact {
+    Fact::Posted {
+        task: None,
+        text: "Yes.".into(),
+        needs_user: false,
+        reply: Some(post),
+    }
+}
+
+fn reacted(post: u64, emoji: &str, on: bool) -> Fact {
+    let emoji = emoji.into();
+    Fact::Reacted { post, emoji, on }
+}
+
+#[test]
+fn a_reply_or_a_mark_needs_a_post_with_words() {
+    let (mut state, id) = board(Working);
+    let post = does(&mut state, User, posted(None, "Hello."));
+    // What the main agent hands out has words, and what Globe notes has none.
+    let started = |post: &Post| matches!(post.fact, Fact::Carried { .. });
+    let started = state.posts.iter().find(|(_, post)| started(post));
+    let started = *started.expect("a start").0;
+    for good in [post, id.0] {
+        does(&mut state.clone(), MAIN, answering(good));
+        does(&mut state.clone(), User, reacted(good, "🎉", true));
+        does(
+            &mut state.clone(),
+            User,
+            Fact::Pinned {
+                post: good,
+                on: true,
+            },
+        );
+    }
+    does(&mut state, User, Fact::Pinned { post, on: true });
+    let removed = does(&mut state, User, posted(None, "Oops."));
+    does(&mut state, User, Fact::Removed { post: removed });
+    for bad in [removed, started, 99] {
+        refused(&state, MAIN, answering(bad));
+        refused(&state, User, reacted(bad, "🎉", true));
+        refused(
+            &state,
+            User,
+            Fact::Pinned {
+                post: bad,
+                on: true,
+            },
+        );
+    }
+    assert!(state.posts[&post].marks.pinned);
+    does(&mut state, User, Fact::Removed { post });
+    assert!(!state.posts[&post].marks.pinned);
+}
+
+#[test]
+fn reactions_keep_one_order_and_come_off_again() {
+    let mut state = State::default();
+    let post = does(&mut state, MAIN, posted(None, "Done."));
+    for emoji in ["👎", "👍", "👍"] {
+        does(&mut state, User, reacted(post, emoji, true));
+    }
+    assert_eq!(state.posts[&post].marks.reactions, ["👍", "👎"]);
+    does(&mut state, User, reacted(post, "👍", false));
+    assert_eq!(state.posts[&post].marks.reactions, ["👎"]);
+}
+
+#[test]
+fn a_post_says_which_agents_have_it() {
+    let (mut state, id) = board(Working);
+    let task = Agent::Task(id);
+    let seen = |state: &State, post: u64| -> Vec<Agent> {
+        state.posts[&post].marks.seen.iter().copied().collect()
+    };
+    assert_eq!(
+        seen(&state, id.0),
+        [task],
+        "its first prompt brought the task"
+    );
+    let post = does(&mut state, User, posted(None, "Hello."));
+    let took = |entries| Fact::Took {
+        to: Agent::Main,
+        seat: Seat::default(),
+        starts: true,
+        entries,
+    };
+    let step = does(&mut state, Globe, took(vec![post]));
+    assert_eq!(
+        seen(&state, post),
+        [],
+        "nobody knows yet whether it arrived"
+    );
+    let why = Refusal::Failed("No.".into());
+    does(&mut state, Globe, Fact::Refused { step, why });
+    assert_eq!(seen(&state, post), []);
+    let step = does(&mut state, Globe, took(vec![post]));
+    let thread = "main".into();
+    does(&mut state, Globe, Fact::Carried { step, thread });
+    assert_eq!(seen(&state, post), [Agent::Main]);
+
+    let word = does(&mut state, MAIN, posted(None, "@builder look."));
+    assert_eq!(seen(&state, word), []);
+    let read = Fact::Read {
+        entries: vec![word],
+    };
+    does(&mut state, By::Task(id), read);
+    assert_eq!(seen(&state, word), [task]);
+}
+
+#[test]
+fn a_post_knows_whom_it_mentions() {
+    let (mut state, first) = board(Done);
+    let early = does(&mut state, MAIN, posted(None, "Thanks, @builder."));
+    let second = TaskId(does(&mut state, MAIN, assigned("builder")));
+    let text = "é @Sam, @MAIN and @builder, not `@main` or @nobody";
+    let late = does(&mut state, MAIN, posted(Some(second), text));
+    let plain = does(&mut state, MAIN, posted(Some(second), "`@main` @nobody"));
+    assert!(state.posts[&early].mentions && state.posts[&late].mentions);
+    assert!(!state.posts[&plain].mentions);
+    let whom = |seq, text| -> Vec<(&str, Whom)> {
+        let found = state.whom(seq, text, "sam").into_iter();
+        found.map(|(at, whom)| (&text[at], whom)).collect()
+    };
+    assert_eq!(
+        whom(late, text),
+        [
+            ("@Sam", Whom::User),
+            ("@MAIN", Whom::Agent(Agent::Main)),
+            ("@builder", Whom::Agent(Agent::Task(second))),
+        ]
+    );
+    // Its name went to a later task since.
+    let then = [("@builder", Whom::Agent(Agent::Task(first)))];
+    assert_eq!(whom(early, "@builder"), then);
+}
+
 /// A saved board with a task and a few posts, its folder and its file.
 fn saved() -> (TempDir, Board, PathBuf) {
     let folder = tempdir().expect("folder");
@@ -460,6 +606,14 @@ fn a_damaged_line_keeps_its_number_and_costs_no_other() {
     let end = format!("{}\n{newer}\n???\n", lines[0]);
     fs::write(&file, end).expect("damage");
     assert_eq!(reopen(&folder).state.last, 3);
+}
+
+#[test]
+fn a_file_from_before_replies_means_the_same_and_is_written_the_same() {
+    let line = r#"{"seq":1,"at_ms":1,"id":"a","by":"user","fact":"posted","task":null,"text":"One.","needs_user":false}"#;
+    let entry: Entry = serde_json::from_str(line).expect("an old line");
+    assert_eq!(entry.fact, posted(None, "One."));
+    assert_eq!(serde_json::to_string(&entry).expect("a line"), line);
 }
 
 #[test]

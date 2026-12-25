@@ -18,6 +18,7 @@ fn posted(task: Option<u64>, text: &str) -> Fact {
         task: task.map(TaskId),
         text: text.into(),
         needs_user: false,
+        reply: None,
     }
 }
 
@@ -249,4 +250,25 @@ fn a_phone_hears_why_something_was_not_done() {
     assert_eq!(late.unwrap_err().code, RequestClosed);
     // The first one is known, so sending it again is no second answer.
     scene.board.from_phone(&id(1), answer(question, 0)).unwrap();
+}
+
+#[test]
+fn a_phone_hears_nothing_of_marks() {
+    let mut scene = Scene::at_work();
+    scene.does(Agent::Main, "board_post", json!({"text": "Done."}));
+    let post = *scene.board.state().posts.keys().last().unwrap();
+    let (before, page) = (view(&scene), scene.board.page(None, None));
+    news(&mut scene);
+    let emoji = "👍".into();
+    let on = true;
+    for (id, fact) in [
+        ("react", Fact::Reacted { post, emoji, on }),
+        ("pin", Fact::Pinned { post, on }),
+    ] {
+        scene.board.user(id, fact).unwrap();
+    }
+    for entry in news(&mut scene) {
+        assert_eq!(scene.board.changed(&entry), []);
+    }
+    assert_eq!((view(&scene), scene.board.page(None, None)), (before, page));
 }

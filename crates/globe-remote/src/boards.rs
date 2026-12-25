@@ -145,6 +145,7 @@ impl Watches {
                     task: task.map(TaskId),
                     text,
                     needs_user: false,
+                    reply: None,
                 };
                 let board = boards.board(space.as_str());
                 let said = board.map(|board| board.from_phone(&id, fact));

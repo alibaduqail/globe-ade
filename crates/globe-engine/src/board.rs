@@ -10,8 +10,11 @@
 )]
 
 mod conductor;
+mod fact;
 mod log;
+mod marks;
 mod mention;
+mod rules;
 #[cfg(feature = "test-support")]
 mod scene;
 mod state;
@@ -24,15 +27,15 @@ mod words;
 
 use crate::{models::Model, saved_file};
 pub use conductor::{Seen, Step};
+pub use fact::{Agent, By, End, Entry, Fact, Refusal, TaskId, TaskState};
 use globe_core::runtime::Permissions;
 use log::Log;
+pub use marks::{REACTIONS, Whom};
+use rules::{TEXT, fits};
 #[cfg(feature = "test-support")]
 pub use scene::Scene;
 use serde::{Deserialize, Serialize};
-pub use state::{
-    Agent, By, End, Entry, Fact, Main, Post, Question, Refusal, State, Task, TaskId, TaskState,
-};
-use state::{TEXT, fits};
+pub use state::{Main, Post, Question, State, Task};
 use std::{
     collections::{BTreeSet, HashSet},
     fs, io,
@@ -237,7 +240,8 @@ impl Board {
         self.unreadable
     }
 
-    /// What the user did: a post, an answer, a dropped task or a removed post.
+    /// What the user did: a post, an answer, a dropped task, or a mark on
+    /// a post.
     /// The same `id` again does nothing.
     pub fn user(&mut self, id: &str, fact: Fact) -> Result<(), String> {
         if self.state.knows(id) {
@@ -274,12 +278,13 @@ impl Board {
     }
 
     /// A post by an agent, marked if it mentions the user.
-    fn post(&self, task: Option<TaskId>, text: String) -> Fact {
+    fn post(&self, task: Option<TaskId>, text: String, reply: Option<u64>) -> Fact {
         let needs_user = mention::mentions(&text, &self.user);
         Fact::Posted {
             task,
             text,
             needs_user,
+            reply,
         }
     }
 

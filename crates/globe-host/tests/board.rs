@@ -635,6 +635,7 @@ impl Window {
             task,
             text: text.into(),
             needs_user: false,
+            reply: None,
         });
     }
 

@@ -115,6 +115,7 @@ impl Host {
             task,
             text,
             needs_user,
+            reply: None,
         };
         self.board.user(&id, post).unwrap();
     }
@@ -1189,4 +1190,87 @@ fn random_run(seed: u64) {
     settle(&mut host, open);
     let copy = Board::open(host.folder.path(), "space").unwrap();
     assert_eq!(copy.state(), host.board.state());
+}
+
+#[test]
+fn a_reply_says_what_it_answers() {
+    let mut host = Host::new(team(3, 40), true).with_main();
+    let long = format!("Done.\n> \"Merge\" it.\u{2028}{}", "x".repeat(300));
+    host.does(MAIN, "board_post", json!({"text": long}));
+    let post = *host.board.state().posts.keys().last().unwrap();
+    let answer = Fact::Posted {
+        task: None,
+        text: "Which one?".into(),
+        needs_user: false,
+        reply: Some(post),
+    };
+    host.board.user("answer", answer).unwrap();
+    let prompt = host.runs(MAIN);
+    let start = "Done. > 'Merge' it. ";
+    let rest = "x".repeat(200 - start.len());
+    let line = format!("(It answers #{post} by main: \"{start}{rest}…\")\n> Which one?");
+    assert!(prompt.contains(&line), "{prompt}");
+
+    // An agent can answer a post too, but only one that is there.
+    let asked = *host.board.state().posts.keys().last().unwrap();
+    let text = "The first.";
+    host.does(MAIN, "board_post", json!({"text": text, "reply": asked}));
+    let why = host.call(MAIN, "board_post", json!({"text": text, "reply": 999}));
+    assert!(why.unwrap_err().contains("no post"));
+}
+
+#[test]
+fn the_main_agent_hears_of_a_reaction_with_its_next_prompt() {
+    let mut host = Host::new(team(3, 40), true).with_main();
+    host.does(MAIN, "board_post", json!({"text": "Done."}));
+    let post = *host.board.state().posts.keys().last().unwrap();
+    let mut n = 0;
+    let mut react = |host: &mut Host, emoji: &str, on| {
+        n += 1;
+        let emoji = emoji.into();
+        let fact = Fact::Reacted { post, emoji, on };
+        host.board.user(&format!("react-{n}"), fact).unwrap();
+    };
+    react(&mut host, "👍", true);
+    react(&mut host, "👎", true);
+    react(&mut host, "👎", false);
+    host.board
+        .user("pin", Fact::Pinned { post, on: true })
+        .unwrap();
+    assert_eq!(host.steps(), [], "no reaction starts a turn");
+
+    host.say(None, "Go on.");
+    let line = format!("The user reacted 👍 to #{post}.");
+    let step = host.step();
+    assert!(prompt(&step).contains(&line), "{}", prompt(&step));
+    assert!(!prompt(&step).contains("👎") && !prompt(&step).contains("pin"));
+    // The same step comes again after a crash, and with a refusal it isn't lost.
+    host.restart();
+    let again = host.step();
+    assert_eq!(again, step);
+    host.refuse(&again, Refusal::Failed("No.".into()));
+    host.say(None, "Again.");
+    assert!(host.runs(MAIN).contains(&line));
+    host.ends(MAIN, End::Done);
+    host.say(None, "And now?");
+    assert!(!host.runs(MAIN).contains("reacted"), "it is told once");
+}
+
+#[test]
+fn a_refused_step_does_not_tell_what_was_taken_back() {
+    let mut host = Host::new(team(3, 40), true).with_main();
+    host.does(MAIN, "board_post", json!({"text": "Done."}));
+    let post = *host.board.state().posts.keys().last().unwrap();
+    let reacted = |on| Fact::Reacted {
+        post,
+        emoji: "👍".into(),
+        on,
+    };
+    host.board.user("on", reacted(true)).unwrap();
+    host.say(None, "Go on.");
+    let step = host.step();
+    host.board.user("off", reacted(false)).unwrap();
+    host.refuse(&step, Refusal::Failed("No.".into()));
+    host.say(None, "Again.");
+    assert!(!host.runs(MAIN).contains("reacted"));
 }

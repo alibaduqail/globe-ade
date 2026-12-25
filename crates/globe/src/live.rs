@@ -34,7 +34,7 @@ use globe_core::{
     readable::{Block, Work, blocks, exchange, summary, visible},
     session::{
         BlockId, BlockState, Item, ItemContent, Picture, Session, Status, ToolCall, ToolCallId,
-        ToolInput, TurnState,
+        ToolInput, Turn, TurnState,
     },
 };
 use gpui::{prelude::*, *};
@@ -90,6 +90,8 @@ pub(crate) struct Live {
     asking: Vec<ToolCallId>,
     finished_turns: usize,
     finished_sections: usize,
+    /// How the last of those turns ended.
+    ended: Option<Ended>,
     /// The text of the last row, when the last frame showed one.
     tail: Option<WeakEntity<TextViewState>>,
     reveal: Reveal,
@@ -127,6 +129,28 @@ pub(crate) struct Update<'a> {
     pub pictures: Option<PathBuf>,
     /// When the oldest news came, or `None` if all of it is from before the chat was shown.
     pub arrived: Option<Instant>,
+}
+
+/// What a turn looked like when it was drawn for good.
+struct Ended {
+    state: TurnState,
+    reason: Option<String>,
+    items: usize,
+}
+
+impl Ended {
+    fn of(turn: &Turn) -> Self {
+        Self {
+            state: turn.state.clone(),
+            reason: turn.reason.clone(),
+            items: turn.items.len(),
+        }
+    }
+
+    fn is(&self, turn: &Turn) -> bool {
+        let items = self.items == turn.items.len();
+        items && self.state == turn.state && self.reason == turn.reason
+    }
 }
 
 /// The rows that the mouse has passed while selecting text.
@@ -537,6 +561,7 @@ impl Live {
             asking: Vec::new(),
             finished_turns: 0,
             finished_sections: 0,
+            ended: None,
             tail: None,
             reveal: Reveal::new(graph, cx.background_executor().now()),
             room: Rc::default(),
@@ -633,6 +658,7 @@ impl Live {
             self.folder = folder.into();
         }
         self.asking = session.asking().cloned().collect();
+        self.start_over_if_wrong(session);
         let old = self.list.item_count();
         let mut first_changed_row = self.waiting_row().unwrap_or(old);
         let mut next = self.finished_sections;
@@ -737,6 +763,7 @@ impl Live {
                 if i == self.finished_turns && in_background.is_none_or(|turn| i < turn) {
                     self.finished_turns += 1;
                     self.finished_sections = next;
+                    self.ended = Some(Ended::of(turn));
                 }
             }
         }
@@ -770,6 +797,25 @@ impl Live {
         self.map_rows(first_changed_row.min(common)..old, count);
         self.look_again(session, cx);
         cx.notify();
+    }
+
+    /// A window shows what is on disk before its engine answers. There, a reply
+    /// that still runs counts as cut off. The engine knows better.
+    fn start_over_if_wrong(&mut self, session: &Session) {
+        let Some(ended) = &self.ended else {
+            return;
+        };
+        let now = session.turns().get(self.finished_turns - 1);
+        if now.is_some_and(|turn| ended.is(turn)) {
+            return;
+        }
+        self.sections.clear();
+        (self.finished_turns, self.finished_sections) = (0, 0);
+        self.ended = None;
+        self.selection = None;
+        self.tail = None;
+        self.jump = None;
+        self.list.reset(0);
     }
 
     /// Adds streamed text to the reply at the end without drawing a frame. Its

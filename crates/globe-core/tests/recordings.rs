@@ -76,7 +76,7 @@ fn answering_a_withdrawn_request_changes_nothing_but_is_counted() {
 #[test]
 fn every_recording_replays_with_nothing_unexplained() {
     let names = recording_names();
-    assert_eq!(names.len(), 32, "the README lists 32 recorded sessions");
+    assert_eq!(names.len(), 33, "the README lists 33 recorded sessions");
     for name in &names {
         let replay = replay(recording(name));
         assert!(!replay.steps.is_empty(), "{name}");
@@ -193,8 +193,9 @@ fn encoding_reproduces_every_recorded_stdin_line() {
                 Command::Interrupt => interrupts += 1,
             }
             let id = sent.interrupt_id.as_deref().unwrap_or_default();
-            let encoded: Value = serde_json::from_str(&claude::encode(&sent.command, id))
-                .expect("encode writes JSON");
+            let encoded: Value =
+                serde_json::from_str(&claude::encode(&sent.command, sent.pictures, id))
+                    .expect("encode writes JSON");
             assert_eq!(encoded, record.msg, "{name}");
         }
     }

@@ -13,10 +13,10 @@ use async_io::{Timer, block_on};
 use futures_lite::future::FutureExt;
 use globe_core::claude;
 use globe_core::git::{Checked, Workspace};
-use globe_core::runtime::{Permissions, Runtime, Settings, Update, start_codex};
+use globe_core::runtime::{Order, Permissions, Runtime, Settings, Update, start_codex};
 use globe_core::session::{
-    Ask, BlockState, Command, Decision, Diagnostics, Event, Grant, ItemContent, Outcome, Session,
-    ToolInput, TurnState,
+    Ask, BlockState, Command, Decision, Diagnostics, Event, Grant, ItemContent, Outcome, Picture,
+    Session, ToolInput, TurnState,
 };
 use serde_json::{Value, json};
 use tempfile::tempdir;
@@ -486,6 +486,50 @@ echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"nex
             errors: vec!["local failure".into()]
         })
     );
+}
+
+#[test]
+fn pictures_go_to_codex_as_files_before_the_words() {
+    let dir = tempdir().expect("worktree");
+    fs::write(dir.path().join("a.png"), "a").expect("picture");
+    let mut session = Session::new();
+    let (runtime, updates) = start(
+        dir.path(),
+        &session,
+        "test",
+        r#"
+done='{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t","status":"completed"}}}'
+echo "$done"
+recv
+echo '{"id":3,"result":{"turn":{"id":"t","status":"inProgress"}}}'
+echo "$done"
+"#,
+    );
+    let picture = Picture {
+        file: "a.png".into(),
+        width: 1,
+        height: 1,
+    };
+    let mut order = Some(Order {
+        command: Command::Prompt("Look".into()),
+        pictures: vec![picture.clone()],
+        folder: dir.path().into(),
+    });
+    drain(&updates, &mut session, |event| {
+        if matches!(event, Event::TurnFinished { .. })
+            && let Some(order) = order.take()
+        {
+            runtime.send(order).expect("queue prompt");
+        }
+    });
+    assert_eq!(
+        received(dir.path())[4]["params"]["input"],
+        json!([
+            {"type":"localImage","path":dir.path().join("a.png")},
+            {"type":"text","text":"Look"},
+        ])
+    );
+    assert_eq!(session.turns()[1].pictures, [picture]);
 }
 
 #[test]

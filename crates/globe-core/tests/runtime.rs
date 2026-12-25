@@ -12,13 +12,15 @@ use async_channel::Receiver;
 use async_io::{Timer, block_on};
 use common::{Line, recording, replay, transcript};
 use futures_lite::future::FutureExt;
-use globe_core::claude;
+use globe_core::claude::{self, Image};
 use globe_core::git::{Checked, Workspace};
 use globe_core::process::{birth, end_leftover};
 use globe_core::runtime::{
-    PANIC, Permissions, Runtime, Settings, Update, start_claude, start_codex,
+    Order, PANIC, Permissions, Runtime, Settings, Update, start_claude, start_codex,
 };
-use globe_core::session::{Command, Diagnostics, Event, Outcome, Session, Status};
+use globe_core::session::{
+    Command, Diagnostics, Event, Outcome, Picture, Process, Session, Status,
+};
 use rustix::process::{Pid, test_kill_process};
 use tempfile::tempdir;
 
@@ -508,6 +510,78 @@ fn a_click_after_a_withdrawal_never_reaches_the_child() {
             .command,
         prompt
     );
+}
+
+fn showing(folder: &Path, files: &[&str]) -> Order {
+    let picture = |file: &&str| Picture {
+        file: (*file).into(),
+        width: 1,
+        height: 1,
+    };
+    Order {
+        command: Command::Prompt("Look".into()),
+        pictures: files.iter().map(picture).collect(),
+        folder: folder.into(),
+    }
+}
+
+#[test]
+fn a_prompt_goes_out_with_its_pictures() {
+    let dir = tempdir().unwrap();
+    // Each length ends another way in base64.
+    for (file, bytes) in [("a.png", "pict"), ("b.jpg", "pictu"), ("c.png", "pictur")] {
+        fs::write(dir.path().join(file), bytes).unwrap();
+    }
+    let program = executable(
+        dir.path(),
+        "IFS= read -r msg\nprintf '%s' \"$msg\" > received",
+    );
+    let mut session = Session::new();
+    let (runtime, updates) = start(program, checked(dir.path()), &session);
+    let order = showing(dir.path(), &["a.png", "b.jpg", "c.png"]);
+    let pictures = order.pictures.clone();
+    runtime.send(order).unwrap();
+    while session.process() != (Process::Exited { code: Some(0) }) {
+        session.apply(event(&updates));
+    }
+    let line = fs::read_to_string(dir.path().join("received")).unwrap();
+    let image = |kind: &str, data: &str| Image::Base64 {
+        media_type: kind.into(),
+        data: data.into(),
+    };
+    assert_eq!(
+        claude::parse_host_line(&line).unwrap().pictures,
+        [
+            image("image/png", "cGljdA=="),
+            image("image/jpeg", "cGljdHU="),
+            image("image/png", "cGljdHVy")
+        ]
+    );
+    let [turn] = session.turns() else {
+        panic!("one turn");
+    };
+    assert_eq!(turn.prompt.as_deref(), Some("Look"));
+    assert_eq!(turn.pictures, pictures);
+}
+
+/// A saved thread names its pictures. That must not get any other file sent.
+#[test]
+fn a_picture_that_is_gone_or_elsewhere_keeps_the_prompt_from_going_out() {
+    for file in ["gone.png", "../secret.png", "", "."] {
+        let dir = tempdir().unwrap();
+        let pictures = dir.path().join("pictures");
+        fs::create_dir(&pictures).unwrap();
+        fs::write(dir.path().join("secret.png"), "secret").unwrap();
+        let program = executable(dir.path(), "exec /bin/sleep 60");
+        let (runtime, updates) = start(program, checked(dir.path()), &Session::new());
+        runtime.send(showing(&pictures, &[file])).unwrap();
+        assert_eq!(event(&updates), Event::ProcessStarted);
+        let Update::Error(error) = next(&updates) else {
+            panic!("the prompt went out with {file:?}");
+        };
+        assert!(error.contains("picture"), "{error}");
+        assert_eq!(event(&updates), Event::ProcessExited { code: None });
+    }
 }
 
 #[test]

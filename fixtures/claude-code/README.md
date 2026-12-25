@@ -56,6 +56,7 @@ One JSON object per line:
 | `usage-limit.jsonl` | The service refuses the prompt because the subscription's five-hour limit is reached. |
 | `api-error.jsonl` | The service calls the request invalid. |
 | `signed-out.jsonl` | The CLI has no sign-in. |
+| `pictures.jsonl` | A prompt with two pictures and words, then one with a picture alone. The stand-in for the API names a color only if a picture reached it. Claude Code passed both prompts on. |
 | `retry.jsonl` | The service is overloaded for the first three tries, and then answers. |
 | `refused-request.jsonl` | The agent asks to run a command. The host answers with an error, as for a request that it doesn't know. |
 | `subagent.jsonl` | The agent starts a subagent and waits for it. The subagent asks to run a command. |

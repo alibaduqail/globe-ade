@@ -2,7 +2,7 @@
 
 use globe_core::session::{
     Ask, BlockContent, BlockId, BlockKind, BlockState, Command, Decision, Event, ItemContent,
-    Outcome, RequestId, Session, SessionId, Status, ToolCallId, TurnState,
+    Outcome, Picture, RequestId, Session, SessionId, Status, ToolCallId, TurnState,
 };
 use std::sync::Arc;
 
@@ -217,4 +217,50 @@ fn a_question_keeps_what_the_user_chose() {
     );
     let command = serde_json::json!({"command": "ls"});
     assert!(answers("Bash", command.clone(), command).is_empty());
+}
+
+#[test]
+fn a_prompt_keeps_its_pictures_wherever_it_moves() {
+    let picture = |file: &str| Picture {
+        file: file.into(),
+        width: 2,
+        height: 1,
+    };
+    let prompt = |text: &str| Event::Sent(Command::Prompt(text.into()));
+    let attached = |file| Event::Attached {
+        pictures: vec![picture(file)],
+    };
+    let mut session = Session::new();
+    for event in [
+        attached("lost.png"),
+        // The process ended before it said that the prompt went out.
+        Event::ProcessStarted,
+        prompt("none"),
+        attached("a.png"),
+        prompt("one"),
+        // The running turn turns out to be the agent's own.
+        Event::TurnStarted {
+            session: SessionId::new("s"),
+            model: "m".into(),
+            cwd: "/".into(),
+        },
+        Event::TurnUnprompted,
+    ] {
+        session.apply(event);
+    }
+    let shown = |session: &Session| -> Vec<_> {
+        let turns = session.turns().iter();
+        turns
+            .map(|turn| (turn.prompt.clone(), turn.pictures.clone()))
+            .collect()
+    };
+    let expected = [
+        (None, vec![]),
+        (Some("none".into()), vec![]),
+        (Some("one".into()), vec![picture("a.png")]),
+    ];
+    assert_eq!(shown(&session), expected);
+    let saved = serde_json::to_string(&session).expect("save");
+    let loaded: Session = serde_json::from_str(&saved).expect("load");
+    assert_eq!(shown(&loaded), expected);
 }

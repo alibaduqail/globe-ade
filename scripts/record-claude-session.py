@@ -30,6 +30,7 @@ The scenarios in OFFLINE use no account. They run against `stand_in_api.py`,
 with a settings folder of their own.
 """
 
+import base64
 import datetime
 import json
 import os
@@ -37,10 +38,12 @@ import queue
 import re
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import threading
 import time
+import zlib
 
 from stand_in_api import Api, error, reply, text as words, tool as use
 
@@ -570,6 +573,34 @@ def one_turn(session):
     session.wait_result()
 
 
+def png(width, height, color):
+    """A picture in one color."""
+
+    def chunk(kind, data):
+        check = zlib.crc32(kind + data)
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", check)
+
+    head = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    rows = (b"\0" + bytes(color) * width) * height
+    parts = chunk(b"IHDR", head), chunk(b"IDAT", zlib.compress(rows)), chunk(b"IEND", b"")
+    return b"\x89PNG\r\n\x1a\n" + b"".join(parts)
+
+
+def picture_block(data):
+    source = {"type": "base64", "media_type": "image/png", "data": base64.b64encode(data).decode()}
+    return {"type": "image", "source": source}
+
+
+def pictures(session):
+    """Two pictures with words, and one without."""
+    orange, blue = png(60, 40, (255, 64, 32)), png(40, 60, (32, 64, 255))
+    said = {"type": "text", "text": "Which colors are these?"}
+    session.say([picture_block(orange), picture_block(blue), said])
+    session.wait_result()
+    session.say([picture_block(orange)])
+    session.wait_result()
+
+
 def refused_request(session):
     session.say("Write the date.")
     request = wait_permission(session, ("Bash",), "second.txt")
@@ -684,6 +715,11 @@ def refusal(status, kind, message, **more):
     return [("Say hello.", error(status, kind, message, **more)), ("Say hello.", reply(words("Hello.")))]
 
 
+PICTURES = [
+    ("Which colors", reply(words("Orange and blue."))),
+    ('"type": "image"', reply(words("Orange again."))),
+]
+
 # In 2030, so that recording again gives the same words.
 RESET = "1893456000"
 LIMIT = refusal(
@@ -711,6 +747,9 @@ OFFLINE = {
     "usage-limit": (LIMIT, SUBSCRIPTION),
     "api-error": (refusal(400, "invalid_request_error", "The request is not valid."), API_KEY),
     "signed-out": ([], {}),
+    # The rules match what Claude Code passes on, so a reply that names a color proves that
+    # the API got a picture.
+    "pictures": (PICTURES, API_KEY),
 }
 MANUAL = (*ASK_HOST, "--permission-mode", "manual")
 SCENARIOS |= {
@@ -725,6 +764,7 @@ SCENARIOS |= {
     "usage-limit": [("usage-limit", one_turn, MANUAL)],
     "api-error": [("api-error", one_turn, MANUAL)],
     "signed-out": [("signed-out", one_turn, MANUAL)],
+    "pictures": [("pictures", pictures, MANUAL)],
 }
 
 

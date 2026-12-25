@@ -6,7 +6,10 @@
 use crate::{claude, runtime::codex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::Arc;
+use std::{
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+};
 
 /// The number globe gives an event when it applies it. Strictly increasing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -73,6 +76,31 @@ pub enum Command {
     Interrupt,
 }
 
+/// A picture that goes with a prompt. Globe makes the file, and an event only
+/// names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Picture {
+    /// The file's name in the thread's folder of pictures.
+    pub file: String,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+}
+
+impl Picture {
+    /// Where its file is. A name that a saved thread gives must not lead out of
+    /// the folder, or an agent would be sent some other file.
+    pub fn path(&self, folder: &Path) -> Option<PathBuf> {
+        let mut parts = Path::new(&self.file).components();
+        let plain = matches!(
+            (parts.next(), parts.next()),
+            (Some(Component::Normal(name)), None) if name == self.file.as_str()
+        );
+        plain.then(|| folder.join(&self.file))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Decision {
     /// Run the tool with this input.
@@ -97,6 +125,11 @@ pub enum Decision {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Event {
     Sent(Command),
+    /// The prompt that comes next shows these. It has an event of its own, so
+    /// that a build which doesn't know it still reads the prompt.
+    Attached {
+        pictures: Vec<Picture>,
+    },
     TurnStarted {
         session: SessionId,
         model: String,
@@ -330,6 +363,9 @@ pub enum Process {
 pub struct Turn {
     /// What the user sent. `None` for a turn the agent started unprompted.
     pub prompt: Option<String>,
+    /// What the user showed with it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<Picture>,
     pub state: TurnState,
     /// Why it was cut off, if anything said so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -565,9 +601,10 @@ impl Turns {
         Arc::make_mut(&mut self.list[index])
     }
 
-    fn push(&mut self, prompt: Option<String>) {
+    fn push(&mut self, prompt: Option<String>, pictures: Vec<Picture>) {
         self.list.push(Arc::new(Turn {
             prompt,
+            pictures,
             state: TurnState::Queued,
             reason: None,
             items: Vec::new(),
@@ -657,6 +694,9 @@ pub struct Session {
     /// answer replayed after a snapshot still finds its call.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     asked: Vec<(RequestId, ToolCallId)>,
+    /// The pictures of a prompt whose own event has not come yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    attached: Vec<Picture>,
     diagnostics: Diagnostics,
 }
 
@@ -710,7 +750,11 @@ impl Session {
             RequestExpiry::None => {}
         }
         match event {
-            Event::Sent(Command::Prompt(text)) => self.turns.push(Some(text)),
+            Event::Attached { pictures } => self.attached = pictures,
+            Event::Sent(Command::Prompt(text)) => {
+                let pictures = std::mem::take(&mut self.attached);
+                self.turns.push(Some(text), pictures);
+            }
             Event::Sent(Command::Answer { .. }) | Event::RequestWithdrawn { .. } => {}
             Event::Sent(Command::Interrupt) => {
                 if let Some(TurnState::Running {
@@ -771,7 +815,11 @@ impl Session {
             Event::Retrying(retry) => self.retry = Some(retry),
             Event::TurnUnprompted => self.take_back_prompt(),
             Event::ResumeFailed | Event::Stopped => {}
-            Event::ProcessStarted => self.process = Process::Running,
+            Event::ProcessStarted => {
+                self.process = Process::Running;
+                // The last one can end between these and their prompt.
+                self.attached.clear();
+            }
             Event::ProcessExited { code } => {
                 self.process = Process::Exited { code };
                 self.background.clear();
@@ -803,6 +851,11 @@ impl Session {
         self.apply(Event::TurnFinished {
             outcome: Outcome::Completed,
         });
+    }
+
+    /// The pictures of the prompt whose event comes next.
+    pub fn attached(&self) -> &[Picture] {
+        &self.attached
     }
 
     /// How many events this session has taken in. It only grows.
@@ -904,7 +957,7 @@ impl Session {
         let index = match self.running_index().or_else(|| self.oldest_queued()) {
             Some(i) => i,
             None => {
-                self.turns.push(None);
+                self.turns.push(None, Vec::new());
                 self.turns.list.len() - 1
             }
         };
@@ -922,14 +975,18 @@ impl Session {
         let Some(running) = self.running_index() else {
             return;
         };
-        let mut prompt = self.turns.turn_mut(running).prompt.take();
+        let turn = self.turns.turn_mut(running);
+        let mut pictures = std::mem::take(&mut turn.pictures);
+        let mut prompt = turn.prompt.take();
         if prompt.is_none() {
             return;
         }
         for i in running + 1..self.turns.list.len() {
-            std::mem::swap(&mut self.turns.turn_mut(i).prompt, &mut prompt);
+            let turn = self.turns.turn_mut(i);
+            std::mem::swap(&mut turn.prompt, &mut prompt);
+            std::mem::swap(&mut turn.pictures, &mut pictures);
         }
-        self.turns.push(prompt);
+        self.turns.push(prompt, pictures);
     }
 
     /// Goes under the call that started the subagent, in whichever turn that is.

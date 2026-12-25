@@ -24,10 +24,10 @@ use rustix::process::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::claude::{self, Decoder};
+use crate::claude::{self, Decoder, Image};
 use crate::git::Checked;
 use crate::login_shell;
-use crate::session::{Command, Event, RequestExpiry, Session, SessionId, Task, TaskId};
+use crate::session::{Command, Event, Picture, RequestExpiry, Session, SessionId, Task, TaskId};
 
 pub(crate) mod codex;
 
@@ -93,8 +93,51 @@ enum Protocol {
 /// thread. Write it down there, so that a crash can't leave it unknown.
 pub type Started = Box<dyn FnOnce(u32) + Send>;
 
+/// A command on its way to an agent.
+pub struct Order {
+    pub command: Command,
+    /// What a prompt shows. The files are in `folder`.
+    pub pictures: Vec<Picture>,
+    pub folder: PathBuf,
+}
+
+impl From<Command> for Order {
+    fn from(command: Command) -> Self {
+        Self {
+            command,
+            pictures: Vec::new(),
+            folder: PathBuf::new(),
+        }
+    }
+}
+
+impl Order {
+    /// Where the pictures are, if all of them are there. One that is gone would
+    /// leave the agent to guess what the words are about.
+    fn files(&self) -> io::Result<Vec<PathBuf>> {
+        let paths = self.pictures.iter().map(|picture| {
+            let path = picture.path(&self.folder);
+            path.filter(|path| path.is_file())
+                .ok_or_else(|| Error::new(ErrorKind::NotFound, PICTURE_GONE))
+        });
+        paths.collect()
+    }
+
+    /// Confirms that the agent has all of it.
+    async fn sent(&self, output: &Sender<Update>) -> io::Result<()> {
+        if !self.pictures.is_empty() {
+            let pictures = self.pictures.clone();
+            emit(output, Event::Attached { pictures }).await?;
+        }
+        emit(output, Event::Sent(self.command.clone())).await
+    }
+}
+
+const PICTURE_GONE: &str = "The file of a picture in this message is gone, so the message wasn’t \
+    sent. Remove the picture, then send the message again.";
+
 pub struct Runtime {
-    commands: Sender<Command>,
+    commands: Sender<Order>,
     stop: Arc<Mutex<Option<Instant>>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -102,11 +145,12 @@ pub struct Runtime {
 impl Runtime {
     /// Queues a command without waiting for the CLI. Event::Sent confirms
     /// the entire line reached the pipe.
-    pub fn send(&self, command: Command) -> Result<(), String> {
+    pub fn send(&self, order: impl Into<Order>) -> Result<(), String> {
+        let order = order.into();
         // Arm Stop when queued, even if the worker is waiting on a full update channel.
         let deadline =
-            (command == Command::Interrupt).then(|| self.stop.lock().expect("stop deadline"));
-        self.commands.try_send(command).map_err(|err| match err {
+            (order.command == Command::Interrupt).then(|| self.stop.lock().expect("stop deadline"));
+        self.commands.try_send(order).map_err(|err| match err {
             TrySendError::Closed(_) => "The agent has stopped. Try sending again.",
             TrySendError::Full(_) => "The agent is busy. Try again in a moment.",
         })?;
@@ -235,7 +279,7 @@ async fn run(
     name: &str,
     protocol: Protocol,
     started: Started,
-    input: &Receiver<Command>,
+    input: &Receiver<Order>,
     output: &Sender<Update>,
     stop: &Mutex<Option<Instant>>,
 ) {
@@ -414,7 +458,7 @@ async fn write_line(stdin: &mut Async<ChildStdin>, mut line: String) -> io::Resu
 async fn drive(
     mut child: Agent,
     protocol: Protocol,
-    input: &Receiver<Command>,
+    input: &Receiver<Order>,
     output: &Sender<Update>,
     stop: &Mutex<Option<Instant>>,
 ) -> io::Result<WaitIdStatus> {
@@ -468,13 +512,13 @@ async fn drive(
 }
 
 enum Ready {
-    Command(Command),
+    Command(Order),
     Line(usize),
     Exit,
 }
 
 enum Incoming {
-    Command(Command),
+    Command(Order),
     Line(String),
 }
 
@@ -499,7 +543,7 @@ impl Reader {
 
     async fn next(
         &mut self,
-        input: Option<&Receiver<Command>>,
+        input: Option<&Receiver<Order>>,
         exited: &Cell<bool>,
     ) -> io::Result<Option<Incoming>> {
         let stdout = &mut self.stdout;
@@ -539,7 +583,10 @@ impl Reader {
                 let mut reader = (&mut *stdout).take(available);
                 let read = async { reader.read_until(b'\n', line).await.map(Ready::Line) };
                 let ready = exit.or(command).or(read).await?;
-                if matches!(ready, Ready::Command(Command::Answer { .. }) | Ready::Exit) {
+                let answers = |order: &Order| matches!(order.command, Command::Answer { .. });
+                if matches!(&ready, Ready::Command(order) if answers(order))
+                    || matches!(ready, Ready::Exit)
+                {
                     // A withdrawal or final result may already be in the reader or
                     // kernel pipe. Don't wait for future writes or inherited handles.
                     self.backlog = stdout.buffer().len() as u64 + ioctl_fionread(stdout.get_ref())?;
@@ -549,11 +596,11 @@ impl Reader {
                 ready
             };
             match ready {
-                Ready::Command(command) => {
+                Ready::Command(order) => {
                     if exited.get() {
                         continue;
                     }
-                    return Ok(Some(Incoming::Command(command)));
+                    return Ok(Some(Incoming::Command(order)));
                 }
                 Ready::Line(_) if line.len() as u64 >= LINE_LIMIT => {
                     return Err(Error::other("The CLI exceeded the 16 MiB message limit."));
@@ -628,7 +675,7 @@ async fn exchange(
     mut stdin: Async<ChildStdin>,
     stdout: Async<ChildStdout>,
     mut decoder: Decoder,
-    input: &Receiver<Command>,
+    input: &Receiver<Order>,
     output: &Sender<Update>,
     deadline: &Mutex<Option<Instant>>,
     exited: &Cell<bool>,
@@ -646,9 +693,12 @@ async fn exchange(
 
     while let Some(incoming) = reader.next(Some(input), exited).await? {
         let text = match incoming {
-            Incoming::Command(command) => {
+            Incoming::Command(order) => {
                 let mut id = String::new();
-                match &command {
+                let files = order.files()?;
+                let pictures = files.iter().map(|file| Image::read(file));
+                let pictures = pictures.collect::<io::Result<_>>()?;
+                match &order.command {
                     Command::Prompt(_) => under_way.prompts += 1,
                     Command::Interrupt => {
                         if stopping.is_some() {
@@ -668,8 +718,9 @@ async fn exchange(
                         }
                     }
                 }
-                write_line(&mut stdin, claude::encode(&command, &id)).await?;
-                emit(output, Event::Sent(command)).await?;
+                let line = claude::encode(&order.command, pictures, &id);
+                write_line(&mut stdin, line).await?;
+                order.sent(output).await?;
                 continue;
             }
             Incoming::Line(line) => line,
@@ -709,7 +760,11 @@ async fn exchange(
             // The CLI began a turn by itself as the user pressed Stop.
             stop.id = next_id();
             stop.ends_turn = true;
-            write_line(&mut stdin, claude::encode(&Command::Interrupt, &stop.id)).await?;
+            write_line(
+                &mut stdin,
+                claude::encode(&Command::Interrupt, Vec::new(), &stop.id),
+            )
+            .await?;
             emit(output, Event::Sent(Command::Interrupt)).await?;
         } else if under_way.tasks.is_empty() {
             stopping = None;

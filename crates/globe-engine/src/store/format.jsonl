@@ -32,3 +32,4 @@
 {"Retrying":{"reason":"It is overloaded.","attempt":[4,10]}}
 {"Retrying":{"reason":"It is overloaded.","attempt":null}}
 "Stopped"
+{"Attached":{"pictures":[{"file":"p.png","width":2,"height":1}]}}

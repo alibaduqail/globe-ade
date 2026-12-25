@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, BufRead, Read, Write};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -605,12 +606,25 @@ fn ask(
 /// Encodes `command` as the line the host writes to stdin, without the
 /// newline. `interrupt_id` names an interrupt, and is unused for other
 /// commands. Give each interrupt that is still open a different one.
-pub fn encode(command: &Command, interrupt_id: &str) -> String {
+/// `pictures` are what a prompt shows.
+pub fn encode(command: &Command, pictures: Vec<Image>, interrupt_id: &str) -> String {
     let line = match command {
         Command::Prompt(text) => HostWire::User {
             message: Prompt {
                 role: Role::User,
-                content: text.clone(),
+                content: match pictures.is_empty() {
+                    true => PromptContent::Text(text.clone()),
+                    // The model does better with the pictures first.
+                    false => {
+                        let shown = pictures
+                            .into_iter()
+                            .map(|source| HostBlock::Image { source });
+                        // The API refuses a block of text with nothing in it.
+                        let said = (!text.trim().is_empty())
+                            .then(|| HostBlock::Text { text: text.clone() });
+                        PromptContent::Blocks(shown.chain(said).collect())
+                    }
+                },
             },
         },
         Command::Answer { request, decision } => HostWire::ControlResponse {
@@ -671,6 +685,7 @@ pub fn answer_questions(input: &Value, chosen: &[(&str, &str)]) -> Decision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostLine {
     pub command: Command,
+    pub pictures: Vec<Image>,
     /// The interrupt's id, to give [`encode`] when writing the line again.
     pub interrupt_id: Option<String>,
 }
@@ -678,8 +693,23 @@ pub struct HostLine {
 /// Reads back a line [`encode`] could have written. `None` for anything else.
 #[cfg(feature = "test-support")]
 pub fn parse_host_line(line: &str) -> Option<HostLine> {
+    let mut pictures = Vec::new();
     let (command, interrupt_id) = match serde_json::from_str(line).ok()? {
-        HostWire::User { message } => (Command::Prompt(message.content), None),
+        HostWire::User { message } => {
+            let mut said = String::new();
+            match message.content {
+                PromptContent::Text(text) => said = text,
+                PromptContent::Blocks(blocks) => {
+                    for block in blocks {
+                        match block {
+                            HostBlock::Image { source } => pictures.push(source),
+                            HostBlock::Text { text } => said.push_str(&text),
+                        }
+                    }
+                }
+            }
+            (Command::Prompt(said), None)
+        }
         HostWire::ControlResponse {
             response:
                 Reply::Success {
@@ -721,6 +751,7 @@ pub fn parse_host_line(line: &str) -> Option<HostLine> {
     };
     Some(HostLine {
         command,
+        pictures,
         interrupt_id,
     })
 }
@@ -1247,7 +1278,53 @@ enum HostWire {
 #[derive(Debug, Serialize, Deserialize)]
 struct Prompt {
     role: Role,
-    content: String,
+    content: PromptContent,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+enum PromptContent {
+    Text(String),
+    Blocks(Vec<HostBlock>),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum HostBlock {
+    Image { source: Image },
+    Text { text: String },
+}
+
+/// A picture inside a message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Image {
+    Base64 { media_type: String, data: String },
+}
+
+impl Image {
+    /// Reads the file of a picture. It is a PNG, or a JPEG by its name.
+    pub(crate) fn read(path: &Path) -> io::Result<Self> {
+        let jpeg = path.extension().is_some_and(|kind| kind == "jpg");
+        Ok(Self::Base64 {
+            media_type: if jpeg { "image/jpeg" } else { "image/png" }.to_owned(),
+            data: base64(&std::fs::read(path)?),
+        })
+    }
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for three in bytes.chunks(3) {
+        let byte = |i: usize| u32::from(three.get(i).copied().unwrap_or_default());
+        let bits = byte(0) << 16 | byte(1) << 8 | byte(2);
+        for i in 0..4 {
+            let digit = DIGITS[(bits >> (18 - 6 * i) & 63) as usize];
+            text.push(if i > three.len() { '=' } else { digit.into() });
+        }
+    }
+    text
 }
 
 #[derive(Debug, Serialize, Deserialize)]

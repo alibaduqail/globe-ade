@@ -503,6 +503,7 @@ fn cloud_assistants() {
     let cloud = cloud_seats();
     script.team.cloud.clone_from(&cloud);
     let now = super::post::now_ms();
+    script.now = now.saturating_sub(12 * MINUTE);
     let assistants = cloud
         .iter()
         .enumerate()
@@ -561,6 +562,7 @@ fn cloud_assistants() {
     });
     film.hear([script.board(), cloud_news]);
     film.show(Spot::At(Place::Main));
+    film.scroll(450.);
     film.take("cloud-reports");
     let shell = film.shell.clone();
     film.act(move |w, cx| shell.update(cx, |shell, cx| shell.open_profile(w, cx)));

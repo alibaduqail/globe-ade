@@ -168,6 +168,11 @@ impl Shell {
                 .team()
                 .cloud
                 .iter()
+                .filter(|seat| {
+                    board
+                        .cloud_status(&seat.assistant)
+                        .map_or(!board.cloud_online, |status| !status.removing)
+                })
                 .map(|seat| Line::Agent(Some(seat.name.clone()))),
         );
         lines
@@ -411,16 +416,23 @@ impl Shell {
                 label.clone(),
                 false,
             )
+            .h(px(40.))
             .tooltip(Tip::view(SharedString::from(label)))
             .child(logo::cloud(cloud.maker, px(14.)))
-            .child(div().flex_1().min_w_0().truncate().child(name))
             .child(
                 div()
-                    .text_size(px(11.))
-                    .text_color(ui::MUTED)
-                    .max_w(px(86.))
-                    .truncate()
-                    .child(time),
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().truncate().child(name))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(ui::MUTED)
+                            .truncate()
+                            .child(time),
+                    ),
             )
             .cursor_default()
             .tab_stop(false)

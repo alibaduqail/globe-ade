@@ -232,7 +232,7 @@ fn a_memory_too_long_or_unreadable_is_not_sent(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_cloud_seat_is_saved_without_cli_settings(cx: &mut TestAppContext) {
-    use globe_engine::board::{CloudAsk, Maker, Told};
+    use globe_engine::board::{CloudAsk, CloudStatus, Maker, Told};
 
     let (shell, script, cx) = profile("", cx);
     click(cx, "add-cloud");
@@ -260,9 +260,51 @@ fn a_cloud_seat_is_saved_without_cli_settings(cx: &mut TestAppContext) {
     else {
         panic!("got {calls:?}");
     };
+    click(cx, &format!("{assistant}-address"));
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("https://relay.example.com/mcp")
+    );
+    click(cx, &format!("{assistant}-code"));
+    assert!(matches!(said(&shell, cx, 1).last(), Some(Say::Cloud {
+        ask: CloudAsk::Code { assistant: asked }, ..
+    }) if asked == assistant));
+    hear(
+        &shell,
+        cx,
+        [Told::Cloud {
+            space: script.space.clone(),
+            address: Some("https://relay.example.com/mcp".into()),
+            online: true,
+            assistants: vec![CloudStatus {
+                assistant: assistant.clone(),
+                maker: Some(Maker::Chatgpt),
+                code: Some(("KRX37WNQ".into(), globe_connect::relay::now() + 600_000)),
+                ..CloudStatus::default()
+            }],
+        }],
+    );
+    click(cx, &format!("{assistant}-copy-code"));
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("KRX37WNQ")
+    );
     click(cx, "profile-save");
     let team = shell.read_with(cx, |shell, _| shell.spaces[1].project.team());
     assert!(team.seats.is_empty());
     assert_eq!(team.cloud[0].assistant, *assistant);
     assert_eq!(team.cloud[0].title, "Research");
+    edit(&shell, cx);
+    click(cx, &format!("{assistant}-remove"));
+    assert!(matches!(said(&shell, cx, 1).last(), Some(Say::Cloud {
+        ask: CloudAsk::Remove { assistant: removed }, ..
+    }) if removed == assistant));
+    click(cx, "profile-save");
+    assert!(shell.read_with(cx, |shell, _| {
+        shell.spaces[1].project.team().cloud.is_empty()
+    }));
 }

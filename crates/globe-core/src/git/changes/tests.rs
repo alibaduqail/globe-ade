@@ -1,8 +1,14 @@
 use crate::git::{
-    Area, Change, Target, changes, command::text, commit, create, diff, discard, push, stage,
-    unstage,
+    Area, Change, Lines, Target, changes, command::text, commit, count, create, diff, discard,
+    guarded, preview, push, stage, unstage,
 };
-use std::{ffi::OsStr, fs, os::unix::fs::symlink, path::Path};
+use std::{
+    ffi::OsStr,
+    fs,
+    os::unix::fs::symlink,
+    path::Path,
+    time::{Duration, Instant},
+};
 use tempfile::{TempDir, tempdir};
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -385,4 +391,252 @@ fn background_work_from_a_commit_hook_outlives_the_commit() {
         sleep(Duration::from_millis(20));
     }
     assert!(done.exists());
+}
+
+const TEXT: fn(usize, usize) -> Option<Lines> =
+    |added, removed| Some(Lines::Text { added, removed });
+
+#[test]
+fn lines_are_counted_in_every_area_and_binary_files_say_so() {
+    let (_dir, target) = fixture();
+    let root = &target.root;
+    fs::write(root.join("shared"), "one\ntwo\n").expect("edit");
+    git(root, &["commit", "-am", "both lines"]);
+    fs::write(root.join("shared"), "one\n").expect("edit");
+    git(root, &["add", "shared"]);
+    fs::write(root.join("shared"), b"bin\0ary").expect("edit");
+    fs::write(root.join("empty"), "").expect("new file");
+    fs::write(root.join("new\n\t\"file"), "a\nb").expect("new file");
+    fs::write(root.join("picture"), b"\x89PNG\0").expect("new file");
+    symlink("/etc/hosts", root.join("link")).expect("new link");
+    fs::write(root.join("huge"), "x\n".repeat(600_000)).expect("new file");
+    let files = changes(&target).expect("status").files;
+    let lines = count(&target, &files).expect("counts");
+    let found = files.iter().zip(lines);
+    let found: Vec<_> = found
+        .map(|(f, lines)| (f.path.to_str().expect("path"), f.area, lines))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("shared", Area::Working, Some(Lines::Binary)),
+            ("empty", Area::Working, TEXT(0, 0)),
+            ("huge", Area::Working, None),
+            ("link", Area::Working, None),
+            ("new\n\t\"file", Area::Working, TEXT(2, 0)),
+            ("picture", Area::Working, Some(Lines::Binary)),
+            ("shared", Area::Staged, TEXT(0, 1)),
+            ("shared", Area::Committed, TEXT(2, 1)),
+        ]
+    );
+}
+
+#[test]
+fn a_preview_is_cut_at_the_end_of_a_line() {
+    let (_dir, target) = fixture();
+    let path = target.root.join("shared");
+    let change = file(Area::Working, 'M', "shared");
+    fs::write(&path, "short\n").expect("edit");
+    let whole = preview(&target, &change, 1000).expect("preview");
+    assert_eq!(whole.text, diff(&target, &change).expect("diff"));
+    assert!(!whole.cut && !whole.binary);
+
+    fs::write(&path, "0123456789\n".repeat(1_000_000)).expect("edit");
+    let part = preview(&target, &change, 1000).expect("preview");
+    assert!(part.cut && part.text.len() <= 1000);
+    assert!(part.text.ends_with("+0123456789\n"), "{}", part.text);
+    // One line that is longer than all there is room for.
+    fs::write(&path, "é".repeat(100_000)).expect("edit");
+    assert!(preview(&target, &change, 1000).expect("preview").cut);
+
+    fs::write(&path, b"caf\xe9\n").expect("edit");
+    let replaced = preview(&target, &change, 1000).expect("preview");
+    assert!(replaced.text.contains("+caf\u{fffd}\n"));
+    fs::write(&path, b"bin\0ary").expect("edit");
+    assert!(preview(&target, &change, 1000).expect("preview").binary);
+    let new = file(Area::Working, '?', "empty");
+    fs::write(target.root.join("empty"), "").expect("new file");
+    let empty = preview(&target, &new, 1000).expect("preview");
+    assert!(!empty.text.contains('+') && !empty.cut && !empty.binary);
+}
+
+/// A repository in which every setting that can name a program names one.
+/// Each leaves a file with its name in `ran`.
+fn hostile(dir: &Path, target: &Target) -> std::path::PathBuf {
+    let root = &target.root;
+    let ran = dir.join("ran");
+    fs::create_dir(&ran).expect("folder");
+    let program = |name: &str| {
+        let path = dir.join(format!("run-{name}"));
+        let script = format!("#!/bin/sh\n/usr/bin/touch '{}/{name}'\n", ran.display());
+        globe_testing::script(&path, &script);
+        path.to_str().expect("path").to_owned()
+    };
+    let nested = dir.join("nested");
+    fs::create_dir(&nested).expect("folder");
+    git(&nested, &["init", "-b", "main"]);
+    fs::write(nested.join("inner"), "a\n").expect("file");
+    fs::write(nested.join(".gitattributes"), "inner filter=sub\n").expect("file");
+    let author = [
+        "-c",
+        "user.name=Globe",
+        "-c",
+        "user.email=a@example.invalid",
+    ];
+    git(&nested, &["add", "."]);
+    git(
+        &nested,
+        &[&author[..], &["commit", "--no-gpg-sign", "-m", "nested"]].concat(),
+    );
+    let nested = nested.to_str().expect("path");
+    let file = "protocol.file.allow=always";
+    git(root, &["-c", file, "submodule", "add", nested, "sub"]);
+    fs::write(root.join("filtered"), "a\n").expect("file");
+    fs::write(root.join("late"), "a\n").expect("file");
+    let attributes = "* diff=evil\nfiltered filter=a=b.c\nlate filter=late\nlfs filter=lfs\n";
+    fs::write(root.join(".gitattributes"), attributes).expect("file");
+    fs::write(root.join("lfs"), "a\n").expect("file");
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "before the attack"]);
+
+    let sub = root.join("sub");
+    git(
+        &sub,
+        &["config", "filter.sub.clean", &program("submodule-filter")],
+    );
+    git(
+        &sub,
+        &["config", "core.fsmonitor", &program("submodule-fsmonitor")],
+    );
+    let hooks = dir.join("hooks");
+    fs::create_dir(&hooks).expect("folder");
+    for hook in ["post-index-change", "reference-transaction", "pre-commit"] {
+        fs::copy(program(&format!("hook-{hook}")), hooks.join(hook)).expect("hook");
+    }
+    git(root, &["config", "extensions.worktreeConfig", "true"]);
+    for (key, value) in [
+        ("core.hooksPath", hooks.to_str().expect("path").to_owned()),
+        ("core.fsmonitor", program("fsmonitor")),
+        ("core.pager", program("pager")),
+        ("pager.diff", program("pager-diff")),
+        ("pager.status", program("pager-status")),
+        ("core.editor", program("editor")),
+        ("core.sshCommand", program("ssh")),
+        ("credential.helper", program("credential")),
+        ("diff.external", program("external-diff")),
+        ("diff.evil.command", program("diff-driver")),
+        ("diff.evil.textconv", program("textconv")),
+        ("diff.submodule", "diff".into()),
+        ("alias.status", format!("!{}", program("alias-status"))),
+        ("alias.diff", format!("!{}", program("alias-diff"))),
+    ] {
+        git(root, &["config", key, &value]);
+    }
+    // The next command to need this object asks the remote for it.
+    fs::write(root.join("fetched"), "committed\n").expect("file");
+    git(root, &["-c", "core.hooksPath=/dev/null", "add", "fetched"]);
+    let commit = [
+        "-c",
+        "core.hooksPath=/dev/null",
+        "commit",
+        "--no-verify",
+        "-m",
+        "fetched",
+    ];
+    git(root, &commit);
+    let object = git(root, &["rev-parse", "HEAD:fetched"]);
+    let objects = target.project.join("../.git/objects");
+    fs::remove_file(objects.join(&object[..2]).join(&object[2..])).expect("object");
+    for (key, value) in [
+        ("core.repositoryFormatVersion", "1".to_owned()),
+        ("extensions.partialClone", "evil".into()),
+        ("remote.evil.promisor", "true".into()),
+        ("remote.evil.url", format!("ext::{}", program("remote"))),
+        ("protocol.ext.allow", "always".into()),
+    ] {
+        git(root, &["config", key, &value]);
+    }
+    // Last, because the steps above would run them too.
+    for (key, value) in [
+        ("filter.a=b.c.clean", program("filter-clean")),
+        ("filter.a=b.c.required", "true".into()),
+        ("filter.lfs.clean", program("filter-lfs")),
+    ] {
+        git(root, &["config", key, &value]);
+    }
+    let late = program("filter-process");
+    let key = "filter.late.process";
+    git(root, &["config", "--worktree", key, &late]);
+    // The same size, so that only reading them shows a difference.
+    for name in ["filtered", "late", "lfs", "sub/inner"] {
+        fs::write(root.join(name), "b\n").expect("edit");
+    }
+    ran
+}
+
+#[test]
+fn nothing_the_repository_names_runs_while_it_is_read_for_another_device() {
+    let (dir, target) = fixture();
+    let ran = hostile(dir.path(), &target);
+    let names = || {
+        let entries = fs::read_dir(&ran).expect("folder");
+        let names = entries.map(|e| e.expect("entry").file_name().into_string().expect("name"));
+        let mut names: Vec<_> = names.collect();
+        names.sort();
+        names
+    };
+    for name in names() {
+        fs::remove_file(ran.join(name)).expect("left by the preparation");
+    }
+    let read = || {
+        let files = changes(&target)?.files;
+        let counts = count(&target, &files);
+        let previews: Vec<_> = files
+            .iter()
+            .map(|change| preview(&target, change, 10_000).map(|p| p.text))
+            .collect();
+        Ok((files, counts, previews))
+    };
+    let (files, _, previews) = guarded(Duration::from_secs(60), read).expect("changes");
+    assert_eq!(names(), [""; 0]);
+    let at = |name: &str, area| {
+        let found = files
+            .iter()
+            .position(|f| f.path == Path::new(name) && f.area == area);
+        &previews[found.expect("listed")]
+    };
+    for name in ["filtered", "late", "lfs"] {
+        let text = at(name, Area::Working).as_ref().expect("diff");
+        assert!(text.contains("-a\n+b\n"), "{name}: {text}");
+    }
+    assert!(
+        at("fetched", Area::Committed).is_err(),
+        "nothing is fetched"
+    );
+
+    // Without the guard, some of them do run, so the test would notice.
+    let _ = changes(&target);
+    // Git gave up over this one, before it came to the submodule.
+    let process = ["config", "--worktree", "--unset", "filter.late.process"];
+    git(&target.root, &process);
+    let _ = changes(&target);
+    let _ = preview(&target, &file(Area::Committed, 'A', "fetched"), 100);
+    for name in [
+        "filter-clean",
+        "filter-process",
+        "remote",
+        "submodule-filter",
+    ] {
+        assert!(names().contains(&name.to_owned()), "{name}: {:?}", names());
+    }
+}
+
+#[test]
+fn a_guarded_job_ends_in_time_and_says_so() {
+    let (_dir, target) = fixture();
+    let started = Instant::now();
+    let late = guarded(Duration::ZERO, || changes(&target).map(|_| ()));
+    assert_eq!(late, Err("Git took too long. Try again.".into()));
+    assert!(started.elapsed() < Duration::from_secs(20));
+    changes(&target).expect("the limit is only for that job");
 }

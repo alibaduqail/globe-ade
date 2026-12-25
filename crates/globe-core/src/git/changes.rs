@@ -1,9 +1,10 @@
 use super::{
     Area, Change, Changes, Target,
-    command::{error, git, lines, run, tail, text},
+    command::{LIMIT, error, git, lines, run, run_to, tail, text},
     validate,
     worktree::{ancestor, head},
 };
+use crate::process::Limit;
 use std::{
     ffi::OsStr,
     fs,
@@ -13,8 +14,11 @@ use std::{
     process::Output,
 };
 
+mod preview;
 #[cfg(test)]
 mod tests;
+
+pub use preview::{Lines, Preview, count, preview};
 
 fn local_files(root: &Path) -> Result<Vec<Change>, String> {
     let status = git(
@@ -166,7 +170,19 @@ fn check_file(target: &Target, change: &Change) -> Result<(), String> {
     Ok(())
 }
 
-pub fn diff(target: &Target, change: &Change) -> Result<String, String> {
+/// What `git diff` compares for an area.
+fn area(target: &Target, which: Area) -> Vec<&OsStr> {
+    match which {
+        Area::Working => Vec::new(),
+        Area::Staged => vec!["--cached".as_ref()],
+        Area::Committed => ["--end-of-options", &target.tree.start, "HEAD"]
+            .map(OsStr::new)
+            .to_vec(),
+    }
+}
+
+/// The diff of one file, for [`split`].
+fn patch(target: &Target, change: &Change, limit: Limit) -> Result<Vec<u8>, String> {
     check_file(target, change)?;
     let untracked = change.kind == '?';
     let mut args = vec![OsStr::new("diff")];
@@ -186,13 +202,7 @@ pub fn diff(target: &Target, change: &Change) -> Result<String, String> {
         ]
         .map(OsStr::new),
     );
-    match change.area {
-        Area::Working => {}
-        Area::Staged => args.push("--cached".as_ref()),
-        Area::Committed => {
-            args.extend(["--end-of-options", &target.tree.start, "HEAD"].map(OsStr::new))
-        }
-    }
+    args.extend(area(target, change.area));
     args.push("--".as_ref());
     let relative = Path::new(".").join(&change.path);
     if untracked {
@@ -201,19 +211,28 @@ pub fn diff(target: &Target, change: &Change) -> Result<String, String> {
     } else {
         args.push(change.path.as_os_str());
     }
-    let output = run(&target.root, &args)?;
-    if !(output.status.success() || untracked && output.status.code() == Some(1)) {
+    let output = run_to(&target.root, &args, limit)?;
+    // Git can't write on once enough of it is read.
+    let enough = matches!(limit, Limit::Prefix(most) if output.stdout.len() == most);
+    if !(enough || output.status.success() || untracked && output.status.code() == Some(1)) {
         return Err(error(&output));
     }
+    Ok(output.stdout)
+}
+
+/// Whether the file is binary, and the unified patch.
+fn split(output: &[u8]) -> Option<(bool, &[u8])> {
     // --numstat -z marks binary files with two dashes. A double NUL
     // separates that machine-readable prefix from the unified patch.
-    let bytes = output.stdout;
-    let separator = bytes
-        .windows(2)
-        .position(|pair| pair == b"\0\0")
-        .ok_or("No patch is available. Refresh changes and try again.")?;
-    let patch = &bytes[separator + 2..];
-    if bytes.starts_with(b"-\t-\t") || patch.contains(&0) {
+    let separator = output.windows(2).position(|pair| pair == b"\0\0")?;
+    Some((output.starts_with(b"-\t-\t"), &output[separator + 2..]))
+}
+
+pub fn diff(target: &Target, change: &Change) -> Result<String, String> {
+    let output = patch(target, change, Limit::Complete(LIMIT))?;
+    let (binary, patch) =
+        split(&output).ok_or("No patch is available. Refresh changes and try again.")?;
+    if binary || patch.contains(&0) {
         return Err("Binary file. No text preview is available.".into());
     }
     if patch.len() > 256 * 1024 || patch.split_inclusive(|&b| b == b'\n').count() > 4000 {

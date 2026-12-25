@@ -74,6 +74,7 @@ mod tests {
             task: None,
             text,
             needs_user: false,
+            reply: None,
         };
         let said = Say::Did {
             space: "s".into(),

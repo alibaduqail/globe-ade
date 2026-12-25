@@ -1,10 +1,30 @@
 //! Who a text mentions with `@name`. Code, addresses and links mention nobody.
 
+use std::ops::Range;
+
 /// Whether `text` mentions `name`.
 pub(super) fn mentions(text: &str, name: &str) -> bool {
+    find(text).iter().any(|(_, found)| is(found, name))
+}
+
+/// Whether a name that was found means `name`.
+pub(super) fn is(found: &str, name: &str) -> bool {
+    found.to_lowercase() == name.to_lowercase()
+}
+
+/// Every `@name` in `text`, with where it stands. Nobody may go by that name.
+pub(super) fn find(text: &str) -> Vec<(Range<usize>, &str)> {
+    if !text.contains('@') {
+        return Vec::new();
+    }
     let prose = without_code(text);
-    prose.split(char::is_whitespace).any(|word| {
-        word.match_indices('@').any(|(at, _)| {
+    let mut found = Vec::new();
+    let mut from = 0;
+    for word in prose.split_inclusive(char::is_whitespace) {
+        let start = from;
+        from += word.len();
+        let word = word.trim_end();
+        for (at, _) in word.match_indices('@') {
             let (before, after) = (
                 word.get(..at).unwrap_or(""),
                 word.get(at + 1..).unwrap_or(""),
@@ -14,79 +34,85 @@ pub(super) fn mentions(text: &str, name: &str) -> bool {
                 || before.starts_with("www.")
                 || before.ends_with(|c: char| joins(c) || "./+%=&?#@".contains(c))
             {
-                return false;
+                continue;
             }
             let end = after.find(|c| !joins(c)).unwrap_or(after.len());
-            let (found, rest) = after.split_at(end);
             // `@name.example`, `@name/package` and `@name@host` are other things.
-            let mut rest = rest.chars();
+            let mut rest = after.get(end..).unwrap_or("").chars();
             let longer =
                 matches!(rest.next(), Some('.' | '/' | '@')) && rest.next().is_some_and(joins);
-            !name.is_empty() && !longer && found.to_lowercase() == name.to_lowercase()
-        })
-    })
+            let name = start + at + 1..start + at + 1 + end;
+            if let Some(name) = text.get(name.clone()).filter(|_| end > 0 && !longer) {
+                found.push((start + at..start + at + 1 + end, name));
+            }
+        }
+    }
+    found
 }
 
 fn joins(c: char) -> bool {
     c.is_alphanumeric() || c == '-' || c == '_'
 }
 
-/// The text with its code blocks and code spans taken out.
+/// The text with its code blocks and code spans painted over, so that what is
+/// left stands where it did.
 // ponytail: knows fences, indented blocks and spans, not nesting in lists. A
 // mention it misses waits for the next read. Use a Markdown parser if that hurts.
 fn without_code(text: &str) -> String {
-    let mut prose = String::new();
-    let mut paragraph = String::new();
+    let mut prose = String::with_capacity(text.len());
+    // Where the open paragraph began. An indented line is code only where none is.
+    let mut open: Option<usize> = None;
     let mut fence: Option<(char, usize)> = None;
-    // An indented line is code only where no paragraph is open.
-    let mut open = false;
-    for line in text.lines() {
-        let bare = line.trim_start_matches(['>', ' ', '\t']);
+    let mut at = 0;
+    let close = |open: &mut Option<usize>, at: usize, prose: &mut String| {
+        if let Some(paragraph) = open.take().and_then(|start| text.get(start..at)) {
+            spans(paragraph, prose);
+        }
+    };
+    for line in text.split_inclusive('\n') {
+        let start = at;
+        at += line.len();
+        let bare = line.trim_start_matches(['>', ' ', '\t']).trim_end();
         let mark = bare.chars().next().filter(|c| *c == '`' || *c == '~');
         let run = mark.map_or(0, |mark| bare.chars().take_while(|c| *c == mark).count());
         let rest = bare.get(run..).unwrap_or("");
-        if let Some((open, length)) = fence {
-            if mark == Some(open) && run >= length && rest.trim().is_empty() {
+        let code = if let Some((mark_of, length)) = fence {
+            if mark == Some(mark_of) && run >= length && rest.trim().is_empty() {
                 fence = None;
             }
-            continue;
-        }
-        if let Some(mark) = mark
+            true
+        } else if let Some(mark) = mark
             && run >= 3
             && !(mark == '`' && rest.contains('`'))
         {
             fence = Some((mark, run));
-            spans(&std::mem::take(&mut paragraph), &mut prose);
-            open = false;
-            continue;
+            true
+        } else {
+            bare.is_empty()
+                || open.is_none() && (line.starts_with("    ") || line.starts_with('\t'))
+        };
+        if code {
+            close(&mut open, start, &mut prose);
+            prose.extend(line.bytes().map(|_| ' '));
+        } else {
+            open.get_or_insert(start);
         }
-        if bare.is_empty() {
-            spans(&std::mem::take(&mut paragraph), &mut prose);
-            open = false;
-            continue;
-        }
-        if !open && (line.starts_with("    ") || line.starts_with('\t')) {
-            continue;
-        }
-        open = true;
-        paragraph.push_str(line);
-        paragraph.push('\n');
     }
-    spans(&paragraph, &mut prose);
+    close(&mut open, at, &mut prose);
     prose
 }
 
-/// Adds a paragraph without its code spans. A span ends at a run of as many
-/// backticks as it began with. Without one, the backticks are plain text.
+/// Adds a paragraph with its code spans painted over. A span ends at a run of as
+/// many backticks as it began with. Without one, the backticks are plain text.
 fn spans(mut text: &str, prose: &mut String) {
     while let Some(start) = text.find('`') {
         let (before, rest) = text.split_at(start);
         prose.push_str(before);
         let inside = rest.trim_start_matches('`');
         let length = rest.len() - inside.len();
-        // Stands for the code, so that what is around it stays apart.
-        prose.push('`');
         text = after_run(inside, length).unwrap_or(inside);
+        // Stands for the code, so that what is around it stays apart.
+        prose.extend(std::iter::repeat_n('`', rest.len() - text.len()));
     }
     prose.push_str(text);
 }

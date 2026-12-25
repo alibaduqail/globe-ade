@@ -4,7 +4,8 @@
 use super::{
     Board, By, TaskId, Team,
     conductor::page,
-    state::{Agent, Fact, State, TaskState},
+    fact::{Agent, Fact, TaskState},
+    state::State,
     words,
 };
 use serde_json::{Map, Value, json};
@@ -68,7 +69,11 @@ const TOOLS: [Tool; 8] = [
     Tool {
         name: "board_post",
         has: [true, true, false],
-        fields: &[field("text", Kind::Text), optional("task", Kind::Number)],
+        fields: &[
+            field("text", Kind::Text),
+            optional("task", Kind::Number),
+            optional("reply", Kind::Number),
+        ],
     },
     Tool {
         name: "task_assign",
@@ -269,7 +274,7 @@ impl Board {
                     Agent::Task(own) => Some(task.unwrap_or(own)),
                     Agent::Main => task,
                 };
-                let seq = self.add(by, self.post(task, text))?;
+                let seq = self.add(by, self.post(task, text, given.number("reply")))?;
                 Ok(format!("Posted as #{seq}."))
             }
             "task_assign" => self.assign(by, given.text("seat"), given.text("title"), text),

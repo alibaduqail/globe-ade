@@ -102,6 +102,7 @@ impl Scene {
             task,
             text: text.into(),
             needs_user: false,
+            reply: None,
         };
         self.board.user(&id, fact).unwrap();
     }

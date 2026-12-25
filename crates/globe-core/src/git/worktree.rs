@@ -1,11 +1,13 @@
 use super::{
     Changes, Repository, Stop, Target, Unusable, Worktree,
+    changes::status,
     command::{error, git, git_long, run, text},
 };
 use std::{
+    collections::BTreeSet,
     ffi::OsStr,
     fs,
-    os::unix::ffi::OsStrExt,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
 };
 
@@ -273,7 +275,7 @@ pub fn create(
 }
 
 /// Makes the folder of a thread again after somebody deleted it, on the branch
-/// it had. What was never committed is lost, and so says [`Unusable::Gone`].
+/// it had last. What was never committed is lost, and so says [`Unusable::Gone`].
 pub fn recreate(target: &Target, stop: &Stop) -> Result<Worktree, String> {
     let Target {
         project,
@@ -284,20 +286,15 @@ pub fn recreate(target: &Target, stop: &Stop) -> Result<Worktree, String> {
         return Err("This thread’s folder is back. Send your message again.".into());
     }
     let commit = commit_id(&tree.start)?;
+    let branch = last_branch(target);
     let parent = root.parent().ok_or("Missing worktree parent folder.")?;
     fs::create_dir_all(parent).map_err(|e| format!("Cannot create {}. {e}", parent.display()))?;
     // Git still lists the deleted folder, and refuses to add it twice.
     unregister(project, root);
-    let made = if tip(project, &tree.branch)?.is_some() {
-        add(project, root, &[], &tree.branch, stop)
+    let made = if tip(project, &branch)?.is_some() {
+        add(project, root, &[], &branch, stop)
     } else {
-        add(
-            project,
-            root,
-            &["--no-track", "-b", &tree.branch],
-            commit,
-            stop,
-        )
+        add(project, root, &["--no-track", "-b", &branch], commit, stop)
     };
     made.map_err(|why| {
         let elsewhere = ["already used by worktree at ", "already checked out at "]
@@ -305,15 +302,25 @@ pub fn recreate(target: &Target, stop: &Stop) -> Result<Worktree, String> {
             .find_map(|said| why.split_once(said));
         match elsewhere {
             Some((_, path)) => format!(
-                "{} is open in another folder, {}. Switch that folder to a different branch, then try again.",
-                tree.branch,
+                "{branch} is open in another folder, {}. Switch that folder to a different branch, then try again.",
                 path.trim_matches('\'')
             ),
             None => why,
         }
     })?;
     validate(target)?;
-    Ok(tree.clone())
+    Ok(Worktree {
+        branch,
+        ..tree.clone()
+    })
+}
+
+/// The branch that Git last saw in the folder of a thread. The agent or the user
+/// may have renamed it since Globe looked.
+fn last_branch(target: &Target) -> String {
+    let entry = registration(&target.project, &target.root).ok().flatten();
+    let branch = entry.as_deref().and_then(|entry| field(entry, BRANCH));
+    branch.unwrap_or(&target.tree.branch).to_owned()
 }
 
 /// `git worktree add`, which leaves nothing behind when it fails. The caller has
@@ -347,30 +354,49 @@ fn unregister(project: &Path, root: &Path) {
 /// before any thread knew of it. Returns false for anything else.
 fn clear_unused(project: &Path, root: &Path, start: &str) -> Result<bool, String> {
     let root = canonical(root)?;
-    let list = text(
-        project,
-        &["worktree", "list", "--porcelain"].map(OsStr::new),
-    )?;
-    let Some(entry) = list.split("\n\n").find(|entry| {
-        let path = entry
-            .lines()
-            .find_map(|line| line.strip_prefix("worktree "));
-        path.is_some_and(|path| canonical(Path::new(path)).is_ok_and(|path| path == root))
-    }) else {
+    let Some(entry) = registration(project, &root)? else {
         return Ok(false);
     };
-    let field = |name| entry.lines().find_map(|line| line.strip_prefix(name));
-    let unfinished = field("locked ") == Some("initializing");
-    let head = field("HEAD ").unwrap_or_default();
+    let unfinished = field(&entry, "locked ") == Some("initializing");
+    let head = field(&entry, "HEAD ").unwrap_or_default();
     let nothing_new = ancestor(project, head, start).unwrap_or(false);
     if !nothing_new || !(unfinished || !dirty(&root)?) {
         return Ok(false);
     }
     unregister(project, &root);
-    if let Some(name) = field("branch refs/heads/") {
+    if let Some(name) = field(&entry, BRANCH) {
         delete_branch(project, name, head);
     }
     Ok(!root.exists())
+}
+
+const BRANCH: &str = "branch refs/heads/";
+
+/// What Git lists about the worktree at `root`, whether or not the folder is
+/// still there.
+fn registration(project: &Path, root: &Path) -> Result<Option<String>, String> {
+    // Git wrote down the real path, and the folder may have gone with its parents.
+    let real = |path: &Path| {
+        path.ancestors().find_map(|up| {
+            let rest = path.strip_prefix(up).ok()?;
+            Some(up.canonicalize().ok()?.join(rest))
+        })
+    };
+    let root = real(root);
+    let list = text(
+        project,
+        &["worktree", "list", "--porcelain"].map(OsStr::new),
+    )?;
+    let mut entries = list.split("\n\n");
+    let found = entries.find(|entry| {
+        let path = field(entry, "worktree ");
+        root.is_some() && path.and_then(|path| real(Path::new(path))) == root
+    });
+    Ok(found.map(str::to_owned))
+}
+
+fn field<'a>(entry: &'a str, name: &str) -> Option<&'a str> {
+    entry.lines().find_map(|line| line.strip_prefix(name))
 }
 
 /// Deletes a branch if it is still at this commit.
@@ -590,22 +616,26 @@ fn repository_of(project: &Path) -> Result<(PathBuf, PathBuf, PathBuf), String> 
     Ok((checkout.root, canonical(&checkout.common)?, checkout.subdir))
 }
 
+/// Nobody can tell a folder that was moved from one that was deleted, and
+/// [`recreate`] makes Git forget the one it had.
 fn gone(target: &Target) -> Result<String, String> {
-    let branch = &target.tree.branch;
-    Ok(if tip(&target.project, branch)?.is_some() {
+    let branch = last_branch(target);
+    let place = target.root.display();
+    Ok(if tip(&target.project, &branch)?.is_some() {
         format!(
-            "This thread’s folder was deleted or moved. Its branch {branch} is still in the project, without edits that were never committed."
+            "This thread’s folder was deleted or moved. If you moved it, put it back at {place}, because Git forgets it once Globe makes a new one. Its branch {branch} is still in the project, without edits that were never committed."
         )
     } else {
         format!(
-            "This thread’s folder and its branch {branch} were deleted. Globe can make both again, from the commit the thread started at."
+            "This thread’s folder was deleted or moved, and the project has no branch {branch} any more. If you moved the folder, put it back at {place}. Otherwise Globe can make both again, from the commit the thread started at."
         )
     })
 }
 
-fn preflight(root: &Path, base: &str, current: &str, incoming: &str) -> Result<(), String> {
+/// The commit or tree that a merge ends with.
+fn merged(root: &Path, base: &str, current: &str, incoming: &str) -> Result<String, String> {
     if ancestor(root, current, incoming)? {
-        return Ok(());
+        return Ok(incoming.to_owned());
     }
     let result = run(
         root,
@@ -633,44 +663,108 @@ fn preflight(root: &Path, base: &str, current: &str, incoming: &str) -> Result<(
     if !result.status.success() {
         return Err(error(&result));
     }
-
-    // Unlike a fast-forward, Git's ort merge can overwrite ignored files even
-    // with --no-overwrite-ignore. Inspect additions in the proposed tree.
     let merged = std::str::from_utf8(merged).map_err(|_| "Invalid merge tree.")?;
-    let added = git(
+    Ok(merged.to_owned())
+}
+
+/// Refuses a merge that conflicts, or that would write over a file of the user's.
+fn preflight(root: &Path, base: &str, current: &str, incoming: &str) -> Result<(), String> {
+    let merged = merged(root, base, current, incoming)?;
+    let changed = git(
         root,
         &[
             "diff",
-            "--name-only",
+            "--name-status",
             "-z",
-            "--diff-filter=A",
+            "--diff-filter=AD",
             "--no-renames",
             "--no-ext-diff",
             "--no-textconv",
             current,
-            merged,
+            &merged,
             "--",
         ]
         .map(OsStr::new),
     )?;
-    for file in added.split(|b| *b == 0).filter(|s| !s.is_empty()) {
-        let destination = root.join(OsStr::from_bytes(file));
-        let mut path = root.to_owned();
-        for part in Path::new(OsStr::from_bytes(file)) {
-            path.push(part);
-            match path.symlink_metadata() {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-                Ok(m) if m.is_dir() && path != destination => continue,
-                _ => {
-                    return Err(format!(
-                        "Merge could overwrite {}. Move it first.",
-                        path.display()
-                    ));
-                }
-            }
+    let (mut added, mut removed) = (Vec::new(), Vec::new());
+    let mut fields = changed.split(|b| *b == 0);
+    while let (Some(kind), Some(file)) = (fields.next(), fields.next()) {
+        let files = if kind == b"A" {
+            &mut added
+        } else {
+            &mut removed
+        };
+        files.push(Path::new(OsStr::from_bytes(file)));
+    }
+    match in_the_way(root, &added, &removed)? {
+        own if own.is_empty() => Ok(()),
+        own => Err(would_overwrite(&own)),
+    }
+}
+
+/// What is on disk at the place of a new file, or where one of its folders has
+/// to be.
+pub(super) fn occupied(root: &Path, file: &Path) -> Option<PathBuf> {
+    let mut place = PathBuf::new();
+    for part in file {
+        place.push(part);
+        match root.join(&place).symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Ok(meta) if meta.is_dir() && place != file => {}
+            _ => return Some(place),
         }
     }
-    Ok(())
+    None
+}
+
+/// What stands where these new files would go and that Git doesn't know, so that
+/// nothing could bring it back. Git looks for that itself, but in a merge that is
+/// no fast-forward it overwrites ignored files, even with --no-overwrite-ignore.
+/// `removed` goes away at the same time, such as the old spelling of a name.
+pub(super) fn in_the_way(
+    root: &Path,
+    added: &[&Path],
+    removed: &[&Path],
+) -> Result<Vec<PathBuf>, String> {
+    let places: BTreeSet<_> = added
+        .iter()
+        .filter_map(|file| occupied(root, file))
+        .collect();
+    let places: Vec<_> = places.into_iter().collect();
+    let identity = |file: &Path| {
+        let meta = root.join(file).symlink_metadata().ok()?;
+        (!meta.is_dir()).then(|| (meta.dev(), meta.ino()))
+    };
+    let mut own = Vec::new();
+    for places in places.chunks(100) {
+        let list = |options: &[&str]| {
+            let options = options.iter().map(OsStr::new);
+            let paths = places.iter().map(|place| place.as_os_str());
+            git(root, &options.chain(paths).collect::<Vec<_>>())
+        };
+        let known = list(&["ls-files", "-z", "--"])?;
+        let unknown = list(&["ls-files", "--others", "-z", "--"])?;
+        own.extend(places.iter().filter(|place| {
+            let has = |files: &[u8]| {
+                let mut files = files.split(|b| *b == 0).map(OsStr::from_bytes);
+                files.any(|file| Path::new(file).starts_with(place))
+            };
+            let leaves = || {
+                let here = identity(place);
+                here.is_some() && removed.iter().any(|file| identity(file) == here)
+            };
+            has(&unknown) || !has(&known) && !leaves()
+        }));
+    }
+    Ok(own.into_iter().cloned().collect())
+}
+
+pub(super) fn would_overwrite(own: &[PathBuf]) -> String {
+    let own: Vec<_> = own.iter().map(PathBuf::as_path).collect();
+    format!(
+        "Your project folder has files of its own where this thread adds some: {}. Move them away first, so that nothing of yours gets lost.",
+        name_files(&own)
+    )
 }
 
 /// The first few files, for a sentence.
@@ -686,8 +780,9 @@ pub(super) fn name_files(files: &[&Path]) -> String {
     }
 }
 
-/// Merges the thread's branch into its base, in the project's own folder. That
-/// folder has no uncommitted work when this starts, and is as it was if this fails.
+/// Merges the thread's branch into its base, in the project's own folder. No file
+/// that Git knows has an edit there when this starts, and the folder is as it was
+/// if this fails. Files that Git doesn't know stay as they are.
 pub fn merge(target: &Target, reviewed: &Changes, stop: &Stop) -> Result<(), String> {
     let base = target.tree.base.as_deref().ok_or(
         "This thread started from a commit without a branch, so there is no branch to merge into.",
@@ -698,7 +793,7 @@ pub fn merge(target: &Target, reviewed: &Changes, stop: &Stop) -> Result<(), Str
     lock.lock()
         .map_err(|e| format!("Cannot lock the project for merge. {e}"))?;
     let root = &original.root;
-    let ready = || -> Result<(String, String, String), String> {
+    let ready = || -> Result<([String; 3], BTreeSet<PathBuf>), String> {
         let place = validate(target)?;
         let branch = place.on_branch()?.to_owned();
         if branch == base {
@@ -720,24 +815,31 @@ pub fn merge(target: &Target, reviewed: &Changes, stop: &Stop) -> Result<(), Str
                 root.display()
             ));
         }
-        if dirty(root)? {
+        let (own, edited): (Vec<_>, Vec<_>) =
+            (status(root, &[])?.files.into_iter()).partition(|file| file.kind == '?');
+        if !edited.is_empty() {
+            let edited: Vec<_> = edited.iter().map(|file| file.path.as_path()).collect();
             return Err(format!(
-                "{} has changes that aren’t committed. Commit them or move them away, then merge.",
-                root.display()
+                "{} has changes that aren’t committed: {}. Commit them or move them away, then merge.",
+                root.display(),
+                name_files(&edited)
             ));
         }
-        Ok((branch, incoming, checkout.head()?))
+        let own = own.into_iter().map(|file| file.path).collect();
+        Ok(([branch, incoming, checkout.head()?], own))
     };
-    let (branch, incoming, current) = ready()?;
+    let (commits, _) = ready()?;
+    let [branch, incoming, current] = &commits;
     // The base dropped a commit that this branch would bring back.
     let start = &target.tree.start;
-    if ancestor(root, start, &incoming).unwrap_or(false) && !ancestor(root, start, &current)? {
+    if ancestor(root, start, incoming).unwrap_or(false) && !ancestor(root, start, current)? {
         return Err(format!(
             "{base} no longer has the commit this thread started at, and merging would bring it back. Ask the agent to rebase this thread onto {base}."
         ));
     }
-    preflight(root, base, &current, &incoming)?;
-    if ready()? != (branch.clone(), incoming.clone(), current.clone()) {
+    preflight(root, base, current, incoming)?;
+    let (now, own) = ready()?;
+    if now != commits {
         return Err("A branch changed during the merge check. Try again.".into());
     }
     let merged = git_long(
@@ -759,18 +861,22 @@ pub fn merge(target: &Target, reviewed: &Changes, stop: &Stop) -> Result<(), Str
     let Err(why) = merged else {
         return Ok(());
     };
-    if ancestor(root, &incoming, "HEAD")? {
+    if ancestor(root, incoming, "HEAD")? {
         // Only a hook that runs after the merge failed or was stopped.
         return Ok(());
     }
-    // A hook refused, or the merge was stopped. Nothing here was uncommitted.
+    // A hook refused, or the merge was stopped. No file that Git knows had an edit.
     let _ = git(root, &["merge", "--abort"].map(OsStr::new));
-    Err(if dirty(root)? {
-        format!(
-            "{why}\nNothing was merged, but {} has changes now. Look at them before you go on.",
-            root.display()
-        )
-    } else {
+    let left = status(root, &[])?.files.into_iter().map(|file| file.path);
+    let left: Vec<_> = left.filter(|path| !own.contains(path)).collect();
+    Err(if left.is_empty() {
         format!("{why}\nNothing was merged.")
+    } else {
+        let left: Vec<_> = left.iter().map(PathBuf::as_path).collect();
+        format!(
+            "{why}\nNothing was merged, but {} has changes now: {}. Look at them before you go on.",
+            root.display(),
+            name_files(&left)
+        )
     })
 }

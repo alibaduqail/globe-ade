@@ -5,7 +5,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use globe_core::{
-    git::{Stop, Target, Workspace, changes, commit, create},
+    git::{Stop, Target, Workspace, bring_home, changes, commit, create, init},
     login_shell,
     runtime::{Settings, Update, start_claude},
     session::{Event, Session},
@@ -145,4 +145,44 @@ fn a_shell_that_fails_leaves_the_usual_folders() {
     let folders: Vec<_> = env::split_paths(&path).collect();
     assert_eq!(folders[0], Path::new("/opt/homebrew/bin"));
     assert_eq!(folders[1], Path::new("/usr/local/bin"));
+}
+
+/// Git would take a name in the project's own settings over the one that the
+/// user gives it later.
+#[test]
+fn a_new_project_does_not_write_down_a_name_that_globe_made_up() {
+    const NAME: &str = "a_new_project_does_not_write_down_a_name_that_globe_made_up";
+    if env::var_os(CHILD).is_none() {
+        let dir = tempfile::tempdir().expect("a home folder");
+        let home = dir.path().canonicalize().expect("its real path");
+        return from_the_dock(NAME, &home, "");
+    }
+    let home = env::home_dir().expect("a home folder");
+    let settings = home.join(".gitconfig");
+    // Whatever this computer is called, Git guesses no address from that.
+    fs::write(&settings, "[user]\n\tuseConfigOnly = true\n").expect("settings");
+    let project = home.join("bakery");
+    fs::create_dir(&project).expect("a folder");
+    init(&project).expect("a project without a known author");
+    let root = home.join("copy");
+    let tree = create(&project, &root, "globe/x", None, &Stop::default()).expect("a copy");
+    let target = Target {
+        project: project.clone(),
+        root,
+        tree,
+    };
+    let add = |file: &str| {
+        fs::write(target.root.join(file), file).expect("a change");
+        let work = changes(&target).expect("work");
+        bring_home(&target, &work, file, &Stop::default()).expect("no name is needed");
+        let last = ["log", "-1", "--format=%an <%ae>"];
+        let mut git = Command::new("/usr/bin/git");
+        let output = git.args(last).current_dir(&project).output();
+        let name = output.expect("run Git").stdout;
+        String::from_utf8(name).expect("a name").trim().to_owned()
+    };
+    assert!(add("one").ends_with("@localhost>"));
+    let known = "[user]\n\tname = Mira\n\temail = mira@example.invalid\n";
+    fs::write(&settings, known).expect("settings");
+    assert_eq!(add("two"), "Mira <mira@example.invalid>");
 }

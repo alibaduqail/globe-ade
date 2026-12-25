@@ -251,14 +251,23 @@ fn merge_fast_forwards_only_after_both_checkouts_are_clean() {
     commit(&task.root, "src/file", "finished");
     assert!(super::merge(&task, &reviewed, &Stop::default()).is_err());
     assert_eq!(git(&original, &["rev-parse", "HEAD"]), task.tree.start);
-    fs::write(original.join("local"), "keep").expect("edit");
-    assert!(merge(&task).is_err());
-    assert_eq!(git(&original, &["rev-parse", "HEAD"]), task.tree.start);
-    assert_eq!(
-        fs::read_to_string(original.join("local")).expect("read"),
-        "keep"
+    for staged in [false, true] {
+        fs::write(original.join("src/file"), "keep").expect("edit");
+        if staged {
+            git(&original, &["add", "src/file"]);
+        }
+        let why = merge(&task).expect_err("an edit");
+        assert!(why.contains("aren’t committed: src/file"), "{why}");
+        assert_eq!(git(&original, &["rev-parse", "HEAD"]), task.tree.start);
+        assert_eq!(
+            fs::read_to_string(original.join("src/file")).expect("read"),
+            "keep"
+        );
+    }
+    git(
+        &original,
+        &["restore", "--staged", "--worktree", "src/file"],
     );
-    fs::remove_file(original.join("local")).expect("clean");
     merge(&task).expect("merge");
     assert_eq!(
         git(&original, &["rev-parse", "HEAD"]),
@@ -327,6 +336,131 @@ fn divergent_merge_cannot_replace_ignored_local_files() {
     );
     assert!(git(&original, &["status", "--porcelain"]).is_empty());
     assert!(!original.join(".git/MERGE_HEAD").exists());
+}
+
+/// Everything a failed merge could change: the commit, the index, what Git says
+/// about each file, and a merge left half done.
+fn state(root: &Path) -> [String; 4] {
+    [
+        git(root, &["rev-parse", "HEAD"]),
+        git(root, &["ls-files", "--stage"]),
+        git(root, &["status", "--porcelain", "--ignored", "-uall"]),
+        root.join(".git/MERGE_HEAD").exists().to_string(),
+    ]
+}
+
+#[test]
+fn a_merge_keeps_the_files_that_git_does_not_know() {
+    for diverged in [false, true] {
+        let temp = tempdir().expect("temp");
+        let original = project(&temp);
+        fs::write(original.join(".git/info/exclude"), "*.env\n").expect("ignore");
+        let task = start(&original, "task");
+        commit(&task.root, "src/file", "finished");
+        commit(&task.root, "new", "theirs");
+        if diverged {
+            commit(&original, "other", "meanwhile");
+        }
+        let mine = ["list.txt", "src/notes", "secret.env"];
+        for file in mine {
+            fs::write(original.join(file), "mine").expect("own file");
+        }
+        merge(&task).expect("merge");
+        let read = |file: &str| fs::read_to_string(original.join(file)).expect(file);
+        assert_eq!([read("src/file"), read("new")], ["finished", "theirs"]);
+        assert_eq!(mine.map(read), ["mine"; 3]);
+    }
+}
+
+#[test]
+fn a_merge_never_overwrites_a_file_that_git_does_not_know() {
+    // What the user has, and what the thread adds.
+    let clashes = [
+        ("new", "new"),
+        ("folder/new", "folder/new"),
+        ("folder", "folder/new"),
+        ("folder/deep/own", "folder"),
+    ];
+    for diverged in [false, true] {
+        for ignored in [false, true] {
+            for (mine, theirs) in clashes {
+                let case = format!("{mine} {theirs} {diverged} {ignored}");
+                let temp = tempdir().expect("temp");
+                let original = project(&temp);
+                let task = start(&original, "task");
+                let below = |root: &Path, file: &str| {
+                    fs::create_dir_all(root.join(file).parent().expect("folder")).expect(file)
+                };
+                below(&task.root, theirs);
+                commit(&task.root, theirs, "theirs");
+                commit(&task.root, "src/file", "finished");
+                if diverged {
+                    commit(&original, "other", "meanwhile");
+                }
+                if ignored {
+                    let rule = original.join(".git/info/exclude");
+                    fs::write(rule, "new\nfolder\n").expect("ignore");
+                }
+                below(&original, mine);
+                fs::write(original.join(mine), "mine").expect("own file");
+                let before = state(&original);
+                let why = merge(&task).expect_err(&case);
+                let place = if theirs.starts_with(mine) {
+                    mine
+                } else {
+                    theirs
+                };
+                assert!(why.contains(&format!("some: {place}. ")), "{case}: {why}");
+                assert_eq!(state(&original), before, "{case}");
+                let read = |file: &str| fs::read_to_string(original.join(file)).expect(file);
+                assert_eq!(
+                    (read(mine), read("src/file")),
+                    ("mine".into(), "initial".into())
+                );
+                // Out of the way, it goes.
+                fs::rename(original.join(mine), original.join("moved")).expect("move away");
+                if mine == "folder/deep/own" {
+                    fs::remove_dir_all(original.join("folder")).expect("empty folders");
+                }
+                merge(&task).expect(&case);
+                assert_eq!(
+                    (read(theirs), read("moved")),
+                    ("theirs".into(), "mine".into())
+                );
+            }
+        }
+    }
+}
+
+/// Only what Git doesn't know is in the way of a new file. The merge itself takes
+/// the rest away.
+#[test]
+fn a_merge_can_put_a_file_where_a_folder_was_and_change_the_case_of_a_name() {
+    for diverged in [false, true] {
+        let temp = tempdir().expect("temp");
+        let original = project(&temp);
+        fs::create_dir(original.join("pages")).expect("folder");
+        commit(&original, "pages/one", "one");
+        commit(&original, "readme.md", "read");
+        commit(&original, "plain", "file");
+        let task = start(&original, "task");
+        git(&task.root, &["rm", "-r", "--quiet", "pages", "plain"]);
+        git(&task.root, &["mv", "readme.md", "README.md"]);
+        commit(&task.root, "pages", "a file now");
+        fs::create_dir(task.root.join("plain")).expect("folder");
+        commit(&task.root, "plain/one", "a folder now");
+        if diverged {
+            commit(&original, "other", "meanwhile");
+        }
+        merge(&task).expect("merge");
+        let read = |file: &str| fs::read_to_string(original.join(file)).expect(file);
+        assert_eq!(
+            [read("pages"), read("plain/one")],
+            ["a file now", "a folder now"]
+        );
+        assert_eq!(git(&original, &["ls-files", "README.md"]), "README.md");
+        assert_eq!(git(&original, &["status", "--porcelain"]), "");
+    }
 }
 
 /// The branch a thread's folder is on, as every launch sees it.
@@ -414,7 +548,6 @@ fn a_hook_that_refuses_a_merge_leaves_the_project_as_it_was() {
     let task = start(&original, "task");
     commit(&task.root, "first", "one");
     commit(&original, "second", "two");
-    let head = git(&original, &["rev-parse", "HEAD"]);
     let hooks = temp.path().join("hooks");
     fs::create_dir(&hooks).expect("hooks");
     globe_testing::script(
@@ -425,14 +558,16 @@ fn a_hook_that_refuses_a_merge_leaves_the_project_as_it_was() {
         &original,
         &["config", "core.hooksPath", hooks.to_str().expect("path")],
     );
+    fs::write(original.join("own"), "mine").expect("own file");
+    let before = state(&original);
     let why = merge(&task).expect_err("refused");
     assert!(
         why.contains("Tests failed") && why.ends_with("Nothing was merged."),
         "{why}"
     );
-    assert_eq!(git(&original, &["rev-parse", "HEAD"]), head);
-    assert_eq!(git(&original, &["status", "--porcelain"]), "");
-    assert!(!original.join(".git/MERGE_HEAD").exists());
+    assert_eq!(state(&original), before);
+    let own = fs::read_to_string(original.join("own")).expect("own file");
+    assert_eq!(own, "mine");
 }
 
 #[test]
@@ -477,10 +612,56 @@ fn a_deleted_folder_comes_back_on_its_branch() {
     let Err(Unusable::Gone(why)) = validate(&task) else {
         panic!("not gone");
     };
-    assert!(why.contains("branch task were deleted"), "{why}");
+    assert!(why.contains("no branch task any more"), "{why}");
     recreate(&task, &Stop::default()).expect("recreate");
     assert_eq!(branch_at_launch(&task).as_deref(), Some("task"));
     assert_eq!(git(&task.root, &["rev-parse", "HEAD"]), task.tree.start);
+}
+
+/// The user can rename the branch in a terminal, and Globe hears of it only when
+/// it looks at the folder again.
+#[test]
+fn a_deleted_folder_comes_back_on_the_branch_it_had_last() {
+    let temp = tempdir().expect("temp");
+    let original = project(&temp);
+    let mut task = start(&original, "task");
+    commit(&task.root, "first", "one");
+    git(&task.root, &["branch", "-m", "tidy/name"]);
+    fs::remove_dir_all(&task.root).expect("delete");
+    let Err(Unusable::Gone(why)) = validate(&task) else {
+        panic!("not gone");
+    };
+    assert!(why.contains("Its branch tidy/name is still"), "{why}");
+    task.tree = recreate(&task, &Stop::default()).expect("recreate");
+    assert_eq!(task.tree.branch, "tidy/name");
+    assert_eq!(branch_at_launch(&task).as_deref(), Some("tidy/name"));
+    assert_eq!(
+        fs::read_to_string(task.root.join("first")).expect("read"),
+        "one"
+    );
+    assert_eq!(git(&original, &["branch", "--list", "task"]), "");
+}
+
+#[test]
+fn a_folder_that_was_only_moved_can_go_back_with_all_it_had() {
+    let temp = tempdir().expect("temp");
+    let original = project(&temp);
+    let task = start(&original, "task");
+    fs::write(task.root.join("src/file"), "staged").expect("edit");
+    git(&task.root, &["add", "src/file"]);
+    let moved = original.with_file_name("moved");
+    fs::rename(&task.root, &moved).expect("move");
+    let Err(Unusable::Gone(why)) = validate(&task) else {
+        panic!("not gone");
+    };
+    let place = task.root.display().to_string();
+    assert!(
+        why.contains("If you moved it") && why.contains(&place),
+        "{why}"
+    );
+    fs::rename(&moved, &task.root).expect("move back");
+    validate(&task).expect("usable again");
+    assert_eq!(git(&task.root, &["show", ":src/file"]), "staged");
 }
 
 #[test]

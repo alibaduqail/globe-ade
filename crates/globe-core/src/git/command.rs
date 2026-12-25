@@ -104,11 +104,37 @@ fn run_until(dir: &Path, args: &[&OsStr], stop: Option<&Stop>) -> Result<Output,
     if !runs_hooks(args) {
         cmd.args(["-c", "core.hooksPath=/dev/null"]);
     }
+    if matches!(command, Some("commit" | "merge")) {
+        cmd.args(stand_in(dir));
+    }
     cmd.args(args);
     match stop {
         None => bounded(&mut cmd, "Git", QUICK),
         Some(stop) => stoppable(&mut cmd, "Git", LONG, stop),
     }
+}
+
+/// The setting of a project that Globe made for someone whose name Git didn't
+/// know. It is no name itself, because Git would take one in a project's settings
+/// over the one that the user gives it later.
+pub(super) const STAND_IN: &str = "globe.standin";
+
+/// Who commits in such a project, as far as Git still has nothing to go by.
+fn stand_in(dir: &Path) -> Vec<String> {
+    let find = r"^(globe\.standin|user\.(name|email))$";
+    let find = ["config", "--name-only", "--get-regexp", find];
+    let known = text(dir, &find.map(OsStr::new)).unwrap_or_default();
+    let has = |key: &str| known.lines().any(|line| line == key);
+    if !has(STAND_IN) {
+        return Vec::new();
+    }
+    let name = std::env::var("USER").unwrap_or_else(|_| "me".into());
+    let email = format!("{name}@localhost");
+    [("user.name", name), ("user.email", email)]
+        .into_iter()
+        .filter(|(key, _)| !has(key))
+        .flat_map(|(key, value)| ["-c".into(), format!("{key}={value}")])
+        .collect()
 }
 
 /// The repository's own SSH command, which can name a key. Nobody could answer

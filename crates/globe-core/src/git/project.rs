@@ -3,9 +3,9 @@
 use super::{
     Area, Change, Changes, Stop, Target, changes,
     changes::status,
-    command::{git, run, text},
+    command::{STAND_IN, git, run, text},
     commit, merge, stage,
-    worktree::{Checkout, name_files},
+    worktree::{Checkout, in_the_way, name_files, would_overwrite},
 };
 use std::{
     collections::BTreeSet,
@@ -36,7 +36,7 @@ pub fn installed() -> bool {
 pub fn init(project: &Path) -> Result<(), String> {
     git(project, &["init", "--quiet"].map(OsStr::new))?;
     // Finder leaves this file in each folder it shows. It would count as an edit
-    // that isn't committed, and block every merge.
+    // that isn't committed.
     let exclude = project.join(".git/info/exclude");
     fs::create_dir_all(project.join(".git/info")).map_err(|e| e.to_string())?;
     #[expect(
@@ -47,10 +47,7 @@ pub fn init(project: &Path) -> Result<(), String> {
     // Git refuses to commit for someone it has no name for.
     let known = run(project, &["var", "GIT_COMMITTER_IDENT"].map(OsStr::new))?;
     if !known.status.success() {
-        let name = std::env::var("USER").unwrap_or_else(|_| "me".into());
-        let email = format!("{name}@localhost");
-        git(project, &["config", "user.name", &name].map(OsStr::new))?;
-        git(project, &["config", "user.email", &email].map(OsStr::new))?;
+        git(project, &["config", STAND_IN, "true"].map(OsStr::new))?;
     }
     let first = [
         "commit",
@@ -70,6 +67,9 @@ pub struct Standing {
     pub branch: Option<String>,
     /// Files with changes that no commit has. A new thread doesn't get them.
     pub uncommitted: Vec<PathBuf>,
+    /// Those that Git knows. A merge could write over an edit in one.
+    edited: Vec<PathBuf>,
+    root: PathBuf,
 }
 
 impl Standing {
@@ -104,14 +104,29 @@ impl Standing {
                 self.branch.as_deref().unwrap_or("no branch")
             ));
         }
-        if !self.uncommitted.is_empty() {
-            let files: Vec<_> = self.uncommitted.iter().map(PathBuf::as_path).collect();
+        if !self.edited.is_empty() {
+            let files: Vec<_> = self.edited.iter().map(PathBuf::as_path).collect();
             return Some(format!(
                 "Your project folder has edits that aren’t committed in Git: {}. Commit them first, so that nothing of yours gets lost.",
                 name_files(&files)
             ));
         }
-        None
+        // Asked before anything is committed. The merge asks again.
+        let files = || {
+            let mut files = work.files.iter();
+            std::iter::from_fn(move || files.find(|f| f.area != Area::Committed || !work.merged))
+        };
+        let added = files().filter(|file| !matches!(file.kind, 'M' | 'T' | 'D'));
+        let added: Vec<_> = added.map(|file| file.path.as_path()).collect();
+        let deleted = files().filter(|file| file.kind == 'D');
+        let deleted = deleted.map(|file| file.path.as_path());
+        let moved = files().filter_map(|file| file.from.as_deref());
+        let removed: Vec<_> = deleted.chain(moved).collect();
+        match in_the_way(&self.root, &added, &removed) {
+            Ok(own) if own.is_empty() => None,
+            Ok(own) => Some(would_overwrite(&own)),
+            Err(why) => Some(why),
+        }
     }
 }
 
@@ -136,12 +151,22 @@ pub fn bring_home(
         stage(target, &working)?;
     }
     let mut now = changes(target)?;
+    // Staged together, a file that is gone and a new one can be one that moved. So
+    // this compares paths, and not changes.
     let paths = |of: &Changes| -> BTreeSet<PathBuf> {
-        of.files.iter().map(|file| file.path.clone()).collect()
+        let open = of.files.iter().filter(|file| file.area != Area::Committed);
+        open.flat_map(Change::paths).map(Path::to_owned).collect()
     };
     // What was staged before is as it was, unless it was staged again just now.
+    let staged = area(&now, Area::Staged);
     let as_before = area(reviewed, Area::Staged).into_iter().all(|file| {
-        now.files.contains(&file) || working.iter().any(|newer| newer.path == file.path)
+        let same = |now: &Change| now.path == file.path && now.seen == file.seen;
+        let gone = |now: &Change| file.kind == 'D' && now.from.as_ref() == Some(&file.path);
+        staged.iter().any(|now| same(now) || gone(now))
+            || working
+                .iter()
+                .flat_map(Change::paths)
+                .any(|newer| newer == file.path)
     });
     if now.head != reviewed.head
         || !as_before
@@ -165,10 +190,20 @@ pub fn bring_home(
 }
 
 pub fn standing(project: &Path) -> Result<Standing, String> {
-    let status = status(&Checkout::open(project)?.root, &[])?;
-    let files: BTreeSet<_> = status.files.into_iter().map(|file| file.path).collect();
+    let root = Checkout::open(project)?.root;
+    let status = status(&root, &[])?;
+    let paths = |known: bool| -> Vec<PathBuf> {
+        let files = status
+            .files
+            .iter()
+            .filter(|file| !known || file.kind != '?');
+        let files: BTreeSet<_> = files.map(|file| file.path.clone()).collect();
+        files.into_iter().collect()
+    };
     Ok(Standing {
+        uncommitted: paths(false),
+        edited: paths(true),
         branch: status.branch,
-        uncommitted: files.into_iter().collect(),
+        root,
     })
 }

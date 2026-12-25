@@ -35,6 +35,16 @@ fn wrong(code: &str) -> &'static str {
 }
 
 #[test]
+fn a_paired_phone_can_check_codex_without_starting_login() {
+    let computer = computer();
+    let mut phone = computer.connect();
+    let code = computer.listener().new_code().code;
+    assert_eq!(pair_with(&mut phone, &code)["result"]["kind"], "paired");
+    let result = phone.result("codex_account", json!({"action":"poll"}));
+    assert_eq!(result, json!({"kind":"codex_account","state":"failed"}));
+}
+
+#[test]
 fn a_code_pairs_one_phone_once() {
     let computer = computer();
     let listener = computer.listener();
@@ -253,6 +263,10 @@ fn nothing_but_pairing_and_signing_in_works_before_it() {
     for op in ["watch_threads", "list_models", "ping", "unpair"] {
         assert_eq!(phone.refused(op, Value::Null), "not_signed_in");
     }
+    assert_eq!(
+        phone.refused("codex_account", json!({"action":"login"})),
+        "not_signed_in"
+    );
     assert_eq!(phone.refused("shutdown", Value::Null), "unknown_operation");
 
     phone.send_text("not a message".into());

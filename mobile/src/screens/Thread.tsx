@@ -307,9 +307,22 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
       ],
       ...headerActions([
         {
-          label: 'About this thread',
+          label: 'Thread tools and details',
           icon: ['ellipsis', 'ellipsis-horizontal'],
           menu: [
+            {
+              label: 'Side chat in this space',
+              onPress: () => navigation.push('NewThread', { space: space?.id }),
+            },
+            ...([
+              ['Draft a review request', 'Review the staged and unstaged changes, including new files. Summarize the diff by file and flag bugs. Make no changes.'],
+              ['Ask for files and branches', 'List the project files, current branch, local branches, upstream and recent commits. Make no changes.'],
+              ['Draft a command for the agent', 'Run the following command in this worktree and report stdout, stderr and exit status:\n'],
+              ['Plan commit, push & PR', 'Inspect the current branch and diff. Propose the exact files, commit message, push target and pull request. Wait for my confirmation before modifying Git or GitHub.'],
+            ] as const).map(([label, prompt]) => ({
+              label,
+              onPress: () => setDraft([typed.current, prompt].filter(Boolean).join('\n')),
+            })),
             ...(branch
               ? [
                   {
@@ -325,13 +338,22 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
           ],
         },
         {
+          label: 'GitHub',
+          icon: ['arrow.triangle.pull', 'git-pull-request-outline'],
+          onPress: () =>
+            navigation.navigate('Home', {
+              screen: 'GitHub',
+              params: { space: space?.id, branch: thread?.branch },
+            }),
+        },
+        {
           label: 'New thread',
           icon: ['square.and.pencil', 'create-outline'],
           onPress: () => navigation.push('NewThread', { space: space?.id }),
         },
       ]),
     });
-  }, [navigation, title, spaceName, branch, word, color, asks, coming, space?.id]);
+  }, [navigation, title, spaceName, branch, word, color, asks, coming, space?.id, thread?.branch, setDraft]);
 
   return (
     <KeyboardAvoidingView behavior="padding" keyboardVerticalOffset={header} style={styles.screen}>

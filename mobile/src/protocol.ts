@@ -207,6 +207,10 @@ const plainCases = {
   paired: object({ device: string, key: string }),
   earlier_turns: object({ turns: list(turn), earlier: boolean }),
   models: object({ groups: list(modelGroup) }),
+  codex_account: object({
+    state: oneOf('checking', 'missing', 'signed_out', 'chatgpt', 'api_key', 'waiting', 'failed', 'busy'),
+    code: optional(string),
+  }),
   thread_started: object({ thread: string }),
   started: nothing,
   queued: nothing,
@@ -279,6 +283,7 @@ export type Op =
   | { op: 'unwatch'; watch: string }
   | { op: 'load_earlier'; thread: string; before: string }
   | { op: 'list_models' }
+  | { op: 'codex_account'; action: 'status' | 'login' | 'poll' | 'cancel' }
   | { op: 'start_thread'; space: string; text: string; settings: Settings }
   | { op: 'send_prompt'; thread: string; text: string; settings: Settings; seen: Settings }
   | { op: 'answer'; thread: string; request: string; answer: Answer }

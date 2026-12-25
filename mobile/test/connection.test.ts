@@ -301,3 +301,23 @@ test('a screen that opens on hearing of the connection gets one watch', () => {
     ['sign_in', 'watch_threads', 'watch_thread'],
   );
 });
+
+test('a paired phone enables Codex sign-in only on a host with device support', async () => {
+  const r = rig();
+  r.client.start();
+  const socket = r.socket();
+  socket.receive({ ...HELLO, features: ['codex_account'] });
+  socket.reply('sign_in');
+  assert.deepEqual(r.connection(), { phase: 'connected', codexAccount: true });
+  const status = r.client.codexAccount('status');
+  assert.equal(socket.last('codex_account').action, 'status');
+  const result = { kind: 'codex_account', state: 'signed_out' };
+  socket.reply('codex_account', result);
+  assert.deepEqual(await status, { kind: 'result', result });
+  const waiting = r.client.codexAccount('login');
+  socket.reply('codex_account', { kind: 'codex_account', state: 'waiting', code: 'ABCD-1234' });
+  assert.equal((await waiting).kind, 'result');
+  socket.fail();
+  assert.equal(r.secrets.size, 1);
+  assert.ok(!JSON.stringify([...r.data]).includes('ABCD-1234'));
+});

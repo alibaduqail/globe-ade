@@ -17,6 +17,7 @@
 
 mod access;
 mod clock;
+mod codex_login;
 mod connection;
 mod convert;
 mod http;
@@ -74,6 +75,7 @@ struct Open {
 
 struct Shared {
     engine: Engine,
+    codex: codex_login::Login,
     access: Access,
     clock: Clock,
     host: Host,
@@ -99,7 +101,7 @@ impl Shared {
             protocol: VERSIONS,
             host: self.host.clone(),
             globe: env!("CARGO_PKG_VERSION").into(),
-            features: Vec::new(),
+            features: vec!["codex_account".into()],
         }
     }
 
@@ -112,6 +114,7 @@ impl Shared {
     /// Removes a phone and ends its connections, except the one that asked.
     fn remove(&self, device: &str, asking: Option<u64>) -> Result<(), String> {
         let removed = self.access.remove(device);
+        self.codex.cancel(Some(device));
         for (number, open) in self.open().iter() {
             if open.device.as_deref() == Some(device) && asking != Some(*number) {
                 let _ = open.end.try_send(End::Removed);
@@ -149,6 +152,7 @@ impl Listener {
             .map_err(|_| io::Error::other("Invalid computer id"))?;
         let shared = Arc::new(Shared {
             engine,
+            codex: codex_login::Login::default(),
             access: Access::load(options.folder, &clock),
             clock,
             host: Host {
@@ -242,6 +246,7 @@ impl Listener {
         for thread in threads.unwrap_or_default() {
             let _ = thread.join();
         }
+        self.shared.codex.cancel(None);
     }
 }
 

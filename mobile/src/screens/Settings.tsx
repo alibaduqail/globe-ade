@@ -1,13 +1,16 @@
-// The paired computer, how the connection stands, and unpair.
+// Thread display preferences and the paired computer.
 
-import { Alert, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Alert, Pressable, ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
 import { nextStep, timeLabel, visible } from '../present.ts';
+import { useThreadRows, setRowPreference } from '../ui/threadRows.ts';
+import { AiSubscriptions, GitHubAccount } from '../ui/Accounts.tsx';
 import { Icon } from '../ui/Icon.tsx';
 import { client, useClient } from '../ui/phone.ts';
 import { colors, type } from '../ui/theme.ts';
 
 export function SettingsScreen() {
   const { host, connection, lastContact } = useClient();
+  const rows = useThreadRows();
   const name = visible(host?.name ?? '');
   const connected = connection.phase === 'connected';
   const status = {
@@ -48,9 +51,34 @@ export function SettingsScreen() {
   return (
     <ScrollView
       contentInsetAdjustmentBehavior="automatic"
+      keyboardShouldPersistTaps="handled"
+      automaticallyAdjustKeyboardInsets
       style={styles.screen}
       contentContainerStyle={styles.body}
     >
+      <AiSubscriptions />
+      <GitHubAccount />
+      <Text accessibilityRole="header" style={styles.heading}>
+        Thread rows
+      </Text>
+      <View style={[styles.card, { marginBottom: 24 }]}>
+        {(
+          [
+            ['branches', 'Show branch names'],
+            ['times', 'Show last activity'],
+            ['compact', 'Single-line titles'],
+          ] as const
+        ).map(([key, label]) => (
+          <View key={key} style={styles.row}>
+            <Text style={[type.label, styles.text]}>{label}</Text>
+            <Switch
+              accessibilityLabel={label}
+              value={rows[key]}
+              onValueChange={(value) => setRowPreference(key, value)}
+            />
+          </View>
+        ))}
+      </View>
       <Text accessibilityRole="header" style={styles.heading}>
         Paired computer
       </Text>

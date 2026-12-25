@@ -21,7 +21,7 @@ The app uses `wss` only. It never falls back to an unencrypted address. Each tex
 The host speaks first:
 
 ```json
-{"type":"hello","protocol":{"min":1,"max":1},"host":{"id":"host-7f3a9c","name":"Studio computer"},"globe":"0.1.0","features":[]}
+{"type":"hello","protocol":{"min":1,"max":1},"host":{"id":"host-7f3a9c","name":"Studio computer"},"globe":"0.1.0","features":["codex_account"]}
 ```
 
 `hello` holds nothing secret. Before the app sends anything, it does these checks:
@@ -29,7 +29,7 @@ The host speaks first:
 1. If the app is paired, `host.id` must equal the id it saved at pairing. If it differs, close. Send nothing.
 2. The app's versions must overlap `protocol`. If they don't, close and say which side to update. See [Versions](#versions).
 
-`features` lists optional parts that this host has. Show an optional feature only if it is listed. Version 1 defines none.
+`features` lists optional parts that this host has. Show an optional feature only if it is listed. The optional `codex_account` feature enables Codex device authorization for a paired phone.
 
 The host can send an `error` in place of `hello`, for example `too_many_connections`.
 
@@ -99,6 +99,7 @@ A push has `watch`, which is the `id` of the message that opened the watch. The 
 | `watch_thread` | One thread, then changes | `done` |
 | `unwatch` | End a watch | `done` |
 | `load_earlier` | Older turns of a thread | `earlier_turns` |
+| `codex_account` | Check or authorize Codex if advertised | `codex_account` |
 | `list_models` | Models that the accounts offer | `models` |
 | `start_thread` | New thread with its first prompt | `thread_started` |
 | `send_prompt` | Prompt to a thread | `started` or `queued` |
@@ -148,6 +149,17 @@ A closed connection ends all its watches. A disconnect never stops a turn.
 {"id":"00000000-0000-4000-8000-000000000014","op":"load_earlier","thread":"thread-1","before":"2"}
 {"type":"reply","id":"00000000-0000-4000-8000-000000000014","result":{"kind":"earlier_turns","turns":[{"id":"1","prompt":"Where is the theme set?","state":"completed","items":[]}],"earlier":false}}
 ```
+
+### codex_account
+
+Only after pairing and when the host advertises `codex_account`. Send
+`{"id":"00000000-0000-4000-8000-000000000016","op":"codex_account","action":"status"}`.
+The result has kind `codex_account` and state `checking`, `missing`, `signed_out`,
+`chatgpt`, `api_key`, `waiting`, `failed` or `busy`. Use `login` only on a user
+press. It starts Codex device authorization for a signed-out CLI. Use `poll`
+while checking or waiting, and `cancel` to stop. A waiting reply includes the
+short-lived `code` only for the initiating phone. Open https://auth.openai.com/codex/device
+on that phone. Credentials stay with Codex on the host. Never replay login after a disconnect.
 
 ### list_models
 

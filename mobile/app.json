@@ -20,6 +20,25 @@
       }
     },
     "plugins": [
+      "./plugins/withBuildLimits.cjs",
+      [
+        "expo-font",
+        {
+          "android": {
+            "fonts": [
+              {
+                "fontFamily": "ionicons",
+                "fontDefinitions": [
+                  {
+                    "weight": 400,
+                    "path": "./node_modules/@expo/vector-icons/build/vendor/react-native-vector-icons/Fonts/Ionicons.ttf"
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      ],
       "expo-secure-store",
       [
         "expo-camera",

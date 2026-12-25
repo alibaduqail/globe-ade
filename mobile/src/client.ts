@@ -484,6 +484,8 @@ export function createClient(deps: ClientDeps) {
     stopTurn: (thread: string, turn: string) => request({ op: 'stop', thread, turn }),
     markRead: (thread: string) => request({ op: 'mark_read', thread }),
     listModels: () => request({ op: 'list_models' }),
+    codexAccount: (action: 'status' | 'login' | 'poll' | 'cancel') =>
+      request({ op: 'codex_account', action }),
   };
 }
 

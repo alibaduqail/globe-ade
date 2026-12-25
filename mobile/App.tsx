@@ -7,6 +7,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { Alert, Linking } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { HomeScreen } from './src/screens/Home.tsx';
+import { clearGitHub } from './src/ui/Accounts.tsx';
 import { ModelScreen } from './src/screens/Model.tsx';
 import { NewThreadScreen } from './src/screens/NewThread.tsx';
 import { PairScreen } from './src/screens/Pair.tsx';
@@ -55,6 +56,7 @@ function usePairingLink() {
 
 export default function App() {
   const paired = useClient().host !== null;
+  useEffect(() => { if (!paired) clearGitHub(); }, [paired]);
   const [link, used] = usePairingLink();
   const reduceMotion = useReduceMotion();
   return (

@@ -8,6 +8,7 @@ mod flight;
 mod pace;
 mod pixels;
 
+use super::shown::Shown;
 use crate::graph::{Graph, small::Small};
 pub(super) use cover::Words;
 use flight::{Follow, Label, Swarm, Tag};
@@ -104,8 +105,10 @@ pub(super) struct Row {
     pub state: Entity<TextViewState>,
     /// Its bytes in the reply.
     pub range: Range<usize>,
-    /// The length of the code fence repeated before them.
-    pub fence: usize,
+    /// How much is repeated before them.
+    pub repeated: usize,
+    /// What the text view shows of them.
+    pub shown: Shown,
     pub code: bool,
 }
 

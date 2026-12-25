@@ -21,7 +21,8 @@ pub(crate) enum Tool {
 /// What to open once the thread's folder is ready.
 pub(super) enum Opening {
     Tool(Tool),
-    File(PathBuf),
+    /// A file, and the line to show.
+    File(PathBuf, Option<usize>),
     Changes,
 }
 
@@ -79,10 +80,13 @@ impl Chat {
         let foreground = previous.as_ref() == Some(&self.draft_focus(window, cx));
         match opening {
             Opening::Changes => return self.show_review(window, cx),
-            Opening::File(path) => {
+            Opening::File(path, line) => {
                 self.ready(cwd, Opening::Tool(Tool::Files), window, cx);
                 if let Some(view) = &self.tools.files {
-                    view.update(cx, |view, cx| view.open(path, cx));
+                    view.update(cx, |view, cx| match line {
+                        Some(line) => view.open_at(path, line, cx),
+                        None => view.open(path, cx),
+                    });
                 }
             }
             Opening::Tool(Tool::GitHub) => {
@@ -271,7 +275,13 @@ impl Chat {
         reviewing
     }
 
-    pub(crate) fn open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_file(
+        &mut self,
+        path: PathBuf,
+        line: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.can_open_tool(cx) {
             return;
         }
@@ -280,7 +290,7 @@ impl Chat {
         self.hold();
         self.tools.active = None;
         self.focus(window, cx);
-        self.open(Opening::File(path), window, cx);
+        self.open(Opening::File(path, line), window, cx);
     }
 
     pub(crate) fn open_tool(&mut self, tool: Tool, window: &mut Window, cx: &mut Context<Self>) {

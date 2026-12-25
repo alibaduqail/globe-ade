@@ -1,5 +1,9 @@
-use super::{Key, Live, Section, Update};
-use crate::{graph::Graph, theme::Theme};
+use super::{Key, Live, OpenFile, Section, Update};
+use crate::{
+    graph::Graph,
+    theme::Theme,
+    work::{Part, count},
+};
 use globe_core::claude::{self, Decoder};
 use globe_core::session::{
     Ask, BlockContent, BlockId, BlockKind, Command, Decision, Event, Outcome, RequestId, Session,
@@ -10,7 +14,7 @@ use gpui::{
     TestAppContext, VisualTestContext, point, px, size,
 };
 use serde_json::json;
-use std::{path::Path, time::Duration};
+use std::{cell::RefCell, path::Path, rc::Rc, time::Duration};
 
 impl Live {
     /// The Markdown the last row has parsed, if that row is in view.
@@ -914,4 +918,103 @@ fn the_small_globe_turns_only_while_the_agent_thinks(cx: &mut TestAppContext) {
         (turn.lines(), thinks(&turn)),
         (vec!["Ran 1 command".into()], 0)
     );
+}
+
+/// Clicks what stands at the start of the reply, and says which file it asked for.
+fn click_start(
+    view: &Entity<Live>,
+    button: MouseButton,
+    cx: &mut VisualTestContext,
+) -> Option<OpenFile> {
+    let asked = Rc::new(RefCell::new(None));
+    let heard = asked.clone();
+    let _listen = cx.update(|_, cx| {
+        cx.subscribe(view, move |_, file: &OpenFile, _| {
+            *heard.borrow_mut() = Some(file.clone())
+        })
+    });
+    let row = view.read_with(cx, |live, _| live.list.bounds_for_item(2).unwrap());
+    let at = row.bottom_left() + point(px(50.), px(-12.));
+    cx.simulate_mouse_move(at, None, Modifiers::default());
+    cx.simulate_mouse_down(at, button, Modifiers::default());
+    cx.simulate_mouse_up(at, button, Modifiers::default());
+    cx.run_until_parked();
+    asked.take()
+}
+
+#[gpui::test]
+fn a_click_on_a_link_opens_the_web_or_a_file(cx: &mut TestAppContext) {
+    let (view, cx) = selectable("[docs](https://x.dev/a) for you", cx);
+    assert_eq!(click_start(&view, MouseButton::Right, cx), None);
+    assert_eq!(cx.opened_url(), None);
+    assert_eq!(click_start(&view, MouseButton::Left, cx), None);
+    assert_eq!(cx.opened_url().as_deref(), Some("https://x.dev/a"));
+}
+
+#[gpui::test]
+fn a_click_on_a_path_asks_for_the_file(cx: &mut TestAppContext) {
+    for reply in [
+        "`src/a.ts:12` has it",
+        "[here](/project/src/a.ts#L12) it is",
+    ] {
+        let (view, cx) = selectable(reply, cx);
+        let file = click_start(&view, MouseButton::Left, cx).expect(reply);
+        assert_eq!(
+            (file.path.to_str(), file.line),
+            (Some("src/a.ts"), Some(12))
+        );
+        assert_eq!(cx.opened_url(), None);
+    }
+}
+
+#[gpui::test]
+fn a_link_that_shows_another_address_asks_first(cx: &mut TestAppContext) {
+    let (view, cx) = selectable("[https://x.dev](https://y.dev/b) is safe", cx);
+    click_start(&view, MouseButton::Left, cx);
+    assert_eq!(cx.opened_url(), None);
+    press(cx, "link-cancel");
+    assert!(cx.debug_bounds("link-asked").is_none());
+    assert_eq!(cx.opened_url(), None);
+    click_start(&view, MouseButton::Left, cx);
+    assert!(cx.debug_bounds("link-address").is_some());
+    press(cx, "link-open");
+    assert_eq!(cx.opened_url().as_deref(), Some("https://y.dev/b"));
+}
+
+#[gpui::test]
+fn a_link_that_moves_under_the_pointer_does_not_open(cx: &mut TestAppContext) {
+    let reply = "[docs](https://x.dev/a) for you\n\n".repeat(60);
+    let (view, cx) = selectable(&reply, cx);
+    let row = view.read_with(cx, |live, _| {
+        let last = live.list.item_count() - 4;
+        live.list.bounds_for_item(last).unwrap()
+    });
+    let at = row.bottom_left() + point(px(50.), px(-12.));
+    cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+    let step = row.size.height;
+    view.update(cx, |live, cx| {
+        live.list.scroll_by(-step);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+    assert_eq!(cx.opened_url(), None);
+    // The next click there is meant for it.
+    cx.simulate_click(at, Modifiers::default());
+    assert_eq!(cx.opened_url().as_deref(), Some("https://x.dev/a"));
+}
+
+#[gpui::test]
+fn tags_and_hidden_characters_can_be_read_and_copied(cx: &mut TestAppContext) {
+    let (view, cx) = selectable("Take a Vec<String> or\u{202e} <Form /> of `Box<T>`.", cx);
+    let shown = "Take a Vec<String> or\\u{202e} <Form /> of Box<T>.";
+    let drawn = view.read_with(cx, |live, cx| live.drawn_tail(cx));
+    assert_eq!(drawn.as_deref().map(str::trim_end), Some(shown));
+    let row = view.read_with(cx, |live, _| live.list.bounds_for_item(2).unwrap());
+    let from = row.bottom_left() + point(px(39.), px(-12.));
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(row.bottom_right(), MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_mouse_up(row.bottom_right(), MouseButton::Left, Modifiers::default());
+    assert_eq!(copy(cx), shown);
 }

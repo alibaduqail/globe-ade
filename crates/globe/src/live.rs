@@ -2,7 +2,10 @@ mod chunks;
 mod colours;
 mod drift;
 mod globe;
+mod links;
+mod output;
 mod reveal;
+mod shown;
 mod steps;
 
 use crate::{
@@ -19,10 +22,10 @@ use crate::{
     work::{self, Part},
 };
 use chunks::{Body, Rows};
+pub(crate) use colours::install as colour_code;
 use drift::{Drift, Drifting, Frame, OVERSCAN, Page};
 use globe_core::{
     readable::{Work, blocks, summary, visible},
-pub(crate) use colours::install as colour_code;
     session::{
         BlockId, BlockState, Item, ItemContent, Outcome, Session, Status, ToolCall, ToolInput,
         TurnState,
@@ -30,8 +33,12 @@ pub(crate) use colours::install as colour_code;
 };
 use gpui::{prelude::*, *};
 use gpui_base::TextSelection;
-use gpui_component::text::{TextView, TextViewState};
+use gpui_component::text::{TextView, TextViewState, TextViewStyle};
+pub(crate) use links::OpenFile;
+use links::{Asked, Target};
+use output::printed;
 use reveal::{Next, ROOM, Reveal, Words};
+use shown::Shown;
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
@@ -59,6 +66,12 @@ pub(crate) struct Live {
     sections: Vec<Section>,
     /// Where the agent works, to name the files of its calls from.
     folders: Vec<PathBuf>,
+    /// The thread's folder. Paths in a reply are in it, or they lead nowhere.
+    folder: Arc<Path>,
+    /// Where the mouse button went down, in the conversation.
+    pressed: Option<Point<Pixels>>,
+    /// The address of a link that waits for a second look.
+    asked: Option<Asked>,
     finished_turns: usize,
     finished_sections: usize,
     /// The text of the last row, when the last frame showed one.
@@ -407,7 +420,10 @@ impl Section {
                     if let ToolInput::Complete(input) = &tool.input {
                         details.input = pieces(input, folders);
                     }
-                    details.output = tool.result.as_ref().map(|r| Body::plain(&r.output));
+                    details.output = tool
+                        .result
+                        .as_ref()
+                        .map(|r| Body::plain(&printed(&r.output)));
                 }
             }
         }
@@ -444,6 +460,9 @@ impl Live {
             selection: None,
             sections: Vec::new(),
             folders: Vec::new(),
+            folder: Path::new("").into(),
+            pressed: None,
+            asked: None,
             finished_turns: 0,
             finished_sections: 0,
             tail: None,
@@ -510,6 +529,9 @@ impl Live {
         let folders = session.info().map(|info| Path::new(&info.cwd));
         let folders: Vec<_> = [folder].into_iter().chain(folders).collect();
         self.folders = folders.iter().map(|folder| folder.to_path_buf()).collect();
+        if *self.folder != *folder {
+            self.folder = folder.into();
+        }
         let old = self.list.item_count();
         let mut first_changed_row = self.waiting_row().unwrap_or(old);
         let mut next = self.finished_sections;
@@ -611,7 +633,7 @@ impl Live {
                     Outcome::Interrupted => Some("Stopped".to_owned()),
                 };
                 if let Some(text) = notice {
-                    self.section(&mut next, Key::Notice(i)).body = Body::plain(&text);
+                    self.section(&mut next, Key::Notice(i)).body = Body::plain(&visible(&text));
                 }
                 // A step that still runs in the background can change after its turn.
                 if i == self.finished_turns && in_background.is_none_or(|turn| i < turn) {
@@ -690,7 +712,8 @@ impl Live {
         }
         if let Some(tail) = self.tail.as_ref().and_then(WeakEntity::upgrade) {
             let text = section.body.part(section.body.len() - 1);
-            tail.update(cx, |tail, cx| tail.set_text(&text, cx));
+            let shown = Shown::new(text, &self.folder);
+            tail.update(cx, |tail, cx| tail.set_text(&shown.text, cx));
         }
         true
     }
@@ -894,7 +917,7 @@ impl Live {
                     }))
             }
             Key::Steps(_) => row.child(section.steps_row(section_ix, turn, cx)),
-            Key::Item(_) => match &section.details {
+            Key::Item(block) => match &section.details {
                 Some(details) if part == 0 => row.child(details.header(section_ix, turn, cx)),
                 Some(details) => {
                     let offset = part - 1;
@@ -945,37 +968,64 @@ impl Live {
                     )
                 }
                 None => {
-                    let text = section.body.part(part);
+                    let (text, shape) = (section.body.part(part), section.body.row(part));
+                    let shown = Shown::new(text.clone(), &self.folder);
                     let state = window.use_keyed_state(("live-body", index), cx, |_, cx| {
-                        TextViewState::markdown(&text, cx)
+                        TextViewState::markdown(&shown.text, cx)
                     });
-                    let watched = match section.key {
-                        Key::Item(block) => self.reveal.watches(block),
-                        _ => false,
-                    };
+                    let watched = self.reveal.watches(block);
                     state.update(cx, |state, cx| {
-                        state.set_text(&text, cx);
+                        state.set_text(&shown.text, cx);
                         state.set_hit_testable(watched, cx);
                     });
                     if watched {
-                        let (range, fence) = section.body.place(part);
+                        let (range, repeated) = section.body.place(part);
                         self.reveal.add_row(reveal::Row {
                             part,
                             state: state.clone(),
                             range,
-                            fence,
-                            code: section.body.row(part).code,
+                            repeated,
+                            shown,
+                            code: shape.code,
                         });
                     }
                     if section_ix + 1 == self.sections.len() && index + 1 == section.end() {
                         self.tail = Some(state.downgrade());
                     }
-                    row.debug_selector(|| "live-answer".into()).child(
-                        TextView::new(&state)
-                            .link(|_, _| None)
-                            .image_source(|_| ImageSource::from("disabled-image"))
-                            .w_full(),
-                    )
+                    let live = cx.weak_entity();
+                    let folder = || self.folder.clone();
+                    let view = TextView::new(&state)
+                        .link({
+                            let folder = folder();
+                            move |link, _| Target::of(&link.url, &folder).map(|_| link.clone())
+                        })
+                        .link_tooltip({
+                            let folder = folder();
+                            move |address, window, cx| {
+                                ui::Tip::view(Self::link_tip(&folder, address))(window, cx)
+                            }
+                        })
+                        .on_link_click({
+                            let folder = folder();
+                            move |address, event, _, cx| {
+                                let ClickEvent::Mouse(click) = event else {
+                                    return;
+                                };
+                                let _ = live.update(cx, |live, cx| {
+                                    live.click_link(text.clone(), &folder, address, &click.up, cx);
+                                });
+                            }
+                        })
+                        .image_source({
+                            let folder = folder();
+                            move |address| links::picture(address, &folder, block)
+                        })
+                        .w_full();
+                    let view = match shape.table {
+                        true => view.style(table_style()),
+                        false => view,
+                    };
+                    row.debug_selector(|| "live-answer".into()).child(view)
                 }
             },
         };
@@ -1030,8 +1080,19 @@ impl Live {
         }
     }
 
+    /// Whether the mouse button went down at the same place in the conversation. Text that has
+    /// moved there since is not what the user pressed.
+    fn pressed_at(&self, up: Point<Pixels>) -> bool {
+        let offset = px(self.drift.borrow().offset());
+        self.pressed.is_some_and(|down| {
+            let way = up + point(px(0.), offset) - down;
+            way.x.abs() < px(4.) && way.y.abs() < px(4.)
+        })
+    }
+
     fn press(&mut self, event: &MouseDownEvent) {
         let drift = self.drift.borrow();
+        self.pressed = Some(event.position + point(px(0.), px(drift.offset())));
         let bounds = drift.viewport();
         let extends = event.modifiers.shift;
         if event.button != MouseButton::Left || drift.drawn().is_empty() {
@@ -1275,6 +1336,16 @@ impl Render for Live {
                         ),
                 )
             })
+            .children(self.asked_card(cx).map(|card| {
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom(px(48.))
+                    .flex()
+                    .justify_center()
+                    .child(card)
+            }))
             .when(!self.list.is_following_tail(), |el| {
                 el.child(
                     div()
@@ -1297,6 +1368,15 @@ impl Render for Live {
                 )
             })
     }
+}
+
+/// A table that is too wide scrolls, instead of breaking the numbers in its cells.
+fn table_style() -> TextViewStyle {
+    let mut table = StyleRefinement::default();
+    table.overflow.x = Some(Overflow::Scroll);
+    TextViewStyle::default()
+        .table(table)
+        .table_cell(StyleRefinement::default().text_color(ui::TEXT))
 }
 
 #[cfg(test)]

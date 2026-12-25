@@ -279,7 +279,7 @@ impl Shell {
                     (Some(Destination::Pin), _) => chat.toggle_pin(cx),
                     (Some(Destination::Rename), _) => chat.start_rename(w, cx),
                     (Some(Destination::Archive), _) => chat.toggle_archive(w, cx),
-                    (_, Pick::File(path)) => chat.open_file(path.clone(), w, cx),
+                    (_, Pick::File(path)) => chat.open_file(path.clone(), None, w, cx),
                     _ => {}
                 });
                 // Archiving takes the composer away, and the focus with it.

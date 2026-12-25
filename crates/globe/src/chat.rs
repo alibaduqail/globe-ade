@@ -2,7 +2,7 @@ use crate::{
     environment::Note,
     graph::Graph,
     history::Record,
-    live::Live,
+    live::{Live, OpenFile},
     model_picker::ModelPicker,
     models::{Catalog, Model},
 };
@@ -250,11 +250,12 @@ impl Chat {
                 }
             }
         }));
-        Shown {
-            draft,
-            live: cx.new(|cx| Live::new(self.graph.clone(), cx)),
-            focus,
-        }
+        let live = cx.new(|cx| Live::new(self.graph.clone(), cx));
+        cx.subscribe_in(&live, window, |chat, _, file: &OpenFile, window, cx| {
+            chat.open_file(file.path.clone(), file.line, window, cx);
+        })
+        .detach();
+        Shown { draft, live, focus }
     }
 
     /// The composer, if this chat has been on screen.

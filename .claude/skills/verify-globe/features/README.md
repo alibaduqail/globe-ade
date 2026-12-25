@@ -6,6 +6,7 @@ One file per thing a user can see or do. Add a file when a feature lands, and ke
 |---|---|
 | Window frame | [window-frame.md](window-frame.md) |
 | Agent threads | [threads.md](threads.md) |
+| Main Chat, Needs you and the team | [board.md](board.md) |
 | Scrolling and the conversation map | [scrolling.md](scrolling.md) |
 | The waiting globe and words that sharpen | [reveal.md](reveal.md) |
 | Space profiles and model selection | [profiles.md](profiles.md) |

@@ -728,3 +728,14 @@ fn posts_in_a_row_show_their_author_once(cx: &mut TestAppContext) {
     click(cx, "task-card-5");
     assert!(shows(cx, "task-branch"));
 }
+
+#[gpui::test]
+fn a_mention_in_a_row_keeps_the_column_of_the_post_above(cx: &mut TestAppContext) {
+    let (shell, mut script, cx) = open_talk(cx);
+    script.add(By::Main, posted("Done.", false));
+    script.add(By::Main, posted("@sam have a look.", true));
+    hear(&shell, cx, script.news());
+    let left = |cx: &mut VisualTestContext, id| cx.debug_bounds(id).unwrap().left();
+    assert_eq!(left(cx, "words-4"), left(cx, "words-3"));
+    assert!(left(cx, "mention-4") < left(cx, "words-4"));
+}

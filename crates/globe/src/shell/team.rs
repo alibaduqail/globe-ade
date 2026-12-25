@@ -198,7 +198,7 @@ impl TeamEditor {
         open
     }
 
-    fn choose_model(&mut self, who: Who, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn choose_model(&mut self, who: Who, window: &mut Window, cx: &mut Context<Self>) {
         let Some(seat) = self.seat_mut(who) else {
             return;
         };
@@ -235,7 +235,12 @@ impl TeamEditor {
         cx.notify();
     }
 
-    fn choose_permissions(&mut self, who: Who, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn choose_permissions(
+        &mut self,
+        who: Who,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(seat) = self.seat_mut(who) else {
             return;
         };
@@ -260,6 +265,12 @@ impl TeamEditor {
         menu.focus_handle(cx).focus(window, cx);
         self.open = Some((who, Open::Permissions(menu)));
         cx.notify();
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub fn type_memory(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let (text, field) = (text.to_owned(), self.memory.read(cx).text.clone());
+        field.update(cx, |field, cx| field.set_value(text, window, cx));
     }
 
     fn agent(&self, who: Who, window: &Window, cx: &mut Context<Self>) -> Div {

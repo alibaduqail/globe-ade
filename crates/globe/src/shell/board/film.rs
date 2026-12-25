@@ -8,13 +8,15 @@ use super::{
 use crate::{
     accounts::Provider,
     models::Model,
-    shell::{Shell, Startup, shared},
+    shell::{Shell, Startup, shared, team::TeamEditor},
     spaces::{Profile, Project, Settings},
     theme::Theme,
 };
 use globe_core::runtime::Permissions;
 use globe_engine::board::{Agent, By, Fact, Seat, TaskId, TaskState, Team, Told};
-use gpui::{AnyWindowHandle, AppContext as _, Entity, HeadlessAppContext, Window, px, size};
+use gpui::{
+    AnyWindowHandle, AppContext as _, Context, Entity, HeadlessAppContext, Window, px, size,
+};
 use std::{path::PathBuf, sync::Arc};
 
 const MINUTE: u64 = 60_000;
@@ -94,6 +96,12 @@ and `cargo clippy` before you call work done.\n- Ask before anything reaches `ma
     script.start(slow, "builder-chat");
     let health = script.assign("builder-2", "Add a health check that looks at the database");
     script.start(health, "health-chat");
+    let place = Fact::Placed {
+        task: TaskId(health),
+        branch: "globe/health-check".into(),
+        folder: "/tmp/relay-health".into(),
+    };
+    script.add(By::Globe, place);
     script.now += 30 * MINUTE;
     let (one, two) = (By::Task(TaskId(slow)), By::Task(TaskId(health)));
     script.add(
@@ -142,10 +150,20 @@ and `cargo clippy` before you call work done.\n- Ask before anything reaches `ma
     script.add(
         By::Main,
         posted(
-            "Written, and being tested against a locked database. The slow-link fix is finished \
-             and waits on its branch. @sam I need a decision on that one:",
-            true,
+            "Written, and being tested against a locked database.",
+            false,
         ),
+    );
+    script.add(
+        By::Main,
+        posted(
+            "The slow-link fix is finished and waits on its branch.",
+            false,
+        ),
+    );
+    script.add(
+        By::Main,
+        posted("@sam I need a decision on that one:", true),
     );
     script.add(
         By::Main,
@@ -269,6 +287,14 @@ impl Film {
         });
     }
 
+    fn team(&mut self, act: impl FnOnce(&mut TeamEditor, &mut Window, &mut Context<TeamEditor>)) {
+        let shell = self.shell.clone();
+        self.act(move |window, cx| {
+            let team = shell.read(cx).profile.as_ref().unwrap().team.clone();
+            team.unwrap().update(cx, |team, cx| act(team, window, cx));
+        });
+    }
+
     fn take(&mut self, name: &str) {
         // The first frame measures what the second one shows.
         for _ in 0..3 {
@@ -324,6 +350,22 @@ fn film() {
         film.take(&format!("team{size}"));
         film.scroll(5000.);
         film.take(&format!("memory{size}"));
+        film.team(|team, window, cx| team.type_memory("- Use tabs.\n", window, cx));
+        script
+            .memory
+            .push_str("- The monitor reads `/health` each minute.\n");
+        film.hear([script.memory()]);
+        film.scroll(5000.);
+        film.take(&format!("memory-changed{size}"));
+        film.scroll(-5000.);
+        film.scroll(if size.is_empty() { 420. } else { 380. });
+        film.team(|team, window, cx| team.choose_model(Some(1), window, cx));
+        film.take(&format!("team-model{size}"));
+        film.team(|team, window, cx| {
+            team.close(window, cx);
+            team.choose_permissions(Some(1), window, cx);
+        });
+        film.take(&format!("team-permissions{size}"));
         let shell = film.shell.clone();
         film.act(move |w, cx| {
             shell.update(cx, |shell, cx| {

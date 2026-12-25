@@ -401,6 +401,7 @@ impl Channel {
                     let text = rows::says(&post.fact).unwrap_or_default().to_owned();
                     self.text(seq, post.by, &text, false, window, cx)
                 };
+                let words = words.debug_selector(move || format!("words-{seq}"));
                 let (moved, needs_user) = match post.fact {
                     Fact::Moved { to, needs_user, .. } => (Some(to), needs_user),
                     Fact::Posted { needs_user, .. } => (None, needs_user),
@@ -414,13 +415,15 @@ impl Channel {
                 if needs_user && !removed {
                     return line
                         .child(
-                            row.debug_selector(move || format!("mention-{seq}"))
+                            div()
+                                .debug_selector(move || format!("mention-{seq}"))
                                 .mx(px(-10.))
                                 .px(px(10.))
                                 .pb(px(8.))
                                 .my(px(3.))
                                 .rounded(px(9.))
-                                .bg(accent.opacity(0.1)),
+                                .bg(accent.opacity(0.1))
+                                .child(row),
                         )
                         .into_any_element();
                 }

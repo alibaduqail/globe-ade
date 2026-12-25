@@ -94,6 +94,15 @@ Click **Split** inside a tool to keep the conversation beside it. Narrow windows
 
 The round button sends a prompt. During a reply it stops the agent, or queues what you have typed. The queue advances on success and pauses on Stop, failure or a change of model or effort. When an agent asks for permission or asks a question, type what to do instead, then press Enter or the round button to decline with that text. Codex can’t take a reason with a decline, so Globe queues the text as a follow-up. Queued messages, and unsent text in a thread that already has messages, are held in memory.
 
+## Give work to a team
+
+Each space has a **Main Chat**. Open it with the button in front of the spaces, or press **⇧⌘M** (Ctrl+Shift+M on Linux). Tell the main agent what you want done. It gives tasks to the other agents of the team, and each task has its own thread and, with Git, its own worktree.
+
+- Set up the team in the space’s profile. Each seat is an agent with a name, a model, an effort and permissions. Without seats, the main agent has nobody to give work to.
+- **Needs you** lists the questions, permission requests and mentions of all spaces. Set the name that agents mention you by under **Settings**, then **Your name**.
+- The **Project memory** in the profile is told to every new chat of the space. Agents can add to it.
+- The main agent asks you before it goes on after a number of turns that you set.
+
 ## Review on GitHub
 
 For GitHub.com projects, install and sign in to the GitHub CLI. Use **Changes** to commit and push the thread branch, then open **GitHub**. Review the base branch and message before creating a draft or ready PR. Globe shows checks for the published commit and recent review feedback. **Add to chat** copies feedback into an editable draft. **Review comment** lets you check a PR comment before posting it.

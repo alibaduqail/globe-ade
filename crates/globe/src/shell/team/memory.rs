@@ -163,7 +163,12 @@ impl Render for Memory {
         let refused = board.refused().filter(|refused| refused.sent.is_none());
         let refused = refused.map(|refused| refused.why.clone());
         let size = self.text.read(cx).value().len();
-        let words = format!("{:.1} of {} KB", size as f32 / 1024., LIMIT >> 10);
+        let words = format!(
+            "{:.1} of {} KB",
+            // A short note is not nothing.
+            (size as f32 / 102.4).ceil() / 10.,
+            LIMIT >> 10
+        );
         let words = match (self.saving(cx), size > LIMIT) {
             (true, _) => "Saving…".into(),
             (_, true) => format!("{words}. Shorten it before you save."),

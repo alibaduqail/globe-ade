@@ -446,6 +446,30 @@ impl RenderOnce for Button {
     }
 }
 
+/// Turns one thing on or off. Say what it acts on, and write its name beside it.
+pub(crate) fn switch(id: &'static str, name: &'static str, on: bool) -> Stateful<Div> {
+    let (ground, knob) = match on {
+        true => (ACCENT, ON_ACCENT),
+        false => (Shade::Fixed(0xffffff2e, 0xffffff60), STRONG),
+    };
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .role(Role::Switch)
+        .aria_label(name)
+        .aria_toggled(on.into())
+        .flex_shrink_0()
+        .flex()
+        .w(px(40.))
+        .h(px(24.))
+        .p(px(3.))
+        .rounded_full()
+        .bg(ground)
+        .when(on, |s| s.justify_end())
+        .cursor_pointer()
+        .child(div().size(px(18.)).rounded_full().bg(knob))
+}
+
 /// Shows where the keyboard is, around an element that is `relative` and has a
 /// border of one pixel.
 pub(crate) fn ring(radius: f32) -> Div {

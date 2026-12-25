@@ -640,30 +640,7 @@ impl PhoneAccess {
             Link::Problem(problem) => warning(explain(*problem).0),
             Link::Broken(why) => warning(why.clone()),
         };
-        let toggle = div()
-            .id("phone-switch")
-            .debug_selector(|| "phone-switch".into())
-            .role(Role::Switch)
-            .aria_label("Phone access")
-            .aria_toggled(on.into())
-            .flex_shrink_0()
-            .flex()
-            .w(px(40.))
-            .h(px(24.))
-            .p(px(3.))
-            .rounded_full()
-            .bg(if on {
-                ui::ACCENT.into()
-            } else {
-                rgba(0xffffff2e)
-            })
-            .when(on, |s| s.justify_end())
-            .cursor_pointer()
-            .child(div().size(px(18.)).rounded_full().bg(if on {
-                ui::ON_ACCENT
-            } else {
-                ui::STRONG
-            }))
+        let toggle = ui::switch("phone-switch", "Phone access", on)
             .acts_on(if on { "turn off" } else { "turn on" })
             .on_click(cx.listener(move |this, _, _, cx| this.switch(!on, cx)));
         div()

@@ -485,6 +485,10 @@ impl Chat {
         let waiting = self.needs_sync && !self.unsent();
         self.hold();
         if news.changed {
+            if self.thread.archived() {
+                // Another device did it. It ends the same as from this window.
+                self.tools = Tools::default();
+            }
             cx.emit(Changed);
             cx.notify();
         }

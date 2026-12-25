@@ -14,6 +14,37 @@ fn setup(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
     (shell, cx)
 }
 
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn linux_controls_have_their_own_row_only_with_client_decorations(cx: &mut TestAppContext) {
+    let (_, cx) = setup(cx);
+    let handle = cx.update(|window, _| window.window_handle());
+    cx.simulate_window_decorations_change(
+        handle,
+        gpui::Decorations::Client {
+            tiling: Default::default(),
+        },
+    );
+    for width in [1320., 720.] {
+        cx.simulate_resize(size(px(width), px(500.)));
+        cx.run_until_parked();
+        let close = cx.debug_bounds("window-close").unwrap();
+        let card = cx.debug_bounds("card").unwrap();
+        let minimize = cx.debug_bounds("window-minimize").unwrap();
+        let maximize = cx.debug_bounds("window-maximize").unwrap();
+        assert!(minimize.right() <= maximize.left());
+        assert!(maximize.right() <= close.left());
+        assert_eq!(close.right(), card.right() + CARD_INSET);
+        assert!(close.bottom() <= card.top());
+        assert_eq!(card.bottom() + CARD_INSET + close.top(), px(500.));
+    }
+    cx.simulate_window_decorations_change(handle, gpui::Decorations::Server);
+    cx.simulate_resize(size(px(1320.), px(600.)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("window-close").is_none());
+    assert_eq!(cx.debug_bounds("card").unwrap().top(), CARD_INSET);
+}
+
 #[gpui::test]
 fn the_card_takes_the_width_the_sidebar_leaves(cx: &mut TestAppContext) {
     let (_, cx) = setup(cx);
@@ -452,6 +483,29 @@ fn app_icon_persists_across_spaces_and_theme_resets(cx: &mut TestAppContext) {
     assert!(last.right() <= panel.right());
     assert!(last.size.width >= px(28.));
     assert!(last.size.height >= px(28.));
+}
+
+#[gpui::test]
+fn github_account_is_available_without_a_repository(cx: &mut TestAppContext) {
+    let project = tempfile::tempdir().unwrap();
+    let (shell, cx) = setup(cx);
+    cx.update(|window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.open_folders(vec![project.path().to_owned()], window, cx);
+        });
+    });
+    cx.run_until_parked();
+    finish_slide(cx);
+    cx.simulate_resize(size(px(720.), px(500.)));
+    cx.run_until_parked();
+    click(cx, "github-shortcut");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("github-account-panel").is_some());
+    cx.simulate_keystrokes("escape");
+    assert!(cx.debug_bounds("composer").is_some());
+    cx.simulate_keystrokes("secondary-,");
+    click(cx, "github-settings");
+    assert!(cx.debug_bounds("github-account-panel").is_some());
 }
 
 #[gpui::test]

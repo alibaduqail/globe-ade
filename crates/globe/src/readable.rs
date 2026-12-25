@@ -91,7 +91,7 @@ pub(crate) fn found_ground(here: bool) -> Shade {
     if here { ui::FOUND_HERE } else { ui::FOUND }
 }
 
-fn highlights(found: &[Found]) -> impl Iterator<Item = (Range<usize>, HighlightStyle)> {
+pub(crate) fn highlights(found: &[Found]) -> impl Iterator<Item = (Range<usize>, HighlightStyle)> {
     found.iter().map(|(range, here)| {
         let style = HighlightStyle {
             background_color: Some(found_ground(*here).into()),

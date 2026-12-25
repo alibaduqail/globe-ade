@@ -20,7 +20,7 @@ use crate::{
     motion::reduce_motion,
     pictures,
     press::Fixed,
-    readable::{Found, Piece, found_ground, marked, with_words},
+    readable::{Found, Piece, found_ground, highlights, with_words},
     text_size,
     ui::{self, button},
     work::{self, Part},
@@ -38,7 +38,8 @@ use globe_core::{
     },
 };
 use gpui::{prelude::*, *};
-use gpui_base::TextSelection;
+use gpui_base::{SelectableText, TextSelection};
+use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_component::text::{RangeHighlight, TextView, TextViewState, TextViewStyle};
 pub(crate) use links::OpenFile;
 use links::{Asked, Target};
@@ -66,6 +67,8 @@ const GUTTER: f32 = 54.;
 const MAP_WIDTH: f32 = 42.;
 
 pub(crate) struct Live {
+    // Plain selectable text needs a focus target for the root's Copy action.
+    focus: FocusHandle,
     list: ListState,
     /// The text size that the rows were laid out for.
     scale: f32,
@@ -519,6 +522,7 @@ impl Live {
         let list = ListState::new(0, ListAlignment::Top, px(90.));
         list.set_follow_mode(FollowMode::Tail);
         Self {
+            focus: cx.focus_handle(),
             list,
             scale: 1.,
             drift: Rc::default(),
@@ -995,8 +999,16 @@ impl Live {
         let section_ix = self.sections.partition_point(|s| s.start <= index) - 1;
         let section = &self.sections[section_ix];
         let part = index - section.start;
+        let plain = matches!(section.key, Key::Prompt(_) | Key::Notice(_))
+            || (section.details.is_some() && part > 0);
         let found = self.marks(section, part);
         let row = div()
+            .when(plain, |row| {
+                let focus = self.focus.clone();
+                row.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    focus.focus(window, cx)
+                })
+            })
             .flex()
             .flex_col()
             .w_full()
@@ -1012,6 +1024,7 @@ impl Live {
                 .child(pictures::shown(&section.pictures, &self.pictures)),
             Key::Prompt(_) => row.items_end().child(
                 div()
+                    .debug_selector(|| "live-prompt".into())
                     .max_w(relative(0.9))
                     .px(px(18.))
                     .py(px(12.))
@@ -1019,7 +1032,10 @@ impl Live {
                     .rounded_br(px(5.))
                     .bg(ui::BUBBLE)
                     .text_color(ui::STRONG)
-                    .child(marked(section.body.part(part), &found)),
+                    .child(
+                        SelectableText::new(("prompt", index), section.body.part(part))
+                            .highlights(highlights(&found)),
+                    ),
             ),
             Key::Author(_) => {
                 let (provider, label) = match section.author.as_ref().or(section.next.as_ref()) {
@@ -1038,10 +1054,10 @@ impl Live {
                     .child(logo::mark(provider, ui::pt(17.)))
                     .child(div().min_w_0().truncate().child(label))
             }
-            Key::Notice(_) => row
-                .text_size(ui::pt(13.))
-                .text_color(rgb(0xffbf9f))
-                .child(marked(section.body.part(part), &found)),
+            Key::Notice(_) => row.text_size(ui::pt(13.)).text_color(rgb(0xffbf9f)).child(
+                SelectableText::new(("notice", index), section.body.part(part))
+                    .highlights(highlights(&found)),
+            ),
             Key::Wait => {
                 let room = self.room.clone();
                 let height = self.reveal.room(cx.background_executor().now());
@@ -1084,7 +1100,10 @@ impl Live {
                             .text_size(ui::pt(13.))
                             .line_height(ui::pt(20.))
                             .when(error, |el| el.text_color(ui::DANGER))
-                            .child(marked(text, &found))
+                            .child(
+                                SelectableText::new(("tool-output", index), text)
+                                    .highlights(highlights(&found)),
+                            )
                     };
                     let (label, content, padding) = if let Some(piece) = details.input.get(offset) {
                         ("Input", piece.view(&found, cx).line_height(ui::pt(20.)), 3.)
@@ -1234,6 +1253,33 @@ impl Live {
                 .debug_selector(|| "waiting".into())
                 .role(Role::Status)
                 .aria_label(self.retry.clone().unwrap_or_else(|| "Working".into()))
+                .into_any_element();
+        }
+        if matches!(section.key, Key::Prompt(_) | Key::Notice(_) | Key::Item(_))
+            && section.details.is_none()
+        {
+            let live = cx.entity().downgrade();
+            let key = section.key;
+            return row
+                .id(("message", index))
+                .context_menu(move |menu, window, cx| {
+                    // Snapshot only when the menu opens. A streaming reply can change
+                    // and a virtual row can be reused before the user chooses Copy.
+                    let selected = TextSelection::selected_text(window, cx);
+                    let mut menu = menu;
+                    if !selected.is_empty() {
+                        menu = menu.item(copy_item("Copy selection", selected));
+                    }
+                    if let Some(view) = live.upgrade() {
+                        let view = view.read(cx);
+                        if let Some(section) =
+                            view.sections.get(section_ix).filter(|s| s.key == key)
+                        {
+                            menu = menu.item(copy_item("Copy message", section.body.source_text()));
+                        }
+                    }
+                    menu
+                })
                 .into_any_element();
         }
         row.into_any_element()
@@ -1461,6 +1507,12 @@ impl Live {
     }
 }
 
+fn copy_item(label: &'static str, text: String) -> PopupMenuItem {
+    PopupMenuItem::new(label).on_click(move |_, _, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+    })
+}
+
 impl Render for Live {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.tail = None;
@@ -1487,6 +1539,7 @@ impl Render for Live {
         };
         div()
             .debug_selector(|| "live-transcript".into())
+            .track_focus(&self.focus)
             .relative()
             .size_full()
             .min_h_0()

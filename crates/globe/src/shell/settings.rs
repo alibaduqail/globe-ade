@@ -19,17 +19,19 @@ pub(super) enum Panel {
     Spaces,
     Import,
     Subscriptions,
+    GitHub,
     Phone,
     Shortcuts,
     Notifications,
 }
 
 impl Panel {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Appearance,
         Self::Spaces,
         Self::Import,
         Self::Subscriptions,
+        Self::GitHub,
         Self::Phone,
         Self::Notifications,
         Self::Shortcuts,
@@ -41,6 +43,7 @@ impl Panel {
             Self::Spaces => "Spaces",
             Self::Import => "Import projects",
             Self::Subscriptions => "Accounts",
+            Self::GitHub => "GitHub",
             Self::Phone => "Phone access",
             Self::Shortcuts => "Keyboard shortcuts",
             Self::Notifications => "Notifications",
@@ -54,6 +57,7 @@ impl Panel {
             Self::Spaces => ("spaces", glyph::SPACES),
             Self::Import => ("import-projects", glyph::IMPORT),
             Self::Subscriptions => ("subscriptions", glyph::ACCOUNTS),
+            Self::GitHub => ("github-settings", glyph::BRANCH),
             Self::Phone => ("phone", glyph::PHONE),
             Self::Shortcuts => ("shortcuts", glyph::KEYBOARD),
             Self::Notifications => ("notifications", glyph::BELL),
@@ -143,6 +147,9 @@ impl Shell {
 
     pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.phone.update(cx, |phone, cx| phone.cancel_pairing(cx));
+        if self.panel == Some(Panel::GitHub) {
+            self.github_account.update(cx, |view, _| view.cancel());
+        }
         self.dial.cancel();
         self.scan = None;
         self.picker = None;
@@ -161,6 +168,9 @@ impl Shell {
         if self.panel == Some(panel) && self.profile.is_none() {
             return;
         }
+        if self.panel == Some(Panel::GitHub) {
+            self.github_account.update(cx, |view, _| view.cancel());
+        }
         self.dial.cancel();
         self.scan = None;
         self.picker = None;
@@ -173,6 +183,8 @@ impl Shell {
         self.focus_page(window, cx);
         if panel == Panel::Phone {
             self.phone.update(cx, |phone, cx| phone.check(cx));
+        } else if panel == Panel::GitHub {
+            self.github_account.update(cx, |view, cx| view.check(cx));
         } else if panel == Panel::Subscriptions {
             self.subscriptions.update(cx, |view, cx| view.refresh(cx));
         } else if panel == Panel::Import {
@@ -346,6 +358,7 @@ impl Shell {
                 ));
                 div().w_full().child(self.subscriptions.clone())
             }
+            Panel::GitHub => div().w_full().child(self.github_account.clone()),
             Panel::Phone => div().w_full().child(self.phone.clone()),
             Panel::Shortcuts => shortcuts_view(cx),
             Panel::Notifications => self.notify_panel(cx),

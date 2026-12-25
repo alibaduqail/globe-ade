@@ -13,6 +13,31 @@ use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, px
 use std::{cell::Cell, fs, path::Path};
 
 #[gpui::test]
+fn the_composer_pastes_and_copies_multiline_text_without_sending(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut worker = Worker::start(tmp.path().join("support"));
+    let (chat, w) = open(cx, Record::new(tmp.path().into()), &worker);
+    let text = "First line\n  second line 🍊";
+    w.simulate_input("replace me");
+    w.write_to_clipboard(gpui::ClipboardItem::new_string(text.into()));
+    w.simulate_keystrokes("secondary-a secondary-v");
+    w.run_until_parked();
+    chat.read_with(w, |chat, cx| {
+        assert_eq!(chat.draft_value(cx).as_ref(), text);
+        assert!(chat.turns().is_empty());
+    });
+    w.write_to_clipboard(gpui::ClipboardItem::new_string(String::new()));
+    w.simulate_keystrokes("secondary-a secondary-c");
+    assert_eq!(
+        w.read_from_clipboard().unwrap().text().as_deref(),
+        Some(text)
+    );
+    worker.finish();
+}
+
+#[gpui::test]
 fn a_mention_and_the_panel_leave_the_draft_alone(cx: &mut TestAppContext) {
     cx.update(crate::initialize);
     cx.executor().allow_parking();

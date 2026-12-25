@@ -34,6 +34,10 @@ Then open **Globe ADE** from your apps. The script copies the program to `~/.loc
 
 Globe is developed on a Mac, and its tests also run on Linux. If something is wrong on your desktop, please [open an issue](https://github.com/alibaduqail/globe-ade/issues). If no folder picker opens, install `xdg-desktop-portal-gtk`.
 
+Drag across a sent prompt or reply to select text. Press **Ctrl+C** to copy, then click the message field and press **Ctrl+V** to paste. On macOS use Command+C and Command+V. Right-click a message and choose **Copy message** for the full original text, including Markdown.
+
+Linux shortcuts use Ctrl in place of Command; for example, Ctrl+N opens a new thread and Ctrl+, opens settings. Globe looks for Claude Code and Codex in `/usr/bin`, `/usr/local/bin`, and `~/.local/bin`.
+
 <details>
 <summary>Build it yourself</summary>
 
@@ -221,10 +225,12 @@ A thread follows its folder. If the agent switches or renames the branch, Globe 
 
 ### Open a pull request
 
-You need the [GitHub CLI](https://cli.github.com), signed in, and a project on GitHub.com.
+Open **Settings → GitHub** to check your GitHub.com account, even before opening a repository. Globe uses the same account as GitHub CLI (`gh`). If prompted, install GitHub CLI and click **Refresh**. Choose **Sign in with GitHub**, then **Copy code and open GitHub**. Paste the one-time code into GitHub and approve the request in your browser. The CLI manages the credentials for all projects.
+
+You need a project on GitHub.com.
 
 1. Commit and push in **Changes**.
-2. Choose **GitHub** in the menu under the thread's name.
+2. Click **GitHub** in the thread toolbar or choose it in the menu under the thread's name.
 3. Check the base branch and the text, then create a draft or a ready pull request.
 
 The page then shows the checks and recent feedback. **Add to chat** copies feedback into your draft. Globe shows you a comment once more before it posts it.

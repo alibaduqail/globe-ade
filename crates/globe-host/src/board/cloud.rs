@@ -4,7 +4,7 @@
 use super::{Keeper, Path, PathBuf};
 use crate::connect::cloud::{CloudLink, Done, News, Request};
 use globe_connect::{
-    assistant::{self, Report, Said, State, What, Writer},
+    assistant::{self, Removed, Report, Said, State, What, Writer},
     relay::{Message, Relay, now},
 };
 use globe_engine::{
@@ -133,8 +133,12 @@ impl Cloud {
         self.status.entry(id.into()).or_default().problem = Some(problem.into());
     }
 
-    pub fn ask(&mut self, space: &str, ask: CloudAsk) -> Result<(), String> {
+    pub(super) fn show_again(&mut self, space: &str) {
         self.shown.remove(space);
+    }
+
+    pub fn ask(&mut self, space: &str, ask: CloudAsk) -> Result<(), String> {
+        self.show_again(space);
         let action = match ask {
             CloudAsk::List => return Ok(()),
             CloudAsk::Add { assistant, maker } => {
@@ -511,16 +515,19 @@ impl Keeper {
                 if close {
                     self.point("cloud_answer");
                 }
-                if close && let Some(open) = self.open.get_mut(&pending.space) {
-                    if open
-                        .board
-                        .cloud_carried(pending.entry, pending.number)
-                        .is_err()
-                    {
+                if close {
+                    let carry =
+                        |board: &mut Board| board.cloud_carried(pending.entry, pending.number);
+                    let saved = match self.open.get_mut(&pending.space) {
+                        Some(open) => carry(&mut open.board).is_ok(),
+                        None => Board::open(&self.folder, &pending.space)
+                            .is_ok_and(|mut board| carry(&mut board).is_ok()),
+                    };
+                    if !saved {
                         return;
                     }
                     self.point("cloud_carried");
-                } else if !close {
+                } else {
                     self.cloud.retry.insert(
                         (pending.space.clone(), pending.entry),
                         Instant::now() + Duration::from_secs(5),
@@ -678,7 +685,10 @@ impl Keeper {
             return;
         }
         let Some(what) = payload(&step, project, &open.board) else {
-            let _ = open.board.cloud_carried(step.entry, number);
+            // A locally skipped post has no relay sequence. If we reserved
+            // one earlier, the relay may already have seen that post.
+            let sequence = pending.as_ref().map_or(0, |pending| pending.number);
+            let _ = open.board.cloud_carried(step.entry, sequence);
             return;
         };
         let task = format!("{space}-{}", step.task);
@@ -755,8 +765,15 @@ fn payload(step: &CloudStep, project: &str, board: &globe_engine::board::Board) 
             Some(What::State { state, text })
         }
         Fact::Removed { post } => {
-            let seq = board.state().cloud_sequence(*post)?;
-            Some(What::Removed { seq })
+            let state = board.state();
+            let post = if let Some(seq) = state.cloud_sequence(*post) {
+                Removed::Sent { seq }
+            } else {
+                Removed::Received {
+                    n: state.cloud_reply(*post)?,
+                }
+            };
+            Some(What::Removed { post })
         }
         _ => None,
     }

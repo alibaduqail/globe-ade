@@ -640,6 +640,8 @@ impl Keeper {
 
     /// A window says who works in a space, which also opens its board.
     fn team(&mut self, space: &str, mut team: Team) -> Result<(), String> {
+        self.cloud.show_again(space);
+
         team.cloud
             .retain(|seat| self.cloud.has(&seat.assistant, seat.maker));
 

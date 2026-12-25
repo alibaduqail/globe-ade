@@ -1367,3 +1367,48 @@ fn old_teams_load_without_cloud_seats() {
     let read: Team = serde_json::from_value(team).unwrap();
     assert!(read.cloud.is_empty());
 }
+
+#[test]
+fn a_delayed_cloud_task_can_wait_and_retract_posts_without_starting_a_local_turn() {
+    use globe_engine::board::{CloudSeat, Maker};
+    let assistant = "AAAAAAAAAAAAAAAAAAAAAA";
+    let team = Team {
+        cloud: vec![CloudSeat {
+            assistant: assistant.into(),
+            maker: Maker::Grok,
+            name: "review".into(),
+            title: "Review".into(),
+        }],
+        ..team(1, 40)
+    };
+    let mut host = Host::new(team, false).with_main();
+    let task = TaskId(host.assign("review"));
+    assert!(host.steps().is_empty());
+    host.board.cloud_delayed(task).unwrap();
+    host.board.cloud_delayed(task).unwrap();
+    assert!(host.steps().is_empty());
+    assert!(host.board.state().running.is_empty());
+    assert_eq!(
+        host.board
+            .state()
+            .posts
+            .values()
+            .filter(|post| matches!(post.fact, Fact::CloudDelayed { .. }))
+            .count(),
+        1
+    );
+    host.board.cloud_carried(task.0, 4).unwrap();
+    assert!(!host.board.state().tasks[&task].cloud_delayed);
+    assert!(
+        host.board
+            .cloud_said(assistant, task, 1, None, "Retract this.")
+    );
+    let post = *host.board.state().posts.keys().last().unwrap();
+    assert_eq!(host.board.state().cloud_reply(post), Some(1));
+    host.board.user("remove", Fact::Removed { post }).unwrap();
+    assert!(
+        host.board
+            .cloud_steps()
+            .any(|step| step.fact == Fact::Removed { post })
+    );
+}

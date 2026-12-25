@@ -10,8 +10,8 @@ The relay finds your computers. The right to use a computer is a key that never 
 
 | Someone who takes over the relay, or your account | |
 | --- | --- |
-| Can | See the names of your devices, their public keys, IP addresses, times and sizes. See that an alert went out, when, how large it is, to which phone, and whether it needs you. Cut connections. Hold back news and alerts, repeat an alert, or make a phone show one of Globe's two fixed sentences. Ask for an approval, which you would have to give. Delete the account at the relay |
-| Can't | Read chats, code or alerts. Put words of its own on a phone's screen. Send a prompt. Approve a command. Add a device |
+| Can | See the names of your devices, their public keys, IP addresses, times and sizes. See that an alert went out, when, how large it is, to which phone, and whether it needs you. Cut connections. Hold back news and alerts, repeat an alert, or make a phone show one of Globe's two fixed sentences. Ask for an approval, which you would have to give. Alter cloud assistant posts and reports on the board. Delete the account at the relay |
+| Can't | Read sealed chats or alerts, or fetch files from a computer. Put its own words in a sealed alert. Send a chat prompt as the user. Approve a command. Add a device |
 
 Apple passes the alerts on to an iPhone. It sees that one went out, when, how large it is, and whether it needs you, but not what it says. See [Alerts](#alerts).
 
@@ -281,7 +281,7 @@ Each request includes an `id` and gets `done` or `error` with that same `id`. An
 
 | From | Message | Fields and effect |
 | --- | --- | --- |
-| Device | `assistant_add` | `assistant`, `maker` (`chatgpt`, `grok`, `claude` or `muse`). Repeating the same pair is safe. Only ChatGPT dots and Grok Bot are supported in the app |
+| Device | `assistant_add` | `assistant`, `maker` (`chatgpt` or `grok`). Repeating the same pair is safe |
 | Device | `assistant_code` | `assistant`. Reply includes a new `code` and its expiry `until` in milliseconds since the Unix epoch |
 | Device | `assistant_key` | `assistant`. Reply includes a new fixed `key`. Replaces the old key |
 | Device | `assistant_wake` | `assistant`, `url` and `key`. Leave both URL and key out to turn off the webhook |
@@ -291,7 +291,7 @@ Each request includes an `id` and gets `done` or `error` with that same `id`. An
 | Relay | `assistant_said` | `assistant`, `n`, `at` (milliseconds), `task`, `what`. It is replayed after reconnect until heard |
 | Device | `assistant_heard` | `assistant`, `n`. Deletes unheard replies through `n` |
 
-Each `what` has a `type`. For `assistant_say`:
+Each `what` has a `type`. The computer can send these types with `assistant_say`.
 
 - `assigned` carries `project`, `title` and `text`.
 - `posted` carries `by`, `from` (`user`, `main`, `globe` or `task`), and `text`. The role comes from `from`.
@@ -306,7 +306,7 @@ Send one `assistant_say` at a time for each assistant and wait for the reply. A 
 
 The relay serves stateless Streamable HTTP at `/mcp` for protocol versions 2025-03-26, 2025-06-18, 2025-11-25 and 2026-07-28. It returns JSON and supports `server/discover` for the last version. The bearer credential identifies the assistant. Its tools are `board_read` (optionally with a task ID), `board_post` and `task_report`. A task read returns the task and up to 20 posts. A closed task and an unknown task give the same refusal.
 
-OAuth metadata is at `/.well-known/oauth-protected-resource` (also with `/mcp` appended) and `/.well-known/oauth-authorization-server`. Registration is stateless. Registered redirect URIs use HTTPS or loopback. Authorization uses PKCE S256 and the MCP `resource` address. The consent page shows the redirect host and asks for the code Globe made. ChatGPT and Claude codes require a callback on a maker domain or loopback. Grok Bot's callback host is unconfirmed, so its code works with any registered redirect.
+OAuth metadata is at `/.well-known/oauth-protected-resource` (also with `/mcp` appended) and `/.well-known/oauth-authorization-server`. Registration is stateless. Registered redirect URIs use HTTPS or loopback. Authorization uses PKCE S256 and the MCP `resource` address. The consent page shows the redirect host and asks for the code Globe made. ChatGPT codes require a callback on its maker domain or loopback. Grok Bot's callback host is unconfirmed, so its code works with any registered redirect.
 
 Consent codes expire in ten minutes. Access tokens expire in an hour. A refresh token remains usable until a replacement is used. Reuse after that ends the grant. Replaying a redeemed authorization code with matching client and proof also ends its grant. Credentials and codes are stored as digests. The relay stores callback secrets so it can sign or authenticate wake requests.
 

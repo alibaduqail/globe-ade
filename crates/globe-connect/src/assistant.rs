@@ -42,8 +42,16 @@ pub enum What {
         text: Option<String>,
     },
     Removed {
-        seq: u64,
+        #[serde(flatten)]
+        post: Removed,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Removed {
+    Sent { seq: u64 },
+    Received { n: u64 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -17,7 +17,7 @@ use std::{
 #[derive(Clone, Debug, PartialEq)]
 pub struct Post {
     pub at_ms: u64,
-    /// The entry's id, if the user wrote it.
+    /// The entry's id when it came from another client.
     pub(super) id: Option<String>,
     pub by: By,
     /// What the agent that wrote it ran as. The user can change the seat later.
@@ -206,10 +206,27 @@ impl State {
         }
     }
 
+    fn cloud_entry(&self, entry: &Entry) -> bool {
+        match entry.by {
+            By::Task(id) => self
+                .tasks
+                .get(&id)
+                .and_then(|task| task.cloud.as_ref())
+                .is_some_and(|seat| {
+                    entry
+                        .id
+                        .strip_prefix("cloud-")
+                        .and_then(|id| id.rsplit_once('-'))
+                        .is_some_and(|(assistant, _)| assistant == seat.assistant)
+                }),
+            _ => false,
+        }
+    }
+
     /// Adds an entry. One that isn't allowed keeps its number and changes nothing.
     pub fn apply(&mut self, entry: &Entry) {
         self.last = self.last.max(entry.seq);
-        if entry.by == By::User || entry.id.starts_with("cloud-") {
+        if entry.by == By::User || self.cloud_entry(entry) {
             self.ids.insert(entry.id.clone());
         }
         if self.allowed(entry.by, &entry.fact).is_err() {
@@ -355,7 +372,7 @@ impl State {
             }
             Fact::CloudCarried { entry, sequence } => {
                 if let Some(step) = self.cloud_pending.remove(entry) {
-                    if matches!(step.fact, Fact::Posted { .. }) {
+                    if *sequence > 0 && matches!(step.fact, Fact::Posted { .. }) {
                         self.cloud_sent.insert(*entry, *sequence);
                     }
                     if let Some(task) = self.tasks.get_mut(&step.task) {
@@ -506,7 +523,7 @@ impl State {
         };
         let post = Post {
             at_ms: entry.at_ms,
-            id: (entry.by == By::User).then(|| entry.id.clone()),
+            id: (entry.by == By::User || self.cloud_entry(entry)).then(|| entry.id.clone()),
             by: entry.by,
             seat: agent.and_then(|agent| self.seats.get(&agent).cloned()),
             task,

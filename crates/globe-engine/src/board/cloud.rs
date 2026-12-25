@@ -149,6 +149,15 @@ impl State {
         self.cloud_pending.insert(entry, step);
     }
 
+    pub fn cloud_reply(&self, post: u64) -> Option<u64> {
+        let post = self.posts.get(&post)?;
+        let id = post.id.as_deref()?.strip_prefix("cloud-")?;
+        let (_, n) = id.rsplit_once('-')?;
+        matches!(post.by, By::Task(_))
+            .then(|| n.parse().ok())
+            .flatten()
+    }
+
     pub fn cloud_sequence(&self, post: u64) -> Option<u64> {
         self.cloud_sent.get(&post).copied()
     }

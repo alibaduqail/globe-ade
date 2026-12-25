@@ -9,6 +9,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+use std::ops::Range;
 use std::path::{Component, Path};
 
 use serde_json::Value;
@@ -18,6 +19,9 @@ use crate::{
     runtime::codex,
     session::{Ask, Grant, ItemContent, ToolInput, Turn},
 };
+
+mod words;
+pub use words::changed_words;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
@@ -374,20 +378,57 @@ pub fn grant(grant: &Grant) -> (String, Option<String>) {
 /// Writes out the characters that don't show, or that change which way the
 /// text around them runs. Newlines and tabs stay.
 pub fn visible(text: &str) -> Cow<'_, str> {
-    if !text.chars().any(hidden) {
-        return text.into();
+    match written_out(text) {
+        (_, places) if places.is_empty() => text.into(),
+        (shown, _) => shown.into(),
     }
-    let mut shown = String::with_capacity(text.len() + 16);
-    for c in text.chars() {
-        match c {
-            '\r' => shown.push_str("\\r"),
-            c if hidden(c) => {
-                let _ = write!(shown, "\\u{{{:x}}}", u32::from(c));
-            }
-            c => shown.push(c),
+}
+
+/// [`visible`] text with the places of what was written out, which tell it from
+/// the same words in the text itself.
+pub fn written_out(text: &str) -> (String, Vec<Range<usize>>) {
+    let mut shown = String::with_capacity(text.len());
+    let mut places = Vec::new();
+    let mut before = None;
+    for (i, c) in text.char_indices() {
+        let start = shown.len();
+        if !hidden(c) || joins(before, c, text[i + c.len_utf8()..].chars().next()) {
+            shown.push(c);
+        } else if c == '\r' {
+            shown.push_str("\\r");
+        } else {
+            let _ = write!(shown, "\\u{{{:x}}}", u32::from(c));
         }
+        if shown.len() - start != c.len_utf8() {
+            places.push(start..shown.len());
+        }
+        before = Some(c);
     }
-    shown.into()
+    (shown, places)
+}
+
+/// Whether a joiner is part of how this is spelled. Emoji are joined into one,
+/// and Persian and the scripts of India need both joiners inside words. Between
+/// other letters they can only deceive.
+fn joins(before: Option<char>, c: char, after: Option<char>) -> bool {
+    let (Some(before), Some(after)) = (before, after) else {
+        return false;
+    };
+    let emoji = |c| {
+        matches!(c, '\u{2190}'..='\u{21ff}' | '\u{2300}'..='\u{27bf}' | '\u{2b00}'..='\u{2bff}'
+            | '\u{1f000}'..='\u{1faff}')
+    };
+    // Scripts whose letters take another shape beside each other.
+    let script = |c| match c {
+        '\u{600}'..='\u{6ff}' | '\u{750}'..='\u{77f}' | '\u{8a0}'..='\u{8ff}' => Some(0),
+        // Each of them has 128 places: Devanagari, Bengali and so on to Sinhala.
+        '\u{900}'..='\u{dff}' => Some(u32::from(c) / 128),
+        _ => None,
+    };
+    let spelled = matches!(c, '\u{200c}' | '\u{200d}') && script(before).is_some();
+    // Many emoji have a mark after them that asks for the coloured picture.
+    let joined = c == '\u{200d}' && (emoji(before) || before == '\u{fe0f}') && emoji(after);
+    joined || spelled && script(before) == script(after)
 }
 
 fn hidden(c: char) -> bool {
@@ -522,7 +563,9 @@ fn changed(out: &mut Vec<Block>, change: codex::items::Change, folders: &[&Path]
 
 #[cfg(test)]
 mod tests {
-    use super::{Block, Tone, Work, asks, blocks, step, summary, tally, visible};
+    use super::{
+        Block, Tone, Work, asks, blocks, step, summary, tally, visible, written_out,
+    };
     use crate::session::{Ask, BlockContent, Command, Event, Session};
     use serde_json::{Value, json};
     use std::path::Path;
@@ -720,6 +763,32 @@ mod tests {
             ]
         );
         assert_eq!(line(input), "ls \\u{202e}");
+    }
+
+    #[test]
+    fn joiners_stay_where_they_are_spelling_and_nowhere_else() {
+        for text in ["👨‍👩‍👧‍👦", "🏳️‍🌈 🧑🏽‍💻 ❤️‍🔥", "می‌خواهم", "क्‍ष", "ශ්‍රී"]
+        {
+            assert_eq!(visible(text), text);
+        }
+        for (text, shown) in [
+            ("us\u{200d}er", "us\\u{200d}er"),
+            ("a\u{200c}م", "a\\u{200c}م"),
+            ("م\u{200c}", "م\\u{200c}"),
+            ("👨\u{200d}a", "👨\\u{200d}a"),
+            ("👨\u{200d}\u{202e}👩", "👨\\u{200d}\\u{202e}👩"),
+            ("می\u{200f}خواهم", "می\\u{200f}خواهم"),
+        ] {
+            assert_eq!(visible(text), shown);
+        }
+    }
+
+    #[test]
+    fn what_was_written_out_is_told_from_the_same_words_in_the_text() {
+        let (shown, places) = written_out("\\u{202e} \u{202e}é\r\n");
+        assert_eq!(shown, "\\u{202e} \\u{202e}é\\r\n");
+        let places: Vec<_> = places.into_iter().map(|place| &shown[place]).collect();
+        assert_eq!(places, ["\\u{202e}", "\\r"]);
     }
 
     #[test]

@@ -120,7 +120,8 @@ enum Open {
 #[derive(Default)]
 struct Blocks {
     open: Option<Open>,
-    /// The line before, if it can be the heading of a table.
+    /// The line before, if it can be the heading of a table. Opening a long thread reads every
+    /// line, so whether it has cells is only looked at above a line of dashes.
     above: Option<u32>,
     /// Whether any line belonged to a table.
     table: bool,
@@ -162,6 +163,7 @@ impl Blocks {
             None => {
                 if let Some(heading) = above
                     && underlines_heading(line)
+                    && memchr::memchr(b'|', &source[heading as usize..at]).is_some()
                 {
                     self.open = Some(Open::Table(heading));
                     self.table = true;
@@ -169,7 +171,7 @@ impl Blocks {
             }
         }
         // Four spaces make it code, or part of a list.
-        if self.open.is_none() && line.contains(&b'|') && indent(line) < 4 {
+        if self.open.is_none() && indent(line) < 4 {
             self.above = Some(at as u32);
         }
     }
@@ -408,7 +410,7 @@ fn is_item(line: &[u8], unfinished: bool) -> bool {
 fn underlines_heading(line: &[u8]) -> bool {
     let line = line.trim_ascii();
     let has = |mark| line.contains(&mark);
-    has(b'-') && has(b'|') && line.iter().all(|b| b"|-: \t".contains(b))
+    line.iter().all(|b| b"|-: \t".contains(b)) && has(b'-') && has(b'|')
 }
 
 #[derive(Clone, Copy, PartialEq)]

@@ -10,6 +10,7 @@ use crate::{
     history::{History, Record},
     spaces::{Project, Settings},
     theme::Theme,
+    work::{Part, count},
 };
 use globe_core::session::{BlockId, BlockKind, Event, Session};
 use gpui::{
@@ -166,6 +167,8 @@ fn launch<'a>(
     let shell = root.read_with(cx, |root, _| {
         root.view().clone().downcast::<Shell>().unwrap()
     });
+    // Globe draws less behind another app.
+    cx.update(|window, _| window.activate_window());
     (shell, cx)
 }
 
@@ -365,7 +368,14 @@ fn globe_wait() {
     let mut cx = context();
     let (chat, view) = waiting(&mut cx);
     (0..60).for_each(|_| tick(view, 16));
-    let spin: Vec<_> = (0..120).map(|_| cost(|| tick(view, 30)).0).collect();
+    let mut spin = Vec::new();
+    let rows = count(Part::MessageRow, || {
+        spin.extend((0..120).map(|_| cost(|| tick(view, 30)).0));
+    });
+    assert!(
+        rows >= 120,
+        "the globe stood still, so this measured nothing"
+    );
     report("globe_wait", &spin);
     let id = block(9_000_000);
     let begin = Event::BlockStarted {

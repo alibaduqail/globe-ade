@@ -29,7 +29,7 @@ notify = "9"
 # The pairing code on screen. Only its squares are used, which Globe draws.
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
 regex = "1"
-rustix = { version = "1", features = ["process", "fs", "system"] }
+rustix = { version = "1", features = ["process", "fs", "system", "termios"] }
 serde.workspace = true
 signal-hook = { version = "0.4", default-features = false, features = ["iterator"] }
 serde_json.workspace = true

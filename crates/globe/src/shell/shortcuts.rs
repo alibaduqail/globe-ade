@@ -10,6 +10,7 @@ use super::{
     OpenCommands, OpenSettings, PaneLeft, PaneRight, PreviousSpace, PreviousThread, Quit,
     SettleThread, ShowShortcuts, StopReply, TakeBack, ToggleSidebar, ToggleTerminal,
 };
+use crate::terminal::{LargerText, SmallerText, UsualTextSize};
 use gpui::{
     Action, App, KeyBinding, KeyBindingContextPredicate, Keystroke, Modifiers, OperatingSystem,
 };
@@ -179,6 +180,24 @@ pub(super) fn bind(cx: &mut App) {
         }
     }
     cx.bind_keys(bindings);
+    // Only while a terminal has the keyboard. The first two are one key, with
+    // and without Shift.
+    let shortcuts: [(&str, Box<dyn Action>); 4] = [
+        ("secondary-=", Box::new(LargerText)),
+        ("secondary-+", Box::new(LargerText)),
+        ("secondary--", Box::new(SmallerText)),
+        ("secondary-0", Box::new(UsualTextSize)),
+    ];
+    let bindings = shortcuts.map(|(keys, action)| binding(keys, action, Some("Terminal"), cx));
+    cx.bind_keys(bindings);
+}
+
+fn binding(keys: &str, action: Box<dyn Action>, inside: Option<&str>, cx: &App) -> KeyBinding {
+    let inside = inside.map(|name| {
+        let place = KeyBindingContextPredicate::parse(name);
+        Rc::new(place.expect("a valid context"))
+    });
+    KeyBinding::load(keys, action, inside, false, None, cx).expect("a valid shortcut")
 }
 
 fn format(binding: &KeyBinding) -> Option<String> {

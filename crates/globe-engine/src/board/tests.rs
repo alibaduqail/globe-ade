@@ -1,5 +1,13 @@
 //! The rules of the state, and what its file survives.
 
+// A test may stop at the first surprise. The board itself may not.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
 use super::{
     Board,
     By::{self, Globe, User},

@@ -56,6 +56,8 @@ pub enum Seen {
         change: String,
         thread: String,
     },
+    /// The step was not carried out. After `Busy`, the step comes again once the
+    /// host reports `Ended`, so report it when the thread is idle.
     Refused {
         change: String,
         why: Refusal,

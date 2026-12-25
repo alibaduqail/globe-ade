@@ -183,13 +183,13 @@ pub(super) fn post(state: &State, seq: u64, post: &Post) -> String {
             (format!("{who} gave {place}, \"{title}\""), text.as_str())
         }
         Fact::Moved { to, text, .. } => {
-            let did = match to {
-                TaskState::Assigned => "sent back".into(),
-                TaskState::Done => "finished".into(),
-                TaskState::Dropped => "dropped".into(),
-                to => format!("reported as {}:", self::state(*to)),
+            let head = match to {
+                TaskState::Assigned => format!("{who} sent back {place}"),
+                TaskState::Done => format!("{who} finished {place}"),
+                TaskState::Dropped => format!("{who} dropped {place}"),
+                to => format!("{who} reported {place} as {}", self::state(*to)),
             };
-            (format!("{who} {did} {place}"), text.as_str())
+            (head, text.as_str())
         }
         Fact::Ended { how, why, .. } => {
             let how = match how {

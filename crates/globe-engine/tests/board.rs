@@ -217,7 +217,7 @@ fn a_task_goes_from_the_user_to_done() {
     host.does(sub(id), "task_report", report("ready"));
     let told = host.runs(MAIN);
     assert!(told.starts_with("[Globe board] New for you"), "{told}");
-    assert!(told.contains("reported as ready for review"), "{told}");
+    assert!(told.contains("(builder) as ready for review"), "{told}");
     host.ends(sub(id), End::Done);
     host.does(MAIN, "task_review", review(id, "send_back"));
     assert!(host.runs(sub(id)).contains("main sent back task"));
@@ -1022,7 +1022,7 @@ fn random_agents_lose_nothing_and_wake_only_whom_they_may() {
 }
 
 fn random_run(seed: u64) {
-    let plenty = seed % 2 == 0;
+    let plenty = seed.is_multiple_of(2);
     let places = if plenty { 1000 } else { 2 };
     let mut host = Host::new(team(places, 5), true);
     let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));

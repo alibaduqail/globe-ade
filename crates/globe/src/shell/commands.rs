@@ -1,19 +1,24 @@
 use super::{
-    EditSpace, ImportProjects, NewThread, OpenSettings, Page, SettleThread, Shell, ShowShortcuts,
-    ToggleSidebar, ToggleTerminal, settings::Panel, shortcuts,
+    EditSpace, ImportProjects, NewThread, NextWaiting, OpenSettings, Page, SettleThread, Shell,
+    ShowShortcuts, ToggleSidebar, ToggleTerminal,
+    settings::Panel,
+    shortcuts,
+    status::{self, Mark},
 };
 use crate::{
     chat::{Chat, State, Tool},
+    history::millis,
     palette::{Entry, Palette, Pick},
     press::{Fixed, Press},
 };
 use gpui::{prelude::*, *};
-use std::path::PathBuf;
+use std::{path::PathBuf, time::SystemTime};
 
 enum Destination {
     Space(PathBuf),
     Thread(Entity<Chat>),
     New,
+    Waiting,
     Add,
     Settings,
     Panel(Panel),
@@ -60,6 +65,10 @@ impl Shell {
             actions.push(action);
         };
         add("New thread", &keys(&NewThread), Destination::New);
+        if self.needing(cx) > 0 {
+            let title = "Next thread that needs you";
+            add(title, &keys(&NextWaiting), Destination::Waiting);
+        }
         add("Add project", "Action", Destination::Add);
         add("Space profile", &keys(&EditSpace), Destination::Profile);
         add("Settings", &keys(&OpenSettings), Destination::Settings);
@@ -131,14 +140,19 @@ impl Shell {
             let title = if facts.archived { "Restore" } else { "Archive" };
             add(&format!("{title} thread"), "Action", Destination::Archive);
         }
-        for space in &self.spaces {
+        // Among equal matches, the ones of the space on screen come first.
+        let (others, here) = (&self.spaces[..], &self.spaces[self.active]);
+        let others = others.iter().filter(|space| space.id() != here.id());
+        let now = millis(SystemTime::now());
+        for space in std::iter::once(here).chain(others) {
+            let twins = space.twins(cx);
             let name = space.project.name();
             add(
                 &name,
                 &format!("Space · {}", crate::ui::path(&space.project.root)),
                 Destination::Space(space.project.root.clone()),
             );
-            for thread in &space.threads {
+            for (i, thread) in space.threads.iter().enumerate() {
                 let chat = thread.read(cx).summary();
                 if chat.vacant {
                     continue;
@@ -150,15 +164,17 @@ impl Shell {
                 } else if chat.drafted {
                     "Draft"
                 } else {
-                    "Thread"
+                    // Its line says that it holds unsent text.
+                    let mark = Mark::of(&chat).filter(|mark| *mark != Mark::Draft);
+                    mark.map_or("Thread", Mark::label)
                 };
-                let branch = chat
-                    .branch
-                    .as_ref()
-                    .map_or_else(String::new, |b| format!(" · {b}"));
+                let line = match status::line(&chat, twins.get(&i), now) {
+                    line if line.is_empty() => line,
+                    line => format!(" · {line}"),
+                };
                 add(
                     &chat.title,
-                    &format!("{kind} · {name}{branch}"),
+                    &format!("{kind} · {name}{line}"),
                     Destination::Thread(thread.clone()),
                 );
             }
@@ -220,17 +236,8 @@ impl Shell {
                     self.switch(i, w, cx);
                 }
             }
-            Some(Destination::Thread(thread)) => {
-                if let Some(i) = self
-                    .spaces
-                    .iter()
-                    .position(|space| space.threads.contains(thread))
-                {
-                    self.switch(i, w, cx);
-                    self.spaces[i].uncover(thread, cx);
-                    self.select_thread(thread.entity_id(), w, cx);
-                }
-            }
+            Some(Destination::Thread(thread)) => self.open_thread(thread, w, cx),
+            Some(Destination::Waiting) => self.next_waiting(w, cx),
             _ => {
                 let space = &self.spaces[self.active];
                 if !space

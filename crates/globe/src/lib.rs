@@ -55,6 +55,8 @@ fn initialize(cx: &mut App) {
     if cfg!(target_os = "linux") {
         fonts::add_missing(cx);
     }
+    // Notifications on Linux carry this name.
+    cx.set_app_identity(APP_ID, "Globe ADE");
     gpui_component::init(cx);
     gpui_component::Theme::change(gpui_component::ThemeMode::Dark, None, cx);
     ui::look_again();

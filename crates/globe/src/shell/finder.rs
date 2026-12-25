@@ -25,7 +25,7 @@ impl Shell {
         let mut order: Vec<_> = (0..self.spaces.len()).collect();
         order.sort_by_cached_key(|&i| {
             let space = &self.spaces[i];
-            let mark = space.mark(cx);
+            let mark = space.tally(cx).first();
             let used = Reverse(space.project.used_ms);
             (i != self.active, mark.is_none(), mark, used)
         });
@@ -169,10 +169,10 @@ impl Shell {
         let space = &self.spaces[i];
         let id = space.id();
         let active = self.active == i;
-        let mark = self.space_mark(i, cx);
+        let tally = self.space_tally(i, cx);
         let mut label = space.project.name();
-        if let Some(mark) = mark {
-            label.push_str(&format!(", {}", mark.label()));
+        if tally.first().is_some() {
+            label.push_str(&format!(", {}", tally.words()));
         }
         div()
             .id(("finder-space", id))
@@ -207,7 +207,7 @@ impl Shell {
                     .when(active, |s| s.font_weight(FontWeight::SEMIBOLD))
                     .child(space.project.name()),
             )
-            .children(mark.map(|mark| mark.icon(px(15.), cx)))
+            .children(tally.badge(cx))
             .acts_on(id)
             .on_click(cx.listener(|this, id, window, cx| this.pick_space(*id, window, cx)))
     }

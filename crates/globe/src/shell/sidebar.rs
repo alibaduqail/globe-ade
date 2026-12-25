@@ -84,7 +84,21 @@ impl Shell {
         let tip = format!("{label}  {}", shortcuts::label(&ToggleSidebar, cx));
         let space = &self.spaces[self.active];
         let graph = space.page == Page::Graph;
-        bar.child(
+        let needing = match self.sidebar_collapsed {
+            true => self.needing_button(cx),
+            false => None,
+        };
+        bar.children(needing.map(|needing| {
+            div()
+                .absolute()
+                .left(width)
+                .top_0()
+                .h_full()
+                .flex()
+                .items_center()
+                .child(needing)
+        }))
+        .child(
             control(
                 "settings",
                 "Settings",

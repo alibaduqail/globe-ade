@@ -106,7 +106,9 @@ fn threads_that_need_the_user_come_first_and_a_seen_reply_goes_quiet(cx: &mut Te
     let [asks, works] = [3, 2].map(|i| chat(&shell, w, 0, i));
     assert!(w.debug_bounds("other-threads").is_none());
     feed(&asks, w, vec![prompt(), started(), question()]);
-    feed(&works, w, vec![prompt()]);
+    // What it holds goes out, so no unsent text is left in it.
+    let second = Event::Sent(Command::Prompt("second".into()));
+    feed(&works, w, vec![second]);
     let order = [
         "waiting-threads",
         "thread-3",
@@ -130,7 +132,8 @@ fn threads_that_need_the_user_come_first_and_a_seen_reply_goes_quiet(cx: &mut Te
     assert!(w.debug_bounds("thread-1").is_some());
     assert!(w.debug_bounds("thread-status-1").is_none());
     // A reply that ends on screen was seen.
-    feed(&works, w, vec![prompt(), finished()]);
+    feed(&works, w, vec![prompt()]);
+    feed(&works, w, vec![finished()]);
     assert!(!works.read_with(w, |chat, _| chat.summary().unread));
 }
 

@@ -43,6 +43,7 @@ actions!(
         PreviousSpace,
         NextSpace,
         NextThread,
+        NextWaiting,
         PreviousThread,
         PaneLeft,
         PaneRight,
@@ -78,6 +79,7 @@ pub(crate) fn register_menu(cx: &mut App) {
         MenuItem::action("New thread", NewThread),
         MenuItem::action("Next thread", NextThread),
         MenuItem::action("Previous thread", PreviousThread),
+        MenuItem::action("Next thread that needs you", NextWaiting),
         MenuItem::action("Settle or reopen thread", SettleThread),
         MenuItem::action("Toggle terminal", ToggleTerminal),
         MenuItem::action("Import projects…", ImportProjects),
@@ -121,7 +123,8 @@ struct Space {
     column: Entity<Pane>,
     list_scroll: ScrollHandle,
     selected: usize,
-    /// The sidebar has yet to scroll to the thread the keyboard moved to.
+    /// The sidebar has yet to scroll to the thread that was opened without a
+    /// click on its row.
     reveal: bool,
     restore_latest: bool,
     show_settled: bool,
@@ -206,6 +209,7 @@ pub struct Shell {
     removed: Vec<Project>,
     question: Option<leave::Question>,
     undo: Option<undo::Undo>,
+    notify: notify::Notify,
 }
 
 impl Shell {
@@ -276,6 +280,7 @@ impl Shell {
             removed: settings.removed,
             question: None,
             undo: None,
+            notify: notify::Notify::new(settings.notify),
         };
         for project in settings.projects {
             this.insert(project, window, cx);
@@ -319,6 +324,7 @@ impl Shell {
         })
         .detach();
         Self::follow_return(window, cx);
+        Self::follow_attention(window, cx);
         if let Some(preferences) = &this.preferences {
             let folders = startup::scratch_folders(preferences);
             cx.set_global(crate::chat::scratch::Scratch(folders));
@@ -419,6 +425,7 @@ impl Shell {
     }
 
     fn shutdown(&mut self, cx: &mut App) {
+        self.notify.closing = true;
         if self.placement_rests.take().is_some() {
             self.save();
         }
@@ -509,6 +516,7 @@ impl Shell {
                 icon: self.icon,
                 sidebar_width: self.sidebar_width,
                 sidebar_collapsed: self.sidebar_collapsed,
+                notify: self.notify.on,
                 projects: self.spaces.iter().map(|s| s.project.clone()).collect(),
                 window: self.placement.clone(),
                 removed: self.removed.clone(),
@@ -1248,6 +1256,7 @@ mod imports;
 mod keyboard;
 mod leave;
 mod new_project;
+mod notify;
 mod pane;
 mod peek;
 mod phone;

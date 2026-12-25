@@ -1,15 +1,23 @@
 //! A group stores IDs in pane order. Sidebar rows and panes share the same chat entities.
-use super::{Page, Shell, Space, pane::reusable, status::Mark};
+use super::{
+    Page, Shell, Space,
+    pane::reusable,
+    status::{self, Mark, Twins},
+};
 use crate::{
     chat::{self, Chat, State},
+    history::millis,
     press::Press,
     ui::{self, Tip, button},
     work::{self, Part},
 };
 use gpui::{prelude::*, *};
-use std::collections::HashSet;
+use std::{collections::HashSet, time::SystemTime};
 
 pub(super) const DROP_HINT: u32 = 0xf2f1f7;
+/// Every thread has a second line, so its row never changes height under the
+/// pointer.
+const THREAD: Pixels = px(49.);
 const GROUP_GAP: Pixels = px(2.);
 const GROUP_HEADER: Pixels = px(26.);
 /// The padding and the border of a group, on one side.
@@ -33,6 +41,17 @@ impl Row {
         match self {
             Self::Thread(i) => *i == index,
             Self::Group(items) => items.contains(&index),
+        }
+    }
+
+    /// The list places rows without laying out the ones out of view, so this
+    /// must match what `thread_row` and `group_row` draw.
+    pub(super) fn height(&self) -> Pixels {
+        match self {
+            Self::Thread(_) => THREAD,
+            Self::Group(items) => {
+                GROUP_HEADER + GROUP_EDGE * 2. + (GROUP_GAP + THREAD) * items.len() as f32
+            }
         }
     }
 }
@@ -100,23 +119,6 @@ impl Space {
                     .position(|thread| thread.read(cx).id() == id)
             })
             .collect()
-    }
-
-    fn thread_height(&self, i: usize, cx: &App) -> Pixels {
-        let chat = self.threads[i].read(cx);
-        let branched = chat.with_summary(|chat| chat.branch.is_some());
-        px(if branched { 49. } else { 35. })
-    }
-
-    /// The list places rows without laying out the ones out of view, so this
-    /// must match what `thread_row` and `group_row` draw.
-    pub(super) fn row_height(&self, row: &Row, cx: &App) -> Pixels {
-        match row {
-            Row::Thread(i) => self.thread_height(*i, cx),
-            Row::Group(items) => items.iter().fold(GROUP_HEADER + GROUP_EDGE * 2., |sum, i| {
-                sum + GROUP_GAP + self.thread_height(*i, cx)
-            }),
-        }
     }
 
     pub(super) fn panes(&self, cx: &App) -> Vec<usize> {
@@ -356,7 +358,13 @@ impl Shell {
         div().size_full().flex().flex_col().child(bar).child(strip)
     }
 
-    pub(super) fn group_row(&self, index: usize, items: &[usize], cx: &mut Context<Self>) -> Div {
+    pub(super) fn group_row(
+        &self,
+        index: usize,
+        items: &[usize],
+        twins: &Twins,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let space = &self.spaces[index];
         let active = space.page == Page::Chat && items.contains(&space.selected);
         let mut group = div()
@@ -393,7 +401,7 @@ impl Shell {
             .on_click(cx.listener(|this, first, w, cx| this.select_thread(*first, w, cx)));
         group = group.child(self.drop_target(header, index, items[0], cx));
         for &i in items {
-            group = group.child(self.thread_row(index, i, true, cx));
+            group = group.child(self.thread_row(index, i, true, twins, cx));
         }
         group
     }
@@ -470,6 +478,7 @@ impl Shell {
         index: usize,
         i: usize,
         grouped: bool,
+        twins: &Twins,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         work::drew(Part::ThreadRow);
@@ -478,18 +487,22 @@ impl Shell {
         let id = thread.entity_id();
         let chat = thread.read(cx).summary();
         let mark = Mark::of(&chat);
-        let state = chat.state.label();
+        let state = status::state(&chat);
         let title = chat.title.to_string();
-        let branch = chat.branch.as_ref().map(|branch| branch.to_string());
+        let now = millis(SystemTime::now());
+        let line = status::line(&chat, twins.get(&i), now);
+        let waits = chat.needs_attention;
+        let waiting = rgb(chat::color(State::Waiting));
         let lifted = self.lifted == Some(id) && cx.has_active_drag();
         let menu_for = thread.clone();
         let row = div()
             .id(("thread", id))
             .debug_selector(move || format!("thread-{i}"))
             .role(Role::Button)
-            .aria_label(format!("{title}, {state}"))
+            .aria_label(format!("{title}, {state}, {line}"))
+            .tooltip(Tip::view(status::tip(&chat, now, cx)))
             .w_full()
-            .h(space.thread_height(i, cx))
+            .h(THREAD)
             .flex_shrink_0()
             .px(px(10.))
             .flex()
@@ -497,9 +510,10 @@ impl Shell {
             .gap(px(8.))
             .rounded(px(8.))
             .cursor_pointer()
+            .when(waits, |s| s.bg(waiting.opacity(0.16)))
             .when(chat.drafted, |s| {
                 let ink = rgb(chat::color(State::Draft));
-                s.relative().bg(ink.opacity(0.16)).child(
+                s.relative().child(
                     div()
                         .debug_selector(move || format!("draft-line-{i}"))
                         .absolute()
@@ -522,22 +536,23 @@ impl Shell {
                     .min_w_0()
                     .overflow_hidden()
                     .child(div().truncate().child(title.clone()))
-                    .when_some(branch, |s, b| {
-                        s.child(
-                            div()
-                                .truncate()
-                                .text_size(px(11.))
-                                .text_color(ui::SIDE_MUTED)
-                                .child(b),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .debug_selector(move || format!("thread-line-{i}"))
+                            .truncate()
+                            .text_size(px(11.))
+                            .map(|s| match waits {
+                                true => s.text_color(waiting),
+                                false => s.text_color(ui::SIDE_MUTED),
+                            })
+                            .child(line),
+                    ),
             )
             .children(mark.map(|mark| {
                 div()
                     .id(("thread-status", id))
                     .debug_selector(move || format!("thread-status-{i}"))
                     .flex_shrink_0()
-                    .tooltip(Tip::view(state))
                     .child(mark.icon(px(15.), cx))
             }))
             .on_mouse_down(

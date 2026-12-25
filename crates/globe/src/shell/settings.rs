@@ -19,15 +19,17 @@ pub(super) enum Panel {
     Subscriptions,
     Phone,
     Shortcuts,
+    Notifications,
 }
 
 impl Panel {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Appearance,
         Self::Spaces,
         Self::Import,
         Self::Subscriptions,
         Self::Phone,
+        Self::Notifications,
         Self::Shortcuts,
     ];
 
@@ -39,6 +41,7 @@ impl Panel {
             Self::Subscriptions => "AI subscriptions",
             Self::Phone => "Phone access",
             Self::Shortcuts => "Keyboard shortcuts",
+            Self::Notifications => "Notifications",
         }
     }
 
@@ -51,13 +54,14 @@ impl Panel {
             Self::Subscriptions => ("subscriptions", "✦"),
             Self::Phone => ("phone", "▮"),
             Self::Shortcuts => ("shortcuts", "⇧"),
+            Self::Notifications => ("notifications", "◉"),
         }
     }
 }
 
 impl Shell {
     pub(super) fn focus_page(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.mark_read(cx);
+        self.mark_read(window, cx);
         if self.profile.is_some() || self.commands.is_some() || self.finder.is_some() {
             return;
         }
@@ -331,6 +335,7 @@ impl Shell {
             }
             Panel::Phone => div().w_full().child(self.phone.clone()),
             Panel::Shortcuts => shortcuts_view(cx),
+            Panel::Notifications => self.notify_panel(cx),
         };
         let content = div()
             .w_full()

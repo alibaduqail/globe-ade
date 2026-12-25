@@ -9,6 +9,8 @@ fn setup(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
     let shell = root.read_with(cx, |root, _| {
         root.view().clone().downcast::<Shell>().unwrap()
     });
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
     (shell, cx)
 }
 
@@ -842,6 +844,7 @@ fn commands_persist_for_only_their_space(cx: &mut TestAppContext) {
     shell.read_with(w, |s, _| assert_eq!(s.spaces[1].threads.len(), 2));
 }
 mod answer_keys;
+mod attention;
 mod cost;
 mod first_run;
 mod keyboard;

@@ -68,6 +68,13 @@ pub struct Settings {
     /// its settings back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed: Vec<Project>,
+    /// Whether to tell the user about threads while they are in another app.
+    #[serde(default = "yes")]
+    pub notify: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn default_sidebar_width() -> Pixels {
@@ -84,6 +91,7 @@ impl Default for Settings {
             sidebar_collapsed: false,
             window: None,
             removed: Vec::new(),
+            notify: yes(),
         }
     }
 }
@@ -579,6 +587,7 @@ mod tests {
             icon: Icon::ALL[1],
             sidebar_width: px(366.),
             sidebar_collapsed: true,
+            notify: false,
             ..Default::default()
         };
         saved.save(&file).unwrap();
@@ -588,6 +597,7 @@ mod tests {
         assert_eq!(read.icon, saved.icon);
         assert_eq!(read.sidebar_width, saved.sidebar_width);
         assert!(read.sidebar_collapsed);
+        assert!(!read.notify);
 
         let mut legacy = serde_json::to_value(&saved).unwrap();
         for project in legacy["projects"].as_array_mut().unwrap() {
@@ -597,6 +607,7 @@ mod tests {
         legacy.as_object_mut().unwrap().remove("icon");
         legacy.as_object_mut().unwrap().remove("sidebar_width");
         legacy.as_object_mut().unwrap().remove("sidebar_collapsed");
+        legacy.as_object_mut().unwrap().remove("notify");
         std::fs::write(&file, legacy.to_string()).unwrap();
         let mut read = Settings::load(&file).unwrap();
         assert_eq!(read.projects[1].used_ms, 0);
@@ -607,6 +618,7 @@ mod tests {
         assert_eq!(read.icon, Icon::default());
         assert_eq!(read.sidebar_width, px(264.));
         assert!(!read.sidebar_collapsed);
+        assert!(read.notify);
         std::fs::remove_file(file).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }

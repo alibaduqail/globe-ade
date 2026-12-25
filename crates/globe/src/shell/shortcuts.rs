@@ -6,9 +6,9 @@
 //! such as a letter or an arrow, and shows that one. Never write `shift-` with a
 //! punctuation key: a keyboard reports the character that Shift makes of it.
 use super::{
-    AllowRequest, EditSpace, ImportProjects, NewThread, NextSpace, NextThread, OpenCommands,
-    OpenSettings, PaneLeft, PaneRight, PreviousSpace, PreviousThread, Quit, SettleThread,
-    ShowShortcuts, StopReply, TakeBack, ToggleSidebar, ToggleTerminal,
+    AllowRequest, EditSpace, ImportProjects, NewThread, NextSpace, NextThread, NextWaiting,
+    OpenCommands, OpenSettings, PaneLeft, PaneRight, PreviousSpace, PreviousThread, Quit,
+    SettleThread, ShowShortcuts, StopReply, TakeBack, ToggleSidebar, ToggleTerminal,
 };
 use gpui::{
     Action, App, KeyBinding, KeyBindingContextPredicate, Keystroke, Modifiers, OperatingSystem,
@@ -53,6 +53,12 @@ fn table(linux: bool) -> Vec<Shortcut> {
             "Previous thread",
             &[previous, "secondary-{"],
             Box::new(PreviousThread),
+        ),
+        entry(
+            threads,
+            "Next thread that needs you",
+            &["secondary-shift-a"],
+            Box::new(NextWaiting),
         ),
         entry(
             threads,

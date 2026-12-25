@@ -35,7 +35,7 @@ use std::{
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
-pub use tools::{Who, tools};
+pub use tools::{Brief, Who, tools};
 use uuid::Uuid;
 pub use wire::{Say, Told};
 
@@ -110,6 +110,8 @@ pub struct Board {
     given: BTreeSet<u64>,
     /// What the last run left open is dealt with.
     recovered: bool,
+    /// The entries since [`Board::news`].
+    news: Vec<Entry>,
 }
 
 impl Board {
@@ -139,6 +141,7 @@ impl Board {
             git: true,
             given: BTreeSet::new(),
             recovered: false,
+            news: Vec::new(),
         })
     }
 
@@ -157,6 +160,17 @@ impl Board {
         &self.state
     }
 
+    /// The entries that are new since this was last called.
+    pub fn news(&mut self) -> Vec<Entry> {
+        std::mem::take(&mut self.news)
+    }
+
+    /// Every entry, for a window that has none. It reads the file again, so that
+    /// a long board isn't held twice.
+    pub fn entries(&self) -> io::Result<Vec<Entry>> {
+        self.log.entries()
+    }
+
     /// How many lines of the file this build can't read. They stay in it.
     pub fn unreadable(&self) -> usize {
         self.unreadable
@@ -167,6 +181,9 @@ impl Board {
     pub fn user(&mut self, id: &str, fact: Fact) -> Result<(), String> {
         if self.state.knows(id) {
             return Ok(());
+        }
+        if matches!(fact, Fact::Began { .. }) {
+            return Err("Only Globe records turns.".into());
         }
         self.add_as(id, By::User, fact).map(drop)
     }
@@ -190,7 +207,9 @@ impl Board {
         let saved = self.log.append(&entry);
         saved.map_err(|_| words::UNSAVED.to_owned())?;
         self.state.apply(&entry);
-        Ok(entry.seq)
+        let seq = entry.seq;
+        self.news.push(entry);
+        Ok(seq)
     }
 
     /// A post by an agent, marked if it mentions the user.
@@ -216,6 +235,8 @@ impl Board {
         if text.len() > TEXT {
             return Err(words::MEMORY_FULL.into());
         }
+        // One that can't be read is never saved over.
+        self.memory().map_err(|_| words::MEMORY_UNREAD.to_owned())?;
         let save = || {
             let file = saved_file::prepare(&self.folder, |file| file.write_all(text.as_bytes()))?;
             file.as_file().sync_all()?;

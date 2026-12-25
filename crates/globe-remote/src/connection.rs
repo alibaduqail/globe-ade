@@ -462,7 +462,7 @@ impl Connection<'_> {
                 let Some(settings) = convert::engine_settings(&settings) else {
                     return refusal(id, ErrorCode::InvalidMessage);
                 };
-                engine.start_thread(change, space.as_str(), &text, settings)
+                engine.start_thread(change, space.as_str(), &text, settings, None)
             }
             Op::SendPrompt {
                 thread,
@@ -476,7 +476,7 @@ impl Connection<'_> {
                 ) else {
                     return refusal(id, ErrorCode::InvalidMessage);
                 };
-                engine.send_prompt(change, thread.as_str(), &text, settings, &seen)
+                engine.send_prompt(change, thread.as_str(), &text, settings, &seen, true)
             }
             Op::Answer {
                 thread,

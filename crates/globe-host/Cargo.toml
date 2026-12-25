@@ -19,7 +19,7 @@ globe-remote = { path = "../globe-remote" }
 rustix = { version = "1", features = ["process", "net", "system"] }
 serde.workspace = true
 serde_json.workspace = true
-uuid = { version = "1", features = ["v5"] }
+uuid = { version = "1", features = ["v4", "v5"] }
 
 # Who is at the other end of the socket. rustix has no call for it on macOS.
 [target.'cfg(not(target_os = "linux"))'.dependencies]

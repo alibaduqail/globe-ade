@@ -6,7 +6,7 @@ mod common;
 
 use common::{RESULT, replay};
 use globe_core::{
-    runtime::{Permissions, Update},
+    runtime::{Kit, Permissions, Update},
     session::{BlockState, Item, ItemContent, RequestId, TurnState},
 };
 use globe_engine::{
@@ -17,13 +17,13 @@ use globe_engine::{
     },
     history::{Delivered, Delivery, History, Record},
     models::{Catalog, Model},
-    thread::{Change, Refusal, Reply, State},
+    thread::{Change, Outfit, Refusal, Reply, State},
 };
 use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 const TEXT: &str = include_str!("../../../fixtures/claude-code/text.jsonl");
@@ -111,7 +111,7 @@ fn settings() -> Settings {
 
 fn send(host: &Host, change: &str, thread: &ThreadHandle, text: &str) -> Pending {
     let engine = &host.engine;
-    engine.send_prompt(change, thread.id(), text, settings(), &settings())
+    engine.send_prompt(change, thread.id(), text, settings(), &settings(), true)
 }
 
 fn verdict(pending: Pending) -> Verdict {
@@ -517,7 +517,7 @@ fn a_thread_one_client_starts_is_there_for_all() {
         let text = "What is a git worktree?";
         let pending = host
             .engine
-            .start_thread("n", &host.space(), text, settings());
+            .start_thread("n", &host.space(), text, settings(), None);
         match verdict(pending) {
             Ok(Accepted::ThreadStarted(id)) => id,
             other => panic!("{other:?}"),
@@ -563,7 +563,7 @@ fn a_thread_that_fails_to_start_keeps_its_prompt_and_its_place() {
     let _feed = host.engine.feed();
     let pending = host
         .engine
-        .start_thread("n", &host.space(), "Try this", settings());
+        .start_thread("n", &host.space(), "Try this", settings(), None);
     assert!(matches!(verdict(pending), Ok(Accepted::ThreadStarted(_))));
     let failed = loop {
         match list.changes.recv_blocking().unwrap() {
@@ -574,6 +574,76 @@ fn a_thread_that_fails_to_start_keeps_its_prompt_and_its_place() {
     assert_ne!(failed.active_ms, 0);
     let record = host.engine.thread(&failed.id).unwrap().record();
     assert_eq!(record.draft, "Try this");
+}
+
+/// Gives each agent the project memory, whose text is also its version.
+struct Memory(Mutex<String>);
+
+impl Outfit for Memory {
+    fn kit(&self, _: &Record) -> (Kit, Option<String>) {
+        (Kit::default(), Some(self.0.lock().unwrap().clone()))
+    }
+
+    fn note(&self, record: &Record) -> Option<(String, String)> {
+        let now = self.0.lock().unwrap().clone();
+        let new = record.memory.as_ref() != Some(&now);
+        new.then(|| (format!("[memory] {now}"), now))
+    }
+}
+
+#[test]
+fn a_chat_gets_a_changed_memory_once_with_the_next_prompt_and_the_record_says_so() {
+    // One that ends after each turn, so that each prompt starts a process.
+    let host = Host::new(&replay(TEXT, &[]));
+    let memory = Arc::new(Memory(Mutex::new("one".into())));
+    host.engine.set_outfit(memory.clone());
+    let thread = host.thread();
+    let ask = |change: &str| {
+        verdict(send(&host, change, &thread, "Go")).unwrap();
+        let mut client = Client::new(&thread);
+        client.until(|c| c.finished() && c.status.state != State::Running);
+        while thread.agent().is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let received = fs::read_to_string(host.project().join("received")).unwrap();
+        received.lines().last().unwrap().matches("[memory]").count()
+    };
+    assert_eq!(ask("a"), 0, "the instructions had it");
+    assert_eq!(thread.record().memory.as_deref(), Some("one"));
+    *memory.0.lock().unwrap() = "two".into();
+    assert_eq!(ask("b"), 1);
+    assert_eq!(thread.record().memory.as_deref(), Some("two"));
+    assert_eq!(ask("c"), 0);
+    // The agent that wrote it needs no message.
+    *memory.0.lock().unwrap() = "three".into();
+    thread.knows_memory("three".into());
+    assert_eq!(ask("d"), 0);
+}
+
+#[test]
+fn a_prompt_that_cannot_wait_joins_no_queue_and_a_seat_is_saved() {
+    let host = Host::new(&replay(TEXT, &[RESULT]));
+    let seat = Some(("builder", "Add a health check"));
+    let started = host
+        .engine
+        .start_thread("n", &host.space(), "Do it", settings(), seat);
+    let Ok(Accepted::ThreadStarted(id)) = verdict(started) else {
+        panic!("no thread")
+    };
+    let engine = &host.engine;
+    let send = |change: &str| {
+        verdict(engine.send_prompt(change, &id, "More", settings(), &settings(), false))
+    };
+    assert_eq!(send("early"), Err(Rejection::Busy));
+    let thread = engine.thread(&id).unwrap();
+    assert!(thread.queue().is_empty());
+    host.release(RESULT.1);
+    let mut client = Client::new(&thread);
+    client.until(Client::finished);
+    thread.drain_saves();
+    let record = &host.saved()[0];
+    assert_eq!(record.seat.as_deref(), Some("builder"));
+    assert_eq!(record.title, "Add a health check");
 }
 
 fn git(path: &Path, args: &[&str]) {

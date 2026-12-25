@@ -334,6 +334,7 @@ fn a_request_opened_with_no_window_is_there_to_answer() {
         "Create hello.txt",
         settings.clone(),
         &settings,
+        true,
     );
     sent.recv_blocking().unwrap().unwrap();
     until(&owner, |t| t.request_id().is_some());
@@ -508,7 +509,7 @@ fn a_prompt_that_waited_is_there_after_a_restart_and_goes_once() {
     };
     let send = |engine: &Engine| {
         engine
-            .send_prompt("next", &id, "Second", settings.clone(), &settings)
+            .send_prompt("next", &id, "Second", settings.clone(), &settings, true)
             .recv_blocking()
             .unwrap()
     };

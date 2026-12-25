@@ -107,12 +107,20 @@ impl Thread {
         {
             self.agent = None;
         }
+        // Set for a new chat, which reads the memory in its instructions. A resumed
+        // one keeps the instructions that it began with.
+        let mut begins = None;
         if self.agent.is_none() {
             let Some(program) = self.executable.clone().or_else(|| model.provider.program()) else {
                 self.pause_queue();
                 return Err(self.missing_provider());
             };
             let resume = self.record.resume(&model);
+            let (kit, version) = match &self.outfit {
+                Some(outfit) => outfit.kit(&self.record),
+                None => Default::default(),
+            };
+            begins = resume.is_none().then_some(version);
             let (runtime, updates) = match model.provider {
                 Provider::Claude => runtime::start_claude(
                     program,
@@ -120,7 +128,7 @@ impl Thread {
                     &self.record.session,
                     resume,
                     settings.clone(),
-                    runtime::Kit::default(),
+                    kit,
                 ),
                 Provider::Codex => runtime::start_codex(
                     program,
@@ -129,7 +137,7 @@ impl Thread {
                     resume,
                     model.backend.clone(),
                     settings.clone(),
-                    runtime::Kit::default(),
+                    kit,
                 ),
             };
             self.agents += 1;
@@ -143,6 +151,11 @@ impl Thread {
                 updates,
             });
         }
+        self.given = begins.unwrap_or_else(|| {
+            let (note, version) = self.outfit.as_ref()?.note(&self.record)?;
+            self.agent.as_ref()?.runtime.as_ref()?.note(note);
+            Some(version)
+        });
         self.send(Command::Prompt(text))?;
         if let Some(flight) = &mut self.flight {
             flight.handed = true;

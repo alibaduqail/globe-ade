@@ -543,8 +543,8 @@ impl Render for TeamEditor {
             .gap(px(11.))
             .child(section(
                 "Team",
-                "The main agent gives work to the sub-agents. Each one has a name, a model and \
-                 permissions of its own. The board shows them by that name.",
+                "The main agent gives work to the team. Each local agent has its own model \
+                 and permissions. The board shows agents by name.",
             ))
             .children(agents)
             .children(problem.map(|why| {

@@ -59,6 +59,10 @@ pub(super) fn state_dot(state: TaskState, working: bool) -> Div {
 
 /// The logo of an agent's provider and what the agent goes by, on one line.
 pub(super) fn who(board: &Board, who: Agent) -> Div {
+    let cloud = match who {
+        Agent::Task(id) => board.task(id).and_then(|task| task.cloud.as_ref()),
+        Agent::Main => None,
+    };
     let mark = board.seat(who).map(|seat| seat.model.provider);
     div()
         .min_w_0()
@@ -66,11 +70,19 @@ pub(super) fn who(board: &Board, who: Agent) -> Div {
         .items_center()
         .gap(px(5.))
         .children(mark.map(|provider| logo::mark(provider, px(12.))))
+        .children(cloud.map(|seat| logo::cloud(seat.maker, px(12.))))
         .child(div().min_w_0().truncate().child(board.label(who)))
 }
 
 /// An agent shows the logo of its provider, and the user their first letter.
 pub(super) fn picture(board: &Board, post: &Post, size: f32, badge: bool) -> Div {
+    if let By::Task(id) = post.by
+        && let Some(seat) = board.task(id).and_then(|task| task.cloud.as_ref())
+    {
+        return logo::cloud(seat.maker, px(size))
+            .size(ui::pt(size))
+            .rounded_full();
+    }
     let name = author(board, post);
     let seat = seat(board, post);
     avatar(&name, post.by, seat, size, badge)
@@ -269,13 +281,6 @@ pub(super) fn signed(
     let name = author(board, post);
     let seat = seat(board, post);
     let model = seat.map(|seat| models::name(&seat.model, cx));
-    let picture = match post.by {
-        By::Task(id) => board
-            .task(id)
-            .and_then(|task| task.cloud.as_ref())
-            .map(|seat| logo::cloud(seat.maker, ui::pt(AVATAR))),
-        _ => None,
-    };
     let room = f32::from(width) / crate::text_size::scale(cx);
     let name_and_avatar = 98. + name.chars().count() as f32 * 7.5;
     let with_date = room <= 0. || room >= name_and_avatar + 120.;
@@ -292,7 +297,7 @@ pub(super) fn signed(
     div()
         .flex()
         .gap(ui::pt(GAP))
-        .child(picture.unwrap_or_else(|| avatar(&name, post.by, seat, AVATAR, true)))
+        .child(picture(board, post, AVATAR, true))
         .child(
             div()
                 .flex_1()

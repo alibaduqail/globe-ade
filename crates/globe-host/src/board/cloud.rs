@@ -232,6 +232,14 @@ impl Cloud {
                         .as_ref()
                         .is_some_and(|saved| saved.seats.contains_key(&status.assistant))
                     {
+                        let shown = self.status.entry(status.assistant.clone()).or_default();
+                        shown.looked = status
+                            .looked
+                            .filter(|at| *at <= now().saturating_add(60_000));
+                        if status.linked && !shown.linked {
+                            shown.code = None;
+                        }
+                        shown.linked = status.linked;
                         self.registered.insert(status.assistant.clone(), status);
                     }
                 }

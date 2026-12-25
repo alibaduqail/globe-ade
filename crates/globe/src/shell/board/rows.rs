@@ -117,7 +117,7 @@ pub(super) fn rows(board: &Board, place: Place, zone: &TimeZone) -> Vec<Row> {
             line.thread = state.tasks.get(&id).map(|task| Thread {
                 id,
                 state: task.state,
-                doing: doing(task),
+                doing: doing(board, id, task),
                 working: state.running.contains(&Agent::Task(id)),
                 replies: replies.get(&id).copied().unwrap_or(0),
             });
@@ -207,12 +207,24 @@ fn note(board: &Board, id: TaskId, post: &Post) -> Option<String> {
 }
 
 /// What a task is doing. Its chat only exists once the first prompt is out.
-pub(super) fn doing(task: &Task) -> &'static str {
-    if task.cloud.is_some() && task.state == TaskState::Assigned {
+pub(super) fn doing(board: &Board, id: TaskId, task: &Task) -> &'static str {
+    if let Some(seat) = &task.cloud
+        && task.state == TaskState::Assigned
+    {
         if task.cloud_delayed {
             return "Waiting for Globe Connect";
         }
         if task.cloud_started {
+            let assigned = board.state().and_then(|state| state.posts.get(&id.0));
+            let looked = board
+                .cloud_status(&seat.assistant)
+                .and_then(|status| status.looked);
+            if assigned
+                .zip(looked)
+                .is_some_and(|(assigned, looked)| looked >= assigned.at_ms / 60_000 * 60_000)
+            {
+                return "Waiting for its report";
+            }
             return "Waiting for it to look";
         }
     }

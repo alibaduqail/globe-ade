@@ -14,9 +14,10 @@
 
 **Main Chat** gives each project a main agent that you talk to. It splits the work, hands it to sub-agents and tells you how it goes.
 
-- **Who does what** is up to you: each agent has a name, a model, an effort and permissions. Every post shows the agent’s name and the logo of its provider.
+- **Who does what** is up to you: each local agent has a name, a model, an effort and permissions. Every post shows the agent’s name and the logo of its provider.
 - **Follow the work** in one timeline. Assignments, reports and mentions can take you to their task. Reply, react, pin a post for later, or see which agents received it.
 - **Needs you** collects what waits for you, from every project. An agent that needs you writes your name after an `@`.
+- **Cloud assistants** can take a seat in a project. Add a ChatGPT dot or Grok Bot in the space’s profile with Globe Connect. It reads its own tasks and reports to the board. The relay and the assistant’s maker can read its task text and posts.
 - **Project memory** is kept for each project, and every new chat there starts with it.
 - **On an iPhone,** the app has Main Chat too. With Globe Connect it can alert you, for every update or only when an agent needs you. Nobody between your devices can read an alert.
 

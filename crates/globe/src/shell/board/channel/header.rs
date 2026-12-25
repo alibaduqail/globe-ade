@@ -116,7 +116,7 @@ impl Channel {
                                 .child(
                                     div()
                                         .flex_shrink_0()
-                                        .child(format!("· {}", rows::doing(task))),
+                                        .child(format!("· {}", rows::doing(board, id, task))),
                                 ),
                         ),
                 )

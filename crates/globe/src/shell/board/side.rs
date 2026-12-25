@@ -205,7 +205,7 @@ impl Shell {
             .is_some_and(|state| state.running.contains(&Agent::Task(id)));
         let title = visible(&task.title).into_owned();
         let agent = Agent::Task(id);
-        let doing = doing(task);
+        let doing = doing(board, id, task);
         let label = format!("{title}, {}, {doing}", board.label(agent));
         div()
             .id(("side-task", id.0))

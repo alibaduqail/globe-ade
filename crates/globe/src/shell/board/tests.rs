@@ -753,7 +753,7 @@ fn a_task_without_a_chat_yet_is_starting(cx: &mut TestAppContext) {
     hear(&shell, cx, script.news());
     let now = |cx: &VisualTestContext| {
         let board = board(&shell, cx, 1);
-        board.read_with(cx, |board, _| doing(board.task(task).unwrap()))
+        board.read_with(cx, |board, _| doing(board, task, board.task(task).unwrap()))
     };
     assert_eq!(now(cx), "Starting");
     click(cx, "task-card-3");

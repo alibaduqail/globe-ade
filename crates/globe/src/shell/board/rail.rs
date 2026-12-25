@@ -321,11 +321,11 @@ impl Shell {
                 let running = |state: &State| state.running.contains(&Agent::Task(id));
                 let working = board.state().is_some_and(running);
                 let title = visible(&task.title).into_owned();
-                let label = format!("{title}, {}", doing(task));
+                let label = format!("{title}, {}", doing(board, id, task));
                 let tip = SharedString::from(format!(
                     "{title} · {} · {}",
                     board.label(Agent::Task(id)),
-                    doing(task)
+                    doing(board, id, task)
                 ));
                 let spot = Spot::At(Place::Task(id));
                 row(("task-line", id.0).into(), label, self.talk == Some(spot))

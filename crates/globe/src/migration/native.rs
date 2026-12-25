@@ -5,6 +5,7 @@ use std::{
     collections::HashMap,
     fs::{self, File},
     io::{self, BufRead, BufReader, Read},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -22,17 +23,81 @@ pub(super) fn read(home: &Path, roots: &[PathBuf], data: &mut Data) {
     if data.profiles_only {
         return;
     }
+    let sessions = home.join(".claude/projects");
     for root in roots {
-        let key = root
-            .to_string_lossy()
-            .replace(|c: char| !c.is_ascii_alphanumeric(), "-");
-        let dir = home.join(".claude/projects").join(key);
-        if claude(&dir, root, data, imports.get(root)).is_err()
-            && !data.errors.contains(&"Claude Code")
-        {
+        let read = claude_folders(&sessions, root).and_then(|dirs| {
+            // A folder that can't be read doesn't take the next one with it.
+            let read = dirs
+                .iter()
+                .map(|dir| claude(dir, root, data, imports.get(root)));
+            read.fold(Ok(()), |all, one| all.and(one))
+        });
+        if read.is_err() && !data.errors.contains(&"Claude Code") {
             data.errors.push("Claude Code");
         }
     }
+}
+
+/// Where Claude Code keeps the sessions of a project. It names the folder after
+/// the path, with a dash for each UTF-16 unit that isn't an ASCII letter or digit.
+/// It composes accents first, which the path on a Mac's disk may not, and cuts a
+/// long name short. Then only the sessions can say which folder it is.
+fn claude_folders(sessions: &Path, root: &Path) -> io::Result<Vec<PathBuf>> {
+    let path = root.to_string_lossy();
+    let key = |text: &str| -> String {
+        let units = text.encode_utf16().map(|unit| match u8::try_from(unit) {
+            Ok(byte) if byte.is_ascii_alphanumeric() => char::from(byte),
+            _ => '-',
+        });
+        units.collect()
+    };
+    let usual = sessions.join(key(&path));
+    if usual.try_exists().or_else(|error| match error.kind() {
+        io::ErrorKind::InvalidFilename => Ok(false),
+        _ => Err(error),
+    })? {
+        return Ok(vec![usual]);
+    }
+    if !sessions.try_exists()? {
+        return Ok(vec![]);
+    }
+    // An accent can belong to the letter before it.
+    let plain = path.find(|c: char| !c.is_ascii()).unwrap_or(path.len());
+    let start = key(&path[..plain.saturating_sub(1).min(180)]);
+    let mut found = Vec::new();
+    for dir in fs::read_dir(sessions)? {
+        let dir = dir?;
+        if dir.file_name().to_string_lossy().starts_with(&start) && began_in(&dir.path(), root) {
+            found.push(dir.path());
+        }
+    }
+    Ok(found)
+}
+
+/// Whether the first session that says where it ran was started in `root`.
+fn began_in(dir: &Path, root: &Path) -> bool {
+    let files = fs::read_dir(dir).into_iter().flatten().flatten();
+    let sessions = files.filter(|file| file.path().extension().is_some_and(|ext| ext == "jsonl"));
+    for session in sessions {
+        let Ok(file) = File::open(session.path()) else {
+            continue;
+        };
+        // What comes before the first message is short.
+        let lines = BufReader::new(file.take(1024 * 1024)).lines();
+        let mut rows = lines
+            .map_while(Result::ok)
+            .filter_map(|line| serde_json::from_str::<Value>(&line).ok());
+        if let Some(cwd) = rows.find_map(|row| string(&row["cwd"])) {
+            return same_folder(Path::new(&cwd), root);
+        }
+    }
+    false
+}
+
+/// Compares the folders and not their names, which can spell an accent in two ways.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    let id = |path: &Path| path.metadata().ok().map(|meta| (meta.dev(), meta.ino()));
+    a.is_absolute() && id(a).is_some_and(|a| Some(a) == id(b))
 }
 
 fn selected(path: &Value, roots: &[PathBuf]) -> Option<PathBuf> {
@@ -82,6 +147,7 @@ fn prompt(thread: &mut Thread, id: &str, model: &Model, mut text: String) {
             text = rest.trim_start().to_owned();
         }
     }
+    text = typed(text);
     if text.trim().is_empty()
         || [
             "<task-notification>",
@@ -108,6 +174,28 @@ fn prompt(thread: &mut Thread, id: &str, model: &Model, mut text: String) {
         model: model.clone(),
         session: Some(id.into()),
     });
+}
+
+/// Claude Code saves a slash command and a shell line in tags. This is what the
+/// user typed.
+fn typed(text: String) -> String {
+    let tag = |name: &str| -> Option<&str> {
+        let (_, rest) = text.split_once(&format!("<{name}>"))?;
+        Some(rest.split_once(&format!("</{name}>"))?.0.trim())
+    };
+    let start = text.trim_start();
+    if start.starts_with("<command-message>")
+        && let Some(name) = tag("command-name")
+    {
+        let args = tag("command-args").unwrap_or_default();
+        format!("{name} {args}").trim_end().to_owned()
+    } else if start.starts_with("<bash-input>")
+        && let Some(line) = tag("bash-input")
+    {
+        format!("! {line}")
+    } else {
+        text
+    }
 }
 
 fn reply(thread: &mut Thread, text: &str) {
@@ -247,10 +335,15 @@ fn codex(
             if thread.turns.is_empty()
                 && row["history_mode"] != "paginated"
                 && let Some(path) = row["rollout_path"].as_str()
-                && rollout(dir, Path::new(path), &id, model, &mut thread).is_err()
             {
-                result = Err(());
-                continue;
+                match rollout(dir, Path::new(path), &id, model, &mut thread) {
+                    Ok(false) => {}
+                    Ok(true) => result = Err(()),
+                    Err(_) => {
+                        result = Err(());
+                        continue;
+                    }
+                }
             }
             if !thread.turns.is_empty() {
                 data.threads.push(thread);
@@ -272,9 +365,9 @@ fn rollout(
     id: &str,
     mut model: Model,
     thread: &mut Thread,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let Ok(file) = file.canonicalize() else {
-        return Ok(());
+        return Ok(false);
     };
     let dir = dir.canonicalize()?;
     if !file.is_file()
@@ -284,7 +377,7 @@ fn rollout(
         || (!file.starts_with(dir.join("sessions"))
             && !file.starts_with(dir.join("archived_sessions")))
     {
-        return Ok(());
+        return Ok(false);
     }
     let mut matched = false;
     jsonl(&file, |row| {
@@ -309,7 +402,9 @@ fn rollout(
     })
 }
 
-fn jsonl(file: &Path, mut accept: impl FnMut(Value)) -> io::Result<()> {
+/// Passes on each row, and returns whether it had to leave out a damaged one.
+fn jsonl(file: &Path, mut accept: impl FnMut(Value)) -> io::Result<bool> {
+    let mut damaged = false;
     let mut reader = BufReader::new(File::open(file)?);
     let mut line = Vec::new();
     const LIMIT: u64 = 16 * 1024 * 1024;
@@ -317,20 +412,23 @@ fn jsonl(file: &Path, mut accept: impl FnMut(Value)) -> io::Result<()> {
         line.clear();
         let size = reader.by_ref().take(LIMIT).read_until(b'\n', &mut line)?;
         if size == 0 {
-            return Ok(());
+            return Ok(damaged);
         }
-        if size as u64 == LIMIT && !line.ends_with(b"\n") {
+        let whole = line.ends_with(b"\n");
+        if size as u64 == LIMIT && !whole {
             reader.skip_until(b'\n')?;
+            damaged = true;
         } else if let Ok(value) = serde_json::from_slice(&line) {
             accept(value);
+        } else {
+            // The CLI may still be writing the last line.
+            damaged |= whole && !line.trim_ascii().is_empty();
         }
     }
 }
 
 fn claude(dir: &Path, root: &Path, data: &mut Data, imports: Option<&Imports>) -> io::Result<()> {
-    if !dir.try_exists()? {
-        return Ok(());
-    }
+    let mut result = Ok(());
     for file in fs::read_dir(dir)? {
         let file = file?;
         let path = file.path();
@@ -358,9 +456,9 @@ fn claude(dir: &Path, root: &Path, data: &mut Data, imports: Option<&Imports>) -
         };
         let mut custom = None;
         let mut ai = None;
-        let mut cwd = None;
+        let mut here = false;
         let mut model = Model::default();
-        jsonl(&path, |row| {
+        let read = jsonl(&path, |row| {
             if row["isSidechain"] == true || row["sessionId"] != id {
                 return;
             }
@@ -368,17 +466,14 @@ fn claude(dir: &Path, root: &Path, data: &mut Data, imports: Option<&Imports>) -
                 Some("custom-title") => custom = string(&row["customTitle"]),
                 Some("ai-title") => ai = string(&row["aiTitle"]),
                 Some(role @ ("user" | "assistant")) => {
-                    let Some(path) = row["cwd"].as_str() else {
-                        return;
-                    };
-                    if cwd.as_deref() != Some(path) {
-                        let incoming = Path::new(path);
-                        if !incoming.is_absolute()
-                            || incoming.canonicalize().as_deref().ok() != Some(root)
-                        {
+                    // Two projects can share this folder, so the session has to
+                    // start in this one. Its shell may go anywhere after that.
+                    if !here {
+                        let cwd = Path::new(row["cwd"].as_str().unwrap_or_default());
+                        here = cwd.ancestors().any(|dir| same_folder(dir, root));
+                        if !here {
                             return;
                         }
-                        cwd = Some(path.to_owned());
                     }
                     thread.updated_ms = thread
                         .updated_ms
@@ -408,11 +503,19 @@ fn claude(dir: &Path, root: &Path, data: &mut Data, imports: Option<&Imports>) -
                 }
                 _ => {}
             }
-        })?;
+        });
+        match read {
+            Ok(false) => {}
+            Ok(true) => result = Err(io::ErrorKind::InvalidData.into()),
+            Err(error) => {
+                result = Err(error);
+                continue;
+            }
+        }
         if !thread.turns.is_empty() {
             thread.title = custom.or(ai).unwrap_or(thread.title);
             data.threads.push(thread);
         }
     }
-    Ok(())
+    result
 }

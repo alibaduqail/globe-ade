@@ -471,7 +471,9 @@ impl Keeper {
         let done = match say {
             Say::Team { team, user, .. } => self.team(&space, team, &user),
             Say::Did { id, fact, .. } => self.with(&space, |board| board.user(&id, fact)),
-            Say::SaveMemory { text, .. } => self.with(&space, |board| board.save_memory(&text)),
+            Say::SaveMemory { text, base, .. } => {
+                self.with(&space, |board| board.save_memory(&text, Some(&base)))
+            }
         };
         if let Err(why) = done {
             self.tell(Told::Refused { space, id, why });
@@ -532,14 +534,9 @@ impl Keeper {
         self.tell(Told::Board {
             space: space.into(),
             entries,
-            memory: memory.clone().unwrap_or_default(),
+            memory,
         });
-        match memory {
-            Some(_) => Ok(()),
-            None => {
-                Err("Globe couldn't read the project memory, so it leaves the file alone.".into())
-            }
-        }
+        Ok(())
     }
 
     fn call(&mut self, key: &str, tool: &str, arguments: &Value) -> Result<String, String> {

@@ -244,8 +244,7 @@ impl Chat {
         self.thread.id()
     }
 
-    /// Whether it is the chat of an agent on the space's board, which the thread
-    /// list leaves out. That never changes.
+    /// Whether it was started for an agent on the space's board. That never changes.
     pub fn on_board(&self) -> bool {
         self.thread.read(|thread| thread.record().seat.is_some())
     }

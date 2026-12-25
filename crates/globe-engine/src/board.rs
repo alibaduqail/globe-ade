@@ -230,13 +230,17 @@ impl Board {
         }
     }
 
-    /// Replaces the project memory, for the user.
-    pub fn save_memory(&mut self, text: &str) -> Result<(), String> {
+    /// Replaces the project memory, for the user, if it still says `base`. Without
+    /// one it replaces whatever is there.
+    pub fn save_memory(&mut self, text: &str, base: Option<&str>) -> Result<(), String> {
         if text.len() > TEXT {
             return Err(words::MEMORY_FULL.into());
         }
         // One that can't be read is never saved over.
-        self.memory().map_err(|_| words::MEMORY_UNREAD.to_owned())?;
+        let now = self.memory().map_err(|_| words::MEMORY_UNREAD.to_owned())?;
+        if base.is_some_and(|base| base != now) {
+            return Err(words::MEMORY_MOVED.into());
+        }
         let save = || {
             let file = saved_file::prepare(&self.folder, |file| file.write_all(text.as_bytes()))?;
             file.as_file().sync_all()?;
@@ -257,6 +261,6 @@ impl Board {
         memory.push_str("- ");
         memory.push_str(&note.trim().replace('\n', "\n  "));
         memory.push('\n');
-        self.save_memory(&memory)
+        self.save_memory(&memory, None)
     }
 }

@@ -117,7 +117,7 @@ impl Shell {
             );
             for thread in &space.threads {
                 let chat = thread.read(cx).summary();
-                if chat.vacant || thread.read(cx).on_board() {
+                if chat.vacant || space.hides(thread.read(cx), cx) {
                     continue;
                 }
                 let kind = if chat.archived {

@@ -491,8 +491,14 @@ fn the_memory_is_kept_whole_or_not_at_all() {
     let mode = fs::metadata(&path).expect("file").permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
     let full = "x".repeat(TEXT);
-    board.save_memory(&full).expect("the limit itself");
-    assert!(board.save_memory(&format!("{full}x")).is_err());
+    let stale = board.save_memory("Mine.", Some("- Ask first.\n  Always.\n"));
+    assert!(stale.is_err(), "a note came since");
+    assert_eq!(board.memory().expect("memory"), notes);
+    board
+        .save_memory(&full, Some(notes))
+        .expect("the limit itself");
+    let over = board.save_memory(&format!("{full}x"), None);
+    assert!(over.is_err());
     assert!(board.remember("More.").is_err());
     assert_eq!(board.memory().expect("memory"), full);
     // A file that can't be read is never written over.

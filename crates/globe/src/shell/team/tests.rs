@@ -120,7 +120,8 @@ fn the_page_closes_once_the_host_has_the_memory(cx: &mut TestAppContext) {
     cx.simulate_input("Use spaces.");
     click(cx, "profile-save");
     let sent = said(&shell, cx, 1);
-    assert!(matches!(&sent[..], [Say::SaveMemory { text, .. }] if text == "Use spaces."));
+    assert!(matches!(&sent[..], [Say::SaveMemory { text, base, .. }]
+        if text == "Use spaces." && base == "Use tabs."));
     assert!(shows(cx, "team-editor"), "the host hasn't answered");
 
     hear(&shell, cx, [script.refuse(None, "The disk is full.")]);
@@ -165,7 +166,8 @@ fn a_memory_that_changes_under_the_user_is_not_saved_over(cx: &mut TestAppContex
     assert_eq!(typed(&shell, cx), "Mine.");
     click(cx, "profile-save");
     let sent = said(&shell, cx, 1);
-    assert!(matches!(&sent[..], [Say::SaveMemory { text, .. }] if text == "Mine."));
+    assert!(matches!(&sent[..], [Say::SaveMemory { text, base, .. }]
+        if text == "Mine." && base == "Four."));
 }
 
 #[gpui::test]
@@ -180,11 +182,8 @@ fn a_memory_too_long_or_unreadable_is_not_sent(cx: &mut TestAppContext) {
     assert!(shows(cx, "team-editor"));
     click(cx, "profile-cancel");
 
-    hear(
-        &shell,
-        cx,
-        [script.board(), script.refuse(None, "Not text.")],
-    );
+    script.readable = false;
+    hear(&shell, cx, [script.board()]);
     edit(&shell, cx);
     assert!(shows(cx, "memory-unreadable") && !shows(cx, "memory-text"));
 }

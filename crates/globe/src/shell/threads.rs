@@ -117,13 +117,19 @@ fn fold(
 }
 
 impl Space {
+    /// Whether the board leads to this chat, so that lists leave it out. They
+    /// show the one of an earlier main agent, which nothing else leads to.
+    pub(super) fn hides(&self, chat: &Chat, cx: &App) -> bool {
+        chat.on_board() && !self.board.read(cx).replaced(chat.id())
+    }
+
     /// The sidebar rows by section. Groups share one row, and an empty new
     /// thread has none.
     fn sections(&self, cx: &App) -> [(Section, Vec<Row>); Section::ALL.len()] {
         let mut sections = Section::ALL.map(|section| (section, Vec::new()));
         for (i, thread) in self.threads.iter().enumerate() {
             let chat = thread.read(cx);
-            if chat.on_board() {
+            if self.hides(chat, cx) {
                 continue;
             }
             let (place, row) = match self.project.groups.members(chat.id()) {

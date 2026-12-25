@@ -14,6 +14,8 @@ pub(super) const MEMORY_UNSAVED: &str =
     "Globe couldn't save the project memory, so it is as it was. The disk may be full.";
 pub(super) const MEMORY_UNREAD: &str =
     "Globe couldn't read the project memory, so it leaves the file alone. Tell the user.";
+pub(super) const MEMORY_MOVED: &str =
+    "The project memory changed just before this was saved, so nothing was saved.";
 pub(super) const MEMORY_FULL: &str = "The project memory would be longer than 16 KB. The main agent can shorten it with memory_save. Keep only what a new chat must know.";
 pub(super) const RESTARTED: &str = "Globe closed during the turn.";
 pub(super) const LOST_START: &str = "Globe was busy.";

@@ -7,6 +7,8 @@ pub(in crate::shell) struct Script {
     told: usize,
     pub state: State,
     pub memory: String,
+    /// Whether the host can read the memory.
+    pub readable: bool,
     /// When the next entry is written, in milliseconds since 1970.
     pub now: u64,
 }
@@ -27,6 +29,7 @@ impl Script {
             told: 0,
             state: State::default(),
             memory: String::new(),
+            readable: true,
             now: 1_000,
         }
     }
@@ -86,7 +89,7 @@ impl Script {
         Told::Board {
             space: self.space.clone(),
             entries: self.entries.clone(),
-            memory: self.memory.clone(),
+            memory: self.readable.then(|| self.memory.clone()),
         }
     }
 

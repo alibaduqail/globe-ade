@@ -271,6 +271,8 @@ pub struct State {
     /// Open ones, by the number of the entry that asked.
     pub questions: BTreeMap<u64, Question>,
     pub main: Option<Main>,
+    /// The threads of earlier main agents. Nothing else here leads to them.
+    pub replaced: BTreeSet<String>,
     /// The board starts no turn until the user says something.
     pub paused: bool,
     /// The agents that are in a turn. A closed task's agent can be one.
@@ -763,11 +765,13 @@ impl State {
             (Agent::Main, seat) => {
                 self.turns += 1;
                 if let Some(seat) = seat {
-                    self.main = Some(Main {
+                    let main = Main {
                         thread: thread.into(),
                         seat,
                         gone: false,
-                    });
+                    };
+                    let old = self.main.replace(main);
+                    self.replaced.extend(old.map(|old| old.thread));
                 }
             }
             (Agent::Task(id), Some(_)) => {

@@ -608,7 +608,7 @@ impl Window {
                 } if space == self.space => {
                     self.state = State::default();
                     entries.iter().for_each(|entry| self.state.apply(entry));
-                    self.memory = memory;
+                    self.memory = memory.expect("memory");
                     whole = true;
                 }
                 Told::Entry { space, entry } if space == self.space => self.state.apply(&entry),
@@ -986,8 +986,12 @@ fn a_changed_memory_reaches_every_chat_once_except_who_wrote_it() {
     let mut window = Window::new(&fixture, &team(2));
     let save = |window: &mut Window, text: &str| {
         let space = window.space.clone();
-        let saved = text.to_owned();
-        window.say(Say::SaveMemory { space, text: saved });
+        let (saved, base) = (text.to_owned(), window.memory.clone());
+        window.say(Say::SaveMemory {
+            space,
+            text: saved,
+            base,
+        });
         window.remembers(text);
     };
     save(&mut window, "Use tabs.");

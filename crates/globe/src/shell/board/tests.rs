@@ -12,7 +12,7 @@ use crate::shell::{
         sidebar::{feed, prompt, question, started},
     },
 };
-use globe_engine::board::{Agent, By, Entry, Fact, Say, TaskId, TaskState, Told};
+use globe_engine::board::{Agent, By, End, Entry, Fact, Say, TaskId, TaskState, Told};
 use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, px, size};
 
 pub(in crate::shell) mod script;
@@ -596,14 +596,29 @@ fn the_main_agent_has_a_row_of_its_own(cx: &mut TestAppContext) {
     });
     script.begin(Agent::Main, &agent);
     hear(&shell, cx, script.news());
-    let listed = shell.read_with(cx, |shell, _| shell.spaces[1].threads.len() - 1);
-    assert!(!shows(cx, &format!("thread-{listed}")));
+    let listed = |cx: &mut VisualTestContext| {
+        let last = shell.read_with(cx, |shell, _| shell.spaces[1].threads.len() - 1);
+        shows(cx, &format!("thread-{last}"))
+    };
+    assert!(!listed(cx));
     click(cx, "main-agent");
     shell.read_with(cx, |shell, cx| {
         let space = &shell.spaces[1];
         assert_eq!(space.threads[space.selected].read(cx).id(), agent);
         assert_eq!(shell.talk, None);
     });
+
+    // Once another takes over, nothing else leads to the first one's chat.
+    assert!(!listed(cx));
+    let ended = Fact::Ended {
+        who: Agent::Main,
+        how: End::Done,
+        why: String::new(),
+    };
+    script.add(By::Globe, ended);
+    script.begin(Agent::Main, "another");
+    hear(&shell, cx, script.news());
+    assert!(listed(cx));
 }
 
 #[gpui::test]
@@ -657,20 +672,24 @@ fn a_task_without_a_chat_yet_is_starting(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_memory_that_the_host_cannot_read_is_not_saved_over(cx: &mut TestAppContext) {
     let (shell, mut script, cx) = open_talk(cx);
-    let why = "Globe couldn't read the project memory.";
-    hear(&shell, cx, [script.board(), script.refuse(None, why)]);
+    // A team that was refused says nothing about the memory.
+    hear(&shell, cx, [script.board(), script.refuse(None, "No.")]);
     let board = board(&shell, cx, 1);
-    let unreadable = |cx: &VisualTestContext| {
-        board.read_with(cx, |board, _| board.unreadable().map(str::to_owned))
-    };
-    assert_eq!(unreadable(cx).as_deref(), Some(why));
+    let unreadable =
+        |cx: &VisualTestContext| board.read_with(cx, |board, _| board.memory_unreadable());
+    assert!(!unreadable(cx));
+    script.readable = false;
+    hear(&shell, cx, [script.board()]);
+    assert!(unreadable(cx));
     said(&shell, cx, 1);
-    board.update(cx, |board, cx| board.save_memory("Mine".into(), cx));
+    board.update(cx, |board, cx| {
+        board.save_memory("Mine".into(), "".into(), cx)
+    });
     assert_eq!(said(&shell, cx, 1), []);
     // It can be read again.
     script.memory = "Theirs".into();
     hear(&shell, cx, [script.memory()]);
-    assert_eq!(unreadable(cx), None);
+    assert!(!unreadable(cx));
 }
 
 #[gpui::test]

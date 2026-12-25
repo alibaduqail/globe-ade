@@ -77,8 +77,9 @@ impl Memory {
         if self.conflict(cx) || text.len() > LIMIT || self.saving(cx) {
             return false;
         }
+        let base = self.base.clone();
         self.board
-            .update(cx, |board, cx| board.save_memory(text, cx));
+            .update(cx, |board, cx| board.save_memory(text, base, cx));
         self.saving(cx)
     }
 
@@ -153,9 +154,9 @@ impl Render for Memory {
                 .text_color(rgb(NOTE))
                 .child(words)
         };
-        if let Some(why) = board.unreadable() {
-            let why = why.to_owned();
-            return div().child(note("memory-unreadable", why).text_color(rgb(AMBER)));
+        if board.memory_unreadable() {
+            let why = "Globe can’t read the project memory, so it leaves the file alone.";
+            return div().child(note("memory-unreadable", why.into()).text_color(rgb(AMBER)));
         }
         if board.state().is_none() {
             return div().child(note("memory-loading", "Reading the project memory…".into()));

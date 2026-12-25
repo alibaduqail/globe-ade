@@ -48,7 +48,8 @@ pub(super) struct Board {
     user: String,
     /// `None` until the host has sent the board.
     state: Option<State>,
-    memory: String,
+    /// `None` while the host can't read it. Saving would replace what is there.
+    memory: Option<String>,
     /// Memory that the host hasn't saved yet.
     saving: Option<String>,
     /// Every mention up to this entry has been seen.
@@ -58,8 +59,6 @@ pub(super) struct Board {
     /// What the user did that the host hasn't answered.
     sent: Vec<(String, Fact)>,
     refused: Option<Refused>,
-    /// Why the host can't read the memory. Saving would replace what is there.
-    unreadable: Option<String>,
     #[cfg(test)]
     pub said: Vec<Say>,
 }
@@ -72,13 +71,12 @@ impl Board {
             team,
             user,
             state: None,
-            memory: String::new(),
+            memory: Some(String::new()),
             saving: None,
             seen,
             read: BTreeSet::new(),
             sent: Vec::new(),
             refused: None,
-            unreadable: None,
             #[cfg(test)]
             said: Vec::new(),
         }
@@ -130,20 +128,26 @@ impl Board {
         self.state.as_ref()
     }
 
+    /// Whether the thread was the main agent's, until another took over.
+    pub fn replaced(&self, thread: &str) -> bool {
+        let state = self.state.as_ref();
+        state.is_some_and(|state| state.replaced.contains(thread))
+    }
+
     pub fn task(&self, id: TaskId) -> Option<&Task> {
         self.state.as_ref()?.tasks.get(&id)
     }
 
     pub fn memory(&self) -> &str {
-        &self.memory
+        self.memory.as_deref().unwrap_or_default()
+    }
+
+    pub fn memory_unreadable(&self) -> bool {
+        self.memory.is_none()
     }
 
     pub fn saving_memory(&self) -> bool {
         self.saving.is_some()
-    }
-
-    pub fn unreadable(&self) -> Option<&str> {
-        self.unreadable.as_deref()
     }
 
     pub fn refused(&self) -> Option<&Refused> {
@@ -192,8 +196,9 @@ impl Board {
         }
     }
 
-    pub fn save_memory(&mut self, text: String, cx: &mut Context<Self>) {
-        if self.unreadable.is_some() || self.state.is_none() {
+    /// Saves the memory that the user made of `base`.
+    pub fn save_memory(&mut self, text: String, base: String, cx: &mut Context<Self>) {
+        if self.memory.is_none() || self.state.is_none() {
             return;
         }
         self.refused = None;
@@ -201,6 +206,7 @@ impl Board {
         self.say(Say::SaveMemory {
             space: self.space.clone(),
             text,
+            base,
         });
         cx.notify();
     }
@@ -221,7 +227,8 @@ impl Board {
                     let space = self.space.clone();
                     self.say(Say::Did { space, id, fact });
                 }
-                if self.saving.take().is_some_and(|saving| saving != memory) {
+                let saving = self.saving.take();
+                if saving.is_some() && saving != memory {
                     self.refused = Some(Refused {
                         sent: None,
                         why: "Globe’s engine restarted before it saved the memory. Save it again."
@@ -229,13 +236,11 @@ impl Board {
                     });
                 }
                 self.memory = memory;
-                self.unreadable = None;
             }
             Told::Entry { entry, .. } => self.add(&entry),
             Told::Memory { text, .. } => {
                 self.saving = None;
-                self.memory = text;
-                self.unreadable = None;
+                self.memory = Some(text);
             }
             Told::Refused { id, why, .. } => {
                 let sent = match id {
@@ -245,11 +250,7 @@ impl Board {
                         None => return,
                     },
                     None => {
-                        // It follows a board without a memory, and answers no save.
-                        let read = self.saving.take().is_some() || !self.memory.is_empty();
-                        if !read && self.state.is_some() {
-                            self.unreadable = Some(why.clone());
-                        }
+                        self.saving = None;
                         None
                     }
                 };

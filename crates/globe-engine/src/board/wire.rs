@@ -22,9 +22,12 @@ pub enum Say {
         id: String,
         fact: Fact,
     },
+    /// Replaces the project memory, if it still says `base`, which is what the
+    /// user started from. An agent may have written a note since.
     SaveMemory {
         space: String,
         text: String,
+        base: String,
     },
 }
 
@@ -35,7 +38,8 @@ pub enum Told {
     Board {
         space: String,
         entries: Vec<Entry>,
-        memory: String,
+        /// Absent when the host can't read it. Nothing may be saved over it then.
+        memory: Option<String>,
     },
     /// The next entry.
     Entry { space: String, entry: Entry },

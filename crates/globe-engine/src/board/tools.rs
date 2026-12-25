@@ -304,7 +304,7 @@ impl Board {
                 Ok(words::NOTED.into())
             }
             _ => {
-                self.save_memory(&text)?;
+                self.save_memory(&text, None)?;
                 Ok("The project memory is replaced.".into())
             }
         }

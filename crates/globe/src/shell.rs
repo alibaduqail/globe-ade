@@ -39,6 +39,7 @@ actions!(
     [
         OpenCommands,
         OpenSettings,
+        GitHubSettings,
         ImportProjects,
         ShowWelcome,
         ToggleSidebar,
@@ -87,30 +88,40 @@ pub(crate) fn register_menu(cx: &mut App) {
     shortcuts::bind(cx);
     cx.on_action(|_: &Quit, cx| leave::quit(cx));
     cx.on_action(|_: &StopAndQuit, cx| leave::stop_and_quit(cx));
-    cx.set_menus([Menu::new("globe").items([
-        MenuItem::action("Command bar…", OpenCommands),
-        MenuItem::action("New thread", NewThread),
-        MenuItem::action("Next thread", NextThread),
-        MenuItem::action("Previous thread", PreviousThread),
-        MenuItem::action("Next thread that needs you", NextWaiting),
-        MenuItem::action("Settle or reopen thread", SettleThread),
-        MenuItem::action("Toggle terminal", ToggleTerminal),
-        MenuItem::action("Find in thread…", reading::Find),
-        MenuItem::action("Larger text", LargerText),
-        MenuItem::action("Smaller text", SmallerText),
-        MenuItem::action("Usual text size", UsualTextSize),
-        MenuItem::action("Import projects…", ImportProjects),
-        MenuItem::action("Welcome to Globe…", ShowWelcome),
-        MenuItem::action("Toggle sidebar", ToggleSidebar),
-        MenuItem::action("Next space", NextSpace),
-        MenuItem::action("Previous space", PreviousSpace),
-        MenuItem::action("Edit space…", EditSpace),
-        MenuItem::action("Settings…", OpenSettings),
-        MenuItem::action("Keyboard shortcuts", ShowShortcuts),
-        MenuItem::separator(),
-        MenuItem::action("Stop All Agents and Quit", StopAndQuit),
-        MenuItem::action("Quit Globe", Quit),
-    ])]);
+    use gpui_base::input::{Copy, Cut, Paste, SelectAll};
+    cx.set_menus([
+        Menu::new("globe").items([
+            MenuItem::action("Command bar…", OpenCommands),
+            MenuItem::action("New thread", NewThread),
+            MenuItem::action("Next thread", NextThread),
+            MenuItem::action("Previous thread", PreviousThread),
+            MenuItem::action("Next thread that needs you", NextWaiting),
+            MenuItem::action("Settle or reopen thread", SettleThread),
+            MenuItem::action("Toggle terminal", ToggleTerminal),
+            MenuItem::action("Find in thread…", reading::Find),
+            MenuItem::action("Larger text", LargerText),
+            MenuItem::action("Smaller text", SmallerText),
+            MenuItem::action("Usual text size", UsualTextSize),
+            MenuItem::action("Import projects…", ImportProjects),
+            MenuItem::action("Welcome to Globe…", ShowWelcome),
+            MenuItem::action("Toggle sidebar", ToggleSidebar),
+            MenuItem::action("Next space", NextSpace),
+            MenuItem::action("Previous space", PreviousSpace),
+            MenuItem::action("Edit space…", EditSpace),
+            MenuItem::action("Settings…", OpenSettings),
+            MenuItem::action("Keyboard shortcuts", ShowShortcuts),
+            MenuItem::separator(),
+            MenuItem::action("Stop All Agents and Quit", StopAndQuit),
+            MenuItem::action("Quit Globe", Quit),
+        ]),
+        Menu::new("Edit").items([
+            MenuItem::action("Cut", Cut),
+            MenuItem::action("Copy", Copy),
+            MenuItem::action("Paste", Paste),
+            MenuItem::separator(),
+            MenuItem::action("Select All", SelectAll),
+        ]),
+    ]);
 }
 
 const SIDEBAR_TOP: Pixels = px(44.);
@@ -216,6 +227,7 @@ pub struct Shell {
     page_scroll: ScrollHandle,
     focus: FocusHandle,
     subscriptions: Entity<Subscriptions>,
+    github_account: Entity<github_account::AccountView>,
     phone: Entity<PhoneAccess>,
     swipe: Swipe,
     /// The allow key has been pressed and not yet let go.
@@ -300,6 +312,7 @@ impl Shell {
             page_scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             subscriptions: cx.new(Subscriptions::new),
+            github_account: cx.new(|_| github_account::AccountView::default()),
             swipe: Swipe::default(),
             answer_down: None,
             slide: None,
@@ -972,7 +985,7 @@ impl Shell {
 
     /// The size of the open sidebar, also while the user drags its edge.
     fn sidebar_size(&self, window: &Window) -> Size<Pixels> {
-        let viewport = window.viewport_size();
+        let viewport = content_size(window);
         let requested = self
             .sidebar_drag_offset
             .map_or(self.sidebar_width, |offset| {
@@ -1058,6 +1071,22 @@ impl Shell {
     }
 }
 
+const TITLE_HEIGHT: Pixels = px(36.);
+
+fn needs_title_bar(window: &Window) -> bool {
+    cfg!(target_os = "linux")
+        && matches!(window.window_decorations(), Decorations::Client { .. })
+        && !window.is_fullscreen()
+}
+
+fn content_size(window: &Window) -> Size<Pixels> {
+    let mut size = window.viewport_size();
+    if needs_title_bar(window) {
+        size.height -= TITLE_HEIGHT;
+    }
+    size
+}
+
 /// Why there is no folder picker, and what to do about it.
 fn no_picker(error: &str) -> &'static str {
     if error.contains("xdg-desktop-portal") {
@@ -1102,20 +1131,77 @@ fn window_button(
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = self.render_content(window, cx);
+        if !needs_title_bar(window) {
+            return content.into_any_element();
+        }
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .h(TITLE_HEIGHT)
+                    .bg(rgb(0x29292b))
+                    .text_color(rgb(0xe8e8ed))
+                    .child(div().flex_1().h_full().on_mouse_down(
+                        MouseButton::Left,
+                        |event, window, _| {
+                            if event.click_count == 2 {
+                                window.zoom_window();
+                            } else {
+                                window.start_window_move();
+                            }
+                        },
+                    ))
+                    .child(window_button(
+                        "window-minimize",
+                        "Minimize",
+                        glyph::MINUS,
+                        |window| window.minimize_window(),
+                    ))
+                    .child(window_button(
+                        "window-maximize",
+                        "Maximize or restore",
+                        glyph::BOX,
+                        |window| window.zoom_window(),
+                    ))
+                    .child(window_button(
+                        "window-close",
+                        "Close",
+                        glyph::CLOSE,
+                        leave::close,
+                    )),
+            )
+            .child(div().relative().flex_1().min_h_0().child(content))
+            .into_any_element()
+    }
+}
+
+impl Shell {
+    fn render_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         work::drew(Part::Window);
         // Every way to change the space or its theme ends in a render, so the colour follows here.
         ui::enter(match self.welcome {
             Some(_) => welcome::THEME,
             None => self.spaces[self.active].project.theme,
         });
-        let viewport = window.viewport_size();
+        let viewport = content_size(window);
         let width = self.sidebar_size(window).width;
         let collapsed = self.sidebar_collapsed && self.panel.is_none();
         let mut root = div()
             .on_mouse_down(MouseButton::Left, move |event, window, _| {
                 let pos = event.position;
+                let top = if needs_title_bar(window) {
+                    TITLE_HEIGHT
+                } else {
+                    px(0.)
+                };
                 if event.click_count == 2
-                    && (pos.y < CARD_INSET || (pos.y < SIDEBAR_TOP && (collapsed || pos.x < width)))
+                    && (pos.y - top < CARD_INSET
+                        || (pos.y - top < SIDEBAR_TOP && (collapsed || pos.x < width)))
                 {
                     window.zoom_window();
                 }
@@ -1127,43 +1213,7 @@ impl Render for Shell {
             .text_color(rgb(0xf2f2f4))
             .track_focus(&self.focus)
             .children(self.question_view(cx))
-            .map(|root| Self::text_size_keys(root, cx))
-            .when(
-                cfg!(target_os = "linux")
-                    && matches!(window.window_decorations(), Decorations::Client { .. })
-                    && !window.is_fullscreen(),
-                |root| {
-                    root.child(
-                        deferred(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .right_0()
-                                .flex()
-                                .h(px(36.))
-                                .child(window_button(
-                                    "window-minimize",
-                                    "Minimize",
-                                    glyph::MINUS,
-                                    |window| window.minimize_window(),
-                                ))
-                                .child(window_button(
-                                    "window-maximize",
-                                    "Maximize or restore",
-                                    glyph::BOX,
-                                    |window| window.zoom_window(),
-                                ))
-                                .child(window_button(
-                                    "window-close",
-                                    "Close",
-                                    glyph::CLOSE,
-                                    leave::close,
-                                )),
-                        )
-                        .with_priority(2),
-                    )
-                },
-            );
+            .map(|root| Self::text_size_keys(root, cx));
         if let Some(import) = &self.importing {
             return self.import_view(import, root, cx);
         }
@@ -1201,6 +1251,10 @@ impl Render for Shell {
                 .on_action(cx.listener(|this, _: &OpenSettings, w, cx| {
                     this.commands = None;
                     this.open_settings(w, cx)
+                }))
+                .on_action(cx.listener(|this, _: &GitHubSettings, w, cx| {
+                    this.commands = None;
+                    this.open_panel(Panel::GitHub, w, cx);
                 }))
                 .on_action(cx.listener(|this, _: &ShowShortcuts, w, cx| {
                     this.commands = None;
@@ -1330,6 +1384,7 @@ mod answer_keys;
 mod commands;
 mod dial;
 mod finder;
+mod github_account;
 mod host;
 mod imports;
 mod keyboard;

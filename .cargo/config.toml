@@ -1,0 +1,6 @@
+[build]
+# Keep memory available for the desktop and running agents.
+jobs = 2
+
+[env]
+RUST_TEST_THREADS = "2"

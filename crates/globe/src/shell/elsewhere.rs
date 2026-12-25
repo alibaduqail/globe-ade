@@ -49,6 +49,12 @@ impl Space {
         Some(self.computer.as_ref()?.read(cx).name.clone())
     }
 
+    /// Whether its threads show what they do now.
+    pub(super) fn is_reached(&self, cx: &App) -> bool {
+        let computer = self.computer.as_ref();
+        computer.is_none_or(|computer| computer.read(cx).is_reached())
+    }
+
     fn is_of(&self, computer: &Entity<Computer>) -> bool {
         self.computer.as_ref() == Some(computer)
     }

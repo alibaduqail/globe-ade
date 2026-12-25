@@ -44,7 +44,8 @@ impl Mark {
         }
     }
 
-    pub fn icon(self, edge: Pixels, cx: &App) -> Svg {
+    /// `known` says that it is so now. What was so last neither moves nor glows.
+    pub fn icon(self, edge: Pixels, known: bool, cx: &App) -> Svg {
         let (art, color): (&[u8], _) = match self {
             Self::Waiting => (
                 include_bytes!("../../../../assets/status/waiting.svg"),
@@ -75,8 +76,9 @@ impl Mark {
             .data(art)
             .size(edge)
             .flex_shrink_0()
-            .text_color(rgb(color));
-        if self != Self::Running || reduce_motion(cx) {
+            .text_color(rgb(color))
+            .when(!known, |icon| icon.opacity(0.45));
+        if self != Self::Running || !known || reduce_motion(cx) {
             return icon;
         }
         // GPUI turns the icon in the finished frame, so nothing draws again.

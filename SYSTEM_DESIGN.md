@@ -372,9 +372,9 @@ What arrives while the main agent works waits, and one prompt brings all of it. 
 
 **How independent it is.** The user says it in words: "do it all", or "check with me before you widen the scope". The main agent keeps that in the project memory. Two limits hold whatever it says:
 - After a number of its own turns in a row with no word from the user, 40 unless the user changes it, the board stops starting turns and asks the user whether to go on.
-- Permissions come from the seat, and only the user sets them. **Full access** never asks, and is the only choice under which an agent may merge into the project's own branch or push without asking. On **Manual** and **Auto**, an agent is told to ask first, and Claude Code gets a rule that asks before `git push`. The rule stops a mistake. It can't stop an agent that hides the command.
+- Permissions come from the seat, and only the user sets them. **Full access** never asks, and is the only choice under which an agent may merge into the project's own branch or push without asking. On **Manual** and **Auto**, an agent is told to ask first, and Claude Code gets rules that ask before `git push`, `git -C … push`, `git -c … push` and `gh pr merge`. The rules stop a mistake. They can't stop an agent that hides the command: `sh -c 'git push'` got past them.
 
-**Project memory.** It is one Markdown file of at most 16 KB. Every agent process of the space gets it in its instructions, so a new chat knows the project. A sub-agent can't write it, because text that every later agent reads is worth attacking. The user can read and edit it in the space's profile. Spaces never see each other's memory.
+**Project memory.** It is one Markdown file of at most 16 KB. Every agent process of the space gets it in its instructions, so a new chat knows the project. Both CLIs keep the instructions that a chat began with, also after a resume. So the instructions say that a newer memory comes in a message that starts with `[Globe memory]`, and that only the newest counts. Globe puts that message in front of the next prompt after a change. It shows in no transcript. A sub-agent can't write it, because text that every later agent reads is worth attacking. The user can read and edit it in the space's profile. Spaces never see each other's memory.
 
 **Screens**
 - **Main Chat** is a tab beside the spaces at the bottom of the sidebar. It has a box for each space. A space shows `#main-chat`, its tasks as threads, and its agents with their model and state. **Needs you** gathers open questions and permission requests from every space.
@@ -402,6 +402,9 @@ A phone gets the alert through Globe Connect. The computer seals the text for th
 - A Claude main agent read the project memory from its instructions, handed the work to a seat with `task_assign`, and did not do it itself.
 - A Codex sub-agent read its task and reported it ready in a real turn. It needs `default_tools_approval_mode = "approve"` for the board's server. Without it, Codex asks through `mcpServer/elicitation/request`, which Globe declines, so every board call fails.
 - `--safe-mode` disables every MCP server. With `--setting-sources ""` and `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` in its place, the board loaded, and a test project's `CLAUDE.md`, `AGENTS.md`, hook and skill, the user's own plugins and Claude's automatic memory all stayed out. Check this again after each CLI update.
+- A chat that was resumed with changed instructions still used the old ones, in both programs. With the `[Globe memory]` message, all four chats that were tried used the new memory. Claude Code can also read fresh instructions with `--system-prompt-snapshot off`, but Codex has no such setting.
+- The rules that ask before a push held in Claude Code's auto mode for each form named above, and let `git commit -m "feat: push alerts"` through. A wider rule, `git * push *`, stopped that commit too.
+- Codex kept its own sub-agent tools with `features.multi_agent` off. With `agents.enabled = false` they were gone, in a new chat and in a resumed one.
 
 Left out of the first version: reactions, private messages between agents, attachments, search, editing a post, and tasks that depend on each other.
 

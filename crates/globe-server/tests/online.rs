@@ -272,6 +272,7 @@ fn a_server_does_not_join_when_somebody_says_no() {
     let mut owner = Owner::new(cloud);
     let mut up = machine.start(PROGRAM, &["up"]);
     sign_in(&mut up, cloud, owner.person);
+    assert!(!up.text().contains("computer first"), "{}", up.text());
     let (join, _) = owner.open();
     numbers(&mut up);
     up.types("perhaps");

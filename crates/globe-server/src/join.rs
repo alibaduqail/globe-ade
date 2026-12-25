@@ -110,7 +110,8 @@ pub fn join(data: &Path) -> Outcome<String> {
     // This run, or an earlier one, asked to join.
     let mut joining = false;
     let mut shown = State::Leaving;
-    let mut notice = None;
+    // What went wrong before this run is not news.
+    let mut notice: Option<Option<String>> = None;
     let mut question: Option<Question> = None;
     let mut nobody = false;
     loop {
@@ -143,8 +144,9 @@ pub fn join(data: &Path) -> Outcome<String> {
             }
             Ok(Event::Lost) | Err(_) => return Err(STOPPED.into()),
         };
-        let news = status.notice.clone().filter(|_| status.notice != notice);
-        notice = status.notice.clone();
+        let before = notice.replace(status.notice.clone());
+        let news = status.notice.clone();
+        let news = news.filter(|_| before.is_some_and(|before| before != status.notice));
         // Such as a refusal on the other device, in the middle of the question.
         if question.is_some() && !matches!(status.state, State::Compare { .. }) {
             println!();

@@ -1,4 +1,5 @@
 use crate::{
+    environment::Note,
     graph::Graph,
     history::Record,
     live::Live,
@@ -310,6 +311,7 @@ impl Chat {
         self.thread.read(|thread| {
             let mut summary = thread.summary();
             summary.vacant &= !self.tools.in_use();
+            summary.commands = matches!(self.tools.note, Some(Note::Running(_)));
             look(summary)
         })
     }
@@ -491,7 +493,10 @@ impl Chat {
                     self.needs_sync = true;
                     cx.notify();
                 }
-                Notice::Moved => self.leave_folder(window, cx),
+                Notice::Moved => {
+                    self.leave_folder(window, cx);
+                    self.set_up_worktree(window, cx);
+                }
                 Notice::Ready(cwd) => {
                     if let Some(opening) = self.opening.take() {
                         self.ready(cwd, opening, window, cx);

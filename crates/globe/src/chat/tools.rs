@@ -1,5 +1,6 @@
-use super::{Chat, Page};
+use super::{Changed, Chat, Page};
 use crate::{
+    environment::{Note, RunPanel},
     press::Fixed,
     terminal::{TerminalAction, TerminalPane},
     ui::{self, button},
@@ -30,16 +31,25 @@ pub(super) struct Tools {
     pub docked: bool,
     github: Option<Entity<crate::github::GitHub>>,
     files: Option<Entity<crate::explorer::Explorer>>,
-    run: Option<Entity<crate::environment::RunPanel>>,
+    run: Option<Entity<RunPanel>>,
+    /// What Run has to say while it is not on screen.
+    pub note: Option<Note>,
     terminal: Option<Entity<TerminalPane>>,
 }
 
 impl Tools {
     pub(super) fn terminal_focused(&self, window: &Window, cx: &App) -> bool {
-        let terminal = self.terminal.as_ref();
-        self.active == Some(Tool::Terminal)
-            && terminal
-                .is_some_and(|pane| pane.read(cx).focus_handle(cx).contains_focused(window, cx))
+        match self.active {
+            Some(Tool::Terminal) => self
+                .terminal
+                .as_ref()
+                .is_some_and(|pane| pane.read(cx).focus_handle(cx).contains_focused(window, cx)),
+            Some(Tool::Run) => self
+                .run
+                .as_ref()
+                .is_some_and(|panel| panel.read(cx).output_focused(window, cx)),
+            _ => false,
+        }
     }
 
     /// Whether closing the tools could stop a process or lose an edit.
@@ -124,16 +134,11 @@ impl Chat {
                 self.tools.active = Some(Tool::Files);
             }
             Opening::Tool(Tool::Run) => {
-                let Some(workspace) = self.thread.read(Thread::workspace) else {
+                let Some(panel) = self.run_panel(window, cx) else {
                     return;
                 };
-                self.tools.run.get_or_insert_with(|| {
-                    let environment = self.environment.clone();
-                    cx.new(|cx| {
-                        crate::environment::RunPanel::new(workspace, environment, window, cx)
-                    })
-                });
                 self.tools.active = Some(Tool::Run);
+                self.hear_run(&panel, cx);
             }
             Opening::Tool(Tool::Terminal) => {
                 if self.tools.terminal.is_none() {
@@ -164,6 +169,48 @@ impl Chat {
         }
 
         cx.notify();
+    }
+
+    fn run_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<RunPanel>> {
+        if self.tools.run.is_none() {
+            let workspace = self.thread.read(Thread::workspace)?;
+            let environment = self.environment.clone();
+            let panel = cx.new(|cx| RunPanel::new(workspace, environment, window, cx));
+            cx.observe(&panel, |chat, panel, cx| {
+                // A panel of a folder the thread has left has nothing to say.
+                if chat.tools.run.as_ref() == Some(&panel) {
+                    chat.hear_run(&panel, cx);
+                }
+            })
+            .detach();
+            self.tools.run = Some(panel);
+        }
+        self.tools.run.clone()
+    }
+
+    fn hear_run(&mut self, panel: &Entity<RunPanel>, cx: &mut Context<Self>) {
+        if self.tools.active == Some(Tool::Run) {
+            panel.update(cx, |panel, _| panel.seen());
+        }
+        let note = panel.read(cx).note(cx);
+        if self.tools.note != note {
+            self.tools.note = note;
+            cx.emit(Changed);
+            cx.notify();
+        }
+    }
+
+    /// Runs Setup in the worktree the thread just moved to, if the space says so.
+    pub(super) fn set_up_worktree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.environment.read(cx).setup_worktrees
+            && let Some(panel) = self.run_panel(window, cx)
+        {
+            panel.update(cx, |panel, cx| panel.set_up_worktree(cx));
+        }
     }
 
     pub(super) fn append_draft(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {

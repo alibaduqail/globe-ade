@@ -110,6 +110,8 @@ pub struct Summary<'a> {
     pub busy: bool,
     /// Busy, or with something in the background that ends with the agent.
     pub at_work: bool,
+    /// A command of Run is running. Only the screen that runs it can say so.
+    pub commands: bool,
     pub can_settle: bool,
     /// What it asks, the step it is on or why its last reply failed.
     pub note: Option<Cow<'a, str>>,
@@ -522,6 +524,7 @@ impl Thread {
             needs_attention: self.needs_attention(),
             busy: self.busy(),
             at_work: self.at_work(),
+            commands: false,
             can_settle: self.can_settle(),
             note: self.note(),
             unsent: !self.record.unsent() && !self.record.draft.trim().is_empty(),

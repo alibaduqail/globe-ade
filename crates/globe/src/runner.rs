@@ -1,9 +1,15 @@
-//! One foreground process group per thread. Only the Run panel starts commands.
+//! One command of the Run panel, on a terminal of its own. Only the panel starts
+//! commands. A terminal, unlike a pipe, makes a program write as it does in the
+//! user's own one: line by line, in color, and with both streams in order.
 use crate::{
     press::Fixed,
+    terminal::{
+        self,
+        rio::{Feed, Program, Pumped, Terminal},
+    },
     ui::{self, button},
 };
-use async_channel::{Sender, bounded};
+use async_channel::bounded;
 use globe_core::{
     git::{Checked, Workspace},
     login_shell,
@@ -11,25 +17,35 @@ use globe_core::{
 use gpui::{prelude::*, *};
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 use std::{
-    io::{self, Read},
-    os::unix::process::CommandExt,
-    process::{Command, Stdio},
-    sync::{Arc, Mutex},
+    io,
+    os::unix::process::ExitStatusExt,
+    process::ExitStatus,
+    sync::{Arc, Mutex, MutexGuard},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-const LIMIT: usize = 64 * 1024;
-enum Update {
-    Output(Vec<u8>),
-    Finished(String),
+/// Lines kept above the screen.
+const LINES: usize = 20_000;
+/// How long a command may clean up after Stop.
+const GRACE: Duration = Duration::from_secs(5);
+
+/// How a command ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum End {
+    Succeeded,
+    Failed,
+    Stopped,
 }
 
-// Stop must signal a live group synchronously. The worker might be blocked
-// on output, or the application may exit before its next poll.
+type Outcome = io::Result<(End, String)>;
+
+// Stop must signal a live group synchronously. The application may exit before
+// the worker looks again.
 #[derive(Default)]
 struct Control {
-    cancelled: bool,
+    /// When the group is killed, once Stop was pressed.
+    kill_at: Option<Instant>,
     pid: Option<Pid>,
 }
 
@@ -37,12 +53,36 @@ struct Control {
 struct Stop(Arc<Mutex<Control>>);
 
 impl Stop {
-    fn cancel(&self) {
-        let mut control = self.0.lock().expect("run control");
-        control.cancelled = true;
+    fn control(&self) -> MutexGuard<'_, Control> {
+        self.0.lock().expect("run control")
+    }
+
+    /// Does what Ctrl+C does, and leaves the command some time. What a shell runs
+    /// in the background ends with the shell, as when a terminal closes.
+    fn ask(&self) {
+        let mut control = self.control();
+        control.kill_at.get_or_insert(Instant::now() + GRACE);
+        if let Some(pid) = control.pid {
+            let _ = kill_process_group(pid, Signal::INT);
+        }
+    }
+
+    fn kill(&self) {
+        let mut control = self.control();
+        control.kill_at = Some(Instant::now());
         if let Some(pid) = control.pid {
             let _ = kill_process_group(pid, Signal::KILL);
         }
+    }
+
+    fn asked(&self) -> bool {
+        self.control().kill_at.is_some()
+    }
+
+    fn overdue(&self) -> bool {
+        self.control()
+            .kill_at
+            .is_some_and(|at| at <= Instant::now())
     }
 }
 
@@ -50,60 +90,54 @@ fn execute(
     cwd: Checked,
     command: String,
     variables: Vec<(String, String)>,
-    updates: Sender<Update>,
-    stop: Stop,
-) -> io::Result<String> {
-    let cwd = cwd.into_path();
-    let mut control = stop.0.lock().expect("run control");
-    if control.cancelled {
-        return Ok("Stopped".into());
-    }
-    let (mut input, output) = io::pipe()?;
+    feed: &mut Feed,
+    stop: &Stop,
+) -> Outcome {
+    let folder = cwd.into_path();
     // The same shell as in Terminal. Once Globe has what its start files set up,
     // it must not read them again: macOS would move its own folders to the front.
     let known = login_shell::variables();
-    let mut process = Command::new(login_shell::program());
-    if let Some(known) = &known {
-        process.envs(known.iter().map(|(name, value)| (name, value)));
-    } else {
-        process.arg("-l");
+    let mut args = vec!["-c".into(), command];
+    if known.is_none() {
+        args.insert(0, "-l".into());
     }
-    let mut process = process
-        .args(["-c", &command])
-        .current_dir(&cwd)
-        .env("PWD", &cwd)
-        .env("PATH", login_shell::path())
-        .envs(variables)
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(output.try_clone()?)
-        .stderr(output)
-        .spawn()?;
-    let pid = Pid::from_child(&process);
+    let text = |text: &std::ffi::OsStr| text.to_str().map(str::to_owned);
+    let mut all: Vec<_> = known
+        .iter()
+        .flat_map(|known| known.iter())
+        .filter_map(|(name, value)| Some((text(name)?, text(value)?)))
+        // The shell was asked without a terminal, and this one has its own kind.
+        .filter(|(name, _)| !matches!(name.as_str(), "TERM" | "COLORTERM"))
+        .collect();
+    all.push(("PWD".into(), folder.display().to_string()));
+    all.extend(text(&login_shell::path()).map(|path| ("PATH".into(), path)));
+    all.extend(variables);
+    let program = Program {
+        path: login_shell::program().display().to_string(),
+        args,
+        folder,
+        variables: all,
+    };
+
+    let mut control = stop.control();
+    if control.kill_at.is_some() {
+        return Ok((End::Stopped, "Stopped".into()));
+    }
+    let started = Instant::now();
+    let (mut pty, pid) = feed.start(program)?;
     control.pid = Some(pid);
     drop(control);
+
     let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
-    let mut buffer = [0; 8192];
-    let mut drain = || -> io::Result<bool> {
-        let available = rustix::io::ioctl_fionread(&input)? as usize;
-        if available == 0 {
-            return Ok(false);
-        }
-        let limit = available.min(buffer.len());
-        let count = input.read(&mut buffer[..limit])?;
-        if count > 0 {
-            updates
-                .send_blocking(Update::Output(buffer[..count].to_owned()))
-                .map_err(|_| io::Error::other("Panel closed"))?;
-        }
-        Ok(count > 0)
-    };
     let outcome = loop {
+        if stop.overdue() {
+            stop.kill();
+        }
         match waitid(WaitId::Pid(pid), options) {
             Ok(Some(_)) => break Ok(()),
-            Ok(None) => match drain() {
-                Ok(false) => thread::sleep(Duration::from_millis(20)),
-                Ok(true) => {}
+            Ok(None) => match feed.pump(&mut pty) {
+                Ok(Pumped::Some) => {}
+                Ok(Pumped::Nothing | Pumped::HungUp) => thread::sleep(Duration::from_millis(20)),
                 Err(e) => break Err(e),
             },
             Err(e) => break Err(io::Error::from(e)),
@@ -111,40 +145,68 @@ fn execute(
     };
     // Keep the leader's PID reserved through group cleanup, including on normal exit.
     let _ = kill_process_group(pid, Signal::KILL);
-    let cancelled = {
-        let mut control = stop.0.lock().expect("run control");
+    let stopped = {
+        let mut control = stop.control();
         control.pid = None;
-        control.cancelled
+        control.kill_at.is_some()
     };
-    let status = process.wait()?;
     outcome?;
-    // Drain buffered bytes without waiting for descendants holding an open descriptor.
+    // Take the last bytes without waiting for a descendant that left the group
+    // and still has the terminal open.
     for _ in 0..128 {
-        if !drain()? {
+        if !matches!(feed.pump(&mut pty), Ok(Pumped::Some)) {
             break;
         }
     }
-    Ok(if cancelled {
-        "Stopped".into()
+    let status = pty.child.waitpid().map_err(io::Error::other)?;
+    let status = ExitStatus::from_raw(status.unwrap_or_default());
+    let took = took(started.elapsed());
+    Ok(if stopped {
+        (End::Stopped, format!("Stopped after {took}"))
     } else if status.success() {
-        "Succeeded".into()
+        (End::Succeeded, format!("Succeeded in {took}"))
+    } else if let Some(code) = status.code() {
+        (
+            End::Failed,
+            format!("Failed after {took} · exit code {code}"),
+        )
     } else {
-        format!("Failed · {status}")
+        (End::Failed, format!("Failed after {took} · {status}"))
     })
+}
+
+fn took(time: Duration) -> String {
+    match time.as_secs() {
+        0 => "under a second".into(),
+        1 => "1 second".into(),
+        s @ 2..60 => format!("{s} seconds"),
+        s => format!("{} min {} s", s / 60, s % 60),
+    }
+}
+
+/// What the line above the output says about it.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Facts {
+    scrolled_up: bool,
+    dropped: bool,
+    address: Option<String>,
 }
 
 #[derive(Default)]
 pub(crate) struct Runner {
-    output: Vec<u8>,
     status: String,
+    end: Option<End>,
     stop: Option<Stop>,
-    scroll: ScrollHandle,
+    output: Option<Entity<Terminal>>,
+    facts: Facts,
 }
+
+impl EventEmitter<End> for Runner {}
 
 impl Drop for Runner {
     fn drop(&mut self) {
         if let Some(stop) = &self.stop {
-            stop.cancel();
+            stop.kill();
         }
     }
 }
@@ -153,16 +215,43 @@ impl Runner {
     pub fn new(cx: &mut Context<Self>) -> Self {
         cx.on_app_quit(|runner, _| {
             if let Some(stop) = &runner.stop {
-                stop.cancel();
+                stop.kill();
             }
             async {}
         })
         .detach();
+        terminal::follow_size(cx, |runner: &Self| runner.output.clone());
         Self::default()
     }
 
     pub fn busy(&self) -> bool {
         self.stop.is_some()
+    }
+
+    /// Whether Stop was pressed and the command has not ended yet.
+    pub fn stopping(&self) -> bool {
+        self.stop.as_ref().is_some_and(Stop::asked)
+    }
+
+    /// Whether it ran, or tried to.
+    pub fn used(&self) -> bool {
+        !self.status.is_empty()
+    }
+
+    pub fn output(&self) -> Option<&Entity<Terminal>> {
+        self.output.as_ref()
+    }
+
+    /// Asks the command to end. A second press doesn't wait for it.
+    pub fn stop(&mut self, cx: &mut Context<Self>) {
+        let Some(stop) = &self.stop else { return };
+        if stop.asked() {
+            stop.kill();
+        } else {
+            stop.ask();
+            self.status = "Stopping…".into();
+        }
+        cx.notify();
     }
 
     pub fn run(
@@ -175,50 +264,52 @@ impl Runner {
         if self.busy() || command.trim().is_empty() {
             return;
         }
-        self.output.clear();
+        let style = terminal::style(ui::SUNKEN, cx);
+        let (mut feed, source) = Feed::new(style.theme, LINES);
+        let address = source.address.clone();
+        let output = Terminal::watch(source, style, cx);
+        cx.observe(&output, move |runner, output, cx| {
+            // The last words of the command before this one.
+            if runner.output.as_ref() != Some(&output) {
+                return;
+            }
+            let output = output.read(cx);
+            let facts = Facts {
+                scrolled_up: output.scrolled_up(),
+                dropped: output.dropped_lines(LINES),
+                address: address.get().cloned(),
+            };
+            if runner.facts != facts {
+                runner.facts = facts;
+                cx.notify();
+            }
+        })
+        .detach();
+        self.output = Some(output);
+        self.facts = Facts::default();
+        self.end = None;
         self.status = "Running…".into();
         let stop = Stop::default();
         self.stop = Some(stop.clone());
-        let (tx, rx) = bounded(32);
+        let (news, heard) = bounded(1);
         thread::spawn(move || {
             login_shell::wait();
-            let status = workspace
+            let ended = workspace
                 .check()
                 .map_err(io::Error::other)
-                .and_then(|cwd| execute(cwd, command, variables, tx.clone(), stop))
-                .unwrap_or_else(|e| format!("Couldn’t run command. {e}"));
-            let _ = tx.send_blocking(Update::Finished(status));
+                .and_then(|cwd| execute(cwd, command, variables, &mut feed, &stop))
+                .unwrap_or_else(|e| (End::Failed, format!("Couldn’t run the command. {e}")));
+            let _ = news.send_blocking(ended);
         });
         cx.spawn(async move |this, cx| {
-            while let Ok(first) = rx.recv().await {
-                let result = this.update(cx, |this, cx| {
-                    let mut done = false;
-                    for msg in std::iter::once(first)
-                        .chain(std::iter::from_fn(|| rx.try_recv().ok()))
-                        .take(32)
-                    {
-                        match msg {
-                            Update::Output(data) => this.output.extend(data),
-                            Update::Finished(status) => {
-                                this.status = status;
-                                this.stop = None;
-                                done = true;
-                                break;
-                            }
-                        }
-                    }
-                    let discard = this.output.len().saturating_sub(LIMIT);
-                    this.output.drain(..discard);
-                    this.scroll.scroll_to_bottom();
+            if let Ok((end, status)) = heard.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    this.status = status;
+                    this.end = Some(end);
+                    this.stop = None;
+                    cx.emit(end);
                     cx.notify();
-                    done
                 });
-                if !matches!(result, Ok(false)) {
-                    break;
-                }
-                cx.background_executor()
-                    .timer(Duration::from_millis(33))
-                    .await;
             }
         })
         .detach();
@@ -227,88 +318,183 @@ impl Runner {
 }
 impl Render for Runner {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let color = match self.end {
+            Some(End::Failed) => ui::DANGER,
+            Some(End::Succeeded) => ui::GOOD,
+            _ => ui::MUTED,
+        };
+        let Facts {
+            scrolled_up,
+            dropped,
+            address,
+        } = self.facts.clone();
+        let bar = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .min_h(px(25.))
+            .child(
+                div()
+                    .debug_selector(|| "run-status".into())
+                    .flex_1()
+                    .min_w(px(120.))
+                    .text_color(color)
+                    .child(self.status.clone()),
+            )
+            .when(scrolled_up, |bar| {
+                bar.child(
+                    button("run-end", "Go to end")
+                        .small()
+                        .acts_on(Fixed)
+                        .on_click(cx.listener(|runner, _, _, cx| {
+                            if let Some(output) = &runner.output {
+                                output.update(cx, |output, cx| output.go_to_end(cx));
+                            }
+                        })),
+                )
+            })
+            // A server that has ended can't be opened.
+            .when_some(address.filter(|_| self.busy()), |bar, address| {
+                let place = address.split_once("://").map_or("", |(_, place)| place);
+                bar.child(
+                    button("run-open", format!("Open {}", place.trim_end_matches('/')))
+                        .small()
+                        .tip("Open in your browser")
+                        .acts_on(address)
+                        .on_click(|address, _, cx| cx.open_url(address)),
+                )
+            })
+            .when_some(self.output.clone(), |bar, output| {
+                bar.child(
+                    button("run-copy", "Copy all")
+                        .small()
+                        .name("Copy all output")
+                        .acts_on(output.entity_id())
+                        .on_click(move |_, _, cx| {
+                            let text = output.read(cx).text();
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        }),
+                )
+            });
         div()
-            .flex_1()
-            .min_h_0()
+            .size_full()
             .flex()
             .flex_col()
-            .gap(px(5.))
+            .gap(px(6.))
             .text_size(px(12.))
+            .child(bar)
+            .when(dropped, |s| {
+                s.child(
+                    div()
+                        .debug_selector(|| "run-dropped".into())
+                        .text_color(ui::MUTED)
+                        .child("Earlier output was dropped. Run keeps the last 20,000 lines."),
+                )
+            })
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(if self.status.is_empty() {
-                        "Output".to_string()
-                    } else {
-                        self.status.clone()
-                    })
-                    .when(self.busy(), |row| {
-                        row.child(
-                            button("run-stop", "Stop")
-                                .small()
-                                .danger()
-                                .acts_on(Fixed)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(stop) = &this.stop {
-                                        stop.cancel();
-                                        this.status = "Stopping…".into();
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .id("run-log")
                     .debug_selector(|| "run-log".into())
                     .flex_1()
                     .min_h_0()
                     .bg(ui::SUNKEN)
                     .rounded(px(7.))
                     .p(px(9.))
-                    .font_family(ui::code(cx))
-                    .overflow_scroll()
-                    .track_scroll(&self.scroll)
-                    .child(String::from_utf8_lossy(&self.output).into_owned()),
+                    .children(self.output.as_ref().map(terminal::screen)),
             )
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Checked, Runner, Stop, Update, Workspace, bounded, execute, login_shell};
-    use std::{env, fs, path::Path, process::Command};
+    use super::{Checked, End, Feed, GRACE, LINES, Runner, Stop, Workspace, execute, login_shell};
+    use crate::terminal::rio::Source;
+    use gpui_rio::{TerminalColor, TerminalTheme};
+    use std::{
+        env, fs,
+        path::Path,
+        process::Command,
+        thread,
+        time::{Duration, Instant},
+    };
 
-    fn checked(project: &std::path::Path) -> Checked {
+    fn checked(project: &Path) -> Checked {
         Workspace::Project(project.to_owned()).check().unwrap()
+    }
+
+    fn feed() -> (Feed, Source) {
+        let black = TerminalColor { r: 0, g: 0, b: 0 };
+        Feed::new(TerminalTheme::new(black, black, [black; 16]), LINES)
+    }
+
+    /// Runs `command` to its end. Gives how it ended and what it wrote.
+    fn run_in(folder: &Path, command: &str) -> (End, String, Feed) {
+        let mut feed = feed().0;
+        let (end, status) = execute(
+            checked(folder),
+            command.into(),
+            vec![("ANSWER".into(), "$literal".into())],
+            &mut feed,
+            &Stop::default(),
+        )
+        .unwrap();
+        (end, status, feed)
+    }
+
+    fn wait_for(what: &str, ready: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !ready() {
+            assert!(Instant::now() < deadline, "waited for {what}");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
     fn commands_use_thread_cwd_environment_and_both_streams() {
         let tmp = tempfile::tempdir().unwrap();
-        let (tx, rx) = bounded(8);
-        let stop = Stop::default();
-        let result = execute(
-            checked(tmp.path()),
-            "printf %s \"$ANSWER\" > result; echo one; echo two >&2; exit 4".into(),
-            vec![("ANSWER".into(), "$literal".into())],
-            tx,
-            stop,
-        )
-        .unwrap();
+        let command = "printf %s \"$ANSWER\" > result; echo one; echo two >&2; echo three; exit 4";
+        let (end, status, feed) = run_in(tmp.path(), command);
         assert_eq!(
-            std::fs::read_to_string(tmp.path().join("result")).unwrap(),
+            fs::read_to_string(tmp.path().join("result")).unwrap(),
             "$literal"
         );
-        assert!(result.contains('4'));
-        let mut output = Vec::new();
-        while let Ok(Update::Output(bytes)) = rx.try_recv() {
-            output.extend(bytes);
-        }
-        assert!(String::from_utf8_lossy(&output).contains("one\ntwo\n"));
+        assert_eq!(end, End::Failed);
+        assert!(status.ends_with("exit code 4"), "{status}");
+        assert_eq!(feed.text(), "one\ntwo\nthree");
+    }
+
+    #[test]
+    fn output_reads_as_it_does_in_a_terminal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let command = r"printf '1%%\r50%%\r100%%\n\033[32mgreen\033[0m\n'; [ -t 1 ] && echo live";
+        assert_eq!(run_in(tmp.path(), command).2.text(), "100%\ngreen\nlive");
+    }
+
+    #[test]
+    fn long_output_keeps_its_first_lines() {
+        let tmp = tempfile::tempdir().unwrap();
+        let command = "i=0; while [ $i -lt 9000 ]; do echo line $i of the build; i=$((i+1)); done";
+        let text = run_in(tmp.path(), command).2.text();
+        assert!(text.len() > 64 * 1024);
+        assert!(text.starts_with("line 0 of the build\nline 1 "));
+        assert!(text.ends_with("line 8999 of the build"));
+    }
+
+    #[test]
+    fn the_address_of_a_server_is_found_across_its_colors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut feed, source) = feed();
+        let command =
+            r"printf 'http://evil.example\nLocal: http://localhost:\033[1m5173\033[22m/\n'";
+        execute(
+            checked(tmp.path()),
+            command.into(),
+            vec![],
+            &mut feed,
+            &Stop::default(),
+        )
+        .unwrap();
+        assert_eq!(source.address.get().unwrap(), "http://localhost:5173/");
     }
 
     const FOLDER: &str = "GLOBE_TEST_RUN_FOLDER";
@@ -321,17 +507,16 @@ mod tests {
         let folder = env::var_os(FOLDER).expect("started by the test below");
         login_shell::learn();
         login_shell::wait();
-        let (tx, _rx) = bounded(8);
         let command = "{ uname; printf %s \"$ANSWER $OWN\"; } > result".into();
         let own = vec![("OWN".into(), "space".into())];
         let status = execute(
             checked(Path::new(&folder)),
             command,
             own,
-            tx,
-            Stop::default(),
+            &mut feed().0,
+            &Stop::default(),
         );
-        assert_eq!(status.unwrap(), "Succeeded");
+        assert_eq!(status.unwrap().0, End::Succeeded);
     }
 
     #[test]
@@ -361,55 +546,79 @@ mod tests {
         assert_eq!(result, "mine\n42 space");
     }
 
-    #[test]
-    fn stop_ends_the_process_group() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (tx, _rx) = bounded(8);
+    /// Stops `command` once it has made the file `ready`.
+    fn stopped(folder: &Path, command: &str, how: impl FnOnce(&Stop) + Send) -> (End, String) {
         let stop = Stop::default();
-        let cancel = stop.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(80));
-            cancel.cancel();
-        });
-        let before = std::time::Instant::now();
-        assert_eq!(
-            execute(
-                checked(tmp.path()),
-                "sleep 10 & wait".into(),
-                vec![],
-                tx,
-                stop
-            )
-            .unwrap(),
-            "Stopped"
-        );
-        assert!(before.elapsed().as_secs() < 5);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                wait_for("the command", || folder.join("ready").exists());
+                how(&stop);
+            });
+            let cwd = checked(folder);
+            let mut feed = feed().0;
+            let end = execute(cwd, command.into(), vec![], &mut feed, &stop).unwrap();
+            (end.0, feed.text())
+        })
     }
 
     #[test]
-    fn dropping_a_runner_stops_a_shell_even_when_output_is_blocked() {
+    fn stop_ends_the_process_group() {
         let tmp = tempfile::tempdir().unwrap();
-        let (tx, rx) = bounded(1);
-        let stop = Stop::default();
-        let mut runner = Runner::default();
-        runner.stop = Some(stop.clone());
-        let dir = checked(tmp.path());
-        let task = std::thread::spawn(move || {
-            execute(
-                dir,
-                "while true; do echo running; done".into(),
-                vec![],
-                tx,
-                stop,
-            )
+        let command = "sleep 60 & echo $! > child; touch ready; wait";
+        let (end, _) = stopped(tmp.path(), command, Stop::kill);
+        assert_eq!(end, End::Stopped);
+        let child = fs::read_to_string(tmp.path().join("child")).unwrap();
+        wait_for("the child to end", || {
+            let mut ask = Command::new("kill");
+            ask.args(["-0", child.trim()])
+                .stderr(std::process::Stdio::null());
+            !ask.status().unwrap().success()
         });
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while rx.is_empty() {
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        drop(runner);
-        while rx.recv_blocking().is_ok() {}
-        assert_eq!(task.join().unwrap().unwrap(), "Stopped");
+    }
+
+    #[test]
+    fn stop_lets_a_command_clean_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let command =
+            "trap 'sleep 0.3; echo tidied; exit' INT; touch ready; while :; do sleep 0.1; done";
+        let (end, text) = stopped(tmp.path(), command, Stop::ask);
+        assert_eq!(end, End::Stopped);
+        assert!(text.contains("tidied"), "{text}");
+    }
+
+    #[test]
+    fn stop_kills_a_command_that_will_not_end() {
+        let tmp = tempfile::tempdir().unwrap();
+        let command = "trap '' INT TERM; touch ready; while :; do sleep 0.1; done";
+        let asked = Instant::now();
+        let (end, _) = stopped(tmp.path(), command, Stop::ask);
+        assert_eq!(end, End::Stopped);
+        assert!(asked.elapsed() >= GRACE);
+    }
+
+    #[test]
+    fn a_command_ends_while_a_process_that_left_its_group_has_the_terminal_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Job control gives the child a group of its own, which nothing ends.
+        let command = "set -m; trap '' HUP; sleep 20 & echo $! > child; echo done";
+        let (end, _, feed) = run_in(tmp.path(), command);
+        assert_eq!(end, End::Succeeded);
+        assert!(feed.text().contains("done"), "{}", feed.text());
+        let child = fs::read_to_string(tmp.path().join("child")).unwrap();
+        let killed = Command::new("kill").args(["-9", child.trim()]).status();
+        assert!(killed.unwrap().success(), "the child had ended already");
+    }
+
+    #[test]
+    fn dropping_a_runner_stops_a_shell_that_floods_the_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut runner = Runner::default();
+        let command = "touch ready; while true; do echo running; done";
+        let (end, text) = stopped(tmp.path(), command, move |stop| {
+            runner.stop = Some(stop.clone());
+            drop(runner);
+        });
+        assert_eq!(end, End::Stopped);
+        assert!(text.contains("running"));
     }
 }

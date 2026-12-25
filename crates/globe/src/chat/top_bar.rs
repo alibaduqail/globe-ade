@@ -3,6 +3,7 @@
 
 use super::{Chat, Picker, tools::Tool};
 use crate::{
+    environment::Note,
     press::{Fixed, Press},
     shell::{settle_keys, terminal_keys},
     ui::{self, Button, button},
@@ -228,6 +229,7 @@ impl Chat {
                     .on_click(cx.listener(|this, _, w, cx| this.toggle_archive(w, cx))),
             )
         })
+        .children(self.commands_button(cx))
         .children(self.changes_button(cx))
         .when(tools && !archived, |bar| {
             bar.child(self.tool_icon("files", "Files", "Files".into(), FILES, Tool::Files, cx))
@@ -278,6 +280,26 @@ impl Chat {
             .children(menu.map(|menu| below(&menu, window)))
             .acts_on(Fixed)
             .on_click(cx.listener(|this, _, w, cx| this.open_thread_menu(w, cx)))
+    }
+
+    /// Says that a command of Run is running or has failed, and leads to it.
+    fn commands_button(&self, cx: &mut Context<Self>) -> Option<Button> {
+        if self.tools.active == Some(Tool::Run) {
+            return None;
+        }
+        let (text, color) = match self.tools.note.clone()? {
+            Note::Running(text) => (text, ui::GOOD),
+            Note::Failed(text) => (text, ui::DANGER),
+        };
+        Some(
+            button("commands-note", text)
+                .small()
+                .quiet()
+                .text_color(color)
+                .tip("Open Run")
+                .acts_on(Fixed)
+                .on_click(cx.listener(|this, _, w, cx| this.open_tool(Tool::Run, w, cx))),
+        )
     }
 
     fn changes_button(&self, cx: &mut Context<Self>) -> Option<Button> {

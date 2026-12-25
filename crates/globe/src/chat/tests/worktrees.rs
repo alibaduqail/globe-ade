@@ -757,3 +757,48 @@ fn a_threads_changes_come_into_the_project_with_one_question(cx: &mut TestAppCon
     w.run_until_parked();
     assert!(w.debug_bounds("bring-bar").is_none(), "nothing is left");
 }
+
+#[gpui::test]
+fn setup_runs_by_itself_in_a_new_worktree_once_the_user_says_so(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let temp = tempfile::tempdir().unwrap();
+    let root = project(temp.path());
+    fs::write(root.join(".env"), "PORT=80").unwrap();
+    let worker = Worker::start(temp.path().join("support"));
+    for wanted in [false, true] {
+        let (chat, w) = open(cx, Record::new(root.clone()), &worker);
+        chat.update(w, |chat, cx| {
+            chat.environment.update(cx, |space, _| {
+                space.setup = "cp \"$GLOBE_PROJECT/.env\" . && sleep 60".into();
+                space.setup_worktrees = wanted;
+            });
+        });
+        click(w, "terminal");
+        wait(&chat, w, |chat| !chat.thread.busy());
+        let cwd = chat.read_with(w, |chat, _| chat.working_directory());
+        assert_ne!(cwd, root);
+        assert_eq!(chat.read_with(w, |chat, _| chat.summary().commands), wanted);
+        if wanted {
+            wait_for(w, "Setup copies the file", |_| cwd.join(".env").exists());
+            click(w, "tool-back");
+            w.run_until_parked();
+            click(w, "commands-note");
+            wait_for(w, "Run to open", |w| {
+                w.debug_bounds("run-setup-stop").is_some()
+            });
+            click(w, "run-setup-stop");
+            wait_for(w, "Setup to stop", |w| {
+                w.debug_bounds("run-setup").is_some()
+            });
+            assert!(!chat.read_with(w, |chat, _| chat.summary().commands));
+        } else {
+            pick(w, "run");
+            wait_for(w, "the hint about .env", |w| {
+                w.debug_bounds("run-lacks-env").is_some()
+            });
+            assert!(!cwd.join(".env").exists());
+        }
+        chat.update(w, |chat, _| chat.shutdown());
+    }
+}

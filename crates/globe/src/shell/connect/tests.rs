@@ -92,6 +92,7 @@ pub(super) fn device(id: &str, by: Option<&str>) -> Device {
         connected: false,
         online: true,
         added_by: by.map(str::to_owned),
+        added_by_id: by.map(str::to_owned),
         removing: false,
     }
 }

@@ -247,22 +247,17 @@ impl Removal {
 pub(super) fn removal(id: &str, devices: &[Device]) -> Option<Removal> {
     let device = devices.iter().find(|one| one.id == id && !one.this)?;
     let let_in = |one: &&Device| {
-        let by = one.added_by.as_deref() == Some(&device.name);
+        let by = one.added_by_id.as_deref() == Some(id);
         by && !one.this && !one.removing && one.id != id
     };
     let also = devices.iter().filter(let_in);
-    // Only the name says who let a device in, and two can have the same.
-    let namesakes = devices.iter().filter(|one| one.name == device.name).count();
     Some(Removal {
         name: name(&device.name, device.kind),
         text: match device.kind {
             Kind::Server => "Your phones and computers can’t open it any more.",
             Kind::Phone | Kind::Computer => "It can’t open your computers any more.",
         },
-        had: match namesakes {
-            1 => "It had let these in. If you don’t trust it, remove those too:",
-            _ => "A device of this name had let these in. If you don’t trust it, remove those too:",
-        },
+        had: "It had let these in. If you don’t trust it, remove those too:",
         also: also
             .map(|one| (one.id.clone(), name(&one.name, one.kind)))
             .collect(),

@@ -85,6 +85,7 @@ fn device(id: &str, kind: Kind, by: Option<&str>) -> Device {
         connected: false,
         online: false,
         added_by: by.map(str::to_uppercase),
+        added_by_id: by.map(str::to_owned),
         removing: false,
     }
 }
@@ -138,14 +139,18 @@ fn removing_names_the_devices_that_the_removed_one_had_let_in() {
     assert_eq!(removal("mac", &devices), None);
     assert_eq!(removal("nobody", &devices), None);
 
-    // The list only has names, so a second phone of that name is in doubt.
     devices.push(Device {
         name: "PHONE".into(),
         ..device("second", Kind::Phone, Some("phone"))
     });
+    devices.push(device("grandchild", Kind::Computer, Some("second")));
     let asked = removal("phone", &devices).unwrap();
-    assert!(asked.had.starts_with("A device of this name"));
+    assert_eq!(asked.all("phone"), ["phone", "box", "second"]);
     assert_eq!(asked.all_label().as_deref(), Some("Remove all 3"));
+    assert_eq!(
+        removal("second", &devices).unwrap().all("second"),
+        ["second", "grandchild"]
+    );
 }
 
 #[test]

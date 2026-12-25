@@ -298,7 +298,7 @@ The relay's `not_listed` and `gone` are only its word. A device then stops using
 - The browser opens once for each press of the button, and only for the sign-in page of this build's relay, or for one on this computer.
 - An answer to a code counts only for the code that was drawn when the person pressed.
 - The card takes neither the screen nor the keyboard. Only opening the sheet makes a code.
-- `Device::added_by` is a name. Two devices can have the same one, so the question before a removal shows the names of all that it would take, and says when it is in doubt.
+- `Device::added_by` gives the approver’s name for display. The removal question uses `Device::added_by_id` to offer only devices the selected device approved directly, excluding this computer and removals already in progress.
 
 ### Looking at every state
 

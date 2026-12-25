@@ -53,7 +53,10 @@ fn after_code(rest: &str) -> &str {
             let end = bell.into_iter().chain(end).min();
             &inside[end.unwrap_or(0)..]
         }
-        ' '..='/' => inside.get(1..).unwrap_or_default(),
+        // The byte that ends it is missing if the code was cut off.
+        ' '..='/' => inside
+            .strip_prefix(|c| matches!(c, '0'..='~'))
+            .unwrap_or(inside),
         '0'..='~' => inside,
         _ => rest,
     }
@@ -84,6 +87,8 @@ mod tests {
             ),
             // Codes that were cut off hide nothing.
             ("\u{1b}]0;no end\nnext", "0;no end\nnext"),
+            ("\u{1b}(é and the rest\n", "é and the rest\n"),
+            ("\u{1b}(\nnext", "\nnext"),
             ("end\u{1b}", "end"),
             ("end\u{1b}[3", "end"),
             ("a\r\nb\r\n", "a\nb\n"),

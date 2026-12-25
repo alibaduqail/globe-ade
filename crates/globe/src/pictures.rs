@@ -214,7 +214,7 @@ fn tile(at: usize, of: usize, picture: &Picture, folder: &Path, size: Size<Pixel
         let note = note.p(px(4.)).text_center().whitespace_normal();
         note.text_size(px(11.))
             .text_color(ui::MUTED)
-            .child("Picture is gone")
+            .child(div().w_full().child("Picture is gone"))
     };
     let body = match picture.path(folder) {
         None => gone().into_any_element(),

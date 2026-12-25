@@ -511,4 +511,28 @@ mod tests {
         assert!(cut.ends_with("\nlast line"));
         assert!(cut.contains("\n…\n"));
     }
+    #[test]
+    fn a_phone_hears_how_many_pictures_a_prompt_has_and_nothing_else_of_them() {
+        let picture = |file: &str| session::Picture {
+            file: file.into(),
+            width: 1,
+            height: 1,
+        };
+        let mut session = session::Session::new();
+        for event in [
+            session::Event::Attached {
+                pictures: vec![picture("a.png"), picture("b.png")],
+            },
+            session::Event::Sent(session::Command::Prompt("Compare".into())),
+            session::Event::Sent(session::Command::Prompt("Go on".into())),
+        ] {
+            session.apply(event);
+        }
+        let turns = session.turns().iter().enumerate();
+        let sent = turns.map(|(i, new)| turn(i, None, new).unwrap());
+        let sent = serde_json::to_string(&sent.collect::<Vec<_>>()).unwrap();
+        assert_eq!(sent.matches(r#""pictures":2"#).count(), 1);
+        assert_eq!(sent.matches("pictures").count(), 1);
+        assert!(!sent.contains(".png"));
+    }
 }

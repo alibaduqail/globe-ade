@@ -109,6 +109,13 @@ test('a turn is a prompt, its items block by block, and how it ended', () => {
   );
 });
 
+test('a prompt says how many pictures it came with', () => {
+  const plain = turn('1', 'Done.');
+  const rows = createRows()([plain, { ...turn('2', 'Done.'), pictures: 2 } as Turn]);
+  const counts = rows.flatMap((r) => (r.type === 'prompt' ? [r.pictures] : []));
+  assert.deepEqual(counts, [0, 2]);
+});
+
 test('a streamed word changes one row and keeps the others', () => {
   const build = createRows();
   const done = turn('1', 'Done.');

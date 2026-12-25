@@ -372,7 +372,15 @@ impl Board {
     /// The user looks at a place. Returns the entry to save, if they had not
     /// seen a mention there.
     pub fn see(&mut self, place: Place, cx: &mut Context<Self>) -> Option<u64> {
-        let here = self.mentions().filter(|(_, at)| *at == place);
+        let here = self.mentions().filter(|(seq, at)| {
+            *at == place
+                || place == Place::Main
+                    && self
+                        .state
+                        .as_ref()
+                        .and_then(|state| state.posts.get(seq))
+                        .is_some_and(rows::in_chat)
+        });
         let here: Vec<u64> = here.map(|(seq, _)| seq).collect();
         if here.is_empty() {
             return None;
@@ -389,6 +397,7 @@ impl Board {
     }
 }
 
+mod actions;
 mod channel;
 mod needs;
 mod post;
@@ -396,6 +405,7 @@ mod rail;
 mod rows;
 mod side;
 mod talk;
+mod words;
 pub(super) use channel::Channel;
 pub(super) use needs::NeedsPage;
 pub(super) use rail::badge;

@@ -142,3 +142,13 @@ pub(crate) const REVIEWS: Glyph =
 pub(crate) const NEVER_ASKS: Glyph = line!(
     "M5 2.9l3-1.1 5 1.9v3.8c0 1-.2 1.9-.6 2.7M10.9 12.3c-.8.8-1.8 1.5-2.9 1.9-2.9-1.1-5-3.5-5-6.7V4M2 2l12 12"
 );
+
+pub(crate) const PIN: Glyph =
+    line!("M9.5 2.5l4 4-2.5 1-2.5 2.5-.5 2.5L4 8.5 6.5 8 9 5.5zM5.8 10.2L3 13");
+pub(crate) const REPLY: Glyph = line!("M6.5 4L3 7.5 6.5 11M3 7.5h6.5a3.5 3.5 0 0 1 3.5 3.5v1");
+pub(crate) const COPY: Glyph = line!(
+    "M7 5.5h4.5A1.5 1.5 0 0 1 13 7v4.5a1.5 1.5 0 0 1-1.5 1.5H7a1.5 1.5 0 0 1-1.5-1.5V7A1.5 1.5 0 0 1 7 5.5zM10.5 3.5h-6A1.5 1.5 0 0 0 3 5v5.5"
+);
+pub(crate) const REACT: Glyph = line!(
+    "M8 2.4a5.6 5.6 0 1 1 0 11.2 5.6 5.6 0 1 1 0-11.2zM5.6 9.4c1.2 1.6 3.6 1.6 4.8 0M6 6.4v.1M10 6.4v.1"
+);

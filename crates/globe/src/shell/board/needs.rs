@@ -6,6 +6,7 @@ use super::{
     post,
     rows::Answer,
     talk::Spot,
+    words::Words,
 };
 use crate::{
     chat::Chat,
@@ -249,7 +250,14 @@ impl Shell {
         let body = self.needs.bodies.entry((id, seq));
         let body = body.or_insert_with(|| post::cut(entry.by, &text)).clone();
         let start = post::start(&body);
-        let words = post::blocks(format!("need-{id}-{seq}"), &body, start, window, cx);
+        let format = Words {
+            board,
+            seq,
+            entry: &entry,
+            prefix: true,
+            channel: None,
+        };
+        let words = post::blocks(format!("need-{id}-{seq}"), &body, start, format, window, cx);
         // A question has to be read to be answered. The report around a mention
         // can be long, and is read in its thread.
         let lines: usize = (0..start).map(|i| body.row(i).lines as usize).sum();
@@ -299,6 +307,7 @@ impl Shell {
                 board.read(cx),
                 &entry,
                 post::when(entry.at_ms, &TimeZone::system()),
+                self.needs.list.viewport_bounds().size.width,
                 Some(aside),
                 content.into_any_element(),
                 cx,

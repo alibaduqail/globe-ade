@@ -1,9 +1,9 @@
-use super::{Closed, Job, Phase, Review, Snapshot};
+use super::{Closed, Files, Job, Phase, Review, Snapshot, Source};
 use crate::press::{Press, Serial};
-use globe_core::git::{Area, Change};
+use globe_core::git::{Area, Change, Changes, Target};
 use gpui::{prelude::*, *};
 use gpui_component::input::Input;
-use std::ffi::OsStr;
+use std::{ffi::OsStr, sync::Arc};
 
 const MUTED: u32 = 0xaaa7b7;
 const LAVENDER: u32 = 0xd5cafc;
@@ -83,10 +83,14 @@ impl Review {
         self.button(
             id,
             title,
-            enabled && matches!(self.phase, Phase::Ready),
+            enabled && self.takes_jobs(),
             cx,
             move |this, window, cx| {
-                if let Some((title, question)) = job.confirmation(&this.target) {
+                let question = match &this.source {
+                    Source::Here(target) => job.confirmation(target),
+                    Source::There(..) => None,
+                };
+                if let Some((title, question)) = question {
                     this.notice = None;
                     this.set_phase(
                         Phase::Confirm {
@@ -108,6 +112,31 @@ impl Review {
         )
     }
 
+    /// An answer from another computer can take long, so nobody has to wait for
+    /// it before asking for something else.
+    fn takes_jobs(&self) -> bool {
+        match self.phase {
+            Phase::Ready => true,
+            Phase::Reading => matches!(self.source, Source::There(..)),
+            _ => false,
+        }
+    }
+
+    /// What the changes are of.
+    fn title(&self, cx: &App) -> String {
+        match &self.source {
+            Source::Here(target) => target.tree.branch.clone(),
+            Source::There(thread, computer) => {
+                let name = &computer.read(cx).name;
+                let branch = thread.read(|thread| thread.summary().branch.map(String::from));
+                match branch {
+                    Some(branch) => format!("{branch} on {name}"),
+                    None => name.to_string(),
+                }
+            }
+        }
+    }
+
     fn header(&self, cx: &Context<Self>) -> Div {
         bar()
             .h(px(53.))
@@ -123,7 +152,7 @@ impl Review {
                 }),
             )
             .child(div().font_weight(FontWeight::SEMIBOLD).child("Changes"))
-            .child(label(self.target.tree.branch.clone()).text_color(rgb(LAVENDER)))
+            .child(label(self.title(cx)).text_color(rgb(LAVENDER)))
             .child(self.command(
                 "git-refresh",
                 match self.phase {
@@ -139,19 +168,14 @@ impl Review {
 
     fn file_row(&self, index: usize, view: Entity<Self>) -> Stateful<Div> {
         let snapshot = self.snapshot.as_ref().expect("loaded file list");
-        let file = &snapshot.changes.files[index];
-        let area = match file.area {
-            Area::Working if file.kind == '?' => "Untracked",
-            Area::Working => "Unstaged",
-            Area::Staged => "Staged",
-            Area::Committed => "Committed",
-        };
+        let file = snapshot.files.row(index).expect("a listed file");
+        let area = file.area;
         let color = match file.kind {
             'A' | '?' => GREEN,
             'D' => RED,
             _ => 0xf4c779,
         };
-        let name = path_label(file.path.file_name().unwrap_or_default());
+        let name = path_label(file.path.file_name().unwrap_or(file.path.as_os_str()));
         let parent = file.path.parent().filter(|p| !p.as_os_str().is_empty());
         let detail = parent.map_or_else(
             || area.to_owned(),
@@ -187,29 +211,44 @@ impl Review {
                             .child(detail),
                     ),
             )
-            .when(
-                matches!(self.phase, Phase::Ready) && index != snapshot.index,
-                |s| {
-                    let changes = snapshot.changes.clone();
-                    s.cursor_pointer()
-                        .hover(|s| s.bg(rgba(0xffffff0b)))
-                        .acts_on(Serial(self.revision))
-                        .on_click(move |revision, window, cx| {
-                            view.update(cx, |this, cx| {
-                                if Serial(this.revision) == *revision {
-                                    this.start(Job::Select(changes.clone(), index), window, cx);
-                                }
-                            })
+            .when(self.takes_jobs() && index != snapshot.index, |s| {
+                let files = snapshot.files.clone();
+                s.cursor_pointer()
+                    .hover(|s| s.bg(rgba(0xffffff0b)))
+                    .acts_on(Serial(self.revision))
+                    .on_click(move |revision, window, cx| {
+                        view.update(cx, |this, cx| {
+                            if Serial(this.revision) == *revision {
+                                this.start(Job::Select(files.clone(), index), window, cx);
+                            }
                         })
-                },
-            )
+                    })
+            })
     }
 
-    fn patch_header(&self, file: &Change, snapshot: &Snapshot, cx: &Context<Self>) -> Div {
-        let mut header = bar()
+    fn patch_header(
+        &self,
+        shown: &super::files::Row,
+        snapshot: &Snapshot,
+        cx: &Context<Self>,
+    ) -> Div {
+        let header = bar()
             .h(px(46.))
             .border_b_1()
-            .child(label(path_label(file.path.as_os_str())).font_weight(FontWeight::MEDIUM));
+            .child(label(path_label(shown.path.as_os_str())).font_weight(FontWeight::MEDIUM));
+        match snapshot.file() {
+            Some(file) => self.patch_buttons(header, file, snapshot, cx),
+            None => header.child(div().text_color(rgb(MUTED)).child(shown.area)),
+        }
+    }
+
+    fn patch_buttons(
+        &self,
+        mut header: Div,
+        file: &Change,
+        snapshot: &Snapshot,
+        cx: &Context<Self>,
+    ) -> Div {
         match file.area {
             Area::Working => {
                 if matches!(file.kind, 'M' | 'D')
@@ -245,7 +284,7 @@ impl Review {
 
     fn body(&self, snapshot: &Snapshot, narrow: bool, cx: &Context<Self>) -> Div {
         let body = div().flex().flex_1().min_h_0().overflow_hidden();
-        let Some(file) = snapshot.file() else {
+        let Some(file) = snapshot.files.row(snapshot.index) else {
             return body
                 .debug_selector(|| "git-empty".into())
                 .items_center()
@@ -263,15 +302,11 @@ impl Review {
                 s.w(relative(0.29)).max_w(px(310.)).border_r_1()
             })
             .child(
-                uniform_list(
-                    "git-files",
-                    snapshot.changes.files.len(),
-                    move |range, _, cx| {
-                        range
-                            .map(|i| view.read(cx).file_row(i, view.clone()))
-                            .collect()
-                    },
-                )
+                uniform_list("git-files", snapshot.files.len(), move |range, _, cx| {
+                    range
+                        .map(|i| view.read(cx).file_row(i, view.clone()))
+                        .collect()
+                })
                 .track_scroll(&self.files)
                 .size_full(),
             );
@@ -282,7 +317,7 @@ impl Review {
             .min_h_0()
             .flex()
             .flex_col()
-            .child(self.patch_header(file, snapshot, cx));
+            .child(self.patch_header(&file, snapshot, cx));
         let diff = match &snapshot.patch {
             Err(error) => diff.child(
                 div()
@@ -295,11 +330,18 @@ impl Review {
                 div()
                     .p(px(14.))
                     .text_color(rgb(MUTED))
-                    .child("No text changes."),
+                    .child(patch.note.unwrap_or("No text changes.")),
             ),
             Ok(patch) => {
                 let rows = patch.rows.clone();
-                diff.child(
+                let note = patch.note.map(|note| {
+                    bar()
+                        .debug_selector(|| "git-note".into())
+                        .py(px(6.))
+                        .text_color(rgb(MUTED))
+                        .child(note)
+                });
+                diff.children(note).child(
                     div()
                         .flex_1()
                         .min_h_0()
@@ -318,7 +360,34 @@ impl Review {
         body.when(narrow, |s| s.flex_col()).child(files).child(diff)
     }
 
-    fn footer(&self, snapshot: &Snapshot, cx: &Context<Self>) -> Div {
+    fn footer(&self, snapshot: &Snapshot, cx: &Context<Self>) -> Option<Div> {
+        match (&self.source, &snapshot.files) {
+            (Source::Here(target), Files::Here(changes)) => {
+                Some(self.commit_footer(target, changes, snapshot.staged, cx))
+            }
+            (_, Files::There(list)) if list.total > list.files.len() as u64 => Some(
+                bar()
+                    .debug_selector(|| "git-more-files".into())
+                    .border_t_1()
+                    .py(px(10.))
+                    .text_color(rgb(MUTED))
+                    .child(format!(
+                        "These are the first {} of {} changed files.",
+                        list.files.len(),
+                        list.total
+                    )),
+            ),
+            _ => None,
+        }
+    }
+
+    fn commit_footer(
+        &self,
+        target: &Target,
+        changes: &Arc<Changes>,
+        staged: bool,
+        cx: &Context<Self>,
+    ) -> Div {
         let footer = div()
             .flex()
             .flex_col()
@@ -359,8 +428,8 @@ impl Review {
                         ),
                 );
         }
-        let count = snapshot.changes.commits;
-        let base = self.target.tree.base.as_deref();
+        let count = changes.commits;
+        let base = target.tree.base.as_deref();
         let summary = format!(
             "{count} {}  ·  {}",
             if count == 1 { "commit" } else { "commits" },
@@ -385,7 +454,7 @@ impl Review {
                         self.command(
                             "git-commit",
                             "Commit staged",
-                            snapshot.staged && !message.trim().is_empty(),
+                            staged && !message.trim().is_empty(),
                             Job::Commit(message),
                             cx,
                         )
@@ -399,24 +468,20 @@ impl Review {
                     .child(label(summary).text_color(rgb(MUTED)))
                     .child(self.command(
                         "git-merge",
-                        if snapshot.changes.merged {
-                            "Merged"
-                        } else {
-                            "Merge…"
-                        },
-                        count > 0 && base.is_some() && !snapshot.changes.merged,
-                        Job::Merge(snapshot.changes.head.clone()),
+                        if changes.merged { "Merged" } else { "Merge…" },
+                        count > 0 && base.is_some() && !changes.merged,
+                        Job::Merge(changes.head.clone()),
                         cx,
                     ))
                     .child(self.command(
                         "git-push",
-                        if snapshot.changes.has_origin {
+                        if changes.has_origin {
                             "Push…"
                         } else {
                             "No origin"
                         },
-                        count > 0 && snapshot.changes.has_origin,
-                        Job::Push(snapshot.changes.head.clone()),
+                        count > 0 && changes.has_origin,
+                        Job::Push(changes.head.clone()),
                         cx,
                     )),
             )
@@ -455,7 +520,20 @@ impl Render for Review {
         if let Some(snapshot) = &self.snapshot {
             card = card.child(self.body(snapshot, window.viewport_size().width < px(960.), cx));
         }
-        if let Some(notice) = &self.notice {
+        // It says more than the answer that didn't come.
+        let away = match &self.source {
+            Source::There(_, computer) => computer.read(cx).line(),
+            Source::Here(_) => None,
+        };
+        if let Some(away) = away {
+            card = card.child(
+                bar()
+                    .debug_selector(|| "git-away".into())
+                    .py(px(8.))
+                    .text_color(rgb(MUTED))
+                    .child(away.text),
+            );
+        } else if let Some(notice) = &self.notice {
             let (id, color, message) = match notice {
                 Ok(text) => ("git-success", GREEN, *text),
                 Err(text) => ("git-error", RED, text.as_str()),
@@ -479,7 +557,7 @@ impl Render for Review {
             );
         }
         if let Some(snapshot) = &self.snapshot {
-            card = card.child(self.footer(snapshot, cx));
+            card = card.children(self.footer(snapshot, cx));
         }
         card
     }

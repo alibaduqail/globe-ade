@@ -1,6 +1,6 @@
 //! The setup and review pages of a thread's folder.
 use super::Chat;
-use crate::review::{Closed, Review};
+use crate::review::{Closed, Review, Source};
 use globe_core::git::{self, Repository};
 use globe_engine::thread::{Action, Done, Thread};
 use gpui::{prelude::*, *};
@@ -121,14 +121,19 @@ impl Chat {
     }
 
     pub(crate) fn open_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.thread.busy() || self.thread.archived() {
-            return;
-        }
-        let Some(target) = self.thread.read(Thread::target) else {
+        let source = match &self.computer {
+            // Reading them gets in nobody's way, so the agent may be working.
+            Some(computer) => self
+                .shows_changes()
+                .then(|| Source::There(self.thread.clone(), computer.clone())),
+            None if self.thread.busy() || self.thread.archived() => None,
+            None => self.thread.read(Thread::target).map(Source::Here),
+        };
+        let Some(source) = source else {
             return;
         };
         self.picker = None;
-        let review = cx.new(|cx| Review::new(target, window, cx));
+        let review = cx.new(|cx| Review::new(source, window, cx));
         cx.subscribe_in(&review, window, |this, _, _: &Closed, w, cx| {
             this.back_to_chat(w, cx)
         })

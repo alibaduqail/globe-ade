@@ -1,4 +1,4 @@
-use super::Review;
+use super::{Review, Source};
 use globe_core::{
     git::{self, Target},
     process::{Leftovers, Limit, capture},
@@ -12,6 +12,32 @@ use std::{
     time::Duration,
 };
 use tempfile::{TempDir, tempdir};
+
+impl Review {
+    /// What the screen says, a line each. The chosen file has a mark.
+    pub(crate) fn text(&self) -> String {
+        let mut out = Vec::new();
+        if let Some(snapshot) = &self.snapshot {
+            for i in 0..snapshot.files.len() {
+                let row = snapshot.files.row(i).unwrap();
+                let mark = if i == snapshot.index { "> " } else { "" };
+                let path = row.path.display();
+                out.push(format!("{mark}{} {} {path}", row.kind, row.area));
+            }
+            match &snapshot.patch {
+                Ok(patch) => {
+                    out.extend(patch.note.map(String::from));
+                    out.extend(patch.rows.iter().map(|(_, text)| text.to_string()));
+                }
+                Err(why) => out.push(why.clone()),
+            }
+        }
+        if let Some(Err(why)) = &self.notice {
+            out.push(why.clone());
+        }
+        out.join("\n")
+    }
+}
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let mut command = Command::new("/usr/bin/git");
@@ -65,7 +91,7 @@ fn open(cx: &mut TestAppContext) -> (TempDir, Target, &mut VisualTestContext) {
     let checkout = target.clone();
     cx.update(crate::initialize);
     let (_, view) = cx.add_window_view(move |w, cx| {
-        let review = cx.new(|cx| Review::new(checkout, w, cx));
+        let review = cx.new(|cx| Review::new(Source::Here(checkout), w, cx));
         Root::new(review, w, cx)
     });
     view.simulate_resize(size(px(440.), px(484.)));

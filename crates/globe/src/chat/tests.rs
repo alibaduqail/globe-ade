@@ -254,6 +254,14 @@ impl Chat {
         })
     }
 
+    /// What the screen with the changes says, while it is open.
+    pub(crate) fn review_text(&self, cx: &gpui::App) -> Option<String> {
+        match &self.page {
+            super::Page::Review(review) => Some(review.read(cx).text()),
+            _ => None,
+        }
+    }
+
     /// What the chat says went wrong.
     pub(crate) fn problem(&self) -> Option<String> {
         self.thread.error()

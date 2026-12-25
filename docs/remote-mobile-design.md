@@ -1,6 +1,6 @@
 # Globe remote access and mobile clients
 
-**Status: partly built.** This is the proposal that phone access started from. Pairing, the listener and the phone app in [`mobile/`](../mobile) exist. So does the separate host process on the same computer. [Globe's system design](../SYSTEM_DESIGN.md) says what is built and decided, in D23 to D25, D37 and D38 of its decision log, and [the protocol](remote-protocol.md) says what the two sides send. Where this page differs, they are right.
+**Status: partly built.** This is the proposal that phone access started from. Pairing, the listener and the phone app in [`mobile/`](../mobile) exist. So does the separate host process on the same computer. [Globe's system design](../SYSTEM_DESIGN.md) says what is built and decided, in D23 to D25, D38 and D39 of its decision log, and [the protocol](remote-protocol.md) says what the two sides send. Where this page differs, they are right.
 
 ## Goal
 

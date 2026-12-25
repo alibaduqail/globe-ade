@@ -19,6 +19,7 @@ pub enum Action {
     MarkRead,
     Hold(bool),
     SetDefault(Model),
+    SetInstructions(Option<bool>),
     Remember,
     KeepDraft(Message),
     /// The user took this picture out of the composer.
@@ -83,6 +84,7 @@ impl Action {
                 | Self::MarkRead
                 | Self::Hold(_)
                 | Self::SetDefault(_)
+                | Self::SetInstructions(_)
                 | Self::Remember
                 | Self::KeepDraft(_)
                 | Self::Discard(_)
@@ -107,6 +109,7 @@ impl Action {
                 | Self::MarkRead
                 | Self::Hold(_)
                 | Self::SetDefault(_)
+                | Self::SetInstructions(_)
                 | Self::Remember
                 | Self::KeepDraft(_)
                 | Self::Discard(_)
@@ -149,6 +152,7 @@ impl Thread {
             Action::LookForRepository => return did(self.look_for_repository()),
             Action::MarkRead => return did(self.mark_read()),
             Action::SetDefault(model) => return did(self.set_default(model)),
+            Action::SetInstructions(answer) => return did(self.set_instructions(answer)),
             Action::KeepDraft(message) => return did(self.keep_draft(message)),
             Action::SettleIfIdle { now_ms, in_use } => {
                 return did(self.settle_if_idle(now_ms, in_use));

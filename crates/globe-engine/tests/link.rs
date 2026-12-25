@@ -66,6 +66,7 @@ impl Host {
             symbol: "P".into(),
             colors: (0, 0),
             model: Model::default(),
+            instructions: None,
         }
     }
 
@@ -202,7 +203,8 @@ fn view(thread: &Thread) -> String {
             (
                 thread.can_queue(),
                 thread.folder_gone(),
-                thread.awaits_commit()
+                thread.awaits_commit(),
+                thread.instructions()
             ),
             thread.summary(),
         )
@@ -384,6 +386,8 @@ fn an_engine_that_comes_back_with_less_replaces_the_copy() {
     };
     turn("First", &owner);
     let (unsent, _) = window.thread(&host);
+    // No thread file has the answer, because it is the space's.
+    copy.desk(Action::SetInstructions(Some(true))).unwrap();
     owner.drain_saves();
     let folder = host.saved_folder(copy.id());
     let files = || {
@@ -425,6 +429,7 @@ fn an_engine_that_comes_back_with_less_replaces_the_copy() {
     });
     until(&copy, |t| t.record().session.turns().len() == 1);
     same(&copy, &owner);
+    assert_eq!(owner.read(Thread::instructions), Some(true));
     // The new engine has what was typed, for a thread it had never saved.
     unsent.drain_saves();
     let owner = host.engine.thread(unsent.id()).unwrap();
@@ -980,7 +985,7 @@ fn alike(thread: &Thread) -> String {
                     true => "one of Globe's",
                     false => w.branch.as_str(),
                 }),
-            record.permissions,
+            (record.permissions, thread.instructions()),
             (session.turns(), session.requests().len(), session.status()),
             thread
                 .queue()
@@ -1053,6 +1058,8 @@ fn every_action_does_the_same_to_a_copy() {
         step(Action::LookForRepository, now);
         step(Action::Remember, now);
         step(Action::SetDefault(model.clone()), now);
+        step(Action::SetInstructions(Some(true)), now);
+        step(Action::SetInstructions(Some(true)), now);
         step(Action::SetModel(model), now);
         step(Action::SetEffort("high".into()), now);
         step(

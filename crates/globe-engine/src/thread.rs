@@ -257,6 +257,9 @@ pub struct Thread {
     /// Kept once a client has watched this thread.
     log: Option<log::Log>,
     default_model: Model,
+    /// Whether the project's own instructions reach the agent. None until the
+    /// user has said.
+    instructions: Option<bool>,
     archive: Option<Archive>,
     agent: Option<Agent>,
     /// Numbers the agents, so that what an old one still says can be told apart.
@@ -306,6 +309,7 @@ impl Thread {
             repository: record.worktree().is_some(),
             record,
             default_model,
+            instructions: None,
             archive,
             agent: None,
             agents: 0,

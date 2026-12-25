@@ -103,7 +103,7 @@ Files in a project can come from anyone, so Globe doesn't let them change how an
 
 - **Your own settings count.** Globe uses the settings of Claude Code and Codex in your home folder.
 - **A project's settings are ignored.** That covers `.claude/settings.json`, `.claude/settings.local.json` and the `.codex` folder, because they can name commands to run. Rules in them that forbid something are ignored too.
-- **Agents don't read a project's instructions by themselves.** Codex doesn't read `AGENTS.md`, and Claude Code doesn't read `CLAUDE.md`. If they matter, ask the agent to read the file first.
+- **A project's instructions count once you say so.** If a project has a `CLAUDE.md` or an `AGENTS.md`, Globe asks once whether agents there should follow it. They get the text of the file, and of the Markdown and text files it names with `@`. Nothing in the project runs because of it. Change your answer in **Edit space…**. A Codex thread keeps what it started with.
 - **Claude Code starts without your extras.** Your own `CLAUDE.md`, skills, plugins, hooks, custom commands and MCP servers are off in Globe.
 - **What an agent writes is only text.** Links in a reply show where they lead, and Globe asks before it opens one that hides its address. Globe opens pages, documents and pictures in their own program, but never a script or a program.
 
@@ -127,7 +127,7 @@ Click the project name to see every space, and type to find one. You can also sw
 
 ### Change its name, colors and model
 
-- **Name, symbol and model for new threads:** click the project name, then **Edit space…**.
+- **Name, symbol, model for new threads, and whether agents follow the project's instructions:** click the project name, then **Edit space…**.
 - **Colors and Dither:** **Settings → Appearance**. On a Mac you can choose the Dock icon there too.
 - **Order:** **Settings → Spaces**. You can remove a space there. Its files and chats stay, and they come back when you add the folder again.
 

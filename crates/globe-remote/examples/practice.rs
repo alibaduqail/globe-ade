@@ -137,6 +137,7 @@ fn host(port: u16) -> Result<(), Box<dyn Error>> {
         symbol: symbol.into(),
         colors,
         model: opus(),
+        instructions: None,
     };
     engine.set_spaces(vec![
         space(&planes, "paper-planes", "PP", (0x00ff_af8c, 0x00bb_a6ff)),

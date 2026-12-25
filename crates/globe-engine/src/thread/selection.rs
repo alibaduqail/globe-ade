@@ -54,6 +54,17 @@ impl Thread {
         new
     }
 
+    /// Whether the project's own instructions reach the agent, if the user has said.
+    pub fn instructions(&self) -> Option<bool> {
+        self.instructions
+    }
+
+    /// The space's answer, which counts from the next prompt, or with Codex for a new
+    /// thread. Returns whether it is another one.
+    pub fn set_instructions(&mut self, answer: Option<bool>) -> bool {
+        std::mem::replace(&mut self.instructions, answer) != answer
+    }
+
     pub fn set_model(&mut self, catalog: &Catalog, model: Model) {
         let old = self.model(catalog);
         self.record.model = Some(model.clone());

@@ -26,6 +26,7 @@ mod background;
 mod bring;
 mod checkout;
 mod composer;
+pub(crate) mod instructions;
 mod keyboard;
 mod mentions;
 mod permissions;

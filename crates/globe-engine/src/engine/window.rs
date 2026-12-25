@@ -409,6 +409,7 @@ impl ThreadHandle {
             id: record.id.clone(),
             project: record.project.clone(),
             default_model: inner.thread.default_model().clone(),
+            instructions: inner.thread.instructions(),
             has: match record.opened() {
                 true => Has::All(as_of),
                 false => Has::Outline,

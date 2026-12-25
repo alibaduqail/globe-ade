@@ -14,9 +14,13 @@
 
 Good to know:
 
-- Your threads stay in the same files, so nothing is converted, and you can go back to 0.2.0. Quit Globe first, so that its host ends.
-- Quit 0.2.0 before you open this version. The two don't know of each other, and both would write your threads.
+- Your threads stay in the same files, so nothing is converted, and you can go back to 0.3.0. Quit Globe first, so that its host ends.
+- Quit the version you have now before you open this one. The two don't know of each other, and both would write your threads.
 - The terminal and the commands of **Run** still end with the window.
+
+## 0.3.0
+
+- **Agents can follow a project's instructions.** If a project has a `CLAUDE.md` or an `AGENTS.md`, Globe asks once whether agents there should follow it. They get only the text, so a project still can't run a command by itself. An agent without a file of its own gets the other one's. Change your answer in **Edit space…**. A Codex thread keeps what it started with.
 
 ## 0.2.0
 

@@ -142,6 +142,7 @@ pub(super) struct Hold {
     pub id: String,
     pub project: PathBuf,
     pub default_model: Model,
+    pub instructions: Option<bool>,
     pub has: Has,
     /// The window asked for the transcript.
     pub wants: bool,

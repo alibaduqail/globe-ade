@@ -353,6 +353,7 @@ impl ThreadHandle {
             return;
         }
         inner.thread.set_default(hold.default_model);
+        inner.thread.set_instructions(hold.instructions);
         // Those from before this link were for another window. Only what readies
         // a new worktree still has to happen, and no window has done it yet.
         let moved = |notice: &Notice| matches!(notice, Notice::Moved);

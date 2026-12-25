@@ -151,6 +151,7 @@ fn claude_receives_the_selected_settings() {
                 model: Some("opus".into()),
                 effort: Some("xhigh".into()),
                 permissions,
+                instructions: false,
             },
             Box::new(|_| ()),
         );
@@ -162,6 +163,71 @@ fn claude_receives_the_selected_settings() {
         assert!(args.windows(2).any(|a| a == ["--effort", "xhigh"]));
         assert!(args.windows(2).any(|a| a == ["--permission-mode", mode]));
     }
+}
+
+/// Starts an agent that notes its arguments and its first line, then answers with `reply`.
+fn instructed(dir: &Path, instructions: bool, reply: &str) -> (Runtime, Receiver<Update>) {
+    fs::write(dir.join("CLAUDE.md"), "Use tabs").expect("instructions");
+    let script = format!(
+        "printf '%s\\n' \"$@\" > args\nIFS= read -r line\nprintf '%s' \"$line\" > first\n{reply}"
+    );
+    let settings = Settings {
+        instructions,
+        ..Settings::default()
+    };
+    let program = executable(dir, &script);
+    let started = Box::new(|_| ());
+    let (runtime, updates) = start_claude(
+        program,
+        checked(dir),
+        &Session::new(),
+        None,
+        settings,
+        started,
+    );
+    assert_eq!(event(&updates), Event::ProcessStarted);
+    runtime
+        .send(Command::Prompt("hi".into()))
+        .expect("queue prompt");
+    (runtime, updates)
+}
+
+#[test]
+fn claude_gets_the_projects_instructions_only_if_the_user_says_so() {
+    for allowed in [true, false] {
+        let dir = tempdir().expect("project");
+        let (_runtime, updates) = instructed(dir.path(), allowed, "");
+        while event(&updates) != (Event::ProcessExited { code: Some(0) }) {}
+        let read = |name| fs::read_to_string(dir.path().join(name)).expect("what it got");
+        // Other users of the computer can read a command line.
+        assert!(!read("args").contains("Use tabs"));
+        let first: serde_json::Value = serde_json::from_str(&read("first")).expect("a line");
+        if allowed {
+            assert_eq!(first["request"]["subtype"], "initialize");
+            let told = &first["request"]["appendSystemPrompt"];
+            assert!(told.as_str().expect("text").contains("Use tabs"));
+        } else {
+            assert_eq!(first["message"]["content"], "hi");
+            assert!(!read("first").contains("Use tabs"));
+        }
+    }
+}
+
+#[test]
+fn an_agent_that_declines_the_instructions_ends_and_says_so() {
+    let dir = tempdir().expect("project");
+    let no = r#"{"type":"control_response","response":{"subtype":"error","request_id":"globe-instructions","error":"no"}}"#;
+    let (_runtime, updates) = instructed(dir.path(), true, &format!("echo '{no}'\nsleep 60"));
+    let error = loop {
+        match next(&updates) {
+            Update::Error(error) => break error,
+            Update::Event(event) => assert_ne!(event, Event::ProcessExited { code: Some(0) }),
+        }
+    };
+    assert!(
+        error.contains("did not take this project’s instructions"),
+        "{error}"
+    );
 }
 
 #[test]

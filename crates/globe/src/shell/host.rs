@@ -374,6 +374,7 @@ mod tests {
                 last_thread: None,
                 groups: Default::default(),
                 used_ms: 0,
+                instructions: None,
             };
             Settings {
                 projects: vec![project],

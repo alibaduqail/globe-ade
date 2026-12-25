@@ -34,6 +34,10 @@ pub struct Project {
     /// When the space was last in use, in milliseconds since 1970.
     #[serde(default)]
     pub used_ms: u64,
+    /// Whether agents here get the project's own `CLAUDE.md` or `AGENTS.md`. None
+    /// until the user has said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<bool>,
 }
 
 impl Project {
@@ -590,6 +594,7 @@ mod tests {
                     last_thread: None,
                     groups: Default::default(),
                     used_ms: i as u64,
+                    instructions: None,
                 })
                 .collect(),
             active: 1,

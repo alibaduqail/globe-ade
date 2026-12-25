@@ -509,7 +509,7 @@ impl Shell {
         let graph = cx.new(|_| Graph::new(project.theme));
         let chat = self.chat(
             Record::new(project.root.clone()),
-            &project.profile.model,
+            &project,
             environment.clone(),
             graph.clone(),
             window,
@@ -544,6 +544,16 @@ impl Shell {
         cx.notify();
     }
 
+    fn set_instructions(&mut self, index: usize, answer: Option<bool>, cx: &mut Context<Self>) {
+        let space = &mut self.spaces[index];
+        space.project.instructions = answer;
+        for chat in &space.threads {
+            chat.update(cx, |chat, cx| chat.set_instructions(answer, cx));
+        }
+        self.save();
+        cx.notify();
+    }
+
     /// Tells the engine what the spaces are, for its other clients.
     fn share_spaces(&self) {
         let spaces = self.spaces.iter().map(|space| {
@@ -557,6 +567,7 @@ impl Shell {
                     project.theme.bottom.colors().0,
                 ),
                 model: project.profile.model.clone(),
+                instructions: project.instructions,
             }
         });
         self.engine.set_spaces(spaces.collect());
@@ -689,6 +700,7 @@ impl Shell {
                         last_thread: None,
                         groups: Default::default(),
                         used_ms: 0,
+                        instructions: None,
                     },
                 };
                 if let Some(profile) = profile {

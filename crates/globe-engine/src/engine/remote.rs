@@ -267,6 +267,7 @@ impl Engine {
             };
             let handle = self.handle(slot);
             let sent = handle.client(|inner, catalog| {
+                inner.thread.set_instructions(space.instructions);
                 let id = Some((change.to_owned(), Delivered::Thread));
                 inner.thread.submit_as(catalog, text.into(), id)
             });

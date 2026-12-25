@@ -31,6 +31,7 @@ import { headerActions, pageTitle } from '../ui/header.tsx';
 import { Icon } from '../ui/Icon.tsx';
 import { Menu } from '../ui/Menu.tsx';
 import { client, useClient, useMinute } from '../ui/phone.ts';
+import { useThreadRows } from '../ui/threadRows.ts';
 import { CHROME_SCALE, colors, type } from '../ui/theme.ts';
 import { PromptCard } from './Prompts.tsx';
 import type { HomeTabs, Routes } from './routes.ts';
@@ -285,6 +286,7 @@ const Row = memo(function Row({
   when: string;
   open: () => void;
 }) {
+  const rows = useThreadRows();
   const { fontScale } = useWindowDimensions();
   const title = visible(thread.title);
   const word = stateLabel(thread);
@@ -317,7 +319,7 @@ const Row = memo(function Row({
         <View style={styles.line}>
           <Text
             // Large text needs the lines to say anything.
-            numberOfLines={fontScale > CHROME_SCALE ? undefined : 2}
+            numberOfLines={fontScale > CHROME_SCALE ? undefined : rows.compact ? 1 : 2}
             style={[type.label, styles.grow, { color: bright ? colors.text : colors.muted }]}
           >
             {title}
@@ -333,7 +335,7 @@ const Row = memo(function Row({
               {word}
             </Text>
           )}
-          {quiet || !isRunning(thread.state) ? (
+          {rows.times && (quiet || !isRunning(thread.state)) ? (
             <Text maxFontSizeMultiplier={CHROME_SCALE} style={styles.when}>
               {when}
             </Text>
@@ -342,7 +344,7 @@ const Row = memo(function Row({
         </View>
         <View style={styles.line}>
           <Text numberOfLines={1} ellipsizeMode="middle" style={[type.small, styles.grow]}>
-            {[spaceName, branch].filter(Boolean).join(' · ')}
+            {[spaceName, rows.branches && branch].filter(Boolean).join(' · ')}
           </Text>
           {thread.pinned ? <Icon name="pin" size={13} /> : null}
         </View>

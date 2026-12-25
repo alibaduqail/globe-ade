@@ -116,6 +116,11 @@ pub enum Body {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Response {
+    CodexAccount {
+        state: AccountState,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        code: Option<crate::LoginCode>,
+    },
     /// It worked, and there is nothing to add.
     Done,
     Paired {
@@ -141,4 +146,17 @@ pub enum Response {
         #[serde(flatten)]
         body: Box<Body>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountState {
+    Checking,
+    Missing,
+    SignedOut,
+    Chatgpt,
+    ApiKey,
+    Waiting,
+    Failed,
+    Busy,
 }

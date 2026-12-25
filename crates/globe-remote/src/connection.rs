@@ -541,6 +541,9 @@ impl Connection<'_> {
                 done(id)
             }
             Op::LoadEarlier { thread, before } => self.load_earlier(id, &thread, &before),
+            Op::CodexAccount { action } => {
+                vec![HostMessage::reply(id, shared.codex.request(device, action))]
+            }
             Op::ListModels => {
                 let groups = convert::models(&engine.models());
                 vec![HostMessage::reply(id, Response::Models { groups })]

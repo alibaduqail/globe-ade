@@ -179,9 +179,10 @@ impl Shell {
             .flex()
             .items_center()
             .gap(px(14.))
-            .py(px(14.))
-            .border_t_1()
-            .border_b_1()
+            .p(px(16.))
+            .bg(ui::CARD)
+            .rounded(px(10.))
+            .border_1()
             .border_color(ui::BORDER)
             .child(
                 div()

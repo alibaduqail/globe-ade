@@ -1,7 +1,7 @@
 //! Effort drawn as an upright slider. It has one step per level and fills from the bottom up, in
 //! the active space's colour. The top of the fill breaks up into pixels.
 use crate::{
-    models::{Catalog, Model},
+    models::{Model, engine::Catalog},
     theme::{Accent, ON_ACCENT},
 };
 use gpui::{prelude::*, *};
@@ -30,8 +30,7 @@ pub(crate) struct Gauge {
 }
 
 impl Gauge {
-    pub fn read(model: &Model, chosen: Option<&str>, cx: &App) -> Result<Self, String> {
-        let catalog = cx.global::<Catalog>();
+    pub fn read(model: &Model, chosen: Option<&str>, catalog: &Catalog) -> Result<Self, String> {
         Ok(Self {
             levels: catalog.efforts(model)?,
             level: catalog.level(model, chosen),

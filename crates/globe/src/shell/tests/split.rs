@@ -182,7 +182,7 @@ fn restoring_a_group_resolves_persisted_ids_and_archiving_detaches_one_member(
     w.update(|window, cx| {
         shell.update(cx, |s, cx| {
             s.remove(window, cx);
-            s.insert(saved, window, cx);
+            s.insert(saved, None, window, cx);
             s.load_threads(1, window, cx);
             s.switch(1, window, cx);
             s.engine.finish_saving();

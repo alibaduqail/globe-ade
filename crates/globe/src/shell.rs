@@ -2,7 +2,8 @@
 //! foreground folder is watched. Returning to a space refreshes its graph.
 
 use crate::{
-    chat::Chat,
+    chat::{Chat, Home},
+    computer::Computer,
     graph::Graph,
     history::Record,
     icon::Icon,
@@ -115,6 +116,10 @@ struct Space {
     project: Project,
     environment: Entity<crate::environment::Environment>,
     graph: Entity<Graph>,
+    /// Where the space is, unless it is on this computer.
+    computer: Option<Entity<Computer>>,
+    /// The other computer no longer has it.
+    lost: bool,
     page: Page,
     threads: Vec<Entity<Chat>>,
     pane_scroll: ScrollHandle,
@@ -196,6 +201,7 @@ pub struct Shell {
     slide: Option<Slide>,
     error: Option<&'static str>,
     unread: unread::Unread,
+    others: elsewhere::Others,
 }
 
 impl Shell {
@@ -270,9 +276,13 @@ impl Shell {
             slide: None,
             error: None,
             unread: unread::Unread::new(damage),
+            others: elsewhere::Others {
+                kept: settings.elsewhere,
+                ..Default::default()
+            },
         };
         for project in settings.projects {
-            this.insert(project, window, cx);
+            this.insert(project, None, window, cx);
         }
         this.share_spaces();
         // A window that didn't close may have died drawing its last thread.
@@ -358,11 +368,11 @@ impl Shell {
                     }
                     Feed::Created(thread) => shell.show_created(&thread, window, cx),
                     Feed::Lost => shell.lost(window, cx),
-                    // These threads are on this computer.
+                    // These threads are on this computer. See `hear_computer`.
                     Feed::Far(_) => {}
                     Feed::Host(said) => {
                         if said.get("connect").is_some() {
-                            shell.hear_connect(said, cx);
+                            shell.hear_connect(said, window, cx);
                         } else if let Ok(status) = serde_json::from_value(said) {
                             shell.phone.update(cx, |phone, cx| phone.report(status, cx));
                         }
@@ -376,13 +386,19 @@ impl Shell {
         .detach();
     }
 
-    fn hear_connect(&self, said: serde_json::Value, cx: &mut Context<Self>) {
+    fn hear_connect(
+        &mut self,
+        said: serde_json::Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Ok(said) = serde_json::from_value::<globe_host::connect::Message<_>>(said) else {
             return;
         };
         let was = self.connect.read(cx).is_set_up();
         self.connect
             .update(cx, |connect, cx| connect.report(said.connect, cx));
+        self.follow_computers(window, cx);
         // The entry in the settings has another name then.
         if was != self.connect.read(cx).is_set_up() {
             cx.notify();
@@ -406,12 +422,21 @@ impl Shell {
         } else {
             self.engine.shutdown();
         }
+        // Before the chats close, because a new thread's text goes with them.
+        self.leave_computers(cx);
         for space in &self.spaces {
             space.shutdown(cx);
         }
     }
 
-    fn insert(&mut self, project: Project, window: &mut Window, cx: &mut Context<Self>) {
+    /// Adds a space at the end. Call [`Self::arrange`] once all are in.
+    fn insert(
+        &mut self,
+        project: Project,
+        computer: Option<Entity<Computer>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let environment = cx.new(|_| project.profile.environment.clone());
         cx.observe(&environment, |shell, settings, cx| {
             if let Some(space) = shell.spaces.iter_mut().find(|s| s.environment == settings) {
@@ -425,8 +450,11 @@ impl Shell {
         let chat = self.chat(
             Record::new(project.root.clone()),
             &project.profile.model,
-            environment.clone(),
-            graph.clone(),
+            Home {
+                environment: environment.clone(),
+                graph: graph.clone(),
+                computer: computer.clone(),
+            },
             window,
             cx,
         );
@@ -434,6 +462,8 @@ impl Shell {
             project,
             environment,
             graph,
+            computer,
+            lost: false,
             page: Page::Chat,
             threads: vec![chat],
             pane_scroll: ScrollHandle::new(),
@@ -455,9 +485,11 @@ impl Shell {
         cx.notify();
     }
 
-    /// Tells the engine what the spaces are, for its other clients.
+    /// Tells the engine what the spaces of this computer are, for its other
+    /// clients.
     fn share_spaces(&self) {
-        let spaces = self.spaces.iter().map(|space| {
+        let own = &self.spaces[..self.own_spaces()];
+        let spaces = own.iter().map(|space| {
             let project = &space.project;
             globe_engine::engine::Space {
                 root: project.root.clone(),
@@ -478,15 +510,20 @@ impl Shell {
         if self.welcome.is_some() {
             return;
         }
+        self.keep_elsewhere();
         if let Some(file) = &self.preferences
             && !self.unread.holds_the_only_copy()
         {
             let snapshot = Settings {
-                active: self.active,
+                active: self.own_active(),
                 icon: self.icon,
                 sidebar_width: self.sidebar_width,
                 sidebar_collapsed: self.sidebar_collapsed,
-                projects: self.spaces.iter().map(|s| s.project.clone()).collect(),
+                projects: self.spaces[..self.own_spaces()]
+                    .iter()
+                    .map(|space| space.project.clone())
+                    .collect(),
+                elsewhere: self.others.kept.clone(),
             };
             self.error = snapshot.save(file).err().map(|_| "Couldn’t save spaces");
         }
@@ -497,6 +534,11 @@ impl Shell {
             return;
         }
         let space = &self.spaces[self.active];
+        // The files of another computer can't be watched from here.
+        if space.is_elsewhere() {
+            self.watcher = None;
+            return;
+        }
         let root = space.threads[space.selected].read(cx).working_directory();
         if self.watcher.as_ref().is_none_or(|(path, _)| path != &root) {
             let task = space.graph.update(cx, |g, cx| g.watch(root.clone(), cx));
@@ -536,6 +578,7 @@ impl Shell {
         self.spaces[from].graph.update(cx, |g, _| g.stop());
         self.active = index;
         self.activate(window, cx);
+        self.clear_lost(from, window, cx);
         self.slide = self.can_slide(cx).then(|| Slide {
             from,
             direction: if index > from { 1. } else { -1. },
@@ -546,6 +589,7 @@ impl Shell {
                     window.viewport_size().width,
                 )),
         });
+        self.sweep(cx);
         self.save();
         cx.notify();
     }
@@ -579,7 +623,7 @@ impl Shell {
             target = if let Some(i) = self.spaces.iter().position(|s| s.project.root == root) {
                 i
             } else {
-                let i = self.spaces.len();
+                let i = self.own_spaces();
                 self.insert(
                     Project {
                         profile: profiles.remove(&root).unwrap_or_default(),
@@ -589,9 +633,11 @@ impl Shell {
                         groups: Default::default(),
                         used_ms: 0,
                     },
+                    None,
                     window,
                     cx,
                 );
+                self.arrange(cx);
                 self.load_threads(i, window, cx);
                 i
             };
@@ -641,13 +687,14 @@ impl Shell {
     }
 
     fn remove(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.spaces.len() == 1 {
+        let own = self.own_spaces();
+        if own == 1 || self.active >= own {
             return;
         }
         self.slide = None;
         self.profile = None;
         self.spaces.remove(self.active).shutdown(cx);
-        self.active = self.active.min(self.spaces.len() - 1);
+        self.active = self.active.min(own - 2);
         self.activate(window, cx);
         self.save();
         cx.notify();
@@ -923,6 +970,7 @@ fn window_button(
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         work::drew(Part::Window);
+        self.look(cx);
         // Every way to change the space or its theme ends in a render, so the colour follows here.
         let ink = self.spaces[self.active].project.theme.palette().ink;
         if cx.global::<Accent>().0 != ink {
@@ -1161,6 +1209,7 @@ impl Render for Shell {
 mod commands;
 mod connect;
 mod dial;
+mod elsewhere;
 mod finder;
 mod host;
 mod imports;

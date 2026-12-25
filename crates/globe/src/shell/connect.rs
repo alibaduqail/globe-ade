@@ -213,6 +213,10 @@ impl GlobeConnect {
         self.ask(Ask::Report);
     }
 
+    pub fn status(&self) -> &Status {
+        &self.status
+    }
+
     /// Whether this build has Globe Connect at all.
     pub fn is_set_up(&self) -> bool {
         self.status.state != State::NotSetUp
@@ -711,4 +715,4 @@ impl Render for GlobeConnect {
 #[cfg(target_os = "macos")]
 mod pictures;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

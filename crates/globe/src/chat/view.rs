@@ -4,7 +4,7 @@ use crate::{
     live::Update,
     press::{Fixed, Press},
 };
-use globe_engine::thread::Thread;
+use globe_engine::thread::{Action, Thread};
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, Textarea};
 
@@ -71,6 +71,10 @@ impl Chat {
             let project = folder.to_string_lossy().to_string();
             (project, record.title.clone(), record.pinned)
         });
+        let project = match self.place(cx) {
+            Some((space, computer)) => format!("{space} on {computer}"),
+            None => project,
+        };
         bar.on_mouse_down(MouseButton::Left, |e, w, _| {
             if e.click_count == 2 {
                 w.zoom_window()
@@ -109,7 +113,9 @@ impl Chat {
             .h_full(),
         )
         .when(
-            self.thread.read(Thread::open) && self.thread.preparing().is_none(),
+            self.thread.read(Thread::open)
+                && self.thread.preparing().is_none()
+                && self.allows(&Action::TogglePin),
             |bar| {
                 let title = if pinned { "Unpin" } else { "Pin" };
                 bar.child(
@@ -120,16 +126,18 @@ impl Chat {
                 )
             },
         )
-        .child(
-            button("rename", "Rename")
-                .acts_on(Fixed)
-                .on_click(cx.listener(|this, _, w, cx| {
-                    if this.thread.preparing().is_none() {
-                        this.start_rename(w, cx);
-                    }
-                })),
-        )
-        .when(self.thread.read(Thread::can_settle), |s| {
+        .when(self.allows(&Action::Rename(String::new())), |s| {
+            s.child(
+                button("rename", "Rename")
+                    .acts_on(Fixed)
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        if this.thread.preparing().is_none() {
+                            this.start_rename(w, cx);
+                        }
+                    })),
+            )
+        })
+        .when(self.can_settle(), |s| {
             let title = if self.thread.settled() {
                 "Reopen"
             } else {
@@ -141,18 +149,21 @@ impl Chat {
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_settled(cx))),
             )
         })
-        .when(!self.thread.busy(), |s| {
-            let title = if self.thread.archived() {
-                "Restore"
-            } else {
-                "Archive"
-            };
-            s.child(
-                button("archive", title)
-                    .acts_on(title)
-                    .on_click(cx.listener(|this, _, w, cx| this.toggle_archive(w, cx))),
-            )
-        })
+        .when(
+            !self.thread.busy() && self.allows(&Action::ToggleArchive),
+            |s| {
+                let title = if self.thread.archived() {
+                    "Restore"
+                } else {
+                    "Archive"
+                };
+                s.child(
+                    button("archive", title)
+                        .acts_on(title)
+                        .on_click(cx.listener(|this, _, w, cx| this.toggle_archive(w, cx))),
+                )
+            },
+        )
     }
 
     fn welcome(&self, cx: &mut Context<Self>) -> Div {
@@ -177,9 +188,14 @@ impl Chat {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("What are we working on?"),
             );
+        let detail = || div().text_size(px(13.)).text_color(rgb(0xaaa7b7));
+        if let Some((space, computer)) = self.place(cx) {
+            let text = format!("The agent works on {computer}, in {space}.");
+            return heading.child(detail().child(text));
+        }
         let scratch = self.in_scratch(cx);
         heading
-            .child(div().text_size(px(13.)).text_color(rgb(0xaaa7b7)).child(
+            .child(detail().child(
                 if self.thread.read(|thread| thread.record().worktree().is_some()) {
                     "The agent will work on this thread’s branch in its own folder."
                 } else if self.thread.repository() {
@@ -289,7 +305,14 @@ impl Chat {
                 (model, record.session.clone(), record.sources.clone())
             });
             let next = Source {
-                model,
+                // Another computer doesn't say which model wrote a reply.
+                model: match self.computer {
+                    Some(_) => crate::models::Model {
+                        provider: model.provider,
+                        ..Default::default()
+                    },
+                    None => model,
+                },
                 session: None,
                 resolved: String::new(),
             };
@@ -303,6 +326,13 @@ impl Chat {
             };
             live.update(cx, |live, cx| live.sync(update, cx));
             self.needs_sync = false;
+        }
+        if self.computer.is_some() {
+            let more = self
+                .thread
+                .read(|thread| thread.earlier() && thread.current());
+            self.live(window, cx)
+                .update(cx, |live, cx| live.expect_earlier(more, cx));
         }
         let inset = if window.viewport_size().width < px(900.) {
             px(14.)
@@ -321,8 +351,9 @@ impl Chat {
             .pb(inset)
             .gap(px(10.));
         if empty {
-            body = body.child(self.welcome(cx));
+            body = body.child(self.reading(cx).unwrap_or_else(|| self.welcome(cx)));
         }
+        body = body.children(self.computer_line(cx));
         if let Some(error) = self.thread.error() {
             body = body.child(
                 div()
@@ -382,9 +413,10 @@ impl Chat {
             .flex_col()
             .relative()
             .child(self.header(cx))
-            .when(show_tools && !self.thread.archived(), |root| {
-                root.child(self.tool_bar(cx))
-            })
+            .when(
+                show_tools && !self.thread.archived() && self.has_folder(),
+                |root| root.child(self.tool_bar(cx)),
+            )
             .children(self.checkout_bar(cx))
             .child(
                 div()

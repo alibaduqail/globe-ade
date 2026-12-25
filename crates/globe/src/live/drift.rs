@@ -95,6 +95,11 @@ impl Drift {
         self.place();
     }
 
+    /// The rows on screen come to stand elsewhere, which is no motion.
+    pub fn forget(&mut self) {
+        self.rows.clear();
+    }
+
     pub fn replace_all(&mut self, bands: Vec<Band>) {
         self.bands = bands;
         self.stale = 0;

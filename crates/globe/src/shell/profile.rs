@@ -90,6 +90,11 @@ impl Shell {
         let from_sidebar = self.panel.is_none();
         self.open_settings(window, cx);
         self.panel = Some(Panel::Spaces);
+        // The list says where the profile of one on another computer is.
+        if self.spaces[self.active].is_elsewhere() {
+            cx.notify();
+            return;
+        }
         let project = &self.spaces[self.active].project;
         let name = cx.new(|cx| {
             InputState::new(window, cx)
@@ -152,7 +157,7 @@ impl Shell {
         let Some(editor) = &mut self.profile else {
             return;
         };
-        let picker = cx.new(|cx| ModelPicker::new(editor.model.clone(), window, cx));
+        let picker = cx.new(|cx| ModelPicker::new(editor.model.clone(), None, window, cx));
         cx.subscribe_in(
             &picker,
             window,

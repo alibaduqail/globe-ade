@@ -4,7 +4,7 @@
 use super::{Quit, Shell, StopAndQuit};
 use crate::press::{Fixed, button};
 use async_channel::Sender;
-use globe_engine::engine::{Engine, Greeted, Left, LinkError, Space, greet};
+use globe_engine::engine::{Auth, Carrier, Engine, Greeted, Left, LinkError, Space, greet};
 use gpui::{prelude::*, *};
 use gpui_component::{Sizable, button::ButtonVariants};
 use std::{
@@ -81,8 +81,18 @@ pub(super) enum Says {
     Kept(usize),
 }
 
+/// Opens a connection to another computer.
+pub(super) type Dial = Box<dyn FnMut() -> Carrier + Send>;
+/// What an [`Engine::far`] needs to get there.
+type Way = (Auth, Dial, PathBuf);
+#[cfg(test)]
+type Road = Box<dyn Fn(&str) -> Way>;
+
 pub(super) struct Host {
     at: Option<At>,
+    /// Stands in for the host's way to other computers.
+    #[cfg(test)]
+    pub road: Option<Road>,
     pub claim: Option<Claim>,
     pub says: Says,
     deaths: Vec<Instant>,
@@ -179,6 +189,8 @@ impl Host {
     pub fn new(at: Option<At>, claim: Option<Claim>) -> Self {
         Self {
             at,
+            #[cfg(test)]
+            road: None,
             claim,
             says: Says::Nothing,
             deaths: Vec::new(),
@@ -192,6 +204,23 @@ impl Host {
     /// Whether the agents run in another process.
     pub fn apart(&self) -> bool {
         self.at.is_some()
+    }
+
+    /// The way to another computer, and the folder for what isn't sent there.
+    pub fn other(&self, device: &str) -> Option<Way> {
+        #[cfg(test)]
+        if let Some(road) = &self.road {
+            return Some(road(device));
+        }
+        let at = self.at.as_ref()?;
+        // It names a folder. The ids of Globe Connect are never anything else.
+        let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+        if device.is_empty() || !device.chars().all(plain) {
+            return None;
+        }
+        let dial = globe_host::dial(at.data.clone(), at.build.clone(), device.into());
+        let folder = at.data.join("elsewhere").join(device);
+        Some((Auth::Channel, Box::new(dial), folder))
     }
 
     /// Ends the link as the window goes.
@@ -410,6 +439,13 @@ impl Shell {
         cx.quit();
     }
 }
+
+/// The tests of `elsewhere.rs`. They are here because they make their own hosts
+/// and link to them, so `scripts/check.sh` leaves them out of its second run,
+/// where every engine that a test makes is that of a window.
+#[cfg(test)]
+#[path = "elsewhere/tests.rs"]
+pub(super) mod elsewhere;
 
 #[cfg(test)]
 pub(super) mod tests {

@@ -221,6 +221,44 @@ impl Chat {
         (words(reply), drawn.as_deref().map(words))
     }
 
+    /// Every text of the transcript as it is drawn, a line each.
+    pub(crate) fn transcript(&self, cx: &gpui::App) -> String {
+        let live = self.shown.as_ref().map(|shown| shown.live.read(cx));
+        live.map(|live| live.text()).unwrap_or_default()
+    }
+
+    /// What is at the top of the transcript, and how far above it that starts.
+    pub(crate) fn reading_now(&self, cx: &gpui::App) -> (String, gpui::Pixels) {
+        self.shown.as_ref().unwrap().live.read(cx).reading_now()
+    }
+
+    /// Whether the other computer keeps what is shown up to date.
+    pub(crate) fn is_current(&self) -> bool {
+        self.thread.read(globe_engine::thread::Thread::current)
+    }
+
+    /// How long the text of the only reply is, drawn or not.
+    pub(crate) fn reply_length(&self) -> usize {
+        self.thread.read(|thread| {
+            let items = thread
+                .record()
+                .session
+                .turns()
+                .iter()
+                .flat_map(|t| &t.items);
+            let text = items.filter_map(|item| match &item.content {
+                ItemContent::Text(text) => Some(text.len()),
+                _ => None,
+            });
+            text.sum()
+        })
+    }
+
+    /// What the chat says went wrong.
+    pub(crate) fn problem(&self) -> Option<String> {
+        self.thread.error()
+    }
+
     pub(crate) fn draft_text(&self, cx: &gpui::App) -> Option<String> {
         Some(self.draft_field()?.read(cx).value().to_string())
     }

@@ -269,14 +269,16 @@ impl Shell {
             );
         let body = match panel {
             Panel::Appearance => {
-                heading = heading.child(
-                    button("reset-theme", "Reset theme")
-                        .debug_selector(|| "reset-theme".into())
-                        .acts_on(self.spaces[self.active].id())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.set_theme(Theme::for_space(this.active), cx)
-                        })),
-                );
+                heading = heading.when(!self.spaces[self.active].is_elsewhere(), |heading| {
+                    heading.child(
+                        button("reset-theme", "Reset theme")
+                            .debug_selector(|| "reset-theme".into())
+                            .acts_on(self.spaces[self.active].id())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_theme(Theme::for_space(this.active), cx)
+                            })),
+                    )
+                });
                 self.appearance(theme, compact, cx)
             }
             Panel::Spaces => {
@@ -382,10 +384,11 @@ impl Shell {
             )
     }
 
-    /// The place next to `index` in the order of the spaces, unless it's at the end.
+    /// The place next to `index` in the order of this computer's spaces, unless
+    /// it's at the end.
     fn beside(&self, index: usize, direction: isize) -> Option<usize> {
         let to = index.checked_add_signed(direction)?;
-        (to < self.spaces.len()).then_some(to)
+        (to < self.own_spaces()).then_some(to)
     }
 
     fn move_space(&mut self, space: EntityId, direction: isize, cx: &mut Context<Self>) {
@@ -405,7 +408,8 @@ impl Shell {
 
     fn space_list(&self, cx: &mut Context<Self>) -> Div {
         let instructions = "Use the arrows to change swipe order. Removing a space keeps its folder and files on this computer.";
-        let rows = self.spaces.iter().enumerate().map(|(index, space)| {
+        let own = self.own_spaces();
+        let rows = self.spaces[..own].iter().enumerate().map(|(index, space)| {
             let project = &space.project;
             let active = index == self.active;
             let path = project.root.to_string_lossy().replace(['\n', '\r'], " ");
@@ -474,7 +478,7 @@ impl Shell {
                     })
             };
             let mut controls = div().flex().items_center().gap(px(5.));
-            if self.spaces.len() > 1 {
+            if own > 1 {
                 controls =
                     controls
                         .child(arrow("space-up", "↑", -1))
@@ -488,7 +492,7 @@ impl Shell {
                             .acts_on(space.id())
                             .on_click(cx.listener(|this, _, w, cx| this.open_profile(w, cx))),
                     )
-                    .when(self.spaces.len() > 1, |s| {
+                    .when(own > 1, |s| {
                         s.child(
                             button("remove", "Remove")
                                 .debug_selector(|| "remove".into())
@@ -533,6 +537,19 @@ impl Shell {
                     .child(instructions),
             )
             .children(rows)
+            .when(!self.others.computers.is_empty(), |list| {
+                list.child(
+                    div()
+                        .debug_selector(|| "elsewhere-note".into())
+                        .line_height(px(20.))
+                        .text_color(rgb(0xb5b4bf))
+                        .mt(px(16.))
+                        .child(
+                            "Spaces of your other computers are changed there. You find them \
+                             in the list below the name of the space.",
+                        ),
+                )
+            })
     }
 
     fn appearance(&self, theme: Theme, compact: bool, cx: &mut Context<Self>) -> Div {
@@ -576,7 +593,9 @@ impl Shell {
             .flex_col()
             .child(preview)
             .child(div().h(px(12.)));
-        for (name, selected) in [("Top", theme.top), ("Bottom", theme.bottom)] {
+        let place = self.spaces[self.active].computer_name(cx);
+        let hues = [("Top", theme.top), ("Bottom", theme.bottom)];
+        for (name, selected) in hues.into_iter().filter(|_| place.is_none()) {
             controls = controls.child(
                 div()
                     .w_full()
@@ -625,7 +644,18 @@ impl Shell {
             );
         }
         controls
-            .child(self.dither_control(theme, compact, cx))
+            .map(|view| match place {
+                Some(computer) => view.child(
+                    div()
+                        .debug_selector(|| "elsewhere-colors".into())
+                        .py(px(16.))
+                        .text_color(rgb(0xb5b4bf))
+                        .child(format!(
+                            "You choose the colors of this space on {computer}."
+                        )),
+                ),
+                None => view.child(self.dither_control(theme, compact, cx)),
+            })
             .when(!cfg!(target_os = "linux"), |view| {
                 view.child(self.icon_picker(compact, cx))
             })

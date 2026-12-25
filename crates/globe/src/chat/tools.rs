@@ -192,8 +192,14 @@ impl Chat {
         })
     }
 
+    /// Whether the thread works in a folder that this computer can open.
+    pub(super) fn has_folder(&self) -> bool {
+        self.computer.is_none()
+    }
+
     pub(crate) fn can_open_tool(&self) -> bool {
-        self.thread.preparing().is_none()
+        self.has_folder()
+            && self.thread.preparing().is_none()
             && !self.thread.archived()
             && matches!(self.page, Page::Chat)
             && self.rename.is_none()

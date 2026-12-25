@@ -13,12 +13,14 @@ icons="$tmp/Globe.iconset"
 mkdir -p "$icons" "$app/Contents/MacOS" "$app/Contents/Resources"
 for size in 16 32 128 256 512; do
     stem="$icons/icon_${size}x${size}"
-    sips -z "$size" "$size" assets/icons/deep-jade.png --out "$stem.png" >/dev/null
-    sips -z "$((2 * size))" "$((2 * size))" assets/icons/deep-jade.png --out "$stem@2x.png" >/dev/null
+    sips -z "$size" "$size" assets/icon.png --out "$stem.png" >/dev/null
+    sips -z "$((2 * size))" "$((2 * size))" assets/icon.png --out "$stem@2x.png" >/dev/null
 done
 iconutil -c icns "$icons" -o "$app/Contents/Resources/Globe.icns"
 cp "target/$folder/globe" "$app/Contents/MacOS/globe"
 version=$(cargo pkgid --locked -p globe | sed 's/.*[#@]//')
+# GPUI needs `NSProcessInfoPowerStateDidChangeNotification`, which macOS 12 added. An older
+# macOS reads the minimum here and says so. Without it, Globe would crash as it starts.
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0">

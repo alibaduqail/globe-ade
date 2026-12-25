@@ -78,6 +78,41 @@ A new thread exists only here until its first prompt goes out. The reply names t
 | Nobody can tell | An error that says so. Sending the same text again uses the same id, so that it can't run twice |
 | No connection | Refused at once. Nothing waits to be sent later |
 
+## In the window
+
+A space of another computer is a `Space` like the others, in the same list, the same switcher and with the same shortcuts. `Space::computer` says which computer it is on, and is `None` for this one. `crates/globe/src/shell/elsewhere.rs` keeps the computers, `computer.rs` says how one is doing, and `chat/elsewhere.rs` is what a chat does differently.
+
+- **Which computers.** Those of Globe Connect that are a computer or a server, except this one. They come and go with `Status::devices`. Without Globe Connect there is no far engine and no thread for one. Two with the same name become "Studio" and "Studio (2)".
+- **Where they are.** The spaces of this computer come first, then those of each other one. The list of spaces has a heading for each computer once there is more than one. The sidebar has the computer's name below that of the space, and the title of a chat says "paper-planes on Studio".
+- **Opening.** The window opens with the spaces of this computer and never waits. The others come in below and take neither the screen nor the keyboard. It never opens on a space of another computer by itself.
+- **A computer that can't be reached** keeps its spaces and what was read. One line above the composer and in the list says why, that Globe tries again, and has **Try again now**. A prompt stays in the composer.
+- **A computer that was removed** goes at once. A thread with unsent text stays until that text is gone, so that it can be copied.
+- **What is remembered here.** `elsewhere` in `spaces.json` has the last thread and the groups of each space. A computer that is off loses none of it. Name, symbol and colors are those of the other computer, and are changed there.
+- **Quitting** counts only the agents of this computer. The others go on.
+- **What to show** comes from `ThreadHandle::allows`, asked while drawing. An action that the protocol learns later appears without a change here.
+
+The window has an `Engine` for this computer and one for each other. Code that needs "the engine" has to say which:
+
+| For | Uses |
+| --- | --- |
+| Saving, the spaces that other devices see, imports, settling, the graph, quitting | This computer's only |
+| Models and their defaults | `computer::catalog`, that of the space's computer |
+| News of threads | One feed for each engine |
+| Finding a space or a thread | The computer's name in place of the folder |
+| Closing | The far engines first, so that unsent text is saved |
+
+### Looking at it
+
+This opens a window with two more computers over the real relay, all in temporary folders and with scripts for agents. It draws off screen and saves a picture of each step. It works on macOS only and takes about 15 seconds:
+
+```sh
+(cd relay && pnpm install --frozen-lockfile)
+ELSEWHERE_PICTURES=/tmp/globe-elsewhere \
+    cargo test --locked -p globe --lib over_the_relay -- --ignored --nocapture
+```
+
+`scripts/perf.sh stream` compares a reply that streams from another computer (`stream_frame_elsewhere`) with one from here (`stream_frame_new`).
+
 ## A prompt is never sent twice
 
 1. The far engine saves the prompt with its id, then sends it. If the save fails, nothing goes out.
@@ -102,4 +137,4 @@ Text that comes back without a composer that has it is the thread's `draft`, and
 - Steps of a worktree have Globe's own words. A step that this version doesn't know shows as "Preparing…".
 - The agent's name for a session, the answering model of each turn and "declined" on a tool call are not sent.
 - Turns come in pages of 20. `ThreadHandle::load_earlier` puts the page before in front, so positions of turns change.
-- After a restart of the window, a thread that was started from it has the id that every other copy gets, not the one it began with.
+- After a restart of the window, a thread that was started from it has the id that every other copy gets, not the one it began with. So it is not opened again as the last one, and it leaves its group.

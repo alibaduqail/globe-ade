@@ -195,7 +195,11 @@ function machine(kind: 'computer' | 'server', name: string, space: string) {
         message.spaces = message.spaces.filter((one: Json) => one.id === space);
         message.threads = message.threads.filter((one: Json) => one.space === space);
       }
+      if (message.type === 'boards') {
+        message.boards = message.boards.filter((one: Json) => one.space === space);
+      }
       if (message.type === 'put_thread' && message.thread.space !== space) return;
+      if (message.type === 'put_board' && message.board.space !== space) return;
       end.say(JSON.stringify(message));
     };
     ws.onclose = () => socket.ws.close();

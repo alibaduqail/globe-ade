@@ -1,4 +1,4 @@
-use super::{Review, Source};
+use super::{Body, Review, Source, patch};
 use globe_core::{
     git::{self, Stop, Target},
     process::{Leftovers, Limit, capture},
@@ -18,18 +18,20 @@ impl Review {
     pub(crate) fn text(&self) -> String {
         let mut out = Vec::new();
         if let Some(snapshot) = &self.snapshot {
-            for i in 0..snapshot.files.len() {
-                let row = snapshot.files.row(i).unwrap();
-                let mark = if i == snapshot.index { "> " } else { "" };
+            for (i, row) in snapshot.files.iter().enumerate() {
+                let mark = if Some(i) == snapshot.index { "> " } else { "" };
                 let path = row.path.display();
-                out.push(format!("{mark}{} {} {path}", row.kind, row.area));
+                out.push(format!("{mark}{} {} {path}", row.kind, row.part.title()));
             }
-            match &snapshot.patch {
-                Ok(patch) => {
-                    out.extend(patch.note.map(String::from));
-                    out.extend(patch.rows.iter().map(|(_, text)| text.to_string()));
+            match &snapshot.body {
+                Body::Patch(patch) | Body::Partial(patch) => {
+                    out.extend(patch.rows.iter().map(|row| match row {
+                        patch::Row::Line(line) => line.text.to_string(),
+                        patch::Row::Gap(text) | patch::Row::Note(text) => text.to_string(),
+                    }));
                 }
-                Err(why) => out.push(why.clone()),
+                Body::Note(why) | Body::Failed(why) => out.push(why.clone()),
+                Body::Reading => out.push("Loading…".into()),
             }
         }
         if let Some(Err(why)) = &self.notice {

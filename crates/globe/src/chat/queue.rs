@@ -200,19 +200,22 @@ impl Chat {
                     .child(format!("{label} · {}", queue.len())),
             )
             .child(div().min_w_0().flex_1().children(why))
-            .when_some(self.first_queued().filter(|_| self.can_resume_queue(cx)), |title, first| {
-                title.child(
-                    button("queue-resume", "Resume")
-                        .small()
-                        .tip("Send these when the agent is free")
-                        .acts_on(Serial(first))
-                        .on_click(cx.listener(|this, &Serial(first), w, cx| {
-                            if this.first_queued() == Some(first) {
-                                this.resume_queue(w, cx);
-                            }
-                        })),
-                )
-            });
+            .when_some(
+                self.first_queued().filter(|_| self.can_resume_queue(cx)),
+                |title, first| {
+                    title.child(
+                        button("queue-resume", "Resume")
+                            .small()
+                            .tip("Send these when the agent is free")
+                            .acts_on(Serial(first))
+                            .on_click(cx.listener(|this, &Serial(first), w, cx| {
+                                if this.first_queued() == Some(first) {
+                                    this.resume_queue(w, cx);
+                                }
+                            })),
+                    )
+                },
+            );
         let rows = queue
             .previews()
             .enumerate()
@@ -342,28 +345,34 @@ fn queue_row(
         .pl(px(8.))
         .child(div().min_w_0().flex_1().truncate().child(preview.clone()))
         .children(shows.map(|shows| div().flex_shrink_0().text_color(ui::MUTED).child(shows)))
-        .when(!sending && chat.allows(&Action::HoldQueued(Some(number))), |row| {
-            row.child(
-                button(("queue-edit", number), "Edit")
-                    .small()
-                    .quiet()
-                    .name(format!("Edit “{preview}”"))
-                    .acts_on(Serial(number))
-                    .on_click(cx.listener(|this, &Serial(number), w, cx| {
-                        this.rewrite_queued(number, w, cx);
-                    })),
-            )
-        })
-        .when(!sending && chat.allows(&Action::RemoveQueued(number)), |row| {
-            row.child(
-                button(("queue-remove", number), "Remove")
-                    .small()
-                    .quiet()
-                    .name(format!("Remove “{preview}”"))
-                    .acts_on(Serial(number))
-                    .on_click(
-                        cx.listener(|this, &Serial(number), _, cx| this.remove_queued(number, cx)),
-                    ),
-            )
-        })
+        .when(
+            !sending && chat.allows(&Action::HoldQueued(Some(number))),
+            |row| {
+                row.child(
+                    button(("queue-edit", number), "Edit")
+                        .small()
+                        .quiet()
+                        .name(format!("Edit “{preview}”"))
+                        .acts_on(Serial(number))
+                        .on_click(cx.listener(|this, &Serial(number), w, cx| {
+                            this.rewrite_queued(number, w, cx);
+                        })),
+                )
+            },
+        )
+        .when(
+            !sending && chat.allows(&Action::RemoveQueued(number)),
+            |row| {
+                row.child(
+                    button(("queue-remove", number), "Remove")
+                        .small()
+                        .quiet()
+                        .name(format!("Remove “{preview}”"))
+                        .acts_on(Serial(number))
+                        .on_click(cx.listener(|this, &Serial(number), _, cx| {
+                            this.remove_queued(number, cx)
+                        })),
+                )
+            },
+        )
 }

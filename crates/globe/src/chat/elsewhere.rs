@@ -1,7 +1,7 @@
 //! What a chat does differently when its thread is on another computer.
 use super::Chat;
+use crate::press::Fixed;
 use crate::ui::button;
-use crate::press::{Fixed, Press};
 use globe_engine::thread::{Action, Thread};
 use gpui::{prelude::*, *};
 
@@ -59,7 +59,12 @@ impl Chat {
     }
 
     /// Puts a prompt that never went back into the composer, unless it is there.
-    pub(super) fn take_back_far(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn take_back_far(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let draft = self.draft(window, cx);
         let typed = draft.read(cx).value();
         let whole = |text: &str| format!("\n\n{}\n\n", text.trim());
@@ -151,8 +156,6 @@ impl Chat {
                 .when(retry, |line| {
                     line.child(
                         button("computer-retry", "Try again now")
-                            .role(Role::Button)
-                            .aria_label("Try again now")
                             .acts_on(Fixed)
                             .on_click(move |_, _, cx| {
                                 computer.update(cx, |computer, cx| computer.try_again(cx));

@@ -5,7 +5,7 @@ use crate::{
     press::Fixed,
     ui::{self, button},
 };
-use globe_engine::thread::{Action, Thread};
+use globe_engine::thread::Thread;
 use gpui::{prelude::*, *};
 use gpui_component::input::Textarea;
 
@@ -37,7 +37,7 @@ impl Chat {
         let detail = || div().text_size(px(13.)).text_color(rgb(0xaaa7b7));
         if let Some((space, computer)) = self.place(cx) {
             let text = format!("The agent works on {computer}, in {space}.");
-            return heading.child(detail().child(text));
+            return heading.id("welcome-text").child(detail().child(text));
         }
         let scratch = self.in_scratch(cx);
         let text = heading.children(self.folder_notes(scratch)).map(|column| {
@@ -227,7 +227,9 @@ impl Chat {
                     let outgoing = outgoing.flex_1().min_h_0().overflow_hidden();
                     outgoing.pt(px(26.)).into_any_element()
                 }
-                None => self.reading(cx).map(IntoElement::into_any_element)
+                None => self
+                    .reading(cx)
+                    .map(IntoElement::into_any_element)
                     .unwrap_or_else(|| self.welcome(cx).into_any_element()),
             });
         } else {

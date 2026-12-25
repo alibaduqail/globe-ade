@@ -73,7 +73,10 @@ fn a_lost_session_is_left_from_here(cx: &mut TestAppContext) {
 /// The prompts that wait in the thread's queue.
 fn waiting(thread: &ThreadHandle) -> Vec<String> {
     let queue = thread.queue();
-    queue.prompts().map(|(_, text)| text.to_owned()).collect()
+    queue
+        .prompts()
+        .map(|(_, prompt)| prompt.text.clone())
+        .collect()
 }
 
 #[gpui::test]

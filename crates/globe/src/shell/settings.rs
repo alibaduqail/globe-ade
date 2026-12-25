@@ -244,7 +244,7 @@ impl Shell {
             )
             .children(Panel::ALL.into_iter().map(|item| {
                 let (id, icon) = item.mark();
-                button(id, item.visible_title(self.connect.read(cx).is_set_up()))
+                button(id, item.visible_title(connect))
                     .quiet()
                     .selected(item == panel)
                     .bg(if item == panel {
@@ -260,7 +260,7 @@ impl Shell {
                     .text_size(px(14.))
                     .when(item != panel, |s| s.font_weight(FontWeight::NORMAL))
                     .child(icon.draw(px(18.), rgba(0xffffffe6)))
-                    .child(item.visible_title(self.connect.read(cx).is_set_up()))
+                    .child(item.visible_title(connect))
                     .acts_on(Fixed)
                     .on_click(cx.listener(move |this, _, w, cx| this.select_panel(item, w, cx)))
             }))
@@ -692,7 +692,9 @@ impl Shell {
                         .debug_selector(|| "elsewhere-colors".into())
                         .py(px(16.))
                         .text_color(ui::MUTED)
-                        .child(format!("You choose the colors of this space on {computer}.")),
+                        .child(format!(
+                            "You choose the colors of this space on {computer}."
+                        )),
                 ),
                 None => view.child(self.dither_control(theme, compact, cx)),
             })

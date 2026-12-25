@@ -347,6 +347,7 @@ impl Shell {
             last_thread: kept.last_thread,
             groups: kept.groups,
             used_ms: kept.used_ms,
+            instructions: None,
         };
         self.insert(project, Some(computer.clone()), window, cx);
         self.spaces.len() - 1
@@ -471,8 +472,7 @@ impl Shell {
         }
         let space = &self.spaces[index];
         let record = Record::new(space.project.root.clone());
-        let model = &space.project.profile.model;
-        let chat = self.chat(record, model, space.home(), window, cx);
+        let chat = self.chat(record, &space.project, space.home(), window, cx);
         self.spaces[index].threads.insert(0, chat);
         self.spaces[index].selected = 0;
     }

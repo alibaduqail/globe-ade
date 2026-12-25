@@ -1,6 +1,9 @@
 //! Asks before Globe quits or a space goes while agents are at work there. The
 //! agents of a host can also go on without the window.
-use super::{Shell, Space, host::Says};
+use super::{
+    Shell, Space,
+    host::{self, Says},
+};
 use crate::ui::{self, button};
 use gpui::{prelude::*, *};
 use gpui_component::FocusTrapElement as _;
@@ -132,13 +135,14 @@ impl Shell {
 
     /// Whether quitting now would end something, or leave it running unseen.
     fn has_work(&self, cx: &App) -> bool {
-        Work::of(self.spaces.iter(), cx).count() > 0
+        Work::of(self.spaces[..self.own_spaces()].iter(), cx).count() > 0
             || self.host.apart()
-                && (self.engine.working() > 0
-                    || self.phone.read(cx).is_on()
-                    // It isn't linked while it still finishes its turns, so they
-                    // aren't counted.
-                    || self.host.says == Says::Updating)
+                && host::question(
+                    self.engine.working() > 0 || self.host.says == Says::Updating,
+                    self.phone.read(cx).is_on(),
+                    self.connect.read(cx).is_on(),
+                )
+                .is_some()
     }
 
     /// Whether Globe has to stay open until the user has answered.
@@ -223,19 +227,28 @@ impl Shell {
     pub(super) fn question_view(&self, cx: &mut Context<Self>) -> Option<Deferred> {
         let question = self.question.as_ref()?;
         let goes_on = question.leave == Leave::Quit && self.host.apart();
+        let here = &self.spaces[..self.own_spaces()];
         let (title, does, spaces, consequence, answer) = match question.leave {
-            Leave::Quit if goes_on => (
-                "Quit Globe?".to_owned(),
-                "Quitting stops",
-                &self.spaces[..],
-                "Or close only the window. Then the work goes on while this computer is awake, \
-                 and the next window shows it.",
-                "Stop everything and quit",
-            ),
+            Leave::Quit if goes_on => {
+                let working = self.engine.working() > 0 || self.host.says == Says::Updating;
+                let phone = self.phone.read(cx).is_on();
+                let connect = self.connect.read(cx).is_on();
+                let (title, detail) = host::question(working, phone, connect).unwrap_or((
+                    "Quit Globe?",
+                    "You can close only the window to keep the host running.",
+                ));
+                (
+                    title.to_owned(),
+                    "Quitting stops",
+                    here,
+                    detail,
+                    "Stop everything and quit",
+                )
+            }
             Leave::Quit => (
                 "Quit Globe?".to_owned(),
                 "Quitting stops",
-                &self.spaces[..],
+                here,
                 "Globe keeps your threads and what the agents wrote so far.",
                 "Quit",
             ),
@@ -261,10 +274,6 @@ impl Shell {
         if work.count() > 0 {
             let them = if work.count() == 1 { "it" } else { "them" };
             happens = format!("{happens} {does} {them}.");
-        }
-        if goes_on && self.phone.read(cx).is_on() {
-            let and = if happens.is_empty() { "" } else { " " };
-            happens = format!("{happens}{and}Phone access is on, and stopping ends it.");
         }
         let more = work.names.len().saturating_sub(NAMED);
         let names = work.names.into_iter().take(NAMED);

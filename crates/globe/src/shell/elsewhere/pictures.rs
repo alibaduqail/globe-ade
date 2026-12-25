@@ -90,6 +90,7 @@ impl There {
             symbol: space.1.into(),
             colors: (theme.top.colors().0, theme.bottom.colors().0),
             model: Model::default(),
+            instructions: None,
         }]);
         let setup = Setup {
             folder: computer.folder().join("data"),
@@ -289,6 +290,7 @@ fn over_the_relay() {
         last_thread: None,
         groups: Default::default(),
         used_ms: 0,
+        instructions: None,
     };
     let settings = Settings {
         projects: vec![project],

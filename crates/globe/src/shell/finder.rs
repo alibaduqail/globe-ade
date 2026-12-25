@@ -77,7 +77,8 @@ impl Shell {
             .filter_map(|id| self.find(*id))
             .filter(|&i| {
                 let project = &self.spaces[i].project;
-                let place = self.spaces[i].computer_name(cx)
+                let place = self.spaces[i]
+                    .computer_name(cx)
                     .map_or_else(|| ui::path(&project.root), |computer| computer.to_string());
                 let texts = [&Key::new(&project.name()), &Key::new(&place)];
                 search::matches(&query, &texts)
@@ -247,7 +248,7 @@ impl Shell {
                     .when(active, |s| s.font_weight(FontWeight::SEMIBOLD))
                     .child(space.project.name()),
             )
-            .children(tally.badge(cx))
+            .children(tally.badge(space.is_reached(cx), cx))
             .acts_on(id)
             .on_click(cx.listener(|this, id, window, cx| this.pick_space(*id, window, cx)))
     }
@@ -284,10 +285,7 @@ fn computer_heading(computer: Option<&Entity<Computer>>, first: bool, bare: bool
         )
         .children(text.map(|text| div().w_full().child(text)))
         .children(computer.filter(|_| retry).map(|computer| {
-            button(("finder-retry", computer.entity_id()), "Try again now")
-                .debug_selector(|| "finder-retry".into())
-                .role(Role::Button)
-                .aria_label("Try again now")
+            button("finder-retry", "Try again now")
                 .h(px(24.))
                 .text_size(px(12.))
                 .acts_on(computer.entity_id())

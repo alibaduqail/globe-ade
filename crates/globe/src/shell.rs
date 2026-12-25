@@ -763,7 +763,10 @@ impl Shell {
                 self.spaces.remove(0).shutdown(cx);
             }
             opened = true;
-            target = if let Some(i) = self.spaces[..self.own_spaces()].iter().position(|s| s.project.root == root) {
+            target = if let Some(i) = self.spaces[..self.own_spaces()]
+                .iter()
+                .position(|s| s.project.root == root)
+            {
                 i
             } else {
                 let i = self.own_spaces();

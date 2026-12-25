@@ -158,7 +158,7 @@ impl Shell {
                 false => s.hover(|s| s.bg(ui::SIDE_HOVER).text_color(white())),
             })
             .child(symbol)
-            .children(tally.badge(cx).map(|badge| {
+            .children(tally.badge(space.is_reached(cx), cx).map(|badge| {
                 div()
                     .debug_selector(move || format!("space-status-{i}"))
                     .absolute()

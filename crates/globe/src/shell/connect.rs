@@ -6,10 +6,11 @@
 mod asking;
 mod text;
 
-use super::{
-    phone::{PhoneAccess, line, warning},
+use super::phone::{PhoneAccess, line, warning};
+use crate::{
+    press::{Fixed, Press, Serial},
+    ui::{Button, button, switch},
 };
-use crate::{press::{Fixed, Press, Serial}, ui::{button, switch}};
 pub(super) use asking::Asking;
 use globe_connect::relay::{Relay, Ticket};
 use globe_engine::engine::Engine;
@@ -57,32 +58,17 @@ pub(super) struct GlobeConnect {
 impl EventEmitter<Look> for GlobeConnect {}
 
 /// A button that also works with the keyboard and says its name.
-fn control(id: &'static str, label: impl Into<SharedString>) -> Stateful<Div> {
-    let label = label.into();
-    reachable(
-        button(id, label.clone()).debug_selector(move || id.into()),
-        label,
-    )
+fn control(id: &'static str, label: impl Into<SharedString>) -> Button {
+    button(id, label)
 }
 
 /// The same for one of many, of which `name` tells it from the others.
-fn control_of(id: &'static str, index: usize, label: &'static str, name: &str) -> Stateful<Div> {
-    let one = button((id, index), label).debug_selector(move || format!("{id}-{index}"));
-    reachable(one, format!("{label} {name}").into())
+fn control_of(id: &'static str, index: usize, label: &'static str, name: &str) -> Button {
+    button((id, index), label).name(format!("{label} {name}"))
 }
 
-fn reachable(button: Stateful<Div>, label: SharedString) -> Stateful<Div> {
-    button
-        .role(Role::Button)
-        .aria_label(label)
-        .tab_index(0)
-        .border_1()
-        .border_color(rgba(0x00000000))
-        .focus_visible(|s| s.border_color(rgb(0xc1b4f3)))
-}
-
-fn danger(button: Stateful<Div>) -> Stateful<Div> {
-    button.text_color(rgb(0xffb6b0))
+fn danger(button: Button) -> Button {
+    button.danger()
 }
 
 fn bright(text: impl Into<SharedString>) -> Div {
@@ -276,7 +262,7 @@ impl GlobeConnect {
         label: &'static str,
         ask: Ask,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> Button {
         control(id, label)
             .acts_on(label)
             .on_click(cx.listener(move |this, _, _, cx| this.answer(ask.clone(), cx)))
@@ -289,13 +275,13 @@ impl GlobeConnect {
         label: &'static str,
         question: Question,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> Button {
         control(id, label)
             .acts_on(label)
             .on_click(cx.listener(move |this, _, _, cx| this.put(Some(question.clone()), cx)))
     }
 
-    fn cancel(&self, label: &'static str, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn cancel(&self, label: &'static str, cx: &mut Context<Self>) -> Button {
         control("connect-cancel", label)
             .acts_on(Fixed)
             .on_click(cx.listener(|this, _, _, cx| this.put(None, cx)))
@@ -305,7 +291,7 @@ impl GlobeConnect {
         self.question.as_ref() == Some(question)
     }
 
-    fn sign_in_button(&self, label: &'static str, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn sign_in_button(&self, label: &'static str, cx: &mut Context<Self>) -> Button {
         control("connect-sign-in", label)
             .acts_on(label)
             .on_click(cx.listener(|this, _, _, cx| this.sign_in(cx)))

@@ -686,7 +686,12 @@ fn settings_change_only_the_spaces_of_this_computer(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("secondary-1");
     cx.run_until_parked();
     assert_eq!(cx.read(|cx| shell.read(cx).active), 0);
-    cx.update(|window, cx| shell.update(cx, |shell, cx| shell.remove(window, cx)));
+    cx.update(|window, cx| {
+        shell.update(cx, |shell, cx| {
+            let space = shell.spaces[shell.active].id();
+            shell.remove(space, window, cx);
+        })
+    });
     assert_eq!(spaces(&shell, cx).len(), 2, "the last one here stays");
     assert!(cx.read(|cx| shell.read(cx).spaces[1].page == Page::Chat));
 }

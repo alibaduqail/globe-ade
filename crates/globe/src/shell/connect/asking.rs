@@ -7,7 +7,7 @@ use super::{
     text, title,
 };
 use crate::{
-    press::{Fixed, Press, Serial},
+    press::{Fixed, Serial},
     shell::{
         SIDEBAR_TOP,
         phone::{line, warning},
@@ -291,7 +291,7 @@ impl Asking {
             .child(card)
     }
 
-    fn close_button(&self, label: &'static str, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn close_button(&self, label: &'static str, cx: &mut Context<Self>) -> crate::ui::Button {
         control("join-close", label)
             .acts_on(Fixed)
             .on_click(cx.listener(|this, _, window, cx| this.close(window, cx)))

@@ -1,10 +1,10 @@
 mod chunks;
 mod colours;
 mod drift;
-mod moved;
 mod find;
 mod globe;
 mod links;
+mod moved;
 mod output;
 mod paging;
 mod reveal;

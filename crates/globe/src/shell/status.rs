@@ -57,7 +57,7 @@ impl Tally {
 
     /// The first mark, or the number of threads that need the user when it is
     /// more than one.
-    pub fn badge(&self, cx: &App) -> Option<Div> {
+    pub fn badge(&self, known: bool, cx: &App) -> Option<Div> {
         let mark = self.first()?;
         let badge = div()
             .flex()
@@ -69,9 +69,11 @@ impl Tally {
             .rounded_full();
         let count = self.waiting();
         Some(match count {
-            0 | 1 => badge
-                .bg(rgb(0x272032))
-                .child(mark.icon(px(if count == 1 { 13. } else { 11. }), cx)),
+            0 | 1 => badge.bg(rgb(0x272032)).child(mark.icon(
+                px(if count == 1 { 13. } else { 11. }),
+                known,
+                cx,
+            )),
             _ => badge
                 .debug_selector(|| "needs-you-count".into())
                 .px(px(3.))
@@ -279,7 +281,7 @@ impl Shell {
                 .name(format!("{words}, open the next one"))
                 .tip(format!("Next thread that needs you  {keys}"))
                 .small()
-                .child(Mark::Waiting.icon(px(13.), cx))
+                .child(Mark::Waiting.icon(px(13.), true, cx))
                 .child(div().ml(px(5.)).child(words))
                 .acts_on(Fixed)
                 .on_click(cx.listener(|this, _, w, cx| this.next_waiting(w, cx))),

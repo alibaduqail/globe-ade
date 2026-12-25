@@ -285,7 +285,9 @@ impl Shell {
     ) -> Entity<Chat> {
         // This runs for every saved thread. Listen here only to the chat itself.
         // What an open chat needs goes in `Shown`.
-        let engine = home.computer.as_ref()
+        let engine = home
+            .computer
+            .as_ref()
             .map(|computer| computer.read(cx).engine.clone())
             .unwrap_or_else(|| self.engine.clone());
         let chat = cx.new(|cx| {
@@ -403,13 +405,7 @@ impl Shell {
             return;
         }
         // The engine has it already, so the chat takes it from there.
-        let chat = self.chat(
-            record,
-            &space.project,
-            space.home(),
-            window,
-            cx,
-        );
+        let chat = self.chat(record, &space.project, space.home(), window, cx);
         self.spaces[i].threads.insert(0, chat);
         self.spaces[i].selected += 1;
         cx.notify();
@@ -506,7 +502,11 @@ impl Shell {
         }
         // A space nobody has opened since this was recorded counts as used when
         // one of its threads was.
-        let used = records.iter().map(|record| record.updated_ms).max().unwrap_or_default();
+        let used = records
+            .iter()
+            .map(|record| record.updated_ms)
+            .max()
+            .unwrap_or_default();
         self.show_threads(i, records, used, window, cx);
     }
 
@@ -538,9 +538,7 @@ impl Shell {
         let project = &self.spaces[i].project;
         let chats = records
             .into_iter()
-            .map(|record| {
-                self.chat(record, project, self.spaces[i].home(), window, cx)
-            })
+            .map(|record| self.chat(record, project, self.spaces[i].home(), window, cx))
             .collect::<Vec<_>>();
         if !elsewhere {
             self.engine.loaded(&self.spaces[i].project.root);

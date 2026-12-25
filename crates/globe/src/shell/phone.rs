@@ -130,30 +130,6 @@ pub(super) fn warning(text: impl Into<SharedString>) -> Div {
     line(text).text_color(ui::DANGER)
 }
 
-/// A switch that shows `on`. The caller says what a click does.
-pub(super) fn switch(id: &'static str, name: &'static str, on: bool) -> Stateful<Div> {
-    div()
-        .id(id)
-        .debug_selector(move || id.into())
-        .role(Role::Switch)
-        .aria_label(name)
-        .aria_toggled(on.into())
-        .flex_shrink_0()
-        .flex()
-        .w(px(40.))
-        .h(px(24.))
-        .p(px(3.))
-        .rounded_full()
-        .bg(if on {
-            rgba(0x9d8cf5ff)
-        } else {
-            rgba(0xffffff2e)
-        })
-        .when(on, |s| s.justify_end())
-        .cursor_pointer()
-        .child(div().size(px(18.)).rounded_full().bg(rgb(0xffffff)))
-}
-
 /// Black on white in every theme, so that a phone can read it.
 fn code_view(squares: Arc<Squares>) -> Div {
     // Whole pixels, so that no seam shows between modules.

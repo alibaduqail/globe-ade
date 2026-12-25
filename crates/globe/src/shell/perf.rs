@@ -141,20 +141,6 @@ impl Store {
     }
 }
 
-fn write_released(root: &Path, record: &Record) {
-    let key = uuid::Uuid::new_v5(
-        &uuid::Uuid::NAMESPACE_URL,
-        record.project.as_os_str().as_encoded_bytes(),
-    );
-    let dir = root.join("threads/v1").join(key.to_string());
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(
-        dir.join(format!("{}.json", record.id)),
-        serde_json::to_vec(record).unwrap(),
-    )
-    .unwrap();
-}
-
 /// A test context that shapes real glyphs on macOS instead of using the test font.
 fn context() -> TestAppContext {
     let cx = unopened();

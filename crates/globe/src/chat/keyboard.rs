@@ -1,6 +1,7 @@
 //! What the shell asks of a chat for the Escape key and the command bar.
 use super::{Chat, Page, Tool};
 use crate::live::Way;
+use globe_engine::thread::Action;
 use gpui::{App, Context, Focusable, Window};
 
 impl Chat {
@@ -123,7 +124,8 @@ impl Chat {
 
     /// Whether the name field can open.
     pub(crate) fn can_rename(&self) -> bool {
-        self.thread.preparing().is_none()
+        self.allows(&Action::Rename(String::new()))
+            && self.thread.preparing().is_none()
             && matches!(self.page, Page::Chat)
             && self.rename.is_none()
     }

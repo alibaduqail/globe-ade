@@ -161,7 +161,7 @@ fn reach(at: At, spaces: Vec<Space>, tell: Sender<Step>) {
 
 /// The question at Quit and what it explains, if there is something to ask.
 /// `phone` and `connect` are the ways in that are on.
-fn question(
+pub(super) fn question(
     working: bool,
     phone: bool,
     connect: Option<bool>,
@@ -607,9 +607,7 @@ pub(super) mod tests {
         let served = Served::new();
         let (shell, cx) = served.open(cx);
         cx.dispatch_action(Quit);
-        assert!(cx.has_pending_prompt());
-        cx.simulate_prompt_answer("Close Window and Keep Going");
-        cx.run_until_parked();
+        answer(cx, "question-keep");
         close(&shell, cx);
         assert_eq!(served.left(), Left::Bye);
     }

@@ -1,8 +1,7 @@
-//! The list of changed files, as the screen shows it from either source.
-use super::*;
-use globe_core::readable::visible;
+//! The local Git facts and the read-only list from another computer.
+use super::{Change, Changes, Lines, Part};
 use globe_engine::engine::changes::{self, ChangeKind, ChangeList};
-use std::{borrow::Cow, path::Path};
+use std::{path::Path, sync::Arc};
 
 #[derive(Clone)]
 pub(super) enum Files {
@@ -10,13 +9,22 @@ pub(super) enum Files {
     There(Arc<ChangeList>),
 }
 
-pub(super) struct Row<'a> {
+pub(super) struct File<'a> {
     pub kind: char,
-    pub area: &'static str,
-    pub path: Cow<'a, Path>,
+    pub part: Part,
+    pub path: &'a Path,
+    pub from: Option<&'a Path>,
+    pub lines: Option<Lines>,
 }
 
 impl Files {
+    pub fn local(&self) -> Option<&Arc<Changes>> {
+        match self {
+            Self::Here(changes) => Some(changes),
+            Self::There(_) => None,
+        }
+    }
+
     pub fn len(&self) -> usize {
         match self {
             Self::Here(changes) => changes.files.len(),
@@ -24,42 +32,51 @@ impl Files {
         }
     }
 
-    pub fn row(&self, index: usize) -> Option<Row<'_>> {
+    pub fn iter(&self) -> impl Iterator<Item = File<'_>> {
+        (0..self.len()).filter_map(|index| self.at(index))
+    }
+
+    pub fn at(&self, index: usize) -> Option<File<'_>> {
         Some(match self {
             Self::Here(changes) => {
-                let file = changes.files.get(index)?;
-                Row {
+                let file: &Change = changes.files.get(index)?;
+                File {
                     kind: file.kind,
-                    area: match file.area {
-                        Area::Working if file.kind == '?' => "Untracked",
-                        Area::Working => "Unstaged",
-                        Area::Staged => "Staged",
-                        Area::Committed => "Committed",
-                    },
-                    path: file.path.as_path().into(),
+                    part: Part::of(file),
+                    path: &file.path,
+                    from: file.from.as_deref(),
+                    lines: file.lines,
                 }
             }
             Self::There(list) => {
                 let file = list.files.get(index)?;
-                Row {
-                    kind: match file.kind {
-                        ChangeKind::Added => 'A',
-                        ChangeKind::Modified => 'M',
-                        ChangeKind::Deleted => 'D',
-                        ChangeKind::TypeChanged => 'T',
-                        ChangeKind::Conflicted => 'U',
-                        ChangeKind::Unknown => '•',
-                    },
-                    area: match file.area {
-                        changes::Area::Working => "Unstaged",
-                        changes::Area::Staged => "Staged",
-                        changes::Area::Committed => "Committed",
-                        changes::Area::Unknown => "Other",
-                    },
-                    path: match visible(&file.path) {
-                        Cow::Borrowed(path) => Path::new(path).into(),
-                        Cow::Owned(path) => Cow::Owned(path.into()),
-                    },
+                let kind = match file.kind {
+                    ChangeKind::Added => 'A',
+                    ChangeKind::Modified => 'M',
+                    ChangeKind::Deleted => 'D',
+                    ChangeKind::Renamed => 'R',
+                    ChangeKind::TypeChanged => 'T',
+                    ChangeKind::Conflicted => 'U',
+                    ChangeKind::Unknown => '•',
+                };
+                let part = match file.area {
+                    changes::Area::Working if kind == 'U' => Part::Conflict,
+                    changes::Area::Working | changes::Area::Unknown => Part::Unstaged,
+                    changes::Area::Staged => Part::Staged,
+                    changes::Area::Committed => Part::Committed,
+                };
+                let lines = file.added.zip(file.removed).and_then(|(added, removed)| {
+                    Some(Lines {
+                        added: added.try_into().ok()?,
+                        removed: removed.try_into().ok()?,
+                    })
+                });
+                File {
+                    kind,
+                    part,
+                    path: Path::new(&file.path),
+                    from: file.from.as_deref().map(Path::new),
+                    lines,
                 }
             }
         })

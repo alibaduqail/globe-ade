@@ -57,13 +57,15 @@ impl Chat {
                     .h(ui::pt(30.))
                     .ml(px(-5.)),
             )
-            .child(
-                ui::button("add-pictures", "Add pictures or files")
-                    .icon(glyph::PICTURE)
-                    .quiet()
-                    .acts_on(Fixed)
-                    .on_click(cx.listener(|this, _, w, cx| this.choose_pictures(w, cx))),
-            )
+            .when(self.has_folder(), |row| {
+                row.child(
+                    ui::button("add-pictures", "Add pictures or files")
+                        .icon(glyph::PICTURE)
+                        .quiet()
+                        .acts_on(Fixed)
+                        .on_click(cx.listener(|this, _, w, cx| this.choose_pictures(w, cx))),
+                )
+            })
             .when(busy, |row| row.child(self.stop_button(beside, cx)))
             .when(!busy || beside, |row| {
                 row.child(self.send_button(id, name, typed, cx))
@@ -110,7 +112,8 @@ impl Chat {
             .thread
             .read(|thread| thread.record().session.status() == Status::WaitingOnUser);
         let stopping = self.thread.stopping();
-        let moving = !stopping && !waiting && self.is_reached(cx) && !reduce_motion(cx);
+        let reached = self.is_reached(cx);
+        let moving = !stopping && !waiting && reached && !reduce_motion(cx);
         let square = ui::pt(if small { 8. } else { 10. });
         let name = if stopping { "Stopping" } else { "Stop" };
         round("stop", name, ui::pt(if small { 26. } else { 32. }))

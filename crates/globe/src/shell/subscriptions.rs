@@ -221,7 +221,7 @@ impl Subscriptions {
 
     /// What a CLI lists can change with the sign-in, and the last list can be
     /// from before the CLI was there.
-    fn list_models(status: Status, cx: &mut App) {
+    fn list_models(status: Account, cx: &mut App) {
         if matches!(status, Account::SignedIn(_) | Account::ApiKey) {
             models::refresh(cx);
         }

@@ -9,7 +9,7 @@ use async_channel::Receiver;
 use common::{HALF, offering, replay, talker};
 use globe_core::{
     runtime::{Permissions, Update},
-    session::{Event, Picture, Retry, Task, TaskId},
+    session::{Event, Picture, Retry, Status as SessionStatus, Task, TaskId},
 };
 use globe_engine::{
     archive::Worker,
@@ -1104,7 +1104,9 @@ fn every_action_does_the_same_to_a_copy() {
         let text = "Fifth".into();
         step(Action::RewriteQueued { number: 2, text }, now);
         step(Action::HoldQueued(None), now);
-        step(Action::Stop, &|t| t.stopping());
+        step(Action::Stop, &|t| {
+            t.record().session.status() == SessionStatus::Interrupting
+        });
         step(Action::Save, now);
         step(Action::SaveIfDirty, now);
         host.release("go0");

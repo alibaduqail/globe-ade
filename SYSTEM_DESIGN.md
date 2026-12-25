@@ -500,7 +500,7 @@ Code and tests enforce each of these rules. Do not weaken one without a decision
 - **Target:** only the host starts an agent, writes a thread file or writes a board file. The window never does.
 - **Target:** a provider session has at most one live process, across crashes and restarts.
 - **Target:** the host sets the author of every post. A post never answers a permission request.
-- **Target:** the board starts no turn unless the user turned on automatic wakes for that project. A wake never goes more than 5 steps past the user's last action.
+- **Target:** only the user and the main agent cause a sub-agent's turn. The board starts no more turns of the main agent in a row than the user allows (§4.5).
 
 ### 5.5 Normalization
 
@@ -577,8 +577,8 @@ This section applies, because transcripts reach tens of megabytes per thread and
 | Tailscale is missing, signed out, stopped, without HTTPS, or refuses the handler | **Phone access** names it and gives one next step | No phone gets in until a reading shows the handler. Globe itself opens and works. |
 | A client loses the reply to a change | It asks again with the same id | The engine returns the first result and does nothing more. |
 | Globe crashes while it sends another client's prompt | The outcome is unknown | The id was saved first, so the same id can't send it again. A prompt that only waited in the queue is saved with the thread, and waits in a paused queue after the restart. |
-| Agents wake each other in a loop (target) | The board shows that wakes are paused | The step limit, the hourly limit and the **Automatic wakes** switch (§4.5). |
-| The board is unavailable (target) | The agent sees a tool error and continues | `globe board-bridge` returns an error instead of waiting. |
+| The main agent and its sub-agents go round in circles (target) | The board asks the user whether to go on, and starts no turn until then | The turn limit (§4.5). |
+| The board is unavailable (target) | The agent sees a tool error and continues | `globe board` returns an error instead of waiting. |
 | The disk is full or a save fails | The chat badge shows **Error** | The chat sets `save_error`. The previous snapshot stays intact. |
 | A thread file is damaged, or holds a value this build doesn't know | That thread is missing. The sidebar of its space says how many are, and in which folder. Other threads load. | Load skips the file, leaves it where it is and counts it. |
 | `spaces.json` is damaged, can't be opened, or holds a value this build doesn't know | The sidebar says what couldn't be read and shows where the file is kept. The welcome screens don't appear. Projects that can be read load. If Globe couldn't copy the file, the sidebar says that changes to spaces won't be saved. | `Settings::open` loads each project and each setting on its own and copies the file before anything can save over it. Without a copy, Globe writes no `spaces.json`. |
@@ -684,7 +684,7 @@ Globe writes each session to one store, so there are no dual writes. The provide
 | Import history | The user starts an import | Other apps' state to new records | Yes, through no-clobber writes and id matching | Damaged rows are skipped and reported once. |
 | Check accounts, discover models | Settings and the model picker | CLI output to a status or a model list | Yes | Shown as a status. |
 | **Target:** compact a thread | The log is larger than the snapshot, at a checkpoint | Snapshot and log to a new snapshot | Yes, keyed by `Seq` | The old snapshot and the log stay valid. |
-| **Target:** wake an agent, if automatic wakes are on | A mention of an idle agent, or a turn that ends with unread mentions | Unread mentions to one new turn | Yes. The cursor moves when the turn starts, so one mention starts one turn. | The mention stays unread, and the next turn end tries again. |
+| **Target:** start a turn from the board | An entry that is for an agent, or the end of a turn with entries left for it | Those entries to one new turn | Yes. The change id is made from the entry's number, and the engine runs each id once. |
 
 ### 11.3 Streams & queues
 

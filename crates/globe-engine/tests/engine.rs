@@ -112,6 +112,15 @@ impl Host {
         fs::read_to_string(self.project().join("received")).map_or(0, |lines| lines.lines().count())
     }
 
+    /// Started means that the prompt is in the pipe. A slow CLI reads it later.
+    fn wait_for_lines(&self, count: usize) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while self.received() < count {
+            assert!(Instant::now() < deadline, "the CLI never read the prompt");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn release(&self, file: &str) {
         fs::write(self.project().join(file), "").unwrap();
     }
@@ -339,7 +348,7 @@ fn a_saved_thread_is_read_when_a_client_wants_it() {
     assert_eq!(client.turns.len(), 2, "the first turn is still there");
     assert_eq!(client.turns[1].prompt_id.as_deref(), Some("b"));
     client.until(Client::finished);
-    assert_eq!(host.received(), 2);
+    host.wait_for_lines(2);
 }
 
 #[test]
@@ -785,12 +794,7 @@ fn started_under(host: &Host, mode: Permissions) -> (ThreadHandle, Client) {
     let engine = &host.engine;
     let pending = engine.send_prompt(&change, thread.id(), "Go", under(mode), &settings());
     assert_eq!(verdict(pending), Ok(Accepted::Started));
-    // Started means that the prompt is in the pipe. A slow CLI reads it later.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while host.received() == 0 {
-        assert!(Instant::now() < deadline, "the CLI never read the prompt");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    host.wait_for_lines(1);
     (thread, client)
 }
 

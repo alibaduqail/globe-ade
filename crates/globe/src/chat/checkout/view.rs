@@ -63,30 +63,25 @@ impl Chat {
             line.child(name(branch))
         } else if self.thread.read(Thread::can_branch) {
             let branch = self.thread.read(Thread::default_branch);
-            line.child(name(format!("New branch {branch}")))
-                .when(can_edit, |line| {
-                    line.child(
-                        button("git-setup", "Set up…")
-                            .quiet()
-                            .small()
-                            // The line is 18 high, and a pointer needs 24.
-                            .my(px(-4.))
-                            .px(px(4.))
-                            .text_color(ui::ACCENT)
-                            .acts_on(Fixed)
-                            .on_click(cx.listener(|this, _, w, cx| this.open_setup(w, cx))),
-                    )
-                })
+            line.child(name(match self.base_now() {
+                Some(base) => format!("New branch {branch} from {base}"),
+                None => format!("New branch {branch}"),
+            }))
+            .when(can_edit, |line| {
+                line.child(
+                    button("git-setup", "Set up…")
+                        .quiet()
+                        .small()
+                        // The line is 18 high, and a pointer needs 24.
+                        .my(px(-4.))
+                        .px(px(4.))
+                        .text_color(ui::ACCENT)
+                        .acts_on(Fixed)
+                        .on_click(cx.listener(|this, _, w, cx| this.open_setup(w, cx))),
+                )
+            })
         } else {
-            let branch = self.thread.read(|thread| {
-                let origin = thread.record().origin.as_ref();
-                origin.and_then(|origin| origin.branch.clone())
-            });
-            line.child(name("Original folder, shared files".into()))
-                .child(name(branch.map_or_else(
-                    || "· New threads are isolated".to_owned(),
-                    |name| format!("· Imported from {name}"),
-                )))
+            line.child(name("Works directly in your project folder".into()))
         };
         let step = self.thread.preparing();
         Some(line.when_some(step, |line, step| {
@@ -126,9 +121,9 @@ impl Chat {
             .bg(ui::SUNKEN)
             .child(branches.size_full());
         let note = if repo.dirty {
-            "Your project has uncommitted changes. They’ll stay in the original folder."
+            "Your project has edits that aren’t committed. They stay in your folder and aren’t in the copy."
         } else {
-            "The new branch starts at the selected commit. Your project folder stays on its current branch."
+            "The copy starts from the branch you choose. Your project folder stays as it is."
         };
         let card = div()
             .flex()
@@ -150,7 +145,7 @@ impl Chat {
                         div()
                             .text_size(px(22.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("New worktree"),
+                            .child("A copy for this thread"),
                     ),
             )
             .child(
@@ -161,15 +156,15 @@ impl Chat {
                     .text_color(ui::MUTED)
                     .child(ui::path(&repo.root)),
             )
-            .child("New branch")
+            .child("Name of its branch")
             .child(
                 div().debug_selector(|| "git-branch-name".into()).child(
                     Input::new(&form.name)
                         .disabled(creating)
-                        .aria_label("New branch"),
+                        .aria_label("Name of the branch"),
                 ),
             )
-            .child("Base branch")
+            .child("Start from")
             .child(bases)
             .child(
                 div()
@@ -218,7 +213,7 @@ impl Chat {
                             if creating {
                                 "Creating…"
                             } else {
-                                "Create worktree"
+                                "Create copy"
                             },
                         )
                         .main()

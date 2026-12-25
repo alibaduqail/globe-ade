@@ -7,8 +7,9 @@ use crate::{
     models::{self, Catalog, Entry, Group, Model, State},
     motion::reduce_motion,
     press::{Fixed, Press},
-    ui::{ACCENT, ON_ACCENT},
+    ui::{ACCENT, ON_ACCENT, button},
 };
+use globe_core::runtime::ACCOUNTS;
 use gpui::{prelude::*, *};
 use gpui_component::input::{
     Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveLeft, MoveRight,
@@ -35,6 +36,8 @@ const MUTED: u32 = 0x928e9f;
 pub(crate) enum Picked {
     Model(Model),
     Effort(String),
+    /// An agent is missing, and the user wants to set it up.
+    Accounts,
     /// Close the panel. Everything picked before this already applies.
     Done,
 }
@@ -650,7 +653,23 @@ impl ModelPicker {
                 .debug_selector(|| "model-note".into())
                 .text_color(rgb(MUTED))
                 .children(provider.map(|provider| logo::mark(provider, px(16.))))
-                .child(div().min_w_0().truncate().child(*text))
+                .map(|line| match text.split_once(" Open ") {
+                    Some((what, _)) if text.contains(ACCOUNTS) => {
+                        let picker = picker.downgrade();
+                        line.child(div().min_w_0().flex_1().truncate().child(what))
+                            .child(
+                                button("model-accounts", "Set up…")
+                                    .small()
+                                    .tip("Open AI subscriptions")
+                                    .acts_on(Fixed)
+                                    .on_click(move |_, _, cx| {
+                                        let _ =
+                                            picker.update(cx, |_, cx| cx.emit(Picked::Accounts));
+                                    }),
+                            )
+                    }
+                    _ => line.child(div().min_w_0().truncate().child(*text)),
+                })
                 .into_any_element(),
         };
         div()

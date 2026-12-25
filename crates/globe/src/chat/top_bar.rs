@@ -15,6 +15,12 @@ use gpui_component::{
 
 const MARGIN: Pixels = px(8.);
 
+pub(super) const SHOW_FOLDER: &str = if cfg!(target_os = "linux") {
+    "Show folder"
+} else {
+    "Show in Finder"
+};
+
 const MORE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M4.5 6.5L8 10l3.5-3.5" fill="none" stroke="black" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
 const FILES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M1.9 4.4c0-.8.6-1.4 1.4-1.4h2.6l1.6 1.8h5.2c.8 0 1.4.6 1.4 1.4v5.4c0 .8-.6 1.4-1.4 1.4H3.3c-.8 0-1.4-.6-1.4-1.4z" fill="none" stroke="black" stroke-width="1.4" stroke-linejoin="round"/></svg>"##;
 const TERMINAL: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M4 2.6h8c1.2 0 2.2 1 2.2 2.2v6.4c0 1.2-1 2.2-2.2 2.2H4c-1.2 0-2.2-1-2.2-2.2V4.8c0-1.2 1-2.2 2.2-2.2zM4.8 6l2 2-2 2M8.6 10.2h2.8" fill="none" stroke="black" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
@@ -50,11 +56,9 @@ impl Chat {
         };
         let idle = self.thread.preparing().is_none();
         let archived = self.thread.archived();
-        let (open, pinned, can_settle, worktree) = self.thread.read(|thread| {
-            let record = thread.record();
-            let worktree = record.worktree().is_some();
-            (thread.open(), record.pinned, thread.can_settle(), worktree)
-        });
+        let (open, pinned, can_settle) = self
+            .thread
+            .read(|thread| (thread.open(), thread.record().pinned, thread.can_settle()));
         let mut name = Vec::new();
         if open && idle {
             let title = if pinned { "Unpin" } else { "Pin" };
@@ -76,16 +80,9 @@ impl Chat {
                 }));
             }
         }
-        if worktree {
-            let title = if cfg!(target_os = "linux") {
-                "Show folder"
-            } else {
-                "Show in Finder"
-            };
-            tools.push(line("show-worktree", title, |chat, _, cx| {
-                cx.reveal_path(&chat.working_directory())
-            }));
-        }
+        tools.push(line("show-worktree", SHOW_FOLDER, |chat, _, cx| {
+            cx.reveal_path(&chat.working_directory())
+        }));
         let mut end = Vec::new();
         if can_settle {
             let title = if self.thread.settled() {

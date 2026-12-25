@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 mod allowed;
 mod answer_keys;
 mod background;
+mod bring;
 mod checkout;
 mod composer;
 mod keyboard;
@@ -91,6 +92,7 @@ pub(crate) struct Chat {
     mentions: mentions::Mentions,
     picker: Option<Picker>,
     page: Page,
+    folders: bring::Folders,
     /// What to open once the thread's folder is ready.
     opening: Option<Opening>,
     tools: Tools,
@@ -136,6 +138,7 @@ impl Chat {
             mentions: Default::default(),
             picker: None,
             page: Page::Chat,
+            folders: Default::default(),
             opening: None,
             tools: Tools::default(),
             environment,
@@ -214,6 +217,7 @@ impl Chat {
             .detach();
         let _ = self.thread.desk(Action::OpenTranscript);
         let _ = self.thread.desk(Action::LookForRepository);
+        self.look_at_folders(cx);
         self.asked = self.thread.request_id();
         let wake = self.thread.wake();
         self.listening = Some(cx.spawn_in(window, async move |this, cx| {
@@ -307,7 +311,7 @@ impl Chat {
     /// Tells the thread whether something on screen could change where a prompt
     /// goes, so that none goes yet. Call it before an operation that can send.
     fn hold(&mut self) -> bool {
-        let held = self.picker.is_some() || !matches!(self.page, Page::Chat);
+        let held = self.picker.is_some() || self.bringing() || !matches!(self.page, Page::Chat);
         let _ = self.thread.desk(Action::Hold(held));
         held
     }
@@ -449,6 +453,7 @@ impl Chat {
         // A frame is on its way already, or this chat isn't on screen.
         let waiting = self.needs_sync && !self.unsent();
         self.hold();
+        self.follow_reply(cx);
         if news.changed {
             cx.emit(Changed);
             cx.notify();

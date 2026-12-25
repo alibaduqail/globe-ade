@@ -706,3 +706,54 @@ fn branch(chat: &crate::chat::Chat) -> Option<String> {
     let read = |t: &globe_engine::thread::Thread| t.branch_name().map(str::to_owned);
     chat.thread.read(read)
 }
+
+#[gpui::test]
+fn a_threads_changes_come_into_the_project_with_one_question(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let temp = tempfile::tempdir().unwrap();
+    let root = project(temp.path());
+    git(&root, &["config", "user.name", "Mira"]);
+    git(&root, &["config", "user.email", "mira@example.invalid"]);
+    let worker = Worker::start(temp.path().join("support"));
+    let (chat, w) = open(cx, Record::new(root.clone()), &worker);
+    // The project has an edit that the copy won't have.
+    assert!(w.debug_bounds("left-behind").is_some());
+    assert!(w.debug_bounds("bring-bar").is_none());
+    chat.update(w, |chat, _| {
+        chat.thread.use_program(agent(temp.path()));
+    });
+    w.simulate_input("a new line");
+    click(w, "send");
+    wait(&chat, w, |chat| {
+        !chat.thread.busy() && chat.thread.agent().is_none()
+    });
+
+    // Nothing goes over the user's own edit.
+    click(w, "bring-ask");
+    w.run_until_parked();
+    assert!(w.debug_bounds("bring-text").is_some());
+    assert!(w.debug_bounds("bring-confirm").is_none());
+    click(w, "bring-cancel");
+    assert_eq!(
+        fs::read_to_string(root.join("module")).unwrap(),
+        "user changes"
+    );
+
+    git(&root, &["restore", "module"]);
+    click(w, "bring-ask");
+    w.run_until_parked();
+    // The question asks what changed, and the thread's name is a first answer.
+    w.simulate_keystrokes("secondary-a");
+    w.simulate_input("Say more");
+    click(w, "bring-confirm");
+    w.run_until_parked();
+    assert!(w.debug_bounds("bring-show").is_some());
+    let page = fs::read_to_string(root.join("module")).unwrap();
+    assert!(page.contains("a new line"));
+    assert_eq!(git(&root, &["log", "-1", "--format=%s"]), "Say more");
+    assert_eq!(git(&root, &["status", "--porcelain"]), "");
+    click(w, "bring-close");
+    w.run_until_parked();
+    assert!(w.debug_bounds("bring-bar").is_none(), "nothing is left");
+}

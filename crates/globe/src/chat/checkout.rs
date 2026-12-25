@@ -28,6 +28,11 @@ impl Chat {
         if self.thread.desk(Action::LookForRepository) == Ok(Done::Yes) {
             cx.notify();
         }
+        // The user may have edited the project meanwhile. What a thread did only
+        // changes with a reply or in Changes.
+        if self.shown.is_some() && self.unsent() {
+            self.look_at_folders(cx);
+        }
     }
 
     pub fn working_directory(&self) -> PathBuf {
@@ -124,7 +129,7 @@ impl Chat {
     /// and can be mended, in the chat.
     pub(crate) fn open_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ready = |t: &Thread| !t.busy() && !t.archived() && t.target().is_some();
-        if self.thread.read(ready) && matches!(self.page, Page::Chat) {
+        if self.thread.read(ready) && matches!(self.page, Page::Chat) && !self.bringing() {
             self.picker = None;
             self.hold();
             self.open(Opening::Changes, window, cx);
@@ -157,6 +162,7 @@ impl Chat {
         }
         self.page = Page::Chat;
         self.hold();
+        self.look_at_folders(cx);
         self.focus(window, cx);
         cx.notify();
     }

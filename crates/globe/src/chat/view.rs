@@ -1,4 +1,4 @@
-use super::{Chat, Page};
+use super::{Chat, Page, scratch::OpenAccounts};
 use crate::{
     history::Source,
     live::{Live, Update},
@@ -10,14 +10,13 @@ use gpui::{prelude::*, *};
 use gpui_component::input::Textarea;
 
 impl Chat {
-    fn welcome(&self, cx: &mut Context<Self>) -> Div {
+    fn welcome(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let heading = div()
-            .flex_1()
-            .min_h_0()
-            .overflow_hidden()
+            // In the middle if it fits, and otherwise its start shows first.
+            .my_auto()
             .flex()
             .flex_col()
-            .justify_center()
+            .flex_shrink_0()
             .gap(px(10.))
             .child(
                 div()
@@ -33,33 +32,27 @@ impl Chat {
                     .child("What are we working on?"),
             );
         let scratch = self.in_scratch(cx);
-        heading
-            .child(div().text_size(px(13.)).text_color(ui::MUTED).child(
-                if self.thread.read(|thread| thread.record().worktree().is_some()) {
-                    "The agent will work on this thread’s branch in its own folder."
-                } else if self.thread.repository() {
-                    "Sending or opening a tool creates an isolated branch from HEAD. Uncommitted edits stay here."
-                } else if self.thread.read(Thread::awaits_commit) {
-                    "This project has no commits yet, so the agent works directly in this folder. After the first commit, each new thread gets its own copy."
-                } else if scratch {
-                    "This chat works in a scratch folder, not in one of your projects."
-                } else {
-                    "The agent can read and change files directly in this folder."
-                },
-            ))
-            .map(|column| {
-                if scratch {
-                    return column.child(self.open_project_button(cx));
-                }
-                column.child(
-                    div()
-                        .truncate()
-                        .text_ellipsis_start()
-                        .text_size(px(12.))
-                        .text_color(ui::MUTED)
-                        .child(ui::path(&self.working_directory())),
-                )
-            })
+        let text = heading.children(self.folder_notes(scratch)).map(|column| {
+            if scratch {
+                return column.child(self.open_project_button(cx));
+            }
+            column.child(
+                div()
+                    .truncate()
+                    .text_ellipsis_start()
+                    .text_size(px(12.))
+                    .text_color(ui::MUTED)
+                    .child(ui::path(&self.working_directory())),
+            )
+        });
+        div()
+            .id("welcome-text")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .child(text)
     }
 
     fn composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -202,6 +195,15 @@ impl Chat {
                     .child(error),
             );
         }
+        if self.thread.read(Thread::needs_accounts) {
+            body = body.child(
+                div().flex().child(
+                    button("open-accounts", "Open AI subscriptions")
+                        .acts_on(Fixed)
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenAccounts))),
+                ),
+            );
+        }
         if self.thread.read(Thread::folder_gone) {
             body = body.child(self.recreate_button(cx));
         }
@@ -246,6 +248,7 @@ impl Chat {
             }
             body = body
                 .children(self.background_bar(cx))
+                .children(self.bring_bar(cx))
                 .children(self.handoff_bar(cx))
                 .child(self.composer(window, cx));
         }

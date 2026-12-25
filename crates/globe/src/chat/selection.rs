@@ -1,4 +1,4 @@
-use super::{Chat, Model, ModelPicker, Page, Picker, permissions};
+use super::{Chat, Model, ModelPicker, Page, Picker, permissions, scratch::OpenAccounts};
 use crate::{
     effort::{self, Gauge},
     logo,
@@ -49,6 +49,11 @@ impl Chat {
                 }
                 Picked::Effort(level) => {
                     let _ = this.thread.desk(Action::SetEffort(level.clone()));
+                }
+                Picked::Accounts => {
+                    this.close_picker(cx);
+                    cx.emit(OpenAccounts);
+                    return;
                 }
                 Picked::Done => {
                     this.picker = None;

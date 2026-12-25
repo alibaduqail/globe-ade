@@ -1,7 +1,7 @@
 // Markdown blocks, link checks and the rows of a thread.
 
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { mock, test } from 'node:test';
 import { blocks, decodeEntities, linkTarget } from '../src/markdown.ts';
 import type { Turn } from '../src/protocol.ts';
 import { createRows, replyText } from '../src/rows.ts';
@@ -44,6 +44,18 @@ test('text that grows chunk by chunk splits as the whole text does', () => {
       assert.deepEqual(held.raws, blocks(text).raws, `chunks of ${size}, at ${end}`);
     }
     assert.equal(held.raws.join(''), REPLY.replaceAll('\r\n', '\n'));
+  }
+});
+
+test('text that stayed the same is not read again', () => {
+  const source = 'One\r\n\r\nTwo';
+  const before = blocks(source);
+  const read = mock.method(String.prototype, 'replace');
+  try {
+    assert.equal(blocks(source, before), before);
+    assert.equal(read.mock.callCount(), 0);
+  } finally {
+    read.mock.restore();
   }
 });
 

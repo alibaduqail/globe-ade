@@ -1554,8 +1554,8 @@ fn a_guarded_job_reads_the_settings_once() {
             head, mut files, ..
         } = changes(&target)?;
         fs::write(&settings, "[broken").expect("settings");
-        let head = ["rev-parse", "HEAD"].map(OsStr::new);
-        assert!(text(&target.root, &head).is_err());
+        let rev_parse = ["rev-parse", "HEAD"].map(OsStr::new);
+        assert!(text(&target.root, &rev_parse).is_err());
         super::status(&target.root, &[])?;
         super::committed_files(&target.root, &target.tree.start, &head)?;
         super::count(&target.root, &mut files, &[])

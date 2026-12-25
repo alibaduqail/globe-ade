@@ -301,7 +301,11 @@ impl Thread {
         let Some(thread) = there.filter(|_| line.organize) else {
             return Err(Refusal::Elsewhere);
         };
-        let entry = |name: &str| name.to_owned().try_into().map_err(|_| Refusal::NothingQueued);
+        let entry = |name: &str| {
+            name.to_owned()
+                .try_into()
+                .map_err(|_| Refusal::NothingQueued)
+        };
         let mut asks = Asks::Organize;
         let op = match action {
             Action::ResumeQueue => {
@@ -637,11 +641,11 @@ impl Thread {
     }
 
     /// Takes what a watch says about everything but the turns.
-    pub(crate) fn status_far(&mut self, catalog: &Catalog, status: protocol::Status) {
+    pub(crate) fn status_far(&mut self, catalog: &Catalog, status: protocol::Status, early: bool) {
         let Some(far) = &mut self.far else {
             return;
         };
-        far.current = true;
+        far.current |= !early;
         far.state = state(&status.state);
         far.attention = far.state == State::Waiting;
         if let Some(open) = status.requests.first() {

@@ -1195,14 +1195,20 @@ fn an_agent_that_arrived_is_not_called_missing_any_more() {
     let host = Host::new(&replay(TEXT, &[]));
     let thread = host.thread();
     let says = |why: &str| {
-        let error = format!("{why} You can set it up under {ACCOUNTS}.");
+        let error = format!("{why} You can set it up there under {ACCOUNTS}.");
         let _ = thread.desk(Action::FailFolder(error));
         let _ = thread.take_news();
         host.engine.set_models(host.engine.models());
         (thread.error().is_some(), thread.take_news().changed)
     };
-    assert_eq!(says("Claude Code isn’t installed."), (false, true));
-    assert_eq!(says("Codex isn’t installed."), (false, true));
+    assert_eq!(
+        says("Claude Code isn’t installed on the computer where this agent runs."),
+        (false, true)
+    );
+    assert_eq!(
+        says("Codex isn’t installed on the computer where this agent runs."),
+        (false, true)
+    );
     assert_eq!(says("Something else is wrong."), (true, false));
 }
 

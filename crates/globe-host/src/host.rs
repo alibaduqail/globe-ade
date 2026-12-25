@@ -3,8 +3,7 @@
 
 use crate::{
     connect::{self, Connect},
-    crash,
-    far,
+    crash, far,
     log::Log,
     phone::{Ask, Phone, Setup, computer_name},
     server::Server,

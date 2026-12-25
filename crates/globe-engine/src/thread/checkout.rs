@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 /// What a folder is being readied for.
 pub(super) enum Purpose {
-    Prompt(Submission),
+    Prompt(Box<Submission>),
     /// Something the owner opens, such as a terminal.
     Folder,
 }
@@ -483,7 +483,7 @@ impl Thread {
             (Ok(cwd), Some(Purpose::Folder)) => self.effects.push(Effect::Ready(cwd)),
             (Ok(cwd), Some(Purpose::Prompt(submission))) => {
                 // A failure shows in `error`.
-                let _ = self.submit_in(catalog, cwd, submission);
+                let _ = self.submit_in(catalog, cwd, *submission);
             }
             (Err(error), _) => {
                 if !self.busy() {

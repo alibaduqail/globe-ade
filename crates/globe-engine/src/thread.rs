@@ -49,8 +49,8 @@ use checkout::Preparation;
 pub use checkout::disk_lookups;
 use far::Far;
 pub use log::{Change, TurnHeader};
-pub(crate) use message::{opening, with_pictures};
 pub use message::{Message, counted};
+pub(crate) use message::{opening, with_pictures};
 pub(crate) use mirror::Live;
 pub use queue::Queue;
 pub use requests::{Reply, denial};
@@ -1017,7 +1017,7 @@ impl Thread {
             && let Ok(Some((cwd, Purpose::Prompt(submission)))) = self.in_workspace(purpose)
         {
             // A failure shows in `error`.
-            let _ = self.submit_in(catalog, cwd, submission);
+            let _ = self.submit_in(catalog, cwd, *submission);
         }
         self.changed();
     }

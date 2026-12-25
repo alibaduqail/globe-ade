@@ -261,13 +261,23 @@ impl Client {
                     self.changed(now, thread, cursor, changes, bytes);
                 }
             }
-            HostMessage::Status { watch, mut status } => {
+            HostMessage::Status { .. } | HostMessage::EarlyStatus { .. } => {
+                let early = matches!(push, HostMessage::EarlyStatus { .. });
+                let (watch, mut status) = match push {
+                    HostMessage::Status { watch, status }
+                    | HostMessage::EarlyStatus { watch, status } => (watch, status),
+                    _ => return,
+                };
                 if let Some(thread) = self.copies.watching.get(&watch).cloned() {
                     words::status(&mut status);
                     self.seen_queue(&thread, &status);
                     status.queue.prompts.truncate(WAITING);
                     status.requests.truncate(WAITING);
-                    self.tell(Told::Status { thread, status });
+                    self.tell(Told::Status {
+                        thread,
+                        status,
+                        early,
+                    });
                 }
             }
             HostMessage::List { ref watch, .. }

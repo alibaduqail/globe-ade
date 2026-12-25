@@ -812,10 +812,14 @@ impl Driver {
                 *session = Session::new();
                 (Some(false), None, 0)
             }),
-            Told::Status { thread, status } => {
+            Told::Status {
+                thread,
+                status,
+                early,
+            } => {
                 let engine = self.engine.clone();
                 self.act_there(&thread, |thread| {
-                    thread.status_far(&engine.catalog(), status);
+                    thread.status_far(&engine.catalog(), status, early);
                 });
             }
             Told::NotShown { thread, error } => {

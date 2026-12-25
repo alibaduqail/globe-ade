@@ -67,8 +67,7 @@ pub struct Entry {
     pub older: bool,
 }
 
-const NOT_INSTALLED: &str =
-    "Not installed on the computer where the agents run. Set it up there under Settings → Accounts.";
+const NOT_INSTALLED: &str = "Not installed on the computer where the agents run. Set it up there under Settings → Accounts.";
 /// What `globe-server` says instead, which has no settings to open.
 pub const NOT_ON_SERVER: &str =
     "Not installed on this server. `globe-server status` there says what to do.";
@@ -84,7 +83,10 @@ fn reason<'de, D: serde::Deserializer<'de>>(data: D) -> Result<Reason, D::Error>
 
 fn known_reason(text: &str) -> Reason {
     let known = [NOT_INSTALLED, NOT_ON_SERVER];
-    known.into_iter().find(|known| *known == text).unwrap_or(NOT_LOADED)
+    known
+        .into_iter()
+        .find(|known| *known == text)
+        .unwrap_or(NOT_LOADED)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

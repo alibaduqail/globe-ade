@@ -28,8 +28,8 @@ use globe_engine::{
 use globe_protocol::{
     self as protocol, Body, ClientMessage, ErrorCode, HostMessage, MessageId, Op, Response,
     limits::{
-        CLIENT_MESSAGE_BYTES, PENDING_CHANGES, PENDING_READS, SILENCE_LIMIT, SNAPSHOT_BYTES, WATCHES,
-        WRITE_BYTES_PER_SECOND, WRITE_LIMIT,
+        CLIENT_MESSAGE_BYTES, PENDING_CHANGES, PENDING_READS, SILENCE_LIMIT, SNAPSHOT_BYTES,
+        WATCHES, WRITE_BYTES_PER_SECOND, WRITE_LIMIT,
     },
 };
 use std::{
@@ -465,7 +465,12 @@ impl<'a> Connection<'a> {
         let text = serde_json::to_string(message).map_err(|_| Close::Now)?;
         let clock = &self.shared.clock;
         let deadline = clock.now() + write_limit(text.len());
-        let Self { socket, ended, threads, .. } = self;
+        let Self {
+            socket,
+            ended,
+            threads,
+            ..
+        } = self;
         socket
             .send(text)
             .or(async { Err(ended.next().await.into()) })
@@ -752,12 +757,13 @@ impl<'a> Connection<'a> {
         let watch = self.shared.engine.watch_threads();
         let catalog = self.shared.engine.models();
         let spaces = watch.spaces.iter();
-        // The app lists no archived thread, and a long history of them
-        // would hold up everything after it on a slow link.
+        // A desktop using Connect can restore archived threads from its sidebar.
+        // The Tailscale phone list skips the archive on its first load.
+        let archive = matches!(self.shared.way, Way::Connect(_));
         let threads: Vec<_> = watch
             .threads
             .iter()
-            .filter(|listed| !listed.summary.archived)
+            .filter(|listed| archive || !listed.summary.archived)
             .filter_map(convert::listed)
             .collect();
         let sent = threads.iter().map(|t| (t.id.clone(), t.clone())).collect();
@@ -1047,6 +1053,7 @@ mod tests {
             running_permissions: None,
             allowed_for_session: false,
             unread: false,
+            lost: None,
         }
     }
 

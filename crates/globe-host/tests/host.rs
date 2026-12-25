@@ -536,7 +536,11 @@ fn a_host_that_the_system_ends_stops_its_agents_and_saves_everything() {
     let first = records.into_iter().find(|r| r.id == threads[0].id());
     let thread = window.adopt(first.unwrap(), Model::default());
     thread.read(|t| {
-        let queued: Vec<_> = t.queue().prompts().map(|(_, text)| text).collect();
+        let queued: Vec<_> = t
+            .queue()
+            .prompts()
+            .map(|(_, prompt)| &*prompt.text)
+            .collect();
         assert_eq!(queued, ["Then this"]);
     });
     window.leave(Left::End { now: true });

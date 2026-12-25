@@ -150,7 +150,7 @@ fn sent(thread: &ThreadHandle) -> Vec<String> {
     let notices = thread.take_news().notices.into_iter();
     notices
         .filter_map(|notice| match notice {
-            Notice::Sent(text) => Some(text),
+            Notice::Sent(message) => Some(message.text),
             _ => None,
         })
         .collect()
@@ -195,7 +195,7 @@ fn a_thread_is_only_watched_while_somebody_looks() {
         .until("done", |_| thread.read(|t| t.state()) == State::Done);
     assert!(shown(&thread).is_empty() && !thread.read(|t| t.current()));
     // It has turns, though none are here, so it is no new thread.
-    assert!(!thread.read(|t| t.vacant() || t.can_set_permissions()));
+    assert!(!thread.read(|t| t.vacant() || t.can_change_permissions()));
     let look = thread.look();
     until(&thread, "current", |t| t.read(|t| t.current()));
     assert_eq!(shown(&thread), shown(&there));
@@ -304,7 +304,12 @@ fn a_prompt_waits_in_the_queue_there() {
         thread.desk(Action::Enqueue("Another.".into())),
         Err(Refusal::Sending)
     );
-    until(&thread, "queued", |t| t.queue().preview() == Some("Next."));
+    until(&thread, "queued", |t| {
+        t.queue()
+            .previews()
+            .next()
+            .is_some_and(|(_, text, _)| text == "Next.")
+    });
     until(&thread, "heard", |t| {
         t.can_queue() && t.read(|t| t.state()) == State::Running
     });
@@ -387,13 +392,13 @@ fn settings_chosen_here_go_with_the_next_prompt() {
     );
     let pair = Pair::new(&replay(&text, &[]));
     let thread = pair.new_thread();
-    let auto = Action::SetPermissions(Permissions::Auto);
+    let auto = Action::ChangePermissionsAtTheComputer(Permissions::Auto);
     assert_eq!(thread.desk(auto.clone()), Ok(Done::Yes));
     let _look = thread.look();
     thread.desk(Action::Submit("Hello.".into())).unwrap();
     until(&thread, "over", |t| finished(t, 1));
     assert_eq!(pair.there().record().permissions, Permissions::Auto);
-    assert_eq!(thread.desk(auto), Err(Refusal::Sent));
+    assert_eq!(thread.desk(auto), Err(Refusal::Elsewhere));
     let opus = Model {
         id: Some("opus".into()),
         ..Model::default()
@@ -475,30 +480,32 @@ fn paused(pair: &Pair) -> (ThreadHandle, Look) {
 
 fn waiting(thread: &ThreadHandle) -> Vec<String> {
     let queue = thread.queue();
-    queue.prompts().map(|(_, text)| text.to_owned()).collect()
+    queue
+        .prompts()
+        .map(|(_, prompt)| prompt.text.clone())
+        .collect()
 }
 
 #[test]
 fn a_paused_queue_is_edited_and_resumed_from_here() {
     let pair = Pair::new(&replay(TEXT, &[(" second (", "go")]));
     let (thread, _look) = paused(&pair);
-    let first = thread.queue().taken();
-    assert_eq!(thread.desk(Action::TakeQueued { first }), Ok(Done::Yes));
+    let first = thread.queue().previews().next().unwrap().0;
+    assert_eq!(thread.desk(Action::HoldQueued(Some(first))), Ok(Done::Yes));
     until(&thread, "given back", |t| {
         t.read(|t| t.record().draft == "One.") && t.queue().len() == 2
     });
     assert_eq!(thread.take_news().returned, ["One."]);
     // The button was drawn beside the one that is gone.
-    let late = Action::RemoveQueued { first };
+    let late = Action::RemoveQueued(first);
     assert_eq!(thread.desk(late), Ok(Done::No));
-    let first = thread.queue().taken();
-    let remove = Action::RemoveQueued { first };
+    let first = thread.queue().previews().next().unwrap().0;
+    let remove = Action::RemoveQueued(first);
     assert_eq!(thread.desk(remove), Ok(Done::Yes));
     until(&thread, "removed", |t| t.queue().len() == 1);
     assert_eq!(waiting(&pair.there()), ["Three."]);
     pair.computer.release("go");
-    let first = thread.queue().taken();
-    assert_eq!(thread.desk(Action::ResumeQueue { first }), Ok(Done::Yes));
+    assert_eq!(thread.desk(Action::ResumeQueue), Ok(Done::Yes));
     until(&thread, "finished", |t| finished(t, 2));
     assert_eq!(shown(&thread)[1].0.as_deref(), Some("Three."));
     assert_eq!(thread.error(), None);
@@ -516,8 +523,8 @@ fn a_prompt_taken_back_is_never_lost() {
             let mut pair = Pair::new(&replay(TEXT, &[(" second (", "go")]));
             let (thread, look) = paused(&pair);
             pair.road.cut_at(cut);
-            let first = thread.queue().taken();
-            thread.desk(Action::TakeQueued { first }).unwrap();
+            let first = thread.queue().previews().next().unwrap().0;
+            thread.desk(Action::HoldQueued(Some(first))).unwrap();
             pair.window.until("cut", |_| pair.road.was_cut());
             let draft = |t: &ThreadHandle| t.read(|t| t.record().draft.clone());
             if closes {
@@ -649,16 +656,18 @@ fn a_queued_prompt_outlives_a_restart_of_the_computer() {
     let file = pair.here.path().join("unsent.json");
     let kept = || fs::read_to_string(&file).unwrap();
     assert!(kept().contains("Next."));
+    let entry = thread.queue().names().next().unwrap().to_owned();
     pair.restart_computer();
     until(&thread, "paused", |t| {
         t.queue().paused() && !t.busy() && t.read(|t| t.current())
     });
     assert_eq!(thread.queue().len(), 1);
+    assert_eq!(thread.queue().names().next(), Some(entry.as_str()));
     assert_eq!(shown(&thread), shown(&pair.there()));
     assert_eq!(shown(&thread)[0].1, TurnState::Finished(Outcome::Abandoned));
     pair.computer.release("go");
     let there = pair.there();
-    there.desk(Action::ResumeQueue { first: 0 }).unwrap();
+    there.desk(Action::ResumeQueue).unwrap();
     until(&thread, "finished", |t| finished(t, 2));
     pair.window.until("known", |_| !kept().contains("Next."));
     assert!(thread.take_news().returned.is_empty());
@@ -672,7 +681,8 @@ fn a_queued_prompt_that_the_computer_does_not_know_comes_back_once() {
     let (thread, _look) = queued(&pair);
     pair.road.close();
     let there = pair.there();
-    there.desk(Action::RemoveQueued { first: 0 }).unwrap();
+    let first = there.queue().previews().next().unwrap().0;
+    there.desk(Action::RemoveQueued(first)).unwrap();
     drop(there);
     pair.restart_computer();
     pair.road.open();
@@ -763,7 +773,9 @@ fn a_draft_stays_with_its_settings() {
     assert_eq!(thread.read(|t| t.record().draft.clone()), "Not finished");
     assert_eq!(thread.choice(), opus);
     assert_eq!(thread.state(), State::Draft);
-    thread.desk(Action::KeepDraft(String::new())).unwrap();
+    thread
+        .desk(Action::KeepDraft(String::new().into()))
+        .unwrap();
     pair.reopen();
     pair.window.until("read", |_| true);
     assert!(pair.window.engine.watch_threads().threads.is_empty());
@@ -1316,13 +1328,13 @@ fn actions(thread: &ThreadHandle) -> Vec<Action> {
             request,
             reply: Reply::Allow { choices: vec![] },
         },
-        Action::ResumeQueue { first: 0 },
-        Action::TakeQueued { first: 0 },
-        Action::RemoveQueued { first: 0 },
+        Action::ResumeQueue,
+        Action::HoldQueued(Some(0)),
+        Action::RemoveQueued(0),
         Action::SetModel(thread.choice()),
         Action::SetEffort("high".into()),
         Action::StartFresh(0),
-        Action::SetPermissions(Permissions::Bypass),
+        Action::ChangePermissionsAtTheComputer(Permissions::Bypass),
         Action::OpenFolder,
         Action::CreateWorktree {
             branch: "globe/new".into(),
@@ -1331,6 +1343,22 @@ fn actions(thread: &ThreadHandle) -> Vec<Action> {
         Action::ClearError,
         Action::Report("Oh".into()),
         Action::FailFolder("Oh".into()),
+        Action::OpenTranscript,
+        Action::SetInstructions(Some(true)),
+        Action::Discard(globe_core::session::Picture {
+            file: "a.png".into(),
+            width: 1,
+            height: 1,
+        }),
+        Action::RewriteQueued {
+            number: 0,
+            text: "Changed".into(),
+        },
+        Action::AllowForSessionAtTheComputer {
+            request: globe_core::session::RequestId::new("request-1"),
+        },
+        Action::AskAgain,
+        Action::RecreateFolder,
     ];
     let mut kinds: Vec<usize> = all.iter().map(kind).collect();
     kinds.dedup();
@@ -1338,7 +1366,7 @@ fn actions(thread: &ThreadHandle) -> Vec<Action> {
     all
 }
 
-const KINDS: usize = 29;
+const KINDS: usize = 36;
 
 fn kind(action: &Action) -> usize {
     match action {
@@ -1359,18 +1387,25 @@ fn kind(action: &Action) -> usize {
         Action::Enqueue(_) => 14,
         Action::Stop => 15,
         Action::Answer { .. } => 16,
-        Action::ResumeQueue { .. } => 17,
-        Action::TakeQueued { .. } => 18,
-        Action::RemoveQueued { .. } => 19,
+        Action::ResumeQueue => 17,
+        Action::HoldQueued(_) => 18,
+        Action::RemoveQueued(_) => 19,
         Action::SetModel(_) => 20,
         Action::SetEffort(_) => 21,
         Action::StartFresh(_) => 22,
-        Action::SetPermissions(_) => 23,
+        Action::ChangePermissionsAtTheComputer(_) => 23,
         Action::OpenFolder => 24,
         Action::CreateWorktree { .. } => 25,
         Action::ClearError => 26,
         Action::Report(_) => 27,
         Action::FailFolder(_) => 28,
+        Action::OpenTranscript => 29,
+        Action::SetInstructions(_) => 30,
+        Action::Discard(_) => 31,
+        Action::RewriteQueued { .. } => 32,
+        Action::AllowForSessionAtTheComputer { .. } => 33,
+        Action::AskAgain => 34,
+        Action::RecreateFolder => 35,
     }
 }
 
@@ -1430,7 +1465,10 @@ fn no_action_of(features: &[&str]) {
                 let allowed = thread.allows(&action);
                 let organizes = matches!(kind(&action), 1 | 9..=11 | 17..=19 | 22);
                 let offered = !features.is_empty() && thread.id() == known.id();
-                let elsewhere = matches!(kind(&action), 24 | 25) || organizes && !offered;
+                let kind = kind(&action);
+                let elsewhere = matches!(kind, 24 | 25 | 30 | 32..=35)
+                    || kind == 23 && thread.id() == known.id()
+                    || organizes && !offered;
                 assert_eq!(allowed, !elsewhere, "{action:?}");
                 let acted = thread.desk(action.clone());
                 assert_eq!(acted == Err(Refusal::Elsewhere), !allowed, "{action:?}");

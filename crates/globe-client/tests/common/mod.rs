@@ -131,7 +131,7 @@ impl Tested {
                 let turns = self.copies.entry(thread).or_default();
                 changes.into_iter().for_each(|change| apply(turns, change));
             }
-            Told::Status { thread, status } => {
+            Told::Status { thread, status, .. } => {
                 self.status.insert(thread, status);
             }
             Told::Forget(thread) => {

@@ -159,10 +159,16 @@ impl Computer {
     /// to be a Git repository with a commit.
     pub fn branched(&self, record: Record) -> (ThreadHandle, PathBuf) {
         let archive = self.engine.archive().unwrap();
-        let branch = "globe/changes".to_owned();
-        let made = archive.create(&record, branch, None).recv_blocking();
-        let record = record.in_worktree(made.unwrap().unwrap().tree);
         let root = archive.worktree_root(&record);
+        let tree = globe_core::git::create(
+            &record.project,
+            &root,
+            "globe/changes",
+            None,
+            &globe_core::git::Stop::default(),
+        )
+        .unwrap();
+        let record = record.in_worktree(tree);
         (self.engine.adopt(record, Model::default()), root)
     }
 
@@ -411,15 +417,16 @@ impl Phone {
 
     /// Sends messages in one go, so that the computer has them all at once.
     pub fn send_together(&mut self, messages: &[(&str, &str, Value)]) {
+        let Socket::Plain(socket) = &mut self.socket else {
+            panic!("batch sends require a WebSocket");
+        };
         for (id, op, fields) in messages {
             let mut message = fields.clone();
             message["id"] = (*id).into();
             message["op"] = (*op).into();
-            self.socket
-                .write(Message::text(message.to_string()))
-                .unwrap();
+            socket.write(Message::text(message.to_string())).unwrap();
         }
-        self.socket.flush().unwrap();
+        socket.flush().unwrap();
     }
 
     pub fn send_binary(&mut self, bytes: Vec<u8>) {

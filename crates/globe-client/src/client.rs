@@ -121,10 +121,11 @@ pub enum Told {
         thread: ThreadId,
         changes: Vec<globe_protocol::Change>,
     },
-    /// After one of these, a watched copy is what the computer shows.
+    /// Early status can arrive while the transcript is still being sent.
     Status {
         thread: ThreadId,
         status: Status,
+        early: bool,
     },
     /// The computer would not show the thread.
     NotShown {

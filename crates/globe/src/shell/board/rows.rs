@@ -130,7 +130,7 @@ pub(super) fn rows(board: &Board, place: Place, zone: &TimeZone) -> Vec<Row> {
 
 /// Whether `#main-chat` shows it: what was written there, each step of a task,
 /// and what somebody in a thread is meant to read.
-fn in_chat(post: &Post) -> bool {
+pub(super) fn in_chat(post: &Post) -> bool {
     let step = |to| to != TaskState::Dropped && to != TaskState::Working;
     match post.fact {
         Fact::Assigned { .. } => true,
@@ -153,7 +153,8 @@ fn line(
     post: &Post,
     answers: &HashMap<u64, usize>,
 ) -> Line {
-    let asks = matches!(post.fact, Fact::Asked { .. }) || post.fact.asks_to_go_on();
+    let asks = matches!(post.fact, Fact::Asked { .. })
+        || (post.fact.asks_to_go_on() && post.task.is_none());
     let answer = || {
         if let Some(choice) = answers.get(&seq) {
             Answer::Chosen(*choice)

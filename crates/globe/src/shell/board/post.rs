@@ -3,12 +3,12 @@
 use super::{
     Board,
     channel::{Channel, Go, options},
-    rows::{self, Row, state_name},
+    rows::{self, Row, Thread},
 };
 use crate::{
     live::chunks::Body,
     logo, models,
-    press::{Press, Serial},
+    press::Serial,
     ui::{self, Shade, button},
 };
 use globe_core::readable::visible;
@@ -328,14 +328,17 @@ impl Channel {
             .px(px(18.))
             .when(index == 0, |line| line.pt(px(10.)))
             .when(last, |line| line.pb(px(12.)));
-        let seq = match &row {
-            Row::Day(date) => return line.child(self.day(*date)).into_any_element(),
+        let post_line = match row {
+            Row::Day(date) => return line.child(self.day(date)).into_any_element(),
             Row::Note { seq, text } => {
-                let time = self.board.read(cx).state().and_then(|s| s.posts.get(seq));
-                let time = time
-                    .map(|post| self::time(post.at_ms, &self.zone))
+                let time = self
+                    .board
+                    .read(cx)
+                    .state()
+                    .and_then(|s| s.posts.get(&seq))
+                    .map(|post| time(post.at_ms, &self.zone))
                     .unwrap_or_default();
-                let text = visible(text).into_owned();
+                let text = visible(&text).into_owned();
                 return line
                     .pl(px(18. + AVATAR + GAP))
                     .py(px(4.))
@@ -345,81 +348,62 @@ impl Channel {
                     .child(format!("{text} · {time}"))
                     .into_any_element();
             }
-            Row::Post { seq, .. } | Row::Question { seq, .. } => *seq,
-            Row::Card { id, .. } | Row::Prompt(id) => id.0,
+            Row::Post(post_line) => post_line,
         };
+        let seq = post_line.seq;
         let board = self.board.read(cx);
         let Some(post) = board.state().and_then(|s| s.posts.get(&seq)).cloned() else {
             return Empty.into_any_element();
         };
         let line = line.debug_selector(move || format!("post-{seq}"));
-        let row = match row {
-            Row::Card {
-                id,
-                joined,
-                state,
-                working,
-                replies,
-            } => {
-                let card = self.card(id, state, working, replies, cx);
-                self.written(joined, &post, None, card.into_any_element(), cx)
-            }
-            Row::Prompt(id) => self.prompt(id, &post, window, cx),
-            Row::Question { joined, answer, .. } => {
-                let (text, choices) = asked(board, seq, &post.fact);
-                let words = self.text(seq, post.by, &text, false, window, cx);
-                let buttons = (answer != rows::Answer::Skipped)
-                    .then(|| options(&self.board, seq, &choices, answer));
-                let content = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(5.))
-                    .child(words)
-                    .children(buttons);
-                self.written(joined, &post, None, content.into_any_element(), cx)
-            }
-            Row::Post {
-                joined, removed, ..
-            } => {
-                let words = if removed {
-                    div()
-                        .text_size(ui::pt(13.))
-                        .text_color(ui::MUTED)
-                        .child("You removed this post.")
-                } else {
-                    let text = post.fact.says().unwrap_or_default().to_owned();
-                    self.text(seq, post.by, &text, false, window, cx)
-                };
-                let words = words.debug_selector(move || format!("words-{seq}"));
-                let (moved, needs_user) = match post.fact {
-                    Fact::Moved { to, needs_user, .. } => (Some(to), needs_user),
-                    Fact::Posted { needs_user, .. } => (None, needs_user),
-                    _ => (None, false),
-                };
-                let joined = joined && moved.is_none();
-                let aside = moved.map(|to| chip(to, post.by));
-                let row = self.written(joined, &post, aside, words.into_any_element(), cx);
-                // The user finds what was meant for them while scrolling.
-                if needs_user && !removed {
-                    return line
-                        .child(
-                            div()
-                                .debug_selector(move || format!("mention-{seq}"))
-                                .mx(px(-10.))
-                                .px(px(10.))
-                                .pb(px(8.))
-                                .my(px(3.))
-                                .rounded(px(9.))
-                                .bg(ui::SELECTED)
-                                .child(row),
-                        )
-                        .into_any_element();
-                }
-                row
-            }
-            Row::Day(_) | Row::Note { .. } => return Empty.into_any_element(),
+        if let (super::Place::Task(id), Fact::Assigned { .. }) = (self.place, &post.fact) {
+            return line
+                .child(self.prompt(id, &post, window, cx))
+                .into_any_element();
+        }
+
+        let (text, choices) = if post_line.answer.is_some() {
+            asked(board, seq, &post.fact)
+        } else {
+            (post.fact.words().unwrap_or_default().to_owned(), Vec::new())
         };
-        line.child(row).into_any_element()
+        let words = if post_line.removed {
+            div()
+                .text_size(ui::pt(13.))
+                .text_color(ui::MUTED)
+                .child("You removed this post.")
+        } else {
+            self.text(seq, post.by, &text, false, window, cx)
+        };
+        let buttons = post_line
+            .answer
+            .filter(|answer| *answer != rows::Answer::Skipped)
+            .map(|answer| options(&self.board, seq, &choices, answer));
+        let content = div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .child(words.debug_selector(move || format!("words-{seq}")))
+            .children(post_line.thread.map(|thread| self.card(thread, cx)))
+            .children(buttons);
+        let row = self.written(
+            post_line.joined,
+            &post,
+            None,
+            content.into_any_element(),
+            cx,
+        );
+        let needs_user = post_line.answer.is_some()
+            || match post.fact {
+                Fact::Posted { needs_user, .. } | Fact::Moved { needs_user, .. } => needs_user,
+                _ => false,
+            };
+        line.when(needs_user && !post_line.removed, |line| {
+            line.debug_selector(move || format!("mention-{seq}"))
+                .bg(ui::SELECTED)
+        })
+        .child(row)
+        .into_any_element()
     }
 
     fn day(&self, date: Date) -> Div {
@@ -439,72 +423,33 @@ impl Channel {
             .child(rule())
     }
 
-    fn card(
-        &self,
-        id: TaskId,
-        state: TaskState,
-        working: bool,
-        replies: usize,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let board = self.board.read(cx);
-        let (title, doing) = board.task(id).map_or_else(Default::default, |task| {
-            (visible(&task.title).into_owned(), rows::doing(task))
-        });
-        let agent = Agent::Task(id);
-        let name = board.label(agent);
+    fn card(&self, thread: Thread, cx: &mut Context<Self>) -> impl IntoElement {
+        let Thread {
+            id,
+            state,
+            working,
+            doing,
+            replies,
+        } = thread;
         let count = match replies {
             0 => "No replies".into(),
             1 => "1 reply".to_owned(),
             count => format!("{count} replies"),
         };
-        div()
-            .id(("task-card", id.0))
-            .debug_selector(move || format!("task-card-{id}"))
-            .role(Role::Button)
-            .aria_label(format!("Task: {title}, {name}, {doing}, {count}"))
-            .tab_index(0)
-            .focus_visible(|s| s.border_color(rgba(0xffffffb0)))
-            .mt(px(4.))
-            .max_w(px(520.))
-            .px(px(13.))
-            .py(px(10.))
-            .flex()
-            .flex_col()
-            .gap(px(5.))
-            .rounded(px(11.))
-            .border_1()
-            .border_color(ui::BORDER)
-            .bg(rgba(0xffffff0a))
-            .cursor_pointer()
-            .hover(|s| s.bg(ui::HOVER))
+        button(format!("task-card-{id}"), format!("Thread T{id}"))
+            .small()
+            .gap(px(7.))
+            .child(state_dot(state, working))
+            .child(format!("Thread T{id}"))
             .child(
                 div()
-                    .line_clamp(2)
-                    .text_size(ui::pt(14.))
-                    .line_height(ui::pt(19.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(title),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(7.))
-                    .text_size(ui::pt(12.))
                     .text_color(ui::MUTED)
-                    .child(state_dot(state, working))
-                    .child(who(board, agent))
-                    .child(div().flex_shrink_0().child(format!("· {doing}")))
-                    .child(div().flex_1())
-                    .child(div().flex_shrink_0().text_color(ui::ACCENT).child(count)),
+                    .child(format!("{doing} · {count}")),
             )
-            .acts_on((board_id(&self.board), Serial(id.0 as usize)))
-            .on_click(
-                cx.listener(|_, (_, Serial(id)): &(EntityId, Serial), _, cx| {
-                    cx.emit(Go::To(super::Place::Task(TaskId(*id as u64))));
-                }),
-            )
+            .acts_on(Serial(id.0 as usize))
+            .on_click(cx.listener(|_, id: &Serial, _, cx| {
+                cx.emit(Go::To(super::Place::Task(TaskId(id.0 as u64))));
+            }))
     }
 
     /// All that the agent was told, since the user may want to check it.
@@ -555,26 +500,6 @@ pub(super) fn asked(board: &Board, seq: u64, fact: &Fact) -> (String, Vec<String
             vec!["Go on".into(), "Stop here".into()],
         ),
     }
-}
-
-fn board_id(board: &Entity<Board>) -> EntityId {
-    board.entity_id()
-}
-
-/// What a report did to its task.
-fn chip(to: TaskState, by: By) -> Div {
-    let words = match (to, by) {
-        (TaskState::Assigned, _) => "Sent back",
-        (to, _) => state_name(to),
-    };
-    div()
-        .flex_shrink_0()
-        .px(px(7.))
-        .rounded(px(5.))
-        .bg(Rgba::from(state_color(to)).opacity(0.16))
-        .text_size(ui::pt(11.))
-        .text_color(state_color(to))
-        .child(words)
 }
 
 pub(super) fn now_ms() -> u64 {

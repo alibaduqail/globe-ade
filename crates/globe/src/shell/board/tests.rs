@@ -120,7 +120,7 @@ fn a_new_link_says_who_works_where_and_sends_again_what_was_not_heard(cx: &mut T
 }
 
 #[gpui::test]
-fn a_mention_is_seen_where_it_was_written(cx: &mut TestAppContext) {
+fn a_mention_seen_in_the_channel_is_also_seen_in_its_thread(cx: &mut TestAppContext) {
     let (shell, cx) = open(cx);
     let mut script = script(&shell, cx, 0);
     let task = script.assign("builder", "Add a health check");
@@ -136,10 +136,9 @@ fn a_mention_is_seen_where_it_was_written(cx: &mut TestAppContext) {
     hear(&shell, cx, [script.board()]);
     let board = board(&shell, cx, 0);
     let mut see = |place| board.update(cx, |board, cx| board.see(place, cx));
-    // The one in the task holds back what is saved.
-    assert_eq!(see(Place::Main), Some(here));
+    assert_eq!(see(Place::Main), Some(last));
     assert_eq!(see(Place::Main), None);
-    assert_eq!(see(Place::Task(TaskId(task))), Some(last));
+    assert_eq!(see(Place::Task(TaskId(task))), None);
     assert!(here < there && there < last);
     assert_eq!(needs(&shell, cx, 0), []);
 }
@@ -388,12 +387,12 @@ fn a_question_takes_one_answer_and_shows_it(cx: &mut TestAppContext) {
     let rows = shell.read_with(cx, |shell, cx| {
         shell.open_channel().unwrap().read(cx).rows.clone()
     });
-    let chosen = |seq, at, joined| Row::Question {
-        seq,
-        joined,
-        answer: Answer::Chosen(at),
+    let chosen = |seq, at| {
+        rows.iter().any(|row| {
+        matches!(row, Row::Post(line) if line.seq == seq && line.joined && line.answer == Some(Answer::Chosen(at)))
+    })
     };
-    assert!(rows.contains(&chosen(first, 0, true)) && rows.contains(&chosen(second, 1, true)));
+    assert!(chosen(first, 0) && chosen(second, 1));
 }
 
 #[gpui::test]
@@ -410,18 +409,26 @@ fn a_task_is_one_card_that_opens_its_thread(cx: &mut TestAppContext) {
     };
     script.add(By::Task(id), report(TaskState::Ready, "Added GET /health."));
     hear(&shell, cx, script.news());
-    let card = Row::Card {
-        id,
-        joined: true,
-        state: TaskState::Ready,
-        working: true,
-        replies: 1,
-    };
     let rows = shell.read_with(cx, |shell, cx| {
         shell.open_channel().unwrap().read(cx).rows.clone()
     });
-    assert_eq!(rows.iter().filter(|row| **row == card).count(), 1);
-    assert_eq!(rows.len(), 4, "a day, two posts and the card: {rows:?}");
+    let cards: Vec<_> = rows
+        .iter()
+        .filter_map(|row| match row {
+            Row::Post(line) => line.thread.as_ref(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].id, id);
+    assert_eq!(cards[0].state, TaskState::Ready);
+    assert!(cards[0].working);
+    assert_eq!(cards[0].replies, 1);
+    assert_eq!(
+        rows.len(),
+        5,
+        "a day, three posts and the assignment: {rows:?}"
+    );
 
     click(cx, "task-card-3");
     assert!(shows(cx, "task-thread"));
@@ -797,6 +804,7 @@ fn a_mention_leaves_once_the_user_answered_there(cx: &mut TestAppContext) {
     let options = vec!["Yes".to_owned()];
     let text = "Merge it?".into();
     let question = script.add(By::Main, Fact::Asked { text, options });
+    cx.deactivate_window();
     hear(&shell, cx, script.news());
     click(cx, "needs");
     let row = cx.debug_bounds("need-4").unwrap();
@@ -827,7 +835,7 @@ fn posts_in_a_row_show_their_author_once(cx: &mut TestAppContext) {
     let joined = shell.read_with(cx, |shell, cx| {
         let channel = shell.open_channel().unwrap();
         let rows = channel.read(cx).rows.iter().filter_map(|row| match row {
-            Row::Post { joined, .. } | Row::Card { joined, .. } => Some(*joined),
+            Row::Post(line) => Some(line.joined),
             _ => None,
         });
         rows.collect::<Vec<_>>()
@@ -889,7 +897,7 @@ fn an_agent_goes_by_the_seat_it_runs_as(cx: &mut TestAppContext) {
     let joined = shell.read_with(cx, |shell, cx| {
         let rows = &shell.open_channel().unwrap().read(cx).rows;
         let rows = rows.iter().filter_map(|row| match row {
-            Row::Post { joined, .. } => Some(*joined),
+            Row::Post(line) => Some(line.joined),
             _ => None,
         });
         rows.collect::<Vec<_>>()

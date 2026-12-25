@@ -213,7 +213,7 @@ impl Channel {
         if !self.whole.remove(&seq) {
             self.whole.insert(seq);
         }
-        let is = |row: &Row| matches!(row, Row::Post { seq: at, .. } | Row::Question { seq: at, .. } if *at == seq);
+        let is = |row: &Row| matches!(row, Row::Post(line) if line.seq == seq);
         if let Some(at) = self.rows.iter().position(is) {
             self.list.remeasure_items(at..at + 1);
         }

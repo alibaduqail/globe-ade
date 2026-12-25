@@ -340,7 +340,7 @@ impl Shell {
                     Feed::Created(thread) => shell.show_created(&thread, window, cx),
                     Feed::Lost => shell.lost(window, cx),
                     Feed::Host(said) => {
-                        if let Ok(status) = serde_json::from_value(said) {
+                        if let Ok(globe_host::Said::Phone(status)) = serde_json::from_value(said) {
                             shell.phone.update(cx, |phone, cx| phone.report(status, cx));
                         }
                     }

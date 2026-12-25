@@ -16,6 +16,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 mod tools;
+mod wire;
 mod words;
 
 use crate::{models::Model, saved_file};
@@ -24,9 +25,9 @@ use globe_core::runtime::Permissions;
 use log::Log;
 use serde::{Deserialize, Serialize};
 pub use state::{
-    Agent, By, End, Fact, Main, Post, Question, Refusal, State, Task, TaskId, TaskState,
+    Agent, By, End, Entry, Fact, Main, Post, Question, Refusal, State, Task, TaskId, TaskState,
 };
-use state::{Entry, TEXT, fits};
+use state::{TEXT, fits};
 use std::{
     collections::{BTreeSet, HashSet},
     fs, io,
@@ -36,6 +37,7 @@ use std::{
 };
 pub use tools::{Who, tools};
 use uuid::Uuid;
+pub use wire::{Say, Told};
 
 /// An agent that the user defined for a space.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

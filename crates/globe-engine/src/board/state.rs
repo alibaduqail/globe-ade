@@ -483,7 +483,7 @@ impl State {
     }
 
     /// Adds an entry. One that isn't allowed keeps its number and changes nothing.
-    pub(super) fn apply(&mut self, entry: &Entry) {
+    pub fn apply(&mut self, entry: &Entry) {
         self.last = self.last.max(entry.seq);
         if entry.by == By::User {
             self.ids.insert(entry.id.clone());

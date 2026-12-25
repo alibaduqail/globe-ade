@@ -2,9 +2,9 @@
 //! windows, and know when to stop.
 
 use crate::{
-    agents,
+    Asked, Said, agents,
     log::Log,
-    phone::{Ask, Phone, Setup},
+    phone::{Phone, Setup},
     socket::{same_user, socket_path},
 };
 use globe_engine::{
@@ -134,15 +134,14 @@ fn serve(options: Options) -> io::Result<()> {
     };
     let window = engine.clone();
     let phone = Arc::new(Phone::start(engine.clone(), setup, move |status| {
-        if let Ok(status) = serde_json::to_value(status) {
-            window.tell_window_of_host(status);
+        if let Ok(said) = serde_json::to_value(Said::Phone(status.clone())) {
+            window.tell_window_of_host(said);
         }
     }));
     let asked = phone.clone();
-    engine.on_window_ask(move |ask| {
-        if let Ok(ask) = serde_json::from_value::<Ask>(ask) {
-            asked.ask(ask);
-        }
+    engine.on_window_ask(move |ask| match serde_json::from_value(ask) {
+        Ok(Asked::Phone(ask)) => asked.ask(ask),
+        Ok(Asked::Board(_)) | Err(_) => {}
     });
 
     let (left, gone) = mpsc::channel();

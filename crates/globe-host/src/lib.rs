@@ -23,6 +23,8 @@ mod tools;
 pub use host::{Options, main, run};
 pub use socket::{connect, socket_path};
 
+use globe_engine::board::{Say, Told};
+use serde::{Deserialize, Serialize};
 use std::{
     io,
     os::unix::fs::MetadataExt,
@@ -30,6 +32,20 @@ use std::{
     process::{Command, Stdio},
     thread,
 };
+
+/// What a window asks of the host itself, as `Engine::ask_host` takes it.
+#[derive(Serialize, Deserialize)]
+pub enum Asked {
+    Phone(phone::Ask),
+    Board(Say),
+}
+
+/// What the host says for itself, as `Feed::Host` brings it.
+#[derive(Serialize, Deserialize)]
+pub enum Said {
+    Phone(phone::Status),
+    Board(Told),
+}
 
 /// Tells this build of Globe from any other, so that a window never links to a
 /// host that reads the link differently. Read it at the start, before an update

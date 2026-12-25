@@ -16,7 +16,10 @@ use globe_engine::{
     models::Model,
     thread::{Action, State},
 };
-use globe_host::phone::{Ask, Link, Pairing, Status};
+use globe_host::{
+    Asked, Said,
+    phone::{Ask, Link, Pairing, Status},
+};
 use serde_json::Value;
 use std::{
     env, fs,
@@ -531,7 +534,9 @@ fn told(feed: &async_channel::Receiver<Feed>, wanted: impl Fn(&Status) -> bool) 
     until("status of phone access", || {
         while let Ok(heard) = feed.try_recv() {
             if let Feed::Host(value) = heard {
-                let status: Status = serde_json::from_value(value).unwrap();
+                let Said::Phone(status) = serde_json::from_value(value).unwrap() else {
+                    continue;
+                };
                 if wanted(&status) {
                     found = Some(status);
                 }
@@ -588,7 +593,7 @@ fn phone_on(fixture: &mut Fixture) -> (usize, u16, String) {
     let host = fixture.host();
     let first = window(&data);
     let feed = first.feed();
-    let ask = |ask: Ask| first.ask_host(serde_json::to_value(ask).unwrap());
+    let ask = |ask: Ask| first.ask_host(serde_json::to_value(Asked::Phone(ask)).unwrap());
     ask(Ask::Switch(true));
     let ready = told(&feed, |s| matches!(s.link, Link::Ready(_)));
     ask(Ask::Pair);

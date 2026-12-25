@@ -68,7 +68,7 @@ impl Thread {
                     if self.decline_carries_reply() {
                         message = denial(&reason);
                     } else {
-                        self.enqueue(catalog, &reason)?;
+                        self.enqueue(catalog, reason)?;
                     }
                 }
                 Decision::Deny { message }

@@ -50,6 +50,7 @@ impl Requests {
             input,
             description: reason.clone(),
             grants,
+            why: Default::default(),
         };
         let (ask, reply) = match method {
             "item/commandExecution/requestApproval" => {
@@ -126,6 +127,12 @@ impl Requests {
             call: ToolCallId::new(id),
             ask,
         }))
+    }
+
+    pub fn withdraw_all(&mut self) -> impl Iterator<Item = Event> {
+        self.open.drain(..).map(|pending| Event::RequestWithdrawn {
+            request: pending.request,
+        })
     }
 
     pub fn withdraw(&mut self, wire_id: &Value) -> Option<Event> {

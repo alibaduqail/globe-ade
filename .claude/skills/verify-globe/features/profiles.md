@@ -1,6 +1,6 @@
 # Space profiles and model selection
 
-Click the space name and choose **Edit this space…**, or click the selected icon at the bottom of the sidebar. Give the project a name, symbol and model for new threads. Leave the name blank to use the folder name. **Settings → Spaces** also lets you reorder projects. Theme colors remain under **Appearance**. Account sign-ins apply across spaces.
+Click the space name and choose **Edit space…**, or click the selected icon at the bottom of the sidebar, or press ⇧⌘E. Give the project a name, symbol and model for new threads. Leave the name blank to use the folder name. **Settings → Spaces** also lets you reorder projects. Theme colors remain under **Appearance**. Account sign-ins apply across spaces.
 
 Swipe sideways over the sidebar, use **Control+Tab** and **Control+Shift+Tab**, or press **Command+1** through **Command+9**. Check that the sidebar moves while the content frame stays in place. **Pin** keeps a thread at the top of its own space. The active space and each project's last selected saved thread should return after reopening.
 

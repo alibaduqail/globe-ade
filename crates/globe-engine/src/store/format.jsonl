@@ -13,6 +13,7 @@
 {"BlockCompleted":{"block":3,"content":{"ToolCall":{"call":"c","name":"Bash","input":{"command":"ls"}}},"aborted":false}}
 {"ToolFinished":{"call":"c","output":"a.txt","is_error":false}}
 {"RequestOpened":{"request":"r","call":"c","ask":{"Permission":{"tool":"Bash","input":{"command":"ls"},"description":null,"grants":[]}}}}
+{"RequestOpened":{"request":"w","call":"c","ask":{"Permission":{"tool":"Bash","input":{"command":"make install"},"description":null,"grants":[],"why":{"reason":"Outside","path":"/etc/hosts"}}}}}
 {"RequestOpened":{"request":"q","call":"c","ask":{"Question":{"questions":[{"text":"Which?","header":null,"options":[{"label":"A","description":"First"}],"multi_select":false}],"input":{}}}}}
 {"RequestWithdrawn":{"request":"r"}}
 {"TurnFinished":{"outcome":"Completed"}}
@@ -24,3 +25,11 @@
 {"ProcessExited":{"code":0}}
 {"ProcessExited":{"code":null}}
 {"Unrecognized":{"kind":"new"}}
+{"CutOff":{"reason":"It exited"}}
+{"SubagentBlock":{"parent":"c","block":4,"content":{"Text":"Found it"},"aborted":false}}
+{"Background":{"tasks":[{"id":"t","description":"Build","call":"c"},{"id":"u","description":"","call":null}]}}
+"TurnUnprompted"
+{"Retrying":{"reason":"It is overloaded.","attempt":[4,10]}}
+{"Retrying":{"reason":"It is overloaded.","attempt":null}}
+"Stopped"
+{"Attached":{"pictures":[{"file":"p.png","width":2,"height":1}]}}

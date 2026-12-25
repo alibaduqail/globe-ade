@@ -84,7 +84,7 @@ The host sends an object with a `type`:
 | `reply` | Answer to the message with the same `id`. It has `result` or `error` |
 | `error` | A problem with the connection, not with one message. The host closes after it |
 | `list`, `put_space`, `remove_space`, `put_thread`, `remove_thread` | Pushes of a thread list watch |
-| `snapshot`, `changes`, `status` | Pushes of a thread watch |
+| `early_status`, `snapshot`, `changes`, `status` | Pushes of a thread watch |
 
 A push has `watch`, which is the `id` of the message that opened the watch. The host sends the reply to that message before the first push. Match replies by `id`. Don't depend on their order.
 
@@ -153,7 +153,7 @@ A closed connection ends all its watches. A disconnect never stops a turn.
 
 ```json
 {"id":"00000000-0000-4000-8000-000000000015","op":"list_models"}
-{"type":"reply","id":"00000000-0000-4000-8000-000000000015","result":{"kind":"models","groups":[{"name":"Claude","state":"ready","models":[{"model":{"provider":"claude","id":"opus"},"name":"Opus","efforts":["low","medium","high"],"effort_if_unset":"high","older":false}]},{"name":"Codex","state":"failed","reason":"Not installed. Open Settings → AI subscriptions.","models":[]}]}}
+{"type":"reply","id":"00000000-0000-4000-8000-000000000015","result":{"kind":"models","groups":[{"name":"Claude","state":"ready","models":[{"model":{"provider":"claude","id":"opus"},"name":"Opus","efforts":["low","medium","high"],"effort_if_unset":"high","older":false}]},{"name":"Codex","state":"failed","reason":"Not installed. Open Settings → Accounts.","models":[]}]}}
 ```
 
 A group's `state` is `loading`, `ready` or `failed`. A failed group has a `reason`.
@@ -272,7 +272,7 @@ Send one every 5 seconds. If nothing arrives for 15 seconds, the connection is l
 
 ## The thread list
 
-`watch_threads` first pushes `list`, which holds every space and thread. It replaces what the app had. After that the host pushes single changes. Each replaces one entry by `id`, or removes it.
+`watch_threads` first pushes `list`, which holds every space, and every thread that isn't archived. It replaces what the app had. After that the host pushes single changes, also when a thread is archived. Each replaces one entry by `id`, or removes it.
 
 ```json
 {"type":"put_space","watch":"00000000-0000-4000-8000-000000000010","space":{"id":"space-2","name":"tides","symbol":"☾","colors":["#7df2d5","#81caff"],"model":{"provider":"codex","id":"gpt-codex"}}}
@@ -301,7 +301,7 @@ The states use the same words as the computer:
 
 | `state` | Show |
 | --- | --- |
-| `preparing` | The text in `step`, such as "Creating worktree…" |
+| `preparing` | The text in `step`, such as "Making the copy…" |
 | `running` | Running |
 | `waiting` | Waiting |
 | `stopping` | Stopping |
@@ -314,21 +314,22 @@ The states use the same words as the computer:
 
 ## One thread
 
-A thread watch pushes three things:
+A thread watch pushes:
 
 - `snapshot` has the latest [page](#pages) of turns, and `earlier` says whether there are more. It replaces everything you hold for the thread, including older turns you loaded.
 - `changes` has small changes to apply in order. One message can cover many events.
 - `status` has everything else. Each one replaces the last.
+- `early_status` is the same as `status`, and comes ahead of the transcript when a watch opens on an open request. On a slow link the user can answer before the rest is in. What it says about turns and the queue is newer than the turns you hold, so don't take the thread as caught up, or as read, until `status` follows. An app that doesn't know it can ignore it.
 
 ### Pages
 
-A page ends at 20 turns or at 512 KiB of turns, whichever comes first. It always has at least the newest turn, so one large turn can make it larger. `earlier` is true when older turns were left out.
+A page ends at 20 turns or at 64 KiB of turns, whichever comes first. It always has at least the newest turn, so one large turn can make it larger. In a turn that is over 64 KiB on its own, older tool calls keep only 256 bytes of `input` and of `output`. `earlier` is true when older turns were left out.
 
 The host gives each message 10 seconds to go out, and one more second for each 32 KiB of it.
 
 ### Turns
 
-A turn has `id`, `prompt`, `prompt_id`, `state` and `items`. `prompt` is absent for a turn that the agent started itself. `prompt_id` is present if a phone sent the prompt.
+A turn has `id`, `prompt`, `prompt_id`, `pictures`, `state` and `items`. `prompt` is absent for a turn that the agent started itself. `prompt_id` is present if a phone sent the prompt. `pictures` is how many pictures the user at the computer added to the prompt. It is absent without any, and a prompt that has some can be empty. The pictures themselves stay on the computer, and a phone can't add any.
 
 | Turn `state` | Meaning |
 | --- | --- |
@@ -373,7 +374,7 @@ Ignore `put_item` and `append` for a turn or item that you don't hold.
 | --- | --- |
 | `state` | The thread's state, as in the list, with `step` while preparing |
 | `error` | Text to show, if something went wrong |
-| `queue` | `prompts` that wait, and `paused`. A paused queue waits for the user on the computer |
+| `queue` | `prompts` that wait, each with `text` and the count of its `pictures`, and `paused`. A paused queue waits for the user on the computer |
 | `requests` | Open requests, oldest first |
 | `settings` | The model, effort and permissions the thread shows now, which the next prompt runs with. Send them as `seen` |
 | `running_permissions` | Present only while a reply runs with other permissions than `settings.permissions`, because the person at the computer changed them during it |
@@ -402,27 +403,29 @@ A cursor is `{"run": ..., "seq": ...}`. Treat it as opaque. `run` changes each t
 
 1. Save the thread and its cursor together, in one step. Move the cursor only after you have applied a whole message.
 2. After a reconnect, sign in and watch again. Send the cursor in `after`.
-3. The host replies `done`. Then it sends exactly one of `changes` or `snapshot`, and then `status`. `changes` can be empty if you missed nothing.
-4. A `snapshot` means the host can't replay from your cursor. Replace your copy.
+3. The host replies `done`. If a request is open it sends `early_status`. Then it sends exactly one of `changes` or `snapshot`, and then `status`. `changes` can be empty if you missed nothing.
+4. A `snapshot` means the host can't replay from your cursor, or that a page is less to send than all you missed. Replace your copy.
 
 The thread list has no cursor. Each watch starts with a full `list`.
 
-The host never waits for a slow phone. It drops the connection, and the app catches up.
+The host never waits for a slow phone. It drops the connection, and the app catches up. It joins the changes of a streaming reply and sends them about ten times a second. A new `status` goes out at once, with the changes before it.
 
 Reconnect like this:
 
-- Try again after 0.25 seconds. Then wait from 1 second, with random spread, up to 300 seconds.
-- Start over after 30 seconds connected.
+- Watch the thread on screen before the thread list, which can be long.
+- Try again after 0.25 seconds. Then wait from 1 second, with random spread, up to 15 seconds. After `too_many_connections`, go up to 300 seconds.
+- Start over after 5 seconds connected.
 - Allow 15 seconds to connect.
-- Retry at once when the app comes to the front or the network returns.
-- Back from more than 10 seconds in the background, check the connection with a ping and a 1.5 second limit.
+- Retry at once when the app comes to the front, or when the network returns or changes.
+- While the phone says it is offline, still try every 30 seconds. It is often wrong.
+- Back from more than 10 seconds in the background, check the connection with a ping and a 1.5 second limit. After more than 15 seconds the host has dropped it, so connect again at once.
 - Don't retry a refused sign-in.
 
 Cached threads can be shown offline. Mark them as old.
 
 ## Retries
 
-The `id` of a change is also its idempotency id. Never use one `id` for two different changes. Never repeat a change without the user. After a reconnect, ask with `outcome` first, then offer to retry. If the outcome is unknown, say so.
+The `id` of a change is also its idempotency id. Never use one `id` for two different changes. Never repeat a change without the user. After a reconnect, ask with `outcome` first, also for an answer or a Stop, then offer to retry. If the outcome is unknown, say so.
 
 | Operation | Safe to send again |
 | --- | --- |
@@ -510,8 +513,8 @@ The pairing code, device lifetime and ping times come from [T3 Code](https://git
 | `seq` | 2^53 - 1 | Both |
 | Ping | Every 5 seconds | App sends, host replies |
 | Silence before a drop | 15 seconds | Both |
-| Tool `input` or `output` | 4 KiB (4,096 bytes of UTF-8) | Host |
-| Turns in a snapshot or a `load_earlier` reply | 20, or 512 KiB of turns, and always at least one | Host |
+| Tool `input` or `output` | 4 KiB (4,096 bytes of UTF-8), or 256 bytes for older calls of a turn over 64 KiB | Host |
+| Turns in a snapshot or a `load_earlier` reply | 20, or 64 KiB of turns, and always at least one | Host |
 | Wrong codes, over all connections | 5, then the code is dead | Host |
 | Connections at once | 8 | Host |
 | Watches of one connection | 16 | Host |
@@ -545,7 +548,7 @@ Each file in `fixtures/remote-protocol/` is one exchange. Each line is `{"from":
 | `stream-reply` | Open a thread, send a prompt, watch the reply arrive |
 | `load-earlier` | Load older turns |
 | `start-thread` | List models and start a thread |
-| `permission-allowed` | Allow a request |
+| `permission-allowed` | Open a thread that waits for an answer, and allow the request |
 | `permission-denied` | Deny with a message |
 | `permission-closed` | The computer answered first |
 | `question-answered` | Answer two questions |

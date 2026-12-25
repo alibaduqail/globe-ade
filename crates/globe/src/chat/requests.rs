@@ -1,8 +1,11 @@
 //! Every button acts on the request it was drawn for. Recheck the id if the
 //! model changed before redraw.
-use super::{Chat, view::button};
-use crate::press::Press;
-use globe_core::session::{Ask, RequestId};
+use super::{
+    Chat,
+    request_card::{self, Body, Read},
+};
+use crate::ui::{self, button};
+use globe_core::session::{Ask, Question, RequestId};
 use globe_engine::thread::{Action, Reply, Thread};
 use gpui::{prelude::*, *};
 
@@ -39,10 +42,16 @@ impl Chat {
 
     /// What sending a reply to the open request does.
     pub(super) fn decline_name(&self) -> &'static str {
-        if self.thread.read(Thread::decline_carries_reply) {
-            "Deny and send"
-        } else {
-            "Deny and queue"
+        let (sends, asks) = self.thread.read(|thread| {
+            let request = thread.record().session.requests().first();
+            let asks = request.is_some_and(|r| matches!(r.ask, Ask::Question { .. }));
+            (thread.decline_carries_reply(), asks)
+        });
+        match (asks, sends) {
+            (false, true) => "Deny and send",
+            (false, false) => "Deny and queue",
+            (true, true) => "Skip and send",
+            (true, false) => "Skip and queue",
         }
     }
 
@@ -80,169 +89,179 @@ impl Chat {
         self.hear(window, cx);
     }
 
+    /// An answer from a button or a key, which goes out only if it can be meant
+    /// for the request on the card.
+    pub(super) fn press_answer(
+        &mut self,
+        id: &RequestId,
+        verdict: Verdict,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let allows = verdict != Verdict::Deny;
+        if self.takes_answer(id, cx) && !(allows && !self.can_allow(id)) {
+            self.answer(id, verdict, window, cx);
+            // Tab may have brought the focus to a button that is gone now.
+            self.compose(window, cx);
+        }
+    }
+
+    /// Whether the card has been read to its end, and says all there is to say.
+    pub(super) fn can_allow(&self, id: &RequestId) -> bool {
+        let card = self.card.as_ref().filter(|card| card.request == *id);
+        card.is_some_and(|card| card.complete() && card.read.get() == Read::ToTheEnd)
+    }
+
+    /// Whether every question has a choice.
+    fn chosen(&self, questions: &[Question]) -> bool {
+        !questions.is_empty()
+            && self.choices.len() == questions.len()
+            && self.choices.iter().all(|set| !set.is_empty())
+    }
+
     pub(super) fn request_panel(
-        &self,
+        &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
-        let request = self.thread.read(|thread| {
-            let open = thread.busy() && !thread.stopping() && thread.pending().is_none();
-            let first = thread.record().session.requests().first();
-            first.filter(|_| open).cloned()
-        })?;
-        let mut offered = Vec::new();
-        let mut content = div()
-            .id("content")
-            .debug_selector(|| "request-text".into())
-            .min_h_0()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap(px(6.));
+        self.prepare_card(cx);
+        let card = self.card.as_ref()?;
+        let id = card.request.clone();
         let provider = self.thread.read(Thread::active_provider).name();
-        let (label, ready) = match &request.ask {
-            Ask::Permission {
-                tool,
-                input,
-                description,
-                grants,
-            } => {
-                offered = grants.clone();
-                let folder = self.working_directory();
-                let input = globe_core::readable::blocks(input, &[&folder]);
-                let tool = globe_core::readable::visible(tool);
-                // A description that the input also holds is drawn once.
-                let description = description
-                    .as_deref()
-                    .map(|d| globe_core::readable::visible(d).into_owned());
-                let description = description.filter(|d| input.iter().all(|b| b.text != *d));
-                content = content
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(format!("Allow {provider} to use {tool}?",)),
-                    )
-                    .when_some(description.clone(), |s, d| s.child(d))
-                    .child(crate::readable::all(input));
-                ("Allow once", true)
-            }
-            Ask::Question { questions, .. } => {
-                for (i, q) in questions.iter().enumerate() {
-                    content = content.child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(q.text.clone()),
-                    );
-                    for (j, option) in q.options.iter().enumerate() {
-                        let label = option.label.clone();
-                        let selected = self.choices.get(i).is_some_and(|set| set.contains(&label));
-                        let multi = q.multi_select;
-                        content = content.child(
-                            div()
-                                .id(SharedString::from(format!("choice-{i}-{j}")))
-                                .debug_selector(move || format!("choice-{i}-{j}"))
-                                .flex_shrink_0()
-                                .cursor_pointer()
-                                .rounded(px(6.))
-                                .px(px(9.))
-                                .py(px(6.))
-                                .bg(rgba(if selected { 0xbbacff44 } else { 0xffffff10 }))
-                                .hover(|s| s.bg(rgba(0xffffff22)))
-                                .child(format!(
-                                    "{} {}",
-                                    if selected {
-                                        "✓"
-                                    } else if multi {
-                                        "□"
-                                    } else {
-                                        "○"
-                                    },
-                                    label
-                                ))
-                                .when_some(option.description.clone(), |s, d| {
-                                    s.child(div().text_color(rgb(0xc3c1cf)).child(d))
-                                })
-                                .acts_on(request.id.clone())
-                                .on_click(cx.listener(move |this, id, _, cx| {
-                                    if this.thread.request_id().as_ref() != Some(id) {
-                                        return;
-                                    }
-                                    if this.choices.len() <= i {
-                                        this.choices.resize_with(i + 1, Vec::new)
-                                    }
-                                    let set = &mut this.choices[i];
-                                    if !multi {
-                                        set.clear();
-                                    }
-                                    if set.contains(&label) {
-                                        set.retain(|v| v != &label)
-                                    } else {
-                                        set.push(label.clone())
-                                    }
-                                    cx.notify();
-                                })),
-                        );
-                    }
-                }
-                (
-                    "Answer",
-                    !questions.is_empty()
-                        && self.choices.len() == questions.len()
-                        && self.choices.iter().all(|s| !s.is_empty()),
-                )
-            }
+        let others = self
+            .thread
+            .read(|thread| thread.record().session.requests().len())
+            .saturating_sub(1);
+        // More than the transcript above gets, but not in a small window.
+        let height = window.viewport_size().height;
+        let room = (height * 0.6).min(height - px(300.)).max(height * 0.4);
+        let asks: SharedString = match &card.body {
+            Body::Permission { asks, .. } => asks.clone(),
+            Body::Question { .. } => "a question".into(),
         };
-        let label = format!("{label}  {}", crate::shell::allow_keys(cx));
-        // Under the request itself, so that a small window shows that first.
-        if !offered.is_empty() {
-            content = content.child(self.session_offer(&offered));
-        }
-        let session = (!offered.is_empty()).then(|| self.session_button(&request.id, window, cx));
+        let content = match &card.body {
+            Body::Permission { rows, scroll, .. } => {
+                // The lines above and below the text take the rest.
+                let room = room - px(120.);
+                request_card::permission(rows, scroll, &card.read, room, window, cx)
+            }
+            Body::Question { questions, scroll } => self
+                .questions(&id, questions, scroll, cx)
+                .child(request_card::end(card.read.clone()))
+                .into_any_element(),
+        };
+        let offers = matches!(card.body, Body::Permission { offers: true, .. });
+        let answered = match &card.body {
+            Body::Permission { .. } => None,
+            Body::Question { questions, .. } => Some(self.chosen(questions)),
+        };
+        let partly = card.read.get() == Read::Partly;
+        // The text of the request needs the room more than the buttons do.
+        let narrow = window.viewport_size().width < px(640.);
+        // A key answers in the pane that has the keyboard, so only that one names it.
+        let names_keys = !narrow && !self.behind;
+        let label = |title: &str, keys: &str| match names_keys {
+            true => format!("{title}  {keys}"),
+            false => title.to_owned(),
+        };
+        let keys = crate::shell::allow_keys(cx);
+        let main = if !partly {
+            button(
+                "allow",
+                match answered {
+                    None => label("Allow once", &keys),
+                    Some(_) => label("Answer", &keys),
+                },
+            )
+            .main()
+            .when(!card.complete(), |allow| {
+                allow.tip("Looking up the files it names")
+            })
+            .when(answered == Some(false), |allow| {
+                allow.off("Choose an answer to each question")
+            })
+            .acts_on(id.clone())
+            .on_click(cx.listener(|this, id, w, cx| this.press_answer(id, Verdict::Once, w, cx)))
+        } else {
+            button("read-on", label("Read on", &keys))
+                .main()
+                .tip("Shows more of the request. You can allow it once you have seen its end")
+                .acts_on(id.clone())
+                .on_click(cx.listener(|this, id, _, cx| this.read_on(id, cx)))
+        };
         let deny = match self.replying_to(cx) {
-            Some(_) => format!("{}  ↵", self.decline_name()),
-            None => "Deny".into(),
+            Some(_) => label(self.decline_name(), "↵"),
+            None => {
+                let deny = if answered.is_some() { "Skip" } else { "Deny" };
+                label(deny, &crate::shell::deny_keys(cx))
+            }
         };
+        let session = (offers && !(narrow && partly)).then(|| self.session_button(&id, partly, cx));
         Some(
             div()
-                .id(format!("request-{}", request.id.as_str()))
+                .id(format!("request-{}", id.as_str()))
                 .debug_selector(|| "request".into())
+                .role(Role::AlertDialog)
+                .aria_label(format!("{provider} asks: {asks}"))
                 .flex()
                 .flex_col()
                 .flex_shrink_0()
-                .max_h(window.viewport_size().height * 0.4)
-                .gap(px(10.))
+                .max_h(room)
+                .gap(px(8.))
                 .p(px(13.))
                 .rounded(px(12.))
-                .bg(rgb(0x302e39))
+                .bg(ui::RAISED)
                 .border_1()
-                .border_color(rgb(0x645b79))
-                .text_size(px(13.))
-                .child(crate::readable::with_more_below(
-                    super::answer_keys::scroll_key(&request.id),
-                    content,
-                    window,
-                    cx,
-                ))
+                .border_color(ui::ASKS)
+                .text_size(ui::pt(13.))
                 .child(
                     div()
                         .flex()
                         .flex_shrink_0()
+                        .justify_between()
+                        .gap(px(8.))
+                        .text_size(ui::pt(12.))
+                        .text_color(ui::MUTED)
+                        .child(format!("{provider} asks"))
+                        .when(others > 0, |line| {
+                            line.child(
+                                div()
+                                    .debug_selector(|| "more-requests".into())
+                                    .child(format!("{others} more after this")),
+                            )
+                        }),
+                )
+                .child(content)
+                .when(partly, |card| {
+                    card.child(
+                        div()
+                            .debug_selector(|| "more-below".into())
+                            .flex_shrink_0()
+                            .text_center()
+                            .text_size(ui::pt(12.))
+                            .text_color(ui::WARNING)
+                            .child(match names_keys {
+                                false => "↓ More below".to_owned(),
+                                true => {
+                                    format!("↓ More below · scroll or press {keys} to read it all")
+                                }
+                            }),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        // In a narrow pane they take two lines.
+                        .flex_wrap()
                         .justify_end()
                         .gap(px(8.))
                         // Apart from the two that act once.
                         .children(session.map(|button| div().mr_auto().child(button)))
-                        .child(button("deny", deny).acts_on(request.id.clone()).on_click(
-                            cx.listener(|this, id, w, cx| this.answer(id, Verdict::Deny, w, cx)),
-                        ))
-                        .child(
-                            button("allow", label)
-                                .bg(rgb(0x615688))
-                                .when(!ready, |s| s.opacity(0.45))
-                                .acts_on(request.id.clone())
-                                .on_click(cx.listener(|this, id, w, cx| {
-                                    this.answer(id, Verdict::Once, w, cx)
-                                })),
-                        ),
+                        .child(button("deny", deny).acts_on(id).on_click(cx.listener(
+                            |this, id, w, cx| this.press_answer(id, Verdict::Deny, w, cx),
+                        )))
+                        .child(main),
                 ),
         )
     }

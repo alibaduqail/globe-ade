@@ -6,7 +6,7 @@ Globe is a desktop app for working with Claude Code and Codex. Open a project fo
 
 Each project has its own space with pinned chats, a default model and a map of how its files connect. Swipe sideways in the sidebar to switch projects while agents keep working.
 
-![Globe with four threads for a bakery website: one needs an answer, one is running and two are done. In the open thread, the agent has changed Saturday's closing time and shows the edited line.](assets/globe-example.png)
+![Globe with four threads for a bakery website: one needs an answer, one is running and two are done. In the open thread, the agent has changed Saturday's closing time, and a button adds the change to the project.](assets/globe-example.png)
 
 *A sample project. Each thread works in its own Git worktree, and the ones that need you come first.*
 
@@ -14,7 +14,7 @@ Each project has its own space with pinned chats, a default model and a map of h
 
 Get the latest version from the [releases page](https://github.com/alibaduqail/globe-ade/releases/latest). You can explore the file map without signing in to an agent.
 
-**Mac with Apple silicon**
+**Mac with Apple silicon, macOS 12 or newer**
 
 1. Download `globe-…-macos-arm64.zip`, open it, and move **Globe ADE** to your Applications folder.
 2. Open it. The app is not notarized by Apple, so macOS refuses the first time.
@@ -25,12 +25,14 @@ Get the latest version from the [releases page](https://github.com/alibaduqail/g
 The program needs glibc 2.39 or newer, as in Ubuntu 24.04 and Debian 13, and a Vulkan driver.
 
 ```sh
-sudo apt install sqlite3 libvulkan1 mesa-vulkan-drivers libwayland-client0 libxkbcommon0 libxkbcommon-x11-0 libfontconfig1 libfreetype6
-tar -xzf globe-*-linux-x86_64.tar.gz
-./globe-*-linux-x86_64/globe
+sudo apt install xz-utils sqlite3 libvulkan1 mesa-vulkan-drivers libwayland-client0 libxkbcommon0 libxkbcommon-x11-0 libfontconfig1 libfreetype6
+tar -xf globe-*-linux-x86_64.tar.xz
+./globe-*-linux-x86_64/install.sh
 ```
 
-Linux shortcuts use Ctrl in place of Command; for example, Ctrl+N opens a new thread and Ctrl+, opens settings. Globe looks for Claude Code and Codex in `/usr/bin`, `/usr/local/bin`, and `~/.local/bin`.
+Then open **Globe ADE** from your apps. The script copies the program to `~/.local/bin/globe-ade` and adds its launcher and icon, for your account only. To update, do the same with a newer archive. To try Globe without installing it, run `./globe-*-linux-x86_64/globe` in place of the last line. You can name a folder after it to open that project.
+
+Globe is developed on a Mac, and its tests also run on Linux. If something is wrong on your desktop, please [open an issue](https://github.com/alibaduqail/globe-ade/issues). If no folder picker opens, install `xdg-desktop-portal-gtk`.
 
 <details>
 <summary>Build it yourself</summary>
@@ -51,79 +53,181 @@ cargo run --locked
 
 The first build can take five to ten minutes, because it optimizes the interface libraries. Later builds take seconds. To open your build from Finder, run `scripts/bundle.sh` in the same folder. It creates `target/release/Globe ADE.app`.
 
+The `target` folder grows with every build, to 50 GB after some weeks. Run `scripts/clean.sh` now and then. It keeps the libraries, so the next build stays short. [CONTRIBUTING.md](CONTRIBUTING.md) says how to send a change.
+
 </details>
 
 ## Start your first thread
 
-Use the account for the agent you want to run.
+1. **Sign in to an agent.** The first page shows whether Claude Code and Codex are installed and signed in. If neither is, it has the command that installs each one and notices when it is there. You use your own account. Later you find this page under **Settings → Accounts**.
+2. **Choose a project.** Open the folder of your project, or let **New project…** make one. You can also import chats from Claude Code, Codex and T3 Code. **Skip for now** starts in `~/GlobeProjects/Untitled`.
+3. **Ask something.** Click **New thread** and type, "What does this project do, and which file should I read first?" Press Enter to send.
 
-1. Install [Claude Code](https://code.claude.com/docs/en/quickstart) or [Codex](https://developers.openai.com/codex/cli/). In Globe, open **Settings**, then **AI subscriptions**, and sign in if needed. When you return to Globe, it checks again for a CLI that was missing or signed out.
-2. Click the project name at the top of the sidebar, then **Add project…**, and choose your project folder. If you skipped that on first launch, an empty chat also has **Open a project folder…**.
-3. Click **New thread**, choose a model beside **Send**, and ask, "What does this project do, and which file should I read first?"
+While the agent works, a small globe of your project turns to the files it opens. Click the graph button at the top of the sidebar for the whole map. Turn it, and point at a file to see what it is linked to.
 
-The strip at the right edge of a chat is a map of the conversation and its scroll bar. The bright lines are the part on screen. Point at it to see which prompt a part belongs to, click to jump there, or drag to skim.
+![The project map: the bakery website's files as linked dots on a globe, with a key below it](assets/globe-map.jpg)
 
-While the agent works, a small globe of your project turns to the files it opens. The files then fly to the words of the reply. To see less of this, turn on Reduce Motion in macOS, or lower **Dither** in **Settings → Appearance**.
+## Before an agent makes changes
 
-Click the graph button at the top of the sidebar to open the map of your project. Rotate the globe and hover over a file to see its connections.
+### Which files it changes
 
-![The project map: the bakery website's files as linked dots on a globe, with a key in the sidebar](assets/globe-map.jpg)
+- **With Git**, each thread works on a copy of your project, a Git worktree on a branch of its own. Your folder stays as it is until you [bring the work in](#bring-the-work-into-your-project). The copy starts from the last commit, so it lacks edits you haven't committed.
+- **Without Git**, or before the first commit, agents change the files in your folder directly. Globe can't undo that. All threads of the project share those files, and Globe warns you when another one is at work there.
 
-To change project colors, open **Settings** and choose **Appearance**. On macOS, you can also change Globe's Dock icon there.
+A copy keeps changes apart. It doesn't lock an agent in: a command that you allow can reach anything your account can.
+
+### What it may do without asking
+
+The button beside the model says what your next prompt runs with. Every new thread starts on **Manual**.
+
+- **Manual** asks you. Claude Code asks before edits and most commands. Codex works freely in its folder and asks before it leaves its sandbox.
+- **Auto** lets the agent's own reviewer answer in your place. It can refuse a step.
+- **Bypass permissions** never asks. The agent can do anything your account can, and Codex runs without its sandbox. Globe asks once in each thread before it turns this on, and marks the thread in the sidebar.
+
+A change applies from the next prompt. A reply that is running keeps its mode until it ends or you press **Stop**. After a change Globe restarts the agent, so what it left running in the background ends.
+
+### When it asks you
+
+The request shows the command, or the file and the lines it changes, and every other setting that changes what happens. It warns you when a file would be replaced, or when a link leads out of the thread's folder.
+
+- **Allow once** works when you have seen the end of the request. Until then the button says **Read on**. **⌘↩** does the same as the button, and **⌘D** denies.
+- **Deny with a reason:** type what to do instead and press Enter. Codex can't take a reason, so Globe sends the text as your next message.
+- **Allow for session** appears when the agent offers it, and the card says what it covers. It ends with the agent's process, for example when you quit Globe, settle the thread or change its permissions. **Ask again** above the composer ends it earlier. Globe saves none of it.
+- **Answer a question** with the keys 1 to 9, or with ↑ ↓ and Space.
+
+**Stop**, or **⌘.**, ends a reply. It doesn't undo what the agent already did.
+
+### What Globe trusts
+
+Files in a project can come from anyone, so Globe doesn't let them change how an agent runs.
+
+- **Your own settings count.** Globe uses the settings of Claude Code and Codex in your home folder.
+- **A project's settings are ignored.** That covers `.claude/settings.json`, `.claude/settings.local.json` and the `.codex` folder, because they can name commands to run. Rules in them that forbid something are ignored too.
+- **Agents don't read a project's instructions by themselves.** Codex doesn't read `AGENTS.md`, and Claude Code doesn't read `CLAUDE.md`. If they matter, ask the agent to read the file first.
+- **Claude Code starts without your extras.** Your own `CLAUDE.md`, skills, plugins, hooks, custom commands and MCP servers are off in Globe.
+- **What an agent writes is only text.** Links in a reply show where they lead, and Globe asks before it opens one that hides its address. Globe opens pages, documents and pictures in their own program, but never a script or a program.
+
+To report a security problem, see [SECURITY.md](SECURITY.md).
+
+### What leaves your computer
+
+- Your messages with their pictures, and what an agent reads or runs in your project, go to Anthropic or OpenAI under your own account. Commands you allow can reach the internet too.
+- Git and GitHub get something only when you push, open a pull request or post a comment, or when an agent runs such a command.
+- A phone gets your threads only after you [pair it](#use-globe-from-your-phone).
+
+Globe has no server and collects nothing. It keeps your chats on your computer, readable only by your account but not encrypted.
 
 ## Make a space your own
 
-Click the project name to see every space. Type to find one, or choose **Edit this space…** to set its name, symbol and the model for new threads. Reorder spaces in **Settings → Spaces**.
+Each project is a **space** with its own threads, colors and model for new threads.
 
-The row at the bottom of the sidebar holds the spaces you used last, and any space where an agent is working or needs you. Swipe or press **Control+Tab** to move through that row, or press **Command+1** through **Command+9** on macOS (Ctrl+1 through Ctrl+9 on Linux) to jump directly. **Pin** keeps a chat at the top of its space.
+### Switch between spaces
 
-The button under each draft names the model and effort the next prompt will use. Click it to change them. Each model family that Claude Code and Codex offer your account has one row, with its versions beside it. You can also search, or type an exact model ID and choose its provider. The slider beside the list sets how hard the highlighted model works: click a level, drag up and down, or press Tab and use Up and Down. Setting a level chooses that model, and so does Enter. Escape chooses nothing. Changing either during a reply affects the next prompt.
+Click the project name to see every space, and type to find one. You can also swipe sideways over the sidebar or press **Control+Tab**. The row at the bottom has the spaces you used last, and any where an agent works or needs you.
 
-The button beside it sets what the agent may do without asking, and names what your next prompt runs with. The thread keeps your choice, and every new thread starts on **Manual**. A change applies from the next prompt. A reply that is running keeps the mode it started with, so the button reads **Next** until it ends, and queued messages pause. Press **Stop** to end that reply. For a new mode, Globe restarts the agent once it has no reply to finish, and the agent resumes its session. Anything it left running in the background stops with it.
+### Change its name, colors and model
 
-- **Manual** asks you. Claude Code asks before edits and most commands. Codex works freely in its folder and asks before it leaves its sandbox.
-- **Auto** lets the provider’s own reviewer answer in your place. It can refuse a step.
-- **Bypass permissions** never asks for permission. The agent can change anything your account can, and Codex runs without its sandbox.
+- **Name, symbol and model for new threads:** click the project name, then **Edit space…**.
+- **Colors and Dither:** **Settings → Appearance**. On a Mac you can choose the Dock icon there too.
+- **Order:** **Settings → Spaces**. You can remove a space there. Its files and chats stay, and they come back when you add the folder again.
 
-Switching providers keeps the transcript and working folder but starts a fresh provider session. To give the new agent context, click **Insert last exchange**. Review or edit the text before sending. Globe never transfers earlier messages automatically.
+### Import chats
+
+**Settings → Import projects** copies chats from Claude Code, Codex and T3 Code. The originals stay as they are. At the end Globe says how many chats came, and what it couldn't read.
+
+### Save its commands
+
+**Run**, in the menu under a thread's name, keeps the commands that set up, build and launch your project. See [Run your project](#run-your-project).
 
 ## Work inside a thread
 
-The sidebar lists threads that need you first, then your drafts, then the ones that are running. A green check marks a reply you haven't opened yet. Right-click a thread to pin, rename, settle, archive or split it.
+### Find the thread that needs you
 
-Press **Shift-Command-]** or **Shift-Command-[** (Ctrl+Shift+] and Ctrl+Shift+[ on Linux) for the next or previous thread in the order the sidebar lists them. Settled and archived threads are skipped.
+Threads that need you come first in the sidebar, then your drafts, then the ones that are running. Each says what it is about: what it asks, the step it is on, why it failed, or when you last used it. **⇧⌘A** opens the next one that needs you, in any project.
 
-A new thread joins the sidebar once you type in it. Until you send it, it stays under **Drafts** near the top with an orange line under it, and Globe saves the text. An empty new thread is gone when you open another one, even if you changed its model. If it already has its own worktree, it moves to **Settled** instead, so you can still reach the folder.
+While you are in another app, Globe shows a notification when a thread needs you, fails or finishes. On a Mac, the Dock icon counts the threads that need you. **Settings → Notifications** turns this off. A copy started with `cargo run` shows no notifications on a Mac.
 
-**Settle** a thread when you are done with it for now, or press **⇧⌘S**. It moves to **Settled** at the bottom of the list, and Globe opens the next thread. You can still open, search and read it, and your next message reopens it. Globe settles a thread by itself after a week without a message or a reply. It leaves pinned threads, thread groups, and threads with unsent text or an open terminal or run panel alone.
+A thread stays under **Running** while the agent has a command or a helper at work, also after its reply. The line above the composer names it and can stop it.
 
-Press **⌘S** to hide the sidebar. Move the pointer to the left edge of the window to bring it back for a moment.
+### Write and send
 
-Drag one sidebar thread onto another in the same space. Globe opens a **Thread group** with the thread you dropped on at the left and the one you dragged at the right. Drop more threads onto the group to add panes. Each chat keeps its own model, worktree and draft.
+- **Add a file:** type **@** and part of a name, or paste or drop files.
+- **Add a picture:** paste a screenshot, drop a picture anywhere in the chat, or press the picture button. A message can have up to 10. Globe makes large ones smaller and removes where a photo was taken.
+- **Write during a reply:** Enter puts the message in a queue, which goes on when the reply succeeds. You can edit or remove each waiting message. After **Stop**, an error, a restart or a change of model, click **Resume**.
+- **Try again:** after a reply that failed or was stopped, **Try again** sends the message again and **Edit message** puts it back in the composer. What the agent already did stays.
+- **Use an earlier message:** press Up in an empty composer.
 
-Click a member to return to the group and focus that pane. Drag one member onto another to swap them. Use **×** to remove a member or **Ungroup** to separate all the chats. Both keep the chats open. Globe remembers group membership and order when you reopen the space.
+Globe saves what you have typed and not sent.
 
-Press **Option-Command-Left** or **Option-Command-Right** to move between panes. On Linux that is Ctrl+Alt and an arrow, which some desktops, GNOME among them, keep for themselves. The next and previous thread keys also reach every pane.
+### Choose a model
 
-Press **⌘K** to find a space, thread, file or action. The command bar looks for files in the focused thread. It can also choose its model and pin, rename, archive or settle it.
+The button under the composer names the model and how hard it works. Click it to choose another version, search, or type a model ID. The slider beside the list sets the effort. A change applies to the next prompt.
 
-One line above a thread holds what you need most: **Changes** once the thread has its own branch, and icons for Files and Terminal. Click the thread’s name for the rest: pin, rename, Run, GitHub, its folder, settle and archive. The branch is under the composer.
+You can switch between Claude Code and Codex in a thread. The new agent starts without the earlier messages. **Insert last exchange** puts the last one into your draft, and nothing goes out until you send it.
 
-- **Terminal** opens a shell in the thread’s working folder. Return to chat or switch spaces to leave it running. **End** closes it. You can also toggle Terminal with Control and backtick.
-- **Run** saves setup, build and launch commands for the space. Each thread runs its own copy when you click **Run**, and Globe keeps the commands. Environment overrides apply to those commands. Globe keeps them only when you click **Save**, and stores them locally in plain text. Keep credentials out of these fields.
-- **Files** previews text and adds an editable path to your draft. You can also type **@** and part of a filename.
+### Read a reply
 
-Click **Split** inside a tool to keep the conversation beside it. Narrow windows can scroll sideways across panes.
+- Steps such as commands and edits fold into one line. Click it to see them, and click a step for its input and output.
+- Click a path in a reply to open the file at that line.
+- The strip at the right edge is a map of the conversation and its scroll bar. Click to jump, or drag to skim.
+- **⌘F** finds words in the thread. Page Up and Page Down scroll while you type.
+- **⌘+**, **⌘−** and **⌘0** change the size of the text in threads, Changes, Files and terminals.
+- For less motion, choose **Reduced** under **Motion** in **Settings → Appearance**. Globe also follows Reduce Motion, Increase Contrast and Reduce Transparency in macOS.
 
-The commands, edits and other steps of a reply fold into one line. While the agent works, the line names the step it is at. Afterwards it counts them, such as **Ran 6 commands, read 2 files**. Click it to see each step, and click a step to see its input and output.
+### Look at files
 
-Press **Escape** to go from Files, Run, GitHub or the project graph back to the prompt. An open file closes first, then the file list. A tool beside the chat stays open. What you typed in Run or GitHub is still there when you return. Terminal keeps Escape for the program running in it.
+Click the folder icon. Search by name, or type `src/app.ts:42` to go to a line. **Add to chat** puts the path into your message.
 
-The round button sends a prompt. During a reply it stops the agent, or queues what you have typed. If you have scrolled up, sending jumps to the end and follows the reply. Queueing leaves you where you are reading. The queue advances on success and pauses on Stop, failure or a change of model, effort or permissions. When an agent asks for permission or asks a question, type what to do instead, then press Enter or the round button to decline with that text. Codex can’t take a reason with a decline, so Globe queues the text as a follow-up. Globe saves what you have typed and not sent, and your queued messages. After a restart the queue is paused, so nothing goes out until you click **Resume**.
+Files, **@**, the command bar and the map show the same list. In a Git project it has what Git tracks and new files that aren't ignored. Elsewhere it leaves out `node_modules`, Python environments and build output. `.env` files are hidden.
 
-## Review on GitHub
+### Use the terminal
 
-For GitHub.com projects, install and sign in to the GitHub CLI. Use **Changes** to commit and push the thread branch, then open **GitHub**. Review the base branch and message before creating a draft or ready PR. Globe shows checks for the published commit and recent review feedback. **Add to chat** copies feedback into an editable draft. **Review comment** lets you check a PR comment before posting it.
+Click the terminal icon or press **⌘J** for a shell in the thread's folder. It keeps running when you go back to the chat, and **End** closes it. Hold Command, or Control on Linux, and click an address to open it.
+
+### Run your project
+
+Open **Run** in the menu under the thread's name. Press Enter in **Setup**, **Build** or **Launch** to run that command in the thread's folder. Each has its own output, so a server can stay up while you build.
+
+- **Stop** does what Ctrl+C does. The command is killed after five seconds, or when you press it again.
+- Commands run in your own shell with what its start files export. Aliases and shell functions don't work here.
+- **Run Setup by itself** prepares each new copy with your saved command. Only **Save** changes that command. `$GLOBE_PROJECT` is your project folder, so `cp "$GLOBE_PROJECT/.env" .` copies your settings. A thread started from a phone offers Setup and doesn't run it.
+- Environment overrides are saved on this computer as plain text. Globe hides their values until you press **Edit**.
+
+### See threads side by side
+
+Drag one thread onto another in the sidebar. Drop more onto the group to add them, or use **×** and **Close split view** to take it apart. The pane with a line at its top has the keyboard. To keep a chat beside its files, terminal or changes, click **Split** in the tool.
+
+### Settle, archive and undo
+
+**Settle** a thread, or press **⇧⌘S**, when you are done with it for now. It moves to the bottom of the list, and your next message brings it back. Globe settles a thread by itself after a week without use, unless it is pinned, failed, unread or holds unsent text. **Archive** puts it away until you restore it.
+
+For ten seconds **Undo** takes back settling, archiving or removing a space. So does **⌘Z** while the composer is empty. Globe asks before you quit or remove a space while an agent is working or waits for you.
+
+## Bring the work into your project
+
+A thread in a Git project works on a copy. Bring back what you like in one of three ways.
+
+### Add everything at once
+
+Click **Add to project…** above the composer. Globe commits the changes and merges them into your folder. It refuses, and says so, while your folder is on another branch or has uncommitted edits to files that Git knows. It never replaces a file of yours that Git doesn't know.
+
+### Review it line by line
+
+Click **Changes**. Stage the files you want, write a message and commit. **Merge…** brings the commits into your folder, and **Push…** sends them to `origin`. Point at a line and choose **Quote in chat** to ask the agent about it. Changes shows only the thread's own work, also after it takes in newer work from its base branch.
+
+It works from the keyboard too: ↑ ↓ choose a file, S stages or unstages it, Space scrolls, C goes to the message, ⌘↩ commits and Escape goes back.
+
+A thread follows its folder. If the agent switches or renames the branch, Globe shows the new one.
+
+### Open a pull request
+
+You need the [GitHub CLI](https://cli.github.com), signed in, and a project on GitHub.com.
+
+1. Commit and push in **Changes**.
+2. Choose **GitHub** in the menu under the thread's name.
+3. Check the base branch and the text, then create a draft or a ready pull request.
+
+The page then shows the checks and recent feedback. **Add to chat** copies feedback into your draft. Globe shows you a comment once more before it posts it.
 
 ## Use Globe from your phone
 
@@ -153,20 +257,46 @@ Good to know:
 - On Linux, Tailscale may need `sudo tailscale set --operator=$USER` once.
 - The phone app connects only to `ts.net` names.
 
-## Before an agent makes changes
+## Keyboard shortcuts
 
-Check which folder the agent will work in.
+Press **⌘/** to see this list in Globe.
 
-- **With Git**, sending the first message or opening a tool in a new chat creates a separate worktree from the selected base. Newer edits stay in your original folder. When the agent finishes, click **Changes** to review its work.
-- **Without Git**, agents edit files directly in the folder you opened. All chats for that project share those files.
+| | Mac | Linux |
+|---|---|---|
+| **Threads** | | |
+| New thread | ⌘N | Ctrl+N |
+| Next or previous thread | ⌥⌘↓ or ⌥⌘↑ | Ctrl+Page Down or Ctrl+Page Up |
+| Next thread that needs you | ⇧⌘A | Ctrl+Shift+A |
+| Settle or reopen the thread | ⇧⌘S | Ctrl+Shift+S |
+| Undo settling or archiving | ⌘Z | Ctrl+Z |
+| Allow or deny what the agent asks for | ⌘↩ or ⌘D | Ctrl+Enter or Ctrl+D |
+| Stop the reply | ⌘. | Ctrl+. |
+| Previous or next prompt | ⌥↑ or ⌥↓ | Alt+↑ or Alt+↓ |
+| Start or end of the thread | ⌘Home or ⌘End | Ctrl+Home or Ctrl+End |
+| Find in the thread | ⌘F | Ctrl+F |
+| Pane on the right or left | ⌥⌘→ or ⌥⌘← | Ctrl+Alt+→ or Ctrl+Alt+← |
+| **Spaces** | | |
+| Next or previous space | ⌃Tab or ⌃⇧Tab | Ctrl+Tab or Ctrl+Shift+Tab |
+| One of the first nine spaces | ⌘1 to ⌘9 | Ctrl+1 to Ctrl+9 |
+| Edit the space | ⇧⌘E | Ctrl+Shift+E |
+| Import projects | ⇧⌘I | Ctrl+Shift+I |
+| **Tools** | | |
+| Terminal | ⌘J | Ctrl+J |
+| Sidebar | ⌘S | Ctrl+S |
+| **Globe** | | |
+| Search and commands | ⌘K | Ctrl+K |
+| Settings | ⌘, | Ctrl+, |
+| Larger, smaller or usual text | ⌘+, ⌘− or ⌘0 | Ctrl++, Ctrl+− or Ctrl+0 |
+| Keyboard shortcuts | ⌘/ | Ctrl+/ |
+| Quit | ⌘Q | Ctrl+Q |
 
-Agents can take some actions without asking, and on **Bypass permissions** they never ask first. When an agent asks for permission, the request shows the command, or the file and the lines it changes, and every other setting of the call. Choose **Allow once** or **Deny**, or press **⌘↩** to allow. The key answers the request on screen in the focused thread, once every part of a question has a choice. A request that has only just appeared doesn’t take it, and while it says **More below** the key scrolls instead. It also does nothing while you type in a field other than the composer. Clicking **Stop** or pressing **⌘.** interrupts the agent. It doesn't undo earlier edits.
+Escape goes from a tool back to the chat, except in the terminal, where the program gets it. On Linux, programs in the terminal also get Ctrl with K, N, J and Q. Add Shift to reach Globe.
 
-Some requests also have **Allow for session**, and the card says what that button allows: a command or a pattern of commands, a folder to read, all edits and file commands such as `rm` in the thread’s folder, later changes and deletions of named files, or a network host. It comes from what Claude Code or Codex offers for that request. No key presses it. The grant lasts as long as the agent’s process. It is gone after you settle or archive the thread, change its permissions, or quit Globe, and then the agent asks again. A new model or effort ends it with your next message, and a change of permissions during a reply ends it when the reply does. Globe saves none of it, and nothing is added to the project. While something is allowed, the thread lists it above the composer, where **Ask again** ends the idle agent. Many requests have no third button. Claude Code asks every time about a command that writes a file with `>`, and Codex offers it for file changes and network hosts but not for ordinary commands.
+## When something goes wrong
 
-If Globe crashes, or is killed, the replies that were running are cut off. The next start ends any agent that was left running, says so in the sidebar and opens without your last thread, in case that thread caused the crash. When Globe itself failed, `crash.log` in its data folder says where in the code. It holds nothing from your threads, and Globe sends it nowhere.
-
-Globe saves your chats on your computer without encrypting them. Each provider can send your messages and relevant project content to its online service.
+- **An agent or tool isn't found.** Globe looks where your own terminal looks, including nvm, Homebrew and cargo installs. If it can't read your shell's setup, it looks in `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`, `~/.local/bin` and the PATH it was started with.
+- **A thread's folder is gone.** Globe offers to create it again on its branch. Edits that were never committed are lost.
+- **Globe closed in the middle of a reply.** The reply is cut off, and what had arrived is kept. The next start ends any agent that was left running and opens without your last thread. If Globe itself crashed, `crash.log` in its data folder says where in the code. It holds nothing from your threads, and Globe sends it nowhere.
 
 ## License
 

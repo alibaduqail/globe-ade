@@ -1,41 +1,12 @@
 use super::{Chat, Page, Setup};
 use crate::{
-    chat::view::button,
+    glyph,
     press::{Fixed, Press},
+    ui::{self, button},
 };
 use globe_engine::thread::{Action, Thread};
 use gpui::{prelude::*, *};
 use gpui_component::input::Input;
-
-fn branch_icon(size: f32) -> impl IntoElement {
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            let scale = size / 18.;
-            let at = |x: f32, y: f32| bounds.origin + point(px(x * scale), px(y * scale));
-            let mut path = PathBuilder::stroke(px(1.5));
-            path.move_to(at(4., 5.));
-            path.line_to(at(4., 13.));
-            path.move_to(at(4., 12.));
-            path.cubic_bezier_to(at(13., 6.), at(4., 8.), at(13., 11.));
-            for (x, y) in [(4., 3.), (4., 15.), (13., 4.)] {
-                path.move_to(at(x + 2., y));
-                for s in [1., -1.] {
-                    path.cubic_bezier_to(
-                        at(x - 2. * s, y),
-                        at(x + 2. * s, y + 2.67 * s),
-                        at(x - 2. * s, y + 2.67 * s),
-                    );
-                }
-            }
-            if let Ok(path) = path.build() {
-                window.paint_path(path, rgb(0xc6bafa));
-            }
-        },
-    )
-    .size(px(size))
-    .flex_shrink_0()
-}
 
 impl Chat {
     /// Where the thread works, in one quiet line under the composer.
@@ -50,10 +21,10 @@ impl Chat {
             .flex_shrink_0()
             .px(px(6.))
             .gap(px(6.))
-            .h(px(18.))
-            .text_size(px(12.))
-            .text_color(rgb(0xaaa7b7))
-            .child(branch_icon(14.));
+            .h(ui::pt(18.))
+            .text_size(ui::pt(12.))
+            .text_color(ui::MUTED)
+            .child(glyph::BRANCH.draw(ui::pt(16.), ui::ACCENT));
         let name = |name: String| div().min_w_0().truncate().child(name);
         let can_edit = !self.thread.busy() && !self.thread.archived() && self.rename.is_none();
         let branch = self
@@ -63,34 +34,42 @@ impl Chat {
             line.child(name(branch))
         } else if self.thread.read(Thread::can_branch) {
             let branch = self.thread.read(Thread::default_branch);
-            line.child(name(format!("New branch {branch}")))
-                .when(can_edit, |line| {
-                    line.child(
-                        button("git-setup", "Set up…")
-                            .h(px(18.))
-                            .px(px(4.))
-                            .text_size(px(12.))
-                            .text_color(rgb(0xc6bafa))
-                            .bg(rgba(0x00000000))
-                            .acts_on(Fixed)
-                            .on_click(cx.listener(|this, _, w, cx| this.open_setup(w, cx))),
-                    )
-                })
+            line.child(name(match self.base_now() {
+                Some(base) => format!("New branch {branch} from {base}"),
+                None => format!("New branch {branch}"),
+            }))
+            .when(can_edit, |line| {
+                line.child(
+                    button("git-setup", "Set up…")
+                        .quiet()
+                        .small()
+                        // The line is 18 high, and a pointer needs 24.
+                        .my(px(-4.))
+                        .px(px(4.))
+                        .text_color(ui::ACCENT)
+                        .acts_on(Fixed)
+                        .on_click(cx.listener(|this, _, w, cx| this.open_setup(w, cx))),
+                )
+            })
         } else {
-            let branch = self.thread.read(|thread| {
-                let origin = thread.record().origin.as_ref();
-                origin.and_then(|origin| origin.branch.clone())
-            });
-            line.child(name("Original folder, shared files".into()))
-                .child(name(branch.map_or_else(
-                    || "· New threads are isolated".to_owned(),
-                    |name| format!("· Imported from {name}"),
-                )))
+            line.child(name("Works directly in your project folder".into()))
         };
         let step = self.thread.preparing();
         Some(line.when_some(step, |line, step| {
             line.child(div().debug_selector(|| "preparing".into()).child(step))
         }))
+    }
+
+    /// The way on from a worktree that somebody deleted.
+    pub(in crate::chat) fn recreate_button(&self, cx: &mut Context<Self>) -> Div {
+        div().flex().child(
+            button("git-recreate", "Create it again")
+                .acts_on(Fixed)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let _ = this.thread.desk(Action::RecreateFolder);
+                    cx.notify();
+                })),
+        )
     }
 
     pub(in crate::chat) fn setup_view(&self, form: &Setup, cx: &mut Context<Self>) -> Div {
@@ -109,13 +88,13 @@ impl Chat {
             .overflow_hidden()
             .rounded(px(10.))
             .border_1()
-            .border_color(rgba(0xffffff19))
-            .bg(rgb(0x18181d))
+            .border_color(ui::BORDER)
+            .bg(ui::SUNKEN)
             .child(branches.size_full());
         let note = if repo.dirty {
-            "Your project has uncommitted changes. They’ll stay in the original folder."
+            "Your project has edits that aren’t committed. They stay in your folder and aren’t in the copy."
         } else {
-            "The new branch starts at the selected commit. Your project folder stays on its current branch."
+            "The copy starts from the branch you choose. Your project folder stays as it is."
         };
         let card = div()
             .flex()
@@ -125,42 +104,43 @@ impl Chat {
             .max_h(px(520.))
             .max_w(px(560.))
             .gap(px(12.))
-            .text_size(px(14.))
-            .text_color(rgb(0xeae7f2))
+            .text_size(ui::pt(14.))
+            .text_color(ui::STRONG)
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(10.))
-                    .child(branch_icon(18.))
+                    .child(glyph::BRANCH.draw(ui::pt(18.), ui::ACCENT))
                     .child(
                         div()
-                            .text_size(px(22.))
+                            .text_size(ui::pt(22.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("New worktree"),
+                            .child("A copy for this thread"),
                     ),
             )
             .child(
                 div()
                     .truncate()
-                    .text_size(px(12.))
-                    .text_color(rgb(0xaaa7b7))
-                    .child(repo.root.display().to_string()),
+                    .text_ellipsis_start()
+                    .text_size(ui::pt(12.))
+                    .text_color(ui::MUTED)
+                    .child(ui::path(&repo.root)),
             )
-            .child("New branch")
+            .child("Name of its branch")
             .child(
                 div().debug_selector(|| "git-branch-name".into()).child(
                     Input::new(&form.name)
                         .disabled(creating)
-                        .aria_label("New branch"),
+                        .aria_label("Name of the branch"),
                 ),
             )
-            .child("Base branch")
+            .child("Start from")
             .child(bases)
             .child(
                 div()
-                    .text_color(rgb(if repo.dirty { 0xe6bf89 } else { 0xaaa7b7 }))
-                    .text_size(px(13.))
+                    .text_color(if repo.dirty { ui::WARNING } else { ui::MUTED })
+                    .text_size(ui::pt(13.))
                     .child(note),
             )
             .when_some(self.thread.error(), |s, err| {
@@ -170,8 +150,8 @@ impl Chat {
                         .debug_selector(|| "git-setup-error".into())
                         .max_h(px(45.))
                         .overflow_y_scroll()
-                        .text_size(px(13.))
-                        .text_color(rgb(0xffafa8))
+                        .text_size(ui::pt(13.))
+                        .text_color(ui::DANGER)
                         .child(err),
                 )
             })
@@ -181,6 +161,13 @@ impl Chat {
                     .items_center()
                     .justify_end()
                     .gap(px(8.))
+                    .when(creating, |row| {
+                        row.child(
+                            button("git-stop-setup", "Stop")
+                                .acts_on(Fixed)
+                                .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
+                        )
+                    })
                     .when(!creating, |row| {
                         row.child(
                             button("git-cancel-setup", "Cancel")
@@ -197,11 +184,10 @@ impl Chat {
                             if creating {
                                 "Creating…"
                             } else {
-                                "Create worktree"
+                                "Create copy"
                             },
                         )
-                        .bg(rgb(0xd5cafc))
-                        .text_color(rgb(0x231b34))
+                        .main()
                         .acts_on(Fixed)
                         .on_click(cx.listener(|this, _, w, cx| {
                             this.confirm_setup(w, cx);
@@ -243,6 +229,9 @@ impl Setup {
         div()
             .id(("base", i))
             .debug_selector(move || format!("git-base-{i}"))
+            .role(Role::RadioButton)
+            .aria_label(label.clone())
+            .aria_toggled(selected.into())
             .flex()
             .w_full()
             .h(px(34.))
@@ -250,20 +239,17 @@ impl Setup {
             .gap(px(8.))
             .px(px(12.))
             .cursor_pointer()
-            .when(selected, |s| s.bg(rgb(0x3b3550)))
-            .when(!selected, |s| s.hover(|s| s.bg(rgba(0xffffff0b))))
-            .child(
-                div()
-                    .w(px(16.))
-                    .text_color(rgb(0xc6bafa))
-                    .child(if selected { "✓" } else { "" }),
-            )
+            .when(selected, |s| s.bg(ui::SELECTED))
+            .when(!selected, |s| s.hover(|s| s.bg(ui::HOVER)))
+            .child(div().w(px(16.)).flex_shrink_0().when(selected, |s| {
+                s.child(glyph::CHECK.draw(px(16.), ui::ACCENT))
+            }))
             .child(div().min_w_0().flex_1().truncate().child(label))
             .when(i == 0, |s| {
                 s.child(
                     div()
-                        .text_size(px(12.))
-                        .text_color(rgb(0xbdb4d6))
+                        .text_size(ui::pt(12.))
+                        .text_color(ui::MUTED)
                         .child("Current"),
                 )
             })

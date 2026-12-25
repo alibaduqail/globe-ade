@@ -39,18 +39,19 @@ impl Body {
         self.rows()[index]
     }
 
-    /// The bytes of text in a row, without the fence that [`Self::part`] repeats.
+    /// The bytes of text in a row, without what [`Self::part`] repeats.
     pub fn bytes(&self, index: usize) -> usize {
         let rows = self.rows();
         (rows[index].end - start(rows, index)) as usize
     }
 
-    /// Where a row is in the text, and the length of the fence that [`Self::part`] repeats.
+    /// Where a row is in the text, and the length of the fence or the table heading that
+    /// [`Self::part`] repeats.
     pub fn place(&self, index: usize) -> (Range<usize>, usize) {
         let rows = self.rows();
         let place = start(rows, index) as usize..rows[index].end as usize;
-        let fence = self.part(index).len() - place.len();
-        (place, fence)
+        let repeated = self.part(index).len() - place.len();
+        (place, repeated)
     }
 
     pub fn part(&self, index: usize) -> SharedString {
@@ -79,10 +80,11 @@ fn start(rows: &[Row], index: usize) -> u32 {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Row {
     end: u32,
-    /// Where the code fence that this row continues was opened.
-    fence: Option<u32>,
+    /// What this row continues.
+    open: Option<Open>,
     pub lines: u8,
     pub code: bool,
+    pub table: bool,
     /// Space above the row.
     pub gap: u8,
 }
@@ -90,12 +92,87 @@ pub(super) struct Row {
 impl Row {
     fn text(&self, source: &str, start: usize) -> SharedString {
         let piece = &source[start..self.end as usize];
-        match self.fence {
-            Some(open) => {
+        match self.open {
+            Some(Open::Fence(open)) => {
                 let open = source[open as usize..].lines().next().unwrap_or_default();
                 format!("{}\n{piece}", open.trim()).into()
             }
+            Some(Open::Table(open)) => {
+                let heading = source[open as usize..].split_inclusive('\n').take(2);
+                heading.chain([piece]).collect::<String>().into()
+            }
             None => piece.to_owned().into(),
+        }
+    }
+}
+
+/// A block that a row can end in the middle of. The next row repeats its start,
+/// because the rest alone would be read as something else.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Open {
+    /// Code, whose fence is here.
+    Fence(u32),
+    /// A table, whose heading is here. The line under it follows.
+    Table(u32),
+}
+
+/// Follows the lines of a text to know which block is open.
+#[derive(Default)]
+struct Blocks {
+    open: Option<Open>,
+    /// The line before, if it can be the heading of a table. Opening a long thread reads every
+    /// line, so whether it has cells is only looked at above a line of dashes.
+    above: Option<u32>,
+    /// Whether any line belonged to a table.
+    table: bool,
+}
+
+impl Blocks {
+    fn new(open: Option<Open>) -> Self {
+        Self {
+            open,
+            above: None,
+            table: matches!(open, Some(Open::Table(_))),
+        }
+    }
+
+    fn in_code(&self) -> bool {
+        matches!(self.open, Some(Open::Fence(_)))
+    }
+
+    /// Takes the line at `at`.
+    fn read(&mut self, source: &[u8], at: usize, line: &[u8]) {
+        let above = self.above.take();
+        match self.open {
+            Some(Open::Fence(open)) => {
+                if closes_fence(&source[open as usize..], line) {
+                    self.open = None;
+                }
+                return;
+            }
+            _ if opens_fence(line) => {
+                self.open = Some(Open::Fence(at as u32));
+                return;
+            }
+            Some(Open::Table(_)) => {
+                let ends = [Line::Blank, Line::Heading, Line::Rule, Line::Item];
+                if ends.contains(&Line::of(line, false)) {
+                    self.open = None;
+                }
+            }
+            None => {
+                if let Some(heading) = above
+                    && underlines_heading(line)
+                    && memchr::memchr(b'|', &source[heading as usize..at]).is_some()
+                {
+                    self.open = Some(Open::Table(heading));
+                    self.table = true;
+                }
+            }
+        }
+        // Four spaces make it code, or part of a list.
+        if self.open.is_none() && indent(line) < 4 {
+            self.above = Some(at as u32);
         }
     }
 }
@@ -161,7 +238,7 @@ impl Chunks {
 #[derive(Clone, Copy)]
 struct Cut {
     at: usize,
-    fence: Option<u32>,
+    open: Option<Open>,
     gap: u8,
 }
 
@@ -172,7 +249,7 @@ impl Default for Cut {
     fn default() -> Self {
         Self {
             at: 0,
-            fence: None,
+            open: None,
             gap: JOINED,
         }
     }
@@ -182,34 +259,34 @@ impl Cut {
     /// Takes the next row off `source`. Text added later never moves the end of
     /// a row that another row already follows.
     fn row(self, source: &str, markdown: bool) -> (Row, Cut) {
+        let mut blocks = Blocks::new(self.open);
         let (next, lines) = if markdown {
-            self.markdown(source)
+            self.markdown(source, &mut blocks)
         } else {
             let (n, lines) = boundary(&source[self.at..]);
-            (
-                Cut {
-                    at: self.at + n,
-                    ..self
-                },
-                lines,
-            )
+            (self.after(self.at + n, None), lines)
         };
         let row = Row {
             end: next.at as u32,
-            fence: self.fence,
-            lines: lines as u8,
-            code: self.fence.is_some() || opens_fence(&source.as_bytes()[self.at..]),
+            open: self.open,
+            lines: lines.min(u8::MAX.into()) as u8,
+            code: matches!(self.open, Some(Open::Fence(_)))
+                || opens_fence(&source.as_bytes()[self.at..]),
+            table: blocks.table,
             gap: self.gap,
         };
         (row, next)
     }
 
-    fn markdown(self, source: &str) -> (Cut, usize) {
+    fn after(self, at: usize, open: Option<Open>) -> Self {
+        let gap = JOINED;
+        Self { at, open, gap }
+    }
+
+    fn markdown(self, source: &str, blocks: &mut Blocks) -> (Cut, usize) {
         let limit = self.at + source[self.at..].floor_char_boundary(BYTES);
         let bytes = source.as_bytes();
-        let Self {
-            mut at, mut fence, ..
-        } = self;
+        let mut at = self.at;
         let mut lines = 0;
         // The last line that was not blank, and whether a list is still open.
         let (mut last, mut list, mut after_blank) = (Line::Blank, false, false);
@@ -217,9 +294,9 @@ impl Cut {
             let newline = memchr::memchr(b'\n', &bytes[at..limit]);
             let end = newline.map_or(limit, |i| at + i + 1);
             let line = &bytes[at..end];
-            if let Some(open) = fence {
-                if closes_fence(&bytes[open as usize..], line) {
-                    fence = None;
+            if blocks.in_code() {
+                blocks.read(bytes, at, line);
+                if !blocks.in_code() {
                     last = Line::Text;
                 }
                 after_blank = false;
@@ -227,13 +304,14 @@ impl Cut {
                 let kind = Line::of(line, newline.is_none() && end == bytes.len());
                 if after_blank && kind.starts_block(last, list) {
                     let gap = kind.gap(line);
-                    return (Cut { at, fence, gap }, lines);
+                    let open = None;
+                    return (Cut { at, open, gap }, lines);
                 }
-                if opens_fence(line) {
-                    fence = Some(at as u32);
-                }
+                blocks.read(bytes, at, line);
                 match kind {
                     Line::Item => list = true,
+                    // The row goes on in the middle of a list.
+                    Line::Indented if at == self.at => list = is_item(line, false),
                     Line::Text | Line::Heading if after_blank => list = false,
                     _ => {}
                 }
@@ -248,49 +326,91 @@ impl Cut {
             lines += 1;
             at = end;
             if lines == LINES {
-                return (
-                    Cut {
-                        at,
-                        fence,
-                        gap: JOINED,
-                    },
-                    lines,
-                );
+                if let Some((at, lines)) = self.item(source, at, list) {
+                    return (self.after(at, None), lines);
+                }
+                return (self.after(at, blocks.open), lines);
             }
         }
         if limit == source.len() {
-            return (
-                Cut {
-                    at: limit,
-                    fence,
-                    gap: JOINED,
-                },
-                lines + 1,
-            );
+            return (self.after(limit, blocks.open), lines + 1);
         }
-        // Too much text for one row. End it between two lines and find out
-        // which fence is open there.
+        // Too much text for one row.
+        if let Some((at, lines)) = self.item(source, limit, list) {
+            return (self.after(at, None), lines);
+        }
+        // End it between two lines and find out which block is open there.
         let (n, lines) = boundary(&source[self.at..]);
-        let (mut at, mut fence) = (self.at, self.fence);
+        *blocks = Blocks::new(self.open);
+        let mut at = self.at;
         for line in source[at..at + n].split_inclusive('\n') {
-            match fence {
-                Some(open) if closes_fence(&bytes[open as usize..], line.as_bytes()) => {
-                    fence = None;
-                }
-                None if opens_fence(line.as_bytes()) => fence = Some(at as u32),
-                _ => {}
-            }
+            blocks.read(bytes, at, line.as_bytes());
             at += line.len();
         }
-        (
-            Cut {
-                at,
-                fence,
-                gap: JOINED,
-            },
-            lines,
-        )
+        (self.after(at, blocks.open), lines)
     }
+
+    /// Where to end a row that is full at `full` in the middle of a list, and
+    /// its number of lines. The next row has to start with an item that is not
+    /// indented far, because anything else reads as text or code there. If the
+    /// row has none, it goes on until there is one, up to a limit.
+    fn item(self, source: &str, full: usize, list: bool) -> Option<(usize, usize)> {
+        if !list {
+            return None;
+        }
+        let bytes = source.as_bytes();
+        let mut blocks = Blocks::new(self.open);
+        let (mut at, mut lines) = (self.at, 0);
+        // The last item on the outer level, and the last one that is indented a little.
+        let (mut outer, mut inner) = (None, None);
+        while at < source.len() {
+            if at >= full && (outer.is_some() || inner.is_some()) {
+                break;
+            }
+            if at >= self.at + 4 * BYTES || lines >= 4 * LINES {
+                return None;
+            }
+            let newline = memchr::memchr(b'\n', &bytes[at..]);
+            let end = newline.map_or(bytes.len(), |i| at + i + 1);
+            // What comes after `full` can still change, so it must not decide about
+            // the lines before.
+            let (line, unfinished) = match at < full {
+                true => (&bytes[at..end.min(full)], false),
+                false => (&bytes[at..end], newline.is_none()),
+            };
+            if at > self.at && !blocks.in_code() && is_item(line, unfinished) {
+                let place = Some((at, lines));
+                *(if indent(line) == 0 {
+                    &mut outer
+                } else {
+                    &mut inner
+                }) = place;
+            }
+            blocks.read(bytes, at, line);
+            lines += 1;
+            at = end;
+        }
+        // While text still comes, the row grows until the next item.
+        outer.or(inner).or(Some((source.len(), lines)))
+    }
+}
+
+/// How many spaces a line starts with.
+pub(super) fn indent(line: &[u8]) -> usize {
+    line.iter().take_while(|b| **b == b' ').count()
+}
+
+/// Whether a list item starts here that would still be one without the lines above it.
+fn is_item(line: &[u8], unfinished: bool) -> bool {
+    let indent = indent(line);
+    indent < 4 && Line::of(&line[indent..], unfinished) == Line::Item
+}
+
+/// Whether this is the line of dashes between the heading of a table and its rows.
+fn underlines_heading(line: &[u8]) -> bool {
+    let line = line.trim_ascii();
+    let has = |mark| line.contains(&mark);
+    line.iter().all(|b| b"|-: \t".contains(b)) && has(b'-') && has(b'|')
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -377,14 +497,14 @@ fn heading_level(line: &[u8]) -> usize {
     line.iter().take_while(|b| **b == b'#').count()
 }
 
-fn opens_fence(line: &[u8]) -> bool {
+pub(super) fn opens_fence(line: &[u8]) -> bool {
     let line = line.trim_ascii_start();
     line.starts_with(b"```") || line.starts_with(b"~~~")
 }
 
 /// Whether `line` ends the code block that `open` starts with. A shorter run of
 /// marks inside the block does not.
-fn closes_fence(open: &[u8], line: &[u8]) -> bool {
+pub(super) fn closes_fence(open: &[u8], line: &[u8]) -> bool {
     let line = line.trim_ascii();
     let open = open.trim_ascii_start();
     let Some(mark) = open.first().filter(|mark| line.first() == Some(*mark)) else {
@@ -497,6 +617,84 @@ mod tests {
         ];
         for (text, expected) in cases {
             assert_eq!(&rows(text), expected, "{text:?}");
+        }
+    }
+
+    /// How much text a reply has in one table or list before it needs a second row.
+    fn long_table() -> String {
+        let row = |i| format!("| {i} | {} | {}.50 |\n", "word ".repeat(30), i * 1000);
+        let rows: String = (0..60).map(row).collect();
+        format!("Before.\n\n| Name | About | Total |\n|---|:--|--:|\n{rows}\nAfter.")
+    }
+
+    fn long_list() -> String {
+        let item = |i| {
+            let more = "    - a nested item with some words\n".repeat(9);
+            format!("{i}. outer\n\n    ```sh\n    - not an item\n    ```\n{more}")
+        };
+        (1..30).map(item).collect()
+    }
+
+    #[test]
+    fn a_long_table_repeats_its_heading_in_each_row() {
+        let rows = rows(&long_table());
+        assert!(rows.len() > 4, "{rows:?}");
+        let mut seen = 0;
+        for row in &rows[1..rows.len() - 1] {
+            let mut lines = row.lines().filter(|line| !line.is_empty());
+            assert_eq!(lines.next(), Some("| Name | About | Total |"));
+            assert_eq!(lines.next(), Some("|---|:--|--:|"));
+            for line in lines {
+                assert!(line.starts_with(&format!("| {seen} |")), "{line}");
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 60);
+        assert_eq!(rows.last().unwrap(), "After.");
+        // What the rows add is known, so that nothing counts twice.
+        let body = settled(&long_table());
+        let own: String = (0..body.len())
+            .map(|i| body.part(i)[body.place(i).1..].to_owned())
+            .collect();
+        assert_eq!(own, long_table());
+    }
+
+    #[test]
+    fn a_long_list_is_cut_where_an_item_starts() {
+        let starts = |text: &str, starts: &[&str]| {
+            let rows = rows(text);
+            assert!(rows.len() > 2, "{}", rows.len());
+            for row in &rows {
+                let line = row.lines().next().unwrap();
+                assert!(starts.iter().any(|s| line.contains(s)), "{line:?}");
+                assert!(super::indent(line.as_bytes()) < 4, "{line:?}");
+            }
+            assert_eq!(rows.concat(), text);
+        };
+        starts(&long_list(), &[". outer"]);
+        // One item with a long list in it.
+        let inner = "   - inner item\n     more of it\n".repeat(200);
+        starts(&format!("1. outer\n{inner}"), &["1. outer", "- inner"]);
+        // Nothing to cut at for a while, and then too much to wait for.
+        let deep = |n| format!("- outer\n{}- next\n", "    - deep\n".repeat(n));
+        assert_eq!(rows(&deep(100)).len(), 2);
+        assert!(rows(&deep(2000)).len() > 10);
+    }
+
+    #[test]
+    fn a_growing_table_or_list_never_moves_rows_that_are_done() {
+        let inner = "   - inner item\n     more of it\n".repeat(90);
+        for text in [long_table(), long_list(), format!("- outer\n{inner}")] {
+            let mut chunks = Chunks::default();
+            let mut done: Vec<gpui::SharedString> = Vec::new();
+            for end in (1..text.len()).step_by(3) {
+                chunks.extend(&text[..end], true);
+                let finished = &chunks.parts[..chunks.parts.len() - 1];
+                assert_eq!(done, finished[..done.len()], "at {end}");
+                done = finished.to_vec();
+            }
+            chunks.extend(&text, true);
+            assert_eq!(chunks.parts, rows(&text));
         }
     }
 

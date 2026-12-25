@@ -1,5 +1,5 @@
 //! Which model and effort the next prompt goes to.
-use super::{Refusal, Thread};
+use super::{Refusal, Thread, counted};
 use crate::{
     accounts::Provider,
     models::{Catalog, Model},
@@ -75,14 +75,14 @@ impl Thread {
     }
 
     fn selected(&mut self) {
-        self.error = None;
+        self.clear_error();
         self.save();
         self.changed();
     }
 
     /// Forgets the provider session of the turn at `index`, if it is still the last one.
     pub fn start_fresh(&mut self, index: usize) -> Result<(), Refusal> {
-        if self.busy() {
+        if self.at_work() {
             return Err(Refusal::Busy);
         }
         if self.record.sources.last_key_value().map(|(i, _)| *i) != Some(index) {
@@ -92,7 +92,7 @@ impl Thread {
             source.session = None;
         }
         self.agent = None;
-        self.error = None;
+        self.clear_error();
         self.lost = false;
         self.save();
         Ok(())
@@ -110,6 +110,10 @@ impl Thread {
             context.push_str("Request: ");
             context.push_str(prompt);
             context.push('\n');
+        }
+        if !last.pictures.is_empty() {
+            let pictures = counted(last.pictures.len());
+            context.push_str(&format!("(It came with {pictures}, not included here.)\n"));
         }
         for item in &last.items {
             if let ItemContent::Text(reply) = &item.content {

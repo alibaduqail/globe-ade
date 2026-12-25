@@ -4,54 +4,80 @@
 
 use super::{Details, Live, Section, globe};
 use crate::{
+    glyph,
     press::{Press, Serial},
-    theme::Accent,
+    ui::{self, Shade},
 };
 use globe_core::{
-    readable::{Work, tally},
-    session::{Item, ItemContent},
+    readable::{Went, Work, summary, tally, visible},
+    session::{Item, ItemContent, ToolCallId, ToolInput},
 };
 use gpui::{prelude::*, *};
-
-const LABEL: u32 = 0xb5b2c1;
-const SUBJECT: u32 = 0x9996a8;
-
-const COMMAND: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M4 2.6h8c1.2 0 2.2 1 2.2 2.2v6.4c0 1.2-1 2.2-2.2 2.2H4c-1.2 0-2.2-1-2.2-2.2V4.8c0-1.2 1-2.2 2.2-2.2zM4.8 6l2 2-2 2M8.6 10.2h2.8" fill="none" stroke="black" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
-const EDIT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M10.7 2.7l2.6 2.6-7.6 7.6-3.2.6.6-3.2zM9 4.4L11.6 7" fill="none" stroke="black" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
-const READ: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M9.2 1.9H4.6c-.8 0-1.4.6-1.4 1.4v9.4c0 .8.6 1.4 1.4 1.4h6.8c.8 0 1.4-.6 1.4-1.4V5.5zM9.2 1.9v3.6h3.6M5.8 8.4h4.4M5.8 11h4.4" fill="none" stroke="black" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
-const SEARCH: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M7 2.3c2.6 0 4.7 2.1 4.7 4.7S9.600 11.700 7 11.700 2.300 9.600 2.300 7 4.400 2.300 7 2.300zM10.400 10.400l3.300 3.300" fill="none" stroke="black" stroke-width="1.3" stroke-linecap="round"/></svg>"##;
-const TOOL: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M8 2l5.200 3v6L8 14l-5.200-3V5zM2.800 5L8 8l5.200-3M8 8v6" fill="none" stroke="black" stroke-width="1.3" stroke-linejoin="round"/></svg>"##;
+use std::{path::Path, sync::Arc};
 
 /// The globe for thinking, or the mark of a kind of work. `turn` is how far the
 /// globe has turned while the agent thinks, and nothing once it has thought.
-fn icon(work: Option<Work>, turn: Option<f32>, cx: &App) -> AnyElement {
+fn icon(work: Option<Work>, turn: Option<f32>) -> AnyElement {
     let Some(work) = work else {
         let color = match turn {
-            Some(_) => cx.global::<Accent>().0,
-            None => rgb(SUBJECT),
+            Some(_) => ui::ACCENT,
+            None => ui::FAINT,
         };
         return globe::icon(turn.unwrap_or_default(), color.into()).into_any_element();
     };
-    let data = match work {
-        Work::Command => COMMAND,
-        Work::Edit => EDIT,
-        Work::Read => READ,
-        Work::Search | Work::Web => SEARCH,
-        Work::Agent | Work::Other => TOOL,
+    let mark = match work {
+        Work::Command => glyph::TERMINAL,
+        Work::Edit => glyph::EDIT,
+        Work::Read => glyph::READ,
+        Work::Search | Work::Web => glyph::SEARCH,
+        Work::Question => glyph::QUESTION,
+        Work::Agent | Work::Other => glyph::TOOL,
     };
-    let mark = svg().data(data).size(px(15.)).text_color(rgb(SUBJECT));
+    let mark = mark.draw(ui::pt(16.), ui::FAINT);
     // As wide as the globe, so that the words after them line up.
-    let place = div().flex().flex_shrink_0().justify_center().w(px(16.));
+    let place = div().flex().flex_shrink_0().justify_center().w(ui::pt(16.));
     place.child(mark).into_any_element()
 }
 
 pub(super) fn is_step(item: &Item) -> bool {
-    !matches!(item.content, ItemContent::Text(_))
+    !matches!(item.content, ItemContent::Text(_)) && !asks(item)
+}
+
+/// What the agent asked the user is part of the conversation, not a step.
+fn asks(item: &Item) -> bool {
+    matches!(&item.content, ItemContent::ToolCall(call) if Work::of(&call.name) == Work::Question)
 }
 
 /// Text ends a run of steps. An agent can also open a block and leave it empty.
 pub(super) fn speaks(item: &Item) -> bool {
-    matches!(&item.content, ItemContent::Text(text) if !text.trim().is_empty())
+    asks(item) || matches!(&item.content, ItemContent::Text(text) if !text.trim().is_empty())
+}
+
+/// What a subagent said and did, in the words the rows have for the same.
+pub(super) fn told(work: &[Arc<Item>], folders: &[&Path], asking: &[ToolCallId]) -> String {
+    let line = |item: &Arc<Item>| match &item.content {
+        ItemContent::Text(text) => Some(text.trim().to_owned()),
+        ItemContent::Thinking(_) => None,
+        ItemContent::ToolCall(call) => {
+            let went = match &call.result {
+                _ if call.refused() => Went::Refused,
+                Some(result) if result.is_error => Went::Failed,
+                Some(_) => Went::Done,
+                None if asking.contains(&call.call) => Went::Asking,
+                None => Went::Underway,
+            };
+            let name = Work::of(&call.name).verb(went);
+            let name = name.map_or_else(|| visible(&call.name), Into::into);
+            let subject = match &call.input {
+                ToolInput::Complete(input) => summary(input, folders),
+                ToolInput::Partial(_) => String::new(),
+            };
+            let steps = told(&call.work, folders, asking);
+            let steps = steps.lines().map(|line| format!("\n    {line}"));
+            Some(format!("{name} {subject}") + &steps.collect::<String>())
+        }
+    };
+    work.iter().filter_map(line).collect::<Vec<_>>().join("\n")
 }
 
 #[derive(Default)]
@@ -75,6 +101,8 @@ struct Line {
     thinking: bool,
     failed: usize,
     declined: usize,
+    /// How many still run in the background.
+    background: usize,
 }
 
 impl Steps {
@@ -113,13 +141,28 @@ impl Details {
         self.work.is_none() && !(self.finished || self.over)
     }
 
+    fn went(&self) -> Went {
+        if self.background {
+            Went::Underway
+        } else if self.asking {
+            Went::Asking
+        } else if self.refused {
+            Went::Refused
+        } else if self.finished && !self.error {
+            Went::Done
+        } else if self.finished || self.over {
+            Went::Failed
+        } else {
+            Went::Underway
+        }
+    }
+
     /// The words before what this step works on.
     fn label(&self) -> SharedString {
-        let past = self.finished || self.over;
         match self.work {
-            None if past => "Thought".into(),
-            None => "Thinking".into(),
-            Some(work) => match work.verb(past) {
+            None if self.thinks() => "Thinking".into(),
+            None => "Thought".into(),
+            Some(work) => match work.verb(self.went()) {
                 Some(verb) => verb.into(),
                 None => self.title.clone(),
             },
@@ -140,15 +183,19 @@ impl Live {
             return false;
         }
         let run = &mut rest[..steps.span];
-        // Only the last step can still be at work, and only while the agent is.
+        // While the agent is at work, so can be the last step, and every call that
+        // has no result yet: an agent makes several at once.
         let mut last = live;
         for step in run.iter_mut().rev().filter_map(|s| s.details.as_mut()) {
-            step.over |= !std::mem::take(&mut last);
+            let called = live && step.work.is_some();
+            step.over |= !std::mem::take(&mut last) && !called;
         }
         let run = &*run;
         let all = || run.iter().filter_map(|section| section.details.as_ref());
         let line = if live {
-            let now = all().next_back();
+            // The first one that waits is the one on the request's card.
+            let asks = all().find(|step| step.asking);
+            let now = asks.or_else(|| all().next_back());
             Line {
                 work: now.and_then(|step| step.work),
                 label: now.map(Details::label).unwrap_or_default(),
@@ -157,21 +204,30 @@ impl Live {
                 thinking: live && all().next_back().is_some_and(Details::thinks),
                 failed: all().filter(|step| step.error).count(),
                 declined: all().filter(|step| step.declined).count(),
+                background: all().filter(|step| step.background).count(),
             }
         } else {
-            let calls = || all().filter_map(|step| Some((step.work?, &step.files[..])));
-            let label = match tally(calls()) {
-                nothing if nothing.is_empty() => "Thought".to_owned(),
-                label => label,
-            };
+            let calls = || all().filter_map(|step| Some((step.work?, step)));
+            let done = || calls().filter(|(work, step)| work.counts(step.went()));
+            let label = tally(done().map(|(work, step)| (work, &step.files[..])));
+            // With nothing done, the last thing that was tried says more than a count.
+            let tried = calls().next_back().filter(|_| label.is_empty());
             Line {
-                work: calls().map(|(work, _)| work).min(),
-                label: label.into(),
-                subject: SharedString::default(),
+                work: match tried {
+                    Some((work, _)) => Some(work),
+                    None => done().map(|(work, _)| work).min(),
+                },
+                label: match tried {
+                    Some((_, step)) => step.label(),
+                    None if label.is_empty() => "Thought".into(),
+                    None => label.into(),
+                },
+                subject: tried.map_or_else(Default::default, |(_, step)| step.summary.clone()),
                 live,
                 thinking: live && all().next_back().is_some_and(Details::thinks),
                 failed: all().filter(|step| step.error).count(),
                 declined: all().filter(|step| step.declined).count(),
+                background: all().filter(|step| step.background).count(),
             }
         };
         let changed = steps.line != line;
@@ -200,6 +256,7 @@ fn plain(
     label: SharedString,
     subject: SharedString,
     open: bool,
+    code: SharedString,
 ) -> Stateful<Div> {
     let spoken = [label.as_ref(), subject.as_ref()].join(" ");
     div()
@@ -210,15 +267,15 @@ fn plain(
         .flex()
         .items_center()
         .gap(px(8.))
-        .h(px(26.))
+        .h(ui::pt(26.))
         .w_full()
         .mx(px(-6.))
         .px(px(6.))
         .rounded(px(7.))
-        .hover(|row| row.bg(rgba(0xffffff0a)))
+        .hover(|row| row.bg(ui::HOVER))
         .cursor_pointer()
-        .text_size(px(13.))
-        .text_color(rgb(LABEL))
+        .text_size(ui::pt(13.))
+        .text_color(ui::MUTED)
         .child(icon)
         .child(
             div()
@@ -233,26 +290,21 @@ fn plain(
                     .debug_selector(|| "live-summary".into())
                     .min_w_0()
                     .truncate()
-                    .font_family("Menlo")
-                    .text_size(px(12.))
-                    .text_color(rgb(SUBJECT))
+                    .font_family(code)
+                    .text_size(ui::pt(12.))
+                    .text_color(ui::FAINT)
                     .child(subject),
             )
         })
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_color(rgb(0x7d7989))
-                .child(if open { "⌄" } else { "›" }),
-        )
+        .child(if open { glyph::OPEN } else { glyph::CLOSED }.draw(ui::pt(14.), ui::FAINT))
 }
 
-fn outcome(name: &'static str, color: u32, text: String) -> Div {
+fn outcome(name: &'static str, color: Shade, text: String) -> Div {
     div()
         .debug_selector(move || name.into())
         .flex_shrink_0()
-        .text_size(px(12.))
-        .text_color(rgb(color))
+        .text_size(ui::pt(12.))
+        .text_color(color)
         .child(text)
 }
 
@@ -288,26 +340,31 @@ impl Section {
         plain(
             "live-steps",
             index,
-            icon(line.work, line.thinking.then_some(turn), cx),
+            icon(line.work, line.thinking.then_some(turn)),
             label,
             line.subject.clone(),
             steps.open,
+            ui::code(cx),
         )
         .child(div().flex_1())
         .when(line.live, |row| {
             row.child(outcome(
                 "live-count",
-                0x918d9f,
+                ui::FAINT,
                 format!("{} steps", steps.count),
             ))
         })
+        .when(line.background > 0 && !line.live, |row| {
+            let text = format!("{} in background", line.background);
+            row.child(outcome("live-background", ui::FAINT, text))
+        })
         .when(line.declined > 0, |row| {
             let text = format!("{} declined", line.declined);
-            row.child(outcome("live-declined", 0xffbf9f, text))
+            row.child(outcome("live-declined", ui::WARNING, text))
         })
         .when(line.failed > 0, |row| {
             let text = format!("{} failed", line.failed);
-            row.child(outcome("live-failed", 0xffafbc, text))
+            row.child(outcome("live-failed", ui::DANGER, text))
         })
         .acts_on(Serial(index))
         .on_click(move |&Serial(index), _, cx| view.update(cx, |live, cx| live.toggle(index, cx)))
@@ -326,17 +383,29 @@ impl Details {
         plain(
             "live-disclosure",
             index,
-            icon(self.work, self.thinks().then_some(turn), cx),
+            icon(self.work, self.thinks().then_some(turn)),
             self.label(),
             self.summary.clone(),
             self.expanded,
+            ui::code(cx),
         )
         .child(div().flex_1())
+        .when(self.background, |row| {
+            row.child(outcome(
+                "live-background",
+                ui::FAINT,
+                "In background".into(),
+            ))
+        })
         .when(self.declined, |row| {
-            row.child(outcome("live-declined", 0xffbf9f, "Declined".into()))
+            let said = match self.work {
+                Some(Work::Question) => "Skipped",
+                _ => "Declined",
+            };
+            row.child(outcome("live-declined", ui::WARNING, said.into()))
         })
         .when(self.error, |row| {
-            row.child(outcome("live-failed", 0xffafbc, "Failed".into()))
+            row.child(outcome("live-failed", ui::DANGER, "Failed".into()))
         })
         .acts_on(Serial(index))
         .on_click(move |&Serial(index), _, cx| view.update(cx, |live, cx| live.toggle(index, cx)))

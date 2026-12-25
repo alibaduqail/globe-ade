@@ -1,5 +1,5 @@
 use super::{Gh, repository};
-use crate::git::{Target, command::text, create};
+use crate::git::{Stop, Target, command::text, create};
 use serde_json::{Value, json};
 use std::{ffi::OsStr, fs, path::Path};
 use tempfile::{TempDir, tempdir};
@@ -28,7 +28,8 @@ fn fixture() -> (TempDir, Target, Gh) {
         &project,
         &["remote", "add", "origin", "git@github.com:team/app.git"],
     );
-    let tree = create(&project, &root, "globe/task", None).expect("linked worktree");
+    let tree =
+        create(&project, &root, "globe/task", None, &Stop::default()).expect("linked worktree");
     let program = dir.path().join("gh");
     globe_testing::script(
         &program,

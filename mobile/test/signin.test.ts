@@ -168,6 +168,28 @@ test('the key and the code never appear in an error, a state or a log', async ()
   assert.doesNotMatch(everything, new RegExp(`${KEY}|${CODE}`));
 });
 
+test('a pairing that is cancelled never takes effect', async () => {
+  const r = rig({ paired: false });
+  const early = pairing(r);
+  assert.equal(r.client.cancelPairing(), false, 'the code has not gone out');
+  assert.equal((await early)?.code, 'cancelled');
+
+  const result = pairing(r);
+  r.socket().receive(HELLO);
+  const { id } = r.socket().last('pair');
+  assert.equal(r.client.cancelPairing(), true, 'the computer may list the phone');
+  assert.equal((await result)?.code, 'cancelled');
+  assert.equal(r.socket().closed, true);
+  r.socket().receive({
+    type: 'reply',
+    id,
+    result: { kind: 'paired', device: 'device-1', key: KEY },
+  });
+  assert.equal(r.client.getState().host, null);
+  assert.equal(r.secrets.size, 0);
+  assert.equal(r.connection().phase, 'stopped');
+});
+
 test('forgetting the computer ends a pairing that is under way', async () => {
   const r = rig({ paired: false });
   const result = pairing(r);

@@ -90,6 +90,8 @@ impl Default for Options {
 pub(crate) struct Report {
     pub profiles: BTreeMap<PathBuf, Profile>,
     pub imported: usize,
+    /// Chats that Globe had already.
+    pub known: usize,
     pub errors: Vec<&'static str>,
 }
 
@@ -207,6 +209,7 @@ fn persist(mut data: Data, history: &History, roots: &[PathBuf], options: Option
             .identities()
             .any(|id| project.contains(id, thread.is_t3()))
         {
+            report.known += 1;
             continue;
         }
         let record = thread.into_record(options);
@@ -215,7 +218,7 @@ fn persist(mut data: Data, history: &History, roots: &[PathBuf], options: Option
                 project.include(record);
                 report.imported += 1;
             }
-            Ok(false) => {}
+            Ok(false) => report.known += 1,
             Err(_) if !report.errors.contains(&"Globe storage") => {
                 report.errors.push("Globe storage")
             }

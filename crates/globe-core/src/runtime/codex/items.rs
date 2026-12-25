@@ -4,7 +4,7 @@ use std::io;
 use serde_json::{Map, Value, json};
 
 use super::field;
-use crate::session::{BlockContent, BlockId, BlockKind, Event, ToolCallId};
+use crate::session::{BlockContent, BlockId, BlockKind, Event, Retry, ToolCallId};
 
 pub(super) struct Items {
     next_block: u64,
@@ -95,6 +95,24 @@ impl Items {
                         }
                     }
                 }
+            }
+            // Any other error is the reason that the turn completes with.
+            "error" if params["willRetry"] == true => {
+                let info = &params["error"]["codexErrorInfo"];
+                let reason = match info.as_str() {
+                    Some("serverOverloaded") => "Codex is overloaded.",
+                    Some("unauthorized") => {
+                        "Codex did not accept your sign-in. Check it under Settings → AI \
+                         subscriptions."
+                    }
+                    // The kinds that name a connection are objects.
+                    None if info.is_object() => "The connection to Codex was lost.",
+                    _ => "Codex had a problem.",
+                };
+                events.push(Event::Retrying(Retry {
+                    reason: reason.to_owned(),
+                    attempt: None,
+                }));
             }
             "item/fileChange/patchUpdated" => {
                 if let Some(input) = self.tools.get_mut(field(params, "itemId")?)

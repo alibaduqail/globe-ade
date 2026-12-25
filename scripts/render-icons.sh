@@ -1,11 +1,18 @@
 #!/bin/sh
-# Regenerate the embedded Dock artwork with librsvg (brew install librsvg).
+# Regenerate the icon artwork with librsvg (brew install librsvg). Runs on a Mac.
 set -eu
 cd "$(dirname "$0")/../assets"
+# The Mac app icon is made from this one, at every size up to 1024 pixels.
+rsvg-convert -w 1024 -h 1024 icon.svg > icon.png
+# Globe carries one of each color for the Dock, which draws at most 128 points, so 256 pixels.
+# `sips` scales them as the Dock would, and librsvg would draw the thin lines differently.
+large=$(mktemp)
+trap 'rm -f "$large"' EXIT
 mkdir -p icons
 render() {
     sed "s/#52c59f/$2/g; s/#006749/$3/g; s/#101819/$4/g" icon.svg |
-        rsvg-convert -w 1024 -h 1024 > "icons/$1.png"
+        rsvg-convert -w 1024 -h 1024 > "$large"
+    sips -s format png -z 256 256 "$large" --out "icons/$1.png" >/dev/null
 }
 render deep-jade '#52c59f' '#006749' '#101819'
 render jade '#96e1c6' '#178871' '#101c20'

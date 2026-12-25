@@ -1,9 +1,9 @@
 use super::Review;
 use globe_core::{
-    git::{self, Target},
+    git::{self, Stop, Target},
     process::{Leftovers, Limit, capture},
 };
-use gpui::{AppContext, Modifiers, TestAppContext, VisualTestContext, px, size};
+use gpui::{AppContext, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
 use gpui_component::Root;
 use std::{
     fs,
@@ -56,7 +56,8 @@ fn open(cx: &mut TestAppContext) -> (TempDir, Target, &mut VisualTestContext) {
     git(&project, &["commit", "-m", "Start"]);
     git(dir.path(), &["init", "--bare", "local.git"]);
     git(&project, &["remote", "add", "origin", "../local.git"]);
-    let tree = git::create(&project, &root, "globe/review", None).expect("linked checkout");
+    let tree = git::create(&project, &root, "globe/review", None, &Stop::default())
+        .expect("linked checkout");
     let target = Target {
         project,
         root,
@@ -138,8 +139,12 @@ fn discard_requires_the_displayed_tracked_edit(cx: &mut TestAppContext) {
     fs::write(checkout.root.join("new"), "new file\n").expect("new file");
     click(cx, "git-refresh");
     click(cx, "git-file-1");
-    assert!(cx.debug_bounds("git-discard").is_none());
-    click(cx, "git-file-0");
+    click(cx, "git-discard");
+    click(cx, "git-cancel");
+    assert!(checkout.root.join("new").exists());
+    click(cx, "git-discard");
+    click(cx, "git-confirm");
+    assert!(!checkout.root.join("new").exists());
     click(cx, "git-discard");
     click(cx, "git-cancel");
     assert_eq!(fs::read_to_string(&file).expect("kept edit"), "edit\n");
@@ -176,8 +181,7 @@ fn long_patches_scroll_and_binary_files_can_be_staged(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("git-line-0").is_none());
     fs::write(path, b"\0binary").expect("binary edit");
     click(cx, "git-refresh");
-    assert!(cx.debug_bounds("git-preview-error").is_some());
-    assert!(cx.debug_bounds("git-discard").is_none());
+    assert!(cx.debug_bounds("git-preview-note").is_some());
     click(cx, "git-stage");
     assert_eq!(git(&checkout.root, &["show", ":file"]), "\0binary");
 }
@@ -210,4 +214,403 @@ fn a_long_refusal_opens_at_its_reason_and_leaves_room_to_retry(cx: &mut TestAppC
     assert!(text.bottom() <= notice.bottom(), "{text:?} {notice:?}");
     let commit = cx.debug_bounds("git-commit").expect("commit");
     assert!(card.contains(&commit.center()), "{commit:?} {card:?}");
+}
+
+#[gpui::test]
+fn everything_is_staged_at_once_but_never_what_was_not_shown(cx: &mut TestAppContext) {
+    let (_dir, checkout, cx) = open(cx);
+    let staged = || git(&checkout.root, &["diff", "--cached", "--name-only"]);
+    fs::write(checkout.root.join("file"), "shown\n").expect("edit");
+    fs::write(checkout.root.join("new"), "shown\n").expect("new file");
+    click(cx, "git-refresh");
+    fs::write(checkout.root.join("file"), "newer\n").expect("a formatter writes");
+    click(cx, "git-stage");
+    assert!(cx.debug_bounds("git-error").is_some());
+    assert_eq!(staged(), "");
+    // The list has loaded again, and shows the newer text.
+    click(cx, "git-stage-all");
+    assert_eq!(staged(), "file\nnew\n");
+    click(cx, "git-unstage-all");
+    assert_eq!(staged(), "");
+
+    // The same for a commit: something else was staged behind the page.
+    click(cx, "git-stage-all");
+    fs::write(checkout.root.join("behind"), "").expect("new file");
+    git(&checkout.root, &["add", "behind"]);
+    let before = git(&checkout.root, &["rev-parse", "HEAD"]);
+    click(cx, "git-commit-message");
+    cx.simulate_input("Two files");
+    click(cx, "git-commit");
+    assert!(cx.debug_bounds("git-error").is_some());
+    assert_eq!(git(&checkout.root, &["rev-parse", "HEAD"]), before);
+    click(cx, "git-commit");
+    assert_eq!(
+        git(&checkout.root, &["show", "--format=%s", "--name-only"]),
+        "Two files\n\nbehind\nfile\nnew\n"
+    );
+}
+
+#[gpui::test]
+fn conflict_markers_are_committed_only_after_a_question(cx: &mut TestAppContext) {
+    let (_dir, checkout, cx) = open(cx);
+    let markers = "<<<<<<< HEAD\none\n=======\ntwo\n>>>>>>> main\n";
+    fs::write(checkout.root.join("file"), markers).expect("edit");
+    git(&checkout.root, &["add", "file"]);
+    let before = git(&checkout.root, &["rev-parse", "HEAD"]);
+    click(cx, "git-refresh");
+    click(cx, "git-commit-message");
+    cx.simulate_input("Keep an example");
+    click(cx, "git-commit");
+    assert_eq!(git(&checkout.root, &["rev-parse", "HEAD"]), before);
+    click(cx, "git-confirm");
+    assert_ne!(git(&checkout.root, &["rev-parse", "HEAD"]), before);
+}
+
+/// The Git commands behind it are stopped in the tests of `globe-core`. Here
+/// every job ends before the window draws again.
+#[gpui::test]
+fn stop_takes_the_place_of_refresh_while_git_works(cx: &mut TestAppContext) {
+    let (_dir, _checkout, cx) = open(cx);
+    let review = page(cx);
+    assert!(cx.debug_bounds("git-stop").is_none());
+    let stop = Stop::default();
+    let working = super::Phase::Writing(stop.clone());
+    review.update(cx, |review, cx| review.set_phase(working, cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("git-refresh").is_none());
+    click(cx, "git-stop");
+    assert!(stop.stopped());
+}
+
+fn page(cx: &mut VisualTestContext) -> Entity<Review> {
+    let root = cx.windows()[0].downcast::<Root>().expect("root");
+    let review = root.read_with(cx, |root, _| root.view().clone());
+    review
+        .expect("window")
+        .downcast::<Review>()
+        .expect("review")
+}
+
+fn selected(cx: &mut VisualTestContext) -> String {
+    let page = page(cx);
+    page.read_with(cx, |review, cx| review.place(cx).0)
+}
+
+fn press(cx: &mut VisualTestContext, keys: &str) {
+    for key in keys.split(' ') {
+        cx.simulate_keystrokes(key);
+        cx.run_until_parked();
+    }
+}
+
+/// A review of these new files, with the keyboard in its list.
+fn list<'a>(
+    cx: &'a mut TestAppContext,
+    files: &[&str],
+) -> (TempDir, Target, &'a mut VisualTestContext) {
+    let (dir, target, cx) = open(cx);
+    for file in files {
+        let path = target.root.join(file);
+        fs::create_dir_all(path.parent().expect("folder")).expect("folder");
+        fs::write(path, format!("{file}\n")).expect("new file");
+    }
+    let review = page(cx);
+    cx.update(|window, cx| {
+        let focus = review.read(cx).focus_handle(cx);
+        focus.focus(window, cx);
+        window.activate_window();
+    });
+    cx.simulate_resize(size(px(1050.), px(824.)));
+    click(cx, "git-refresh");
+    (dir, target, cx)
+}
+
+#[gpui::test]
+fn the_next_file_that_needs_the_user_is_selected(cx: &mut TestAppContext) {
+    let (_dir, _checkout, cx) = list(cx, &["a", "b", "c", "d"]);
+    click(cx, "git-file-1");
+    assert_eq!(selected(cx), "Not staged b");
+    click(cx, "git-stage");
+    assert_eq!(selected(cx), "Not staged c");
+    click(cx, "git-discard");
+    click(cx, "git-confirm");
+    assert_eq!(selected(cx), "Not staged d");
+    // Nothing is below it, so the nearest one above.
+    click(cx, "git-stage");
+    assert_eq!(selected(cx), "Not staged a");
+    // Nothing is left to do. It stays with the file.
+    click(cx, "git-stage");
+    assert_eq!(selected(cx), "Staged a");
+    click(cx, "git-unstage");
+    assert_eq!(selected(cx), "Staged b");
+}
+
+#[gpui::test]
+fn a_refused_stage_stays_with_the_file(cx: &mut TestAppContext) {
+    let (_dir, checkout, cx) = list(cx, &["a", "b", "c"]);
+    click(cx, "git-file-1");
+    fs::write(checkout.root.join("b"), "written meanwhile\n").expect("edit");
+    click(cx, "git-stage");
+    assert!(cx.debug_bounds("git-error").is_some());
+    assert_eq!(selected(cx), "Not staged b");
+    // It is gone, so the one after it.
+    fs::remove_file(checkout.root.join("b")).expect("remove");
+    click(cx, "git-refresh");
+    assert_eq!(selected(cx), "Not staged c");
+}
+
+#[gpui::test]
+fn the_keyboard_reviews_stages_and_commits(cx: &mut TestAppContext) {
+    let (_dir, checkout, cx) = list(cx, &["a", "b", "c"]);
+    let staged = || git(&checkout.root, &["diff", "--cached", "--name-only"]);
+    press(cx, "up");
+    assert_eq!(selected(cx), "Not staged a");
+    press(cx, "down j down");
+    assert_eq!(selected(cx), "Not staged c");
+    press(cx, "k s");
+    assert_eq!(staged(), "b\n");
+    // A letter in the message is only a letter.
+    press(cx, "c");
+    cx.simulate_input("sjk");
+    press(cx, "enter");
+    cx.simulate_input("body");
+    assert_eq!(staged(), "b\n");
+    press(cx, "secondary-enter");
+    let show = ["show", "--format=%B", "--name-only"];
+    assert_eq!(git(&checkout.root, &show), "sjk\nbody\n\n\nb\n");
+    page(cx).read_with(cx, |review, cx| assert_eq!(review.place(cx).1, ""));
+
+    // Enter and Escape answer a question, and Escape says when nothing is left to close.
+    let review = page(cx);
+    let escape = |cx: &mut VisualTestContext| {
+        let closed =
+            cx.update(|window, cx| review.update(cx, |review, cx| review.escape(window, cx)));
+        cx.run_until_parked();
+        closed
+    };
+    click(cx, "git-file-1");
+    click(cx, "git-discard");
+    assert!(escape(cx));
+    assert!(cx.debug_bounds("git-confirm").is_none());
+    assert!(!escape(cx));
+    click(cx, "git-discard");
+    press(cx, "enter");
+    assert!(!checkout.root.join("c").exists());
+    assert!(checkout.root.join("a").exists());
+}
+
+#[gpui::test]
+fn a_filter_shows_the_files_that_match_and_the_arrows_choose_among_them(cx: &mut TestAppContext) {
+    let names: Vec<_> = (0..20)
+        .map(|i| format!("src/module-{i:02}/main.rs"))
+        .collect();
+    let mut names: Vec<_> = names.iter().map(String::as_str).collect();
+    names.extend(["docs/Read me.md", "docs/more.md"]);
+    let (_dir, checkout, cx) = list(cx, &names);
+    click(cx, "git-file-5");
+    press(cx, "/");
+    cx.simulate_input("DOCS m");
+    press(cx, "down");
+    assert_eq!(selected(cx), "Not staged docs/Read me.md");
+    press(cx, "down down");
+    assert_eq!(selected(cx), "Not staged docs/more.md");
+    assert!(cx.debug_bounds("git-file-2").is_none());
+    // One button for all stages only what the filter shows.
+    click(cx, "git-stage-all");
+    let staged = git(&checkout.root, &["diff", "--cached", "--name-only"]);
+    assert_eq!(staged, "docs/Read me.md\ndocs/more.md\n");
+    click(cx, "git-unstage-all");
+    let review = page(cx);
+    let closed = cx.update(|window, cx| review.update(cx, |r, cx| r.escape(window, cx)));
+    assert!(closed);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("git-file-2").is_some());
+    // The keyboard is in the list again.
+    press(cx, "down");
+    assert_eq!(selected(cx), "Not staged src/module-00/main.rs");
+}
+
+/// Thirteen new files, the fewest that come with a filter.
+const MANY: [&str; 13] = [
+    "docs/a", "docs/b", "m00", "m01", "m02", "m03", "m04", "m05", "m06", "m07", "m08", "m09", "m10",
+];
+
+#[gpui::test]
+fn a_staged_file_that_the_filter_hides_is_committed_only_after_a_question(cx: &mut TestAppContext) {
+    let (_dir, checkout, cx) = list(cx, &MANY);
+    let count = || git(&checkout.root, &["rev-list", "--count", "HEAD"]);
+    click(cx, "git-file-2");
+    click(cx, "git-stage");
+    press(cx, "/");
+    cx.simulate_input("docs");
+    cx.run_until_parked();
+    // The part is still there, though it has no row now.
+    assert!(cx.debug_bounds("git-staged").is_some());
+    assert!(cx.debug_bounds("git-unstage-all").is_none());
+    click(cx, "git-commit-message");
+    cx.simulate_input("Fix the docs");
+    for ask in ["button", "keys"] {
+        match ask {
+            "button" => click(cx, "git-commit"),
+            _ => press(cx, "secondary-enter"),
+        }
+        assert_eq!(count(), "1\n", "{ask}");
+        page(cx).read_with(cx, |review, _| match &review.phase {
+            super::Phase::Confirm { question, .. } => assert_eq!(
+                question,
+                "The filter hides m00, which is staged. Commit it?"
+            ),
+            _ => panic!("no question"),
+        });
+        click(cx, "git-cancel");
+    }
+    // One that is on screen goes without a question.
+    click(cx, "git-file-0");
+    click(cx, "git-stage");
+    click(cx, "git-commit");
+    page(cx).read_with(cx, |review, _| match &review.phase {
+        super::Phase::Confirm { question, .. } => assert_eq!(
+            question,
+            "The filter hides m00, which is staged. Commit all 2?"
+        ),
+        _ => panic!("no question"),
+    });
+    click(cx, "git-confirm");
+    let show = ["show", "--format=%s", "--name-only"];
+    assert_eq!(git(&checkout.root, &show), "Fix the docs\n\ndocs/a\nm00\n");
+
+    // Eleven files are left, and the filter still hides most of them.
+    assert!(cx.debug_bounds("git-filter").is_some());
+    click(cx, "git-commit-message");
+    cx.simulate_input("The other one");
+    click(cx, "git-stage-all");
+    click(cx, "git-commit");
+    assert_eq!(count(), "3\n");
+}
+
+#[gpui::test]
+fn a_filter_that_nothing_matches_any_more_leaves_nothing_selected(cx: &mut TestAppContext) {
+    let (_dir, checkout, cx) = list(cx, &MANY);
+    press(cx, "/");
+    cx.simulate_input("m10");
+    press(cx, "down");
+    assert_eq!(selected(cx), "Not staged m10");
+    click(cx, "git-discard");
+    click(cx, "git-confirm");
+    assert!(!checkout.root.join("m10").exists());
+    assert_eq!(selected(cx), "");
+    assert!(cx.debug_bounds("git-discard").is_none());
+    assert!(cx.debug_bounds("git-empty").is_none());
+    // Not by a key either, also after it is read again.
+    click(cx, "git-refresh");
+    let review = page(cx);
+    cx.update(|window, cx| {
+        let focus = review.read(cx).focus_handle(cx);
+        focus.focus(window, cx);
+    });
+    press(cx, "s");
+    let staged = ["diff", "--cached", "--name-only"];
+    assert_eq!(git(&checkout.root, &staged), "");
+    let closed = cx.update(|window, cx| review.update(cx, |r, cx| r.escape(window, cx)));
+    assert!(closed);
+    cx.run_until_parked();
+    assert_eq!(selected(cx), "Not staged docs/a");
+}
+
+#[gpui::test]
+fn a_new_conflict_comes_into_view(cx: &mut TestAppContext) {
+    let names: Vec<_> = (0..60).map(|i| format!("new-{i:02}")).collect();
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    let (_dir, checkout, cx) = list(cx, &names);
+    for (root, text) in [(&checkout.project, "theirs\n"), (&checkout.root, "ours\n")] {
+        fs::write(root.join("file"), text).expect("edit");
+        git(root, &["commit", "-m", "Edit", "file"]);
+    }
+    click(cx, "git-refresh");
+    for _ in 0..50 {
+        press(cx, "down");
+    }
+    let place = selected(cx);
+    assert!(cx.debug_bounds("git-unstaged").is_none(), "scrolled away");
+    assert!(cx.debug_bounds("git-conflict-count").is_none());
+    let merge = Command::new("/usr/bin/git")
+        .args(["merge", "--quiet", "main"])
+        .current_dir(&checkout.root)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    assert!(!merge.expect("run Git").success(), "a conflict");
+    click(cx, "git-refresh");
+    assert!(cx.debug_bounds("git-conflicts").is_some());
+    assert!(cx.debug_bounds("git-conflict-count").is_some());
+    assert_eq!(selected(cx), place);
+    // It is no news the second time.
+    for _ in 0..2 {
+        press(cx, "down");
+    }
+    click(cx, "git-refresh");
+    assert!(cx.debug_bounds("git-conflicts").is_none());
+    click(cx, "git-merge");
+    assert!(
+        cx.debug_bounds("git-confirm").is_none(),
+        "it can't be merged"
+    );
+}
+
+#[gpui::test]
+fn a_refresh_keeps_the_place_in_a_long_file(cx: &mut TestAppContext) {
+    let (_dir, checkout, cx) = list(cx, &["other"]);
+    fs::write(checkout.root.join("file"), "next\n".repeat(500)).expect("edit");
+    click(cx, "git-refresh");
+    press(cx, "up space");
+    assert_eq!(selected(cx), "Not staged file");
+    assert!(cx.debug_bounds("git-line-0").is_none());
+    let top = |cx: &mut VisualTestContext| {
+        page(cx).read_with(cx, |review, _| review.lines.logical_scroll_top().item_ix)
+    };
+    let place = top(cx);
+    assert!(place > 0);
+    click(cx, "git-refresh");
+    assert_eq!(top(cx), place);
+    fs::write(checkout.root.join("file"), "next\n".repeat(501)).expect("edit");
+    click(cx, "git-refresh");
+    assert_eq!(top(cx), place);
+    press(cx, "shift-space");
+    assert!(cx.debug_bounds("git-line-0").is_some());
+    press(cx, "down");
+    assert_eq!(top(cx), 0);
+}
+
+#[test]
+fn added_and_removed_lines_stay_apart_without_red_and_green() {
+    use crate::{readable::Side, ui};
+    use gpui::Rgba;
+    // What someone with deuteranopia sees, after Viénot, Brettel and Mollon.
+    let seen = |color: Rgba| {
+        let linear = |c: f32| c.powf(2.2);
+        let (r, g, b) = (linear(color.r), linear(color.g), linear(color.b));
+        let yellow = 0.292_8 * r + 0.707_2 * g;
+        [yellow, -0.022_3 * r + 0.022_3 * g + b].map(|c| c.max(0.).powf(1. / 2.2))
+    };
+    let apart = |a: Rgba, b: Rgba| {
+        let (a, b) = (seen(a), seen(b));
+        (a[0] - b[0]).abs() + (a[1] - b[1]).abs()
+    };
+    for ground in [ui::SUNKEN, ui::RAISED] {
+        let on = |shade: ui::Shade| Rgba::from(ground).blend(shade.into());
+        let grounds = [Side::Removed, Side::Added].map(|side| on(side.ground()));
+        assert!(apart(grounds[0], grounds[1]) > 0.15, "{grounds:?}");
+        let words = [ui::REMOVED_WORDS, ui::ADDED_WORDS];
+        for (ground, words) in grounds.into_iter().zip(words) {
+            for ground in [ground, ground.blend(words.into())] {
+                let contrast = ui::tests::contrast(ui::TEXT.into(), ground);
+                assert!(contrast > 4.5, "{contrast} on {ground:?}");
+            }
+        }
+        for side in [Side::Removed, Side::Added] {
+            let contrast = ui::tests::contrast(side.ink().into(), on(side.ground()));
+            assert!(contrast > 4.5, "{contrast} for {side:?}");
+        }
+    }
+    assert!(apart(Side::Removed.ink().into(), Side::Added.ink().into()) > 0.3);
 }

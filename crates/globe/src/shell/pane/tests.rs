@@ -202,8 +202,8 @@ fn a_scrolled_thread_list_opens_the_row_under_the_pointer(cx: &mut TestAppContex
         })
     };
     // The title bar, the space and "New thread" take 128 px above the list.
-    let first = point(px(100.), px(128. + 17.));
-    let row = px(38.);
+    let first = point(px(100.), px(128. + 24.));
+    let row = px(52.);
     cx.simulate_click(first + point(px(0.), row * 2.), Modifiers::default());
     assert_eq!(selected(cx), chats[2]);
     for (scroll, index) in [(-100., 102), (-60., 162), (30., 132)] {

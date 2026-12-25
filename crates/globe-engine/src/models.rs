@@ -1,7 +1,7 @@
 //! The models each provider offers. The provider's own CLI is the only source, so nothing here
 //! lists a model by name.
 use crate::accounts::{self, Provider};
-use globe_core::{claude, process::stop_group, runtime::CLAUDE_EFFORTS};
+use globe_core::{claude, login_shell, process::stop_group, runtime::CLAUDE_EFFORTS};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -257,18 +257,7 @@ pub fn load(provider: Provider, known: Vec<Entry>, publish: &Lists) -> Result<()
     match provider {
         Provider::Claude => ask(
             provider,
-            // Safe mode keeps the user's hooks and plugins from running just to list models.
-            &[
-                "--print",
-                "--safe-mode",
-                "--strict-mcp-config",
-                "--no-session-persistence",
-                "--input-format",
-                "stream-json",
-                "--output-format",
-                "stream-json",
-                "--verbose",
-            ],
+            &[&claude::ARGS[..], &["--no-session-persistence"]].concat(),
             publish,
             move |stdin, stdout, publish| survey(stdin, stdout, &known, publish),
         ),
@@ -291,10 +280,11 @@ fn ask(
     publish: &Lists,
     talk: impl FnOnce(ChildStdin, BufReader<ChildStdout>, &dyn Fn(Vec<Group>)) + Send + 'static,
 ) -> Result<(), &'static str> {
+    login_shell::wait();
     let program = provider
         .program()
-        .ok_or("Not installed. Open Settings → AI subscriptions.")?;
-    let failed = "Couldn’t load models. You can still enter a model ID.";
+        .ok_or("Not installed. Open Settings → Accounts.")?;
+    let failed = "Couldn’t load models. Type an ID above.";
     let mut child = accounts::command(program)
         .args(args)
         .process_group(0)

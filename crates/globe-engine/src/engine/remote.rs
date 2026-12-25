@@ -11,6 +11,7 @@ use crate::{
 };
 use async_channel::{Receiver, Sender};
 use globe_core::{
+    login_shell,
     runtime::Permissions,
     session::{Ask, Question, RequestId, TurnState},
 };
@@ -262,7 +263,7 @@ impl Engine {
             let handle = self.handle(slot);
             let sent = handle.client(|inner, catalog| {
                 let id = Some((change.to_owned(), Delivered::Thread));
-                inner.thread.submit_as(catalog, text, id)
+                inner.thread.submit_as(catalog, text.into(), id)
             });
             self.tell_desk(Feed::Created(handle));
             sent.err().map(|refusal| Err(refusal.into()))
@@ -275,7 +276,7 @@ impl Engine {
         if lock(&self.0.program).is_some() {
             return true;
         }
-        provider.program().is_some()
+        provider.program().is_some() || login_shell::asking()
     }
 
     /// Runs a change on a thread that is here.
@@ -392,7 +393,11 @@ fn prompt(
             None => thread.clear_effort(),
         }
     }
-    thread.submit_as(catalog, text, Some((change.into(), Delivered::Prompt)))?;
+    thread.submit_as(
+        catalog,
+        text.into(),
+        Some((change.into(), Delivered::Prompt)),
+    )?;
     if queued {
         return Ok(Some(Accepted::Queued));
     }

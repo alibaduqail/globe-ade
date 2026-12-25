@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Globe ADE
+Comment=Run and supervise Claude Code and Codex
+Icon=app.globe-ade.globe
+Terminal=false
+Categories=Development;
+Keywords=agent;Claude;Codex;
+StartupWMClass=app.globe-ade.globe

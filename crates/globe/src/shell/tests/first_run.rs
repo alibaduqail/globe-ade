@@ -49,7 +49,8 @@ fn open<'a>(
 #[gpui::test]
 fn an_empty_thread_in_the_scratch_folder_offers_a_project(cx: &mut TestAppContext) {
     let data = tempfile::tempdir().unwrap();
-    let (_, cx) = open(cx, data.path(), "Workspace");
+    let (shell, cx) = open(cx, data.path(), "Workspace");
+    cx.simulate_input("make a page for my bakery");
 
     click(cx, "scratch-open");
     assert!(cx.did_prompt_for_paths());
@@ -60,6 +61,159 @@ fn an_empty_thread_in_the_scratch_folder_offers_a_project(cx: &mut TestAppContex
     // The project opens as its own space, which is not a scratch folder.
     assert!(cx.debug_bounds("composer").is_some());
     assert!(cx.debug_bounds("scratch-open").is_none());
+    // What was typed before there was a project comes along, and leaves no copy.
+    let drafts = shell.read_with(cx, |s, cx| {
+        let drafts = s.spaces.iter().map(|space| {
+            let chat = space.threads[space.selected].read(cx);
+            (
+                space.project.name(),
+                chat.draft_text(cx).unwrap_or_default().to_string(),
+            )
+        });
+        drafts.collect::<Vec<_>>()
+    });
+    assert_eq!(
+        drafts,
+        [
+            ("Workspace".to_owned(), String::new()),
+            ("Atlas".to_owned(), "make a page for my bakery".to_owned())
+        ]
+    );
+}
+
+#[gpui::test]
+fn someone_without_a_project_makes_one(cx: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (shell, cx) = open(cx, data.path(), "GlobeProjects/Untitled");
+    click(cx, "scratch-new");
+    cx.run_until_parked();
+    click(cx, "new-project-make");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("new-project-error").is_some(), "no name");
+    // What it said was about the name as it was.
+    cx.simulate_input("B");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("new-project-error").is_none());
+    cx.simulate_keystrokes("backspace");
+    for (name, git) in [("Bakery", true), ("Notes", false)] {
+        if !git {
+            cx.update(|window, cx| {
+                shell.update(cx, |s, cx| s.welcome_step(Step::New, window, cx));
+            });
+            cx.run_until_parked();
+            click(cx, "new-project-git");
+        }
+        cx.simulate_input(name);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let folder = data.path().join("GlobeProjects").join(name);
+        assert_eq!(folder.join(".git").is_dir(), git);
+        shell.read_with(cx, |s, _| {
+            let root = &s.spaces[s.active].project.root;
+            assert_eq!(*root, folder.canonicalize().unwrap());
+        });
+        assert!(cx.debug_bounds("welcome").is_none());
+        assert!(cx.debug_bounds("folder-note").is_some());
+    }
+
+    // A folder that is there already stays as it is.
+    cx.update(|window, cx| {
+        shell.update(cx, |s, cx| s.welcome_step(Step::New, window, cx));
+    });
+    cx.run_until_parked();
+    cx.simulate_input("Bakery");
+    click(cx, "new-project-make");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("new-project-error").is_some());
+    let elsewhere = data.path().join("elsewhere");
+    click(cx, "new-project-change");
+    cx.simulate_path_prompt_response(|_| Some(vec![elsewhere.clone()]));
+    cx.run_until_parked();
+    click(cx, "new-project-make");
+    cx.run_until_parked();
+    assert!(elsewhere.join("Bakery/.git").is_dir());
+}
+
+#[gpui::test]
+fn nothing_works_in_a_hidden_folder_or_where_globe_was_started(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let data = tempfile::tempdir().unwrap();
+    let startup = Startup::begin(Some(data.path().join("spaces.json")));
+    let root = &startup.settings.projects[0].root;
+    let home = data.path().canonicalize().unwrap();
+    assert_eq!(*root, home.join("GlobeProjects/Untitled"));
+    assert!(!root.exists(), "nobody has skipped the welcome yet");
+}
+
+#[gpui::test]
+fn advice_to_set_up_an_agent_is_a_button(cx: &mut TestAppContext) {
+    use crate::models::Catalog;
+    use globe_engine::thread::Action;
+    let data = tempfile::tempdir().unwrap();
+    let (shell, cx) = open(cx, data.path(), "Atlas");
+    let on_the_page = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        cx.debug_bounds("accounts").is_some()
+    };
+    assert!(cx.debug_bounds("open-accounts").is_none());
+    let error = format!("Set it up under {}.", globe_core::runtime::ACCOUNTS);
+    shell.read_with(cx, |s, cx| {
+        let id = s.spaces[0].threads[0].read(cx).id().to_owned();
+        let _ = s
+            .engine
+            .thread(&id)
+            .unwrap()
+            .desk(Action::FailFolder(error));
+    });
+    cx.run_until_parked();
+    click(cx, "open-accounts");
+    assert!(on_the_page(cx));
+
+    click(cx, "done");
+    cx.update_global(|catalog: &mut Catalog, _| {
+        **catalog = globe_engine::models::Catalog::loading();
+        let missing = "Not installed. Open Settings → Accounts.";
+        catalog.accept(Provider::Claude, Err(missing));
+    });
+    cx.run_until_parked();
+    click(cx, "choose-model");
+    cx.run_until_parked();
+    click(cx, "model-accounts");
+    assert!(on_the_page(cx));
+}
+
+#[gpui::test]
+fn a_missing_agent_is_noticed_while_the_page_is_open(cx: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (shell, cx) = open(cx, data.path(), "Atlas");
+    cx.update(|window, cx| {
+        shell.update(cx, |s, cx| s.welcome_step(Step::Accounts, window, cx));
+    });
+    cx.run_until_parked();
+    let accounts = shell.read_with(cx, |shell, _| shell.subscriptions.clone());
+    let missing = |cx: &mut VisualTestContext| {
+        accounts.update(cx, |view, cx| {
+            view.checked(Provider::Claude, Status::Missing, cx);
+            view.checked(Provider::Codex, Status::Missing, cx);
+            view.asked.clear();
+        });
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(4));
+        cx.run_until_parked();
+        accounts.update(cx, |view, _| std::mem::take(&mut view.asked))
+    };
+    assert_eq!(missing(cx), [Provider::Claude, Provider::Codex]);
+    assert!(cx.debug_bounds("install-Claude Code").is_some());
+    click(cx, "copy-install-Claude Code");
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert!(copied.unwrap().contains("claude.ai/install.sh"));
+    // Nobody looks at the page now, so nothing looks for a program either.
+    click(cx, "welcome-next");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(4));
+    cx.run_until_parked();
+    assert_eq!(missing(cx), []);
 }
 
 #[gpui::test]
@@ -159,4 +313,48 @@ fn with_no_cli_the_accounts_page_says_to_install_one(cx: &mut TestAppContext) {
     report(Status::SignedOut, Status::Missing, cx);
     assert!(cx.debug_bounds("needs-cli").is_none());
     assert!(cx.debug_bounds("sign-in-Claude Code").is_some());
+}
+
+#[gpui::test]
+fn a_new_sign_in_lists_the_models_again(cx: &mut TestAppContext) {
+    let data = tempfile::tempdir().unwrap();
+    let (shell, cx) = open(cx, data.path(), "Atlas");
+    let accounts = shell.read_with(cx, |shell, _| shell.subscriptions.clone());
+    let mut report = |status| {
+        let asked = |cx: &mut VisualTestContext| {
+            cx.read_global(|catalog: &crate::models::Catalog, _| catalog.asked)
+        };
+        let before = asked(cx);
+        accounts.update(cx, |view, cx| view.checked(Provider::Claude, status, cx));
+        asked(cx) - before
+    };
+    assert_eq!(report(Status::Missing), 0);
+    assert_eq!(report(Status::SignedOut), 0);
+    assert_eq!(report(Status::SignedIn(Some("Pro"))), 1);
+    assert_eq!(report(Status::SignedIn(Some("Pro"))), 0, "nothing new");
+    assert_eq!(report(Status::ApiKey), 1);
+}
+
+#[gpui::test]
+fn a_new_thread_says_what_shares_its_folder_and_what_claude_leaves_out(cx: &mut TestAppContext) {
+    use globe_core::{
+        runtime::Update,
+        session::{Command, Event},
+    };
+    let data = tempfile::tempdir().unwrap();
+    let (shell, cx) = open(cx, data.path(), "Atlas");
+    assert!(cx.debug_bounds("folder-note").is_some());
+    assert!(cx.debug_bounds("shared-folder").is_none());
+    assert!(cx.debug_bounds("claude-rules").is_none());
+    std::fs::write(data.path().join("Atlas/CLAUDE.md"), "Use tabs").unwrap();
+    shell.read_with(cx, |s, cx| {
+        let id = s.spaces[0].threads[0].read(cx).id().to_owned();
+        let prompt = Event::Sent(Command::Prompt("Go".into()));
+        s.engine.thread(&id).unwrap().feed([Update::Event(prompt)]);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| shell.update(cx, |s, cx| s.new_thread(window, cx)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("shared-folder").is_some());
+    assert!(cx.debug_bounds("claude-rules").is_some());
 }

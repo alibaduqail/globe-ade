@@ -6,7 +6,7 @@ use crate::{
     spaces::{Damage, Project, Settings},
     theme::Theme,
 };
-use gpui::{AppContext, Entity, TestAppContext, VisualTestContext, px, size};
+use gpui::{AppContext, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -109,6 +109,12 @@ fn add_folder(shell: &Entity<Shell>, cx: &mut VisualTestContext, folder: &Path) 
     cx.update(|window, cx| {
         shell.update(cx, |s, cx| s.open_folders(vec![folder.into()], window, cx))
     });
+    cx.run_until_parked();
+}
+
+fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    let place = cx.debug_bounds(selector).unwrap().center();
+    cx.simulate_click(place, Modifiers::default());
     cx.run_until_parked();
 }
 
@@ -332,11 +338,17 @@ fn after_a_crash_globe_opens_without_the_last_thread(cx: &mut TestAppContext) {
     // This crash left no log to show.
     assert!(w.debug_bounds("show-crashed").is_none());
     assert_eq!(fs::read_dir(&running).unwrap().count(), 0);
+    click(w, "close-crashed");
+    assert!(w.debug_bounds("crashed").is_none());
 
     fs::write(running.join("dead.agents"), "").unwrap();
     fs::write(store.dir.path().join(crate::crash::FILE), "").unwrap();
-    let (_, w) = open(cx, &store.file());
+    let (shell, w) = open(cx, &store.file());
     assert!(w.debug_bounds("show-crashed").is_some());
+    // The note leads to the thread it means.
+    click(w, "open-crashed");
+    assert_eq!(title(&shell, w).1, "Breaks the window");
+    assert!(w.debug_bounds("crashed").is_none());
 
     // That run quit, so the next one goes back to the thread.
     let (shell, w) = open(cx, &store.file());

@@ -14,6 +14,7 @@ use serde_json::Value;
 use std::{
     fs,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 const PERMISSION: &str = include_str!("../../../../../fixtures/claude-code/permission-deny.jsonl");
@@ -95,7 +96,7 @@ impl Run {
         chat.update(w, |c, _| c.thread.use_program(agent(dir.path())));
         w.simulate_input("first");
         click(w, "send");
-        wait(&chat, w, |c| c.thread.can_queue() || !c.thread.busy());
+        wait(&chat, w, super::begun);
         let run = Self {
             dir,
             _worker: worker,
@@ -214,6 +215,29 @@ fn typing_over_a_request_declines_it_with_that_text(cx: &mut TestAppContext) {
     }
 }
 
+#[gpui::test]
+fn an_answer_leaves_pictures_for_the_next_message(cx: &mut TestAppContext) {
+    let (run, chat, w) = Run::start(cx, Model::default(), |dir| {
+        claude_agent(dir, PERMISSION, false)
+    });
+    run.ask(&chat, w);
+    w.write_to_clipboard(super::pictures::copied());
+    w.simulate_keystrokes("secondary-v");
+    w.run_until_parked();
+    w.simulate_input("Use hello.md");
+    click(w, "reply");
+    wait(&chat, w, |c| c.thread.request_id().is_none());
+    assert_eq!(draft(&chat, w), "");
+    chat.read_with(w, |c, _| {
+        assert_eq!(c.pictures.list.len(), 1);
+        assert_eq!(c.thread.record().draft_pictures, c.pictures.list);
+    });
+    run.pass("finish");
+    wait(&chat, w, |c| !c.thread.busy());
+    assert_eq!(run.denial(1).1, REPLY);
+    chat.update(w, |c, _| c.shutdown());
+}
+
 /// Adds a text to the running reply that is longer than any window.
 fn long_reply(chat: &Entity<Chat>, w: &mut VisualTestContext) {
     // Far from the numbers that the agent's own blocks get.
@@ -267,10 +291,11 @@ fn a_followup_begun_elsewhere_never_answers_the_request(cx: &mut TestAppContext)
     assert!(w.debug_bounds("queue").is_some());
     w.simulate_keystrokes("enter");
     assert!(w.debug_bounds("queue-bar").is_some());
-    // Edit returns the queued message to the draft. It is still a follow-up.
-    click(w, "queue-edit");
-    assert!(w.debug_bounds("queue-bar").is_none());
-    click(w, "queue");
+    // Rewritten, it is still a follow-up.
+    click(w, "queue-edit-0");
+    w.simulate_keystrokes("secondary-a");
+    w.simulate_input("Then run the tests twice");
+    click(w, "queue-save");
     assert!(w.debug_bounds("queue-bar").is_some());
     assert_eq!(draft(&chat, w), "");
     assert_eq!(
@@ -283,7 +308,7 @@ fn a_followup_begun_elsewhere_never_answers_the_request(cx: &mut TestAppContext)
     run.pass("finish");
     wait(&chat, w, |c| !c.thread.busy() || run.lines().len() == 3);
     assert_eq!(run.denial(1).1, REPLY);
-    assert_eq!(run.prompt(2), "Then run the tests");
+    assert_eq!(run.prompt(2), "Then run the tests twice");
     chat.update(w, |c, _| c.shutdown());
 }
 
@@ -330,8 +355,11 @@ fn a_reply_to_a_withdrawn_request_survives_without_answering_the_next(cx: &mut T
     w.simulate_input("Use hello.md");
     // The first request is gone, but the window has not heard yet.
     run.pass("withdraw");
-    while !run.dir.path().join("withdrawn").exists() {
-        std::thread::sleep(std::time::Duration::from_millis(5));
+    let withdrawn = run.dir.path().join("withdrawn");
+    let deadline = Instant::now() + Duration::from_secs(75);
+    while !withdrawn.exists() {
+        assert!(Instant::now() < deadline, "the agent never withdrew it");
+        std::thread::sleep(Duration::from_millis(5));
     }
     w.simulate_keystrokes("enter");
     wait(&chat, w, |c| {

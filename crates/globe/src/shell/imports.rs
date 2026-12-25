@@ -1,8 +1,9 @@
-use super::{Shell, settings::button};
+use super::Shell;
 use crate::{
     discovery::{Candidate, Discovery},
-    migration,
+    glyph, migration,
     press::{Fixed, Press},
+    ui::{self, button},
 };
 use gpui::{prelude::*, *};
 use std::{
@@ -19,6 +20,73 @@ const FILTERS: [(&str, &str); 4] = [
 ];
 
 const OTHER_FOLDERS: usize = FILTERS.len();
+
+/// What covers the window from the start of an import until its result is read.
+pub(super) enum Import {
+    /// The step under way, in words.
+    Running(&'static str),
+    Finished(Outcome),
+}
+
+pub(super) struct Outcome {
+    chats: usize,
+    /// Chats that Globe had already.
+    known: usize,
+    projects: usize,
+    /// The names of folders that are no longer there.
+    missing: Vec<String>,
+    /// The apps whose history couldn't be read in full.
+    errors: Vec<&'static str>,
+}
+
+fn count(number: usize, one: &str) -> String {
+    match number {
+        1 => format!("1 {one}"),
+        _ => format!("{number} {one}s"),
+    }
+}
+
+impl Outcome {
+    /// Folders without any history open without a word.
+    fn worth_telling(&self) -> bool {
+        self.chats + self.known > 0 || !self.missing.is_empty() || !self.errors.is_empty()
+    }
+
+    pub(super) fn title(&self) -> String {
+        match (self.chats, self.projects) {
+            (0, _) if self.known > 0 => "No new chats".into(),
+            (0, 0) => "Nothing was imported".into(),
+            (0, _) => "No chats imported".into(),
+            (chats, projects) => format!(
+                "Imported {} in {}",
+                count(chats, "chat"),
+                count(projects, "project")
+            ),
+        }
+    }
+
+    fn known(&self) -> Option<String> {
+        (self.known > 0).then(|| match self.known {
+            1 => "1 chat was in Globe already and stays as it is.".into(),
+            known => format!("{known} chats were in Globe already and stay as they are."),
+        })
+    }
+
+    fn problems(&self) -> Vec<String> {
+        let mut problems = Vec::new();
+        if !self.missing.is_empty() {
+            problems.push(format!(
+                "Couldn’t find {}. If a folder moved, open it from its new place.",
+                self.missing.join(", ")
+            ));
+        }
+        problems.extend(self.errors.iter().map(|source| match *source {
+            "Globe storage" => "Some chats couldn’t be saved. Check that your disk has free space, then import again.".into(),
+            app => format!("Some {app} messages couldn’t be read, so they are missing here. {app} still has them."),
+        }));
+        problems
+    }
+}
 
 pub(super) struct Picker {
     folders: Vec<Candidate>,
@@ -54,6 +122,16 @@ impl Picker {
         picker
     }
 
+    /// Whether this computer has nothing to choose from.
+    pub(super) fn nothing(&self) -> bool {
+        self.folders.is_empty() && self.errors.is_empty()
+    }
+
+    /// Returns whether they were open.
+    pub(super) fn close_options(&mut self) -> bool {
+        std::mem::take(&mut self.editing)
+    }
+
     fn reindex(&mut self) {
         self.indices_by_filter = Default::default();
         for (i, folder) in self.folders.iter().enumerate() {
@@ -83,7 +161,7 @@ impl Picker {
             ("Chat history", prefs.history),
             ("Pinned and archived chats", prefs.organization),
             ("Models and providers", prefs.models),
-            ("Branches and linked worktrees", prefs.worktrees),
+            ("Branches and worktrees", prefs.worktrees),
             ("Project names", prefs.names),
             ("Include existing spaces", self.include_existing),
         ];
@@ -114,14 +192,14 @@ impl Picker {
                             .child(
                                 div()
                                     .w(px(18.))
-                                    .text_color(rgb(0xc8bafa))
+                                    .text_color(ui::ACCENT)
                                     .child(if checked && !disabled { "☑" } else { "☐" }),
                             )
                             .child(name)
-                            .when(disabled, |s| s.opacity(0.45))
+                            .when(disabled, |s| s.text_color(ui::FAINT))
                             .when(!disabled, |s| {
                                 s.cursor_pointer()
-                                    .hover(|s| s.bg(rgba(0xffffff12)))
+                                    .hover(|s| s.bg(ui::HOVER))
                                     .acts_on(Fixed)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(p) = &mut this.picker {
@@ -156,7 +234,7 @@ impl Picker {
         let project = &self.folders[index];
         let checked = self.selected.contains(&index);
         let root: Arc<Path> = project.root.as_path().into();
-        let path = root.to_string_lossy().replace(['\n', '\r'], " ");
+        let path = ui::path(&root).replace(['\n', '\r'], " ");
         let name = root
             .file_name()
             .unwrap_or(root.as_os_str())
@@ -186,7 +264,7 @@ impl Picker {
                         div()
                             .flex_shrink_0()
                             .text_size(px(11.))
-                            .text_color(rgb(0xc1b4f3))
+                            .text_color(ui::MUTED)
                             .child(sources.clone()),
                     ),
             )
@@ -195,7 +273,7 @@ impl Picker {
                     .truncate()
                     .text_ellipsis_start()
                     .text_size(px(12.))
-                    .text_color(rgb(0xaaa9b5))
+                    .text_color(ui::MUTED)
                     .child(path.clone()),
             );
         div()
@@ -211,10 +289,10 @@ impl Picker {
             .px(px(12.))
             .gap(px(11.))
             .border_b_1()
-            .border_color(rgba(0xffffff12))
+            .border_color(ui::BORDER)
             .cursor_pointer()
-            .when(checked, |s| s.bg(rgb(0x3b3550)))
-            .when(!checked, |s| s.hover(|s| s.bg(rgba(0xffffff0e))))
+            .when(checked, |s| s.bg(ui::SELECTED))
+            .when(!checked, |s| s.hover(|s| s.bg(ui::HOVER)))
             .child(
                 div()
                     .flex_shrink_0()
@@ -226,9 +304,8 @@ impl Picker {
                         s.flex()
                             .items_center()
                             .justify_center()
-                            .bg(rgb(0xd5cafc))
-                            .text_color(rgb(0x231b34))
-                            .child("✓")
+                            .bg(ui::ACCENT)
+                            .child(glyph::CHECK.draw(px(16.), ui::ON_ACCENT))
                     }),
             )
             .child(info)
@@ -252,7 +329,6 @@ impl Picker {
             "import-options",
             if self.editing { "Done" } else { "Options…" },
         )
-        .debug_selector(|| "import-options".into())
         .acts_on(Fixed)
         .on_click(cx.listener(|this, _, _, cx| {
             if let Some(p) = &mut this.picker {
@@ -264,7 +340,7 @@ impl Picker {
             return div().flex().flex_col().flex_1().min_h_0().gap(px(8.))
                 .child(div().flex().justify_between().items_center().child("What to import").child(settings))
                 .child(self.choices(cx))
-                .child(div().text_size(px(12.)).text_color(rgb(0xb5b4bf)).child("Existing chats and space profiles are preserved. Credentials and permissions stay with each app."));
+                .child(div().text_size(px(12.)).text_color(ui::MUTED).child("Chats and settings you already have in Globe stay as they are. Sign-ins and permissions stay with each app."));
         }
         let reviewing = self.filter == OTHER_FOLDERS;
         let other = (!self.indices_by_filter[OTHER_FOLDERS].is_empty())
@@ -275,12 +351,8 @@ impl Picker {
             .enumerate()
             .map(|(i, (id, label))| {
                 button(id, label)
-                    .px(px(7.))
-                    .text_size(px(12.))
-                    .debug_selector(move || id.into())
-                    .role(Role::Button)
-                    .aria_selected(i == self.filter)
-                    .when(i == self.filter, |s| s.bg(rgb(0x443c5d)))
+                    .small()
+                    .selected(i == self.filter)
                     .acts_on(Fixed)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(picker) = &mut this.picker {
@@ -298,8 +370,6 @@ impl Picker {
             "Select all"
         };
         let toggle_all = button("import-toggle-all", label)
-            .debug_selector(|| "import-toggle-all".into())
-            .role(Role::Button)
             .acts_on(label)
             .on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(picker) = &mut this.picker
@@ -323,23 +393,23 @@ impl Picker {
             .overflow_hidden()
             .rounded(px(10.))
             .border_1()
-            .border_color(rgba(0xffffff19))
-            .bg(rgb(0x18181d));
+            .border_color(ui::BORDER)
+            .bg(ui::SUNKEN);
         let list = if count == 0 {
             list.debug_selector(|| "import-empty".into())
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_color(rgb(0xb5b4bf))
-                .text_center()
+                .text_color(ui::MUTED)
                 .px(px(14.))
-                .child(if other.is_some() {
-                    "No projects to show. Check Other folders for scratch workspaces and unrecognized projects."
+                // A bare string would not wrap here, and lose both ends.
+                .child(div().debug_selector(|| "import-none".into()).min_w_0().text_center().child(if other.is_some() {
+                    "No projects to show. Other folders has the ones Globe isn’t sure about."
                 } else if !self.include_existing && !self.existing.is_empty() {
-                    "No new folders. Include existing spaces in Options to import their chats."
+                    "No new projects. To import chats for projects you already added, turn on “Include existing spaces” in Options."
                 } else {
                     "No project folders found."
-                })
+                }))
         } else {
             let shell = cx.entity();
             let rows = uniform_list(("import-list", self.filter), count, move |range, _, cx| {
@@ -351,27 +421,12 @@ impl Picker {
             list.child(rows.size_full())
         };
         let selected = self.selected.len();
-        let action = div()
-            .id("import-selected")
-            .debug_selector(|| "import-selected".into())
-            .role(Role::Button)
-            .h(px(30.))
-            .px(px(16.))
-            .flex()
-            .items_center()
-            .rounded(px(8.))
-            .text_size(px(13.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .bg(rgb(0xd5cafc))
-            .text_color(rgb(0x231b34))
-            .child(format!("Import selected ({selected})"))
-            .when(selected == 0, |s| s.opacity(0.4))
-            .when(selected > 0, |s| {
-                s.cursor_pointer()
-                    .hover(|s| s.bg(rgb(0xe4dcff)))
-                    .acts_on(self.selected())
-                    .on_click(cx.listener(|this, _, w, cx| this.import_selected(w, cx)))
-            });
+        let action = button("import-selected", format!("Import selected ({selected})"))
+            .main()
+            .px(px(15.))
+            .when(selected == 0, |import| import.off("Select a project first"))
+            .acts_on(self.selected())
+            .on_click(cx.listener(|this, _, w, cx| this.import_selected(w, cx)));
         div()
             .w_full()
             .flex_1()
@@ -391,13 +446,13 @@ impl Picker {
                             .min_w_0()
                             .text_size(px(13.))
                             .line_height(px(18.))
-                            .text_color(rgb(0xb5b4bf))
+                            .text_color(ui::MUTED)
                             .child(if reviewing {
                                 "These may be one-off chats. Choose folders individually."
                             } else if self.options.history {
-                                "Import selected folders with their local chats."
+                                "Bring projects and their chats from other apps on this computer."
                             } else {
-                                "Import folders without chat history."
+                                "Bring projects without their chats."
                             }),
                     )
                     .child(settings),
@@ -407,7 +462,7 @@ impl Picker {
                     div()
                         .debug_selector(|| "import-errors".into())
                         .text_size(px(13.))
-                        .text_color(rgb(0xffbba3))
+                        .text_color(ui::DANGER)
                         .child(format!(
                             "Couldn’t read projects from {}.",
                             self.errors.join(", ")
@@ -422,7 +477,7 @@ impl Picker {
                     .items_center()
                     .justify_between()
                     .text_size(px(13.))
-                    .text_color(rgb(0xb5b4bf))
+                    .text_color(ui::MUTED)
                     .child(
                         div()
                             .flex()
@@ -450,12 +505,25 @@ impl Shell {
             Step::Accounts => self.subscriptions.update(cx, |view, cx| view.refresh(cx)),
             Step::Projects if self.picker.is_none() => self.refresh_projects(cx),
             Step::Projects => {}
+            Step::New => self.open_new_project(window, cx),
         }
         cx.notify();
     }
 
+    /// Goes on without a project of the user's own. The first chat then works in
+    /// a folder that Globe makes now, and says so.
+    pub(super) fn skip_welcome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let folder = &self.spaces[self.active].project.root;
+        if self.placeholder && std::fs::create_dir_all(folder).is_err() {
+            self.error = Some("Couldn’t make a folder to work in. Open one of your own instead.");
+            return cx.notify();
+        }
+        self.finish_welcome(window, cx);
+    }
+
     pub(super) fn finish_welcome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.welcome = None;
+        self.new_project = None;
         self.placeholder = false;
         self.picker = None;
         self.scan = None;
@@ -486,7 +554,7 @@ impl Shell {
             self.complete_import(paths, Default::default(), window, cx);
             return;
         };
-        self.importing = Some("Checking T3 Code…");
+        self.importing = Some(Import::Running("Checking T3 Code…"));
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let (sender, stages) = async_channel::unbounded();
@@ -498,7 +566,7 @@ impl Shell {
             });
             while let Ok(stage) = stages.recv().await {
                 let _ = this.update(cx, |shell, cx| {
-                    shell.importing = Some(stage);
+                    shell.importing = Some(Import::Running(stage));
                     cx.notify();
                 });
             }
@@ -525,7 +593,17 @@ impl Shell {
             .filter(|p| p.is_dir() && p.canonicalize().as_ref().ok() == Some(*p))
             .cloned()
             .collect();
-        let missing = available.len() != paths.len();
+        let missing = paths.iter().filter(|path| !available.contains(path));
+        let missing = missing
+            .map(|path| path.file_name().unwrap_or(path.as_os_str()))
+            .map(|name| name.to_string_lossy().into_owned());
+        let outcome = Outcome {
+            chats: result.imported,
+            known: result.known,
+            projects: available.len(),
+            missing: missing.collect(),
+            errors: result.errors,
+        };
         if !self.placeholder && result.imported > 0 {
             for (i, space) in self.spaces.iter().enumerate() {
                 if available.contains(&space.project.root) {
@@ -534,15 +612,6 @@ impl Shell {
             }
         }
         self.add_projects(available, result.profiles, window, cx);
-        if self.error.is_none() {
-            self.error = if missing {
-                Some("Some folders are no longer available")
-            } else if !result.errors.is_empty() {
-                Some("Some chat history couldn’t be imported. Retry in Import projects.")
-            } else {
-                None
-            };
-        }
         if self.welcome.is_none() {
             if self.error.is_some() {
                 self.open_settings(window, cx);
@@ -551,6 +620,74 @@ impl Shell {
                 self.close_settings(window, cx);
             }
         }
+        if outcome.worth_telling() {
+            self.importing = Some(Import::Finished(outcome));
+            window.focus(&self.focus, cx);
+        }
         cx.notify();
+    }
+
+    fn leave_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.importing, Some(Import::Finished(_))) {
+            self.importing = None;
+            self.focus_page(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn import_view(&self, import: &Import, root: Div, cx: &mut Context<Self>) -> Div {
+        let title = match import {
+            Import::Running(_) => "Importing projects".into(),
+            Import::Finished(outcome) => outcome.title(),
+        };
+        let line = |text: String| div().max_w(px(480.)).text_center().child(text);
+        let theme = self.spaces[self.active].project.theme;
+        let page = root
+            .bg(ui::CARD)
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(15.))
+            .text_size(px(14.))
+            .child(theme.backdrop(&self.grain, None))
+            .child(
+                svg()
+                    .data(include_bytes!("../../../../assets/globe-mark.svg"))
+                    .size(px(68.))
+                    .text_color(rgb(0xd1ffed)),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "import-title".into())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(24.))
+                    .child(title),
+            );
+        match import {
+            Import::Running(stage) => {
+                page.child(line((*stage).into()).debug_selector(|| "import-progress".into()))
+            }
+            Import::Finished(outcome) => page
+                .children(outcome.known().map(line))
+                .children(outcome.problems().into_iter().map(|problem| {
+                    line(problem)
+                        .debug_selector(|| "import-problem".into())
+                        .text_color(ui::WARNING)
+                }))
+                .child(
+                    button("import-done", "Done")
+                        .main()
+                        .mt(px(8.))
+                        .acts_on(Fixed)
+                        .on_click(cx.listener(|this, _, w, cx| this.leave_import(w, cx))),
+                )
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, w, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "escape") {
+                        this.leave_import(w, cx);
+                        cx.stop_propagation();
+                    }
+                })),
+        }
     }
 }

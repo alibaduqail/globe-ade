@@ -331,6 +331,19 @@ impl Phone {
         let _ = self.socket.send(Message::text(text));
     }
 
+    /// Sends messages in one go, so that the computer has them all at once.
+    pub fn send_together(&mut self, messages: &[(&str, &str, Value)]) {
+        for (id, op, fields) in messages {
+            let mut message = fields.clone();
+            message["id"] = (*id).into();
+            message["op"] = (*op).into();
+            self.socket
+                .write(Message::text(message.to_string()))
+                .unwrap();
+        }
+        self.socket.flush().unwrap();
+    }
+
     pub fn send_binary(&mut self, bytes: Vec<u8>) {
         let _ = self.socket.send(Message::binary(bytes));
     }
@@ -400,7 +413,9 @@ impl Phone {
         };
         let first = self.find(|message| message["watch"] == watched.id.as_str());
         watched.apply(&first);
-        watched.until(self, |watched| !watched.status.is_null());
+        watched.until(self, |watched| {
+            watched.kinds.iter().any(|kind| kind == "status")
+        });
         watched
     }
 }
@@ -436,7 +451,7 @@ impl Watched {
                 }
                 self.cursor = message["cursor"].clone();
             }
-            "status" => self.status = message["status"].clone(),
+            "early_status" | "status" => self.status = message["status"].clone(),
             other => panic!("{other} on a thread watch: {message}"),
         }
         self.kinds.push(kind);

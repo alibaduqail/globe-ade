@@ -25,6 +25,8 @@ const PERMISSION: &str = include_str!("../../../../fixtures/claude-code/permissi
 const DENIED: &str = include_str!("../../../../fixtures/claude-code/permission-deny.jsonl");
 const QUESTION: &str = include_str!("../../../../fixtures/claude-code/ask-question.jsonl");
 const ALLOWED: &str = include_str!("../../../../fixtures/claude-code/session-rule-1.jsonl");
+const HELPERS: &str = include_str!("../../../../fixtures/claude-code/background-agents.jsonl");
+const CROSSED: &str = include_str!("../../../../fixtures/claude-code/background-prompt.jsonl");
 const INTERRUPT: &str = include_str!("../../../../fixtures/claude-code/interrupt-tool.jsonl");
 
 /// Everything a recorded session did.
@@ -141,7 +143,9 @@ fn same(loaded: &Session, wanted: &Session) {
 
 #[test]
 fn a_thread_reads_back_the_same_after_any_save_of_a_recorded_session() {
-    for fixture in [TEXT, TOOL, PERMISSION, DENIED, QUESTION, ALLOWED, INTERRUPT] {
+    for fixture in [
+        TEXT, TOOL, PERMISSION, DENIED, QUESTION, ALLOWED, INTERRUPT, HELPERS, CROSSED,
+    ] {
         for batch in [1, 7] {
             let disk = Disk::new();
             let mut writer = Writer::new(&disk);
@@ -265,10 +269,17 @@ fn the_names_of_events_on_disk_never_change() {
             Event::ProcessStarted => "ProcessStarted",
             Event::ProcessExited { .. } => "ProcessExited",
             Event::Unrecognized { .. } => "Unrecognized",
+            Event::CutOff { .. } => "CutOff",
+            Event::SubagentBlock { .. } => "SubagentBlock",
+            Event::Background { .. } => "Background",
+            Event::TurnUnprompted => "TurnUnprompted",
+            Event::Stopped => "Stopped",
+            Event::Attached { .. } => "Attached",
+            Event::Retrying(_) => "Retrying",
         };
         kinds.insert(kind);
     }
-    assert_eq!(kinds.len(), 13, "a line for every event: {kinds:?}");
+    assert_eq!(kinds.len(), 20, "a line for every event: {kinds:?}");
 }
 
 #[test]
@@ -868,6 +879,7 @@ fn a_refusal_is_remembered_when_a_snapshot_came_before_the_answer() {
         input,
         description: None,
         grants: vec![],
+        why: Default::default(),
     };
     writer.apply(&[
         Event::BlockCompleted {
@@ -914,7 +926,7 @@ fn a_crash_at_any_point_of_a_save_loses_only_that_save() {
         }
     };
 
-    let source: Vec<_> = [TEXT, TOOL, PERMISSION, DENIED, INTERRUPT]
+    let source: Vec<_> = [TEXT, TOOL, PERMISSION, DENIED, HELPERS, INTERRUPT]
         .iter()
         .flat_map(|fixture| events(fixture))
         .collect();

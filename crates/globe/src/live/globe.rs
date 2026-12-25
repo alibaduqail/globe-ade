@@ -46,13 +46,15 @@ pub(super) fn turned(seconds: f32) -> f32 {
 pub(super) fn icon(turn: f32, color: Hsla) -> impl IntoElement {
     canvas(
         |_, _, _| (),
-        move |bounds, _, window, _| paint(bounds.center(), turn, color, window),
+        move |bounds, _, window, _| paint(bounds, turn, color, window),
     )
-    .size(px(SIZE))
+    .size(crate::ui::pt(SIZE))
     .flex_shrink_0()
 }
 
-fn paint(center: Point<Pixels>, turn: f32, color: Hsla, window: &mut Window) {
+fn paint(bounds: Bounds<Pixels>, turn: f32, color: Hsla, window: &mut Window) {
+    let center = bounds.center();
+    let scale = f32::from(bounds.size.width) / SIZE;
     let (points, links) = &*BALL;
     let (sin, cos) = turn.sin_cos();
     let (lean_sin, lean_cos) = LEAN.sin_cos();
@@ -60,11 +62,14 @@ fn paint(center: Point<Pixels>, turn: f32, color: Hsla, window: &mut Window) {
     let seen = points.map(|[x, y, z]| {
         let (x, z) = (x * cos + z * sin, z * cos - x * sin);
         let (y, z) = (y * lean_cos - z * lean_sin, z * lean_cos + y * lean_sin);
-        (center + point(px(x * RADIUS), px(y * RADIUS)), z)
+        (
+            center + point(px(x * RADIUS * scale), px(y * RADIUS * scale)),
+            z,
+        )
     });
     // What is behind is drawn first and faintly, which makes it a ball.
     for front in [false, true] {
-        let mut path = PathBuilder::stroke(px(0.7));
+        let mut path = PathBuilder::stroke(px(0.7 * scale));
         for &[a, b] in links {
             let ((from, near), (to, other)) = (seen[a], seen[b]);
             if (near + other > 0.) == front {
@@ -76,7 +81,7 @@ fn paint(center: Point<Pixels>, turn: f32, color: Hsla, window: &mut Window) {
             window.paint_path(path, color.opacity(if front { 0.42 } else { 0.14 }));
         }
         for (at, near) in seen.into_iter().filter(|(_, near)| (*near > 0.) == front) {
-            let radius = 0.65 + 0.4 * (near + 1.) / 2.;
+            let radius = (0.65 + 0.4 * (near + 1.) / 2.) * scale;
             let dot = Bounds::centered_at(at, size(px(2. * radius), px(2. * radius)));
             let strength = if front { 1. } else { 0.3 };
             window.paint_quad(fill(dot, color.opacity(strength)).corner_radii(px(radius)));

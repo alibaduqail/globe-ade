@@ -11,7 +11,7 @@ fn shape(provider: Provider) -> Svg {
 }
 
 /// The bare logo, for use beside a provider or model name.
-pub(crate) fn mark(provider: Provider, size: Pixels) -> Svg {
+pub(crate) fn mark(provider: Provider, size: impl Into<Length> + Clone) -> Svg {
     shape(provider).size(size).text_color(rgb(match provider {
         Provider::Claude => 0xd97757,
         Provider::Codex => 0xffffff,

@@ -2,94 +2,72 @@
 //! on screen. The engine keeps it with the running agent. This draws it and
 //! offers to give it.
 
-use super::{Chat, requests::Verdict, view::button};
-use crate::press::{Fixed, Press};
+use super::{Chat, requests::Verdict};
+use crate::{
+    press::Fixed,
+    ui::{self, Button, button},
+};
 use globe_core::{
-    readable,
+    readable::{self, Tone},
     session::{Grant, RequestId},
 };
 use globe_engine::thread::{Action, Thread};
 use gpui::{prelude::*, *};
-use gpui_component::tooltip::Tooltip;
 
-/// Each grant in words, with the command, path or host it applies to.
-fn lines(grants: &[Grant]) -> impl Iterator<Item = Div> {
-    grants.iter().map(|grant| {
-        let (words, value) = readable::grant(grant);
-        // A short value fits beside its words. A long one goes under them.
-        let beside = value
-            .as_ref()
-            .is_some_and(|value| !value.contains('\n') && words.len() + value.len() <= 60);
-        let value = value.map(|value| {
-            div()
-                .min_w_0()
-                .when(!beside, |el| el.pl(px(10.)))
-                .font_family("Menlo")
-                .text_size(px(12.))
-                .child(value)
-        });
+/// One grant in words, with the command, path or host it applies to.
+pub(super) fn line(words: &SharedString, value: Option<&SharedString>, cx: &App) -> Div {
+    // A short value fits beside its words. A long one goes under them.
+    let beside =
+        value.is_some_and(|value| !value.contains('\n') && words.len() + value.len() <= 60);
+    let value = value.map(|value| {
         div()
-            .flex()
-            .flex_shrink_0()
-            .map(|el| match beside {
-                true => el.items_baseline().gap(px(8.)),
-                false => el.flex_col(),
-            })
-            .child(div().text_color(rgb(0xc3c1cf)).child(words))
-            .children(value)
-    })
+            .min_w_0()
+            .when(!beside, |el| el.pl(px(10.)))
+            .font_family(ui::code(cx))
+            .text_size(ui::pt(12.))
+            .child(value.clone())
+    });
+    div()
+        .flex()
+        .flex_shrink_0()
+        .map(|el| match beside {
+            true => el.items_baseline().gap(px(8.)),
+            false => el.flex_col(),
+        })
+        .child(div().text_color(ui::MUTED).child(words.clone()))
+        .children(value)
+}
+
+fn lines(grants: &[Grant], cx: &App) -> impl Iterator<Item = Div> {
+    readable::grants(grants, &[])
+        .into_iter()
+        .map(|(words, value)| {
+            let value = value.map(|value| readable::unmistakable(&value, Tone::Field).into());
+            line(&words.into(), value.as_ref(), cx)
+        })
 }
 
 impl Chat {
-    /// The part of a request's card that says what "Allow for session" would
-    /// allow.
-    pub(super) fn session_offer(&self, grants: &[Grant]) -> Div {
-        let provider = self.thread.read(Thread::active_provider).name();
-        div()
-            .debug_selector(|| "session-offer".into())
-            .flex()
-            .flex_col()
-            .flex_shrink_0()
-            .gap(px(4.))
-            .mt(px(4.))
-            .pt(px(8.))
-            .border_t_1()
-            .border_color(rgb(0x4a4558))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(format!(
-                "“Allow for session” covers, while {provider} runs:"
-            )))
-            .children(lines(grants))
-    }
-
     /// It waits until the end of the card has been in view, because what it
     /// covers is written there.
     pub(super) fn session_button(
         &self,
         request: &RequestId,
-        window: &mut Window,
+        partly: bool,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> Button {
         let provider = self.thread.read(Thread::active_provider).name();
-        let key = super::answer_keys::scroll_key(request);
-        let scroll = crate::readable::scroll_handle(key, window, cx);
-        let unread = crate::readable::more_below(&scroll);
-        let hint = if unread {
-            "Scroll to the end to read what it covers".to_owned()
-        } else {
-            format!(
-                "{provider} forgets this when it restarts, as when you settle or archive \
-                 the thread, change its model, effort or permissions, or quit Globe"
-            )
-        };
+        let hint = format!(
+            "{provider} forgets this when it restarts, as when you settle or archive \
+             the thread, change its model, effort or permissions, or quit Globe"
+        );
         button("allow-session", "Allow for session")
-            .when(unread, |s| s.opacity(0.45))
-            .tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
+            .map(|allow| match partly {
+                true => allow.off("Read to the end first. What it covers is written there"),
+                false => allow.tip(hint),
+            })
             .acts_on(request.clone())
-            .on_click(cx.listener(move |this, id, w, cx| {
-                if !crate::readable::more_below(&scroll) {
-                    this.answer(id, Verdict::Session, w, cx)
-                }
-            }))
+            .on_click(cx.listener(|this, id, w, cx| this.press_answer(id, Verdict::Session, w, cx)))
     }
 
     /// Ends the agent, so that the next message starts one that asks again.
@@ -111,11 +89,8 @@ impl Chat {
         }
         let provider = self.thread.read(Thread::active_provider).name();
         let working = self.thread.busy();
-        let hint = if working {
-            "Stop the reply or wait for it to end".to_owned()
-        } else {
-            format!("Restarts {provider} for your next message. Anything it left running stops")
-        };
+        let hint =
+            format!("Restarts {provider} for your next message. Anything it left running stops");
         let content = div()
             .id("grants")
             .min_h_0()
@@ -124,7 +99,7 @@ impl Chat {
             .flex()
             .flex_col()
             .gap(px(4.))
-            .children(lines(&grants));
+            .children(lines(&grants, cx));
         Some(
             div()
                 .debug_selector(|| "allowed".into())
@@ -136,8 +111,8 @@ impl Chat {
                 .py(px(9.))
                 .rounded(px(12.))
                 .border_1()
-                .border_color(rgb(0x645b79))
-                .text_size(px(13.))
+                .border_color(ui::ASKS)
+                .text_size(ui::pt(13.))
                 .child(
                     div()
                         .flex()
@@ -152,9 +127,9 @@ impl Chat {
                         )
                         .child(
                             button("ask-again", "Ask again")
-                                .when(working, |s| s.opacity(0.45))
-                                .tooltip(move |window, cx| {
-                                    Tooltip::new(hint.clone()).build(window, cx)
+                                .map(|ask| match working {
+                                    true => ask.off("Stop the reply or wait for it to end"),
+                                    false => ask.tip(hint),
                                 })
                                 .acts_on(Fixed)
                                 .on_click(cx.listener(|this, _, w, cx| this.ask_again(w, cx))),

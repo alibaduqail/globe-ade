@@ -4,7 +4,9 @@ Click the space name to open the list of every space. Type to filter it, press E
 
 The row at the bottom shows as many spaces as fit, in their saved order: the active one, those with an agent at work or a reply to read, then the most recently used. **+N** opens the full list. Horizontal trackpad scrolling and **Control+Tab** move through that row. **Command+1** to **Command+9** follow the saved order of every space.
 
-Open **Settings → Appearance** to change the two colors and dither. The graph button in the title bar opens and closes the project graph. In the graph, two-finger scrolling rotates the globe, and a flick starts a coast. Repeated flicks in one direction build up speed. Click, or rest two fingers, to brake. Swipe in the sidebar to switch spaces.
+**Settings → Spaces** removes a space. It goes at once if it is idle, with **Undo** for ten seconds, and asks if an agent works there. Add the folder again: chats, name, colors and commands come back. Selectors are `undo-bar`, `undo`, `question`, `question-go` and `question-stay`. Run `cargo test --locked -p globe --lib -- shell::tests::leave shell::tests::safety`.
+
+Open **Settings → Appearance** to change the two colors and dither. The graph button in the title bar opens and closes the project graph. In the graph, two-finger scrolling rotates the globe, and a flick starts a coast. Repeated flicks in one direction build up speed. Click, or rest two fingers, to brake. The key is under the globe. Files without links are squares. Swipe in the sidebar to switch spaces.
 
 ## Saved spaces that can't be read
 
@@ -18,7 +20,7 @@ Quit, then cut `spaces.json` in half in the data folder. After launch the sideba
 
 On the first launch, check the Claude Code and Codex sign-in rows. Without a CLI each row has an install command, and the page notices an install by itself. Going on also works without signing in. Choose **New project…**, **Open folder…**, **Skip for now**, or select projects to migrate. A page then says how many chats came and what couldn't be read. Reopen the wizard from **globe → Welcome to Globe…**. It should preserve existing spaces. On the Projects step, Enter opens the folder picker while nothing is selected.
 
-With neither CLI installed, the accounts page says that one of them has to be installed first, and each row keeps its **Setup guide** link. Returning to the Globe window checks the missing and signed-out rows again, both there and in **Settings → AI subscriptions**.
+With neither CLI installed, the accounts page says that one of them has to be installed first, and each row has the command with **Copy** and a **How to install** link. Returning to the Globe window checks the missing and signed-out rows again, both there and in **Settings → AI subscriptions**.
 
 **Skip for now** starts in `~/GlobeProjects/Untitled`, which Globe makes at that moment. An empty thread there says so and has **Open a project folder…** and **New project…**. What was typed there moves into the project. Threads in a project don't show them. The Git checkbox of **New project…** appears only when Git is installed.
 
@@ -26,7 +28,7 @@ Open **Settings → Import projects** or press **Command+Shift+I** in the worksp
 
 **Select all** only selects projects in the current filter. Check **Other folders** for scratch sessions, generated worktrees, dated Codex chat folders, extra clones, and folders without recognizable project files. Select these individually. A folder you explicitly select stays selected when you switch filters.
 
-**Options** controls chat history, pinned and archived chats, models, branch and worktree references, and project names. Enable **Include existing spaces** to add missing chats to a space. Repeat imports keep existing Globe copies. Globe copies text exchanges and available thread metadata. It skips credentials, permissions, attachments, and tool output.
+**Options** controls chat history, pinned and archived chats, models, branch and worktree references, and project names. Enable **Include existing spaces** to add missing chats to a space. Repeat imports keep existing Globe copies, and the last page counts what came and what couldn't be read. Globe copies text exchanges and available thread metadata. It skips credentials, permissions, attachments, and tool output.
 
 Open a migrated chat. A resume notice means that sending a message will try the original provider session. **Start fresh** keeps the transcript and switches to a new session. **Insert last exchange** adds editable context to the draft. Verify that switching providers never sends history automatically.
 
@@ -43,4 +45,4 @@ Open a migrated chat. A resume notice means that sending a message will try the 
 - `scripts/screenshot.sh "$PWD/.verify/globe/spaces.png"` captures the window. A capture while the background scan is starting may still show “Reading files…”.
 - For a live check, use a temporary folder with two local modules. Add an import and a third file, verify that the counts change, then remove the temporary file. Headless shell tests use simulated folder selection and do not touch the owner's saved settings.
 
-Selectors include `space-menu`, `finder`, `finder-0` and friends, `open-folder` and `profile` in the open list, `settings`, `space-0` and friends, `space-status-0`, `more-spaces`, `graph-toggle`, `graph` and `back`. `cargo test --locked -p globe --lib shell::tests::sidebar` covers the list, the row and recency.
+Selectors include `space-menu`, `finder`, `finder-0` and friends, `open-folder` and `profile` in the open list, `settings`, `space-0` and friends, `space-status-0`, `more-spaces`, `graph-toggle`, `graph`, `graph-key` and `back`. `cargo test --locked -p globe --lib shell::tests::sidebar` covers the list, the row and recency.

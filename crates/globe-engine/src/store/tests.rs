@@ -714,3 +714,271 @@ fn quitting_mid_reply_keeps_the_streamed_text() {
     let live = &writer.record.session.turns()[0].items[0];
     assert_eq!(partial.content, live.content);
 }
+
+fn prompt(text: &str) -> Event {
+    Event::Sent(Command::Prompt(text.into()))
+}
+
+fn prompts(record: &Record) -> Vec<&str> {
+    let turns = record.session.turns().iter();
+    turns.filter_map(|turn| turn.prompt.as_deref()).collect()
+}
+
+/// Adds a turn to a thread and saves it.
+fn say(history: &History, record: &mut Record, text: &str) {
+    let outcome = Outcome::Completed;
+    let rows = [prompt(text), Event::TurnFinished { outcome }].map(|event| {
+        let seq = record.session.event_count();
+        record.session.apply(event.clone());
+        Row::new(seq, event)
+    });
+    record.touch();
+    history.append(record, &rows).unwrap();
+}
+
+/// A thread of an earlier build that this one copied and went on with, and the
+/// file it came from.
+fn upgraded(disk: &Disk) -> (Record, PathBuf) {
+    let mut record = Record::new("/a".into());
+    record.model = Some(Model::default());
+    record.updated_ms = 1;
+    record.session.import_exchange("before".into(), "".into());
+    let old = disk.write_v1(&record, &[]);
+    let history = disk.open();
+    let mut copied = history.load(&record.project).unwrap().remove(0);
+    assert!(history.convert_one());
+    say(&history, &mut copied, "after");
+    (copied, old)
+}
+
+/// What a start of Globe does with threads of an earlier build.
+fn start(disk: &Disk) -> History {
+    let history = disk.open();
+    history.list(Path::new("/a")).unwrap();
+    while history.convert_one() {}
+    history
+}
+
+#[test]
+fn an_older_file_never_stands_in_for_a_thread_that_cannot_be_read() {
+    let disk = Disk::new();
+    let (record, _) = upgraded(&disk);
+    let meta = disk.file(&record, META);
+    let readable = fs::read_to_string(&meta).unwrap();
+    // A later build saved a provider that this one doesn't know.
+    let later = readable.replace("\"Claude\"", "\"Gemini\"");
+    assert_ne!(later, readable);
+    fs::write(&meta, &later).unwrap();
+    for _ in 0..2 {
+        let listing = start(&disk).list(&record.project).unwrap();
+        assert!(listing.records.is_empty());
+        assert_eq!(listing.unreadable, 1);
+        assert_eq!(fs::read_to_string(&meta).unwrap(), later);
+    }
+    fs::write(&meta, readable).unwrap();
+    assert_eq!(prompts(&disk.only(&record)), ["before", "after"]);
+}
+
+#[test]
+fn a_file_with_only_a_newer_time_does_not_win() {
+    let disk = Disk::new();
+    let (record, old) = upgraded(&disk);
+    set_time(&old, SystemTime::now() + Duration::from_secs(60));
+    start(&disk);
+    assert_eq!(prompts(&disk.only(&record)), ["before", "after"]);
+}
+
+#[test]
+fn a_second_globe_does_not_undo_what_the_first_one_copied() {
+    let disk = Disk::new();
+    let mut record = Record::new("/a".into());
+    record.session.import_exchange("before".into(), "".into());
+    disk.write_v1(&record, &[]);
+    let (first, second) = (disk.open(), disk.open());
+    let mut copied = first.load(&record.project).unwrap().remove(0);
+    second.list(&record.project).unwrap();
+    assert!(first.convert_one());
+    say(&first, &mut copied, "after");
+    while second.convert_one() {}
+    assert_eq!(prompts(&disk.only(&record)), ["before", "after"]);
+}
+
+#[test]
+fn a_thread_that_is_listed_already_keeps_its_transcript() {
+    let disk = Disk::new();
+    let (record, old) = upgraded(&disk);
+    let history = disk.open();
+    let mut listed = history.list(&record.project).unwrap().records.remove(0);
+    // An earlier build goes on with its own copy, and the space opens again.
+    let mut elsewhere = record.clone();
+    elsewhere.updated_ms += 1000;
+    disk.write_v1(&elsewhere, &[]);
+    set_time(&old, SystemTime::now() + Duration::from_secs(60));
+    history.list(&record.project).unwrap();
+    listed.title = "Renamed".into();
+    history.save(&listed).unwrap();
+    history.open(&mut listed).unwrap();
+    assert_eq!(prompts(&listed), ["before", "after"]);
+}
+
+#[test]
+fn a_thread_without_an_outline_is_not_taken_for_an_empty_one() {
+    let disk = Disk::new();
+    let (record, _) = upgraded(&disk);
+    let meta = disk.file(&record, META);
+    let mut value: Value = serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
+    assert!(value.as_object_mut().unwrap().remove("outline").is_some());
+    fs::write(&meta, value.to_string()).unwrap();
+    let listing = start(&disk).list(&record.project).unwrap();
+    assert!(listing.records.is_empty());
+    assert_eq!(listing.unreadable, 1);
+}
+
+#[test]
+fn a_new_thread_is_listed_when_only_its_first_events_were_saved() {
+    let disk = Disk::new();
+    let history = disk.open();
+    let mut record = Record::new("/a".into());
+    // Choosing a model saves an empty thread, which no list shows.
+    record.model = Some(Model::default());
+    history.save(&record).unwrap();
+    let meta = fs::read(disk.file(&record, META)).unwrap();
+    say(&history, &mut record, "first");
+    fs::write(disk.file(&record, META), meta).unwrap();
+    let listed = disk.open().list(&record.project).unwrap().records.remove(0);
+    assert!(!listed.vacant());
+    assert_eq!(prompts(&listed), ["first"]);
+}
+
+#[test]
+fn a_refusal_is_remembered_when_a_snapshot_came_before_the_answer() {
+    use globe_core::session::{Ask, Decision, RequestId};
+    let disk = Disk::new();
+    let mut writer = Writer::new(&disk);
+    writer.apply(&[prompt("Write it")]);
+    let (call, request) = (ToolCallId::new("c"), RequestId::new("r"));
+    let input = serde_json::json!({"content": "line of code\n".repeat(6000)});
+    let content = BlockContent::ToolCall {
+        call: call.clone(),
+        name: "Write".into(),
+        input: input.clone(),
+    };
+    let ask = Ask::Permission {
+        tool: "Write".into(),
+        input,
+        description: None,
+        grants: vec![],
+    };
+    writer.apply(&[
+        Event::BlockCompleted {
+            block: serde_json::from_str("0").unwrap(),
+            content,
+            aborted: false,
+        },
+        Event::RequestOpened {
+            request: request.clone(),
+            call,
+            ask,
+        },
+    ]);
+    assert_eq!(disk.log(&writer.record), "", "it is too long for the log");
+    let message = "No".into();
+    let decision = Decision::Deny { message };
+    writer.apply(&[Event::Sent(Command::Answer { request, decision })]);
+    let loaded = disk.only(&writer.record).session;
+    same(&loaded, &restarted(&writer.record.session));
+    let tool = &loaded.turns()[0].items[0].content;
+    assert!(matches!(tool, ItemContent::ToolCall(call) if call.declined));
+}
+
+/// Saves at random, and cuts each save off everywhere it can be cut off.
+#[test]
+fn a_crash_at_any_point_of_a_save_loses_only_that_save() {
+    struct Random(u64);
+    impl Random {
+        fn below(&mut self, limit: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % limit as u64) as usize
+        }
+    }
+    type Files = [Option<Vec<u8>>; 3];
+    const NAMES: [&str; 3] = [META, SNAPSHOT, EVENTS];
+    let put = |folder: &Path, files: &Files| {
+        for (name, bytes) in NAMES.iter().zip(files) {
+            match bytes {
+                Some(bytes) => fs::write(folder.join(name), bytes).unwrap(),
+                None => drop(fs::remove_file(folder.join(name))),
+            }
+        }
+    };
+
+    let source: Vec<_> = [TEXT, TOOL, PERMISSION, DENIED, INTERRUPT]
+        .iter()
+        .flat_map(|fixture| events(fixture))
+        .collect();
+    let mut source = source.iter().cycle();
+    let (mut cut_logs, mut cut_snapshots) = (0, 0);
+    for seed in 1..=3_u64 {
+        let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let disk = Disk::new();
+        let mut writer = Writer::new(&disk);
+        writer.apply(&[]);
+        let folder = writer.history.folder(&writer.record);
+        let read = || NAMES.map(|name| fs::read(folder.join(name)).ok());
+        for _ in 0..12 {
+            let before = read();
+            let turns = writer.record.session.turns().len();
+            let mut new: Vec<_> = (0..random.below(12))
+                .map(|_| source.next().unwrap().clone())
+                .collect();
+            if random.below(4) == 0 {
+                new.push(prompt(&"long ".repeat(random.below(20_000))));
+            }
+            if random.below(6) == 0 {
+                // A save failed, and took these with it.
+                for event in new.drain(..) {
+                    let _ = writer.row(&event);
+                }
+                writer.history = disk.open();
+            }
+            writer.apply(&new);
+            let after = read();
+            let mut points: Vec<Files> = Vec::new();
+            if after[1] != before[1] {
+                cut_snapshots += 1;
+                let [meta, _, log] = before.clone();
+                points.push([meta.clone(), after[1].clone(), log]);
+                points.push([meta, after[1].clone(), None]);
+            } else if let Some(longer) = &after[2] {
+                cut_logs += 1;
+                let had = before[2].as_ref().map_or(0, Vec::len);
+                let cut = had + random.below(longer.len() - had + 1);
+                for end in [cut, longer.len()] {
+                    let log = Some(longer[..end].to_vec());
+                    points.push([before[0].clone(), after[1].clone(), log]);
+                }
+            }
+            for point in points {
+                put(&folder, &point);
+                let next = disk.open();
+                let mut found = next.load(&writer.record.project).unwrap().remove(0);
+                let saved = restarted(&writer.record.session);
+                assert_eq!(found.session.diagnostics().unrecognized, 0);
+                assert!((turns..=saved.turns().len()).contains(&found.session.turns().len()));
+                if point[1..] == after[1..] {
+                    assert_eq!(found.session.turns(), saved.turns());
+                }
+                // It goes on from there.
+                say(&next, &mut found, "after the crash");
+                assert_eq!(disk.only(&found).session.turns(), found.session.turns());
+                put(&folder, &after);
+            }
+        }
+    }
+    assert!(
+        cut_logs > 5 && cut_snapshots > 5,
+        "{cut_logs} {cut_snapshots}"
+    );
+}

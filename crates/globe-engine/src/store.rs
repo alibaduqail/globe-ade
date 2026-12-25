@@ -178,6 +178,8 @@ pub struct History {
 struct Old {
     project: PathBuf,
     file: PathBuf,
+    /// When the file was written, as far as the record that came from it knows.
+    written: Option<u64>,
 }
 
 fn invalid(why: &str) -> io::Error {
@@ -303,8 +305,13 @@ impl History {
         rows: &[Row],
         stored: Option<Stored>,
     ) -> io::Result<Option<Stored>> {
-        // An earlier build has written this thread since, so its file won.
-        if self.old.borrow_mut().remove(&record.id).is_some() && folder.exists() {
+        // An earlier build wrote this thread after it was copied, and the record
+        // comes from what it wrote. A thread that was open before stays as it is.
+        if let Some(old) = self.old.borrow_mut().remove(&record.id)
+            && old.written == record.copied_ms
+            && folder.join(META).exists()
+            && v1::copied(folder) != old.written
+        {
             saved_file::set_aside(folder)?;
         }
         let next = record.session.event_count();
@@ -425,6 +432,7 @@ impl History {
             ..Listing::default()
         };
         let mut found = HashMap::new();
+        let mut unreadable = HashSet::new();
         for path in v1::entries(&directory)? {
             let name = path.file_name().and_then(|name| name.to_str());
             // A folder that was set aside has a longer name.
@@ -440,7 +448,7 @@ impl History {
                     // An import or a copy that a crash cut short left no thread.
                     if path.join(META).exists() {
                         listing.unreadable += 1;
-                        found.remove(id);
+                        unreadable.insert(id.to_owned());
                     }
                 }
             }
@@ -451,17 +459,25 @@ impl History {
                 continue;
             }
             let id = path.file_stem().and_then(|id| id.to_str());
-            if let Some(known) = id.and_then(|id| found.get(id))
-                && !v1::newer(&path, known, &self.folder(known))
-            {
+            // The folder has turns that this file doesn't, so the file must not
+            // stand in for it.
+            if id.is_some_and(|id| unreadable.contains(id)) {
                 continue;
             }
+            let known = id.and_then(|id| found.get(id));
+            if known.is_some_and(|known| !v1::newer(&path, known, &self.folder(known))) {
+                continue;
+            }
+            let last_used = known.map_or(0, |known| known.updated_ms);
             match v1::read(&path, project) {
+                // Only its time is newer, as after a backup was put back.
+                Ok(record) if record.updated_ms < last_used => {}
                 Ok(record) => {
                     self.stored.borrow_mut().remove(&record.id);
                     let old = Old {
                         project: project.to_owned(),
                         file: path,
+                        written: record.copied_ms,
                     };
                     self.old.borrow_mut().insert(record.id.clone(), old);
                     found.insert(record.id.clone(), record);
@@ -497,20 +513,31 @@ impl History {
         if record.updated_ms == 0 {
             record.updated_ms = v1::modified(&folder.join(META))?;
         }
-        record.outline = record.outline.map(Outline::settled);
+        // Without one, an empty transcript could be saved over the real one.
+        let outline = record.outline.take().ok_or_else(|| invalid("No outline"))?;
+        record.outline = Some(outline.settled());
+        // A new thread has no events. A crash can leave it with its first ones
+        // before `meta.json` says so, and an empty thread is not listed.
+        if record.unsent() && folder.join(EVENTS).exists() {
+            self.open(&mut record).map_err(io::Error::other)?;
+        }
         Ok(record)
     }
 
     /// Copies one thread of an earlier build into a folder of its own. Returns
     /// whether there was one left. Call it when no other work waits.
     pub fn convert_one(&self) -> bool {
-        let Some((id, Old { project, file })) = self.old.borrow_mut().pop_first() else {
+        let Some((id, old)) = self.old.borrow_mut().pop_first() else {
             return false;
         };
-        let copied = v1::read(&file, &project)
+        let copied = v1::read(&old.file, &old.project)
             .map_err(|error| error.to_string())
             .and_then(|record| {
-                self.old.borrow_mut().insert(id, Old { project, file });
+                if v1::copied(&self.folder(&record)) == old.written {
+                    // Another Globe has copied it, and may have gone on with it.
+                    return Ok(());
+                }
+                self.old.borrow_mut().insert(id, old);
                 self.save(&record)
             });
         if let Err(error) = copied {

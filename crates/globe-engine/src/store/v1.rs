@@ -50,6 +50,16 @@ pub(super) fn newer(path: &Path, copied: &Record, folder: &Path) -> bool {
         && modified(&folder.join(super::META)).is_ok_and(|ours| written > ours)
 }
 
+/// When the file was written that this folder is a copy of.
+pub(super) fn copied(folder: &Path) -> Option<u64> {
+    #[derive(Deserialize)]
+    struct Copied {
+        copied_ms: Option<u64>,
+    }
+    let bytes = read_file(&folder.join(super::META)).ok()?;
+    serde_json::from_slice::<Copied>(&bytes).ok()?.copied_ms
+}
+
 pub(super) fn read(path: &Path, project: &Path) -> io::Result<Record> {
     let bytes = read_file(path)?;
     let mut record: Record = serde_json::from_slice(&bytes)?;

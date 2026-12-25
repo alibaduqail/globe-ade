@@ -486,6 +486,10 @@ pub struct Session {
     // Requests can only be answered during the turn that opened them.
     #[serde(skip)]
     requests: Vec<Request>,
+    /// The call that each open request is about. These are saved, so that an
+    /// answer replayed after a snapshot still finds its call.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    asked: Vec<(RequestId, ToolCallId)>,
     diagnostics: Diagnostics,
 }
 
@@ -507,7 +511,10 @@ impl Session {
         }
         match event.request_expiry() {
             RequestExpiry::One(id) => self.close_request(id),
-            RequestExpiry::All => self.requests.clear(),
+            RequestExpiry::All => {
+                self.requests.clear();
+                self.asked.clear();
+            }
             RequestExpiry::None => {}
         }
         match event {
@@ -547,11 +554,14 @@ impl Session {
                 output,
                 is_error,
             } => self.tool_finished(&call, ToolResult { output, is_error }),
-            Event::RequestOpened { request, call, ask } => self.requests.push(Request {
-                id: request,
-                call,
-                ask,
-            }),
+            Event::RequestOpened { request, call, ask } => {
+                self.asked.push((request.clone(), call.clone()));
+                self.requests.push(Request {
+                    id: request,
+                    call,
+                    ask,
+                });
+            }
             Event::TurnFinished { outcome } => {
                 let index = self.running_index().or_else(|| self.oldest_queued());
                 match index {
@@ -681,7 +691,7 @@ impl Session {
 
     /// A request that is not about a tool call of the transcript marks nothing.
     fn decline(&mut self, id: &RequestId) {
-        let Some(call) = self.request(id).map(|r| r.call.clone()) else {
+        let Some((_, call)) = self.asked.iter().find(|(asked, _)| asked == id).cloned() else {
             return;
         };
         let found = self
@@ -695,9 +705,12 @@ impl Session {
     }
 
     fn close_request(&mut self, id: &RequestId) {
-        match self.requests.iter().position(|r| r.id == *id) {
+        if let Some(i) = self.requests.iter().position(|r| r.id == *id) {
+            self.requests.remove(i);
+        }
+        match self.asked.iter().position(|(asked, _)| asked == id) {
             Some(i) => {
-                self.requests.remove(i);
+                self.asked.remove(i);
             }
             None => self.diagnostics.unmatched += 1,
         }

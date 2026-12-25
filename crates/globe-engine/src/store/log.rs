@@ -44,7 +44,7 @@ pub(super) fn lines(rows: &[Row]) -> serde_json::Result<Vec<u8>> {
 pub(super) struct Found {
     /// Where the last complete line ends. A crash can cut the one after it short.
     pub length: usize,
-    /// Some lines could not be read, so the file must not be thrown away.
+    /// Some lines could not be used, so the file must not be thrown away.
     pub damaged: bool,
 }
 
@@ -53,6 +53,9 @@ pub(super) struct Found {
 /// Sequence numbers have no gaps, so a line that can't be read still has a
 /// number, and an [`Event::Unrecognized`] takes its place. Without it, the
 /// numbers would fall behind, and a later log would repeat text.
+///
+/// A line that is further ahead than that explains does not belong to this
+/// snapshot. Nothing from there on is applied.
 pub(super) fn replay(session: &mut Session, log: &[u8]) -> Found {
     #[derive(Deserialize)]
     struct Line<'a> {
@@ -76,6 +79,12 @@ pub(super) fn replay(session: &mut Session, log: &[u8]) -> Found {
             unnumbered += 1;
             continue;
         };
+        let missing = line.seq.saturating_sub(session.event_count());
+        if missing > unnumbered {
+            damaged = true;
+            last = None;
+            break;
+        }
         last = Some(line.seq);
         unnumbered = 0;
         let event = serde_json::from_str(line.event.get()).ok();
@@ -177,6 +186,12 @@ mod tests {
 
         let end = format!("{a}{b}{noise}");
         check(&end, ("AB", 6, 1), kept(&end, true));
+
+        // B never got there, or C belongs to a later snapshot.
+        let gap = format!("{a}{c}");
+        check(&gap, ("A", 4, 0), kept(&gap, true));
+        let far = format!("{a}{}", c.replace("\"seq\":5", "\"seq\":5000000000000"));
+        check(&far, ("A", 4, 0), kept(&far, true));
 
         // Nothing says which numbers these had.
         let none = format!("{noise}{noise}");

@@ -342,6 +342,27 @@ fn a_saved_thread_is_read_when_a_client_wants_it() {
 }
 
 #[test]
+fn a_prompt_gets_its_answer_when_the_space_closes_before_the_transcript_is_here() {
+    let mut host = Host::new(&replay(TEXT, &[]));
+    let mut record = Record::new(host.project());
+    // Long enough to close the space first.
+    let long = "reply ".repeat(4_000_000);
+    record.session.import_exchange("Go".into(), long);
+    let id = record.id.clone();
+    let history = History::new(host.dir.path().join("support"));
+    history.save(&record).unwrap();
+    host.restart();
+    let thread = host.engine.thread(&id).unwrap();
+    let sent = send(&host, "a", &thread, "And a branch?");
+    assert_eq!(thread.preparing(), Some("Opening…"));
+    thread.close();
+    assert!(matches!(verdict(sent), Err(Rejection::Failed(_))));
+    let again = host.engine.outcome("a").map(verdict);
+    assert!(matches!(again, Some(Err(Rejection::Failed(_)))));
+    assert_eq!(host.received(), 0);
+}
+
+#[test]
 fn a_transcript_that_cannot_be_read_is_never_saved_over() {
     let mut host = Host::new(&replay(TEXT, &[]));
     let thread = host.thread();

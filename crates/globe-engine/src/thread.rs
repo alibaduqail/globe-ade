@@ -923,7 +923,11 @@ impl Thread {
 
     /// Stops the agent and keeps everything it said. Nothing is left to carry out.
     pub fn shutdown(&mut self) {
-        self.preparing = None;
+        if let Some(mut preparing) = self.preparing.take()
+            && let Some(submission) = preparing.cancel_prompt()
+        {
+            self.refuse(submission, Refusal::Failed("Not sent.".into()));
+        }
         self.pending = None;
         self.stopping = false;
         if let Some(agent) = self.agent.take() {

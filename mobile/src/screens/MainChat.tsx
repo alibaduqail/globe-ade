@@ -204,7 +204,7 @@ function BoardView({
   const busy = mainState(board);
   return (
     <>
-      <Text accessibilityRole="header" numberOfLines={1} style={styles.space}>
+      <Text accessibilityRole="header" numberOfLines={2} style={styles.space}>
         {title}
       </Text>
       <Heading title="Needs you" count={waiting.length} />
@@ -320,7 +320,7 @@ function NeedCard({
       <View accessible style={styles.who}>
         <Avatar by={by} size={32} />
         <View style={styles.grow}>
-          <Text numberOfLines={1} style={[type.label, styles.bold]}>
+          <Text style={[type.label, styles.bold]}>
             {nameOf(by)}
           </Text>
           <Text style={type.small}>
@@ -366,11 +366,15 @@ function TaskRow({ task, open }: { task: BoardTask; open: () => void }) {
           {title}
         </Text>
         <View style={styles.line}>
-          <Dot task={task} />
-          <Text numberOfLines={1} style={[type.small, styles.grow]}>
-            <Text style={{ color: TASK_STATES[task.state].color, fontWeight: '600' }}>{word}</Text>
-            {word ? ' · ' : ''}
+          <Text numberOfLines={1} style={[type.small, styles.agent]}>
             {name}
+          </Text>
+          <Dot task={task} />
+          <Text
+            numberOfLines={1}
+            style={[type.small, { color: TASK_STATES[task.state].color, fontWeight: '600' }]}
+          >
+            {word}
           </Text>
         </View>
         {branch ? (
@@ -465,6 +469,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     paddingVertical: 10,
   },
+  agent: { flexShrink: 1, fontWeight: '600', color: colors.text },
   line: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   dot: { width: 8, height: 8, borderRadius: 4, borderWidth: 1.5 },
 });

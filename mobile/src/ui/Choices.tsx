@@ -75,7 +75,7 @@ export function Choices({
 }
 
 const styles = StyleSheet.create({
-  choices: { gap: 8, marginTop: 6 },
+  choices: { gap: 8, marginTop: 6, marginBottom: 8 },
   choice: {
     minHeight: 46,
     flexDirection: 'row',

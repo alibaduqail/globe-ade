@@ -104,6 +104,20 @@ export function IconButton({
   );
 }
 
+/** Floats over the end of a list that was scrolled away from its newest row. */
+export function JumpButton({ label, press }: { label: string; press: () => void }) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      onPress={press}
+      style={styles.jump}
+    >
+      <Icon name="chevron-down" size={20} color={colors.text} />
+    </Pressable>
+  );
+}
+
 /** A field that narrows the list it belongs to. */
 export function FindField({
   label,
@@ -260,6 +274,19 @@ export function ConnectionStrip({
 }
 
 const styles = StyleSheet.create({
+  jump: {
+    position: 'absolute',
+    alignSelf: 'center',
+    bottom: 10,
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.floating,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: '#ffffff2e',
+  },
   find: {
     minHeight: 48,
     flexDirection: 'row',

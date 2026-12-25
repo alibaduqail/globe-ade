@@ -40,11 +40,18 @@ import { computerFor, computerNames, connectionLine, isConnected } from '../pres
 import { LIMITS, type BoardTask, type Post } from '../protocol.ts';
 import { Avatar } from '../ui/Agent.tsx';
 import { Choices } from '../ui/Choices.tsx';
-import { Button, ConnectionStrip, Notice } from '../ui/common.tsx';
+import { Button, ConnectionStrip, JumpButton, Notice } from '../ui/common.tsx';
 import { Composer } from '../ui/Composer.tsx';
 import { Icon } from '../ui/Icon.tsx';
 import { MarkdownBlock } from '../ui/Markdown.tsx';
-import { client, useAppActive, useClient, useKeyboardHeight, useMinute } from '../ui/phone.ts';
+import {
+  client,
+  useAppActive,
+  useClient,
+  useKeyboardHeight,
+  useMinute,
+  useReduceMotion,
+} from '../ui/phone.ts';
 import { CHROME_SCALE, colors, type } from '../ui/theme.ts';
 import { Dot } from './MainChat.tsx';
 import { PromptCard } from './Prompts.tsx';
@@ -64,12 +71,17 @@ export function ChannelScreen({ navigation, route }: NativeStackScreenProps<Rout
   const posts = view?.posts ?? NO_POSTS;
   const live = view?.live ?? false;
   const now = useMinute();
+  const reduceMotion = useReduceMotion();
 
   useEffect(() => client.openPlace(space, taskId), [space, taskId]);
 
   // ----- what the person has seen -----
 
-  const looking = useIsFocused() && useAppActive() && live;
+  const focused = useIsFocused();
+  const active = useAppActive();
+  const [away, setAway] = useState(false);
+  // What arrives while they read further up has not been on the screen.
+  const looking = focused && active && live && !away;
   useEffect(() => {
     if (looking) client.seePlace(space, taskId);
   }, [looking, board, space, taskId]);
@@ -84,6 +96,7 @@ export function ChannelScreen({ navigation, route }: NativeStackScreenProps<Rout
   );
   const list = useRef<FlatListInstance>(null);
   const [loading, setLoading] = useState(false);
+  const toNewest = () => list.current?.scrollToOffset({ offset: 0, animated: !reduceMotion });
 
   function loadEarlier() {
     if (loading || !connected || !view?.earlier) return;
@@ -93,6 +106,8 @@ export function ChannelScreen({ navigation, route }: NativeStackScreenProps<Rout
 
   // The post that a tap was about. It may be some pages up.
   const shown = useRef<number | undefined>(undefined);
+  /** The oldest post when a page was last asked for. If it stays, nothing came. */
+  const askedFrom = useRef<number | undefined>(undefined);
   useEffect(() => {
     if (wanted === undefined || shown.current === wanted || !live) return;
     const at = lines.findIndex((line) => line.key === `${wanted}`);
@@ -100,7 +115,10 @@ export function ChannelScreen({ navigation, route }: NativeStackScreenProps<Rout
       shown.current = wanted;
       // The newest is where the list starts.
       if (at > 0) list.current?.scrollToIndex({ index: at, animated: false, viewPosition: 0.5 });
-    } else if (view?.earlier && (posts[0]?.id ?? 0) > wanted) loadEarlier();
+    } else if (!loading && (posts[0]?.id ?? 0) > wanted && askedFrom.current !== posts[0]?.id) {
+      askedFrom.current = posts[0]?.id;
+      loadEarlier();
+    }
   }, [wanted, live, lines, loading]);
 
   // ----- the composer -----
@@ -125,7 +143,7 @@ export function ChannelScreen({ navigation, route }: NativeStackScreenProps<Rout
       client.sendPost(space, taskId, text);
       setDraft('');
       Keyboard.dismiss();
-      list.current?.scrollToOffset({ offset: 0, animated: false });
+      toNewest();
     } catch {
       setNotice('This phone couldn’t save the post, so it wasn’t sent. Your text is still here.');
     }
@@ -179,16 +197,19 @@ export function ChannelScreen({ navigation, route }: NativeStackScreenProps<Rout
             </Text>
             <View style={styles.line}>
               {task ? <Dot task={task} /> : null}
-              <Text
-                maxFontSizeMultiplier={CHROME_SCALE}
-                numberOfLines={1}
-                ellipsizeMode="middle"
-                style={[type.small, styles.grow]}
-              >
-                {task
-                  ? [doing(task), visible(task.branch ?? '')].filter(Boolean).join(' · ')
-                  : mainState(board)}
+              <Text maxFontSizeMultiplier={CHROME_SCALE} style={type.small}>
+                {task ? doing(task) : mainState(board)}
               </Text>
+              {task?.branch ? (
+                <Text
+                  maxFontSizeMultiplier={CHROME_SCALE}
+                  numberOfLines={1}
+                  ellipsizeMode="head"
+                  style={[type.small, styles.grow]}
+                >
+                  {visible(task.branch)}
+                </Text>
+              ) : null}
             </View>
           </View>
           {agent.thread ? (
@@ -212,40 +233,45 @@ export function ChannelScreen({ navigation, route }: NativeStackScreenProps<Rout
       </View>
 
       {lines.length ? (
-        <FlatList
-          ref={list}
-          inverted
-          style={styles.grow}
-          data={lines}
-          keyExtractor={(line) => line.key}
-          renderItem={({ item }) => (
-            <Line
-              line={item}
-              marked={item.key === `${wanted}`}
-              board={board}
-              acts={state.acts}
-              connected={connected}
-              openTask={(id) => navigation.push('Channel', { space, task: id })}
-            />
-          )}
-          // Reading further up, a new post must not move the text.
-          maintainVisibleContentPosition={{ minIndexForVisible: 0, autoscrollToTopThreshold: 80 }}
-          onScrollToIndexFailed={({ index, averageItemLength }) => {
-            // Rows that far up were never measured. Go near, then try again.
-            list.current?.scrollToOffset({ offset: index * averageItemLength, animated: false });
-            setTimeout(() => {
-              list.current?.scrollToIndex({ index, animated: false, viewPosition: 0.5 });
-            }, 100);
-          }}
-          onEndReached={loadEarlier}
-          onEndReachedThreshold={0.5}
-          keyboardDismissMode="interactive"
-          keyboardShouldPersistTaps="handled"
-          contentContainerStyle={styles.listContent}
-          ListFooterComponent={
-            loading ? <ActivityIndicator color={colors.muted} style={styles.earlier} /> : undefined
-          }
-        />
+        <View style={styles.grow}>
+          <FlatList
+            ref={list}
+            inverted
+            style={styles.grow}
+            data={lines}
+            keyExtractor={(line) => line.key}
+            renderItem={({ item }) => (
+              <Line
+                line={item}
+                marked={item.key === `${wanted}`}
+                board={board}
+                acts={state.acts}
+                connected={connected}
+                openTask={(id) => navigation.push('Channel', { space, task: id })}
+              />
+            )}
+            // Reading further up, a new post must not move the text.
+            maintainVisibleContentPosition={{ minIndexForVisible: 0, autoscrollToTopThreshold: 80 }}
+            onScrollToIndexFailed={({ index, averageItemLength }) => {
+              // Rows that far up were never measured. Go near, then try again.
+              list.current?.scrollToOffset({ offset: index * averageItemLength, animated: false });
+              setTimeout(() => {
+                list.current?.scrollToIndex({ index, animated: false, viewPosition: 0.5 });
+              }, 100);
+            }}
+            onScroll={({ nativeEvent }) => setAway(nativeEvent.contentOffset.y > 600)}
+            scrollEventThrottle={100}
+            onEndReached={loadEarlier}
+            onEndReachedThreshold={0.5}
+            keyboardDismissMode="interactive"
+            keyboardShouldPersistTaps="handled"
+            contentContainerStyle={styles.listContent}
+            ListFooterComponent={
+              loading ? <ActivityIndicator color={colors.muted} style={styles.earlier} /> : undefined
+            }
+          />
+          {away ? <JumpButton label="Jump to the newest post" press={toNewest} /> : null}
+        </View>
       ) : (
         <View style={styles.middle}>
           {live ? (
@@ -336,7 +362,7 @@ function Line({ line, marked, board, acts, connected, openTask }: LineProps) {
       <View style={styles.grow}>
         {joined ? null : (
           <View accessible style={styles.head}>
-            <Text numberOfLines={1} style={styles.name}>
+            <Text style={styles.name}>
               {nameOf(post.by)}
             </Text>
             <Text style={styles.time}>{time}</Text>
@@ -482,7 +508,8 @@ const styles = StyleSheet.create({
   joined: { paddingTop: 0 },
   forYou: { backgroundColor: '#ffcc8114' },
   side: { width: 36, paddingTop: 2 },
-  head: { flexDirection: 'row', alignItems: 'baseline', gap: 8 },
+  /** With large text the time goes below the name, which is never cut. */
+  head: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'baseline', columnGap: 8 },
   name: { flexShrink: 1, fontSize: 15, lineHeight: 20, fontWeight: '700', color: colors.text },
   time: { fontSize: 12, lineHeight: 18, color: colors.muted },
   removed: { fontStyle: 'italic', paddingVertical: 4 },

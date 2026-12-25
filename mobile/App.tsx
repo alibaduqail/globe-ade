@@ -115,6 +115,7 @@ export default function App() {
                   component={ChannelScreen}
                   getId={({ params }) => placeKey(params.space, params.task)}
                 />
+                <Stack.Screen name="Username" component={UsernameScreen} options={{ title: '' }} />
                 <Stack.Screen
                   name="Changes"
                   component={ChangesScreen}

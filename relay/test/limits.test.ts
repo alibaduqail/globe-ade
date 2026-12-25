@@ -126,11 +126,11 @@ describe('limits', { concurrency: true }, () => {
     phoneSocket.send({ type: 'refuse', join: 1 });
     assert.equal((await phoneSocket.closed).code, 4429);
     const bad = await phone.online();
-    bad.send({ type: 'append', id: 1, entry: { body: '{"remove":"x"}', sig: 'x' } });
+    bad.send({ type: 'append', id: 1, entry: { body: '{"remove":["x"]}', sig: 'x' } });
     assert.equal((await bad.closed).code, 4429);
     // Lists still arrive, a removal still works, and the account can be deleted.
     const again = await phone.online();
-    await phone.append(again, { remove: server.keys.id });
+    await phone.append(again, { remove: [server.keys.id] });
     again.send({ type: 'delete_account', id: 2 });
     assert.deepEqual(await again.until('done'), { type: 'done', id: 2 });
     assert.equal((await computerSocket.closed).code, 4401);
@@ -167,6 +167,10 @@ describe('limits', { concurrency: true }, () => {
       for (let n = 0; n < 30; n++) await ask('/sign-in', `${net}:2::${n + 1}`);
       assert.equal(await ask('/sign-in', `${net}:2:ffff::1`), 429);
       assert.equal(await ask('/sign-in', `${net}:3::1`), 400);
+      // And a /48 is one that may do four times as much.
+      for (let n = 0; n < 89; n++) await ask('/sign-in', `${net}:${10 + (n % 9)}::1`);
+      assert.equal(await ask('/sign-in', `${net}:4::1`), 429);
+      assert.equal(await ask('/sign-in', `2001:db9:${attempt + 1}:4::1`), 400);
     });
   });
 

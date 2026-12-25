@@ -200,7 +200,7 @@ fn switching_off_or_a_second_list_ends_every_channel_without_a_reason() {
     // The phone signs two entries for one place.
     for name in ["phone", "server"] {
         let mut list = household();
-        extend(&mut list, &Change::Remove(id(name)), &known("phone"));
+        extend(&mut list, &Change::Remove(vec![id(name)]), &known("phone"));
         let entries = list
             .entries()
             .iter()

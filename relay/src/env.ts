@@ -8,6 +8,8 @@ export type Env = {
   SIGN_IN: DurableObjectNamespace<SignIn>;
   SIGN_IN_LIMIT: RateLimit;
   CONNECT_LIMIT: RateLimit;
+  SIGN_IN_WIDE_LIMIT: RateLimit;
+  CONNECT_WIDE_LIMIT: RateLimit;
   /** The key that turns a GitHub or Apple number into an account. A secret. */
   ACCOUNT_KEY: string;
   GITHUB_CLIENT_ID?: string;

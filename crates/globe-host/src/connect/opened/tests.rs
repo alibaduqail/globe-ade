@@ -222,7 +222,7 @@ fn whatever_cuts_a_device_off_ends_it_at_once() {
         ("left", |host, _| host.here.members.leave().unwrap()),
         ("removed here", |host, _| {
             let mut list = household();
-            let gone = Change::Remove(host.here.members.id().into());
+            let gone = Change::Remove(vec![host.here.members.id().into()]);
             extend(&mut list, &gone, &known("phone"));
             let entries = globe_connect::list::values(list.entries());
             assert_eq!(host.here.members.merge(&entries), Ok(true));

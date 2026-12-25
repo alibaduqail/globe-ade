@@ -61,7 +61,9 @@ function whyNot(code: string, answered: boolean): Refusal {
     case 'codes_differ':
       return refusal(code, `The codes were not the same, so this phone did not join. ${ELSEWHERE}`);
     case 'refused':
-      return refusal(code, 'The other device refused this phone.');
+      return refusal(code, 'The other device refused this phone. Sign in again to ask once more.');
+    case 'too_many':
+      return refusal(code, 'Too many devices asked to join this account. Try again in an hour.');
     case 'not_approved':
       return refusal(code, `This phone was not added the way you saw it. Start again. ${ELSEWHERE}`);
     case 'newer':
@@ -95,7 +97,7 @@ function namesOf(entries: unknown[]): Map<string, Device> {
     try {
       const { add, remove } = JSON.parse((entry as Entry).body) as Body;
       if (add && isName(add.name)) devices.set(add.id, add);
-      if (remove) devices.delete(remove);
+      for (const id of remove ?? []) devices.delete(id);
     } catch {
       // The check comes before the list is used.
     }
@@ -208,7 +210,8 @@ export function createJoining(
   }
 
   function begin() {
-    const entry = signEntry(null, { add: device }, keys, deps.clock.now());
+    // The same time makes it the same entry, however often it has to be sent.
+    const entry = signEntry(null, { add: device }, keys, saved.since);
     const checked = checkEntry(null, entry);
     if (!checked.ok) return fail(checked.problem);
     first = { entry, list: checked.state };

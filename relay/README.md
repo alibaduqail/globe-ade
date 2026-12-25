@@ -149,7 +149,21 @@ These are Cloudflare's numbers as of December 2026. Check [Workers pricing](http
 - **Waiting devices** can stay connected while their account's object sleeps. Opening connections, actual activity, and alarms can still use the allowances.
 - **Busy streams**: Cloudflare bills 20 incoming WebSocket messages as one Durable Object request. Outgoing messages are free. One continuously billed object uses about 460 GB-seconds in an hour. That makes about 28 such object-hours total per day if duration is the first free limit you hit.
 
-**Anyone with a GitHub or Apple account can sign in to your relay.** There is no list of allowed people. Each account can pass on 2 GiB and 1,000,000 messages a day. The address limits in `wrangler.jsonc` are approximate and apply separately at each Cloudflare location. Many accounts or addresses can still use up the free plan's day or add to a paid bill.
+**Anyone with a GitHub or Apple account can sign in to your relay.** There is no list of allowed people. Each account can pass on 2 GiB and 1,000,000 messages a day. Many accounts can still use up the free plan's day or add to a paid bill.
+
+**One person without an account can use up the free plan's day too.** Every request counts, also one that the relay turns away. 100,000 requests are little more than one a second. After that Cloudflare answers for the relay with error 1027 until midnight UTC. A device that is not connected by then can't reach the others, and can't remove one.
+
+The relay counts requests for each IPv4 address and each IPv6 /64, and those of an IPv6 /48 together, with a higher limit. The numbers are in `wrangler.jsonc`. They are approximate and apply separately at each Cloudflare location. They keep the sign-in pages and the accounts' objects from being flooded. They don't save requests, because the relay has to run to count.
+
+A rate limiting rule of Cloudflare stops a request before it reaches the relay. It needs [your own domain](#use-your-own-domain-if-you-have-one), with `workers_dev` set to `false`. There is no such rule for a `workers.dev` address. The free plan of a domain has one rule:
+
+1. In the dashboard, open your domain, then **Security > Security rules**. Select **Create rule > Rate limiting rules** and give it a name.
+2. Choose **Edit expression** and enter `starts_with(http.request.uri.path, "/v1/") or starts_with(http.request.uri.path, "/sign-in")`.
+3. Under **With the same characteristics**, keep **IP**.
+4. Under **When rate exceeds**, enter 20 requests in 10 seconds. Fewer can stop a home with several devices when they all connect at once.
+5. Under **Then take action**, choose **Block**, for 10 seconds. Select **Deploy**.
+
+This stops a flood from one address. It does not stop somebody patient, who stays below it, or somebody with many addresses. If that happens, move to the paid plan. It has no daily stop, and 10 million requests a month are included. More of them cost money, so set the spend limits below. Cloudflare's words are from [its documentation](https://developers.cloudflare.com/waf/rate-limiting-rules/create-zone-dashboard/), read in December 2026.
 
 In the dashboard, open **Workers & Pages**, select **globe-relay**, and open **Metrics**. Open **Durable Objects** for requests, duration and storage by class. On a paid account, use **Billing > Spend limits** to set email alerts or limits for Workers and Durable Objects separately. Alerts leave the relay running. Limits can interrupt service across the account.
 

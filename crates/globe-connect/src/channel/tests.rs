@@ -296,7 +296,7 @@ fn the_side_that_is_behind_gets_what_it_misses() {
 
     // The opener does not know yet that it was removed, or brings the news.
     let mut without = new.clone();
-    let gone = Change::Remove(tablet.keys.id().to_owned());
+    let gone = Change::Remove(vec![tablet.keys.id().to_owned()]);
     extend(&mut without, &gone, &phone);
     let refused = settled(&tablet, &new, &mut without.clone());
     assert_eq!(refused.err(), Some(Broken::NotListed));
@@ -325,7 +325,7 @@ fn two_lists_that_differ_never_meet() {
     // The computer sees it when it has more.
     extend(
         &mut one,
-        &Change::Remove(known("server").keys.id().to_owned()),
+        &Change::Remove(vec![known("server").keys.id().to_owned()]),
         &phone,
     );
     assert_eq!(settled(&phone, &two, &mut one).err(), Some(Broken::Differs));
@@ -449,7 +449,7 @@ fn the_channel_still_makes_the_bytes_of_the_fixture() {
     let mut four = three.clone();
     extend(&mut four, &Change::Add(tablet.device.clone()), &phone);
     let mut five = four.clone();
-    let gone = Change::Remove(tablet.keys.id().to_owned());
+    let gone = Change::Remove(vec![tablet.keys.id().to_owned()]);
     extend(&mut five, &gone, &phone);
     let sessions = [
         session("the same list", "phone", &three, &three),

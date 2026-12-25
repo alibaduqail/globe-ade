@@ -6,7 +6,7 @@ use crate::{
     Broken, Keys,
     bytes::{decode, encode},
     channel::{Channel, Claim, Computer, Opener, take_first},
-    list::{Device, Entry, Kind, List, Problem, values},
+    list::{Change, Device, Entry, Kind, List, Problem, change_of, values},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -43,6 +43,17 @@ struct File {
     entries: Vec<Entry>,
     #[serde(default)]
     removing: Vec<String>,
+    #[serde(default)]
+    signed: Option<Entry>,
+}
+
+/// Why there is no entry to send.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unsigned {
+    /// The list doesn't take such a change.
+    Problem(Problem),
+    /// It could not be written down first.
+    Unsaved,
 }
 
 struct Inner {
@@ -50,6 +61,9 @@ struct Inner {
     on: bool,
     /// Devices that somebody removed here, while the relay does not know yet.
     removing: Vec<String>,
+    /// What this computer signed for the place after `list`. It is forgotten
+    /// once `list` has moved on.
+    signed: Option<Entry>,
     stopped: Option<Stopped>,
     /// This computer has left. Nothing that comes late brings anything back.
     left: bool,
@@ -72,24 +86,13 @@ impl Inner {
     /// it has it the device that goes can still sign. Whoever it brings in then
     /// goes too.
     fn merge(&mut self, entries: &[Value]) -> Result<usize, Problem> {
-        let before = self.list.clone();
+        let before = self.list.entries().len();
         let merged = self.list.merge(entries);
-        let (list, removing) = (&self.list, &mut self.removing);
-        for device in list.devices() {
-            let mut id = device.id.as_str();
-            // Up the line of approvals, as far as it is new.
-            while before.added_by(id).is_none()
-                && let Some(by) = list.added_by(id).filter(|by| *by != id)
-            {
-                if removing.iter().any(|gone| gone == by) {
-                    removing.push(device.id.clone());
-                    break;
-                }
-                id = by;
-            }
+        if self.list.entries().len() > before {
+            self.signed = None;
         }
         // A removal that is on the list needs no reminder.
-        removing.retain(|id| list.device(id).is_some());
+        self.removing = self.list.going_with(&self.removing, before);
         merged
     }
 }
@@ -125,6 +128,20 @@ fn write(folder: &Path, file: &File) -> io::Result<()> {
     fs::File::open(folder)?.sync_all()
 }
 
+/// Deletes what an earlier run left beside the file: a damaged one that it had
+/// set aside, or one that it had only half written. Both can hold private keys.
+fn delete_old(folder: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("device.unreadable-") || name.starts_with(".tmp") {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 fn read(bytes: &[u8]) -> Option<(File, Keys, List)> {
     let file: File = serde_json::from_slice(bytes).ok()?;
     let keys = Keys::from_secrets(decode(&file.sign)?, decode(&file.channel)?);
@@ -150,6 +167,7 @@ impl Members {
                 list,
                 on: file.on,
                 removing: file.removing,
+                signed: file.signed,
                 stopped: None,
                 left: false,
             }),
@@ -159,7 +177,7 @@ impl Members {
     }
 
     /// Keeps what joining gave. It is on disk when this returns. A file that is
-    /// there already could not be read, so it is moved aside and kept.
+    /// there already could not be read, and its keys are of no more use.
     pub fn join(
         folder: &Path,
         keys: Keys,
@@ -167,11 +185,6 @@ impl Members {
         who: String,
         list: List,
     ) -> io::Result<Self> {
-        let old = folder.join(FILE);
-        if old.exists() {
-            let kept = format!("device.unreadable-{}.json", crate::relay::now());
-            fs::rename(&old, folder.join(kept))?;
-        }
         let members = Self {
             folder: folder.to_owned(),
             keys,
@@ -181,6 +194,7 @@ impl Members {
                 list,
                 on: true,
                 removing: Vec::new(),
+                signed: None,
                 stopped: None,
                 left: false,
             }),
@@ -188,6 +202,8 @@ impl Members {
             hooks: Mutex::default(),
         };
         write(folder, &members.file(&members.read()))?;
+        // Leaving tries it again, and says if it can't.
+        let _ = delete_old(folder);
         Ok(members)
     }
 
@@ -214,6 +230,7 @@ impl Members {
             channel: encode(channel),
             entries: inner.list.entries().to_vec(),
             removing: inner.removing.clone(),
+            signed: inner.signed.clone(),
         }
     }
 
@@ -331,11 +348,62 @@ impl Members {
 
     /// Cuts a device off here at once, and remembers to tell the relay.
     pub fn remove(&self, id: &str) {
+        self.remove_all(&[id.to_owned()], usize::MAX);
+    }
+
+    /// The same for several, and for whoever they let in since the list had
+    /// `since` entries, which is when the person was asked.
+    pub fn remove_all(&self, ids: &[String], since: usize) {
         self.change(|inner| {
-            if inner.list.device(id).is_some() && !inner.removing.iter().any(|gone| gone == id) {
-                inner.removing.push(id.to_owned());
+            for id in inner.list.going_with(ids, since) {
+                if !inner.removing.contains(&id) {
+                    inner.removing.push(id);
+                }
             }
         });
+    }
+
+    /// The entry to send for the change that is `wanted`, and what it does. This
+    /// computer never signs two for the same place, because the relay could give
+    /// each of them to half of the devices. So what it signed before goes first,
+    /// also if nothing is wanted now, and `wanted` follows after it.
+    pub fn next_entry(
+        &self,
+        wanted: Option<&Change>,
+        at: u64,
+    ) -> Result<Option<(Entry, Change)>, Unsigned> {
+        let mut inner = self.write();
+        if let Some(entry) = &inner.signed {
+            let change = change_of(entry).map_err(Unsigned::Problem)?;
+            return Ok(Some((entry.clone(), change)));
+        }
+        let Some(change) = wanted else {
+            return Ok(None);
+        };
+        let entry = inner.list.sign(change, &self.keys, at);
+        let mut next = inner.list.clone();
+        next.merge(&values(std::slice::from_ref(&entry)))
+            .map_err(Unsigned::Problem)?;
+        inner.signed = Some(entry.clone());
+        // A computer that has left has no file, and its keys end with this run.
+        if !inner.left {
+            let saved = write(&self.folder, &self.file(&inner));
+            self.unsaved.store(saved.is_err(), Ordering::Relaxed);
+            if saved.is_err() {
+                inner.signed = None;
+                return Err(Unsigned::Unsaved);
+            }
+        }
+        Ok(Some((entry, change.clone())))
+    }
+
+    /// The device that this computer signed in, while its entry is not on the
+    /// list. The relay can still put it there.
+    pub fn adding(&self) -> Option<Device> {
+        match change_of(self.read().signed.as_ref()?) {
+            Ok(Change::Add(device)) => Some(device),
+            _ => None,
+        }
     }
 
     /// The devices whose removal the relay does not have yet.
@@ -350,9 +418,10 @@ impl Members {
             inner.on = false;
         });
         match fs::remove_file(self.folder.join(FILE)) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-            _ => fs::File::open(&self.folder)?.sync_all(),
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => delete_old(&self.folder)?,
         }
+        fs::File::open(&self.folder)?.sync_all()
     }
 
     /// Reads the first message of an opener, and answers it.

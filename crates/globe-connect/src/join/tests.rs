@@ -192,7 +192,7 @@ fn a_list_that_nobody_showed_a_code_for_is_refused() {
         let mut list = list.clone();
         extend(&mut list, &a.approve(7).expect("a code"), &phone);
         let id = known("tablet").keys.id().to_owned();
-        extend(&mut list, &Change::Remove(id), &phone);
+        extend(&mut list, &Change::Remove(vec![id]), &phone);
         values(list.entries())
     });
     assert_eq!(gone, Failed::NotApproved);

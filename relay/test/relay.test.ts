@@ -93,8 +93,8 @@ describe('the relay', { concurrency: true }, () => {
     await extra.joins(home.person, phone, phoneSocket);
     computer.take([(await computerSocket.until('entry')).entry]);
 
-    const byPhone = phone.sign({ remove: server.keys.id });
-    const byComputer = computer.sign({ remove: extra.keys.id });
+    const byPhone = phone.sign({ remove: [server.keys.id] });
+    const byComputer = computer.sign({ remove: [extra.keys.id] });
     phoneSocket.send({ type: 'append', id: 1, entry: byPhone });
     computerSocket.send({ type: 'append', id: 2, entry: byComputer });
     const answer = async (socket: Socket) => {
@@ -118,7 +118,7 @@ describe('the relay', { concurrency: true }, () => {
     while (!loser.entries.some((e) => e.body === won.body)) {
       loser.take([(await socket.until('entry')).entry]);
     }
-    await loser.append(socket, { remove: gone.keys.id }, 3);
+    await loser.append(socket, { remove: [gone.keys.id] }, 3);
     assert.equal(loser.list.devices.length, 2);
   });
 
@@ -143,14 +143,14 @@ describe('the relay', { concurrency: true }, () => {
       socket.send(message);
       assert.equal((await socket.until('error')).code, 'not_allowed', message.type);
     }
-    for (const change of [{ add: server.listed }, { remove: phone.keys.id }]) {
+    for (const change of [{ add: server.listed }, { remove: [phone.keys.id] }]) {
       socket.send({ type: 'append', id: 5, entry: server.sign(change) });
       assert.match((await socket.until('error')).code, /server_signer|used_key/);
     }
     assert.deepEqual(await asking.socket.settle(), [], 'the request is untouched');
 
     // It may leave, and then it is cut off.
-    socket.send({ type: 'append', id: 6, entry: server.sign({ remove: server.keys.id }) });
+    socket.send({ type: 'append', id: 6, entry: server.sign({ remove: [server.keys.id] }) });
     await socket.until('done');
     assert.equal(await closedWith(socket), 4401);
   });
@@ -244,7 +244,7 @@ describe('the relay', { concurrency: true }, () => {
     const fromComputer = await stream(computer, server, serverSocket);
     const untouched = await stream(phone, server, serverSocket);
 
-    await phone.append(phoneSocket, { remove: computer.keys.id });
+    await phone.append(phoneSocket, { remove: [computer.keys.id] });
     for (const socket of [
       computerSocket,
       toComputer.opener,
@@ -321,21 +321,65 @@ describe('the relay', { concurrency: true }, () => {
     await accepted(phone.get('/v1/device?serves=0', Date.now() - 9 * 60_000));
   });
 
-  test('a refusal ends the request, and so does leaving', async () => {
+  test('one removal of two devices ends the connections of both', async () => {
+    const { phone, phoneSocket, computer, computerSocket, server } = await household(
+      relay,
+      person(),
+      true,
+    );
+    const serverSocket = await server.online();
+    await phone.append(phoneSocket, { remove: [computer.keys.id, server.keys.id] });
+    assert.equal(await closedWith(computerSocket), 4401);
+    assert.equal(await closedWith(serverSocket), 4401);
+    assert.equal(phone.list.devices.length, 1);
+  });
+
+  test('a refusal ends the request and its ticket, and leaving ends the request', async () => {
     const me = person();
     const { phoneSocket, computerSocket } = await household(relay, me);
-    const first = await new Device(relay, 'computer').ask(me);
+    const ticket = await signIn(relay, me);
+    const waiting = await accepted(join(relay, ticket));
+    const first = await accepted(join(relay, ticket));
+    first.send(createJoiner(new Device(relay, 'computer').listed, random).start()[0]!);
     const request = await phoneSocket.until('join');
     await computerSocket.until('join');
     phoneSocket.send({ type: 'refuse', join: request.join });
-    await first.socket.next('refused');
-    assert.equal(await closedWith(first.socket), 1000);
+    await first.until('refused');
+    assert.equal(await closedWith(first), 1000);
+    assert.equal(await closedWith(waiting), 1000, 'the same ticket');
     assert.equal((await computerSocket.until('join_ended')).join, request.join);
+    assert.equal((await refused(join(relay, ticket))).code, 'not_signed_in');
 
     const second = await new Device(relay, 'server').ask(me);
     const again = await computerSocket.until('join');
     await second.socket.close();
     assert.equal((await computerSocket.until('join_ended')).join, again.join);
+  });
+
+  test('20 requests to join in an hour, however many rounds each takes', async () => {
+    const me = person();
+    const { phoneSocket } = await household(relay, me);
+    const ticket = await signIn(relay, me);
+    // The computer of the household was the first of them.
+    for (let n = 2; n <= 21; n++) {
+      const socket = await accepted(join(relay, ticket));
+      await socket.next('hello');
+      const { listed } = new Device(relay, 'computer');
+      const ask = (round: number) =>
+        socket.send({ type: 'join', round, device: listed, commit: 'A'.repeat(43) });
+      ask(1);
+      if (n === 21) {
+        assert.equal((await socket.next('error')).code, 'too_many');
+        assert.equal(await closedWith(socket), 4429);
+        break;
+      }
+      ask(2);
+      assert.equal((await phoneSocket.until('join')).round, 1);
+      assert.equal((await phoneSocket.until('join')).round, 2);
+      await socket.close();
+    }
+    const heard = (await phoneSocket.settle()) as Json[];
+    assert.ok(heard.every((one) => one.type === 'join_ended'), 'the last one reached nobody');
   });
 
   test('a device that connects late hears who is waiting', async () => {
@@ -400,7 +444,7 @@ describe('the relay', { concurrency: true }, () => {
     socket.send({ type: 'append', id: 1, entry: late.sign({ add: late.listed }) });
     assert.equal((await socket.next('error')).code, 'conflict');
     // Nor one that a listed device really signed, and that would follow the list.
-    socket.send({ type: 'append', id: 1, entry: phone.sign({ remove: computer.keys.id }) });
+    socket.send({ type: 'append', id: 1, entry: phone.sign({ remove: [computer.keys.id] }) });
     assert.equal((await socket.next('error')).code, 'conflict');
     for (const type of ['delete_account', 'refuse', 'answer']) {
       socket.send({ type, id: 2, join: 1 });

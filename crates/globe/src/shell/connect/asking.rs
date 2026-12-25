@@ -3,10 +3,11 @@
 //! that makes a code, because each opening makes one.
 
 use super::{
-    GlobeConnect, Look, around, bright, buttons, code_view, column, control, danger, text, title,
+    GlobeConnect, Going, Look, around, bright, buttons, code_view, column, control, danger, remove,
+    text, title,
 };
 use crate::{
-    press::{Fixed, Press},
+    press::{Fixed, Press, Serial},
     shell::{
         SIDEBAR_TOP,
         phone::{line, warning},
@@ -176,10 +177,8 @@ impl Asking {
     }
 
     /// The person saw too late that the codes differ.
-    fn take_back(&mut self, devices: &[String], window: &mut Window, cx: &mut Context<Self>) {
-        for device in devices {
-            self.ask(Ask::Remove(device.clone()), cx);
-        }
+    fn take_back(&mut self, going: &Going, window: &mut Window, cx: &mut Context<Self>) {
+        self.ask(remove(going), cx);
         self.close(window, cx);
     }
 
@@ -335,10 +334,11 @@ impl Asking {
                     1 => "It was different: remove it".into(),
                     all => format!("It was different: remove all {all}"),
                 };
+                let entries = Serial(connect.status.entries);
                 let back = danger(control("join-take-back", label))
-                    .acts_on(devices)
-                    .on_click(cx.listener(|this, devices: &Vec<String>, window, cx| {
-                        this.take_back(devices, window, cx);
+                    .acts_on((devices, entries))
+                    .on_click(cx.listener(|this, going: &Going, window, cx| {
+                        this.take_back(going, window, cx);
                     }));
                 buttons().child(self.close_button("Done", cx)).child(back)
             }

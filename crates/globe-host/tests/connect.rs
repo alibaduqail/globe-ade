@@ -14,9 +14,15 @@ mod cloud;
 mod common;
 
 use async_io::block_on;
+use async_tungstenite::tungstenite;
 use cloud::{Cloud, person};
 use common::{ALLOW, Computer, Phone, TEXT, prompt, replay};
-use globe_connect::{Broken, Members, list::Kind, relay::Relay, testing};
+use globe_connect::{
+    Broken, Keys, Members,
+    list::{Change, Device as Listed, Kind, List, values},
+    relay::{self, Relay},
+    testing,
+};
 use globe_core::session::{ItemContent, TurnState};
 use globe_engine::{
     engine::{Auth, Engine, Feed, Reach},
@@ -29,6 +35,7 @@ use serde_json::{Value, json};
 use std::{
     env, fs,
     io::Write,
+    net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -202,6 +209,13 @@ fn globe(cloud: &Cloud, kind: Kind, name: &str) -> Globe {
     Globe::new(Some(cloud.relay()), kind, name, &replay(TEXT, &[]))
 }
 
+/// This device alone, and whoever it lets in from now on.
+fn remove(device: impl Into<String>) -> Ask {
+    let devices = vec![device.into()];
+    let entries = usize::MAX;
+    Ask::Remove { devices, entries }
+}
+
 fn names(status: &Status) -> Vec<&str> {
     status.devices.iter().map(|d| d.name.as_str()).collect()
 }
@@ -221,6 +235,267 @@ fn pair(cloud: &Cloud, script: &str) -> (Globe, Globe, u32) {
     computer.lets_in(&mut phone, cloud, person);
     computer.until(|s| s.devices.len() == 2);
     (computer, phone, person)
+}
+
+/// The relay's side of one connection, which says what a test tells it to.
+struct Line(tungstenite::WebSocket<TcpStream>);
+
+impl Line {
+    fn say(&mut self, message: Value) {
+        self.0.send(message.to_string().into()).unwrap();
+    }
+
+    /// The list as the relay has it.
+    fn list(&mut self, list: &List) {
+        self.say(json!({ "type": "list", "entries": values(list.entries()), "online": [] }));
+    }
+
+    fn done(&mut self, message: &Value) {
+        self.say(json!({ "type": "done", "id": message["id"] }));
+    }
+
+    fn conflict(&mut self, message: &Value) {
+        self.say(
+            json!({ "type": "error", "id": message["id"], "code": "conflict", "message": "" }),
+        );
+    }
+
+    /// The next message, which is of this type.
+    #[track_caller]
+    fn hears(&mut self, kind: &str) -> Value {
+        let message: Value = loop {
+            let message = self.0.read().unwrap();
+            if message.is_text() && message.to_text().unwrap() != "ping" {
+                break serde_json::from_str(message.to_text().unwrap()).unwrap();
+            }
+        };
+        assert_eq!(message["type"], kind, "{message}");
+        message
+    }
+}
+
+/// A relay with one device, whose connections a test answers itself.
+struct Script(TcpListener);
+
+impl Script {
+    /// The computer of the fixtures, with their list.
+    fn new() -> (Self, Globe) {
+        let (script, relay) = Self::alone();
+        let mut globe = Globe::new(None, Kind::Computer, "Test computer", "#!/bin/sh\n");
+        let folder = globe.folder.join("connect");
+        let (account, who) = ("account".into(), "octocat".into());
+        let keys = testing::known("computer").keys;
+        Members::join(&folder, keys, account, who, testing::household()).unwrap();
+        globe.again(relay, Kind::Computer);
+        (script, globe)
+    }
+
+    fn alone() -> (Self, Arc<Relay>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        (Self(listener), Arc::new(Relay::at(&address).unwrap()))
+    }
+
+    /// The next connection.
+    fn line(&self) -> Line {
+        let (stream, _) = self.0.accept().unwrap();
+        stream.set_read_timeout(Some(PATIENCE)).unwrap();
+        Line(tungstenite::accept(stream).unwrap())
+    }
+}
+
+/// `list` with one more entry, and that entry.
+fn and_then(list: &List, change: Change, by: &str) -> (List, Value) {
+    let mut next = list.clone();
+    testing::extend(&mut next, &change, &testing::known(by));
+    let entry = values(next.entries()).pop().unwrap();
+    (next, entry)
+}
+
+fn removed(message: &Value) -> Value {
+    let body = message["entry"]["body"].as_str().unwrap();
+    serde_json::from_str::<Value>(body).unwrap()["remove"].take()
+}
+
+#[test]
+fn whoever_a_device_lets_in_at_the_last_moment_goes_in_the_same_entry() {
+    let (script, mut globe) = Script::new();
+    let id = |name| testing::known(name).device.id;
+    let list = testing::household();
+    let mut line = script.line();
+    line.list(&list);
+    let entries = globe.until(|s| s.state == State::On).entries;
+    let devices = vec![id("phone"), id("server")];
+    globe.connect.ask(Ask::Remove { devices, entries });
+    let first = line.hears("append");
+    assert_eq!(removed(&first), json!([id("phone"), id("server")]));
+    // The relay let the phone sign first.
+    let (_, entry) = and_then(&list, Change::Add(testing::known("tablet").device), "phone");
+    line.say(json!({ "type": "entry", "entry": entry }));
+    line.conflict(&first);
+    let second = line.hears("append");
+    let all = json!([id("phone"), id("server"), id("tablet")]);
+    assert_eq!(removed(&second), all);
+    line.done(&second);
+    let status = globe.until(|s| s.devices.len() == 1);
+    assert_eq!(status.notice, None);
+}
+
+#[test]
+fn a_relay_that_says_no_or_nothing_never_gets_two_entries_for_one_place() {
+    let (script, mut globe) = Script::new();
+    let id = |name| testing::known(name).device.id;
+    let list = testing::household();
+    let mut line = script.line();
+    line.list(&list);
+    globe.until(|s| s.state == State::On);
+    globe.connect.ask(remove(id("phone")));
+    let first = line.hears("append");
+    // Its word alone is no reason to try again.
+    line.conflict(&first);
+    globe.until(|s| notice(s, "your other devices don’t know it yet"));
+    // Something else is wanted. The same entry goes first.
+    globe.connect.ask(remove(id("server")));
+    assert_eq!(line.hears("append")["entry"], first["entry"]);
+    drop(line);
+    // After a lost connection, and after a restart.
+    let mut line = script.line();
+    line.list(&list);
+    assert_eq!(line.hears("append")["entry"], first["entry"]);
+    let relay = Relay::at(&format!("http://{}", script.0.local_addr().unwrap()));
+    globe.again(Arc::new(relay.unwrap()), Kind::Computer);
+    let mut line = script.line();
+    line.list(&list);
+    let again = line.hears("append");
+    assert_eq!(again["entry"], first["entry"]);
+    line.done(&again);
+    let next = line.hears("append");
+    assert_eq!(removed(&next), json!([id("server")]));
+    line.done(&next);
+    globe.until(|s| s.devices.len() == 1);
+}
+
+#[test]
+fn a_device_that_is_added_late_is_said() {
+    let (script, mut globe) = Script::new();
+    let list = testing::household();
+    let mut line = script.line();
+    line.list(&list);
+    globe.until(|s| s.state == State::On);
+    globe.connect.shutdown();
+    // The connection broke right after the approval.
+    let add = Change::Add(testing::known("tablet").device);
+    let signed = globe.members().next_entry(Some(&add), 5).unwrap();
+    assert!(signed.is_some());
+    let relay = Relay::at(&format!("http://{}", script.0.local_addr().unwrap()));
+    globe.again(Arc::new(relay.unwrap()), Kind::Computer);
+    let mut line = script.line();
+    line.list(&list);
+    let first = line.hears("append");
+    line.conflict(&first);
+    globe.until(|s| notice(s, "it may still be added later"));
+    drop(line);
+    let mut line = script.line();
+    line.list(&list);
+    let again = line.hears("append");
+    assert_eq!(again["entry"], first["entry"]);
+    line.done(&again);
+    let status = globe.until(|s| notice(s, "was added to your devices"));
+    assert!(names(&status).contains(&"Test tablet"));
+}
+
+#[test]
+fn leaving_waits_for_the_answer_to_its_last_try() {
+    let (script, mut globe) = Script::new();
+    let mut list = testing::household();
+    let mut line = script.line();
+    line.list(&list);
+    globe.until(|s| s.state == State::On);
+    globe.connect.ask(Ask::Leave);
+    let mut line = script.line();
+    line.list(&list);
+    // Others are faster, again and again.
+    let (add, tablet) = (Change::Add, testing::known("tablet").device);
+    let gone = Change::Remove(vec![tablet.id.clone()]);
+    let server = Change::Remove(vec![testing::known("server").device.id]);
+    let more = Keys::new().unwrap();
+    let more = Listed {
+        id: more.id().into(),
+        channel: more.channel().into(),
+        ..tablet.clone()
+    };
+    for change in [add(tablet), gone, server, add(more)] {
+        let sent = line.hears("append");
+        let entry;
+        (list, entry) = and_then(&list, change, "phone");
+        line.say(json!({ "type": "entry", "entry": entry }));
+        line.conflict(&sent);
+    }
+    let last = line.hears("append");
+    assert_eq!(
+        removed(&last),
+        json!([testing::known("computer").device.id])
+    );
+    line.done(&last);
+    let status = globe.until(|s| s.state == State::SignedOut);
+    assert_eq!(status.notice, None, "the others know it");
+}
+
+#[test]
+fn an_account_is_deleted_once_however_often_it_is_asked() {
+    let (script, mut globe) = Script::new();
+    let mut line = script.line();
+    line.list(&testing::household());
+    globe.until(|s| s.state == State::On);
+    globe.connect.ask(Ask::DeleteAccount);
+    globe.connect.ask(Ask::DeleteAccount);
+    let first = line.hears("delete_account");
+    // It is done with both before the answer comes.
+    globe.connect.ask(Ask::Refuse(1));
+    line.hears("refuse");
+    line.done(&first);
+    line.say(json!({ "type": "gone" }));
+    globe.until(|s| s.state == State::SignedOut);
+    assert!(!globe.folder.join("connect/device.json").exists());
+}
+
+#[test]
+fn a_clock_that_is_a_day_wrong_is_said_and_not_put_right() {
+    use std::io::Read;
+    let (script, mut globe) = Script::new();
+    let (mut stream, _) = script.0.accept().unwrap();
+    let _ = stream.read(&mut [0; 4096]).unwrap();
+    let theirs = relay::now() + 25 * 3_600_000;
+    let body = json!({ "code": "clock", "message": "", "now": theirs });
+    write!(stream, "HTTP/1.1 401 Unauthorized\r\n\r\n{body}").unwrap();
+    drop(stream);
+    let clock =
+        |s: &Status| matches!(&s.state, State::Trouble { why, .. } if why.contains("clock"));
+    globe.until(clock);
+}
+
+#[test]
+fn joining_sends_the_same_first_entry_again_and_says_when_too_many_asked() {
+    let (script, relay) = Script::alone();
+    let mut globe = Globe::new(Some(relay), Kind::Computer, "Test computer", "#!/bin/sh\n");
+    globe.connect.ask(Ask::SignIn);
+    let hello = |entries: Vec<Value>| {
+        let account = "A".repeat(43);
+        json!({ "type": "hello", "account": account, "who": "octocat", "entries": entries })
+    };
+    let mut line = script.line();
+    line.say(hello(Vec::new()));
+    let first = line.hears("append");
+    drop(line);
+    let mut line = script.line();
+    line.say(hello(Vec::new()));
+    assert_eq!(line.hears("append")["entry"], first["entry"]);
+    drop(line);
+    let mut line = script.line();
+    line.say(hello(values(testing::household().entries())));
+    line.hears("join");
+    line.say(json!({ "type": "error", "code": "too_many", "message": "" }));
+    globe.until(|s| s.state == State::SignedOut && notice(s, "Try again in an hour"));
 }
 
 /// One test after the other, since each one runs several agents and devices.
@@ -262,9 +537,7 @@ fn without_a_way_to_the_relay_it_goes_on_trying_and_leaving_still_deletes_the_ke
     globe.connect.ask(Ask::Switch(false));
     assert!(!globe.connect.on());
     globe.until(|s| s.state == State::Off);
-    globe
-        .connect
-        .ask(Ask::Remove(known("phone").keys.id().into()));
+    globe.connect.ask(remove(known("phone").keys.id()));
     globe.until(|s| s.devices.iter().any(|d| d.removing));
     // Both hold after a restart.
     globe.again(nobody, Kind::Computer);
@@ -368,7 +641,7 @@ fn a_removal_cuts_the_device_off_in_the_middle_of_a_turn() {
     let request = watched.request(&mut app);
     let kept = phone.members();
 
-    computer.connect.ask(Ask::Remove(phone.id()));
+    computer.connect.ask(remove(phone.id()));
     app.farewell();
     let allow = json!({"thread": thread, "request": request["id"], "answer": {"kind": "allow"}});
     app.send("answer", allow);
@@ -399,7 +672,7 @@ fn it_comes_back_when_the_relay_does() {
     computer.until(away);
     computer.until(|s| s.devices.iter().all(|d| !d.connected && !d.online));
     // A removal made meanwhile holds here at once and reaches the relay later.
-    computer.connect.ask(Ask::Remove(phone.id()));
+    computer.connect.ask(remove(phone.id()));
     computer.until(|s| s.devices[1].removing);
     cloud.tell("start");
     computer.connect.ask(Ask::Retry);
@@ -430,7 +703,7 @@ fn a_computer_that_was_off_hears_of_a_removal() {
     let (kept, id) = (tablet.members(), computer.id());
     computer.connect.shutdown();
     phone.until(|s| !s.devices[0].online);
-    phone.connect.ask(Ask::Remove(tablet.id()));
+    phone.connect.ask(remove(tablet.id()));
     phone.until(|s| s.devices.len() == 2);
 
     computer.again(cloud.relay(), Kind::Computer);
@@ -474,7 +747,7 @@ fn joining_ends_when_somebody_says_no() {
 
     computer
         .connect
-        .ask(Ask::Remove(computer.last.requests[0].device.clone()));
+        .ask(remove(computer.last.requests[0].device.clone()));
     computer.until(|s| s.requests.is_empty() && s.devices.len() == 2);
 
     // Giving up takes the request away.
@@ -501,7 +774,7 @@ fn a_server_joins_but_starts_nothing_and_approves_nobody() {
     let (mut computer, phone, person) = pair(cloud, &replay(TEXT, &[]));
     computer.lets_in(&mut server, cloud, person);
     server.until(|s| s.devices.len() == 3);
-    server.connect.ask(Ask::Remove(phone.id()));
+    server.connect.ask(remove(phone.id()));
     let status = server.until(|s| s.notice.is_some());
     assert!(!status.devices.iter().any(|d| d.removing));
     phone.opens(&server.id(), cloud).unwrap();
@@ -685,7 +958,7 @@ fn the_phone_app_joins_prompts_and_is_removed() {
     computer.until(|s| s.state == State::On && s.devices[1].connected);
 
     let phone = computer.last.devices[1].id.clone();
-    computer.connect.ask(Ask::Remove(phone));
+    computer.connect.ask(remove(phone));
     assert_eq!(cloud.tell("phone-gone"), "removed");
     computer.until(|s| s.devices.len() == 1);
 }
@@ -902,7 +1175,7 @@ fn a_window_opens_a_computer_over_the_real_relay() {
     there.until(connected);
 
     // The other one cuts it off, and there it is gone at once.
-    there.connect.ask(Ask::Remove(this.clone()));
+    there.connect.ask(remove(this.clone()));
     far.until("cut off", |engine| engine.reach() != Some(Reach::Connected));
     there.until(|s| s.devices.len() == 1);
     drop((window, host));

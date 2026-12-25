@@ -27,8 +27,13 @@ export class SignIn extends DurableObject<Env> {
     return session && session.until > Date.now() ? session : null;
   }
 
-  async alarm() {
+  /** The device was refused, so its ticket opens nothing any more. */
+  async end() {
     await this.ctx.storage.deleteAll();
+  }
+
+  async alarm() {
+    await this.end();
   }
 }
 
@@ -274,7 +279,7 @@ function chooser(request: Request, env: Env, url: URL): Response {
     200,
     'Sign in to Globe',
     `<p><strong>${escape(name)}</strong> asks to sign in to your Globe account.</p>
-<p class="note">Only go on if you started this yourself.</p>
+<p class="note">Only go on if you started this yourself on that device. If somebody sent you this link, close the page. They would see the names of your devices, could ask to join them, and could sign them all out.</p>
 ${forms.join('\n')}`,
     offered.map(({ origin }) => origin),
   );

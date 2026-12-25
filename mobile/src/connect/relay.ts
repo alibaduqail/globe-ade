@@ -7,6 +7,9 @@ import type { Pipe, PipeEvents } from './channel.ts';
 import type { Keys } from './list.ts';
 import { deviceAuthorization } from './relay-auth.ts';
 
+/** More than this is not believed. The relay could collect signatures for later. */
+const MOST_AHEAD = 24 * 60 * 60_000;
+
 type Headers = { authorization: string };
 
 export type RelayDeps = {
@@ -35,11 +38,18 @@ export function createRelay(deps: RelayDeps, address: string, clock: Clock) {
   /** How far the relay's clock is ahead of this phone's, once it complained. */
   let ahead = 0;
 
-  /** Why a request is refused, as the relay's `code`. `null` if it said nothing. */
+  /**
+   * Why a request is refused, as the relay's `code`. `null` if it said nothing,
+   * and `wrong_clock` if only the person can put this phone's clock right.
+   */
   async function ask(path: string, headers: Headers): Promise<string | null> {
     try {
       const { code, now } = (await deps.ask(`${address}${path}`, headers)) as Record<string, unknown>;
-      if (code === 'clock' && typeof now === 'number') ahead = now - clock.now();
+      if (code === 'clock' && typeof now === 'number') {
+        const difference = now - clock.now();
+        if (Math.abs(difference) > MOST_AHEAD) return 'wrong_clock';
+        ahead = difference;
+      }
       return typeof code === 'string' ? code : null;
     } catch {
       return null;

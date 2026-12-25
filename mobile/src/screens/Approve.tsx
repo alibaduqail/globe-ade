@@ -28,19 +28,22 @@ export function Requests({ children }: { children: ReactNode }) {
   const [later, setLater] = useState<ReadonlySet<string>>(new Set());
   const requests = requestsOf(connect);
   const request = requests.find((one) => one.device === device);
-  const next = requests.find((one) => !one.approved && !later.has(one.device));
+  const next =
+    requests.find((one) => one.approved && !one.code) ??
+    requests.find((one) => !one.approved && !later.has(one.device));
 
   function show({ id, device }: RequestRow) {
     client.connect.openRequest(id);
     setDevice(device);
   }
-  function hide(device: string) {
-    setLater((old) => new Set(old).add(device));
+  function hide({ id, device, approved }: RequestRow) {
+    if (approved) client.connect.closeRequest(id);
+    else setLater((old) => new Set(old).add(device));
   }
   function close() {
     if (request) client.connect.closeRequest(request.id);
     // They have seen it. It is in Settings for as long as the device asks.
-    if (device) hide(device);
+    if (device) setLater((old) => new Set(old).add(device));
     setDevice(null);
   }
 
@@ -48,7 +51,7 @@ export function Requests({ children }: { children: ReactNode }) {
     <Show.Provider value={show}>
       {children}
       {next && !device ? (
-        <Bar key={next.device} request={next} look={() => show(next)} later={() => hide(next.device)} />
+        <Bar key={next.device} request={next} look={() => show(next)} later={() => hide(next)} />
       ) : null}
       <Modal
         visible={device !== null}
@@ -83,7 +86,10 @@ function Bar({
   later: () => void;
 }) {
   const insets = useSafeAreaInsets();
-  const text = `${visible(request.name)} wants to join your devices.`;
+  const { approved } = request;
+  const text = approved
+    ? requestText(request).text
+    : `${visible(request.name)} wants to join your devices.`;
   useEffect(() => AccessibilityInfo.announceForAccessibility(text), [text]);
   return (
     // Under the header, so that the way back stays free.
@@ -93,8 +99,8 @@ function Bar({
           {text}
         </Text>
         <View style={styles.buttons}>
-          <Button label="Not now" tone="quiet" onPress={later} />
-          <Button label="Look" tone="primary" onPress={look} />
+          <Button label={approved ? 'OK' : 'Not now'} tone="quiet" onPress={later} />
+          {approved ? null : <Button label="Look" tone="primary" onPress={look} />}
         </View>
       </View>
     </View>
@@ -149,11 +155,12 @@ function RequestPage({
   }
 
   async function takeBack() {
-    const devices = connect.phase === 'joined' ? connect.devices : [];
+    const { devices, entries } =
+      connect.phase === 'joined' ? connect : { devices: [], entries: 0 };
     const listed = devices.find((one) => one.id === request.device);
     // Whoever it is may have let others in by now.
     const also = listed ? removal(listed, devices, false).also : [];
-    if (!listed || (await wait(client.connect.remove(listed.id, also)))) close();
+    if (!listed || (await wait(client.connect.remove(listed.id, also, entries)))) close();
   }
 
   function refuse() {
@@ -187,6 +194,8 @@ function RequestPage({
               : { label: 'It is different: refuse', press: refuse }
           }
         />
+      ) : approved ? (
+        <Button label="Done" tone="primary" onPress={close} />
       ) : (
         <>
           {opened ? (

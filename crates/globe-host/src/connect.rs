@@ -68,8 +68,13 @@ pub enum Ask {
     /// The codes match, and the device may come in.
     Approve(u64),
     Refuse(u64),
-    /// Cut a device off for good.
-    Remove(String),
+    /// Cut devices off for good, all at once. `entries` is that of the
+    /// [`Status`] that the person was asked about: whoever these devices let in
+    /// since goes too.
+    Remove {
+        devices: Vec<String>,
+        entries: usize,
+    },
     /// Take this device off the list and delete its keys.
     Leave,
     /// Delete everything that the relay has, for every device.
@@ -178,6 +183,8 @@ pub struct Status {
     /// Something that went wrong and does not change the state above.
     pub notice: Option<String>,
     pub devices: Vec<Device>,
+    /// How long the list of the devices is, for [`Ask::Remove`].
+    pub entries: usize,
     pub requests: Vec<Request>,
 }
 
@@ -250,6 +257,7 @@ impl Connect {
             online: HashSet::new(),
             requests: Vec::new(),
             let_in: Vec::new(),
+            adding: None,
             reported: None,
             report: Box::new(report),
         };
@@ -350,6 +358,8 @@ struct Worker {
     requests: Vec<Request>,
     /// The ones that were approved, until the person closes them.
     let_in: Vec<Request>,
+    /// A device that was signed in here and is not on the list yet.
+    adding: Option<Listed>,
     reported: Option<Status>,
     report: Box<Report>,
 }
@@ -505,6 +515,9 @@ impl Worker {
                 let unsaved = joined.as_ref().is_some_and(|one| one.members.unsaved());
                 unsaved.then(|| UNSAVED.into())
             }),
+            entries: joined
+                .as_ref()
+                .map_or(0, |joined| joined.members.list().entries().len()),
             devices: joined.map_or_else(Vec::new, |joined| self.devices(&joined)),
             requests: [self.let_in.clone(), self.requests.clone()].concat(),
         };

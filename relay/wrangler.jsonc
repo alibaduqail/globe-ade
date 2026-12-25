@@ -15,10 +15,12 @@
     ],
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Account", "SignIn"] }],
-  // For each IP address and minute.
+  // For each IP address and minute, and the wide ones for each IPv6 /48.
   "ratelimits": [
     { "name": "SIGN_IN_LIMIT", "namespace_id": "1001", "simple": { "limit": 30, "period": 60 } },
     { "name": "CONNECT_LIMIT", "namespace_id": "1002", "simple": { "limit": 120, "period": 60 } },
+    { "name": "SIGN_IN_WIDE_LIMIT", "namespace_id": "1003", "simple": { "limit": 120, "period": 60 } },
+    { "name": "CONNECT_WIDE_LIMIT", "namespace_id": "1004", "simple": { "limit": 480, "period": 60 } },
   ],
   // The list code lives in the phone app. These are its libraries, taken from
   // this folder, so that the relay builds without the app's dependencies.

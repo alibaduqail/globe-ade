@@ -91,7 +91,7 @@ fn a_server_can_leave_and_a_device_says_who_let_it_in() {
     assert_eq!(list.added_by(server.keys.id()), Some(phone.keys.id()));
     extend(
         &mut list,
-        &Change::Remove(server.keys.id().to_owned()),
+        &Change::Remove(vec![server.keys.id().to_owned()]),
         &server,
     );
     assert!(list.device(server.keys.id()).is_none());

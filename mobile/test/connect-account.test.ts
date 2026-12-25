@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { CONNECT_KEY, createAccount } from '../src/connect/account.ts';
-import { signEntry, type Device, type Keys } from '../src/connect/list.ts';
+import { signEntry, type Device, type Entry, type Keys } from '../src/connect/list.ts';
 import { relayAddress } from '../src/connect/relay.ts';
+import { accountTrouble } from '../src/present-connect.ts';
 import { memoryStore, type Store } from '../src/storage.ts';
 import { computer, list as newList, phone as other, server, signText, tablet } from './connect-fixtures.ts';
 import { ACCOUNT, fakeRelay, type FakeRelay } from './fake-relay.ts';
@@ -233,7 +234,19 @@ test('joining: the other device refuses', async () => {
   const [request] = r.approver.look();
   r.approver.send(r.approver.approver.refuse(request!.join));
   await settle();
-  assert.equal(r.state('signed_out').notice?.code, 'refused');
+  const { notice } = r.state('signed_out');
+  assert.equal(notice?.code, 'refused');
+  assert.match(notice.message, /Sign in again/);
+});
+
+test('joining: an account that too many asked to join says when to try again', async () => {
+  const relay = fakeRelay();
+  relay.list.add(other, other);
+  relay.full = true;
+  const r = rig({ relay });
+  await r.signIn();
+  assert.match(r.state('signed_out').notice!.message, /Try again in an hour/);
+  assert.equal(r.clock.pending(), 0);
 });
 
 test('joining: an app that was killed after the code was confirmed is on the list', async () => {
@@ -294,7 +307,7 @@ test('joining: killed after the relay took the first entry', async () => {
 
 test('joining: an account that every device has left has nobody to approve', async () => {
   const relay = fakeRelay();
-  relay.list.add(other, other).change({ remove: other.device.id }, other);
+  relay.list.add(other, other).change({ remove: [other.device.id] }, other);
   const r = rig({ relay });
   await r.signIn();
   assert.deepEqual(r.joining('waiting').approvers, []);
@@ -381,7 +394,7 @@ test('approving: the code stays to be compared until the person closes it', asyn
   await r.reconnect();
   const { requests } = r.state('joined');
   assert.deepEqual(requests.map((one) => [one.code, one.approved]), [[code, true]]);
-  assert.equal(await r.actions.remove(requests[0]!.device), null, 'the codes were not the same');
+  assert.equal(await r.actions.remove(requests[0]!.device, [], 2), null, 'the codes were not the same');
   r.actions.closeRequest(request.id);
   assert.deepEqual(r.state('joined').requests, []);
 });
@@ -417,18 +430,117 @@ function membersKeys(secrets: Map<string, string>): Keys {
   };
 }
 
-test('removing: signed again when somebody else was first, and every computer hears of it', async () => {
+test('removing: whoever the device lets in at the last moment goes in the same entry', async () => {
   const r = await household();
+  const { entries } = r.state('joined');
   // The computer adds a tablet, and the relay is slow to say so.
-  const say = r.relay.say;
   const entry = signEntry(r.relay.list.state, { add: tablet.device }, computer.keys, 5);
   r.relay.list.put(entry);
-  const removing = r.actions.remove(computer.device.id, [tablet.device.id]);
-  say(r.self().id, { type: 'entry', entry });
+  const removing = r.actions.remove(computer.device.id, [], entries);
+  r.relay.say(r.self().id, { type: 'entry', entry });
   assert.equal(await removing, null);
   assert.deepEqual(r.state('joined').devices.map((one) => one.name), ['This phone', 'Test server']);
   assert.equal(r.reopened(), 1);
-  assert.equal(r.relay.list.entries.length, 6);
+  assert.equal(r.relay.list.entries.length, 5);
+});
+
+test('removing: both go at once, and one that was there before the question can stay', async () => {
+  const both = await household();
+  both.relay.device(computer).append({ add: tablet.device });
+  await settle();
+  const { entries } = both.state('joined');
+  assert.equal(await both.actions.remove(computer.device.id, [tablet.device.id], entries), null);
+  assert.equal(both.relay.list.entries.length, entries + 1);
+  assert.deepEqual(both.relay.list.state.devices.map((one) => one.name), ['This phone', 'Test server']);
+
+  const one = await household();
+  one.relay.device(computer).append({ add: tablet.device });
+  await settle();
+  await one.actions.remove(computer.device.id, [], one.state('joined').entries);
+  assert.deepEqual(
+    one.relay.list.state.devices.map((each) => each.name),
+    ['This phone', 'Test server', 'Test tablet'],
+  );
+});
+
+test('a relay that says no or nothing never gets two entries for one place', async () => {
+  const r = await household();
+  const got: Entry[] = [];
+  const answer = (what: 'conflict' | 'silence') => (entry: Entry) => {
+    got.push(entry);
+    return what;
+  };
+  r.relay.instead = answer('conflict');
+  const refused = await r.actions.remove(computer.device.id, [], 3);
+  assert.equal(refused?.code, 'conflict');
+  assert.match(refused.message, /tries again/);
+  assert.equal(got.length, 1, 'its word alone is no reason to try again');
+  // The person tries something else, and the connection breaks before the answer.
+  r.clock.advance(1_000);
+  r.relay.instead = answer('silence');
+  const second = r.actions.remove(server.device.id, [], 3);
+  await settle();
+  await r.reconnect();
+  // Only the first wish is kept, so nobody is told that this one is.
+  assert.deepEqual([(await second)?.code, /Try again/.test((await second)!.message)], ['lost', true]);
+  assert.equal(got.length, 3);
+  assert.deepEqual(new Set(got.map((entry) => entry.body)).size, 1);
+
+  // The same after a restart. The first wish is done once the relay takes it.
+  r.relay.instead = null;
+  const again = rig({ relay: r.relay, secrets: r.secrets, clock: r.clock });
+  await settle();
+  assert.deepEqual(again.state('joined').devices.map((one) => one.name), ['This phone', 'Test server']);
+  assert.equal(again.reopened(), 1);
+  assert.equal(r.relay.list.entries[3]!.body, got[0]!.body);
+  assert.equal(JSON.parse(r.secrets.get(CONNECT_KEY)!).signed, undefined);
+});
+
+test('approving: a device that is added later than the approval is said', async () => {
+  for (const instead of ['conflict', 'silence'] as const) {
+    const r = await joined();
+    const { request } = await requestOf(r);
+    r.actions.openRequest(request.id);
+    await settle();
+    r.relay.instead = () => instead;
+    const approval = r.actions.approve(request.id);
+    await settle();
+    r.relay.instead = null;
+    await r.reconnect();
+    assert.match((await approval)!.message, /may still be added later/);
+    await settle();
+    const { requests, devices } = r.state('joined');
+    assert.deepEqual(devices.map((one) => one.name), ['This phone', 'Second phone']);
+    assert.deepEqual(
+      requests.map((one) => [one.device, one.code, one.approved]),
+      [[request.device, null, true]],
+    );
+    r.actions.closeRequest(requests[0]!.id);
+    assert.deepEqual(r.state('joined').requests, []);
+  }
+});
+
+test('what was wanted next follows after the entry that was signed before', async () => {
+  const r = await household();
+  r.relay.instead = () => 'conflict';
+  await r.actions.remove(computer.device.id, [], 3);
+  r.relay.instead = null;
+  assert.equal(await r.actions.remove(server.device.id, [], 3), null);
+  assert.deepEqual(r.relay.list.state.devices.map((one) => one.name), ['This phone']);
+});
+
+test('nothing is sent that could not be saved first', async () => {
+  const secrets = new Map<string, string>();
+  const store = memoryStore(secrets);
+  const r = await joined({ store });
+  const me = { device: r.self(), keys: membersKeys(secrets) };
+  r.relay.list.change({ add: computer.device }, me);
+  await r.reconnect();
+  store.set = () => {
+    throw new Error('full');
+  };
+  r.relay.instead = () => assert.fail('sent');
+  assert.equal((await r.actions.remove(computer.device.id, [], 2))?.code, 'could_not_save');
 });
 
 test('removing without a connection says so and changes nothing', async () => {
@@ -436,14 +548,14 @@ test('removing without a connection says so and changes nothing', async () => {
   r.relay.down = true;
   r.relay.cut();
   await settle();
-  assert.equal((await r.actions.remove(computer.device.id))?.code, 'offline');
+  assert.equal((await r.actions.remove(computer.device.id, [], 3))?.code, 'offline');
   assert.equal(r.state('joined').devices.length, 3);
   assert.equal(r.reopened(), 0);
 });
 
 test('a signed removal of this phone signs it out for good', async () => {
   const r = await household();
-  r.relay.device(computer).append({ remove: r.me.device.id });
+  r.relay.device(computer).append({ remove: [r.me.device.id] });
   await settle();
   assert.equal(r.state('signed_out').notice?.code, 'removed');
   assert.equal(r.secrets.size, 0);
@@ -454,7 +566,7 @@ test('a signed removal of this phone signs it out for good', async () => {
 test('killed after its removal was saved, it is signed out at the next start', async () => {
   const r = await household();
   const saved = JSON.parse(r.secrets.get(CONNECT_KEY)!);
-  const entry = signEntry(r.relay.list.state, { remove: r.me.device.id }, computer.keys, 5);
+  const entry = signEntry(r.relay.list.state, { remove: [r.me.device.id] }, computer.keys, 5);
   r.relay.list.put(entry);
   saved.list = { entries: r.relay.list.entries, state: r.relay.list.state };
   const again = rig({
@@ -580,6 +692,28 @@ test('a wrong clock is put right with the time of the relay', async () => {
   r.clock.advance(5_000);
   await settle();
   assert.deepEqual(r.state('joined').connection, { phase: 'connected' });
+});
+
+test('the relay is not believed about a clock that is a day wrong', async () => {
+  const r = await joined();
+  for (const ahead of [25 * 3_600_000, -25 * 3_600_000]) {
+    r.relay.ahead = ahead;
+    await r.reconnect();
+    r.clock.advance(5_000);
+    await settle();
+    const state = r.state('joined');
+    assert.equal(state.connection.phase, 'refused');
+    assert.match(accountTrouble(state)!, /clock of this phone is wrong/);
+    assert.equal((await r.actions.remove(r.self().id, [], 1))?.code, 'offline');
+    r.relay.log.length = 0;
+    r.clock.advance(3_600_000);
+    await settle();
+    assert.deepEqual(r.relay.log, [], 'it signs nothing more');
+    r.relay.ahead = 0;
+    r.actions.retry();
+    await settle();
+    assert.equal(r.state('joined').connection.phase, 'connected');
+  }
 });
 
 test('each new entry is checked in a turn of its own, and never again', async () => {

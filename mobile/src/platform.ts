@@ -4,11 +4,12 @@
 import * as Crypto from 'expo-crypto';
 import * as Network from 'expo-network';
 import * as SecureStore from 'expo-secure-store';
-import Database from 'expo-sqlite/kv-store';
+import { deleteDatabaseSync, openDatabaseSync } from 'expo-sqlite';
 import { AppState } from 'react-native';
 import { createClient, type Client } from './client.ts';
 import type { RelayDeps } from './connect/relay.ts';
 import type { OpenSocket } from './connection.ts';
+import { sealedStore } from './sealed.ts';
 import type { Store } from './storage.ts';
 
 /**
@@ -66,11 +67,12 @@ const secrets: Store = {
   },
 };
 
-const data: Store = {
-  get: (key) => Database.getItemSync(key),
-  set: (key, value) => Database.setItemSync(key, value),
-  delete: (key) => void Database.removeItemSync(key),
-};
+const data = sealedStore({
+  secrets,
+  random: relay.random,
+  open: (name) => openDatabaseSync(name),
+  discard: (name) => deleteDatabaseSync(name),
+});
 
 /** The one client of the app, connected and following the phone. */
 export function createPhoneClient(): Client {

@@ -34,6 +34,8 @@ export type ConnectState =
       /** The connection to the relay, not to a computer. */
       connection: ConnectionState;
       devices: DeviceRow[];
+      /** How long the list is. A question about `devices` takes it to `remove`. */
+      entries: number;
       /** Devices that ask to join. */
       requests: RequestRow[];
     }
@@ -200,6 +202,7 @@ export function createAccount(
     membership = createMembership(deps, relay, saved, {
       changed: on.changed,
       save: store,
+      reopen: on.reopen,
       removed: () => forget(REMOVED),
       cutOff(why) {
         stopped = why;
@@ -224,7 +227,8 @@ export function createAccount(
     if (membership?.newer) return { phase: 'update_needed', who, notice: NEWER };
     const { devices, requests } = membership ?? { devices: [], requests: [] };
     const connection = membership?.connection() ?? { phase: 'stopped' };
-    return { phase: 'joined', who, connection, devices, requests };
+    const entries = (saved as JoinedSaved).list.entries.length;
+    return { phase: 'joined', who, connection, devices, entries, requests };
   }
 
   return {
@@ -309,25 +313,22 @@ export function createAccount(
         membership?.approve(id) ?? Promise.resolve(CUT_OFF.not_listed),
       refuse: (id: number) => membership?.refuse(id),
 
-      /** `also` are devices that the first had approved. The first refusal ends it. */
-      async remove(id: string, also: string[] = []): Promise<Refusal | null> {
-        const mine = membership;
-        if (!mine || stopped) return CUT_OFF.not_listed;
-        let refused: Refusal | null = null;
-        let removed = false;
-        for (const one of [id, ...also]) {
-          refused = await mine.remove(one);
-          if (refused) break;
-          removed = true;
-        }
-        if (removed) on.reopen();
-        return refused;
+      /**
+       * `also` are devices that the first had approved, and `entries` is that of
+       * the state that the person was asked about. All go in one step, with
+       * whoever they let in since.
+       */
+      async remove(id: string, also: string[], entries: number): Promise<Refusal | null> {
+        if (!membership || stopped) return CUT_OFF.not_listed;
+        return membership.remove([id, ...also], entries);
       },
       /** `confirmed` is false when the other devices may still list this phone. */
       async leave(): Promise<{ confirmed: boolean }> {
         const mine = membership;
         const id = mine?.saved.keys.id;
-        const refused = mine && id && !stopped ? await mine.remove(id) : CUT_OFF.not_listed;
+        // Whoever this phone approved stays.
+        const refused =
+          mine && id && !stopped ? await mine.remove([id], Infinity) : CUT_OFF.not_listed;
         forget(null);
         return { confirmed: refused === null };
       },

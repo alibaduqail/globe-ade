@@ -21,6 +21,7 @@
     },
     "plugins": [
       "expo-secure-store",
+      ["expo-sqlite", { "useSQLCipher": true }],
       [
         "expo-camera",
         {

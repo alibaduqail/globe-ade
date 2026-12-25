@@ -51,6 +51,10 @@ export function fakeRelay() {
     ahead: 0,
     /** Holds back the entries that come after this many. */
     holdsBack: Infinity,
+    /** Too many devices have asked to join. */
+    full: false,
+    /** What it does with an entry of this phone in place of taking it. */
+    instead: null as ((entry: Entry) => 'conflict' | 'silence') | null,
     now: () => 0,
     deps(random = 'phone'): RelayDeps {
       return {
@@ -246,6 +250,9 @@ export function fakeRelay() {
   }
 
   function append(end: End, { id, entry }: Json) {
+    const instead = relay.instead?.(entry as Entry);
+    if (instead === 'silence') return;
+    if (instead) return tell(end, { type: 'error', id, code: instead, message: '' });
     const checked = checkEntry(list.entries.length > 0 ? list.state : null, entry);
     if (!checked.ok) return tell(end, { type: 'error', id, code: 'conflict', message: '' });
     const before = list.entries.length > 0 ? list.state.devices : [];
@@ -272,7 +279,10 @@ export function fakeRelay() {
     const message = JSON.parse(data) as Json;
     const joiner = [...ends].find((one) => one.join === message.join && one.asked);
     if (message.type === 'append') return append(end, message);
-    if (message.type === 'join') {
+    if (message.type === 'join' && relay.full) {
+      tell(end, { type: 'error', code: 'too_many', message: '' });
+      close(end);
+    } else if (message.type === 'join') {
       end.asked = { ...message, join: end.join };
       end.answeredBy = null;
       for (const other of ends) if (isDevice(other)) tell(other, end.asked);

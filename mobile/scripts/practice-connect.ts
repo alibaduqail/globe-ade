@@ -396,7 +396,7 @@ const commands: Record<string, () => unknown> = {
   remove: () => {
     const phone = laptop.device.list.devices.findLast((one) => one.kind === 'phone');
     if (!phone) throw new Error('no phone is on the list');
-    laptop.sign({ remove: phone.id });
+    laptop.sign({ remove: [phone.id] });
   },
   unlisted: () => ((lies.unlisted = true), cut(lines.device)),
   /** Laptop signs two lists. */

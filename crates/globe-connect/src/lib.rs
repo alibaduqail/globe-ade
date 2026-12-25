@@ -28,7 +28,7 @@ pub mod retry;
 
 pub use channel::Broken;
 pub use keys::Keys;
-pub use members::{Admitted, Members, Stopped};
+pub use members::{Admitted, Members, Stopped, Unsigned};
 pub use net::{Control, Refused, Sealed, accept, connect, open, sign_in};
 
 #[cfg(any(test, feature = "test-support"))]

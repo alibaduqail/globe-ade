@@ -70,6 +70,8 @@ pub enum Refused {
     Offline,
     /// A limit of the relay.
     TooMany,
+    /// This computer's clock is more than a day away from the relay's.
+    Clock,
     /// Anything else.
     Other,
 }
@@ -290,10 +292,8 @@ async fn dial(
         let code = refusal.as_ref().map_or("", |refusal| refusal.code.as_str());
         return Err(match (status, code) {
             (_, "clock") => match refusal.and_then(|refusal| refusal.now) {
-                Some(theirs) if again => {
-                    relay.set_time(theirs);
-                    continue;
-                }
+                Some(theirs) if !relay.set_time(theirs) => Refused::Clock,
+                Some(_) if again => continue,
                 _ => Refused::Other,
             },
             (_, "not_signed_in") => Refused::NotSignedIn,

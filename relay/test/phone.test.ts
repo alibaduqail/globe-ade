@@ -265,7 +265,7 @@ test('the whole way, from signing in to removing a device', async () => {
   assert.equal(again.getState().computers.length, 2);
 
   // The server is removed. The relay ends it, and the other phone hears of it.
-  assert.equal(await again.connect.remove(box.device.keys.id), null);
+  assert.equal(await again.connect.remove(box.device.keys.id, [], 9), null);
   assert.equal((await box.control.closed).code, 4401);
   assert.deepEqual(again.getState().computers.map((one) => one.name), ['Laptop']);
   await until(first, 'one computer', () => first.getState().computers.length === 1);
@@ -273,7 +273,7 @@ test('the whole way, from signing in to removing a device', async () => {
   // Then the second phone itself. It has nothing left.
   const listed = (await phase(first, 'joined')).devices;
   const other = listed.find((one) => one.name === 'Second phone')!;
-  assert.equal(await first.connect.remove(other.id), null);
+  assert.equal(await first.connect.remove(other.id, [], 9), null);
   assert.equal((await phase(again, 'signed_out')).notice?.code, 'removed');
   assert.deepEqual([third.secrets.size, third.data.size], [0, 0]);
 

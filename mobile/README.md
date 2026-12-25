@@ -106,3 +106,14 @@ npx expo run:ios --configuration Release
 ```
 
 The camera, key storage, haptics and clipboard are native parts. The simulator has no camera, so scan a QR code on a real phone.
+
+### The sealed database
+
+Threads, drafts and unsent prompts are in `globe.db`, sealed by SQLCipher. `useSQLCipher` in `app.json` builds it in. An `ios/` or `android/` folder from before that needs `npx expo prebuild` again. Its key is in protected storage, for this phone only. Expo Go has no SQLCipher. There, and in a build without it, the app keeps these things in memory only, and they are gone after a restart.
+
+`test/sealed.test.ts` plays SQLCipher. Nobody has tried it in a native build yet. Try this on an iPhone and on an Android phone, with a Release build:
+
+1. Install the version before this one and open a thread. Update. The app starts, and the folder `SQLite` holds `globe.db` and no `ExpoSQLiteStorage`. On the simulator, `xcrun simctl get_app_container booted dev.globe.mobile data` prints the folder that has `Documents/SQLite`.
+2. Write a draft, close the app and open it again. The draft is there. `head -c 15 globe.db` does not print `SQLite format 3`, and `strings globe.db globe.db-wal` does not show the draft.
+3. Restore a backup of the phone on another phone, and copy one phone directly to another. The app starts there with no threads and no drafts, and keeps new ones after a restart.
+4. Lock the phone while the app starts. It starts, and the drafts are there after the next start.

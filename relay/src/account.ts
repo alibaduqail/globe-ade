@@ -19,11 +19,15 @@ import { refusal, type Env } from './env.ts';
 /** Set by the Worker alone, on a request that it makes itself. */
 export const JOIN_HEADER = 'x-globe-session';
 export type Session = { account: string; who: string; until: number };
+/** The session of a ticket, and the `c` that names the ticket. */
+export type Joins = Session & { c: string };
 
 const CLOCK_MS = 10 * 60_000;
 const ACCEPT_MS = 10_000;
+const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
 const MOST_JOINING = 3;
+const MOST_ASKING = 20;
 const MOST_STREAMS = 8;
 const STREAM_BYTES = 65_535;
 const MESSAGE_CHARS = 8192;
@@ -37,6 +41,8 @@ type Role =
   | {
       role: 'join';
       join: number;
+      /** The `c` of its ticket. */
+      c: string;
       /** When the ticket ends. */
       until: number;
       round: number;
@@ -78,6 +84,8 @@ function say(socket: WebSocket, message: object | string) {
 export class Account extends DurableObject<Env> {
   /** Today's use: what is written down and what the connections still hold. */
   #used: Spent | null = null;
+  /** The `c` of tickets that were refused, for a request that was on its way. */
+  #refused = new Set<string>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -247,8 +255,8 @@ export class Account extends DurableObject<Env> {
     return { type: 'join', join: at.join, round: at.round, ...at.asked };
   }
 
-  async #join(request: Request, { account, who, until }: Session): Promise<Response> {
-    if (until <= Date.now()) return refusal(401, 'not_signed_in', 'This sign-in has ended.');
+  async #join(request: Request, { account, who, until, c }: Joins): Promise<Response> {
+    if (until <= Date.now() || this.#refused.has(c)) return refusal(401, 'not_signed_in', 'This sign-in has ended.');
     this.#sweep();
     if (request.headers.get('upgrade') !== 'websocket') return upgradeNeeded();
     if (this.#joining().length >= MOST_JOINING) {
@@ -256,7 +264,7 @@ export class Account extends DurableObject<Env> {
     }
     const join = crypto.getRandomValues(new Uint32Array(1))[0]!;
     const { socket, response } = this.#accept(
-      { role: 'join', join, until, round: 0 },
+      { role: 'join', join, c, until, round: 0 },
       ['join', `join:${join}`],
     );
     say(socket, { type: 'hello', account, who, entries: this.#entries() });
@@ -367,8 +375,16 @@ export class Account extends DurableObject<Env> {
     if (!joiner) return true;
     const [other, asked] = joiner;
     if (type === 'refuse') {
-      say(other, { type: 'refused' });
-      this.#close(other, 1000, 'refused');
+      // It would ask again at once. So its ticket ends, and the person behind it
+      // has to go through the browser again.
+      const { c } = asked;
+      this.#refused.add(c);
+      for (const [one, its] of this.#joining()) {
+        if (its.c !== c) continue;
+        say(one, { type: 'refused' });
+        this.#close(one, 1000, 'refused');
+      }
+      await this.env.SIGN_IN.getByName(c).end();
       return true;
     }
     const { round, nonce, first } = message;
@@ -403,6 +419,11 @@ export class Account extends DurableObject<Env> {
       if (list?.ids.includes(device.value.id) || list?.channels.includes(device.value.channel)) {
         return this.#fail(socket, id, 'used_key', 'Those keys were on the list before.');
       }
+      if (!at.asked && !this.#mayAsk()) {
+        this.#fail(socket, id, 'too_many', 'Too many devices asked to join in this hour.');
+        this.#close(socket, 4429, 'too_many');
+        return false;
+      }
       const asked = { device: device.value, commit: commit as string };
       this.#update(socket, { round, asked, answeredBy: undefined });
       const request = this.#asking({ ...at, round: round as number, asked });
@@ -429,6 +450,16 @@ export class Account extends DurableObject<Env> {
       return true;
     }
     return this.#fail(socket, id, 'invalid', 'No such message.');
+  }
+
+  /** Counts a request to join. `false` if there were too many in the last hour. */
+  #mayAsk(): boolean {
+    const now = Date.now();
+    const asks = this.ctx.storage.kv.get<number[]>('asks') ?? [];
+    const recent = asks.filter((at) => at > now - HOUR_MS);
+    if (recent.length >= MOST_ASKING) return false;
+    this.ctx.storage.kv.put('asks', [...recent, now]);
+    return true;
   }
 
   #fail(socket: WebSocket, id: unknown, code: string, message: string): false {
@@ -549,7 +580,7 @@ function spared(message: Message): boolean {
   if (message.type === 'delete_account') return true;
   if (message.type !== 'append') return false;
   try {
-    return typeof JSON.parse((message.entry as Entry).body).remove === 'string';
+    return Array.isArray(JSON.parse((message.entry as Entry).body).remove);
   } catch {
     return false;
   }

@@ -35,7 +35,7 @@ fn it_comes_back_as_it_was_and_only_its_owner_can_read_it() {
     let folder = dir.path().join("connect");
     assert!(Members::load(&folder).expect("nothing yet").is_none());
     let members = computer(&folder);
-    let entries = after(&Change::Remove(id("server")));
+    let entries = after(&Change::Remove(vec![id("server")]));
     assert_eq!(members.merge(&entries), Ok(true));
     assert_eq!(members.merge(&entries), Ok(false));
     members.switch(false);
@@ -62,7 +62,7 @@ fn it_comes_back_as_it_was_and_only_its_owner_can_read_it() {
 }
 
 #[test]
-fn a_file_that_cannot_be_read_is_never_written_over() {
+fn a_file_that_cannot_be_read_stays_until_the_computer_joins_anew() {
     let dir = tempfile::tempdir().expect("folder");
     let folder = dir.path().to_owned();
     computer(&folder);
@@ -76,12 +76,36 @@ fn a_file_that_cannot_be_read_is_never_written_over() {
         assert!(Members::load(&folder).is_err());
         assert_eq!(fs::read_to_string(&file).expect("file"), bad);
         computer(&folder);
-        let kept = fs::read_dir(&folder).expect("folder").flatten();
-        let mut kept = kept.map(|entry| fs::read_to_string(entry.path()).expect("file"));
-        assert!(kept.any(|text| text == bad), "the damaged file is gone");
         assert!(Members::load(&folder).expect("readable").is_some());
-        thread::sleep(Duration::from_millis(2));
+        assert_eq!(files(&folder), [FILE]);
     }
+}
+
+fn files(folder: &Path) -> Vec<String> {
+    let files = fs::read_dir(folder).expect("folder").flatten();
+    files
+        .map(|file| file.file_name().into_string().expect("name"))
+        .collect()
+}
+
+#[test]
+fn no_old_file_with_keys_stays_after_leaving_or_joining_anew() {
+    let dir = tempfile::tempdir().expect("folder");
+    let old = || {
+        for name in [
+            "device.unreadable-1.json",
+            "device.unreadable-2.json",
+            ".tmpAbCdEf",
+        ] {
+            fs::write(dir.path().join(name), "keys").expect("write");
+        }
+    };
+    old();
+    let members = computer(dir.path());
+    assert_eq!(files(dir.path()), [FILE]);
+    old();
+    members.leave().expect("deleted");
+    assert_eq!(files(dir.path()), [""; 0]);
 }
 
 #[test]
@@ -110,7 +134,7 @@ fn a_removal_waits_for_what_is_under_way_and_nothing_starts_after_it() {
     assert_eq!(again.removing(), [id("phone")]);
     let entry = again
         .list()
-        .sign(&Change::Remove(id("phone")), again.keys(), 1);
+        .sign(&Change::Remove(vec![id("phone")]), again.keys(), 1);
     assert_eq!(again.merge(&values(&[entry])), Ok(true));
     assert_eq!(again.removing(), [""; 0]);
 }
@@ -142,7 +166,7 @@ fn whoever_a_device_brings_in_after_its_removal_goes_too() {
     extend(&mut list, &Change::Add(third.device.clone()), &second);
     extend(
         &mut list,
-        &Change::Remove(second.device.id.clone()),
+        &Change::Remove(vec![second.device.id.clone()]),
         &second,
     );
     assert_eq!(members.merge(&values(list.entries())), Ok(true));
@@ -159,7 +183,7 @@ fn a_removal_holds_even_when_it_cannot_be_saved() {
     let members = computer(&folder);
     fs::remove_dir_all(&folder).expect("remove");
     fs::write(&folder, "in the way").expect("write");
-    let entries = after(&Change::Remove(id("phone")));
+    let entries = after(&Change::Remove(vec![id("phone")]));
     assert_eq!(members.merge(&entries), Ok(true));
     assert!(!members.allows(&id("phone")));
     assert!(members.unsaved());
@@ -191,7 +215,7 @@ fn two_lists_or_a_newer_one_stop_it_and_junk_does_not() {
     assert!(members.allows(&phone));
 
     members
-        .merge(&after(&Change::Remove(id("server"))))
+        .merge(&after(&Change::Remove(vec![id("server")])))
         .expect("sound");
     let other = after(&Change::Add(known("tablet").device));
     assert_eq!(members.merge(&other), Err(Problem::Forked));
@@ -200,4 +224,62 @@ fn two_lists_or_a_newer_one_stop_it_and_junk_does_not() {
     assert!(!members.allows(&phone), "a second list is not forgotten");
     assert!(members.list().device(&id("tablet")).is_none());
     assert!(told.load(Ordering::Relaxed) >= 4);
+}
+
+#[test]
+fn who_was_there_before_the_question_stays() {
+    let dir = tempfile::tempdir().expect("folder");
+    let members = computer(dir.path());
+    let entries = after(&Change::Add(known("tablet").device));
+    let asked = members.list().entries().len();
+    assert_eq!(members.merge(&entries), Ok(true));
+    // The phone let the tablet in while the question about the phone was open.
+    members.remove_all(&[id("phone")], asked);
+    assert_eq!(members.removing(), [id("phone"), id("tablet")]);
+
+    let dir = tempfile::tempdir().expect("folder");
+    let members = computer(dir.path());
+    assert_eq!(members.merge(&entries), Ok(true));
+    members.remove_all(&[id("phone")], entries.len());
+    assert_eq!(members.removing(), [id("phone")]);
+}
+
+#[test]
+fn it_never_signs_two_entries_for_one_place() {
+    let dir = tempfile::tempdir().expect("folder");
+    let members = computer(dir.path());
+    let phone = Change::Remove(vec![id("phone")]);
+    let server = Change::Remove(vec![id("server")]);
+    assert_eq!(members.next_entry(None, 1), Ok(None));
+    let first = members.next_entry(Some(&phone), 1).expect("saved");
+    assert_eq!(first.as_ref().expect("an entry").1, phone);
+    // Whatever is wanted then, and after a restart, the first one goes first.
+    assert_eq!(members.next_entry(Some(&server), 2), Ok(first.clone()));
+    let members = Members::load(dir.path()).expect("file").expect("joined");
+    assert_eq!(members.next_entry(None, 3), Ok(first));
+
+    // Another device was faster, so this place is taken.
+    let entries = after(&Change::Add(known("tablet").device));
+    assert_eq!(members.merge(&entries), Ok(true));
+    assert_eq!(members.next_entry(None, 4), Ok(None));
+    let next = members.next_entry(Some(&server), 5).expect("saved");
+    assert_eq!(next.expect("an entry").1, server);
+}
+
+#[test]
+fn an_entry_that_cannot_be_right_or_be_saved_is_not_kept() {
+    let dir = tempfile::tempdir().expect("folder");
+    let folder = dir.path().join("connect");
+    let members = computer(&folder);
+    let twice = Change::Add(known("server").device);
+    let refused = Err(Unsigned::Problem(Problem::UsedKey));
+    assert_eq!(members.next_entry(Some(&twice), 1), refused);
+    fs::remove_dir_all(&folder).expect("remove");
+    fs::write(&folder, "in the way").expect("write");
+    let remove = Change::Remove(vec![id("phone")]);
+    let unsaved = Err(Unsigned::Unsaved);
+    assert_eq!(members.next_entry(Some(&remove), 2), unsaved);
+    fs::remove_file(&folder).expect("remove");
+    let next = members.next_entry(Some(&remove), 3).expect("saved");
+    assert_eq!(next.expect("an entry").1, remove);
 }

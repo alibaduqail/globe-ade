@@ -414,9 +414,8 @@ fn a_moved_file_is_one_change_before_it_is_staged_and_after_it_is_committed() {
     );
     // One with other permissions is more than a move.
     git(root, &["reset", "--quiet", "--hard", "HEAD~2"]);
-    rename("run", "start");
-    let program = <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755);
-    fs::set_permissions(root.join("start"), program).expect("permissions");
+    fs::remove_file(root.join("run")).expect("remove");
+    script(&root.join("start"), "#!/bin/sh\n");
     assert_eq!(working(), ["Working D run +0 -1", "Working ? start +1 -0"]);
 }
 

@@ -126,7 +126,7 @@ impl Chat {
                             .child(format!("Allow {provider} to use {tool}?",)),
                     )
                     .when_some(description.clone(), |s, d| s.child(d))
-                    .child(crate::readable::all(input));
+                    .child(crate::readable::all(input, cx));
                 ("Allow once", true)
             }
             Ask::Question { questions, .. } => {
@@ -198,7 +198,7 @@ impl Chat {
         let label = format!("{label}  {}", crate::shell::allow_keys(cx));
         // Under the request itself, so that a small window shows that first.
         if !offered.is_empty() {
-            content = content.child(self.session_offer(&offered));
+            content = content.child(self.session_offer(&offered, cx));
         }
         let session = (!offered.is_empty()).then(|| self.session_button(&request.id, window, cx));
         let deny = match self.replying_to(cx) {

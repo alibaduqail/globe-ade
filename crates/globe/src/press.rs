@@ -5,7 +5,6 @@
 //! replacement. [`Press::acts_on`] puts what the click acts on into the id, so
 //! that such a release does nothing.
 use gpui::{prelude::*, *};
-use gpui_component::button::Button;
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
     panic::Location,
@@ -84,18 +83,6 @@ impl<E: StatefulInteractiveElement, S: Subject> Target<E, S> {
         self.element
             .on_click(move |_, window, cx| act(&subject, window, cx))
     }
-}
-
-/// The library's button, which takes its id and its click separately.
-#[track_caller]
-pub(crate) fn button<S: Subject>(
-    name: &'static str,
-    subject: S,
-    act: impl Fn(&S, &mut Window, &mut App) + 'static,
-) -> Button {
-    let id = ElementId::from((ElementId::from(name), key(&subject, Location::caller())));
-    #[expect(clippy::disallowed_methods, reason = "this is its replacement")]
-    Button::new(id).on_click(move |_, window, cx| act(&subject, window, cx))
 }
 
 #[cfg(test)]

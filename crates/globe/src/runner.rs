@@ -1,5 +1,8 @@
 //! One foreground process group per thread. Only the Run panel starts commands.
-use crate::press::{Fixed, Press};
+use crate::{
+    press::Fixed,
+    ui::{self, button},
+};
 use async_channel::{Sender, bounded};
 use globe_core::{
     git::{Checked, Workspace},
@@ -243,15 +246,9 @@ impl Render for Runner {
                     })
                     .when(self.busy(), |row| {
                         row.child(
-                            div()
-                                .id("run-stop")
-                                .debug_selector(|| "run-stop".into())
-                                .cursor_pointer()
-                                .rounded(px(5.))
-                                .bg(rgb(0x56343b))
-                                .px(px(10.))
-                                .py(px(4.))
-                                .child("Stop")
+                            button("run-stop", "Stop")
+                                .small()
+                                .danger()
                                 .acts_on(Fixed)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(stop) = &this.stop {
@@ -269,10 +266,10 @@ impl Render for Runner {
                     .debug_selector(|| "run-log".into())
                     .flex_1()
                     .min_h_0()
-                    .bg(rgb(0x141419))
+                    .bg(ui::SUNKEN)
                     .rounded(px(7.))
                     .p(px(9.))
-                    .font_family("Menlo")
+                    .font_family(ui::code(cx))
                     .overflow_scroll()
                     .track_scroll(&self.scroll)
                     .child(String::from_utf8_lossy(&self.output).into_owned()),

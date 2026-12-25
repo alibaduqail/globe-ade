@@ -6,6 +6,7 @@ use crate::{
     index::{self, Index, Snapshot},
     motion::reduce_motion,
     theme::Theme,
+    ui,
 };
 use euclid::default::{Vector2D, Vector3D};
 use gpui::{prelude::*, *};
@@ -697,11 +698,8 @@ impl Graph {
             }
             occupied.push(bounds);
             window.paint_quad(
-                fill(
-                    bounds,
-                    Hsla::from(rgb(0x17171e)).opacity(0.85 * label_opacity),
-                )
-                .corner_radii(px(6.)),
+                fill(bounds, Hsla::from(ui::CARD).opacity(0.85 * label_opacity))
+                    .corner_radii(px(6.)),
             );
             let _ = line.paint(
                 bounds.origin + point(px(6.), px(0.)),

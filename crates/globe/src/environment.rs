@@ -1,15 +1,12 @@
 //! The space shares saved settings. Each thread keeps its own draft and process.
 use crate::{
-    press::{self, Serial},
+    press::Serial,
     runner::Runner,
+    ui::{self, Button, button},
 };
 use globe_core::git::Workspace;
 use gpui::{prelude::*, *};
-use gpui_component::{
-    Disableable, Sizable,
-    button::{Button, ButtonVariants},
-    input::{Input, InputEvent, InputState, Textarea, TextareaState},
-};
+use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -152,9 +149,9 @@ impl RunPanel {
         cx.notify();
     }
 
-    fn button(
+    fn act(
         &self,
-        id: &'static str,
+        button: Button,
         cx: &Context<Self>,
         act: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> Button {
@@ -164,7 +161,7 @@ impl RunPanel {
                 act(this, window, cx);
             }
         });
-        press::button(id, Serial(self.revision), act).small()
+        button.acts_on(Serial(self.revision)).on_click(act)
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
@@ -212,6 +209,9 @@ impl RunPanel {
     }
 }
 
+/// Why nothing can be run or saved while an override can't be read.
+const FIX: &str = "Correct the environment overrides first";
+
 impl Render for RunPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let draft = self.draft(cx);
@@ -232,18 +232,17 @@ impl Render for RunPanel {
             )
             .child(div().flex_1())
             .when(conflict, |row| {
-                row.child(
-                    div()
-                        .debug_selector(|| "run-reload".into())
-                        .child(self.button("run-reload", cx, Self::reload).label("Reload")),
-                )
+                row.child(self.act(button("run-reload", "Reload").small(), cx, Self::reload))
             })
             .child(
-                div().debug_selector(|| "run-save".into()).child(
-                    self.button("run-save", cx, |this, _, cx| this.save(cx))
-                        .primary()
-                        .label(if conflict { "Overwrite" } else { "Save" })
-                        .disabled(!dirty || error.is_some()),
+                self.act(
+                    button("run-save", if conflict { "Overwrite" } else { "Save" })
+                        .small()
+                        .main()
+                        .when(!dirty, |save| save.off("Nothing to save"))
+                        .when(error.is_some(), |save| save.off(FIX)),
+                    cx,
+                    |this, _, cx| this.save(cx),
                 ),
             );
 
@@ -257,13 +256,13 @@ impl Render for RunPanel {
                 div()
                     .truncate()
                     .text_ellipsis_middle()
-                    .text_color(rgb(0xaaa7b7))
+                    .text_color(ui::MUTED)
                     .child(format!("Run in {}", self.workspace.path().display())),
             )
             .when(conflict, |s| {
                 s.child(
                     div()
-                        .text_color(rgb(0xf0ce84))
+                        .text_color(ui::WARNING)
                         .child("Another thread saved changes. Reload discards your edits."),
                 )
             });
@@ -292,11 +291,17 @@ impl Render for RunPanel {
                             ),
                     )
                     .child(
-                        div().debug_selector(move || id.into()).child(
-                            self.button(id, cx, move |this, _, cx| this.run(index, cx))
-                                .label("Run")
-                                .accessibility_label(format!("Run {label}"))
-                                .disabled(busy || error.is_some() || command.trim().is_empty()),
+                        self.act(
+                            button(id, "Run")
+                                .small()
+                                .name(format!("Run {label}"))
+                                .when(command.trim().is_empty(), |run| {
+                                    run.off("Type a command first")
+                                })
+                                .when(error.is_some(), |run| run.off(FIX))
+                                .when(busy, |run| run.off("Stop the running command first")),
+                            cx,
+                            move |this, _, cx| this.run(index, cx),
                         ),
                     ),
             );
@@ -304,7 +309,7 @@ impl Render for RunPanel {
         form = form
             .child(
                 div()
-                    .text_color(rgb(0xbcb8cc))
+                    .text_color(ui::MUTED)
                     .child("Environment overrides · Saved locally as plain text"),
             )
             .child(
@@ -318,7 +323,7 @@ impl Render for RunPanel {
                 s.child(
                     div()
                         .debug_selector(|| "run-error".into())
-                        .text_color(rgb(0xffafa8))
+                        .text_color(ui::DANGER)
                         .child(error),
                 )
             });
@@ -332,7 +337,7 @@ impl Render for RunPanel {
             .gap(px(12.))
             .overflow_hidden()
             .text_size(px(13.))
-            .text_color(rgb(0xdddce5))
+            .text_color(ui::TEXT)
             .child(form)
             .child(self.runner.clone())
     }

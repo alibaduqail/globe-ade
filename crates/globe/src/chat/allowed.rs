@@ -15,8 +15,9 @@ use globe_engine::thread::{Action, Thread};
 use gpui::{prelude::*, *};
 
 /// Each grant in words, with the command, path or host it applies to.
-fn lines(grants: &[Grant]) -> impl Iterator<Item = Div> {
-    grants.iter().map(|grant| {
+fn lines(grants: &[Grant], cx: &App) -> impl Iterator<Item = Div> {
+    let code = ui::code(cx);
+    grants.iter().map(move |grant| {
         let (words, value) = readable::grant(grant);
         // A short value fits beside its words. A long one goes under them.
         let beside = value
@@ -26,7 +27,7 @@ fn lines(grants: &[Grant]) -> impl Iterator<Item = Div> {
             div()
                 .min_w_0()
                 .when(!beside, |el| el.pl(px(10.)))
-                .font_family("Menlo")
+                .font_family(code.clone())
                 .text_size(px(12.))
                 .child(value)
         });
@@ -45,7 +46,7 @@ fn lines(grants: &[Grant]) -> impl Iterator<Item = Div> {
 impl Chat {
     /// The part of a request's card that says what "Allow for session" would
     /// allow.
-    pub(super) fn session_offer(&self, grants: &[Grant]) -> Div {
+    pub(super) fn session_offer(&self, grants: &[Grant], cx: &App) -> Div {
         let provider = self.thread.read(Thread::active_provider).name();
         div()
             .debug_selector(|| "session-offer".into())
@@ -60,7 +61,7 @@ impl Chat {
             .child(div().font_weight(FontWeight::SEMIBOLD).child(format!(
                 "“Allow for session” covers, while {provider} runs:"
             )))
-            .children(lines(grants))
+            .children(lines(grants, cx))
     }
 
     /// It waits until the end of the card has been in view, because what it
@@ -121,7 +122,7 @@ impl Chat {
             .flex()
             .flex_col()
             .gap(px(4.))
-            .children(lines(&grants));
+            .children(lines(&grants, cx));
         Some(
             div()
                 .debug_selector(|| "allowed".into())

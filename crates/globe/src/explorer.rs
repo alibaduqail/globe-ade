@@ -2,6 +2,7 @@
 use crate::{
     files,
     press::{Fixed, Press, Subject},
+    ui::{self, button},
 };
 use gpui::{prelude::*, *};
 use gpui_component::input::{
@@ -217,12 +218,14 @@ impl Explorer {
             .gap(px(6.))
             .rounded(px(7.))
             .cursor_pointer()
-            .when(self.cursor == i, |s| s.bg(rgba(0xb9a2ff26)))
-            .hover(|s| s.bg(rgba(0xffffff18)))
+            .map(|s| match self.cursor == i {
+                true => s.bg(ui::SELECTED),
+                false => s.hover(|s| s.bg(ui::HOVER)),
+            })
             .child(
                 div()
                     .w(px(14.))
-                    .text_color(rgb(0xcebbff))
+                    .text_color(ui::ACCENT)
                     .child(if entry.folder { "▸" } else { "" }),
             )
             .child(
@@ -232,7 +235,7 @@ impl Explorer {
                     .truncate()
                     .text_ellipsis_middle()
                     .when(entry.folder, |s| {
-                        s.text_color(rgb(0xd5cafc)).font_weight(FontWeight::MEDIUM)
+                        s.text_color(ui::ACCENT).font_weight(FontWeight::MEDIUM)
                     })
                     .child(if searching { path } else { name }),
             )
@@ -278,7 +281,9 @@ impl Explorer {
         let location = bar()
             .when(!searching && self.directory.parent().is_some(), |s| {
                 s.child(
-                    button("explorer-up", "↑  Up")
+                    button("explorer-up", "↑ Up")
+                        .small()
+                        .name("Up one folder")
                         .acts_on(self.directory.clone())
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.directory.pop();
@@ -299,7 +304,7 @@ impl Explorer {
                 matches!(&self.files, Load::Ready(paths) if paths.len() == files::MAX_FILES),
                 |s| s.child(format!("First {} files only", files::MAX_FILES)),
             )
-            .text_color(rgb(0xbab5ca));
+            .text_color(ui::MUTED);
         let view = cx.entity();
         let body = div()
             .id("explorer-list")
@@ -361,13 +366,14 @@ impl Render for Explorer {
             .flex()
             .flex_col()
             .text_size(px(13.))
-            .text_color(rgb(0xeeeaf6));
+            .text_color(ui::STRONG);
         let Some((path, content)) = &self.preview else {
             return panel.id("explorer-browser").child(self.browser(cx));
         };
         let toolbar = bar()
             .child(
-                button("explorer-back", "‹  Files")
+                button("explorer-back", "‹ Files")
+                    .name("Back to files")
                     .acts_on(Fixed)
                     .on_click(cx.listener(|this, _, w, cx| this.back(w, cx))),
             )
@@ -392,7 +398,7 @@ impl Render for Explorer {
             .when(matches!(content, Load::Ready(_)), |s| {
                 s.child(
                     button("explorer-attach", "Add to chat")
-                        .bg(rgb(0x51476f))
+                        .main()
                         .acts_on(path.clone())
                         .on_click(
                             cx.listener(|_, path: &PathBuf, _, cx| cx.emit(Attach(path.clone()))),
@@ -408,7 +414,7 @@ impl Render for Explorer {
                     .readonly(true)
                     .bordered(false)
                     .h(relative(1.))
-                    .font_family("Menlo")
+                    .font_family(ui::code(cx))
                     .text_size(px(12.))
                     .aria_label("File preview"),
             ),
@@ -432,33 +438,15 @@ fn bar() -> Div {
         .flex()
         .flex_shrink_0()
         .items_center()
-        .h(px(44.))
+        .h(ui::HEADER)
         .px(px(12.))
         .gap(px(8.))
-}
-
-fn button(id: &'static str, label: &'static str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .debug_selector(|| id.into())
-        .role(Role::Button)
-        .aria_label(label)
-        .flex()
-        .items_center()
-        .flex_shrink_0()
-        .h(px(28.))
-        .px(px(10.))
-        .rounded(px(7.))
-        .bg(rgba(0xffffff0d))
-        .cursor_pointer()
-        .hover(|s| s.bg(rgba(0xffffff26)))
-        .child(label)
 }
 
 fn error_label(message: &str) -> Div {
     div()
         .debug_selector(|| "explorer-error".into())
-        .text_color(rgb(0xffafa8))
+        .text_color(ui::DANGER)
         .child(message.to_owned())
 }
 

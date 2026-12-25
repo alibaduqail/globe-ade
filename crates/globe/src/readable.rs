@@ -1,6 +1,7 @@
 //! Draws the blocks of [`globe_core::readable`], the same way on a permission
 //! request and in the transcript.
 
+use crate::ui;
 use globe_core::readable::{Block, Tone};
 use gpui::{prelude::*, *};
 
@@ -13,18 +14,18 @@ pub(crate) struct Piece {
 }
 
 impl Piece {
-    pub fn view(&self) -> Div {
+    pub fn view(&self, cx: &App) -> Div {
         let caption = |name: &SharedString| {
             div()
                 .flex_shrink_0()
                 .font_family(".SystemUIFont")
                 .text_size(px(12.))
-                .text_color(rgb(0xaaa7b7))
+                .text_color(ui::MUTED)
                 .child(name.clone())
         };
         let value = div()
             .min_w_0()
-            .font_family("Menlo")
+            .font_family(ui::code(cx))
             .text_size(px(12.))
             .child(self.text.clone());
         let row = div().flex().flex_shrink_0().w_full();
@@ -48,19 +49,19 @@ impl Piece {
             (Tone::Removed, _) => row
                 .debug_selector(|| "readable-removed".into())
                 .bg(rgba(0xff5c7a26))
-                .text_color(rgb(0xffafbc))
+                .text_color(ui::DANGER)
                 .child(value),
             (Tone::Added, _) => row
                 .debug_selector(|| "readable-added".into())
                 .bg(rgba(0x40d69a1f))
-                .text_color(rgb(0x87dcbd))
+                .text_color(ui::GOOD)
                 .child(value),
         }
     }
 }
 
 /// Every block in order, for a request that the user has yet to answer.
-pub(crate) fn all(blocks: Vec<Block>) -> Div {
+pub(crate) fn all(blocks: Vec<Block>, cx: &App) -> Div {
     let pieces = blocks.into_iter().map(|block| Piece {
         tone: block.tone,
         name: block.name.map(Into::into),
@@ -71,7 +72,7 @@ pub(crate) fn all(blocks: Vec<Block>) -> Div {
         .flex_col()
         .flex_shrink_0()
         .gap(px(4.))
-        .children(pieces.map(|piece| piece.view()))
+        .children(pieces.map(|piece| piece.view(cx)))
 }
 
 /// The scroll position that [`with_more_below`] keeps under `key`.
@@ -118,7 +119,7 @@ pub(crate) fn with_more_below(
                     .pt(px(4.))
                     .text_center()
                     .text_size(px(12.))
-                    .text_color(rgb(0xffbf9f))
+                    .text_color(ui::WARNING)
                     .child("↓ More below · scroll to read it all"),
             )
         })

@@ -6,6 +6,7 @@ use super::{Details, Live, Section, globe};
 use crate::{
     press::{Press, Serial},
     theme::Accent,
+    ui::{self, Shade},
 };
 use globe_core::{
     readable::{Went, Work, summary, tally, visible},
@@ -13,9 +14,6 @@ use globe_core::{
 };
 use gpui::{prelude::*, *};
 use std::{path::Path, sync::Arc};
-
-const LABEL: u32 = 0xb5b2c1;
-const SUBJECT: u32 = 0x9996a8;
 
 const COMMAND: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M4 2.6h8c1.2 0 2.2 1 2.2 2.2v6.4c0 1.2-1 2.2-2.2 2.2H4c-1.2 0-2.2-1-2.2-2.2V4.8c0-1.2 1-2.2 2.2-2.2zM4.8 6l2 2-2 2M8.6 10.2h2.8" fill="none" stroke="black" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
 const EDIT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M10.7 2.7l2.6 2.6-7.6 7.6-3.2.6.6-3.2zM9 4.4L11.6 7" fill="none" stroke="black" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
@@ -29,7 +27,7 @@ fn icon(work: Option<Work>, turn: Option<f32>, cx: &App) -> AnyElement {
     let Some(work) = work else {
         let color = match turn {
             Some(_) => cx.global::<Accent>().0,
-            None => rgb(SUBJECT),
+            None => ui::FAINT.into(),
         };
         return globe::icon(turn.unwrap_or_default(), color.into()).into_any_element();
     };
@@ -40,7 +38,7 @@ fn icon(work: Option<Work>, turn: Option<f32>, cx: &App) -> AnyElement {
         Work::Search | Work::Web => SEARCH,
         Work::Agent | Work::Other => TOOL,
     };
-    let mark = svg().data(data).size(px(15.)).text_color(rgb(SUBJECT));
+    let mark = svg().data(data).size(px(15.)).text_color(ui::FAINT);
     // As wide as the globe, so that the words after them line up.
     let place = div().flex().flex_shrink_0().justify_center().w(px(16.));
     place.child(mark).into_any_element()
@@ -251,6 +249,7 @@ fn plain(
     label: SharedString,
     subject: SharedString,
     open: bool,
+    code: SharedString,
 ) -> Stateful<Div> {
     let spoken = [label.as_ref(), subject.as_ref()].join(" ");
     div()
@@ -266,10 +265,10 @@ fn plain(
         .mx(px(-6.))
         .px(px(6.))
         .rounded(px(7.))
-        .hover(|row| row.bg(rgba(0xffffff0a)))
+        .hover(|row| row.bg(ui::HOVER))
         .cursor_pointer()
         .text_size(px(13.))
-        .text_color(rgb(LABEL))
+        .text_color(ui::MUTED)
         .child(icon)
         .child(
             div()
@@ -284,26 +283,26 @@ fn plain(
                     .debug_selector(|| "live-summary".into())
                     .min_w_0()
                     .truncate()
-                    .font_family("Menlo")
+                    .font_family(code)
                     .text_size(px(12.))
-                    .text_color(rgb(SUBJECT))
+                    .text_color(ui::FAINT)
                     .child(subject),
             )
         })
         .child(
             div()
                 .flex_shrink_0()
-                .text_color(rgb(0x7d7989))
+                .text_color(ui::FAINT)
                 .child(if open { "⌄" } else { "›" }),
         )
 }
 
-fn outcome(name: &'static str, color: u32, text: String) -> Div {
+fn outcome(name: &'static str, color: Shade, text: String) -> Div {
     div()
         .debug_selector(move || name.into())
         .flex_shrink_0()
         .text_size(px(12.))
-        .text_color(rgb(color))
+        .text_color(color)
         .child(text)
 }
 
@@ -343,12 +342,13 @@ impl Section {
             label,
             line.subject.clone(),
             steps.open,
+            ui::code(cx),
         )
         .child(div().flex_1())
         .when(line.live, |row| {
             row.child(outcome(
                 "live-count",
-                0x918d9f,
+                ui::FAINT,
                 format!("{} steps", steps.count),
             ))
         })
@@ -358,11 +358,11 @@ impl Section {
         })
         .when(line.declined > 0, |row| {
             let text = format!("{} declined", line.declined);
-            row.child(outcome("live-declined", 0xffbf9f, text))
+            row.child(outcome("live-declined", ui::WARNING, text))
         })
         .when(line.failed > 0, |row| {
             let text = format!("{} failed", line.failed);
-            row.child(outcome("live-failed", 0xffafbc, text))
+            row.child(outcome("live-failed", ui::DANGER, text))
         })
         .acts_on(Serial(index))
         .on_click(move |&Serial(index), _, cx| view.update(cx, |live, cx| live.toggle(index, cx)))
@@ -385,16 +385,17 @@ impl Details {
             self.label(),
             self.summary.clone(),
             self.expanded,
+            ui::code(cx),
         )
         .child(div().flex_1())
         .when(self.background, |row| {
             row.child(outcome("live-background", 0x918d9f, "In background".into()))
         })
         .when(self.declined, |row| {
-            row.child(outcome("live-declined", 0xffbf9f, "Declined".into()))
+            row.child(outcome("live-declined", ui::WARNING, "Declined".into()))
         })
         .when(self.error, |row| {
-            row.child(outcome("live-failed", 0xffafbc, "Failed".into()))
+            row.child(outcome("live-failed", ui::DANGER, "Failed".into()))
         })
         .acts_on(Serial(index))
         .on_click(move |&Serial(index), _, cx| view.update(cx, |live, cx| live.toggle(index, cx)))

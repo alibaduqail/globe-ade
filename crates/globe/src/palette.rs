@@ -2,6 +2,7 @@
 use crate::{
     files,
     press::{Fixed, Press},
+    ui::{self, button},
 };
 use gpui::{prelude::*, *};
 use gpui_component::input::{Enter, Escape, Input, InputEvent, InputState, MoveDown, MoveUp};
@@ -197,8 +198,10 @@ impl Palette {
             .px(px(10.))
             .rounded(px(7.))
             .cursor_pointer()
-            .when(i == self.cursor, |el| el.bg(rgb(0x443c5d)))
-            .hover(|el| el.bg(rgb(0x51476f)))
+            .map(|el| match i == self.cursor {
+                true => el.bg(ui::SELECTED),
+                false => el.hover(|el| el.bg(ui::HOVER)),
+            })
             .child(
                 div()
                     .flex_1()
@@ -211,7 +214,7 @@ impl Palette {
                     .max_w(relative(0.50))
                     .truncate()
                     .text_size(px(12.))
-                    .text_color(rgb(0xc3bed3))
+                    .text_color(ui::MUTED)
                     .child(entry.detail.clone()),
             )
             .acts_on(pick.clone())
@@ -246,10 +249,10 @@ impl Render for Palette {
             .p(px(10.))
             .rounded(px(14.))
             .border_1()
-            .border_color(rgba(0xffffff23))
+            .border_color(ui::BORDER)
             .bg(rgb(0x24242d))
             .shadow_lg()
-            .text_color(rgb(0xf4f0fd))
+            .text_color(ui::STRONG)
             .text_size(px(13.))
             .capture_action(cx.listener(|this, _: &MoveDown, _, cx| this.step(true, cx)))
             .capture_action(cx.listener(|this, _: &MoveUp, _, cx| this.step(false, cx)))
@@ -283,16 +286,9 @@ impl Render for Palette {
                             ),
                     )
                     .child(
-                        div()
-                            .id("palette-cancel")
-                            .debug_selector(|| "palette-cancel".into())
-                            .role(Role::Button)
-                            .aria_label("Close command bar")
-                            .cursor_pointer()
-                            .rounded(px(6.))
-                            .p(px(6.))
-                            .hover(|el| el.bg(rgba(0xffffff16)))
-                            .child("Cancel")
+                        button("palette-cancel", "Cancel")
+                            .name("Close command bar")
+                            .quiet()
                             .acts_on(Fixed)
                             .on_click(cx.listener(|this, _, _, cx| this.choose(Pick::Cancel, cx))),
                     ),
@@ -313,7 +309,7 @@ impl Render for Palette {
                                 div()
                                     .debug_selector(|| "palette-empty".into())
                                     .p(px(10.))
-                                    .text_color(rgb(0xc3bed3))
+                                    .text_color(ui::MUTED)
                                     .child("No matches"),
                             )
                         },
@@ -325,7 +321,7 @@ impl Render for Palette {
                     .px(px(5.))
                     .truncate()
                     .text_size(px(12.))
-                    .text_color(rgb(0xbab5ca))
+                    .text_color(ui::MUTED)
                     .child(
                         self.status
                             .as_deref()

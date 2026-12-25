@@ -1,6 +1,6 @@
 //! Mention completion inserts a relative path, never the contents of a file.
 use super::Chat;
-use crate::{files, press::Press};
+use crate::{files, press::Press, ui};
 use globe_engine::thread::Action;
 use gpui::{prelude::*, *};
 use gpui_component::input::{Enter, Escape, MoveDown, MoveUp};
@@ -109,7 +109,7 @@ impl Chat {
             .max_h(px(110.))
             .overflow_y_scroll()
             .text_size(px(12.))
-            .text_color(rgb(0xcfc8e4));
+            .text_color(ui::TEXT);
         if let Some(chosen) = matches.get(selected).cloned() {
             root = root
                 .capture_action(cx.listener(move |this, _: &Enter, w, cx| {
@@ -136,8 +136,13 @@ impl Chat {
                         .py(px(4.))
                         .rounded(px(5.))
                         .cursor_pointer()
-                        .when(i == selected, |row| row.bg(rgb(0x483f62)))
-                        .hover(|s| s.bg(rgb(0x413c51)))
+                        .role(Role::ListBoxOption)
+                        .aria_label(path.display().to_string())
+                        .aria_selected(i == selected)
+                        .map(|row| match i == selected {
+                            true => row.bg(ui::SELECTED),
+                            false => row.hover(|s| s.bg(ui::HOVER)),
+                        })
                         .child(path.display().to_string())
                         .acts_on(path)
                         .on_click(cx.listener(|this, path: &PathBuf, w, cx| {

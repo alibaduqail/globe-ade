@@ -499,7 +499,7 @@ fn paint_name(
     bounds: Bounds<Pixels>,
     inset: f32,
     (background, text): (Hsla, Hsla),
-    (family, text_size): (Option<&'static str>, f32),
+    (family, text_size): (Option<SharedString>, f32),
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -518,14 +518,14 @@ fn paint_name(
 fn shape_name(
     name: SharedString,
     color: Hsla,
-    family: Option<&'static str>,
+    family: Option<SharedString>,
     text_size: f32,
     window: &Window,
 ) -> gpui::ShapedLine {
     let mut style = window.text_style();
     style.color = color;
     if let Some(family) = family {
-        style.font_family = family.into();
+        style.font_family = family;
     }
     let run = style.to_run(name.len());
     let text = window.text_system();
@@ -595,7 +595,7 @@ fn paint_tag(tag: Tag, window: &mut Window, cx: &mut App) {
         white().opacity(0.92 * tag.opacity),
     );
     let look = if close > 0.5 {
-        (Some("Menlo"), 13.)
+        (Some(crate::ui::code(cx)), 13.)
     } else {
         (None, NAME_SIZE)
     };

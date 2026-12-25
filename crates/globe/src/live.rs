@@ -12,8 +12,9 @@ use crate::{
     logo,
     models::Catalog,
     motion::reduce_motion,
-    press::{Fixed, Press},
+    press::Fixed,
     readable::Piece,
+    ui::{self, button},
     work::{self, Part},
 };
 use chunks::{Body, Rows};
@@ -905,14 +906,14 @@ impl Live {
                     let inputs = details.input.len() + section.body.len();
                     let mono = |text: SharedString, error: bool| {
                         div()
-                            .font_family("Menlo")
+                            .font_family(ui::code(cx))
                             .text_size(px(13.))
                             .line_height(px(20.))
-                            .when(error, |el| el.text_color(rgb(0xffafbc)))
+                            .when(error, |el| el.text_color(ui::DANGER))
                             .child(text)
                     };
                     let (label, content, padding) = if let Some(piece) = details.input.get(offset) {
-                        ("Input", piece.view().line_height(px(20.)), 3.)
+                        ("Input", piece.view(cx).line_height(px(20.)), 3.)
                     } else if offset < inputs {
                         let text = section.body.part(offset - details.input.len());
                         let text = visible(&text).into_owned().into();
@@ -933,7 +934,7 @@ impl Live {
                     row.child(
                         div()
                             .debug_selector(|| "live-detail".into())
-                            .bg(rgb(0x141419))
+                            .bg(ui::SUNKEN)
                             .px(px(14.))
                             .py(px(padding))
                             .when(
@@ -941,10 +942,7 @@ impl Live {
                                     && [0, details.input.len(), inputs].contains(&offset),
                                 |el| {
                                     el.child(
-                                        div()
-                                            .text_color(rgb(0xaaa7b7))
-                                            .text_size(px(12.))
-                                            .child(label),
+                                        div().text_color(ui::MUTED).text_size(px(12.)).child(label),
                                     )
                                 },
                             )
@@ -1292,20 +1290,14 @@ impl Render for Live {
                         .flex()
                         .justify_center()
                         .child(
-                            div()
-                                .id("latest")
-                                .debug_selector(|| "latest".into())
-                                .rounded_full()
-                                .px(px(12.))
-                                .py(px(6.))
-                                .bg(rgb(0x393547))
-                                .hover(|s| s.bg(rgb(0x504961)))
-                                .text_color(rgb(0xf7f5fd))
-                                .text_size(px(12.))
-                                .cursor_pointer()
-                                .child("↓  Latest")
-                                .acts_on(Fixed)
-                                .on_click(cx.listener(|this, _, _, cx| this.follow(cx))),
+                            // Words scroll by behind it, so it has a ground of its own.
+                            div().rounded_full().bg(ui::RAISED).shadow_md().child(
+                                button("latest", "↓  Latest")
+                                    .name("Go to the end")
+                                    .rounded_full()
+                                    .acts_on(Fixed)
+                                    .on_click(cx.listener(|this, _, _, cx| this.follow(cx))),
+                            ),
                         ),
                 )
             })

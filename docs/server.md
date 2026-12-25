@@ -133,7 +133,7 @@ It now appears under this server on your other devices. Start a thread there.
 | `globe-server down` | Stops Globe and its agents. It doesn't start again until you run `up` |
 | `globe-server leave` | Leaves Globe Connect and deletes the keys. Globe goes on running |
 
-After a restart of the machine, Globe starts by itself. A turn that was running is interrupted. Prompts that were waiting are kept, but they don't start by themselves, and your phone can't start them yet. Send them again.
+After a restart of the machine, Globe starts by itself. A turn that was running is interrupted. Prompts that were waiting are kept, but they don't start by themselves. Open the thread in Globe on your phone and tap **Resume**. There you can also edit a prompt or take it out.
 
 Update the machine too, with `sudo apt update` and `sudo apt upgrade`.
 

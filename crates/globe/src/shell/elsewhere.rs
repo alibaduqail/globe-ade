@@ -527,4 +527,4 @@ fn profile(space: &engine::Space) -> Profile {
 #[cfg(target_os = "macos")]
 mod pictures;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

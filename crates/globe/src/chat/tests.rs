@@ -237,6 +237,23 @@ impl Chat {
         self.thread.read(globe_engine::thread::Thread::current)
     }
 
+    /// How long the text of the only reply is, drawn or not.
+    pub(crate) fn reply_length(&self) -> usize {
+        self.thread.read(|thread| {
+            let items = thread
+                .record()
+                .session
+                .turns()
+                .iter()
+                .flat_map(|t| &t.items);
+            let text = items.filter_map(|item| match &item.content {
+                ItemContent::Text(text) => Some(text.len()),
+                _ => None,
+            });
+            text.sum()
+        })
+    }
+
     /// What the chat says went wrong.
     pub(crate) fn problem(&self) -> Option<String> {
         self.thread.error()

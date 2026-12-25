@@ -680,3 +680,43 @@ fn settings_change_only_the_spaces_of_this_computer(cx: &mut TestAppContext) {
     assert_eq!(spaces(&shell, cx).len(), 2, "the last one here stays");
     assert!(cx.read(|cx| shell.read(cx).spaces[1].page == Page::Chat));
 }
+
+/// Streams a reply after `before` and hands over what draws each chunk of it.
+/// `shell/perf.rs` measures it.
+pub(in crate::shell) fn stream<'a>(
+    cx: &mut TestAppContext,
+    before: &str,
+    chunks: impl Iterator<Item = &'a String>,
+    mut measure: impl FnMut(&mut dyn FnMut()),
+) {
+    let desk = Desk::new([]);
+    let (shell, cx) = desk.open(cx);
+    cx.simulate_resize(size(px(1320.), px(840.)));
+    let end = desk.puppet(&shell, cx);
+    end.greet(&["a"]);
+    until(cx, |cx| spaces(&shell, cx).len() == 2);
+    go(&shell, cx, 1);
+    let watch = end.show("running");
+    let mut length = 0;
+    let mut say = |seq: usize, text: &str| {
+        let change = json!({"change": "append", "turn": "1", "item": "1", "text": text});
+        end.say(&json!({"type": "changes", "watch": watch["id"],
+            "cursor": {"run": "run-1", "seq": seq}, "changes": [change]}));
+        length += text.len();
+        length
+    };
+    let there = |cx: &VisualTestContext| read(&shell, cx, |chat, _| chat.reply_length());
+    let length = say(2, before);
+    until(cx, |cx| there(cx) == length);
+    for (i, chunk) in chunks.enumerate() {
+        let length = say(i + 3, chunk);
+        // It is read off the window's thread, as it is outside of a test.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while there(cx) != length {
+            assert!(std::time::Instant::now() < deadline, "chunk {i} never came");
+            std::thread::yield_now();
+        }
+        measure(&mut || cx.run_until_parked());
+    }
+    cx.update(|_, cx| shell.update(cx, |shell, cx| shell.shutdown(cx)));
+}

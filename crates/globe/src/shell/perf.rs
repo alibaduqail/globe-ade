@@ -152,8 +152,15 @@ fn write_released(root: &Path, record: &Record) {
     .unwrap();
 }
 
-/// A test context that shapes real glyphs on macOS instead of using the test font.
 fn context() -> TestAppContext {
+    let cx = unopened();
+    cx.executor().allow_parking();
+    cx.update(crate::initialize);
+    cx
+}
+
+/// A test context that shapes real glyphs on macOS instead of using the test font.
+fn unopened() -> TestAppContext {
     let dispatcher = TestDispatcher::new(0);
     #[cfg(target_os = "macos")]
     let cx = {
@@ -162,8 +169,6 @@ fn context() -> TestAppContext {
     };
     #[cfg(not(target_os = "macos"))]
     let cx = TestAppContext::build(dispatcher, None);
-    cx.executor().allow_parking();
-    cx.update(crate::initialize);
     cx
 }
 
@@ -334,6 +339,22 @@ fn stream_new_thread() {
 #[ignore = "measurement"]
 fn stream_long_thread() {
     stream("stream_frame_5mb", 5 << 20);
+}
+
+/// The same for a thread on another computer, whose words come over the connection.
+#[test]
+#[ignore = "measurement"]
+fn stream_elsewhere() {
+    let mut cx = unopened();
+    let mut samples = Vec::new();
+    let text = REPLY.repeat(200);
+    let words: Vec<_> = text.split_inclusive(' ').collect();
+    let chunks: Vec<_> = words.chunks(17).map(<[_]>::concat).collect();
+    let chunks = chunks.iter().cycle().take(240);
+    super::elsewhere::tests::stream(&mut cx, &REPLY.repeat(3000 / REPLY.len()), chunks, |draw| {
+        samples.push(cost(draw).0);
+    });
+    report("stream_frame_elsewhere", &samples);
 }
 
 /// A thread that has just been sent a prompt, with the graph of this repository.

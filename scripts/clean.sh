@@ -11,7 +11,7 @@ folder="$(pwd -P)/target"
 running=$({ [ -d /proc/self ] && readlink /proc/[0-9]*/exe || lsof -d txt -Fn; } 2>/dev/null |
     sed 's/^n//' | grep -F "$folder/" | sort -u) || true
 if [ -n "$running" ]; then
-    echo "This folder is in use. Quit the Globe or wait for the build that uses it, then try again." >&2
+    echo "This folder is in use. Quit Globe or let the build finish, then try again." >&2
     echo "$running" | head -n 3 >&2
     exit 1
 fi

@@ -2,6 +2,8 @@
 
 `globe-server` runs your agents on a Linux machine that is always on. You close your laptop and the agents go on. You set it up once over SSH. After that the server shows up in Globe on your phone and on your computer.
 
+Globe Server starts agents without project instructions from `CLAUDE.md` or `AGENTS.md`. A server has no space setting that grants permission to read those files.
+
 Globe uses an outgoing internet connection. You need incoming SSH access to set it up. You do not need to open a port for Globe.
 
 ## What you need

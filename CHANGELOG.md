@@ -12,6 +12,12 @@
 - **A second window** says that Globe is already open, and changes nothing.
 - **A loss of power costs less text.** Globe saves a running reply after 1.5 seconds instead of two.
 
+**Globe Connect** lets you reach your agents from a phone or another computer. Sign in once and approve each new device from one you already use.
+
+- **Phones and computers** in Settings lists your devices and lets you remove ones you no longer use.
+- **Other computers** appear with their spaces in the same window. Open their chats, answer requests and read Changes while the work stays on the computer that runs the agent.
+- **globe-server** can keep agents working on a Linux machine with no window.
+
 Good to know:
 
 - Your threads stay in the same files, so nothing is converted, and you can go back to 0.3.0. Quit Globe first, so that its host ends.
@@ -121,6 +127,12 @@ The first release of Globe, a native desktop app for running and supervising Cla
 - **Tools beside the chat:** a terminal, your project's run commands, a file viewer and split panes.
 - **Phone access:** read threads, answer requests and send prompts from a phone over your own Tailscale network. It is off until you turn it on, and the phone app runs from source for now.
 - **Your existing chats:** import them from Claude Code, Codex and T3 Code.
+
+**Globe Connect** lets you reach your agents from a phone or another computer. Sign in once and approve each new device from one you already use.
+
+- **Phones and computers** in Settings lists your devices and lets you remove ones you no longer use.
+- **Other computers** appear with their spaces in the same window. Open their chats, answer requests and read Changes while the work stays on the computer that runs the agent.
+- **globe-server** can keep agents working on a Linux machine with no window.
 
 Good to know:
 

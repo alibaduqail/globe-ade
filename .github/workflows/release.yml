@@ -166,9 +166,37 @@ jobs:
           path: out/
           if-no-files-found: error
 
+  relay-licenses:
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - working-directory: relay
+        run: |
+          corepack enable
+          pnpm install --prod --frozen-lockfile
+          {
+            cat ../LICENSE
+            pnpm licenses list --prod --long
+            for package in curves hashes; do
+              printf '\n@noble/%s\n' "$package"
+              cat "node_modules/@noble/$package/LICENSE"
+            done
+          } > globe-relay-LICENSES.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: relay-licenses
+          path: relay/globe-relay-LICENSES.txt
+          if-no-files-found: error
+
   publish:
     if: github.ref_type == 'tag'
-    needs: [macos, linux, linux-start, server]
+    needs: [macos, linux, linux-start, server, relay-licenses]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

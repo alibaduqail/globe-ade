@@ -2243,6 +2243,7 @@ dependencies = [
  "async-tungstenite",
  "dirs",
  "euclid",
+ "globe-connect",
  "globe-core",
  "globe-engine",
  "globe-host",

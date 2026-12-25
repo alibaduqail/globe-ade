@@ -20,18 +20,20 @@ pub(super) enum Panel {
 }
 
 impl Panel {
-    fn title(self) -> &'static str {
+    /// `connect` is whether this build has Globe Connect.
+    fn title(self, connect: bool) -> &'static str {
         match self {
             Self::Appearance => "Appearance",
             Self::Spaces => "Spaces",
             Self::Import => "Import projects",
             Self::Subscriptions => "AI subscriptions",
+            Self::Phone if connect => "Phones and computers",
             Self::Phone => "Phone access",
         }
     }
 }
 
-pub(super) fn button(id: impl Into<ElementId>, name: &'static str) -> Stateful<Div> {
+pub(super) fn button(id: impl Into<ElementId>, name: impl Into<SharedString>) -> Stateful<Div> {
     div()
         .id(id)
         .flex_shrink_0()
@@ -47,13 +49,17 @@ pub(super) fn button(id: impl Into<ElementId>, name: &'static str) -> Stateful<D
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
         .hover(|s| s.bg(rgba(0xffffff22)))
-        .child(name)
+        .child(name.into())
 }
 
 impl Shell {
     pub(super) fn focus_page(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.mark_read(cx);
-        if self.profile.is_some() || self.commands.is_some() || self.finder.is_some() {
+        if self.profile.is_some()
+            || self.commands.is_some()
+            || self.finder.is_some()
+            || self.asking.read(cx).is_open()
+        {
             return;
         }
         let space = &self.spaces[self.active];
@@ -84,6 +90,7 @@ impl Shell {
 
     pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.phone.update(cx, |phone, cx| phone.cancel_pairing(cx));
+        self.connect.update(cx, |connect, cx| connect.close(cx));
         self.dial.cancel();
         self.scan = None;
         self.picker = None;
@@ -108,6 +115,7 @@ impl Shell {
         self.profile = None;
         if self.panel == Some(Panel::Phone) {
             self.phone.update(cx, |phone, cx| phone.cancel_pairing(cx));
+            self.connect.update(cx, |connect, cx| connect.close(cx));
         }
         self.panel = Some(panel);
         self.focus_page(window, cx);
@@ -147,6 +155,7 @@ impl Shell {
 
     fn navigation(&self, panel: Panel, width: Pixels, cx: &mut Context<Self>) -> Div {
         let project = &self.spaces[self.active].project;
+        let connect = self.connect.read(cx).is_set_up();
         div()
             .debug_selector(|| "sidebar".into())
             .w(width)
@@ -198,7 +207,7 @@ impl Shell {
                                 .text_center()
                                 .child(icon),
                         )
-                        .child(item.title())
+                        .child(item.title(connect))
                         .acts_on(Fixed)
                         .on_click(cx.listener(move |this, _, w, cx| this.select_panel(item, w, cx)))
                 }),
@@ -240,7 +249,7 @@ impl Shell {
         let title = if self.profile.is_some() {
             "Space profile"
         } else {
-            panel.title()
+            panel.title(self.connect.read(cx).is_set_up())
         };
         let mut heading = div()
             .w_full()
@@ -305,7 +314,11 @@ impl Shell {
                 );
                 div().w_full().child(self.subscriptions.clone())
             }
-            Panel::Phone => div().w_full().child(self.phone.clone()),
+            // Nobody sees a way that isn't there yet.
+            Panel::Phone if !self.connect.read(cx).is_set_up() => {
+                div().w_full().child(self.phone.clone())
+            }
+            Panel::Phone => div().w_full().child(self.connect.clone()),
         };
         let content = div()
             .w_full()

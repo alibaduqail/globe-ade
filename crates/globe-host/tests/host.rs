@@ -9,6 +9,7 @@ mod common;
 
 use async_tungstenite::tungstenite::{self, Message, WebSocket};
 use common::{HALF, replay, talker};
+use globe_connect::list::Kind;
 use globe_engine::{
     archive::Worker,
     engine::{Engine, Feed, Left, Space, ThreadHandle, greet},
@@ -48,6 +49,7 @@ fn host_process() -> ExitCode {
     globe_host::run(globe_host::Options {
         data: data.into(),
         build: BUILD.into(),
+        kind: Kind::Computer,
         idle: Duration::from_millis(idle),
         program: env::var_os(AGENT).map(PathBuf::from),
         tailscale: env::var_os(TAILSCALE).map_or_else(|| "/no-tailscale".into(), PathBuf::from),
@@ -510,6 +512,48 @@ fn a_window_that_closes_over_working_agents_leaves_them_until_they_are_stopped()
     again.leave(Left::End { now: true });
     assert!(fixture.ended(host));
     assert_eq!(agents(&fixture.data), [""; 0]);
+}
+
+#[test]
+fn a_host_that_the_system_ends_stops_its_agents_and_saves_everything() {
+    let mut fixture = Fixture::new(None);
+    let host = fixture.host();
+    let window = window(&fixture.data);
+    let threads = ten(&window, &fixture.data);
+    for thread in &threads {
+        until("half a reply", || said(thread).contains(HALF));
+    }
+    threads[0]
+        .desk(Action::Enqueue("Then this".into()))
+        .unwrap();
+    // As at a logout or a shutdown.
+    let pid = fixture.started[host].id().to_string();
+    let sent = Command::new("kill").args(["-TERM", &pid]).status();
+    assert!(sent.unwrap().success());
+    assert!(fixture.ended(host));
+    assert_eq!(agents(&fixture.data), [""; 0]);
+    let records = saved(&fixture.data);
+    assert_eq!(records.len(), 10);
+    for record in &records {
+        let text = format!("{:?}", record.session.turns());
+        assert!(text.contains(HALF), "the reply was lost: {text}");
+    }
+    window.shutdown();
+
+    let next = fixture.host();
+    let window = self::window(&fixture.data);
+    let first = records.into_iter().find(|r| r.id == threads[0].id());
+    let thread = window.adopt(first.unwrap(), Model::default());
+    thread.read(|t| {
+        let queued: Vec<_> = t
+            .queue()
+            .prompts()
+            .map(|(_, prompt)| &*prompt.text)
+            .collect();
+        assert_eq!(queued, ["Then this"]);
+    });
+    window.leave(Left::End { now: true });
+    assert!(fixture.ended(next));
 }
 
 #[test]

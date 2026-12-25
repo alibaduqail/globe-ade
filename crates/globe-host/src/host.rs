@@ -4,12 +4,15 @@
 use crate::{
     Asked, Said,
     board::Boards,
-    crash,
+    connect::{self, Connect},
+    crash, far,
     log::Log,
-    phone::{Phone, Setup},
+    phone::{Phone, Setup, computer_name},
+    server::Server,
     socket::{private, same_user, socket_path},
     tools,
 };
+use globe_connect::{list::Kind, relay::Relay};
 use globe_core::login_shell;
 use globe_engine::{
     archive::Worker,
@@ -48,6 +51,9 @@ pub struct Options {
     pub data: PathBuf,
     /// Only a window of the same build may link. See [`crate::build_id`].
     pub build: String,
+    /// What this installation is. A server has no window to look after it, and
+    /// stays until it is told to end.
+    pub kind: Kind,
     /// How long the host stays with no window and nothing to do.
     pub idle: Duration,
     /// Runs this program in place of the installed CLIs.
@@ -65,12 +71,22 @@ pub struct Options {
 
 /// `globe host <data>`: a host of this build over that data folder.
 pub fn main(data: PathBuf) -> ExitCode {
+    start(data, Kind::Computer)
+}
+
+/// The host of a machine with no window, in the foreground.
+pub fn main_of_server(data: PathBuf) -> ExitCode {
+    start(data, Kind::Server)
+}
+
+fn start(data: PathBuf, kind: Kind) -> ExitCode {
     // The agents start here, so the host has to find what the user's terminal
     // finds.
     login_shell::learn();
     run(Options {
         data,
         build: crate::build_id(),
+        kind,
         idle: IDLE,
         #[cfg(feature = "test-support")]
         program: None,
@@ -84,20 +100,23 @@ pub fn main(data: PathBuf) -> ExitCode {
 /// Runs a host until it has nothing left to do, or is told to end.
 pub fn run(options: Options) -> ExitCode {
     // Its own session, so that no terminal's Ctrl-C or closing reaches it. It
-    // fails for a host that was started by hand in a shell, which may stay.
-    let _ = rustix::process::setsid();
+    // fails for a host that was started by hand in a shell, which may stay. A
+    // server stays with what started it: systemd, a container or a shell.
+    if options.kind != Kind::Server {
+        let _ = rustix::process::setsid();
+    }
     match serve(options) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             // A window's host has no terminal. This is for one started by hand.
-            eprintln!("globe host: {error}");
+            eprintln!("Globe couldn't start: {error}");
             ExitCode::FAILURE
         }
     }
 }
 
 /// The lock that says whose threads these are. It is held while the file is open.
-fn lock(data: &Path) -> io::Result<File> {
+pub(crate) fn lock(data: &Path) -> io::Result<File> {
     #[allow(clippy::disallowed_methods)] // Holds no data, and only the owner reads it.
     let file = fs::OpenOptions::new()
         .create(true)
@@ -155,6 +174,16 @@ fn serve(options: Options) -> io::Result<()> {
 
     let boards = Boards::start(engine.clone(), &data, program, kits, log.clone())?;
 
+    // Before anybody can come in and find threads missing.
+    let server = (options.kind == Kind::Server).then(|| {
+        Server::start(
+            engine.clone(),
+            data.clone(),
+            options.build.clone(),
+            log.clone(),
+        )
+    });
+
     let setup = Setup::new(data.clone());
     #[cfg(feature = "test-support")]
     let setup = Setup {
@@ -162,28 +191,67 @@ fn serve(options: Options) -> io::Result<()> {
         port: 0,
         ..setup
     };
+    let connections = setup.connections.clone();
     let window = engine.clone();
     let phone = Arc::new(Phone::start(engine.clone(), setup, move |status| {
         if let Ok(said) = serde_json::to_value(Said::Phone(status.clone())) {
             window.tell_window_of_host(said);
         }
     }));
-    let (asked, said) = (phone.clone(), boards.clone());
+    let window = engine.clone();
+    let setup = connect::Setup {
+        folder: data,
+        kind: options.kind,
+        name: computer_name(),
+        relay: Relay::of_this_build().map(Arc::new),
+        connections,
+    };
+    let tells = server.clone();
+    let connect = Connect::start(engine.clone(), setup, move |status| {
+        if let Some(server) = &tells {
+            server.tell(status);
+        }
+        if let Ok(said) = serde_json::to_value(Said::Connect(status.clone())) {
+            window.tell_window_of_host(said);
+        }
+    });
+    let connect = Arc::new(connect);
+    let asked = (phone.clone(), connect.clone(), boards.clone());
     engine.on_window_ask(move |ask| match serde_json::from_value(ask) {
-        Ok(Asked::Phone(ask)) => asked.ask(ask),
-        Ok(Asked::Board(say)) => said.say(*say),
+        Ok(Asked::Phone(ask)) => asked.0.ask(ask),
+        Ok(Asked::Connect(ask)) => asked.1.ask(ask),
+        Ok(Asked::Board(say)) => asked.2.say(*say),
         Err(_) => {}
     });
 
+    if let Some(server) = server.clone() {
+        let connect = connect.clone();
+        engine.on_command(move |ask, stream, tell| {
+            if let Ok(ask) = serde_json::from_value(ask) {
+                server.answer(ask, &connect, stream, &mut |answer| {
+                    serde_json::to_value(answer).is_ok_and(&mut *tell)
+                });
+            }
+        });
+    }
+
     let (left, gone) = mpsc::channel();
     end_on(signals, left.clone())?;
-    accept(listener, engine.clone(), options.build, left, log.clone())?;
-    let why = wait(&engine, &phone, &boards, &gone, options.idle);
+    let serving = (engine.clone(), connect.clone());
+    accept(listener, serving, options.build, left, log.clone())?;
+    let stays = || server.is_some() || phone.on() || connect.on();
+    let look = || {
+        if let Some(server) = &server {
+            server.look();
+        }
+    };
+    let why = wait(&engine, &boards, stays, look, &gone, options.idle);
     // First, so that a new window starts its own host and doesn't link here.
     let _ = fs::remove_file(&socket);
     log.line(&format!("stop: {why}"));
     // Phones first, so that none asks a stopping engine for anything.
     phone.shutdown();
+    connect.shutdown();
     boards.shutdown();
     engine.shutdown();
     log.line("stopped");
@@ -211,7 +279,7 @@ fn end_on(mut signals: Signals, left: mpsc::Sender<Left>) -> io::Result<()> {
 /// Serves each window on a thread of its own, and says how each one left.
 fn accept(
     listener: UnixListener,
-    engine: Engine,
+    (engine, connect): (Engine, Arc<Connect>),
     build: String,
     left: mpsc::Sender<Left>,
     log: Log,
@@ -228,7 +296,15 @@ fn accept(
                 }
             };
             let (engine, build, left) = (engine.clone(), build.clone(), left.clone());
+            let connect = connect.clone();
             let served = thread::Builder::new().name("window".into()).spawn(move || {
+                if far::is_asked(&stream) {
+                    // For another computer, so it is no window of the engine's.
+                    if let Some(device) = far::asked(&stream, &build) {
+                        connect.carry(stream, &device);
+                    }
+                    return;
+                }
                 // Another build, or a second window, is told and nothing else.
                 if let Ok(how) = engine.serve(stream, &build) {
                     let _ = left.send(how);
@@ -245,8 +321,9 @@ fn accept(
 /// Returns when the host is done, with the reason.
 fn wait(
     engine: &Engine,
-    phone: &Phone,
     boards: &Boards,
+    stays: impl Fn() -> bool,
+    look: impl Fn(),
     gone: &mpsc::Receiver<Left>,
     idle: Duration,
 ) -> &'static str {
@@ -254,6 +331,7 @@ fn wait(
     let mut draining = false;
     loop {
         let how = gone.recv_timeout(LOOK);
+        look();
         // In this order: a board goes on until it has noted how a turn ended.
         let working = engine.working() > 0 || boards.busy();
         match how {
@@ -264,7 +342,7 @@ fn wait(
                 engine.drain();
             }
             // The window closed. With nothing to carry on, so does the host.
-            Ok(Left::Bye) if !working && !phone.on() && !engine.has_window() => {
+            Ok(Left::Bye) if !working && !stays() && !engine.has_window() => {
                 return "the window closed";
             }
             // A window that crashed leaves the host to the idle time.
@@ -277,8 +355,8 @@ fn wait(
         if draining && !engine.progressing() {
             return "replaced by another build";
         }
-        // With phone access on, it stays until the user stops it.
-        if working || phone.on() || engine.has_window() {
+        // With phone access or Globe Connect on, it stays until the user stops it.
+        if working || stays() || engine.has_window() {
             since = Instant::now();
         } else if since.elapsed() >= idle {
             return "nothing to do";

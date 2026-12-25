@@ -1,8 +1,8 @@
 //! What the computer sends.
 
 use crate::{
-    Change, Cursor, DeviceId, DeviceKey, Error, ErrorCode, HostId, MessageId, ModelGroup, Space,
-    SpaceId, Status, Thread, ThreadId, Turn, Versions,
+    Change, ChangeDiff, ChangeList, Cursor, DeviceId, DeviceKey, Error, ErrorCode, HostId,
+    MessageId, ModelGroup, Space, SpaceId, Status, Thread, ThreadId, Turn, Versions,
 };
 use serde::{Deserialize, Serialize};
 
@@ -136,6 +136,8 @@ pub enum Response {
     Started,
     /// The prompt waits behind the running turn.
     Queued,
+    ChangeList(ChangeList),
+    ChangeDiff(ChangeDiff),
     /// The first reply to the change that was asked about.
     Outcome {
         #[serde(flatten)]

@@ -12,6 +12,7 @@ use crate::{
     palette::{Entry, Palette, Pick},
     press::{Fixed, Press},
 };
+use globe_engine::thread::Action as ThreadAction;
 use gpui::{prelude::*, *};
 use std::{cmp::Reverse, path::PathBuf, time::SystemTime};
 
@@ -76,7 +77,9 @@ impl Shell {
         if self.host.apart() {
             let main = Destination::Talk(Spot::At(Place::Main));
             add("Main Chat", &keys(&OpenMainChat), main);
-            add("Threads", &keys(&ToggleThreads), Destination::Threads);
+            if self.has_board(self.active) {
+                add("Threads", &keys(&ToggleThreads), Destination::Threads);
+            }
             add(
                 "Needs you",
                 "Action · Every space",
@@ -90,6 +93,9 @@ impl Shell {
         add("Add project", "Action", Destination::Add);
         add("Edit space", &keys(&EditSpace), Destination::Profile);
         add("Settings", &keys(&OpenSettings), Destination::Settings);
+        if !self.spaces[self.active].is_elsewhere() {
+            add("Project graph", "Action", Destination::Graph);
+        }
         let pages = [
             (Panel::Spaces, "Action · Settings".to_owned()),
             (Panel::Import, keys(&ImportProjects)),
@@ -99,10 +105,10 @@ impl Shell {
             (Panel::Shortcuts, keys(&ShowShortcuts)),
         ];
         for (panel, detail) in pages {
-            add(panel.title(), &detail, Destination::Panel(panel));
+            let title = panel.visible_title(self.connect.read(cx).is_set_up());
+            add(title, &detail, Destination::Panel(panel));
         }
         add("Welcome to Globe", "Action", Destination::Welcome);
-        add("Project graph", "Action", Destination::Graph);
         add(
             "Toggle sidebar",
             &keys(&ToggleSidebar),
@@ -137,7 +143,10 @@ impl Shell {
                 add("Review changes", "Action · Git", Destination::Changes);
             }
         }
-        if facts.can_settle {
+        if current.shows_changes() {
+            add("Review changes", "Action · Git", Destination::Changes);
+        }
+        if current.can_settle() {
             let title = if facts.settled {
                 "Reopen thread"
             } else {
@@ -153,10 +162,20 @@ impl Shell {
             );
         }
         if let Some(number) = current.first_queued() {
-            let edit = Destination::EditQueued(number);
-            add("Edit queued message", "Action · The next one", edit);
-            let remove = Destination::RemoveQueued(number);
-            add("Remove queued message", "Action · The next one", remove);
+            if current.allows(&ThreadAction::HoldQueued(Some(number))) {
+                add(
+                    "Edit queued message",
+                    "Action · The next one",
+                    Destination::EditQueued(number),
+                );
+            }
+            if current.allows(&ThreadAction::RemoveQueued(number)) {
+                add(
+                    "Remove queued message",
+                    "Action · The next one",
+                    Destination::RemoveQueued(number),
+                );
+            }
         }
         if current.can_open_tool(cx) {
             add("Choose model", "Action", Destination::Model);
@@ -169,14 +188,14 @@ impl Shell {
         }
         // An empty new thread has no row to pin or archive.
         let preparing = matches!(facts.state, State::Preparing(_));
-        if facts.open() && !preparing && !facts.vacant {
+        if facts.open() && !preparing && !facts.vacant && current.allows(&ThreadAction::TogglePin) {
             let title = if facts.pinned { "Unpin" } else { "Pin" };
             add(&format!("{title} thread"), "Action", Destination::Pin);
         }
         if current.can_rename() {
             add("Rename thread", "Action", Destination::Rename);
         }
-        if !facts.at_work && !facts.vacant {
+        if !facts.at_work && !facts.vacant && current.allows(&ThreadAction::ToggleArchive) {
             let title = if facts.archived { "Restore" } else { "Archive" };
             add(&format!("{title} thread"), "Action", Destination::Archive);
         }
@@ -188,9 +207,13 @@ impl Shell {
             let space = &self.spaces[i];
             let twins = space.twins(cx);
             let name = space.project.name();
+            let place = space.computer_name(cx).map_or_else(
+                || crate::ui::path(&space.project.root),
+                |computer| computer.to_string(),
+            );
             add(
                 &name,
-                &format!("Space · {}", crate::ui::path(&space.project.root)),
+                &format!("Space · {place}"),
                 Destination::Space(space.project.root.clone()),
             );
             for (i, thread) in space.threads.iter().enumerate() {

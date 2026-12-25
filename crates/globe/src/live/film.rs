@@ -194,12 +194,15 @@ fn film() {
     cx.update(|cx| cx.set_reduce_motion(setting("FILM_STILL", false)));
     let (width, height) = (setting("FILM_WIDTH", 860.), setting("FILM_HEIGHT", 760.));
     let chat = cx.update(|cx| {
-        let graph = cx.new(|_| Graph::scanned(&root, theme));
-        let environment = cx.new(|_| Default::default());
+        let home = crate::chat::Home {
+            graph: cx.new(|_| Graph::scanned(&root, theme)),
+            environment: cx.new(|_| Default::default()),
+            computer: None,
+        };
         let record = Record::new(root.clone());
         let model = Model::default();
         let engine = globe_engine::engine::Engine::new(None);
-        cx.new(|_| Chat::with_default(&engine, record, model, environment, graph))
+        cx.new(|_| Chat::with_default(&engine, record, model, home))
     });
     let window = {
         let chat = chat.clone();

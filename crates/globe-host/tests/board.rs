@@ -9,6 +9,7 @@
     clippy::panic
 )]
 
+use globe_connect::list::Kind;
 use globe_core::runtime::Permissions;
 use globe_engine::{
     archive::Worker,
@@ -53,6 +54,7 @@ fn host_process() -> ExitCode {
     let idle = env::var(IDLE).unwrap().parse().unwrap();
     globe_host::run(globe_host::Options {
         build: BUILD.into(),
+        kind: Kind::Computer,
         idle: Duration::from_millis(idle),
         program: Some(data.join("agent")),
         tailscale: "/no-tailscale".into(),

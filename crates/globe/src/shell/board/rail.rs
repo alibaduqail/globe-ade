@@ -103,7 +103,7 @@ impl Shell {
             .flex()
             .gap(px(8.))
             .child(
-                uniform_list("space-boxes", self.spaces.len(), boxes)
+                uniform_list("space-boxes", self.own_spaces(), boxes)
                     .w(px(BOX + 6.))
                     .flex_shrink_0()
                     .h_full(),

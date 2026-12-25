@@ -11,16 +11,23 @@
 )]
 
 mod board;
+pub mod connect;
 pub mod crash;
+mod far;
 mod host;
 mod log;
 pub mod phone;
 pub mod pipe;
+pub mod server;
 mod socket;
+mod spaces;
 mod tools;
 
-pub use host::{Options, main, run};
+pub use far::dial;
+use host::lock;
+pub use host::{Options, main, main_of_server, run};
 pub use socket::{connect, socket_path};
+pub use spaces::Spaces;
 
 use globe_engine::board::{Say, Told};
 use serde::{Deserialize, Serialize};
@@ -36,6 +43,7 @@ use std::{
 #[derive(Serialize, Deserialize)]
 pub enum Asked {
     Phone(phone::Ask),
+    Connect(connect::Ask),
     Board(Box<Say>),
 }
 
@@ -43,6 +51,7 @@ pub enum Asked {
 #[derive(Serialize, Deserialize)]
 pub enum Said {
     Phone(phone::Status),
+    Connect(connect::Status),
     Board(Told),
 }
 

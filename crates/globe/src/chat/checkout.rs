@@ -1,6 +1,6 @@
 //! The setup and review pages of a thread's folder.
 use super::{Chat, tools::Opening};
-use crate::review::{Closed, Quote, Renamed, Review};
+use crate::review::{Closed, Quote, Renamed, Review, Source};
 use globe_core::git::{self, Repository};
 use globe_engine::thread::{Action, Done, Thread};
 use gpui::{prelude::*, *};
@@ -136,6 +136,13 @@ impl Chat {
     /// Opens Changes once the folder is checked, so that a deleted one is said,
     /// and can be mended, in the chat.
     pub(crate) fn open_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.computer.is_some() {
+            if self.shows_changes() && matches!(self.page, Page::Chat) {
+                self.picker = None;
+                self.show_review(window, cx);
+            }
+            return;
+        }
         let ready = |t: &Thread| !t.busy() && !t.archived() && t.target().is_some();
         if self.thread.read(ready) && matches!(self.page, Page::Chat) && !self.bringing() {
             self.picker = None;
@@ -145,16 +152,22 @@ impl Chat {
     }
 
     pub(super) fn show_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(target) = self.thread.read(Thread::target) else {
-            return;
+        let source = match &self.computer {
+            Some(computer) => Source::There(self.thread.clone(), computer.clone()),
+            None => {
+                let Some(target) = self.thread.read(Thread::target) else {
+                    return;
+                };
+                Source::Here(target)
+            }
         };
         let review = match &self.tools.review {
             Some(review) => {
-                review.update(cx, |review, cx| review.reopen(target, window, cx));
+                review.update(cx, |review, cx| review.reopen(source, window, cx));
                 review.clone()
             }
             None => {
-                let review = cx.new(|cx| Review::new(target, window, cx));
+                let review = cx.new(|cx| Review::new(source, window, cx));
                 cx.subscribe_in(&review, window, |this, _, _: &Closed, w, cx| {
                     this.back_to_chat(w, cx)
                 })

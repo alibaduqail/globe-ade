@@ -1,4 +1,4 @@
-use super::Review;
+use super::{Body, Review, Source, patch};
 use globe_core::{
     git::{self, Stop, Target},
     process::{Leftovers, Limit, capture},
@@ -12,6 +12,44 @@ use std::{
     time::Duration,
 };
 use tempfile::{TempDir, tempdir};
+
+impl Review {
+    /// What the screen says, a line each. The chosen file has a mark.
+    pub(crate) fn text(&self) -> String {
+        let mut out = Vec::new();
+        if let Some(snapshot) = &self.snapshot {
+            for (i, row) in snapshot.files.iter().enumerate() {
+                let mark = if Some(i) == snapshot.index { "> " } else { "" };
+                let path = row.path.display();
+                let part = match row.part {
+                    super::Part::Unstaged => "Unstaged",
+                    part => part.title(),
+                };
+                out.push(format!("{mark}{} {part} {path}", row.kind));
+            }
+            match &snapshot.body {
+                Body::Patch(patch) | Body::Partial(patch) => {
+                    if matches!(snapshot.body, Body::Partial(_)) {
+                        out.push(super::elsewhere::PARTIAL.into());
+                    }
+                    out.extend(patch.rows.iter().map(|row| match row {
+                        patch::Row::Line(line) if line.old.is_some() || line.new.is_some() => {
+                            format!("{}{}", line.side.sign(), line.text)
+                        }
+                        patch::Row::Line(line) => line.text.to_string(),
+                        patch::Row::Gap(text) | patch::Row::Note(text) => text.to_string(),
+                    }));
+                }
+                Body::Note(why) | Body::Failed(why) => out.push(why.clone()),
+                Body::Reading => out.push("Loading…".into()),
+            }
+        }
+        if let Some(Err(why)) = &self.notice {
+            out.push(why.clone());
+        }
+        out.join("\n")
+    }
+}
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let mut command = Command::new("/usr/bin/git");
@@ -66,7 +104,7 @@ fn open(cx: &mut TestAppContext) -> (TempDir, Target, &mut VisualTestContext) {
     let checkout = target.clone();
     cx.update(crate::initialize);
     let (_, view) = cx.add_window_view(move |w, cx| {
-        let review = cx.new(|cx| Review::new(checkout, w, cx));
+        let review = cx.new(|cx| Review::new(Source::Here(checkout), w, cx));
         Root::new(review, w, cx)
     });
     view.simulate_resize(size(px(440.), px(484.)));

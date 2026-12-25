@@ -97,6 +97,9 @@ fn starts_after(before: char) -> bool {
 
 impl Chat {
     fn mention_token(&self, cx: &App) -> Option<(Range<usize>, String)> {
+        if !self.has_folder() {
+            return None;
+        }
         let input = self.draft_field()?.read(cx);
         let value = input.value();
         let end = input.cursor();

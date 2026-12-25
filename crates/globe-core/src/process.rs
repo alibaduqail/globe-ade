@@ -71,6 +71,18 @@ pub fn capture(
     if cancelled() {
         return Err(io::Error::other("Command cancelled."));
     }
+    capture_watched(command, timeout, limit, leftovers, |_| cancelled())
+}
+
+/// [`capture`] for a caller that looks at the running process, to decide whether
+/// it has to end.
+pub fn capture_watched(
+    command: &mut Command,
+    timeout: Duration,
+    limit: Limit,
+    leftovers: Leftovers,
+    mut cancelled: impl FnMut(Pid) -> bool,
+) -> io::Result<Output> {
     let deadline = Instant::now() + timeout;
     let mut child = command.process_group(0).spawn()?;
     let mut stdout = Vec::new();
@@ -87,7 +99,7 @@ pub fn capture(
             if exited {
                 return Ok(());
             }
-            if cancelled() {
+            if cancelled(pid) {
                 return Err(io::Error::other("Command cancelled."));
             }
             if Instant::now() >= deadline {
@@ -177,4 +189,101 @@ pub fn end_leftover(id: u32, born: &str) -> bool {
             .ok()
             .and_then(Pid::from_raw)
             .is_some_and(|id| kill_process_group(id, Signal::KILL).is_ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Leftovers, Limit, capture};
+    use std::{
+        io::{Read, pipe},
+        process::{Command, Stdio},
+        sync::atomic::{AtomicBool, Ordering},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    const LIMIT: usize = 64 * 1024;
+
+    /// What the command wrote, unless it was cancelled or ran out of time.
+    fn run(command: &mut Command, timeout: Duration, cancelled: &AtomicBool) -> Option<String> {
+        let limit = Limit::Prefix(LIMIT);
+        let output = capture(command, timeout, limit, Leftovers::Stop, || {
+            cancelled.load(Ordering::Relaxed)
+        });
+        let output = output.ok()?;
+        String::from_utf8([output.stdout, output.stderr].concat()).ok()
+    }
+
+    #[test]
+    fn a_command_returns_its_output_unless_it_was_already_cancelled() {
+        let echo = |cancelled| {
+            run(
+                Command::new("/bin/echo")
+                    .arg("hello")
+                    .stdout(Stdio::piped()),
+                Duration::from_secs(10),
+                &AtomicBool::new(cancelled),
+            )
+        };
+        assert_eq!(echo(false).as_deref(), Some("hello\n"));
+        assert_eq!(echo(true), None);
+    }
+
+    #[test]
+    fn output_stops_at_the_limit_even_if_the_command_keeps_writing() {
+        let result = run(
+            Command::new("/usr/bin/yes").arg("x").stdout(Stdio::piped()),
+            Duration::from_secs(3),
+            &AtomicBool::new(false),
+        );
+        assert_eq!(result.unwrap().len(), LIMIT);
+    }
+
+    #[test]
+    fn a_command_ends_while_its_child_holds_the_output_open() {
+        let (mut witness, writer) = pipe().expect("a pipe");
+        let mut cli = Command::new("/bin/sh");
+        cli.args(["-c", "sleep 4 & echo 'Logged in using ChatGPT' >&2"])
+            .stdout(writer)
+            .stderr(Stdio::piped());
+        let start = Instant::now();
+        let result = run(&mut cli, Duration::from_secs(2), &AtomicBool::new(false));
+        drop(cli);
+        // The sleeper inherits both pipes. Its stdout closes when the group is gone.
+        witness.read_to_end(&mut Vec::new()).expect("a closed pipe");
+        assert_eq!(result.as_deref(), Some("Logged in using ChatGPT\n"));
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    /// The shell starts `sleep` as its own child, like the npm wrapper does with the real CLI.
+    /// Both hold the pipe, so it closes only when both are gone.
+    fn assert_stops_everything(timeout: Duration, cancel_after: Option<Duration>) {
+        let (mut reader, writer) = pipe().expect("a pipe");
+        let cancelled = AtomicBool::new(false);
+        let start = Instant::now();
+        thread::scope(|scope| {
+            if let Some(delay) = cancel_after {
+                let cancelled = &cancelled;
+                scope.spawn(move || {
+                    thread::sleep(delay);
+                    cancelled.store(true, Ordering::Relaxed);
+                });
+            }
+            let mut sleeper = Command::new("/bin/sh");
+            sleeper.args(["-c", "sleep 30; true"]).stdout(writer);
+            assert_eq!(run(&mut sleeper, timeout, &cancelled), None);
+        });
+        reader.read_to_end(&mut Vec::new()).expect("a closed pipe");
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_timeout_stops_the_command_and_its_children() {
+        assert_stops_everything(Duration::from_millis(300), None);
+    }
+
+    #[test]
+    fn cancelling_stops_the_command_and_its_children() {
+        assert_stops_everything(Duration::from_secs(60), Some(Duration::from_millis(300)));
+    }
 }

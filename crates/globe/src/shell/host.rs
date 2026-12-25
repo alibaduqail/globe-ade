@@ -4,7 +4,7 @@
 use super::{Shell, startup::Crash, unread};
 use crate::{press::Fixed, ui::button};
 use async_channel::Sender;
-use globe_engine::engine::{Engine, Greeted, Left, LinkError, Space, greet};
+use globe_engine::engine::{Auth, Carrier, Engine, Greeted, Left, LinkError, Space, greet};
 use gpui::{prelude::*, *};
 use std::{
     fs,
@@ -80,8 +80,18 @@ pub(super) enum Says {
     Kept(usize),
 }
 
+/// Opens a connection to another computer.
+pub(super) type Dial = Box<dyn FnMut() -> Carrier + Send>;
+/// What an [`Engine::far`] needs to get there.
+type Way = (Auth, Dial, PathBuf);
+#[cfg(test)]
+type Road = Box<dyn Fn(&str) -> Way>;
+
 pub(super) struct Host {
     at: Option<At>,
+    /// Stands in for the host's way to other computers.
+    #[cfg(test)]
+    pub road: Option<Road>,
     pub claim: Option<Claim>,
     pub says: Says,
     deaths: Vec<Instant>,
@@ -149,10 +159,44 @@ fn reach(at: At, spaces: Vec<Space>, tell: Sender<Step>) {
     }
 }
 
+/// The question at Quit and what it explains, if there is something to ask.
+/// `phone` and `connect` are the ways in that are on.
+pub(super) fn question(
+    working: bool,
+    phone: bool,
+    connect: Option<bool>,
+) -> Option<(&'static str, &'static str)> {
+    let title = match (working, phone, connect) {
+        (false, false, Some(false)) => return None,
+        (true, ..) => "Agents are still working",
+        (_, true, Some(true)) => "Phone access and Globe Connect are on",
+        (_, true, Some(false)) => "Phone access is on",
+        (_, false, Some(true)) => "Globe Connect is on",
+        (_, _, None) => "Globe is still checking the host",
+    };
+    let detail = match connect {
+        Some(true) => {
+            "Stopping ends every agent, and none of your devices can reach this computer. \
+             Otherwise only this window closes, and the work goes on while this computer is awake."
+        }
+        Some(false) => {
+            "Stopping ends every agent and phone access. Otherwise only this window closes, and \
+             the work goes on while this computer is awake."
+        }
+        None => {
+            "Stopping ends every agent and disconnects any devices using this computer. \
+             Close just the window to keep the host running."
+        }
+    };
+    Some((title, detail))
+}
+
 impl Host {
     pub fn new(at: Option<At>, claim: Option<Claim>) -> Self {
         Self {
             at,
+            #[cfg(test)]
+            road: None,
             claim,
             says: Says::Nothing,
             deaths: Vec::new(),
@@ -175,6 +219,23 @@ impl Host {
             build: String::new(),
             program: None,
         });
+    }
+
+    /// The way to another computer, and the folder for what isn't sent there.
+    pub fn other(&self, device: &str) -> Option<Way> {
+        #[cfg(test)]
+        if let Some(road) = &self.road {
+            return Some(road(device));
+        }
+        let at = self.at.as_ref()?;
+        // It names a folder. The ids of Globe Connect are never anything else.
+        let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+        if device.is_empty() || !device.chars().all(plain) {
+            return None;
+        }
+        let dial = globe_host::dial(at.data.clone(), at.build.clone(), device.into());
+        let folder = at.data.join("elsewhere").join(device);
+        Some((Auth::Channel, Box::new(dial), folder))
     }
 
     /// Ends the link as the window goes.
@@ -245,7 +306,8 @@ impl Shell {
             self.crashed = Some(Crash::new(window, true, last, self.preferences.as_deref()));
         }
         self.phone.read(cx).report_again();
-        for space in &self.spaces {
+        self.connect.read(cx).report_again();
+        for space in &self.spaces[..self.own_spaces()] {
             space.board.update(cx, |board, _| board.link());
         }
         // Those read before there was a link couldn't be settled yet, and the
@@ -344,9 +406,16 @@ impl Shell {
     }
 }
 
+/// The tests of `elsewhere.rs`. They are here because they make their own hosts
+/// and link to them, so `scripts/check.sh` leaves them out of its second run,
+/// where every engine that a test makes is that of a window.
 #[cfg(test)]
-mod tests {
-    use super::{At, Says, Step, reach};
+#[path = "elsewhere/tests.rs"]
+pub(super) mod elsewhere;
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::{At, Says, Step, question, reach};
     use crate::{
         chat::Chat,
         shell::{Quit, Shell, Startup, StopAndQuit},
@@ -371,16 +440,16 @@ mod tests {
 
     /// A host in this process, on a real socket, with a fake CLI that never
     /// finishes a turn.
-    struct Served {
+    pub(in crate::shell) struct Served {
         dir: tempfile::TempDir,
-        engine: Engine,
+        pub engine: Engine,
         /// How each link ended.
         left: mpsc::Receiver<Left>,
         links: Arc<Mutex<Vec<UnixStream>>>,
     }
 
     impl Served {
-        fn new() -> Self {
+        pub fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().join("project");
             std::fs::create_dir(&root).unwrap();
@@ -432,7 +501,7 @@ mod tests {
             }
         }
 
-        fn open<'a>(
+        pub fn open<'a>(
             &self,
             cx: &'a mut TestAppContext,
         ) -> (Entity<Shell>, &'a mut VisualTestContext) {
@@ -486,7 +555,10 @@ mod tests {
     }
 
     #[track_caller]
-    fn until(cx: &mut VisualTestContext, mut done: impl FnMut(&mut VisualTestContext) -> bool) {
+    pub(in crate::shell) fn until(
+        cx: &mut VisualTestContext,
+        mut done: impl FnMut(&mut VisualTestContext) -> bool,
+    ) {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             cx.run_until_parked();
@@ -535,10 +607,28 @@ mod tests {
     fn quitting_with_nothing_running_asks_nothing_and_ends_the_host(cx: &mut TestAppContext) {
         let served = Served::new();
         let (shell, cx) = served.open(cx);
+        let status = globe_host::connect::Status::default();
+        let report = globe_host::Said::Connect(status);
+        served
+            .engine
+            .tell_window_of_host(serde_json::to_value(report).unwrap());
+        until(cx, |cx| {
+            cx.read(|cx| shell.read(cx).connect.read(cx).is_on() == Some(false))
+        });
         cx.dispatch_action(Quit);
         assert!(!asks(cx));
         close(&shell, cx);
         assert_eq!(served.left(), Left::End { now: true });
+    }
+
+    #[gpui::test]
+    fn quitting_before_the_host_answers_lets_the_user_keep_it_running(cx: &mut TestAppContext) {
+        let served = Served::new();
+        let (shell, cx) = served.open(cx);
+        cx.dispatch_action(Quit);
+        answer(cx, "question-keep");
+        close(&shell, cx);
+        assert_eq!(served.left(), Left::Bye);
     }
 
     #[gpui::test]
@@ -570,6 +660,21 @@ mod tests {
         cx.run_until_parked();
         close(&shell, cx);
         assert_eq!(served.left(), Left::End { now: true });
+    }
+
+    #[test]
+    fn the_question_at_quit_names_what_is_on() {
+        assert_eq!(question(false, false, Some(false)), None);
+        for (working, phone, connect, says) in [
+            (true, true, true, "Agents are still working"),
+            (false, true, false, "Phone access is on"),
+            (false, false, true, "Globe Connect is on"),
+            (false, true, true, "Phone access and Globe Connect are on"),
+        ] {
+            let (title, detail) = question(working, phone, Some(connect)).unwrap();
+            assert_eq!(title, says);
+            assert_eq!(detail.contains("none of your devices"), connect);
+        }
     }
 
     #[gpui::test]

@@ -1,7 +1,11 @@
 //! The models each provider offers. The provider's own CLI is the only source, so nothing here
 //! lists a model by name.
-use crate::accounts::{self, Provider};
+use crate::{
+    accounts::{self, Provider},
+    thread::far,
+};
 use globe_core::{claude, login_shell, process::stop_group, runtime::CLAUDE_EFFORTS};
+use globe_protocol as protocol;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -63,20 +67,26 @@ pub struct Entry {
     pub older: bool,
 }
 
-const NOT_INSTALLED: &str = "Not installed. Open Settings → Accounts.";
+const NOT_INSTALLED: &str = "Not installed on the computer where the agents run. Set it up there under Settings → Accounts.";
+/// What `globe-server` says instead, which has no settings to open.
+pub const NOT_ON_SERVER: &str =
+    "Not installed on this server. `globe-server status` there says what to do.";
 const NOT_LOADED: &str = "Couldn’t load models. Type an ID above.";
 
 /// A name for `&'static str` that keeps serde from borrowing it from the input.
 type Reason = &'static str;
 
-/// Reads a reason back as the one it was. There are only two.
+/// Reads a reason back as the one it was. There are only three.
 fn reason<'de, D: serde::Deserializer<'de>>(data: D) -> Result<Reason, D::Error> {
-    let text = String::deserialize(data)?;
-    Ok(if text == NOT_INSTALLED {
-        NOT_INSTALLED
-    } else {
-        NOT_LOADED
-    })
+    String::deserialize(data).map(|text| known_reason(&text))
+}
+
+fn known_reason(text: &str) -> Reason {
+    let known = [NOT_INSTALLED, NOT_ON_SERVER];
+    known
+        .into_iter()
+        .find(|known| *known == text)
+        .unwrap_or(NOT_LOADED)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,6 +147,49 @@ pub struct Catalog {
 impl Catalog {
     pub fn groups(&self) -> &[Group] {
         &self.groups
+    }
+
+    /// The models of another computer. One that this Globe can't name is left
+    /// out.
+    pub(crate) fn of_computer(groups: Vec<protocol::ModelGroup>) -> Self {
+        let groups = groups.into_iter().filter_map(|group| {
+            let first = group
+                .models
+                .first()
+                .and_then(|entry| far::model(&entry.model));
+            let named = || {
+                let known = [Provider::Claude, Provider::Codex];
+                known.into_iter().find(|p| p.name() == group.name)
+            };
+            let provider = first.as_ref().map(|model| model.provider).or_else(named)?;
+            let entries = group.models.into_iter().filter_map(|entry| {
+                let model = far::model(&entry.model)?;
+                let id = model.id.filter(|_| model.provider == provider)?;
+                Some(Entry {
+                    resolved: id.clone(),
+                    id,
+                    name: entry.name,
+                    efforts: entry.efforts.iter().map(|e| e.as_str().into()).collect(),
+                    level: entry.effort_if_unset.map(|e| e.as_str().into()),
+                    older: entry.older,
+                })
+            });
+            Some(Group {
+                provider,
+                backend: first.and_then(|model| model.backend),
+                name: group.name,
+                entries: entries.collect(),
+                configured: None,
+                state: match group.listing {
+                    protocol::Listing::Loading => State::Loading,
+                    protocol::Listing::Ready => State::Ready,
+                    protocol::Listing::Failed { reason } => State::Failed(known_reason(&reason)),
+                },
+            })
+        });
+        Self {
+            groups: groups.collect(),
+        }
     }
 
     fn group(&self, model: &Model) -> Option<&Group> {

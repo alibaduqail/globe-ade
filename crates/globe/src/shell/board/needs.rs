@@ -186,7 +186,7 @@ impl Shell {
                             .flex_shrink_0()
                             .flex()
                             .justify_center()
-                            .child(crate::shell::status::Mark::Waiting.icon(px(16.), cx)),
+                            .child(crate::shell::status::Mark::Waiting.icon(px(16.), true, cx)),
                     )
                     .child(
                         div()
@@ -312,7 +312,10 @@ impl Shell {
             threads.any(|thread| thread.entity_id() == chat)
         };
         if let Some(i) = self.spaces.iter().position(holds) {
-            self.turn_talk(i, Spot::Needs, window, cx);
+            match self.has_board(i) {
+                true => self.turn_talk(i, Spot::Needs, window, cx),
+                false => self.switch(i, window, cx),
+            }
             self.select_thread(chat, window, cx);
         }
     }

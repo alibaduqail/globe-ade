@@ -3,7 +3,6 @@ use crate::{
     effort::{self, Gauge},
     logo,
     model_picker::{Picked, popover},
-    models::{self, Catalog},
     press::{Fixed, Press, Serial},
     ui::{self, button},
 };
@@ -13,10 +12,12 @@ use gpui::{prelude::*, *};
 /// Space between the model and the permissions.
 const GAP: Pixels = px(6.);
 
+const WITHOUT_SESSION: &str = "Go on without the old session";
+
 impl Chat {
     /// The model the next prompt goes to, as shown beside Send.
     pub(crate) fn model(&self, cx: &App) -> Model {
-        let catalog = cx.global::<Catalog>();
+        let catalog = self.catalog(cx);
         self.thread.read(|thread| thread.model(catalog))
     }
 
@@ -37,7 +38,9 @@ impl Chat {
         }
         let model = self.model(cx);
         let effort = self.thread.read(|thread| thread.record().effort.clone());
-        let picker = cx.new(|cx| ModelPicker::new(model, window, cx).with_effort(effort));
+        let picker = cx.new(|cx| {
+            ModelPicker::new(model, self.computer.clone(), window, cx).with_effort(effort)
+        });
         cx.subscribe_in(&picker, window, |this, source, pick: &Picked, w, cx| {
             if !matches!(&this.picker, Some(Picker::Model(open)) if open == source) {
                 return;
@@ -88,8 +91,8 @@ impl Chat {
     /// The permissions are beside it.
     pub(super) fn selector(&self, cx: &mut Context<Self>) -> ContainerQuery {
         let model = self.model(cx);
-        let mut title = models::name(&model, cx);
-        let catalog = cx.global::<Catalog>();
+        let catalog = self.catalog(cx);
+        let mut title = catalog.name(&model);
         let other = |thread: &Thread| {
             thread.busy() && thread.resolve(catalog, thread.active_choice()) != model
         };
@@ -97,7 +100,7 @@ impl Chat {
             title = format!("Next · {title}");
         }
         let effort = self.thread.read(|thread| thread.record().effort.clone());
-        let gauge = Gauge::read(&model, effort.as_deref(), cx)
+        let gauge = Gauge::read(&model, effort.as_deref(), catalog)
             .ok()
             .filter(|gauge| gauge.level.is_some());
         let level = gauge.as_ref().and_then(|gauge| gauge.level.clone());
@@ -206,7 +209,41 @@ impl Chat {
         cx.notify();
     }
 
+    fn fresh_bar(&self, says: String, index: usize, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .text_size(ui::pt(12.))
+            .text_color(ui::MUTED)
+            .flex_shrink_0()
+            .child(div().min_w_0().flex_1().child(says))
+            .child(
+                button("fresh-session", "Start fresh")
+                    .small()
+                    .acts_on(Serial(index))
+                    .on_click(cx.listener(|this, &Serial(index), w, cx| {
+                        let fresh = this.thread.desk(Action::StartFresh(index));
+                        // Another computer that can't be reached says so.
+                        this.follow_quiet(cx);
+                        if fresh.is_ok() {
+                            this.focus_draft(w, cx);
+                            cx.notify();
+                        }
+                    })),
+            )
+    }
+
     pub(super) fn handoff_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if self.computer.is_some() {
+            // All that another computer says of a session is that it is lost.
+            let turn = self.thread.read(|thread| {
+                let lost = thread.session_lost() && !thread.busy();
+                lost.then(|| thread.record().session.turns().len())
+            })?;
+            let offered = self.allows(&Action::StartFresh(turn));
+            return offered.then(|| self.fresh_bar(WITHOUT_SESSION.into(), turn, cx));
+        }
         let (index, last, lost, imported) = self.thread.read(|thread| {
             let record = thread.record();
             let (&index, last) = record.sources.last_key_value()?;
@@ -220,35 +257,13 @@ impl Chat {
                 return None;
             }
             let says = match lost {
-                true => "Go on without the old session".into(),
+                true => WITHOUT_SESSION.into(),
                 false => format!(
                     "Send to resume the original {} chat",
                     last.model.provider.name()
                 ),
             };
-            return Some(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .text_size(ui::pt(12.))
-                    .text_color(ui::MUTED)
-                    .flex_shrink_0()
-                    .child(div().min_w_0().flex_1().child(says))
-                    .child(
-                        button("fresh-session", "Start fresh")
-                            .small()
-                            .acts_on(Serial(index))
-                            .on_click(cx.listener(|this, &Serial(index), w, cx| {
-                                let fresh = this.thread.desk(Action::StartFresh(index));
-                                if fresh.is_ok() {
-                                    this.follow_quiet(cx);
-                                    this.focus_draft(w, cx);
-                                    cx.notify();
-                                }
-                            })),
-                    ),
-            );
+            return Some(self.fresh_bar(says, index, cx));
         }
         Some(
             div()

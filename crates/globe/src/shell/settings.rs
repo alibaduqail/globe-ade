@@ -37,6 +37,14 @@ impl Panel {
         Self::Shortcuts,
     ];
 
+    pub(super) fn visible_title(self, connect: bool) -> &'static str {
+        if self == Self::Phone && connect {
+            "Phones and computers"
+        } else {
+            self.title()
+        }
+    }
+
     pub(super) fn title(self) -> &'static str {
         match self {
             Self::Appearance => "Appearance",
@@ -68,7 +76,11 @@ impl Panel {
 impl Shell {
     pub(super) fn focus_page(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.mark_read(window, cx);
-        if self.profile.is_some() || self.commands.is_some() || self.finder.is_some() {
+        if self.profile.is_some()
+            || self.commands.is_some()
+            || self.finder.is_some()
+            || self.asking.read(cx).is_open()
+        {
             return;
         }
         if self.panel.is_none()
@@ -156,6 +168,7 @@ impl Shell {
 
     pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.phone.update(cx, |phone, cx| phone.cancel_pairing(cx));
+        self.connect.update(cx, |connect, cx| connect.close(cx));
         self.dial.cancel();
         self.scan = None;
         self.picker = None;
@@ -181,6 +194,7 @@ impl Shell {
         self.profile = None;
         if self.panel == Some(Panel::Phone) {
             self.phone.update(cx, |phone, cx| phone.cancel_pairing(cx));
+            self.connect.update(cx, |connect, cx| connect.close(cx));
         }
         self.panel = Some(panel);
         self.name_field = (panel == Panel::Username).then(|| self.name_field(window, cx));
@@ -225,6 +239,7 @@ impl Shell {
 
     fn navigation(&self, panel: Panel, width: Pixels, cx: &mut Context<Self>) -> Div {
         let project = &self.spaces[self.active].project;
+        let connect = self.connect.read(cx).is_set_up();
         div()
             .debug_selector(|| "sidebar".into())
             .w(width)
@@ -252,7 +267,7 @@ impl Shell {
                     .filter(|item| *item != Panel::Username || self.host.apart())
                     .map(|item| {
                         let (id, icon) = item.mark();
-                        button(id, item.title())
+                        button(id, item.visible_title(connect))
                             .quiet()
                             .selected(item == panel)
                             .bg(if item == panel {
@@ -268,7 +283,7 @@ impl Shell {
                             .text_size(px(14.))
                             .when(item != panel, |s| s.font_weight(FontWeight::NORMAL))
                             .child(icon.draw(px(18.), rgba(0xffffffe6)))
-                            .child(item.title())
+                            .child(item.visible_title(connect))
                             .acts_on(Fixed)
                             .on_click(cx.listener(move |this, _, w, cx| {
                                 this.select_panel(item, w, cx);
@@ -313,7 +328,7 @@ impl Shell {
         let title = if self.profile.is_some() {
             "Edit space"
         } else {
-            panel.title()
+            panel.visible_title(self.connect.read(cx).is_set_up())
         };
         let mut heading = div()
             .w_full()
@@ -329,13 +344,15 @@ impl Shell {
             );
         let body = match panel {
             Panel::Appearance => {
-                heading = heading.child(
-                    button("reset-theme", "Reset theme")
-                        .acts_on(self.spaces[self.active].id())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.set_theme(Theme::for_space(this.active), cx)
-                        })),
-                );
+                if !self.spaces[self.active].is_elsewhere() {
+                    heading = heading.child(
+                        button("reset-theme", "Reset theme")
+                            .acts_on(self.spaces[self.active].id())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_theme(Theme::for_space(this.active), cx)
+                            })),
+                    );
+                }
                 self.appearance(theme, compact, cx)
             }
             Panel::Spaces => {
@@ -371,6 +388,9 @@ impl Shell {
                     }),
                 ));
                 div().w_full().child(self.subscriptions.clone())
+            }
+            Panel::Phone if self.connect.read(cx).is_set_up() => {
+                div().w_full().child(self.connect.clone())
             }
             Panel::Phone => div().w_full().child(self.phone.clone()),
             Panel::Username => self.username_view(cx),
@@ -435,10 +455,11 @@ impl Shell {
             )
     }
 
-    /// The place next to `index` in the order of the spaces, unless it's at the end.
+    /// The place next to `index` in the order of this computer's spaces, unless
+    /// it's at the end.
     fn beside(&self, index: usize, direction: isize) -> Option<usize> {
         let to = index.checked_add_signed(direction)?;
-        (to < self.spaces.len()).then_some(to)
+        (to < self.own_spaces()).then_some(to)
     }
 
     fn move_space(&mut self, space: EntityId, direction: isize, cx: &mut Context<Self>) {
@@ -458,7 +479,8 @@ impl Shell {
 
     fn space_list(&self, cx: &mut Context<Self>) -> Div {
         let instructions = "Use the arrows to change swipe order. Removing a space keeps its files and threads. Add the folder again to get its threads, look and commands back.";
-        let rows = self.spaces.iter().enumerate().map(|(index, space)| {
+        let own = self.own_spaces();
+        let rows = self.spaces[..own].iter().enumerate().map(|(index, space)| {
             let project = &space.project;
             let active = index == self.active;
             let path = ui::path(&project.root).replace(['\n', '\r'], " ");
@@ -525,7 +547,7 @@ impl Shell {
                     )
             };
             let mut controls = div().flex().items_center().gap(px(5.));
-            if self.spaces.len() > 1 {
+            if own > 1 {
                 controls = controls
                     .child(arrow("space-up", glyph::UP, -1))
                     .child(arrow("space-down", glyph::DOWN, 1));
@@ -538,7 +560,7 @@ impl Shell {
                             .acts_on(space.id())
                             .on_click(cx.listener(|this, _, w, cx| this.open_profile(w, cx))),
                     )
-                    .when(self.spaces.len() > 1, |s| {
+                    .when(own > 1, |s| {
                         s.child(
                             button("remove", "Remove")
                                 .name(format!("Remove {}", project.name()))
@@ -585,6 +607,19 @@ impl Shell {
                     .child(instructions),
             )
             .children(rows)
+            .when(!self.others.computers.is_empty(), |list| {
+                list.child(
+                    div()
+                        .debug_selector(|| "elsewhere-note".into())
+                        .line_height(px(20.))
+                        .text_color(rgb(0xb5b4bf))
+                        .mt(px(16.))
+                        .child(
+                            "Spaces of your other computers are changed there. You find them \
+                             in the list below the name of the space.",
+                        ),
+                )
+            })
     }
 
     fn appearance(&self, theme: Theme, compact: bool, cx: &mut Context<Self>) -> Div {
@@ -628,7 +663,9 @@ impl Shell {
             .flex_col()
             .child(preview)
             .child(div().h(px(12.)));
-        for (name, selected) in [("Top", theme.top), ("Bottom", theme.bottom)] {
+        let place = self.spaces[self.active].computer_name(cx);
+        let hues = [("Top", theme.top), ("Bottom", theme.bottom)];
+        for (name, selected) in hues.into_iter().filter(|_| place.is_none()) {
             controls = controls.child(
                 div()
                     .w_full()
@@ -676,7 +713,18 @@ impl Shell {
             );
         }
         controls
-            .child(self.dither_control(theme, compact, cx))
+            .map(|view| match place {
+                Some(computer) => view.child(
+                    div()
+                        .debug_selector(|| "elsewhere-colors".into())
+                        .py(px(16.))
+                        .text_color(ui::MUTED)
+                        .child(format!(
+                            "You choose the colors of this space on {computer}."
+                        )),
+                ),
+                None => view.child(self.dither_control(theme, compact, cx)),
+            })
             .child(self.text_size_row(cx))
             .child(self.motion_row(cx))
             .when(!cfg!(target_os = "linux"), |view| {

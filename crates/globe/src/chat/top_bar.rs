@@ -47,17 +47,17 @@ impl Chat {
             .thread
             .read(|thread| (thread.open(), thread.record().pinned, thread.can_settle()));
         let mut name = Vec::new();
-        if is_open && idle {
+        if is_open && idle && self.allows(&Action::TogglePin) {
             let title = if pinned { "Unpin" } else { "Pin" };
             name.push(line("pin", title, |chat, _, cx| chat.toggle_pin(cx)));
         }
-        if idle {
+        if idle && self.allows(&Action::Rename(String::new())) {
             name.push(line("rename", "Rename…", |chat, w, cx| {
                 chat.start_rename(w, cx)
             }));
         }
         let mut tools = Vec::new();
-        if !archived {
+        if !archived && self.has_folder() {
             tools.push(line("run", "Run commands", |chat, w, cx| {
                 chat.open_tool(Tool::Run, w, cx)
             }));
@@ -67,18 +67,20 @@ impl Chat {
                 }));
             }
         }
-        tools.push(line("show-worktree", open::SHOW, |chat, _, cx| {
-            chat.hand_over(open::Task::Show, cx)
-        }));
-        if let Some(editor) = open::editor(cx) {
-            tools.push(line("edit-folder", editor.title, |chat, _, cx| {
-                if let Some(editor) = open::editor(cx) {
-                    chat.hand_over(|folder| open::Task::Edit(editor, folder, None), cx);
-                }
+        if self.has_folder() {
+            tools.push(line("show-worktree", open::SHOW, |chat, _, cx| {
+                chat.hand_over(open::Task::Show, cx)
             }));
+            if let Some(editor) = open::editor(cx) {
+                tools.push(line("edit-folder", editor.title, |chat, _, cx| {
+                    if let Some(editor) = open::editor(cx) {
+                        chat.hand_over(|folder| open::Task::Edit(editor, folder, None), cx);
+                    }
+                }));
+            }
         }
         let mut end = Vec::new();
-        if can_settle {
+        if can_settle && self.allows(&Action::ToggleSettled) {
             let title = if self.thread.settled() {
                 "Reopen"
             } else {
@@ -90,7 +92,7 @@ impl Chat {
             });
         }
         // The bar itself has Restore.
-        if !archived {
+        if !archived && self.allows(&Action::ToggleArchive) {
             end.push(Line {
                 enabled: !self.thread.read(|thread| thread.at_work()),
                 ..line("archive", "Archive", |chat, w, cx| {
@@ -226,7 +228,7 @@ impl Chat {
                 .min_w_0()
                 .child(self.name_button(window, cx)),
         )
-        .when(archived, |bar| {
+        .when(archived && self.allows(&Action::ToggleArchive), |bar| {
             bar.child(
                 button("archive", "Restore")
                     .small()
@@ -237,7 +239,7 @@ impl Chat {
         .children(Self::threads_button(cx))
         .children(self.commands_button(cx))
         .children(self.changes_button(cx))
-        .when(tools && !archived, |bar| {
+        .when(tools && !archived && self.has_folder(), |bar| {
             bar.child(self.tool_icon(
                 "files",
                 "Files",
@@ -318,9 +320,11 @@ impl Chat {
     }
 
     fn changes_button(&self, cx: &mut Context<Self>) -> Option<Button> {
-        let shown = self.thread.read(|thread| {
-            thread.record().worktree().is_some() && !thread.busy() && !thread.archived()
-        });
+        let shown = self.shows_changes()
+            || self.has_folder()
+                && self.thread.read(|thread| {
+                    thread.record().worktree().is_some() && !thread.busy() && !thread.archived()
+                });
         shown.then(|| {
             button("git-changes", "Changes")
                 .small()

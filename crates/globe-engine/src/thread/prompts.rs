@@ -19,7 +19,9 @@ pub(super) const LEFT_RUNNING: &str = "Something still runs in the background wi
 
 fn not_installed(provider: Provider) -> String {
     let name = provider.name();
-    format!("{name} isn’t installed. You can set it up under {ACCOUNTS}.")
+    format!(
+        "{name} isn’t installed on the computer where this agent runs. You can set it up there under {ACCOUNTS}."
+    )
 }
 
 impl Thread {
@@ -88,15 +90,15 @@ impl Thread {
             return Ok(());
         }
         if let Some((id, asked)) = submission.id.take() {
-            return self.record_delivery(id, asked, Purpose::Prompt(submission));
+            return self.record_delivery(id, asked, Purpose::Prompt(Box::new(submission)));
         }
         // On disk before the agent has it, or a crash would make Resume send it
         // twice without a word.
         if self.record.queue.sending && self.archive.is_some() {
-            return self.record_first(Purpose::Prompt(submission));
+            return self.record_first(Purpose::Prompt(Box::new(submission)));
         }
-        match self.in_workspace(Purpose::Prompt(submission))? {
-            Some((cwd, Purpose::Prompt(submission))) => self.submit_in(catalog, cwd, submission),
+        match self.in_workspace(Purpose::Prompt(Box::new(submission)))? {
+            Some((cwd, Purpose::Prompt(submission))) => self.submit_in(catalog, cwd, *submission),
             _ => Ok(()),
         }
     }

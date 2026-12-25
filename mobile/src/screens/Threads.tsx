@@ -1,4 +1,5 @@
-// The list: what needs the user, what runs, the rest, and the settled ones.
+// The list: what needs the user, what runs, the rest, and the settled and
+// archived ones.
 
 import type { CompositeScreenProps } from '@react-navigation/native';
 import type { NativeBottomTabScreenProps } from '@react-navigation/bottom-tabs/unstable';
@@ -13,10 +14,10 @@ import {
   View,
   useWindowDimensions,
 } from 'react-native';
+import { computerOf } from '../client.ts';
 import {
   STATE_COLORS,
   ago,
-  newThreadRows,
   nextStep,
   sections,
   visible,
@@ -24,6 +25,8 @@ import {
   type PromptRow,
   type Section,
 } from '../present.ts';
+import { computerFor, computerNames, listLine, startingRows } from '../present-connect.ts';
+import { offers } from '../present-organize.ts';
 import type { Space, Thread } from '../protocol.ts';
 import { isRunning, stateLabel } from '../threads.ts';
 import { Button, ChipFace, ConnectionStrip, FindField, SpaceBadge } from '../ui/common.tsx';
@@ -40,11 +43,12 @@ type Props = CompositeScreenProps<
   NativeStackScreenProps<Routes>
 >;
 
-const FOLDED: ReadonlySet<string> = new Set(['Settled']);
+const FOLDED: ReadonlySet<string> = new Set(['Settled', 'Archived']);
 
 export function ThreadsScreen({ navigation, route }: Props) {
   const state = useClient();
-  const { connection, spaces, threads, listLive, outbox } = state;
+  const { connection, computers, spaces, threads, listLive } = state;
+  const names = computerNames(computers);
   const filter = route.params?.space;
   /** What to look for, or null while the field isn't there. */
   const [find, setFind] = useState<string | null>(null);
@@ -52,7 +56,8 @@ export function ThreadsScreen({ navigation, route }: Props) {
   const now = useMinute();
   useEffect(() => client.openList(), []);
 
-  const refused = connection.phase === 'refused';
+  // Another computer may still have threads to show.
+  const refused = computers.length < 2 && connection.phase === 'refused';
   useLayoutEffect(() => {
     navigation.setOptions({
       ...pageTitle('Globe'),
@@ -70,7 +75,7 @@ export function ThreadsScreen({ navigation, route }: Props) {
     });
   }, [navigation, refused]);
 
-  if (connection.phase === 'refused') {
+  if (refused && connection.phase === 'refused') {
     const { refusal } = connection;
     return (
       <View style={[styles.screen, styles.middle]}>
@@ -90,8 +95,10 @@ export function ThreadsScreen({ navigation, route }: Props) {
   const space = new Map(spaces.map((s) => [s.id, s]));
   // A space that was removed filters nothing.
   const chosen = filter && space.has(filter) ? filter : null;
-  const groups = sections(threads, chosen, find ?? '');
-  const starting = newThreadRows(outbox, connection.phase === 'connected');
+  const groups = sections(threads, chosen, find ?? '', (thread) =>
+    offers(computerFor(state, thread.id), 'organize'),
+  );
+  const starting = startingRows(state);
   const nothingYet = !listLive && spaces.length === 0;
   // A search shows what it found, also in a folded group.
   const isFolded = (section: { title: string }) => !find && folded.has(section.title);
@@ -129,7 +136,11 @@ export function ThreadsScreen({ navigation, route }: Props) {
       ItemSeparatorComponent={Separator}
       ListHeaderComponent={
         <View style={styles.top}>
-          <ConnectionStrip state={state} live={listLive} retry={client.retry} />
+          <ConnectionStrip
+            line={listLine(state, now)}
+            retry={client.retry}
+            account={() => navigation.navigate('Account')}
+          />
           {find === null ? null : (
             <FindField
               label="Find a thread"
@@ -141,6 +152,7 @@ export function ThreadsScreen({ navigation, route }: Props) {
           {spaces.length > 1 ? (
             <Filter
               spaces={spaces}
+              names={names}
               chosen={chosen}
               choose={(id) => navigation.setParams({ space: id })}
             />
@@ -169,6 +181,7 @@ export function ThreadsScreen({ navigation, route }: Props) {
         <Row
           thread={item}
           space={space.get(item.space)}
+          computer={names.get(computerOf(item.id))}
           when={ago(item.active_ms, now)}
           open={() => navigation.navigate('Thread', { id: item.id })}
         />
@@ -208,10 +221,13 @@ const Separator = () => <View style={styles.separator} />;
 
 function Filter({
   spaces,
+  names,
   chosen,
   choose,
 }: {
   spaces: Space[];
+  /** Of the computers, if there are several. */
+  names: Map<string, string>;
   chosen: string | null;
   choose: (space: string | undefined) => void;
 }) {
@@ -226,6 +242,7 @@ function Filter({
           { label: 'All spaces', on: !space, onPress: () => choose(undefined) },
           ...spaces.map((s) => ({
             label: visible(s.name),
+            detail: names.get(computerOf(s.id)),
             on: s.id === chosen,
             mark: <SpaceBadge space={s} />,
             onPress: () => choose(s.id),
@@ -276,11 +293,14 @@ function GroupHeading({
 const Row = memo(function Row({
   thread,
   space,
+  computer,
   when,
   open,
 }: {
   thread: Thread;
   space: Space | undefined;
+  /** Its name, if there are several. */
+  computer: string | undefined;
   /** When something last happened in it. */
   when: string;
   open: () => void;
@@ -295,6 +315,7 @@ const Row = memo(function Row({
   const bright = thread.unread || thread.needs_attention;
   const spoken = [
     title,
+    computer && `on ${computer}`,
     spaceName,
     word,
     thread.needs_attention && 'needs you',
@@ -342,7 +363,7 @@ const Row = memo(function Row({
         </View>
         <View style={styles.line}>
           <Text numberOfLines={1} ellipsizeMode="middle" style={[type.small, styles.grow]}>
-            {[spaceName, branch].filter(Boolean).join(' · ')}
+            {[computer, spaceName, branch].filter(Boolean).join(' · ')}
           </Text>
           {thread.pinned ? <Icon name="pin" size={13} /> : null}
         </View>

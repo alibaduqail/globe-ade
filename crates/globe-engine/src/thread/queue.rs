@@ -1,6 +1,8 @@
 //! Prompts written during a reply. They go out one at a time, while each reply ends well.
 
-use super::{Effect, Message, Refusal, Thread, checkout::Preparation, submission::Submission};
+use super::{
+    Effect, Message, Refusal, State, Thread, checkout::Preparation, submission::Submission,
+};
 use crate::{
     history::{Delivered, Delivery},
     models::Catalog,
@@ -130,8 +132,27 @@ impl Queue {
 
     /// All of the message with this number, while it waits.
     pub fn message(&self, number: usize) -> Option<&Message> {
+        Some(self.waiting(number)?.entry().1)
+    }
+
+    pub(super) fn waiting(&self, number: usize) -> Option<&Submission> {
         let place = self.place(number)?;
-        Some(self.messages[place].prompt.entry().1)
+        Some(&self.messages[place].prompt)
+    }
+
+    /// What each waiting prompt is called, in order. Other computers use this
+    /// name, because the number is another one after a restart.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.messages
+            .iter()
+            .map(|waiting| waiting.prompt.name.as_str())
+    }
+
+    /// The number of the prompt with this name.
+    pub(crate) fn number(&self, name: &str) -> Option<usize> {
+        let mut messages = self.messages.iter();
+        let found = messages.find(|waiting| waiting.prompt.name == name)?;
+        Some(found.number)
     }
 
     /// Every waiting prompt, with the change id of a remote client's.
@@ -162,7 +183,7 @@ impl Thread {
         self.queue_refusal().is_none()
     }
 
-    fn queue_refusal(&self) -> Option<Refusal> {
+    pub(super) fn queue_refusal(&self) -> Option<Refusal> {
         let step = self.preparing.as_ref();
         if self.stopping {
             Some(Refusal::Stopping)
@@ -184,13 +205,47 @@ impl Thread {
             })
         ) {
             Some(Refusal::Answering)
-        } else if !self.record.session.turn_open()
-            || self.record.session.status() == Status::Interrupting
-        {
+        } else if !self.takes_follow_up() {
             Some(Refusal::Idle)
         } else {
             None
         }
+    }
+
+    fn takes_follow_up(&self) -> bool {
+        match &self.far {
+            Some(far) => matches!(far.state, State::Running | State::Waiting),
+            None => {
+                self.record.session.turn_open()
+                    && self.record.session.status() != Status::Interrupting
+            }
+        }
+    }
+
+    /// Shows the queue of a thread on another computer: each message, and its
+    /// name if that computer gives them names.
+    pub(super) fn show_queue(
+        &mut self,
+        catalog: &Catalog,
+        paused: bool,
+        messages: Vec<(Option<String>, Message)>,
+    ) {
+        let mut queue = Queue {
+            next: self.record.queue.next,
+            paused,
+            ..Queue::default()
+        };
+        for (name, message) in messages {
+            let mut prompt = Submission::new(self, catalog, message);
+            prompt.name = name.unwrap_or(prompt.name);
+            let known = self.record.queue.number(&prompt.name);
+            queue.join(prompt);
+            // A button that was drawn beside this message still acts on it.
+            if let (Some(known), Some(last)) = (known, queue.messages.back_mut()) {
+                last.number = known;
+            }
+        }
+        self.record.queue = queue;
     }
 
     /// Adds a follow-up to the running reply.
@@ -366,7 +421,7 @@ impl Thread {
         }
     }
 
-    /// Gives a message other words. It keeps its pictures and its place, and goes to the model,
+    /// Gives a message other words. It keeps its pictures, name and place, and goes to the model,
     /// effort and permissions selected now, as if it had been written again.
     pub fn rewrite_queued(
         &mut self,
@@ -384,6 +439,7 @@ impl Thread {
         let mut prompt = Submission::new(self, catalog, message);
         let old = &mut self.record.queue.messages[place].prompt;
         prompt.id = old.id.take();
+        prompt.name = std::mem::take(&mut old.name);
         *old = prompt;
         self.save();
         Ok(())

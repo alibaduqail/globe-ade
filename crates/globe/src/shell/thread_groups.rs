@@ -600,7 +600,7 @@ impl Shell {
                     .id(("thread-status", id))
                     .debug_selector(move || format!("thread-status-{i}"))
                     .flex_shrink_0()
-                    .child(mark.icon(px(15.), cx))
+                    .child(mark.icon(px(15.), space.is_reached(cx), cx))
             }))
             .on_mouse_down(
                 MouseButton::Right,

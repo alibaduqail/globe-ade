@@ -56,7 +56,7 @@ string_id! {
 pub struct BlockId(u64);
 
 impl BlockId {
-    pub(crate) fn new(n: u64) -> Self {
+    pub fn new(n: u64) -> Self {
         Self(n)
     }
 
@@ -862,6 +862,28 @@ impl Session {
             retry: self.retry,
         } = passing;
         self
+    }
+
+    /// Gives a copy the open requests alone.
+    pub fn with_requests(mut self, requests: Vec<Request>) -> Self {
+        self.requests = requests;
+        self
+    }
+
+    /// Changes a copy of a session that hears of turns instead of events, as
+    /// one on another computer does. `newest` is the largest block id in it
+    /// from now on.
+    pub fn edit_copy<T>(
+        &mut self,
+        newest: BlockId,
+        edit: impl FnOnce(&mut Vec<Arc<Turn>>) -> T,
+    ) -> T {
+        self.next_seq = self.next_seq.saturating_add(1);
+        let result = edit(&mut self.turns.list);
+        self.turns.last_block = Some(newest);
+        self.turns.first_open = 0;
+        self.turns.skip_finished();
+        result
     }
 
     /// Replay a saved exchange without reviving tool calls or permission requests.

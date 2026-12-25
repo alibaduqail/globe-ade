@@ -1,7 +1,7 @@
 use super::{Page, Shell, Space, startup::Threads, status::Twins, thread_groups::Row};
 use crate::{
     chat::{
-        Changed, Chat, Closing, Focused, Settled, Summary,
+        Changed, Chat, Closing, Focused, Home, Settled, Summary,
         instructions::Instruct,
         scratch::{OpenAccounts, OpenProject, StartProject},
         threads::{FoundRepository, ToggleThreads},
@@ -296,17 +296,22 @@ impl Shell {
         &self,
         record: Record,
         project: &crate::spaces::Project,
-        environment: Entity<crate::environment::Environment>,
-        graph: Entity<crate::graph::Graph>,
+        home: Home,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<Chat> {
         // This runs for every saved thread. Listen here only to the chat itself.
         // What an open chat needs goes in `Shown`.
+        let engine = home
+            .computer
+            .as_ref()
+            .map(|computer| computer.read(cx).engine.clone())
+            .unwrap_or_else(|| self.engine.clone());
         let chat = cx.new(|cx| {
             let default = project.profile.model.clone();
-            let mut chat = Chat::with_default(&self.engine, record, default, environment, graph);
-            if project.instructions.is_some() {
+            let local = home.computer.is_none();
+            let mut chat = Chat::with_default(&engine, record, default, home);
+            if local && project.instructions.is_some() {
                 chat.set_instructions(project.instructions, cx);
             }
             chat
@@ -378,8 +383,8 @@ impl Shell {
         })
         .detach();
         cx.subscribe(&chat, |shell, chat, _: &FoundRepository, cx| {
-            let mut spaces = shell.spaces.iter();
-            if let Some(space) = spaces.find(|space| space.threads.contains(&chat)) {
+            let mut own = shell.spaces[..shell.own_spaces()].iter();
+            if let Some(space) = own.find(|space| space.threads.contains(&chat)) {
                 space.board.update(cx, |board, _| board.link());
             }
         })
@@ -428,14 +433,7 @@ impl Shell {
             return;
         }
         // The engine has it already, so the chat takes it from there.
-        let chat = self.chat(
-            record,
-            &space.project,
-            space.environment.clone(),
-            space.graph.clone(),
-            window,
-            cx,
-        );
+        let chat = self.chat(record, &space.project, space.home(), window, cx);
         self.spaces[i].threads.insert(0, chat);
         self.spaces[i].selected += 1;
         cx.notify();
@@ -532,16 +530,35 @@ impl Shell {
         }
         // A space nobody has opened since this was recorded counts as used when
         // one of its threads was.
-        let used = records.iter().map(|record| record.updated_ms).max();
+        let used = records
+            .iter()
+            .map(|record| record.updated_ms)
+            .max()
+            .unwrap_or_default();
+        self.show_threads(i, records, used, window, cx);
+    }
+
+    /// Lists threads that the space doesn't have yet. `used` is when one of them
+    /// last was, in milliseconds since 1970.
+    pub(super) fn show_threads(
+        &mut self,
+        i: usize,
+        records: Vec<Record>,
+        used: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let elsewhere = self.spaces[i].is_elsewhere();
         let width = self.sidebar_size(window).width;
         let shown = self.shown_spaces(width, cx);
         let project = &mut self.spaces[i].project;
-        project.used_ms = project.used_ms.max(used.unwrap_or_default());
+        project.used_ms = project.used_ms.max(used);
         let switched = shown != self.shown_spaces(width, cx);
         let project = &self.spaces[i].project;
         let last = project.last_thread.as_deref();
-        let shows =
-            |r: &Record| !r.archived && (!r.bare() || project.groups.members(&r.id).is_some());
+        let grouped = |r: &Record| project.groups.members(&r.id).is_some();
+        // The turns of a thread elsewhere aren't here yet, so it only looks bare.
+        let shows = |r: &Record| !r.archived && (elsewhere || !r.bare() || grouped(r));
         let newest = records
             .iter()
             .position(|r| shows(r) && Some(r.id.as_str()) == last)
@@ -553,13 +570,11 @@ impl Shell {
         let project = &self.spaces[i].project;
         let chats = records
             .into_iter()
-            .map(|record| {
-                let environment = self.spaces[i].environment.clone();
-                let graph = self.spaces[i].graph.clone();
-                self.chat(record, project, environment, graph, window, cx)
-            })
+            .map(|record| self.chat(record, project, self.spaces[i].home(), window, cx))
             .collect::<Vec<_>>();
-        self.engine.loaded(&self.spaces[i].project.root);
+        if !elsewhere {
+            self.engine.loaded(&self.spaces[i].project.root);
+        }
         // The switcher shows what is going on in every space, but a thread read
         // from disk has no agent. The rest of a space only shows while it is
         // visible, unless its age brings it into the switcher.
@@ -582,6 +597,10 @@ impl Shell {
             if active_chat {
                 self.focus_page(window, cx);
             }
+        } else if elsewhere {
+            // Started there meanwhile, so they are the newest.
+            space.selected += chats.len();
+            space.threads.splice(0..0, chats);
         } else {
             space.threads.extend(chats);
             space.restore_groups(cx);
@@ -610,6 +629,7 @@ impl Shell {
         space.reveal_selected(cx);
         let id = space.threads[space.selected].read(cx).id().to_owned();
         space.project.last_thread = Some(id);
+        self.clear_lost(self.active, window, cx);
         self.save();
         self.watch_selected(cx);
         self.show(Page::Chat, window, cx);
@@ -628,8 +648,7 @@ impl Shell {
         let chat = self.chat(
             Record::new(space.project.root.clone()),
             &space.project,
-            space.environment.clone(),
-            space.graph.clone(),
+            space.home(),
             window,
             cx,
         );

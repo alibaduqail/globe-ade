@@ -1,7 +1,7 @@
 //! What someone sees who skipped the welcome, or has no CLI yet.
 use super::{Shell, click};
 use crate::{
-    accounts::{Provider, Status},
+    accounts::{Account, Provider},
     chat::Chat,
     shell::{Space, Startup, welcome::Step},
     spaces::{Project, Settings},
@@ -202,8 +202,8 @@ fn a_missing_agent_is_noticed_while_the_page_is_open(cx: &mut TestAppContext) {
     let accounts = shell.read_with(cx, |shell, _| shell.subscriptions.clone());
     let missing = |cx: &mut VisualTestContext| {
         accounts.update(cx, |view, cx| {
-            view.checked(Provider::Claude, Status::Missing, cx);
-            view.checked(Provider::Codex, Status::Missing, cx);
+            view.checked(Provider::Claude, Account::Missing, cx);
+            view.checked(Provider::Codex, Account::Missing, cx);
             view.asked.clear();
         });
         cx.run_until_parked();
@@ -243,8 +243,8 @@ fn come_back(cx: &mut VisualTestContext) {
 /// Sets both rows, then returns what Globe looked at again on return.
 fn looked_at_on_return(
     shell: &Entity<Shell>,
-    claude: Status,
-    codex: Status,
+    claude: Account,
+    codex: Account,
     cx: &mut VisualTestContext,
 ) -> Vec<Provider> {
     let accounts = shell.read_with(cx, |shell, _| shell.subscriptions.clone());
@@ -259,8 +259,8 @@ fn looked_at_on_return(
 
 #[gpui::test]
 fn returning_to_globe_looks_again_for_what_was_missing_or_signed_out(cx: &mut TestAppContext) {
+    use Account::{Missing, SignedIn, SignedOut};
     use Provider::{Claude, Codex};
-    use Status::{Missing, SignedIn, SignedOut};
     let data = tempfile::tempdir().unwrap();
     let (shell, cx) = open(cx, data.path(), "Atlas");
     let in_ = SignedIn(None);
@@ -314,12 +314,12 @@ fn with_no_cli_the_accounts_page_says_to_install_one(cx: &mut TestAppContext) {
         });
         cx.run_until_parked();
     };
-    report(Status::Missing, Status::Missing, cx);
+    report(Account::Missing, Account::Missing, cx);
     assert!(cx.debug_bounds("needs-cli").is_some());
     // The answer stays on screen while Globe looks again.
     come_back(cx);
     assert!(cx.debug_bounds("needs-cli").is_some());
-    report(Status::SignedOut, Status::Missing, cx);
+    report(Account::SignedOut, Account::Missing, cx);
     assert!(cx.debug_bounds("needs-cli").is_none());
     assert!(cx.debug_bounds("sign-in-Claude Code").is_some());
 }
@@ -337,11 +337,11 @@ fn a_new_sign_in_lists_the_models_again(cx: &mut TestAppContext) {
         accounts.update(cx, |view, cx| view.checked(Provider::Claude, status, cx));
         asked(cx) - before
     };
-    assert_eq!(report(Status::Missing), 0);
-    assert_eq!(report(Status::SignedOut), 0);
-    assert_eq!(report(Status::SignedIn(Some("Pro"))), 1);
-    assert_eq!(report(Status::SignedIn(Some("Pro"))), 0, "nothing new");
-    assert_eq!(report(Status::ApiKey), 1);
+    assert_eq!(report(Account::Missing), 0);
+    assert_eq!(report(Account::SignedOut), 0);
+    assert_eq!(report(Account::SignedIn(Some("Pro"))), 1);
+    assert_eq!(report(Account::SignedIn(Some("Pro"))), 0, "nothing new");
+    assert_eq!(report(Account::ApiKey), 1);
 }
 
 #[gpui::test]

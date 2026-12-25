@@ -1,0 +1,87 @@
+// The Worker: it limits each address, finds the account a request is for, and
+// hands the request on. Nothing is logged.
+
+import { decode } from '../../mobile/src/connect/bytes.ts';
+import { ticketChallenge } from '../../mobile/src/connect/relay-auth.ts';
+import { JOIN_HEADER, type Joins } from './account.ts';
+import { refusal, type Env } from './env.ts';
+import { signInPages } from './sign-in.ts';
+
+export { Account } from './account.ts';
+export { SignIn } from './sign-in.ts';
+
+const DEVICE_ROUTES = /^\/v1\/(device\?serves=[01]|open\/[\w-]{43}|accept\/[\w-]{22})$/;
+
+/**
+ * What the limits count by: an IPv4 address, or the /64 of an IPv6 one. One
+ * customer often has a whole /48 of those, so that is counted too.
+ */
+function networks(request: Request): { near: string; wide?: string } {
+  const address = request.headers.get('cf-connecting-ip') ?? '';
+  if (!address.includes(':')) return { near: address };
+  const [head = '', tail] = address.split('::');
+  const groups = head.split(':').filter(Boolean);
+  if (tail !== undefined) {
+    const end = tail.split(':').filter(Boolean);
+    groups.push(...Array(Math.max(0, 8 - groups.length - end.length)).fill('0'), ...end);
+  }
+  const numbers = groups.map((group) => parseInt(group, 16));
+  return { near: numbers.slice(0, 4).join(':'), wide: numbers.slice(0, 3).join(':') };
+}
+
+async function isFree(request: Request, near: RateLimit, wide: RateLimit): Promise<boolean> {
+  const keys = networks(request);
+  if (!(await near.limit({ key: keys.near })).success) return false;
+  return keys.wide === undefined || (await wide.limit({ key: keys.wide })).success;
+}
+
+async function connect(request: Request, env: Env, url: URL): Promise<Response> {
+  if (request.method !== 'GET') return refusal(405, 'invalid', 'Only GET here.');
+  const authorization = request.headers.get('authorization') ?? '';
+  // A new request, so that nothing a caller sent reaches the account but this.
+  const headers = new Headers();
+  const upgrade = request.headers.get('upgrade');
+  if (upgrade) headers.set('upgrade', upgrade);
+
+  let account: string;
+  if (url.pathname === '/v1/join') {
+    const ticket = decode(/^Ticket ([\w-]+)$/.exec(authorization)?.[1], 32);
+    const c = ticket ? ticketChallenge(ticket) : '';
+    const session = ticket && (await env.SIGN_IN.getByName(c).read());
+    if (!session) return refusal(401, 'not_signed_in', 'This sign-in is not done, or has ended.');
+    account = session.account;
+    headers.set(JOIN_HEADER, encodeURIComponent(JSON.stringify({ ...session, c } satisfies Joins)));
+  } else {
+    if (!DEVICE_ROUTES.test(url.pathname + url.search)) {
+      return refusal(404, 'not_found', 'There is nothing here.');
+    }
+    // Only the name of the account so far. The account checks the signature.
+    const claimed = /^Globe ([\w-]{43})\./.exec(authorization)?.[1];
+    if (!claimed) return refusal(401, 'not_listed', 'This device is not on the list.');
+    account = claimed;
+    headers.set('authorization', authorization);
+  }
+  return env.ACCOUNT.getByName(account).fetch(new Request(url, { headers }));
+}
+
+export default {
+  async fetch(request, env): Promise<Response> {
+    const url = new URL(request.url);
+    const pages = url.pathname === '/sign-in' || url.pathname.startsWith('/sign-in/');
+    if (!pages && !url.pathname.startsWith('/v1/')) {
+      return refusal(404, 'not_found', 'There is nothing here.');
+    }
+    const free = pages
+      ? await isFree(request, env.SIGN_IN_LIMIT, env.SIGN_IN_WIDE_LIMIT)
+      : await isFree(request, env.CONNECT_LIMIT, env.CONNECT_WIDE_LIMIT);
+    if (!free) {
+      return refusal(429, 'too_many', 'Too many requests. Wait a minute.');
+    }
+    try {
+      return pages ? await signInPages(request, env, url) : await connect(request, env, url);
+    } catch {
+      // What went wrong may name a person or hold a secret, so it goes nowhere.
+      return refusal(500, 'internal', 'The relay could not do that.');
+    }
+  },
+} satisfies ExportedHandler<Env>;

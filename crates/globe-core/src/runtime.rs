@@ -417,7 +417,7 @@ async fn run(
                         .unwrap_or_else(|| "unexpectedly".into());
                     let _ = output.send(Update::Error(format!(
                     "{name} ended {reason}. Send your message again. If this keeps happening, \
-                     check your sign-in under {ACCOUNTS}."
+                     check whether {name} is signed in, under {ACCOUNTS}."
                 ))).await;
                 }
                 code

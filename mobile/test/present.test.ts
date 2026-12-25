@@ -65,6 +65,11 @@ test('threads are grouped: needs you, running, then the latest', () => {
   ]);
   assert.deepEqual(shown('space-2'), [['Recent', ['elsewhere']]]);
   assert.deepEqual(shown('space-3'), []);
+  assert.deepEqual(
+    sections(list, null, '', () => true).at(-1),
+    { title: 'Archived', data: [list.at(-1)] },
+    'archived threads show where they can be restored',
+  );
 });
 
 test('a search looks at titles and branches, in any case', () => {

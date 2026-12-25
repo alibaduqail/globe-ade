@@ -253,9 +253,26 @@ Agents run in a process of their own, `globe host`, which the window starts. A c
 
 Its short log is `host.log` in Globe's data folder. It holds starts and stops, and no conversation.
 
-## Use Globe from your phone
+## Use Globe on all your devices
 
-**Phone access** lets a phone read your threads, send prompts and answer the agent on this computer. It is off until you turn it on. Phones stay connected when you close the window. The computer has to be awake.
+**Globe Connect** brings your computers, your phone and a server together. Sign in once on each. The projects of your other computers then appear below your own, and on your phone. You read, prompt, answer and stop there as if it ran here. The agents run on the computer that has the project, and go on when you close the window or the laptop that you look from.
+
+Globe Connect needs a small service of its own to find your devices, and there is no public one yet. [The relay](relay/README.md) says how to run yours and how to build Globe with its address. Until then, use a phone through Tailscale as described below.
+
+1. On a computer, open **Settings**, then **Phones and computers**, and sign in with GitHub or Apple in the browser. On a phone, the sign-in is under **Globe Connect** in the app's settings.
+2. Do the same on the next device. Both show six digits. Compare them, and approve the new device on the one that you already have.
+
+Good to know:
+
+- Your chats and prompts are encrypted from one device to the other. The service sees device names, sizes and times, and nothing of what you write. [How it works](docs/globe-connect.md) has the details.
+- Nobody gets in with your GitHub or Apple account alone. A device that you already have must approve each new one.
+- Any of your phones and computers can use the others with all that Globe can do there. If you lose one, remove it at once on the same page of another one. A server can be opened but can't open the others.
+- A computer has to be awake. For agents that never stop, [set up a server](#keep-agents-running-on-a-server).
+- On your phone, a thread's menu shows what the agent changed. Files, the terminal and Run work only on the computer that has the project.
+
+## Use your phone through Tailscale
+
+This works without Globe Connect. **Phone access** lets a phone read your threads, send prompts and answer the agent on this computer. It is off until you turn it on. Phones stay connected when you close the window. The computer has to be awake.
 
 A paired phone can approve commands, and it can start threads on **Full access**, which never ask. It can’t change the permissions of a thread that has started, and its **Allow** is always for one request. While something is allowed for the session, the phone says that some steps run without asking. When you change them on the computer during a reply, the phone names both what the reply runs with and what comes next. Pair only phones that you control.
 
@@ -267,7 +284,7 @@ You need:
 
 Then:
 
-1. On the computer, open **Settings**, then **Phone access**, and turn it on. If something is in the way, the page says what to do.
+1. On the computer, open **Settings**, then **Phone access**, and turn it on. In a build with Globe Connect, it is under **Pair a phone over Tailscale** in **Phones and computers**. If something is in the way, the page says what to do.
 2. Click **Pair a phone**.
 3. In the phone app, scan the QR code, or type the address and the code. A code works once, for 5 minutes.
 
@@ -280,6 +297,10 @@ Good to know:
 - Turning the switch off cuts off every phone and removes the handler. **Stop All Agents and Quit** does the same, and the phones connect again at the next start. After a crash of the host the handler stays until then.
 - On Linux, Tailscale may need `sudo tailscale set --operator=$USER` once.
 - The phone app connects only to `ts.net` names.
+
+## Keep agents running on a server
+
+`globe-server` runs your agents on a Linux machine that is always on, without a window. Your phone and your computers reach it through Globe Connect. [Globe on a server](docs/server.md) says how to set it up.
 
 ## Keyboard shortcuts
 

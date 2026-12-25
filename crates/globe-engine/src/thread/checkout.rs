@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 /// What a folder is being readied for.
 pub(super) enum Purpose {
-    Prompt(Submission),
+    Prompt(Box<Submission>),
     /// Something the owner opens, such as a terminal.
     Folder,
 }
@@ -48,6 +48,19 @@ enum Words {
     Checking,
 }
 
+impl Words {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Opening => "Opening…",
+            Self::Sending => "Sending…",
+            Self::Stopping => "Stopping…",
+            Self::Copying => "Making the copy…",
+            Self::Finishing => "Finishing setup…",
+            Self::Checking => "Checking the copy…",
+        }
+    }
+}
+
 impl Preparation {
     pub fn step(&self) -> Step {
         let words = match self {
@@ -66,14 +79,23 @@ impl Preparation {
     }
 
     pub fn label(&self) -> &'static str {
-        match self.step().words {
-            Words::Opening => "Opening…",
-            Words::Sending => "Sending…",
-            Words::Stopping => "Stopping…",
-            Words::Copying => "Making the copy…",
-            Words::Finishing => "Finishing setup…",
-            Words::Checking => "Checking the copy…",
-        }
+        self.step().words.label()
+    }
+
+    /// The words of a step on another computer. They are Globe's own, so a
+    /// newer one can have some that this one doesn't.
+    pub fn known(step: &str) -> &'static str {
+        let known = [
+            Words::Opening,
+            Words::Sending,
+            Words::Stopping,
+            Words::Copying,
+            Words::Finishing,
+            Words::Checking,
+        ];
+        let known = known.map(Words::label);
+        let found = known.into_iter().find(|known| *known == step);
+        found.unwrap_or("Preparing…")
     }
 
     /// Whether a prompt goes out once this is done.
@@ -234,6 +256,7 @@ impl Thread {
                     && self.record.resume(self.choice()).is_none()
             }))
             && self.record.worktree().is_none()
+            && self.far.is_none()
     }
 
     pub fn target(&self) -> Option<Target> {
@@ -245,8 +268,12 @@ impl Thread {
     }
 
     /// Nothing when the thread has a worktree that Globe cannot locate. It must
-    /// not fall back to the project folder.
+    /// not fall back to the project folder. A thread on another computer has
+    /// no folder here either.
     pub fn workspace(&self) -> Option<Workspace> {
+        if self.far.is_some() {
+            return None;
+        }
         match self.target() {
             Some(target) => Some(Workspace::Worktree(target)),
             None if self.record.worktree().is_some() => None,
@@ -260,7 +287,10 @@ impl Thread {
     }
 
     pub fn branch_name(&self) -> Option<&str> {
-        self.record.worktree().map(|tree| tree.branch.as_str())
+        match &self.far {
+            Some(far) => far.branch.as_deref(),
+            None => self.record.worktree().map(|tree| tree.branch.as_str()),
+        }
     }
 
     /// Shows why the folder could not be readied, and holds the queue.
@@ -453,7 +483,7 @@ impl Thread {
             (Ok(cwd), Some(Purpose::Folder)) => self.effects.push(Effect::Ready(cwd)),
             (Ok(cwd), Some(Purpose::Prompt(submission))) => {
                 // A failure shows in `error`.
-                let _ = self.submit_in(catalog, cwd, submission);
+                let _ = self.submit_in(catalog, cwd, *submission);
             }
             (Err(error), _) => {
                 if !self.busy() {

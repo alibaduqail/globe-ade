@@ -31,6 +31,7 @@ use std::{
 
 mod action;
 mod checkout;
+pub(crate) mod far;
 mod grants;
 mod log;
 mod message;
@@ -47,9 +48,10 @@ pub use action::{Acted, Action, Done};
 use checkout::Preparation;
 #[cfg(feature = "test-support")]
 pub use checkout::disk_lookups;
+use far::Far;
 pub use log::{Change, TurnHeader};
-pub(crate) use message::opening;
 pub use message::{Message, counted};
+pub(crate) use message::{opening, with_pictures};
 pub(crate) use mirror::Live;
 pub use outfit::Outfit;
 pub use queue::Queue;
@@ -190,6 +192,8 @@ pub enum Refusal {
     Unsaved,
     /// A remote client's prompt may or may not have reached the agent.
     Unknown,
+    /// The thread is on another computer, and only that one can do this.
+    Elsewhere,
 }
 
 /// What the owner of a thread has to do after calling it, in this order.
@@ -299,6 +303,8 @@ pub struct Thread {
     lost: bool,
     /// The events applied since a linked window last heard, while one does.
     tap: Option<Vec<Event>>,
+    /// Present in a copy of a thread on another computer.
+    far: Option<Box<Far>>,
 }
 
 // An owner on any OS thread can hold one.
@@ -341,6 +347,7 @@ impl Thread {
             delivered: None,
             log: None,
             tap: None,
+            far: None,
         }
     }
 
@@ -417,6 +424,10 @@ impl Thread {
 
     /// Whether what went wrong is mended where agents are installed and signed in.
     pub fn needs_accounts(&self) -> bool {
+        // The accounts of another computer are set up there.
+        if self.far.is_some() {
+            return false;
+        }
         let names_it = |error: &str| error.contains(ACCOUNTS);
         self.error().is_some_and(names_it)
             || !self.busy()
@@ -502,14 +513,17 @@ impl Thread {
     }
 
     pub fn vacant(&self) -> bool {
-        self.record.vacant() && !self.busy()
+        self.record.vacant() && !self.busy() && !self.exists_elsewhere()
     }
 
     fn needs_attention(&self) -> bool {
         !self.archived()
             && !self.stopping
             && self.pending.is_none()
-            && self.record.session.status() == Status::WaitingOnUser
+            && match &self.far {
+                Some(far) => far.attention,
+                None => self.record.session.status() == Status::WaitingOnUser,
+            }
     }
 
     /// Whether a prompt has to wait.
@@ -518,7 +532,11 @@ impl Thread {
     }
 
     fn replying(&self) -> bool {
-        self.pending.is_some() || self.record.session.turn_open()
+        self.pending.is_some()
+            || match &self.far {
+                Some(far) => far.active(),
+                None => self.record.session.turn_open(),
+            }
     }
 
     /// Whether ending the agent now would end more than an idle process. A
@@ -552,7 +570,10 @@ impl Thread {
             pinned: self.record.pinned,
             archived: self.archived(),
             settled: self.settled(),
-            drafted: self.record.drafted() && self.open() && !self.busy(),
+            drafted: self.record.drafted()
+                && self.open()
+                && !self.busy()
+                && !self.exists_elsewhere(),
             vacant: self.vacant(),
             unread: self.record.unread,
             needs_attention: self.needs_attention(),
@@ -585,6 +606,10 @@ impl Thread {
         if self.replying() {
             if let Some(retry) = session.retry() {
                 return Some(retry.reason.as_str().into());
+            }
+            // The turns of a copy may be old, or not here.
+            if !self.current() {
+                return None;
             }
             let open = |turn: &&Arc<Turn>| !matches!(turn.state, TurnState::Finished(_));
             let Some(turn) = session.turns().iter().rev().take_while(open).last() else {
@@ -624,6 +649,9 @@ impl Thread {
         }
         if self.pending.is_some() {
             return State::Running;
+        }
+        if let Some(far) = &self.far {
+            return self.far_state(far);
         }
         match self.record.session.status() {
             Status::WaitingOnUser => State::Waiting,
@@ -695,7 +723,9 @@ impl Thread {
     }
 
     pub fn can_settle(&self) -> bool {
-        !self.record.unsent() && !self.archived() && !self.at_work()
+        // The turns of a copy may not be here.
+        let sent = self.exists_elsewhere() || (!self.record.unsent() && self.far.is_none());
+        sent && !self.archived() && !self.at_work()
     }
 
     /// Settles the thread, or reopens it.
@@ -1003,7 +1033,7 @@ impl Thread {
             && let Ok(Some((cwd, Purpose::Prompt(submission)))) = self.in_workspace(purpose)
         {
             // A failure shows in `error`.
-            let _ = self.submit_in(catalog, cwd, submission);
+            let _ = self.submit_in(catalog, cwd, *submission);
         }
         self.changed();
     }

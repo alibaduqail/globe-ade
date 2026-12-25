@@ -2,6 +2,7 @@ use super::{
     Changes, Repository, Stop, Target, Unusable, Worktree,
     changes::status,
     command::{error, git, git_long, run, text},
+    guard::read_small,
 };
 use std::{
     collections::BTreeSet,
@@ -16,11 +17,11 @@ mod tests;
 
 pub(super) struct Checkout {
     pub root: PathBuf,
-    git_dir: PathBuf,
-    common: PathBuf,
+    pub git_dir: PathBuf,
+    pub common: PathBuf,
     subdir: PathBuf,
     /// Nothing before the first commit.
-    head: Option<String>,
+    pub head: Option<String>,
     branch: Option<String>,
 }
 
@@ -571,7 +572,9 @@ pub(super) fn validate(target: &Target) -> Result<Place, Unusable> {
     }
     // Git knows it at this place. A copy of a worktree's folder would share the
     // index and the branch with the original.
-    let back_link = fs::read_to_string(place.git_dir.join("gitdir")).map_err(|_| foreign())?;
+    let back_link = read_small(&place.git_dir.join("gitdir"), 64 * 1024)?;
+    let back_link = back_link.and_then(|link| String::from_utf8(link).ok());
+    let back_link = back_link.ok_or_else(foreign)?;
     let back_link = place.git_dir.join(back_link.trim_end_matches('\n'));
     if canonical(&back_link).ok() != Some(root.join(".git")) {
         return Err(foreign());

@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -14,13 +17,13 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # rust-toolchain.toml selects the compiler, rustfmt and clippy.
       - run: rustup show
       # GitHub keeps 10 GB for the whole repository. Every branch can read what `main`
       # saved, and no other branch can read what a pull request saves, so only `main` does.
       # Raise the number in `prefix-key` to drop old files that nothing uses any more.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: v1-rust
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -30,33 +33,114 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: sudo apt-get update && sudo apt-get install -y sqlite3 libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libfreetype-dev libxcb1-dev
       - run: rustup show
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           prefix-key: v1-rust
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: scripts/check.sh
+
+  # globe-server as a release has it. See release.yml, which can only run on a tag.
+  server:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    env:
+      TRIPLE: ${{ matrix.target }}
+      # The compiler for the few parts in C.
+      TARGET_CC: musl-gcc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools shellcheck
+      - run: shellcheck scripts/install-server.sh scripts/check-server.sh
+      - run: rustup show && rustup target add "$TRIPLE"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo build --profile server --locked -p globe-server --target "$TRIPLE"
+      - run: scripts/check-server.sh "target/$TRIPLE/server/globe-server"
+      # The tests have only a stand-in for systemd.
+      - name: Start, restart and stop with the systemd of this machine
+        run: |
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          sudo loginctl enable-linger "$USER"
+          mkdir -p ~/.local/bin ~/project
+          cp "target/$TRIPLE/server/globe-server" ~/.local/bin/
+          globe=~/.local/bin/globe-server
+          "$globe" up
+          "$globe" add ~/project
+          systemd-analyze --user verify ~/.config/systemd/user/globe-server.service
+          first=$(systemctl --user show --property=MainPID --value globe-server)
+          systemctl --user kill --signal=TERM globe-server
+          sleep 10
+          second=$(systemctl --user show --property=MainPID --value globe-server)
+          test "$second" != 0
+          test "$second" != "$first"
+          "$globe" status | tee status
+          grep 'It starts by itself when the machine does.' status
+          grep "$HOME/project" status
+          "$globe" down
+          test "$(systemctl --user is-enabled globe-server)" = disabled
+
+  # Hosts, globe-server and the phone app without its screens, against the relay
+  # on this machine.
+  connect:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      - run: corepack enable && pnpm install --frozen-lockfile
+        working-directory: relay
+      - run: rustup show
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --locked -p globe-host --test connect -- --include-ignored
+      - run: cargo test --locked -p globe-server --test online -- --include-ignored
 
   # The phone app. It only runs when the app or the recorded exchanges changed.
   mobile:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       - id: changes
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         # A base that git can't read, as after a new branch, counts as a change.
-        run: git diff --quiet "$BASE...HEAD" -- mobile fixtures/remote-protocol || echo "mobile=true" >> "$GITHUB_OUTPUT"
+        run: git diff --quiet "$BASE...HEAD" -- mobile fixtures/remote-protocol fixtures/globe-connect || echo "mobile=true" >> "$GITHUB_OUTPUT"
       - if: steps.changes.outputs.mobile
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
       # corepack reads the pnpm version from mobile/package.json.
       - if: steps.changes.outputs.mobile
         run: corepack enable && pnpm install --frozen-lockfile && pnpm check
         working-directory: mobile
+
+  # The relay. It takes the list's code from the phone app and tests the app against itself, so it also runs when that changed.
+  relay:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - id: changes
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: git diff --quiet "$BASE...HEAD" -- relay mobile/src mobile/test || echo "relay=true" >> "$GITHUB_OUTPUT"
+      - if: steps.changes.outputs.relay
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+      # corepack reads the pnpm version from relay/package.json.
+      - if: steps.changes.outputs.relay
+        run: corepack enable && pnpm install --frozen-lockfile && pnpm check
+        working-directory: relay

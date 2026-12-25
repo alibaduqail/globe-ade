@@ -2,8 +2,7 @@
 //! rewritten in its place.
 use super::Chat;
 use crate::{
-    models::Catalog,
-    press::{Fixed, Serial},
+    press::Serial,
     ui::{self, button},
 };
 use globe_engine::thread::{Action, Message, Thread, counted};
@@ -35,6 +34,9 @@ impl Chat {
 
     /// Lets a paused queue go on.
     pub(crate) fn resume_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.allows(&Action::ResumeQueue) {
+            return;
+        }
         self.hold();
         self.expect_same_models(cx);
         let idle = !self.thread.busy();
@@ -46,8 +48,8 @@ impl Chat {
     }
 
     pub(crate) fn can_resume_queue(&self, cx: &App) -> bool {
-        let catalog = cx.global::<Catalog>();
-        self.thread.read(|thread| thread.can_resume(catalog))
+        let catalog = self.catalog(cx);
+        self.allows(&Action::ResumeQueue) && self.thread.read(|thread| thread.can_resume(catalog))
     }
 
     /// The first message that is not on its way yet.
@@ -63,6 +65,12 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.computer.is_some() {
+            let _ = self.thread.desk(Action::HoldQueued(Some(number)));
+            self.hear(window, cx);
+            self.focus_draft(window, cx);
+            return;
+        }
         // Leaving one message for another keeps what was written in the first.
         self.keep_rewriting();
         let Some(message) = self.thread.queue().message(number).cloned() else {
@@ -174,7 +182,7 @@ impl Chat {
         } else {
             "Queued"
         };
-        let catalog = cx.global::<Catalog>();
+        let catalog = self.catalog(cx);
         let other = |thread: &Thread| !thread.queue().sending() && !thread.next_matches(catalog);
         let why = self.thread.read(other).then_some(
             "The model, effort or permissions changed. Edit and save the message to use the new ones.",
@@ -192,15 +200,22 @@ impl Chat {
                     .child(format!("{label} · {}", queue.len())),
             )
             .child(div().min_w_0().flex_1().children(why))
-            .when(self.can_resume_queue(cx), |title| {
-                title.child(
-                    button("queue-resume", "Resume")
-                        .small()
-                        .tip("Send these when the agent is free")
-                        .acts_on(Fixed)
-                        .on_click(cx.listener(|this, _, w, cx| this.resume_queue(w, cx))),
-                )
-            });
+            .when_some(
+                self.first_queued().filter(|_| self.can_resume_queue(cx)),
+                |title, first| {
+                    title.child(
+                        button("queue-resume", "Resume")
+                            .small()
+                            .tip("Send these when the agent is free")
+                            .acts_on(Serial(first))
+                            .on_click(cx.listener(|this, &Serial(first), w, cx| {
+                                if this.first_queued() == Some(first) {
+                                    this.resume_queue(w, cx);
+                                }
+                            })),
+                    )
+                },
+            );
         let rows = queue
             .previews()
             .enumerate()
@@ -208,7 +223,7 @@ impl Chat {
                 Some(rewriting) if rewriting.number == number => self.rewriting_row(rewriting, cx),
                 _ => {
                     let sending = i == 0 && queue.sending();
-                    queue_row(number, preview, pictures.len(), sending, cx)
+                    queue_row(self, number, preview, pictures.len(), sending, cx)
                 }
             });
         waits.then(|| {
@@ -308,6 +323,7 @@ impl Chat {
 }
 
 fn queue_row(
+    chat: &Chat,
     number: usize,
     preview: &str,
     pictures: usize,
@@ -329,26 +345,34 @@ fn queue_row(
         .pl(px(8.))
         .child(div().min_w_0().flex_1().truncate().child(preview.clone()))
         .children(shows.map(|shows| div().flex_shrink_0().text_color(ui::MUTED).child(shows)))
-        .when(!sending, |row| {
-            row.child(
-                button(("queue-edit", number), "Edit")
-                    .small()
-                    .quiet()
-                    .name(format!("Edit “{preview}”"))
-                    .acts_on(Serial(number))
-                    .on_click(cx.listener(|this, &Serial(number), w, cx| {
-                        this.rewrite_queued(number, w, cx);
-                    })),
-            )
-            .child(
-                button(("queue-remove", number), "Remove")
-                    .small()
-                    .quiet()
-                    .name(format!("Remove “{preview}”"))
-                    .acts_on(Serial(number))
-                    .on_click(
-                        cx.listener(|this, &Serial(number), _, cx| this.remove_queued(number, cx)),
-                    ),
-            )
-        })
+        .when(
+            !sending && chat.allows(&Action::HoldQueued(Some(number))),
+            |row| {
+                row.child(
+                    button(("queue-edit", number), "Edit")
+                        .small()
+                        .quiet()
+                        .name(format!("Edit “{preview}”"))
+                        .acts_on(Serial(number))
+                        .on_click(cx.listener(|this, &Serial(number), w, cx| {
+                            this.rewrite_queued(number, w, cx);
+                        })),
+                )
+            },
+        )
+        .when(
+            !sending && chat.allows(&Action::RemoveQueued(number)),
+            |row| {
+                row.child(
+                    button(("queue-remove", number), "Remove")
+                        .small()
+                        .quiet()
+                        .name(format!("Remove “{preview}”"))
+                        .acts_on(Serial(number))
+                        .on_click(cx.listener(|this, &Serial(number), _, cx| {
+                            this.remove_queued(number, cx)
+                        })),
+                )
+            },
+        )
 }

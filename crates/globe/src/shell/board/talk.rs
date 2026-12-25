@@ -22,6 +22,12 @@ pub(in crate::shell) enum Spot {
 }
 
 impl Shell {
+    /// Whether agents and the user write on a board here. Only a host has boards,
+    /// and those of another computer don't reach this window.
+    pub(in crate::shell) fn has_board(&self, index: usize) -> bool {
+        self.host.apart() && !self.spaces[index].is_elsewhere()
+    }
+
     pub(in crate::shell) fn board(
         &self,
         project: &Project,
@@ -47,7 +53,8 @@ impl Shell {
             | Told::Memory { space, .. }
             | Told::Refused { space, .. } => space,
         };
-        let boards = self.spaces.iter().map(|space| &space.board);
+        let own = &self.spaces[..self.own_spaces()];
+        let boards = own.iter().map(|space| &space.board);
         // One that was removed a moment ago isn't there any more.
         if let Some(board) = { boards }.find(|board| board.read(cx).is(id)) {
             board.clone().update(cx, |board, cx| board.hear(told, cx));
@@ -56,7 +63,7 @@ impl Shell {
 
     /// Tells the host of a change to a team, a space's model or the username.
     pub(in crate::shell) fn share_teams(&self, cx: &mut Context<Self>) {
-        for space in &self.spaces {
+        for space in &self.spaces[..self.own_spaces()] {
             let team = space.project.team();
             space
                 .board
@@ -88,7 +95,7 @@ impl Shell {
             self.needs.pane.update(cx, |_, cx| cx.notify());
         }
         if i == self.active {
-            self.look(window, cx);
+            self.look_at_board(window, cx);
         }
     }
 
@@ -162,7 +169,7 @@ impl Shell {
     }
 
     /// Marks the mentions on screen as seen.
-    pub(in crate::shell) fn look(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn look_at_board(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.panel.is_some() || !window.is_window_active() {
             return;
         }
@@ -186,6 +193,9 @@ impl Shell {
         if !self.host.apart() {
             return;
         }
+        if !self.has_board(self.active) {
+            return self.turn(self.own_active(), Some(spot), window, cx);
+        }
         self.finder = None;
         self.slide = None;
         self.swipe = Swipe::default();
@@ -194,7 +204,7 @@ impl Shell {
         if let Spot::At(place) = spot {
             self.enter(place, window, cx);
         }
-        self.look(window, cx);
+        self.look_at_board(window, cx);
         self.focus_page(window, cx);
         cx.notify();
     }

@@ -1,6 +1,7 @@
+use super::guard;
 use crate::{
     login_shell,
-    process::{Leftovers, Limit, capture},
+    process::{Leftovers, Limit, capture_watched},
 };
 use std::{
     ffi::OsStr,
@@ -13,7 +14,7 @@ use std::{
     time::Duration,
 };
 
-const LIMIT: usize = 16 * 1024 * 1024;
+pub(super) const LIMIT: usize = 16 * 1024 * 1024;
 
 /// For the steps nobody watches.
 const QUICK: Duration = Duration::from_secs(90);
@@ -57,15 +58,25 @@ fn program() -> PathBuf {
 }
 
 pub(super) fn run(dir: &Path, args: &[&OsStr]) -> Result<Output, String> {
-    run_until(dir, args, None)
+    run_until(dir, args, None, Limit::Complete(LIMIT))
 }
 
 /// [`run`] for a command that can take minutes, until it ends or is stopped.
 pub(super) fn run_long(dir: &Path, args: &[&OsStr], stop: &Stop) -> Result<Output, String> {
-    run_until(dir, args, Some(stop))
+    run_until(dir, args, Some(stop), Limit::Complete(LIMIT))
 }
 
-fn run_until(dir: &Path, args: &[&OsStr], stop: Option<&Stop>) -> Result<Output, String> {
+/// [`run`] for output that is of use without its end.
+pub(super) fn run_to(dir: &Path, args: &[&OsStr], limit: Limit) -> Result<Output, String> {
+    run_until(dir, args, None, limit)
+}
+
+fn run_until(
+    dir: &Path,
+    args: &[&OsStr],
+    stop: Option<&Stop>,
+    limit: Limit,
+) -> Result<Output, String> {
     let command = args.first().and_then(|name| name.to_str());
     if runs_hooks(args) || matches!(command, Some("worktree" | "add" | "restore")) {
         // Hooks, signing and filters such as Git LFS are the user's own programs.
@@ -100,6 +111,9 @@ fn run_until(dir: &Path, args: &[&OsStr], stop: Option<&Stop>) -> Result<Output,
             // Names in any script as they are, and not as numbers.
             "-c",
             "core.quotepath=false",
+            // It runs a program, and puts what that says among the answers.
+            "-c",
+            "log.showSignature=false",
         ]);
     if !runs_hooks(args) {
         cmd.args(["-c", "core.hooksPath=/dev/null"]);
@@ -107,10 +121,17 @@ fn run_until(dir: &Path, args: &[&OsStr], stop: Option<&Stop>) -> Result<Output,
     if matches!(command, Some("commit" | "merge")) {
         cmd.args(stand_in(dir));
     }
-    cmd.args(args);
+    let mut quick = QUICK;
+    if let Some(left) = guard::left() {
+        guard::secure(&mut cmd, dir, args)?;
+        cmd.args(guard::arguments(args));
+        quick = quick.min(left);
+    } else {
+        cmd.args(args);
+    }
     match stop {
-        None => bounded(&mut cmd, "Git", QUICK),
-        Some(stop) => stoppable(&mut cmd, "Git", LONG, stop),
+        None => stoppable(&mut cmd, "Git", quick, &Stop::default(), limit),
+        Some(stop) => stoppable(&mut cmd, "Git", LONG, stop, limit),
     }
 }
 
@@ -160,7 +181,7 @@ fn runs_hooks(args: &[&OsStr]) -> bool {
 }
 
 pub(super) fn bounded(cmd: &mut Command, name: &str, timeout: Duration) -> Result<Output, String> {
-    stoppable(cmd, name, timeout, &Stop::default())
+    stoppable(cmd, name, timeout, &Stop::default(), Limit::Complete(LIMIT))
 }
 
 fn stoppable(
@@ -168,17 +189,15 @@ fn stoppable(
     name: &str,
     timeout: Duration,
     stop: &Stop,
+    limit: Limit,
 ) -> Result<Output, String> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    capture(
-        cmd,
-        timeout,
-        Limit::Complete(LIMIT),
-        Leftovers::Keep,
-        || stop.stopped(),
-    )
+    let mut greedy = guard::greedy();
+    capture_watched(cmd, timeout, limit, Leftovers::Keep, |pid| {
+        stop.stopped() || greedy(pid)
+    })
     .map_err(|e| match stop.stopped() {
         true => "Stopped.".into(),
         false => format!("{name} failed. {e}"),

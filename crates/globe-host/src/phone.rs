@@ -7,7 +7,7 @@
 
 use globe_engine::{engine::Engine, saved_file};
 pub use globe_remote::Problem;
-use globe_remote::{Listener, Options, Tailscale};
+use globe_remote::{Connections, Listener, Options, Tailscale};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -103,6 +103,8 @@ pub struct Setup {
     pub port: u16,
     /// How soon to look again after a trouble that can pass by itself.
     pub again: Duration,
+    /// Shared with Globe Connect, so that one limit holds for both.
+    pub connections: Connections,
 }
 
 impl Setup {
@@ -113,6 +115,7 @@ impl Setup {
             program: None,
             port: PORT,
             again: AGAIN,
+            connections: Connections::default(),
         }
     }
 }
@@ -283,7 +286,7 @@ struct Worker {
 }
 
 /// What the phone calls this computer.
-fn computer_name() -> String {
+pub fn computer_name() -> String {
     let system = rustix::system::uname();
     let name = system.nodename().to_string_lossy();
     match name.strip_suffix(".local").unwrap_or(&name) {
@@ -438,6 +441,7 @@ impl Worker {
                 folder: folder.clone(),
                 name: computer_name(),
                 port,
+                connections: self.setup.connections.clone(),
             };
             Listener::start(self.engine.clone(), options)
         };

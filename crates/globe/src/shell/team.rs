@@ -3,6 +3,7 @@
 use super::board::Board;
 use crate::{
     chat::{permissions, scratch::OpenAccounts},
+    computer::catalog,
     effort::{self, Gauge},
     glyph::{self, Glyph},
     logo,
@@ -234,7 +235,7 @@ impl TeamEditor {
             return;
         };
         let (model, effort) = (seat.model.clone(), seat.effort.clone());
-        let picker = cx.new(|cx| ModelPicker::new(model, window, cx).with_effort(effort));
+        let picker = cx.new(|cx| ModelPicker::new(model, None, window, cx).with_effort(effort));
         cx.subscribe_in(&picker, window, move |this, from, pick, window, cx| {
             if !matches!(&this.open, Some((_, Open::Model(open))) if open == from) {
                 return;
@@ -249,7 +250,8 @@ impl TeamEditor {
                 }
                 Picked::Model(model) => {
                     this.follows &= who.is_some();
-                    let levels = Gauge::read(model, None, cx).map(|gauge| gauge.levels);
+                    let levels =
+                        Gauge::read(model, None, catalog(None, cx)).map(|gauge| gauge.levels);
                     this.renumber(who, model.provider, window, cx);
                     if let Some(seat) = this.seat_mut(who) {
                         seat.model = model.clone();
@@ -326,7 +328,7 @@ impl TeamEditor {
         };
         let subject = Serial(who.map_or(0, |key| key + 1));
         let model_name = models::name(&seat.model, cx);
-        let gauge = Gauge::read(&seat.model, seat.effort.as_deref(), cx).ok();
+        let gauge = Gauge::read(&seat.model, seat.effort.as_deref(), catalog(None, cx)).ok();
         let level = gauge.as_ref().and_then(|gauge| gauge.level.clone());
         let level = level.map(|level| effort::name(&level)).unwrap_or_default();
         let open = self.open.as_ref().filter(|(of, _)| *of == who);

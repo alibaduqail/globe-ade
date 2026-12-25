@@ -28,7 +28,7 @@ impl Shell {
     /// The panel, if this space has it open.
     pub(in crate::shell) fn side(&self) -> Option<Side> {
         let space = &self.spaces[self.active];
-        let here = self.talk.is_none() && space.page == Page::Chat && self.host.apart();
+        let here = self.talk.is_none() && space.page == Page::Chat && self.has_board(self.active);
         space.side.filter(|_| here)
     }
 
@@ -40,10 +40,13 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Div {
         let side = self.side();
-        if self.host.apart() {
-            let panel = ThreadsPanel(side.is_some());
-            if cx.try_global::<ThreadsPanel>() != Some(&panel) {
-                cx.set_global(panel);
+        let panel = self
+            .has_board(self.active)
+            .then(|| ThreadsPanel(side.is_some()));
+        if cx.try_global::<ThreadsPanel>() != panel.as_ref() {
+            match panel {
+                Some(panel) => cx.set_global(panel),
+                None => drop(cx.remove_global::<ThreadsPanel>()),
             }
         }
         let left = match self.sidebar_collapsed {
@@ -123,7 +126,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.host.apart() {
+        if !self.has_board(self.active) {
             return;
         }
         if self.talk.is_some() || self.spaces[self.active].page != Page::Chat {
@@ -139,7 +142,7 @@ impl Shell {
             Some(Side::Task(id)) => {
                 let channel = self.channel(self.active, Place::Task(id), window, cx);
                 channel.update(cx, |channel, cx| channel.focus(window, cx));
-                self.look(window, cx);
+                self.look_at_board(window, cx);
             }
         }
         cx.notify();
@@ -292,7 +295,7 @@ impl Shell {
             })
             .child(crate::logo::mark(seat.model.provider, px(15.)))
             .child(div().flex_1().min_w_0().truncate().child(name))
-            .children(mark.map(|mark| mark.icon(px(14.), cx)))
+            .children(mark.map(|mark| mark.icon(px(14.), true, cx)))
             .acts_on((space.id(), main.map(str::to_owned)))
             .on_click(cx.listener(
                 |this, (space, thread): &(EntityId, Option<String>), w, cx| {

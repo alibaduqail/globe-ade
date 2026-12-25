@@ -25,11 +25,13 @@ const RULES: &[Rule] = &[
     Rule {
         text: "stdout.take()",
         // These talk to a running agent line by line, and stop it by its process group.
+        // The relay of its tests is one of them, and ends with its input.
         owners: &[
             "globe-core/src/runtime.rs",
             "globe-engine/src/models.rs",
             "globe-host/src/tools/tests.rs",
             "globe-host/tests/board.rs",
+            "globe-host/tests/cloud/mod.rs",
             "globe/tests/host.rs",
         ],
         instead: "Use `globe_core::process::capture`. A pipe can stay open after the command exits.",

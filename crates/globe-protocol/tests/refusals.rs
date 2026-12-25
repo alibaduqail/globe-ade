@@ -43,6 +43,7 @@ fn a_broken_message_is_refused_with_the_right_code() {
             json!({"thread": "t", "request": "r", "answer": answer}),
         )
     };
+    let title = |title: &str| message("rename", json!({"thread": "t", "title": title}));
     let watch = message(
         "watch_thread",
         json!({"thread": "t", "after": {"run": "r", "seq": limits::MAX_SEQ + 1}}),
@@ -62,6 +63,11 @@ fn a_broken_message_is_refused_with_the_right_code() {
         pair("ABCD2345EFG0", "phone"),
         pair(CODE, "  "),
         pair(CODE, &"x".repeat(limits::DEVICE_NAME_CHARS + 1)),
+        title("  "),
+        title("two\nlines"),
+        title(&"x".repeat(limits::TITLE_CHARS + 1)),
+        message("set_pinned", json!({"thread": "t"})),
+        message("remove_queued", json!({"thread": "t", "entry": ""})),
         prompt("  \n", "opus"),
         prompt("go", "--dangerously"),
         prompt("go", "opus 4"),

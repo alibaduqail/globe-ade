@@ -1,0 +1,35 @@
+// The bindings and settings of the Worker, and what its parts share.
+
+import type { Account } from './account.ts';
+import type { SignIn } from './sign-in.ts';
+
+export type Env = {
+  ACCOUNT: DurableObjectNamespace<Account>;
+  SIGN_IN: DurableObjectNamespace<SignIn>;
+  SIGN_IN_LIMIT: RateLimit;
+  CONNECT_LIMIT: RateLimit;
+  SIGN_IN_WIDE_LIMIT: RateLimit;
+  CONNECT_WIDE_LIMIT: RateLimit;
+  /** The key that turns a GitHub or Apple number into an account. A secret. */
+  ACCOUNT_KEY: string;
+  GITHUB_CLIENT_ID?: string;
+  GITHUB_CLIENT_SECRET?: string;
+  APPLE_CLIENT_ID?: string;
+  APPLE_TEAM_ID?: string;
+  APPLE_KEY_ID?: string;
+  APPLE_PRIVATE_KEY?: string;
+  /** Where the providers are, if not at their own addresses. */
+  GITHUB_URL?: string;
+  GITHUB_API_URL?: string;
+  APPLE_URL?: string;
+  /** What one account may pass on in a day, if not the usual. */
+  DAY_BYTES?: string;
+  DAY_MESSAGES?: string;
+  /** How long a device may be silent before it counts as gone, if not 90. */
+  GONE_SECONDS?: string;
+};
+
+/** A refusal, in the shape that `docs/globe-connect.md` gives it. */
+export function refusal(status: number, code: string, message: string, more?: object): Response {
+  return Response.json({ code, message, ...more }, { status });
+}

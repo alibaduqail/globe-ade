@@ -120,14 +120,14 @@ fn ago(then: SystemTime) -> String {
     }
 }
 
-fn line(text: impl Into<SharedString>) -> Div {
+pub(super) fn line(text: impl Into<SharedString>) -> Div {
     div()
         .line_height(px(20.))
         .text_color(ui::MUTED)
         .child(text.into())
 }
 
-fn warning(text: impl Into<SharedString>) -> Div {
+pub(super) fn warning(text: impl Into<SharedString>) -> Div {
     line(text).text_color(ui::DANGER)
 }
 
@@ -258,6 +258,11 @@ impl PhoneAccess {
 
     pub fn is_on(&self) -> bool {
         self.status.on
+    }
+
+    /// Whether a phone uses it or could.
+    pub fn in_use(&self) -> bool {
+        self.status.on || !self.status.devices.is_empty()
     }
 
     fn switch(&mut self, on: bool, cx: &mut Context<Self>) {

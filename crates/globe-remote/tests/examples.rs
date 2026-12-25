@@ -9,7 +9,7 @@ mod common;
 
 use common::{Computer, Keys, Phone, Watched, git};
 use globe_core::{
-    runtime::Permissions,
+    runtime::{Permissions, Update},
     session::{Command, Event, Outcome},
 };
 use globe_engine::{
@@ -20,7 +20,12 @@ use globe_engine::{
     thread::Action,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, fs, path::PathBuf, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 /// Says what is put in its inbox, one numbered file after the other. Each
 /// process takes the next inbox.
@@ -348,6 +353,16 @@ impl Replay {
             let id = message["thread"]["id"].as_str().unwrap().to_owned();
             if !self.names.iter().any(|(_, real)| *real == id) {
                 self.known_as("thread-4", &id);
+            }
+        }
+        // Queued prompts are numbered as they show up.
+        let prompts = message["status"]["queue"]["prompts"].as_array().cloned();
+        for next in prompts.into_iter().flatten() {
+            let entry = next["entry"].as_str().expect("a name").to_owned();
+            if !self.names.iter().any(|(_, real)| *real == entry) {
+                let entries = |(old, _): &&(String, String)| old.starts_with("entry-");
+                let number = self.names.iter().filter(entries).count() + 1;
+                self.known_as(&format!("entry-{number}"), &entry);
             }
         }
         let back: Vec<_> = self
@@ -792,6 +807,75 @@ fn prompt_queued() {
 }
 
 #[test]
+fn organize() {
+    let mut replay = Replay::new("organize");
+    replay.asked();
+    replay.finish();
+}
+
+#[test]
+fn changes() {
+    let mut replay = Replay::new("changes");
+    let project = replay.computer.project();
+    let write = |root: &Path, file: &str, bytes: &[u8]| {
+        let file = root.join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, bytes).unwrap();
+    };
+    let light = b"pub fn theme() -> Theme {\n    Theme::Light\n}\n";
+    write(&project, "src/theme.rs", light);
+    let old = b"pub const DARK: bool = false;\n";
+    write(&project, "src/old_theme.rs", old);
+    git(&project, &["init", "-b", "main"]);
+    git(&project, &["add", "."]);
+    git(&project, &["commit", "-m", "Base"]);
+    let (thread, root) = replay.computer.branched(Record::new(project));
+    replay.known_as("thread-1", thread.id());
+    write(&root, "src/toggle.rs", b"pub struct Toggle;\n");
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-m", "Add a toggle"]);
+    git(&root, &["rm", "src/old_theme.rs"]);
+    let saved = b"pub fn theme() -> Theme {\n    saved_theme().unwrap_or(Theme::Light)\n}\n";
+    write(&root, "src/theme.rs", saved);
+    let notes = b"# Theme\n\nThe toggle saves what you pick.\n";
+    write(&root, "docs/theme.md", notes);
+    let icon = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+    write(&root, "icons/moon.png", icon);
+    replay.finish();
+}
+
+#[test]
+fn paused_queue() {
+    let mut replay = replying("paused-queue", "Running the tests.");
+    let id = replay.names.last().unwrap().1.clone();
+    let thread = replay.computer.engine.thread(&id).unwrap();
+    let streaming = |thread: &ThreadHandle| {
+        thread.read(|t| t.record().session.turns().last().unwrap().items.len() == 1)
+    };
+    while !streaming(&thread) {
+        thread.wake().recv_blocking().unwrap();
+    }
+    for next in ["Then update the docs.", "And tidy the changelog."] {
+        thread.desk(Action::Enqueue(next.into())).unwrap();
+    }
+    thread.desk(Action::Stop).unwrap();
+    replay.say(1, &[claude::interrupted()]);
+    common::finish(&thread);
+    replay.finish();
+}
+
+#[test]
+fn start_fresh() {
+    let mut replay = Replay::new("start-fresh");
+    let thread = replay.asked();
+    let said = claude::whole(json!({"type": "text", "text": "All tests pass."}));
+    replay.start(&thread, RUN_TESTS, 1, &[said, claude::result()]);
+    common::finish(&thread);
+    thread.feed([Update::Event(Event::ResumeFailed)]);
+    replay.finish();
+}
+
+#[test]
 fn reconnect_changes() {
     let mut replay = replying("reconnect-changes", "Two tests ");
     replay.to(7);
@@ -896,7 +980,7 @@ fn catalog() -> Catalog {
     };
     let mut catalog = Catalog::loading();
     catalog.accept(Provider::Claude, Ok(vec![claude]));
-    let missing = "Not installed. Open Settings → Accounts.";
+    let missing = "Not installed on the computer where the agents run. Set it up there under Settings → Accounts.";
     catalog.accept(Provider::Codex, Err(missing));
     catalog
 }

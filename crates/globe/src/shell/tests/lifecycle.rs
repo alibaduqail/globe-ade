@@ -655,7 +655,7 @@ fn a_thread_another_client_starts_appears_in_the_sidebar(cx: &mut TestAppContext
     // Busy until the saved threads of the space are read.
     let deadline = Instant::now() + Duration::from_secs(30);
     let started = loop {
-        let pending = engine.start_thread("phone", &space, "From a phone", settings.clone());
+        let pending = engine.start_thread("phone", &space, "From a phone", settings.clone(), None);
         match pending.recv_blocking().unwrap() {
             Ok(remote::Accepted::ThreadStarted(id)) => break id,
             answer => assert_eq!(answer, Err(remote::Rejection::Busy)),

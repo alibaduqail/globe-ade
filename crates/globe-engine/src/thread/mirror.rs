@@ -54,6 +54,8 @@ impl Thread {
             last_save: _,
             retiring: _,
             executable: _,
+            outfit: _,
+            given: _,
             effects: _,
             lost,
             tap: _,

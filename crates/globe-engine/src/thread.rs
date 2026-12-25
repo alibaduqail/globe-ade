@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -28,6 +29,7 @@ mod action;
 mod checkout;
 mod log;
 mod mirror;
+mod outfit;
 mod prompts;
 mod queue;
 mod requests;
@@ -40,6 +42,7 @@ use checkout::Preparation;
 pub use checkout::disk_lookups;
 pub use log::{Change, TurnHeader};
 pub(crate) use mirror::Live;
+pub use outfit::Outfit;
 pub use queue::Queue;
 pub use requests::{Reply, denial};
 pub(crate) use submission::Submission;
@@ -227,6 +230,9 @@ pub struct Thread {
     dirty: bool,
     last_save: Instant,
     executable: Option<PathBuf>,
+    outfit: Option<Arc<dyn Outfit>>,
+    /// The version of the project memory that the prompt on its way brings.
+    given: Option<String>,
     effects: Vec<Effect>,
     /// The provider refused to resume the session in the last source.
     lost: bool,
@@ -262,6 +268,8 @@ impl Thread {
             dirty: false,
             last_save: Instant::now(),
             executable: None,
+            outfit: None,
+            given: None,
             effects: Vec::new(),
             lost: false,
             flight: None,
@@ -627,6 +635,10 @@ impl Thread {
                     resolved: resolved.clone(),
                 },
             );
+            // Not when the prompt went out: Codex can still refuse it unread.
+            if let Some(version) = self.given.take() {
+                self.record.memory = Some(version);
+            }
         }
         if let Event::Sent(Command::Prompt(text)) = &event
             && self.record.unsent()

@@ -6,7 +6,9 @@
 //!
 //! Locks are taken in one order: a thread, or else the lists, then the outcomes
 //! of remote changes. The model catalog is read under a thread's lock and written
-//! under none. A thread's lock is never taken under the lists.
+//! under none. A thread's lock is never taken under the lists. The [`Outfit`] is
+//! asked under a thread's lock, so whatever it locks comes last: nobody may take
+//! a thread's lock, or wait for anything, while holding that.
 
 mod link;
 mod remote;
@@ -24,7 +26,7 @@ use crate::{
     archive::{Archive, Created, Worker},
     history::Record,
     models::{Catalog, Model},
-    thread::{Acted, Action, Done, Effect, Queue, State, Summary, Thread},
+    thread::{Acted, Action, Done, Effect, Outfit, Queue, State, Summary, Thread},
 };
 use async_channel::{Receiver, Sender};
 use globe_core::{
@@ -36,7 +38,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard},
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -206,6 +208,8 @@ struct Shared {
     gate: Mutex<Option<Receiver<()>>>,
     /// What carries out a window's asks of this process.
     asks: Mutex<Option<Arc<Asks>>>,
+    /// What the agents get. A window's engine starts none and has none.
+    outfit: OnceLock<Arc<dyn Outfit>>,
     /// The window this engine serves.
     served: Mutex<Option<Arc<serve::Port>>>,
     /// Present in a window's engine, whose threads are copies.
@@ -303,11 +307,18 @@ impl Engine {
             #[cfg(feature = "test-support")]
             gate: Mutex::default(),
             asks: Mutex::default(),
+            outfit: OnceLock::new(),
             served: Mutex::default(),
             linked,
             #[cfg(feature = "test-support")]
             peer: Mutex::default(),
         }))
+    }
+
+    /// Gives every agent its role, its tools and the project memory from now on.
+    /// Call it once, before any thread is taken in.
+    pub fn set_outfit(&self, outfit: Arc<dyn Outfit>) {
+        let _ = self.0.outfit.set(outfit);
     }
 
     pub fn archive(&self) -> Option<Archive> {
@@ -414,7 +425,10 @@ impl Engine {
             Some(_) => archive.read_only(),
             None => archive.clone(),
         });
-        let thread = Thread::new(record, archive, default_model);
+        let mut thread = Thread::new(record, archive, default_model);
+        if let Some(outfit) = self.0.outfit.get() {
+            thread.set_outfit(outfit.clone());
+        }
         #[cfg(feature = "test-support")]
         let thread = self.with_program(thread);
         let slot = Arc::new(Slot {
@@ -877,6 +891,12 @@ impl ThreadHandle {
 
     fn client<T>(&self, change: impl FnOnce(&mut Inner, &Catalog) -> T) -> T {
         self.act(By::Client, |inner| change(inner, &self.engine.catalog()))
+    }
+
+    /// The agent wrote this version of the project memory itself, so it needs no
+    /// message about it.
+    pub fn knows_memory(&self, version: String) {
+        self.act(By::Engine, |inner| inner.thread.knows_memory(version));
     }
 
     pub fn take_news(&self) -> News {

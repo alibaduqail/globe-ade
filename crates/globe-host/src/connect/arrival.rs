@@ -20,6 +20,7 @@ const SIGN_IN: Duration = Duration::from_secs(if cfg!(feature = "test-support") 
     20 * 60
 });
 const ENDED: &str = "The sign-in ran out. Sign in again.";
+const TOO_MANY: &str = "Too many devices asked to join this account. Try again in an hour.";
 const NO_SERVER_FIRST: &str = "Sign in on your phone or your computer first.";
 
 /// Joining, up to the list that this device is on.
@@ -96,8 +97,9 @@ impl Arrival {
             return Arrived::Failed(NO_SERVER_FIRST);
         }
         let add = Change::Add(self.device.clone());
-        let entry = List::default().sign(&add, &self.keys, now());
-        self.first = Some(entry.clone());
+        // After a lost connection it is the same one again.
+        let sign = || List::default().sign(&add, &self.keys, now());
+        let entry = self.first.get_or_insert_with(sign).clone();
         control.send(&ToRelay::Append { id: FIRST, entry });
         Arrived::NotYet
     }
@@ -166,6 +168,7 @@ impl Arrival {
                 List::check(&first).map_or(Arrived::NotYet, Arrived::Joined)
             }
             Said::Done { id: AGAIN } => self.begin(control),
+            Said::Error { code, .. } if code == "too_many" => Arrived::Failed(TOO_MANY),
             // Such as a list that another device began just now. The next hello
             // has it.
             Said::Error { .. } | Said::Gone => return None,

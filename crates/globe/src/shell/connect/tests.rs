@@ -1,9 +1,12 @@
 //! Globe Connect in the real window, against a host in this process that says
 //! what a test tells it to and records what the window asks for.
 
-use crate::shell::{
-    Quit, Shell,
-    host::tests::{Served, until},
+use crate::{
+    press::Serial,
+    shell::{
+        Quit, Shell,
+        host::tests::{Served, until},
+    },
 };
 use globe_connect::list::Kind;
 use globe_host::connect::{Ask, Device, Fix, Message, Request, State, Status};
@@ -97,6 +100,12 @@ pub(super) fn device(id: &str, by: Option<&str>) -> Device {
     }
 }
 
+/// All of them at once, by the list that [`joined`] shows.
+fn removes(devices: &[&str]) -> Ask {
+    let devices: Vec<String> = devices.iter().map(|id| (*id).into()).collect();
+    super::remove(&(devices, Serial(7)))
+}
+
 pub(super) fn joined(devices: Vec<Device>) -> Status {
     let mac = Device {
         this: true,
@@ -104,6 +113,7 @@ pub(super) fn joined(devices: Vec<Device>) -> Status {
     };
     Status {
         devices: [vec![mac], devices].concat(),
+        entries: 7,
         ..state(State::On)
     }
 }
@@ -327,11 +337,10 @@ fn devices_are_removed_with_those_they_let_in(cx: &mut TestAppContext) {
     assert!(desk.asked_nothing());
     click(cx, "connect-remove-1");
     click(cx, "connect-confirm");
-    desk.wait_for(cx, &[Ask::Remove("a".into())]);
+    desk.wait_for(cx, &[removes(&["a"])]);
     click(cx, "connect-remove-1");
     click(cx, "connect-remove-all");
-    let both = [Ask::Remove("a".into()), Ask::Remove("b".into())];
-    desk.wait_for(cx, &both);
+    desk.wait_for(cx, &[removes(&["a", "b"])]);
     click(cx, "connect-remove-2");
     assert!(!shows(cx, "connect-remove-all"));
 
@@ -485,12 +494,7 @@ fn a_device_is_approved_by_its_code_and_can_be_taken_back(cx: &mut TestAppContex
     status.devices.push(device("friend", Some("phone")));
     desk.say(&shell, cx, &status);
     click(cx, "join-take-back");
-    let gone = [
-        Ask::Remove("phone".into()),
-        Ask::Remove("friend".into()),
-        Ask::Close(1),
-    ];
-    desk.wait_for(cx, &gone);
+    desk.wait_for(cx, &[removes(&["phone", "friend"]), Ask::Close(1)]);
     assert!(!shows(cx, "join-sheet") && !shows(cx, "asks-to-join"));
 }
 

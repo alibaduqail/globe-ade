@@ -10,7 +10,7 @@ use super::{
     phone::{PhoneAccess, line, switch, warning},
     settings::button,
 };
-use crate::press::{Fixed, Press};
+use crate::press::{Fixed, Press, Serial};
 pub(super) use asking::Asking;
 use globe_connect::relay::{Relay, Ticket};
 use globe_engine::engine::Engine;
@@ -26,6 +26,15 @@ enum Question {
     Remove(String),
     Leave,
     Delete,
+}
+
+/// The devices that a button removes, and how long the list was that it was
+/// drawn from.
+type Going = (Vec<String>, Serial);
+
+fn remove((devices, Serial(entries)): &Going) -> Ask {
+    let (devices, entries) = (devices.clone(), *entries);
+    Ask::Remove { devices, entries }
 }
 
 /// The person wants to see the request of this device.
@@ -250,13 +259,6 @@ impl GlobeConnect {
 
     fn answer(&mut self, ask: Ask, cx: &mut Context<Self>) {
         self.ask(ask);
-        self.put(None, cx);
-    }
-
-    fn remove(&mut self, devices: &[String], cx: &mut Context<Self>) {
-        for device in devices {
-            self.ask(Ask::Remove(device.clone()));
-        }
         self.put(None, cx);
     }
 
@@ -517,11 +519,12 @@ impl GlobeConnect {
         if self.asked(&Question::Remove(device.id.clone()))
             && let Some(removal) = text::removal(&device.id, &self.status.devices)
         {
-            let remove = |id, label: String, devices: Vec<String>, cx: &mut Context<Self>| {
+            let entries = Serial(self.status.entries);
+            let button = |id, label: String, devices: Vec<String>, cx: &mut Context<Self>| {
                 danger(control(id, label))
-                    .acts_on(devices)
-                    .on_click(cx.listener(|this, devices: &Vec<String>, _, cx| {
-                        this.remove(devices, cx);
+                    .acts_on((devices, entries))
+                    .on_click(cx.listener(|this, going: &Going, _, cx| {
+                        this.answer(remove(going), cx);
                     }))
             };
             let all = removal.all_label();
@@ -531,7 +534,7 @@ impl GlobeConnect {
             };
             let all = all.map(|label| {
                 let devices = removal.all(&device.id);
-                remove("connect-remove-all", label, devices, cx)
+                button("connect-remove-all", label, devices, cx)
             });
             let had = (!removal.also.is_empty()).then(|| {
                 let names = removal
@@ -547,7 +550,7 @@ impl GlobeConnect {
                     .children(had)
                     .child(
                         buttons()
-                            .child(remove(
+                            .child(button(
                                 "connect-confirm",
                                 only.into(),
                                 vec![device.id.clone()],

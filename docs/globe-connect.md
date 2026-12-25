@@ -204,7 +204,7 @@ signature = Ed25519 over "globe-connect relay v1\n" ‖ <host of the relay> ‖ 
 | 426 | `upgrade_required` | The request is in order, and has to come as a WebSocket |
 | 429 | `too_many` | A limit |
 
-After `clock` a device corrects its time by `now` and tries again. It believes the relay for at most 24 hours of difference. If there is more, the device says that its own clock is wrong, and signs nothing. Otherwise the relay could collect signatures for a time far ahead.
+After `clock` a device corrects its time by `now` and tries again. It believes the relay for at most 24 hours of difference. If there is more, the device says that its own clock is wrong, and signs nothing with the relay's time. Otherwise the relay could collect signatures for a time far ahead.
 
 A plain `GET` gets the same refusals, and 426 if there is none. An app that can't read why a WebSocket failed asks this way.
 

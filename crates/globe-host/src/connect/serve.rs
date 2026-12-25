@@ -6,7 +6,7 @@ use super::{
 };
 use futures_lite::FutureExt;
 use globe_connect::{
-    Control, Members, Refused, Stopped,
+    Control, Members, Refused, Stopped, Unsigned,
     join::Approver,
     list::{Change, Device as Listed, Entry, Kind, Problem, values},
     relay::{Message as ToRelay, Relay, Said, now},
@@ -21,8 +21,11 @@ use std::{
 
 /// The longest that leaving waits for the relay.
 const GOODBYE: Duration = Duration::from_secs(8);
-/// How often an entry is signed anew because another device was faster.
-const TRIES: u8 = 5;
+const CLOCK: &str = "This computer’s clock is wrong. Set the right date and time. Globe goes on \
+     trying.";
+const NOT_REMOVED: &str = "The device has no access to this computer, but your other devices \
+     don’t know it yet. Globe tries again when it connects the next time.";
+const NOT_ADDED: &str = "The device couldn’t be added. Try again.";
 const BUSY: &str = "Globe Connect can’t take this computer now. Globe goes on trying.";
 const JUNK: &str = "Globe Connect sent something that isn’t right. Globe goes on trying.";
 const NEWER: &str =
@@ -49,7 +52,8 @@ struct Sent {
     id: u64,
     entry: Entry,
     change: Change,
-    tries: u8,
+    /// How long the list was then.
+    place: usize,
 }
 
 /// The connection to the relay, and what is under way on it.
@@ -59,12 +63,14 @@ struct Line {
     /// The relay's list has come.
     ready: bool,
     approved: HashSet<u64>,
-    to_sign: VecDeque<(Change, u8)>,
+    /// The devices that were approved and are not on the list yet.
+    to_sign: VecDeque<Change>,
     sent: Option<Sent>,
     /// The message that deletes the account.
     deleting: Option<u64>,
-    /// Devices whose removal the relay refused. The next connection tries again.
-    refused: HashSet<String>,
+    /// The relay didn't take an entry for this place. Nothing goes out for it
+    /// before the person asks for something or the next connection.
+    held: Option<usize>,
     ids: u64,
 }
 
@@ -79,7 +85,7 @@ impl Line {
             to_sign: VecDeque::new(),
             sent: None,
             deleting: None,
-            refused: HashSet::new(),
+            held: None,
             ids: 0,
         }
     }
@@ -112,23 +118,19 @@ impl Line {
         self.ids
     }
 
-    /// Signs the next change, if none is on its way. One after the other, since
-    /// each names the one before it.
-    fn sign_next(&mut self, members: &Members) {
-        if self.sent.is_some() {
-            return;
+    /// Sends the next entry, if none is on its way. One after the other, since
+    /// each names the one before it. All that go are in one entry.
+    fn sign_next(&mut self, members: &Members) -> Result<(), Unsigned> {
+        let place = members.list().entries().len();
+        if self.sent.is_some() || self.held == Some(place) {
+            return Ok(());
         }
-        let list = members.list();
-        let removing = members.removing();
-        let removal = removing.iter().find(|id| !self.refused.contains(*id));
-        let next = removal.map(|id| {
-            let tries = 0;
-            (Change::Remove(id.clone()), tries)
-        });
-        let Some((change, tries)) = self.to_sign.pop_front().or(next) else {
-            return;
+        let removing = Some(members.removing()).filter(|ids| !ids.is_empty());
+        let wanted = self.to_sign.front().cloned();
+        let wanted = wanted.or(removing.map(Change::Remove));
+        let Some((entry, change)) = members.next_entry(wanted.as_ref(), now())? else {
+            return Ok(());
         };
-        let entry = list.sign(&change, members.keys(), now());
         let id = self.id();
         self.control.send(&ToRelay::Append {
             id,
@@ -138,8 +140,9 @@ impl Line {
             id,
             entry,
             change,
-            tries,
+            place,
         });
+        Ok(())
     }
 }
 
@@ -206,8 +209,9 @@ impl Worker {
                         self.trouble(CANNOT_REACH, Fix::Wait);
                         backoff.after(None)
                     }
-                    Some(Err(_)) => {
-                        self.trouble(BUSY, Fix::Wait);
+                    Some(Err(why)) => {
+                        let clock = why == Refused::Clock;
+                        self.trouble(if clock { CLOCK } else { BUSY }, Fix::Wait);
                         backoff.after(None)
                     }
                 };
@@ -263,15 +267,21 @@ impl Worker {
                 return (*fix == Fix::JoinAgain).then_some(Next::SignIn);
             }
             Ask::Leave => return Some(Next::Leave),
-            Ask::Remove(id) if id == members.id() => return Some(Next::Leave),
-            Ask::Remove(_) | Ask::DeleteAccount | Ask::Approve(_) if server => {
+            Ask::Remove { devices, .. } if devices.iter().any(|id| id == members.id()) => {
+                return Some(Next::Leave);
+            }
+            Ask::Remove { .. } | Ask::DeleteAccount | Ask::Approve(_) if server => {
                 self.notice =
                     Some("A server can’t do that. Do it on your phone or your computer.".into());
             }
-            // It has no access from here on. The relay hears of it when it can.
-            Ask::Remove(id) => {
-                self.let_in.retain(|one| one.device != id);
-                members.remove(&id);
+            // They have no access from here on. The relay hears of it when it can.
+            Ask::Remove { devices, entries } => {
+                members.remove_all(&devices, entries);
+                let gone = members.removing();
+                self.let_in.retain(|one| !gone.contains(&one.device));
+                if let Some(line) = line {
+                    line.held = None;
+                }
             }
             Ask::Open(join) => {
                 if let Some(line) = line {
@@ -300,7 +310,8 @@ impl Worker {
                     && let Some(add) = line.approver.approve(join)
                     && line.approved.insert(join)
                 {
-                    line.to_sign.push_back((add, 0));
+                    line.to_sign.push_back(add);
+                    line.held = None;
                 }
             }
             Ask::Refuse(join) => {
@@ -310,6 +321,8 @@ impl Worker {
                 }
             }
             Ask::DeleteAccount => match line {
+                // The answer to the first one tells all there is to tell.
+                Some(line) if line.deleting.is_some() => {}
                 Some(line) => {
                     let id = line.id();
                     line.deleting = Some(id);
@@ -331,7 +344,9 @@ impl Worker {
             }
             // Before the relay's list came, an entry would be for an old one.
             if line.ready {
-                line.sign_next(members);
+                while let Err(why) = line.sign_next(members) {
+                    self.unsigned(members, line, why);
+                }
                 match members.stopped() {
                     Some(_) => self.trouble(NEWER, Fix::Update),
                     None => self.state = State::On,
@@ -388,9 +403,15 @@ impl Worker {
                 }
                 // The relay sends an entry to everybody but the one that made it.
                 if let Some(sent) = line.sent.take_if(|sent| sent.id == id) {
+                    if line.to_sign.front() == Some(&sent.change) {
+                        line.to_sign.pop_front();
+                    }
                     if let Change::Add(device) = &sent.change {
                         let requests = line.requests().into_iter();
-                        for mut request in requests.filter(|one| one.device == device.id) {
+                        // Without a code nobody approved it on this connection,
+                        // and there is nothing left to compare.
+                        let seen = |one: &Request| one.device == device.id && one.code.is_some();
+                        for mut request in requests.filter(seen) {
                             line.approver.ended(request.join);
                             request.approved = true;
                             self.let_in.push(request);
@@ -405,7 +426,13 @@ impl Worker {
                         Some("Globe Connect didn’t delete the account. Try again.".into());
                 }
                 if let Some(sent) = line.sent.take_if(|sent| sent.id == id) {
-                    self.not_added(line, sent, &code);
+                    // Another device was first. Its entry is here by now, and
+                    // the change is signed anew after it. The relay's word
+                    // alone is no reason to try again.
+                    let moved = members.list().entries().len() > sent.place;
+                    if code != "conflict" || !moved {
+                        self.hold(members, line, Some(sent.change));
+                    }
                 }
             }
             _ => {}
@@ -413,34 +440,45 @@ impl Worker {
         None
     }
 
-    /// The relay did not take an entry.
-    fn not_added(&mut self, line: &mut Line, sent: Sent, code: &str) {
-        // Another device was first. Its entry is here by now.
-        if code == "conflict" && sent.tries < TRIES {
-            line.to_sign.push_front((sent.change, sent.tries + 1));
+    /// There is no entry for what is wanted next.
+    fn unsigned(&mut self, members: &Members, line: &mut Line, why: Unsigned) {
+        let (Unsigned::Problem(problem), Some(Change::Add(device))) = (why, line.to_sign.front())
+        else {
+            self.hold(members, line, None);
+            if why == Unsigned::Unsaved && self.notice.as_deref() == Some(NOT_REMOVED) {
+                // That it can't be saved is said in its place.
+                self.notice = None;
+            }
             return;
-        }
-        self.notice = Some(match sent.change {
-            Change::Remove(id) => {
-                line.refused.insert(id);
-                "The device has no access to this computer, but Globe Connect didn’t take the \
-                 removal. Globe tries again when it connects the next time."
-                    .into()
+        };
+        let device = device.clone();
+        line.to_sign.pop_front();
+        line.unapprove(&device);
+        let why = match problem {
+            Problem::TooManyDevices => {
+                "You have 32 devices, which is the most there can be. Remove one first."
             }
-            Change::Add(device) => {
+            Problem::TooManyEntries => {
+                "This account has seen too many devices come and go. To add another one, delete \
+                 the account and sign in again on each device."
+            }
+            _ => NOT_ADDED,
+        };
+        self.notice = Some(why.into());
+    }
+
+    /// Nothing can be added now. The person may approve again, and a removal
+    /// waits for the next connection.
+    fn hold(&mut self, members: &Members, line: &mut Line, sent: Option<Change>) {
+        line.held = Some(members.list().entries().len());
+        let mut why = NOT_REMOVED;
+        for change in line.to_sign.split_off(0).into_iter().chain(sent) {
+            if let Change::Add(device) = change {
                 line.unapprove(&device);
-                match code {
-                    "too_many_devices" => {
-                        "You have 32 devices, which is the most there can be. Remove one first."
-                    }
-                    "too_many_entries" => {
-                        "The device list is full. Leave with every device, and start again."
-                    }
-                    _ => "The device couldn’t be added. Try again.",
-                }
-                .into()
+                why = NOT_ADDED;
             }
-        });
+        }
+        self.notice = Some(why.into());
     }
 
     /// Takes this device off the list. The keys go first, so that whatever
@@ -483,31 +521,48 @@ async fn goodbye(relay: &Relay, members: &Members) -> Option<()> {
         Err(Refused::NotListed) => return Some(()),
         connected => connected.ok()?,
     };
-    let remove = Change::Remove(members.id().into());
-    let mut last = None;
-    for id in 1..=u64::from(TRIES) {
-        loop {
-            match control.next().await? {
-                Said::List { entries, .. } => {
-                    members.merge(&entries).ok()?;
-                    break;
-                }
-                Said::Entry { entry } => {
-                    members.merge(&[entry]).ok()?;
-                }
-                Said::Done { id } if last == Some(id) => return Some(()),
-                Said::Error { id: Some(id), .. } if last == Some(id) => break,
-                _ => {}
+    let remove = Change::Remove(vec![members.id().into()]);
+    let mut last: Option<Sent> = None;
+    loop {
+        let sent = |id| last.as_ref().filter(|sent| sent.id == id);
+        match control.next().await? {
+            Said::List { entries, .. } => {
+                members.merge(&entries).ok()?;
             }
+            Said::Entry { entry } => {
+                members.merge(&[entry]).ok()?;
+                continue;
+            }
+            Said::Done { id } => {
+                let Some(sent) = sent(id) else { continue };
+                members.merge(&values(&[sent.entry.clone()])).ok()?;
+            }
+            Said::Error { id: Some(id), code } => {
+                let Some(sent) = sent(id) else { continue };
+                let moved = members.list().entries().len() > sent.place;
+                if code != "conflict" || !moved {
+                    return None;
+                }
+            }
+            _ => continue,
         }
         if !members.is_listed() {
             return Some(());
         }
-        let entry = members.list().sign(&remove, members.keys(), now());
-        control.send(&ToRelay::Append { id, entry });
-        last = Some(id);
+        let place = members.list().entries().len();
+        let (entry, change) = members.next_entry(Some(&remove), now()).ok()??;
+        let id = last.map_or(1, |sent| sent.id + 1);
+        control.send(&ToRelay::Append {
+            id,
+            entry: entry.clone(),
+        });
+        last = Some(Sent {
+            id,
+            entry,
+            change,
+            place,
+        });
     }
-    None
 }
 
 /// Takes entries of the relay. What it can't know is the relay's fault, and

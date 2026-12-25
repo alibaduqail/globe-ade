@@ -156,7 +156,7 @@ fn a_stranger_cannot_stop_this_computer_and_a_second_list_does() {
         assert_eq!(computer.members.stopped(), None);
 
         // It is behind, so only the computer can see it.
-        let longer = Change::Remove(known("server").keys.id().to_owned());
+        let longer = Change::Remove(vec![known("server").keys.id().to_owned()]);
         let mut list = computer.members.list();
         extend(&mut list, &longer, &phone);
         let news = values(list.entries());
@@ -180,6 +180,25 @@ fn a_stranger_cannot_stop_this_computer_and_a_second_list_does() {
         assert_eq!(let_in.err(), Some(Broken::Differs));
         assert_eq!(computer.members.stopped(), None);
     });
+}
+
+/// Answers one request after the other, and gives them back.
+fn answers_all(answers: Vec<String>) -> (Relay, thread::JoinHandle<Vec<String>>) {
+    use std::io::{Read, Write};
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("port");
+    let port = listener.local_addr().expect("address").port();
+    let served = thread::spawn(move || {
+        let answer = |answer: String| {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut request = vec![0; 4096];
+            let length = stream.read(&mut request).expect("request");
+            stream.write_all(answer.as_bytes()).expect("write");
+            String::from_utf8_lossy(&request[..length]).into_owned()
+        };
+        answers.into_iter().map(answer).collect()
+    });
+    let relay = Relay::at(&format!("http://127.0.0.1:{port}")).expect("address");
+    (relay, served)
 }
 
 /// Answers one request with these bytes, each part in a packet of its own.
@@ -251,4 +270,45 @@ fn a_refusal_is_read_however_it_arrives() {
     served.join().expect("served");
     let refused = block_on(sign_in(&relay, &ticket)).err();
     assert_eq!(refused, Some(Refused::Unreachable));
+}
+
+#[test]
+fn the_relay_is_not_believed_about_a_clock_that_is_a_day_wrong() {
+    let dir = tempfile::tempdir().expect("folder");
+    let members = Members::join(
+        dir.path(),
+        known("computer").keys,
+        "account".into(),
+        "octocat".into(),
+        household(),
+    )
+    .expect("saved");
+    let hours = |hours: i64| crate::relay::now().saturating_add_signed(hours * 3_600_000);
+    // The second answer is for the time that was put right.
+    for (theirs, requests) in [
+        (hours(23), 2),
+        (hours(25), 1),
+        (hours(-25), 1),
+        (u64::MAX, 1),
+    ] {
+        let body = format!(r#"{{"code":"clock","message":"","now":{theirs}}}"#);
+        let answer = format!("HTTP/1.1 401 Unauthorized\r\n\r\n{body}");
+        let (relay, served) = answers_all(vec![answer; requests]);
+        let refused = block_on(connect(&relay, &members)).err();
+        let expected = [Refused::Clock, Refused::Other][requests - 1];
+        assert_eq!(refused, Some(expected), "{theirs}");
+        let signed = served.join().expect("served").pop().expect("a request");
+        let at = signed
+            .split("Authorization: Globe ")
+            .nth(1)
+            .expect("signed");
+        let at: u64 = at
+            .split('.')
+            .nth(2)
+            .expect("a time")
+            .parse()
+            .expect("a time");
+        let believed = if requests == 2 { theirs } else { hours(0) };
+        assert!(at.abs_diff(believed) < 60_000, "it signed for {at}");
+    }
 }

@@ -21,6 +21,10 @@ const ADDRESS: &str = "";
 /// Names another relay, for a test or for one's own.
 const VARIABLE: &str = "GLOBE_RELAY";
 
+/// More than this is not believed, in milliseconds. The relay could collect
+/// signatures for later.
+const MOST_AHEAD: u64 = 24 * 60 * 60 * 1000;
+
 const LABEL: &str = "globe-connect relay v1\n";
 const LOOPBACK: [&str; 3] = ["127.0.0.1", "localhost", "[::1]"];
 
@@ -82,10 +86,16 @@ impl Relay {
         })
     }
 
-    /// Takes the relay's time, after it refused this computer's.
-    pub(crate) fn set_time(&self, theirs: u64) {
-        let ahead = theirs as i64 - now() as i64;
-        self.ahead.store(ahead, Ordering::Relaxed);
+    /// Takes the relay's time, after it refused this computer's. `false` if the
+    /// two are too far apart, and only a person can put this clock right.
+    pub(crate) fn set_time(&self, theirs: u64) -> bool {
+        let ours = now();
+        if theirs.abs_diff(ours) > MOST_AHEAD {
+            return false;
+        }
+        self.ahead
+            .store(theirs as i64 - ours as i64, Ordering::Relaxed);
+        true
     }
 
     /// The `Authorization` of a device for this one request.

@@ -12,10 +12,11 @@ use serde::{
     de::{Error, MapAccess, SeqAccess, Visitor},
 };
 use serde_json::{Map, Value};
-use std::fmt;
+use std::{collections::HashSet, fmt};
 
 const LABEL: &str = "globe-connect list v1\n";
-const BODY_BYTES: usize = 1024;
+const BODY_BYTES: usize = 2048;
+/// Entries and devices together, so that there is always room to remove everybody.
 const ENTRIES: usize = 200;
 const DEVICES: usize = 32;
 const NAME_CHARS: usize = 64;
@@ -82,7 +83,8 @@ pub enum Problem {
 #[serde(rename_all = "snake_case")]
 pub enum Change {
     Add(Device),
-    Remove(String),
+    /// All in one entry, so that none can act before the next goes.
+    Remove(Vec<String>),
 }
 
 #[derive(Serialize)]
@@ -103,8 +105,9 @@ pub struct List {
     /// The hash of each entry, at its place. The first names the list.
     hashes: Vec<String>,
     devices: Vec<Device>,
-    /// Every `id` that was ever added, with the `id` of the device that signed.
-    added: Vec<(String, String)>,
+    /// Every `id` that was ever added, with the `id` of the device that signed
+    /// and the place of the entry.
+    added: Vec<(String, String, usize)>,
     /// Every `channel` that was ever added.
     channels: Vec<String>,
 }
@@ -193,6 +196,18 @@ fn binary<const N: usize>(value: Option<&Value>) -> Result<String, Problem> {
     Ok(text.to_owned())
 }
 
+/// The devices that go: at least one, and nobody twice.
+fn read_ids(value: &Value) -> Result<Vec<String>, Problem> {
+    let items = value.as_array().ok_or(Problem::Malformed)?;
+    if items.is_empty() || items.len() > DEVICES {
+        return Err(Problem::Malformed);
+    }
+    let read = items.iter().map(|item| binary::<32>(Some(item)));
+    let ids = read.collect::<Result<Vec<_>, _>>()?;
+    let once = ids.iter().collect::<HashSet<_>>().len() == ids.len();
+    once.then_some(ids).ok_or(Problem::Malformed)
+}
+
 /// A whole number, written as one.
 fn number(value: Option<&Value>) -> Result<u64, Problem> {
     value
@@ -237,6 +252,12 @@ struct Read {
     hash: String,
 }
 
+/// What this entry does.
+pub(crate) fn change_of(entry: &Entry) -> Result<Change, Problem> {
+    let value = serde_json::json!({ "body": entry.body, "sig": entry.sig });
+    Ok(Read::new(&value)?.change)
+}
+
 impl Read {
     fn new(value: &Value) -> Result<Self, Problem> {
         let pair = fields(value, &["body", "sig"])?;
@@ -270,7 +291,7 @@ impl Read {
         let by = binary::<32>(found.get("by"))?;
         let change = match (found.get("add"), found.get("remove")) {
             (Some(device), None) => Change::Add(read_device(device)?),
-            (None, remove @ Some(_)) => Change::Remove(binary::<32>(remove)?),
+            (None, Some(remove)) => Change::Remove(read_ids(remove)?),
             _ => return Err(Problem::NotOneChange),
         };
         Ok(Self {
@@ -332,9 +353,6 @@ impl List {
 
     /// Checks one entry and takes it as the next one.
     fn add(&mut self, read: Read) -> Result<(), Problem> {
-        if self.entries.len() >= ENTRIES {
-            return Err(Problem::TooManyEntries);
-        }
         if read.n != self.entries.len() {
             return Err(Problem::WrongNumber);
         }
@@ -348,7 +366,8 @@ impl List {
             }
         } else {
             let signer = self.device(&read.by).ok_or(Problem::SignerNotListed)?;
-            let leaves = matches!(&read.change, Change::Remove(id) if *id == signer.id);
+            let leaves =
+                matches!(&read.change, Change::Remove(ids) if *ids == [signer.id.as_str()]);
             if signer.kind == Kind::Server && !leaves {
                 return Err(Problem::ServerSigner);
             }
@@ -361,8 +380,11 @@ impl List {
                 if self.devices.len() >= DEVICES {
                     return Err(Problem::TooManyDevices);
                 }
+                if self.entries.len() + 1 + self.devices.len() + 1 > ENTRIES {
+                    return Err(Problem::TooManyEntries);
+                }
             }
-            Change::Remove(id) if self.device(id).is_none() => {
+            Change::Remove(ids) if ids.iter().any(|id| self.device(id).is_none()) => {
                 return Err(Problem::RemoveNotListed);
             }
             Change::Remove(_) => {}
@@ -372,11 +394,11 @@ impl List {
         }
         match read.change {
             Change::Add(device) => {
-                self.added.push((device.id.clone(), read.by));
+                self.added.push((device.id.clone(), read.by, read.n));
                 self.channels.push(device.channel.clone());
                 self.devices.push(device);
             }
-            Change::Remove(id) => self.devices.retain(|device| device.id != id),
+            Change::Remove(ids) => self.devices.retain(|device| !ids.contains(&device.id)),
         }
         self.entries.push(read.entry);
         self.hashes.push(read.hash);
@@ -431,8 +453,22 @@ impl List {
     /// The device that approved this one, which may be gone by now. The first
     /// device approved itself.
     pub fn added_by(&self, id: &str) -> Option<&str> {
-        let (_, by) = self.added.iter().find(|(added, _)| added == id)?;
+        let (_, by, _) = self.added.iter().find(|(added, ..)| added == id)?;
         Some(by)
+    }
+
+    /// `ids` as far as they are listed, and whoever they brought in from entry
+    /// `since` on. So nobody stays by letting in another device at the last
+    /// moment.
+    pub fn going_with(&self, ids: &[String], since: usize) -> Vec<String> {
+        let mut going = ids.to_vec();
+        for (id, by, n) in &self.added {
+            if *n >= since && going.contains(by) && !going.contains(id) {
+                going.push(id.clone());
+            }
+        }
+        going.retain(|id| self.device(id).is_some());
+        going
     }
 }
 

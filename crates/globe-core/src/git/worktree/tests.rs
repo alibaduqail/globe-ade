@@ -300,7 +300,7 @@ fn conflict_leaves_original_head_index_and_files_unchanged() {
     let head = git(&original, &["rev-parse", "HEAD"]);
     assert_eq!(
         merge(&task).expect_err("conflict"),
-        "main changed the same lines in src/file. Ask the agent to merge main into this thread \
+        "main and this thread conflict in src/file. Ask the agent to merge main into this thread \
          and resolve that, then merge again."
     );
     assert_eq!(git(&original, &["rev-parse", "HEAD"]), head);

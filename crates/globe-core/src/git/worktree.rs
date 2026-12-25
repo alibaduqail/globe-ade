@@ -624,7 +624,7 @@ fn preflight(root: &Path, base: &str, current: &str, incoming: &str) -> Result<(
     if result.status.code() == Some(1) {
         let files: Vec<_> = fields.map(|f| Path::new(OsStr::from_bytes(f))).collect();
         return Err(format!(
-            "{base} changed the same lines in {}. Ask the agent to merge {base} into this thread and resolve that, then merge again.",
+            "{base} and this thread conflict in {}. Ask the agent to merge {base} into this thread and resolve that, then merge again.",
             name_files(&files)
         ));
     }

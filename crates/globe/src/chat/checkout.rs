@@ -1,5 +1,5 @@
 //! The setup and review pages of a thread's folder.
-use super::Chat;
+use super::{Chat, tools::Opening};
 use crate::review::{Closed, Review};
 use globe_core::git::{self, Repository};
 use globe_engine::thread::{Action, Done, Thread};
@@ -120,14 +120,21 @@ impl Chat {
         }
     }
 
+    /// Opens Changes once the folder is checked, so that a deleted one is said,
+    /// and can be mended, in the chat.
     pub(crate) fn open_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.thread.busy() || self.thread.archived() {
-            return;
+        let ready = |t: &Thread| !t.busy() && !t.archived() && t.target().is_some();
+        if self.thread.read(ready) && matches!(self.page, Page::Chat) {
+            self.picker = None;
+            self.hold();
+            self.open(Opening::Changes, window, cx);
         }
+    }
+
+    pub(super) fn show_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(target) = self.thread.read(Thread::target) else {
             return;
         };
-        self.picker = None;
         let review = cx.new(|cx| Review::new(target, window, cx));
         cx.subscribe_in(&review, window, |this, _, _: &Closed, w, cx| {
             this.back_to_chat(w, cx)

@@ -20,6 +20,7 @@ pub(crate) enum Tool {
 pub(super) enum Opening {
     Tool(Tool),
     File(PathBuf),
+    Changes,
 }
 
 #[derive(Default)]
@@ -48,7 +49,7 @@ impl Tools {
 
 impl Chat {
     /// Opens once the thread's folder is ready, which may take a worktree step.
-    fn open(&mut self, opening: Opening, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open(&mut self, opening: Opening, window: &mut Window, cx: &mut Context<Self>) {
         self.opening = Some(opening);
         let _ = self.thread.desk(Action::OpenFolder);
         self.hear(window, cx);
@@ -64,6 +65,7 @@ impl Chat {
         let previous = window.focused(cx);
         let foreground = previous.as_ref() == Some(&self.draft_focus(window, cx));
         match opening {
+            Opening::Changes => return self.show_review(window, cx),
             Opening::File(path) => {
                 self.ready(cwd, Opening::Tool(Tool::Files), window, cx);
                 if let Some(view) = &self.tools.files {

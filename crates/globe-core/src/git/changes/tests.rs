@@ -490,7 +490,7 @@ fn work_taken_in_from_the_base_is_not_the_threads() {
         assert_eq!(committed(&target), work(&["mine"], 1 + merges, false));
         // Merged, the thread still shows what it did. After that, only what is new.
         git(&source, &["merge", "--quiet", "globe/task"]);
-        assert!(committed(&target).2);
+        assert_eq!(committed(&target), work(&["mine"], 1 + merges, true));
         fs::write(target.root.join("next"), "").expect("file");
         save(&target.root, "next");
         assert_eq!(committed(&target), work(&["next"], 1, false));

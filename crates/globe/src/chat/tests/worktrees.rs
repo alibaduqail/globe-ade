@@ -183,7 +183,7 @@ fn setup_selects_a_base_and_review_round_trips_to_the_draft(cx: &mut TestAppCont
         );
     });
     click(w, "git-changes");
-    w.run_until_parked();
+    wait(&chat, w, |chat| !chat.thread.busy());
     assert!(w.debug_bounds("git-empty").is_some());
     click(w, "git-back");
     chat.read_with(w, |chat, cx| {
@@ -512,6 +512,12 @@ fn a_deleted_worktree_can_be_made_again(cx: &mut TestAppContext) {
     assert!(w.debug_bounds("git-recreate").is_none());
     assert!(w.debug_bounds("thread-error").is_none());
     assert_eq!(fs::read_to_string(cwd.join("module")).unwrap(), "base");
+    // Changes leads to the same button.
+    fs::remove_dir_all(&cwd).unwrap();
+    click(w, "git-changes");
+    wait(&chat, w, |chat| !chat.thread.busy());
+    assert!(w.debug_bounds("git-review").is_none());
+    assert!(w.debug_bounds("git-recreate").is_some());
     chat.read_with(w, |chat, cx| {
         assert_eq!(chat.draft_value(cx), "keep this draft")
     });

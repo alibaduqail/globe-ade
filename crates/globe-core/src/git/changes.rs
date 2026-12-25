@@ -143,11 +143,12 @@ fn on_disk(root: &Path, path: &Path, module: bool) -> Seen {
 /// That is where the branch last met its base, here or on origin: a thread that
 /// merges or rebases takes in other people's commits, and those aren't its work.
 /// Once the base has everything, the two meet at the thread's own last commit.
-/// Then the commit the thread started at shows what it did.
+/// Then it is where they met before the base took it in.
 fn fork(root: &Path, target: &Target, head: &str) -> Result<(String, bool), String> {
     let start = &target.tree.start;
-    let Some(base) = &target.tree.base else {
-        return Ok((start.clone(), false));
+    let begun = || Ok((start.clone(), false));
+    let Some(base) = target.tree.base.as_ref().filter(|_| head != start) else {
+        return begun();
     };
     let (local, remote) = (
         format!("refs/heads/{base}"),
@@ -159,33 +160,63 @@ fn fork(root: &Path, target: &Target, head: &str) -> Result<(String, bool), Stri
         &["for-each-ref", format, &local, &remote].map(OsStr::new),
     )?;
     let bases: Vec<_> = bases.lines().filter_map(|l| l.split_once(' ')).collect();
-    let mut args = vec!["merge-base", head];
-    args.extend(bases.iter().map(|(commit, _)| *commit));
-    if head == start || bases.is_empty() {
-        return Ok((start.clone(), false));
-    }
-    let met = run(root, &args.iter().map(OsStr::new).collect::<Vec<_>>())?;
-    let met = match met.status.code() {
-        Some(0) => String::from_utf8_lossy(&met.stdout).trim_end().to_owned(),
-        // The two have nothing in common.
-        Some(1) => return Ok((start.clone(), false)),
-        _ => return Err(error(&met)),
-    };
-    if met != head {
-        // A base that was reset can meet the branch before the thread began.
+    let commits: Vec<_> = bases.iter().map(|(commit, _)| *commit).collect();
+    // A base that was reset can have met the branch before the thread began.
+    let since_start = |met: String| -> Result<String, String> {
         let before = met != *start
             && ancestor(root, start, head).unwrap_or(false)
             && !ancestor(root, start, &met)?;
-        return Ok((if before { start.clone() } else { met }, false));
-    }
-    if only_caught_up(root) {
-        return Ok((met, false));
-    }
-    let merged = match bases.iter().find(|(_, name)| *name == local) {
-        Some((commit, _)) => ancestor(root, head, commit)?,
-        None => false,
+        Ok(if before { start.clone() } else { met })
     };
-    Ok((start.clone(), merged))
+    match meeting(root, head, &commits)? {
+        None => return begun(),
+        Some(met) if met != head => return Ok((since_start(met)?, false)),
+        Some(met) if only_caught_up(root) => return Ok((met, false)),
+        Some(_) => {}
+    }
+    let mut merged = false;
+    let mut before = Vec::new();
+    for (commit, name) in &bases {
+        if ancestor(root, head, commit)? {
+            merged |= *name == local;
+            before.extend(base_before(root, name, head));
+        } else {
+            before.push((*commit).to_owned());
+        }
+    }
+    let before: Vec<_> = before.iter().map(String::as_str).collect();
+    let earlier = meeting(root, head, &before)?;
+    Ok(match earlier {
+        Some(met) => (since_start(met)?, merged),
+        None => (start.clone(), merged),
+    })
+}
+
+/// The best commit that the branch shares with these, if there is one.
+fn meeting(root: &Path, head: &str, bases: &[&str]) -> Result<Option<String>, String> {
+    if bases.is_empty() {
+        return Ok(None);
+    }
+    let args = [&["merge-base", head], bases].concat();
+    let met = run(root, &args.iter().map(OsStr::new).collect::<Vec<_>>())?;
+    match met.status.code() {
+        Some(0) => Ok(Some(
+            String::from_utf8_lossy(&met.stdout).trim_end().to_owned(),
+        )),
+        Some(1) => Ok(None),
+        _ => Err(error(&met)),
+    }
+}
+
+/// Where a base branch was before it took in this commit, if Git still knows.
+fn base_before(root: &Path, base: &str, head: &str) -> Option<String> {
+    let args = ["log", "--walk-reflogs", "-n", "200", "--format=%H", base];
+    let tips = git(root, &args.map(OsStr::new)).ok()?;
+    let tips = String::from_utf8(tips).ok()?;
+    let tips: Vec<_> = tips.lines().collect();
+    // The newest tips have it and the older ones don't.
+    let since = tips.partition_point(|tip| ancestor(root, head, tip).unwrap_or(false));
+    tips.get(since).map(|&tip| tip.to_owned())
 }
 
 /// Whether the branch got to its commit by taking in its base, with nothing of

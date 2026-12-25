@@ -50,7 +50,7 @@ impl Boards for Desk {
 }
 
 enum Job {
-    Ask(Ask),
+    Ask(Box<Ask>),
     Act(Act),
 }
 
@@ -68,7 +68,7 @@ fn computer(scene: Scene) -> (Computer, mpsc::Sender<Job>) {
         let mut watches = Watches::default();
         for job in queue {
             match job {
-                Job::Ask(ask) => watches.answer(ask, &mut desk),
+                Job::Ask(ask) => watches.answer(*ask, &mut desk),
                 Job::Act(act) => act(&mut desk),
             }
             for entry in desk.scene.board.news() {
@@ -79,7 +79,7 @@ fn computer(scene: Scene) -> (Computer, mpsc::Sender<Job>) {
     });
     let asks = jobs.clone();
     computer.boards = Some(Arc::new(move |ask| {
-        let _ = asks.send(Job::Ask(ask));
+        let _ = asks.send(Job::Ask(ask.into()));
     }));
     computer.restart_listener();
     (computer, jobs)

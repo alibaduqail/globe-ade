@@ -167,20 +167,34 @@ fn a_small_window_shows_the_request_first_and_the_grant_before_it_can_be_given(
     };
     ask(&chat, cx, "long");
     settle(cx);
-    let card = cx.debug_bounds("request").unwrap();
-    for button in ["allow-session", "deny", "read-on"] {
-        let bounds = cx.debug_bounds(button).unwrap();
-        assert!(
-            bounds.bottom() <= card.bottom(),
-            "{button} {bounds:?} {card:?}"
-        );
+    // Beside a sidebar the card can be this narrow. The request comes first, and
+    // the buttons leave it room.
+    for width in [448., 252.] {
+        cx.simulate_resize(size(px(width), px(484.)));
+        settle(cx);
+        let card = cx.debug_bounds("request").unwrap();
+        let text = cx.debug_bounds("request-text").unwrap();
+        assert!(text.size.height > px(50.), "{width} {text:?}");
+        for button in ["deny", "read-on"] {
+            let bounds = cx.debug_bounds(button).unwrap();
+            assert!(
+                bounds.bottom() <= card.bottom()
+                    && bounds.left() >= card.left()
+                    && bounds.right() <= card.right(),
+                "{button} {bounds:?} {card:?}"
+            );
+        }
+        assert!(card.bottom() <= cx.debug_bounds("composer").unwrap().top());
+        assert!(cx.debug_bounds("more-below").is_some());
+        assert!(cx.debug_bounds("allow").is_none());
+        assert!(cx.debug_bounds("allow-session").is_none());
     }
-    assert!(card.bottom() <= cx.debug_bounds("composer").unwrap().top());
-    assert!(cx.debug_bounds("more-below").is_some());
 
-    // What it covers is still out of view, so the button does nothing, and
-    // nothing on the card allows it.
-    assert!(cx.debug_bounds("allow").is_none());
+    // With more room the button is there. What it covers is still out of view,
+    // so it does nothing.
+    cx.simulate_resize(size(px(740.), px(400.)));
+    settle(cx);
+    assert!(cx.debug_bounds("more-below").is_some());
     click(cx, "allow-session");
     cx.run_until_parked();
     assert!(chat.read_with(cx, |chat, _| {
@@ -188,8 +202,11 @@ fn a_small_window_shows_the_request_first_and_the_grant_before_it_can_be_given(
     }));
     assert!(cx.debug_bounds("request").is_some());
 
+    cx.simulate_resize(size(px(448.), px(484.)));
+    settle(cx);
+    let text = cx.debug_bounds("request-text").unwrap();
     cx.simulate_event(ScrollEvent {
-        position: card.center() - point(px(0.), px(30.)),
+        position: text.center(),
         delta: ScrollDelta::Pixels(point(px(0.), px(-100_000.))),
         ..Default::default()
     });

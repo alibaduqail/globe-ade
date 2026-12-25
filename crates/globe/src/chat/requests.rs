@@ -156,13 +156,19 @@ impl Chat {
             Body::Question { questions, .. } => Some(self.chosen(questions)),
         };
         let partly = card.read.get() == Read::Partly;
+        // The text of the request needs the room more than the buttons do.
+        let narrow = window.viewport_size().width < px(640.);
+        let label = |title: &str, keys: &str| match narrow {
+            true => title.to_owned(),
+            false => format!("{title}  {keys}"),
+        };
         let keys = crate::shell::allow_keys(cx);
         let main = if !partly {
             button(
                 "allow",
                 match answered {
-                    None => format!("Allow once  {keys}"),
-                    Some(_) => format!("Answer  {keys}"),
+                    None => label("Allow once", &keys),
+                    Some(_) => label("Answer", &keys),
                 },
             )
             .main()
@@ -175,7 +181,7 @@ impl Chat {
             .acts_on(id.clone())
             .on_click(cx.listener(|this, id, w, cx| this.press_answer(id, Verdict::Once, w, cx)))
         } else {
-            button("read-on", format!("Read on  {keys}"))
+            button("read-on", label("Read on", &keys))
                 .main()
                 .tip("Shows more of the request. You can allow it once you have seen its end")
                 .acts_on(id.clone())
@@ -185,10 +191,10 @@ impl Chat {
             Some(_) => format!("{}  ↵", self.decline_name()),
             None => {
                 let deny = if answered.is_some() { "Skip" } else { "Deny" };
-                format!("{deny}  {}", crate::shell::deny_keys(cx))
+                label(deny, &crate::shell::deny_keys(cx))
             }
         };
-        let session = offers.then(|| self.session_button(&id, partly, cx));
+        let session = (offers && !(narrow && partly)).then(|| self.session_button(&id, partly, cx));
         Some(
             div()
                 .id(format!("request-{}", id.as_str()))
@@ -232,15 +238,20 @@ impl Chat {
                             .text_center()
                             .text_size(px(12.))
                             .text_color(ui::WARNING)
-                            .child(format!(
-                                "↓ More below · scroll or press {keys} to read it all"
-                            )),
+                            .child(match narrow {
+                                true => "↓ More below".to_owned(),
+                                false => {
+                                    format!("↓ More below · scroll or press {keys} to read it all")
+                                }
+                            }),
                     )
                 })
                 .child(
                     div()
                         .flex()
                         .flex_shrink_0()
+                        // In a narrow pane they take two lines.
+                        .flex_wrap()
                         .justify_end()
                         .gap(px(8.))
                         // Apart from the two that act once.

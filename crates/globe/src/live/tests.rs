@@ -1018,3 +1018,89 @@ fn tags_and_hidden_characters_can_be_read_and_copied(cx: &mut TestAppContext) {
     cx.simulate_mouse_up(row.bottom_right(), MouseButton::Left, Modifiers::default());
     assert_eq!(copy(cx), shown);
 }
+
+#[gpui::test]
+fn text_for_a_closed_step_draws_nothing_and_is_there_later(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let mut session = Session::new();
+    let block: BlockId = serde_json::from_str("5").unwrap();
+    session.apply(Event::Sent(Command::Prompt("Why?".into())));
+    let kind = BlockKind::Thinking;
+    session.apply(Event::BlockStarted { block, kind });
+    session.apply(Event::BlockDelta {
+        block,
+        text: "First. ".into(),
+    });
+    sync(&view, &session, cx);
+    let drawn = count(Part::MessageRow, || {
+        for _ in 0..20 {
+            session.apply(Event::BlockDelta {
+                block,
+                text: "More. ".into(),
+            });
+            assert!(view.update(cx, |live, cx| live.stream(&session, block, cx)));
+            cx.run_until_parked();
+        }
+    });
+    assert_eq!(drawn, 0);
+    press(cx, "live-disclosure-3");
+    view.read_with(cx, |live, _| {
+        let text = live.sections[3].body.part(0);
+        assert_eq!(text.as_str(), format!("First. {}", "More. ".repeat(20)));
+    });
+    // Open, it shows what comes.
+    session.apply(Event::BlockDelta {
+        block,
+        text: "End.".into(),
+    });
+    assert!(!view.update(cx, |live, cx| live.stream(&session, block, cx)));
+}
+
+#[gpui::test]
+fn the_button_for_the_end_hides_when_all_of_it_shows(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let mut session = Session::new();
+    session.apply(Event::Sent(Command::Prompt("Go".into())));
+    for id in 1..=2 {
+        session.apply(Event::BlockCompleted {
+            block: serde_json::from_value(id.into()).unwrap(),
+            content: BlockContent::ToolCall {
+                call: ToolCallId::new(id.to_string()),
+                name: "Bash".into(),
+                input: json!({ "command": "ls" }),
+            },
+            aborted: false,
+        });
+    }
+    sync(&view, &session, cx);
+    press(cx, "live-steps-2");
+    assert!(cx.debug_bounds("live-disclosure-3").is_some());
+    assert!(cx.debug_bounds("latest").is_none());
+}
+
+#[gpui::test]
+fn the_next_paragraph_never_shows_in_the_row_of_the_last_one(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let mut session = Session::new();
+    let block: BlockId = serde_json::from_str("5").unwrap();
+    session.apply(Event::Sent(Command::Prompt("Go".into())));
+    let kind = BlockKind::Text;
+    session.apply(Event::BlockStarted { block, kind });
+    let text = "First.".into();
+    session.apply(Event::BlockDelta { block, text });
+    sync(&view, &session, cx);
+    let row = view.read_with(cx, |live, _| live.tail.as_ref().unwrap().upgrade().unwrap());
+    // Both pieces come before the next frame.
+    view.update(cx, |live, cx| {
+        for text in ["\n\nSecond", " one."] {
+            let text = text.into();
+            session.apply(Event::BlockDelta { block, text });
+            assert!(live.stream(&session, block, cx));
+            let drawn = row.read(cx).rendered_text();
+            assert_eq!(drawn.source().trim_end(), "First.");
+        }
+    });
+    cx.run_until_parked();
+    let tail = view.read_with(cx, |live, cx| live.drawn_tail(cx));
+    assert_eq!(tail.as_deref().map(str::trim_end), Some("Second one."));
+}

@@ -205,6 +205,13 @@ impl Drift {
         }
     }
 
+    /// How far the conversation is scrolled with `place` at the top of the viewport.
+    pub fn offset_of(&self, place: ListOffset) -> f32 {
+        let row = self.bands.get(place.item_ix);
+        let top = row.map_or(self.total(), |band| band.top - lead(place.item_ix, band));
+        top + f32::from(place.offset_in_item) + OVERSCAN
+    }
+
     /// The row at `y` pixels from the top of the conversation.
     pub fn row_at(&self, y: f32) -> usize {
         self.bands.partition_point(|band| band.bottom() <= y)

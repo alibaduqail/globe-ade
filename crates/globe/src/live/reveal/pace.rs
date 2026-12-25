@@ -15,6 +15,10 @@ pub(super) const NOTICE: Duration = Duration::from_millis(210);
 /// How long the last word waits for more letters.
 const PARTIAL: Duration = Duration::from_millis(200);
 
+/// The most words that wait for their time, which is about a third of a screen. When more arrive,
+/// the first ones show at once.
+const CROWD: usize = 120;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Timing {
     /// When the word got its time.
@@ -39,7 +43,7 @@ pub(super) struct Word {
     /// Where the space before it begins.
     pub lead: usize,
     pub text: String,
-    /// Whether it belongs to a table or HTML, which show at once.
+    /// Whether it belongs to a table, which shows at once.
     pub plain: bool,
     complete: bool,
     ready: Instant,
@@ -70,7 +74,7 @@ enum Line {
     /// So far it has only backticks or tildes.
     Marks,
     Text,
-    /// A row of a table, or HTML.
+    /// A row of a table.
     Plain,
 }
 
@@ -99,7 +103,7 @@ impl Pace {
                 self.marks = 0;
                 self.line = match c {
                     '`' | '~' => Line::Marks,
-                    '|' | '<' if !self.fenced => Line::Plain,
+                    '|' if !self.fenced => Line::Plain,
                     _ => Line::Text,
                 };
             }
@@ -172,6 +176,12 @@ impl Pace {
             self.words.pop_front();
         }
         let first = self.words.partition_point(|word| word.timing.is_some());
+        // So much text would hide what is on screen until it is all sharp.
+        let crowd = (self.words.len() - first).saturating_sub(CROWD);
+        if crowd > 0 {
+            self.words.drain(..first + crowd);
+        }
+        let first = if crowd > 0 { 0 } else { first };
         let ids = self.words.get(first).map_or(self.next_id, |word| word.id);
         let mut end = ids;
         for i in first..self.words.len() {
@@ -235,7 +245,7 @@ impl Pace {
 
 #[cfg(test)]
 mod tests {
-    use super::{NOTICE, Pace, SHARPEN, SWEEP};
+    use super::{CROWD, NOTICE, Pace, SHARPEN, SWEEP};
     use std::time::{Duration, Instant};
 
     const FRAME: Duration = Duration::from_millis(8);
@@ -296,10 +306,28 @@ mod tests {
 
     #[test]
     fn a_burst_catches_up_quickly() {
-        let burst = "word ".repeat(1000);
+        let burst = "word ".repeat(CROWD);
         let starts = play(&[(0, &burst)], None, 4000);
-        assert_eq!(starts.len(), 1000);
-        assert!(starts.last().unwrap().2 < 1600);
+        assert_eq!(starts.len(), CROWD);
+        assert!(starts.last().unwrap().2 < 1300);
+    }
+
+    #[test]
+    fn a_reply_that_outruns_its_words_is_not_hidden() {
+        let now = Instant::now();
+        let (mut pace, mut text) = (Pace::new(0, None), String::new());
+        for frame in 0..100 {
+            let now = now + FRAME * frame;
+            text.push_str(&"word ".repeat(150));
+            pace.extend(&text, now);
+            pace.advance(now);
+            let hidden = |word: &&super::Word| word.timing.is_none_or(|t| t.start > now);
+            let hidden: Vec<_> = pace.words().filter(hidden).collect();
+            assert!(hidden.len() <= CROWD, "{} in frame {frame}", hidden.len());
+            // Only the end of the text still comes.
+            let last = pace.next_id() - 1;
+            assert_eq!(hidden.last().unwrap().id, last);
+        }
     }
 
     #[test]
@@ -370,7 +398,8 @@ mod tests {
                 assert_eq!(word.text, text[word.range.clone()]);
                 assert_eq!(
                     word.plain,
-                    (text.find("| t").unwrap()..text.len() - 3).contains(&word.range.start)
+                    (text.find("| t").unwrap()..text.find("<b>").unwrap())
+                        .contains(&word.range.start)
                 );
                 at = word.range.end;
             }
@@ -396,10 +425,10 @@ mod tests {
     fn code_that_looks_like_a_table_is_still_code() {
         let now = Instant::now();
         let mut pace = Pace::new(0, None);
-        pace.extend("```tsx\n<App />\n| tee\n```\n<b>x</b>\n", now);
+        pace.extend("```sh\nls\n| tee\n```\n|x|\n", now);
         let plain: Vec<_> = pace.words().filter(|word| word.plain).collect();
         assert_eq!(plain.len(), 1);
-        assert_eq!(plain[0].text, "<b>x</b>");
+        assert_eq!(plain[0].text, "|x|");
     }
 
     #[test]

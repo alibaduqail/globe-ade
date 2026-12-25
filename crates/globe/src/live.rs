@@ -46,7 +46,7 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 use steps::{Steps, is_step, speaks};
 
@@ -81,6 +81,8 @@ pub(crate) struct Live {
     room: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Why the reply waits, beside the globe.
     retry: Option<SharedString>,
+    /// The turn that the agent works on, and when it began if this chat saw that.
+    working: Option<(usize, Option<Instant>)>,
     /// Where this frame draws the words that move.
     words: Words,
     /// When the small globe started to turn. It moves in the frames that the
@@ -469,10 +471,18 @@ impl Live {
             reveal: Reveal::new(graph, cx.background_executor().now()),
             room: Rc::default(),
             retry: None,
+            working: None,
             words: Words::default(),
             born: cx.background_executor().now(),
             timer: None,
         }
+    }
+
+    /// Whether the end of the conversation is out of view.
+    fn more_below(&self) -> bool {
+        // The list knows where it was just scrolled to, and the last frame doesn't.
+        let drift = self.drift.borrow();
+        drift.offset_of(self.list.logical_scroll_top()) + 1. < drift.limit()
     }
 
     /// Returns to the end of the transcript and follows what arrives there.
@@ -648,6 +658,12 @@ impl Live {
                 text && item.state == BlockState::Streaming
             });
             let works = session.status() == Status::Working;
+            let number = session.turns().len();
+            if !works {
+                self.working = None;
+            } else if self.working.is_none_or(|(turn, _)| turn != number) {
+                self.working = Some((number, arrived.map(|_| now)));
+            }
             self.reveal
                 .wait(works && !writes, turn.items.is_empty(), now);
         }
@@ -676,19 +692,20 @@ impl Live {
         block: BlockId,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some((text, section)) = session
-            .turns()
-            .last()
-            .and_then(|turn| turn.items.last())
-            .filter(|item| item.block == block && item.state == BlockState::Streaming)
-            .and_then(|item| match &item.content {
-                ItemContent::Text(text) => Some(text),
-                _ => None,
-            })
-            .zip(self.sections.last_mut().filter(|section| {
-                section.key == Key::Item(block) && section.version == Some(Version::STREAMING)
-            }))
-        else {
+        let grows = |section: &&mut Section| {
+            section.key == Key::Item(block) && section.version == Some(Version::STREAMING)
+        };
+        let item = session.turns().last().and_then(|turn| turn.items.last());
+        let item = item.filter(|item| item.block == block && item.state == BlockState::Streaming);
+        let text = match item.map(|item| &item.content) {
+            Some(ItemContent::Text(text)) => text,
+            Some(ItemContent::Thinking(text)) => return self.keep(text, grows),
+            Some(ItemContent::ToolCall(tool)) if let ToolInput::Partial(text) = &tool.input => {
+                return self.keep(text, grows);
+            }
+            _ => return false,
+        };
+        let Some(section) = self.sections.last_mut().filter(grows) else {
             return false;
         };
         let Some(row) = section
@@ -704,7 +721,9 @@ impl Live {
         self.list.remeasure_items(row..row + 1);
         let end = section.end();
         if end > row + 1 {
-            // The next paragraph has started. Only this view shows it.
+            // The next paragraph has started. Only this view shows it, in a row that has no text
+            // view yet. The old one is done.
+            self.tail = None;
             self.list.splice(row + 1..row + 1, end - row - 1);
             self.map_rows(row..row + 1, end);
             cx.notify();
@@ -715,6 +734,22 @@ impl Live {
             let shown = Shown::new(text, &self.folder);
             tail.update(cx, |tail, cx| tail.set_text(&shown.text, cx));
         }
+        true
+    }
+
+    /// Takes what arrives for a step that is closed, so that it is there when someone opens it.
+    /// Its row shows none of that, so nothing is drawn. Returns whether the step is closed.
+    fn keep(&mut self, text: &str, grows: impl Fn(&&mut Section) -> bool) -> bool {
+        // The row where the globe waits comes after the last step.
+        let mut sections = self.sections.iter_mut().rev();
+        let section = sections.find(|section| section.key != Key::Wait);
+        let Some(section) = section.filter(grows) else {
+            return false;
+        };
+        if section.details.as_ref().is_none_or(|step| step.expanded) {
+            return false;
+        }
+        section.body.extend(text, false);
         true
     }
 
@@ -755,7 +790,11 @@ impl Live {
     /// Asks for the next frame of the globe and the words, if they still move.
     fn schedule(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.timer = None;
-        match self.reveal.next() {
+        let worked = self.worked(cx).map(|time| {
+            let into = Duration::from_nanos(time.subsec_nanos().into());
+            Duration::from_secs(1) - into
+        });
+        match self.reveal.next(!window.is_window_active(), worked) {
             Some(Next::Frame) => window.request_animation_frame(),
             Some(Next::In(wait)) => {
                 self.timer = Some(cx.spawn(async move |live, cx| {
@@ -764,6 +803,25 @@ impl Live {
                 }));
             }
             None => {}
+        }
+    }
+
+    /// How long the agent has worked on this turn, if the chat saw it start.
+    fn worked(&self, cx: &App) -> Option<Duration> {
+        let (_, since) = self.working?;
+        Some(
+            cx.background_executor()
+                .now()
+                .saturating_duration_since(since?),
+        )
+    }
+
+    /// What the agent is at, in words, for people who can't see the globe turn.
+    fn status(&self, cx: &App) -> String {
+        match self.worked(cx).map(|time| time.as_secs()) {
+            None | Some(0) => "Working".into(),
+            Some(time @ 1..60) => format!("Working · {time} s"),
+            Some(time) => format!("Working · {} min {} s", time / 60, time % 60),
         }
     }
 
@@ -902,19 +960,26 @@ impl Live {
                         canvas(|_, _, _| (), move |bounds, _, _, _| room.set(Some(bounds)))
                             .size_full(),
                     )
-                    .children(self.retry.clone().map(|text| {
+                    .child({
+                        let (name, color, text) = match self.retry.clone() {
+                            Some(why) => ("retry", ui::WARNING, why),
+                            None => ("working", ui::MUTED, self.status(cx).into()),
+                        };
                         div()
-                            .debug_selector(|| "retry".into())
+                            .debug_selector(move || name.into())
                             .absolute()
                             .inset_0()
                             .left(px(ROOM + 4.))
                             .flex()
-                            .items_center()
+                            // Lower than the name of the file that faces the reader.
+                            .items_end()
+                            .pb(px(16.))
                             .text_size(px(13.))
                             .line_height(px(20.))
-                            .text_color(rgb(0xffbf9f))
+                            .text_color(color)
+                            .opacity(self.reveal.body())
                             .child(text)
-                    }))
+                    })
             }
             Key::Steps(_) => row.child(section.steps_row(section_ix, turn, cx)),
             Key::Item(block) => match &section.details {
@@ -1346,7 +1411,7 @@ impl Render for Live {
                     .justify_center()
                     .child(card)
             }))
-            .when(!self.list.is_following_tail(), |el| {
+            .when(!self.list.is_following_tail() && self.more_below(), |el| {
                 el.child(
                     div()
                         .absolute()

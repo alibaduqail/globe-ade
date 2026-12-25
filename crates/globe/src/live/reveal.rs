@@ -391,8 +391,9 @@ impl Reveal {
         self.rows.push(row);
     }
 
-    /// When to draw again.
-    pub fn next(&self) -> Option<Next> {
+    /// When to draw again. `away` is when the user is in another app. The words beside the globe
+    /// change after `second`.
+    pub fn next(&self, away: bool, second: Option<Duration>) -> Option<Next> {
         let now = self.now;
         if self.swarm.is_some() || self.floor.is_some() {
             return Some(Next::Frame);
@@ -405,12 +406,14 @@ impl Reveal {
                 .is_some_and(|follow| follow.is_busy(now));
             if now < wait.from {
                 Some(wait.from)
-            } else if self.still {
-                None
-            } else if wait.leaving.is_some() || since(wait.from, now) < APPEAR {
+            } else if !self.still && (wait.leaving.is_some() || since(wait.from, now) < APPEAR) {
                 Some(now)
             } else if self.center.is_none() {
                 None
+            } else if self.still {
+                second.map(|second| now + second)
+            } else if away {
+                Some(now + second.unwrap_or(Duration::from_secs(1)))
             } else if busy {
                 Some(now)
             } else {

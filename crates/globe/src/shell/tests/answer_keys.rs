@@ -425,6 +425,8 @@ fn a_double_click_answers_one_request(cx: &mut TestAppContext) {
             // A click of its own answers the next one.
             click(cx, button);
             next_request(&agent, cx);
+            // The CLI writes down what it hears a moment after the click.
+            wait(cx, "the second answer", |_| agent.told().len() >= 2);
             assert_eq!(agent.told().len(), 2);
         }
     }

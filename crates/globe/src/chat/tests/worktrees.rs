@@ -914,7 +914,8 @@ fn setup_that_ran_by_itself_does_not_keep_a_thread_open(cx: &mut TestAppContext)
     fs::write(cwd.join("go"), "").unwrap();
     wait(&chat, w, |chat| !chat.summary().commands);
     pick(w, "run");
-    w.run_until_parked();
+    // The folder is checked first, and until then the composer has the keyboard.
+    wait_for(w, "Run to open", |w| w.debug_bounds("run-save").is_some());
     w.simulate_input("true;");
     assert!(!settles(w), "an edit isn't saved");
     click(w, "run-save");

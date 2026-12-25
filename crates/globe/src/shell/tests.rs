@@ -1330,15 +1330,17 @@ fn a_click_cannot_select_a_thread_that_moved_under_the_pointer(cx: &mut TestAppC
     cx.run_until_parked();
     assert_eq!(cx.debug_bounds("thread-1").unwrap().center(), row);
     cx.simulate_mouse_up(row, Left, Modifiers::default());
+    // The project's `last_thread` can't tell: the one on screen is noted there
+    // whenever something about it changes.
     let selected = |cx: &VisualTestContext| {
-        shell.read_with(cx, |s, _| s.spaces[0].project.last_thread.clone())
+        shell.read_with(cx, |s, _| {
+            let space = &s.spaces[0];
+            space.threads[space.selected].clone()
+        })
     };
-    assert_eq!(selected(cx), None);
+    assert_eq!(selected(cx), pressed);
     click(cx, "thread-1");
-    assert_eq!(
-        selected(cx),
-        Some(other.read_with(cx, |chat, _| chat.id().to_owned()))
-    );
+    assert_eq!(selected(cx), other);
 }
 
 #[gpui::test]

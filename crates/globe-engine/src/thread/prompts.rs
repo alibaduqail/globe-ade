@@ -15,7 +15,7 @@ use globe_core::{
 
 /// A prompt that needs a new agent waits for what the old one left running.
 pub(super) const LEFT_RUNNING: &str = "Something still runs in the background with the model, \
-    effort or permissions you had before. Stop it, or pick those again, to send this.";
+    effort, permissions or project instructions you had before. Stop it, or pick those again, to send this.";
 
 fn not_installed(provider: Provider) -> String {
     let name = provider.name();
@@ -105,7 +105,7 @@ impl Thread {
         let Some(Confirmed {
             message,
             model,
-            settings,
+            mut settings,
         }) = submission.confirm(self, catalog)
         else {
             self.pause_queue();
@@ -119,6 +119,12 @@ impl Thread {
             }
             return Err(Refusal::SettingsChanged);
         };
+        if model.provider == Provider::Codex
+            && let Some(agent) = &self.agent
+        {
+            // Its thread keeps what it started with, so a new answer is no reason to end it.
+            settings.instructions = agent.settings.instructions;
+        }
         if self
             .agent
             .as_ref()

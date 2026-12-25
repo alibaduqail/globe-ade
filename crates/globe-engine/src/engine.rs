@@ -55,6 +55,8 @@ pub struct Space {
     pub colors: (u32, u32),
     /// The model a new thread here starts with.
     pub model: Model,
+    /// Whether agents here get the project's own instructions, if the user has said.
+    pub instructions: Option<bool>,
 }
 
 impl Space {

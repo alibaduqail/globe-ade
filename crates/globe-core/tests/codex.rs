@@ -176,6 +176,7 @@ fn drain(updates: &Receiver<Update>, session: &mut Session, mut on_event: impl F
 #[test]
 fn stream_and_resume_the_same_thread_with_a_new_model_and_effort() {
     let dir = tempdir().expect("worktree");
+    fs::write(dir.path().join("AGENTS.md"), "Use tabs").expect("instructions");
     let mut session = Session::new();
     for (i, (model, effort)) in [("first", None), ("second", Some("high"))]
         .into_iter()
@@ -187,6 +188,7 @@ fn stream_and_resume_the_same_thread_with_a_new_model_and_effort() {
             Settings {
                 model: Some(model.into()),
                 effort: effort.map(str::to_owned),
+                instructions: true,
                 ..Settings::default()
             },
             r#"
@@ -230,6 +232,9 @@ JSON
                 json!({"trust_level":"untrusted"})
             );
         }
+        let told = lines[2]["params"]["developerInstructions"].as_str();
+        // It keeps them with the thread.
+        assert_eq!(told.is_some_and(|told| told.contains("Use tabs")), i == 0);
         if i == 1 {
             assert_eq!(lines[2]["params"]["threadId"], "thread");
         }

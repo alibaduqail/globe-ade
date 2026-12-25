@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::claude::{self, Decoder, Image};
 use crate::git::Checked;
+use crate::instructions;
 use crate::login_shell;
 use crate::session::{Command, Event, Picture, RequestExpiry, Session, SessionId, Task, TaskId};
 
@@ -70,6 +71,9 @@ pub struct Settings {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub permissions: Permissions,
+    /// The user lets this project's `CLAUDE.md` or `AGENTS.md` instruct its agents.
+    /// Codex takes them only as a thread starts.
+    pub instructions: bool,
 }
 
 struct CodexLaunch {
@@ -78,6 +82,8 @@ struct CodexLaunch {
     settings: Settings,
     cwd: PathBuf,
     next_block: u64,
+    /// The project's instructions, read as the agent starts.
+    told: Option<String>,
 }
 
 enum Protocol {
@@ -208,6 +214,7 @@ pub fn start_codex(
         settings,
         cwd: cwd.clone(),
         next_block: session.next_block_number(),
+        told: None,
     };
     spawn(executable, cwd, Protocol::Codex(launch), started)
 }
@@ -283,11 +290,21 @@ async fn run(
     output: &Sender<Update>,
     stop: &Mutex<Option<Instant>>,
 ) {
+    let told = match &protocol {
+        Protocol::Claude { settings, .. } if settings.instructions => {
+            instructions::read(cwd, instructions::Reader::Claude)
+        }
+        // Codex keeps them with the thread, and takes no others when it resumes one.
+        Protocol::Codex(launch) if launch.settings.instructions && launch.resume.is_none() => {
+            instructions::read(cwd, instructions::Reader::Codex)
+        }
+        _ => None,
+    };
     let result = match launch(executable, cwd, &protocol) {
         Ok(child) => {
             let agent = Agent(child);
             started(agent.0.id());
-            drive(agent, protocol, input, output, stop).await
+            drive(agent, protocol, told, input, output, stop).await
         }
         Err(error) => Err(Error::other(format!(
             "Cannot start in {}. Check the project folder and CLI installation. {error}",
@@ -458,19 +475,24 @@ async fn write_line(stdin: &mut Async<ChildStdin>, mut line: String) -> io::Resu
 async fn drive(
     mut child: Agent,
     protocol: Protocol,
+    told: Option<String>,
     input: &Receiver<Order>,
     output: &Sender<Update>,
     stop: &Mutex<Option<Instant>>,
 ) -> io::Result<WaitIdStatus> {
-    let stdin = Async::new(child.0.stdin.take().expect("piped stdin"))?;
+    let mut stdin = Async::new(child.0.stdin.take().expect("piped stdin"))?;
     let stdout = Async::new(child.0.stdout.take().expect("piped stdout"))?;
     let exited = Cell::new(false);
     let mut traffic = std::pin::pin!(async {
         match protocol {
             Protocol::Claude { decoder, .. } => {
+                if let Some(told) = told {
+                    write_line(&mut stdin, claude::instruct(told)).await?;
+                }
                 exchange(stdin, stdout, decoder, input, output, stop, &exited).await
             }
-            Protocol::Codex(launch) => {
+            Protocol::Codex(mut launch) => {
+                launch.told = told;
                 codex::exchange(stdin, stdout, launch, input, output, stop, &exited).await
             }
         }
@@ -727,6 +749,11 @@ async fn exchange(
         };
         // A broken message could have been a request, and nobody would answer it.
         let line = claude::parse(&text).map_err(Error::other)?;
+        if line.declines_instructions() {
+            return Err(Error::other(
+                "It did not take this project’s instructions. Update Claude Code, or turn them off in Edit space.",
+            ));
+        }
         if let Some(refusal) = line.refusal().filter(|_| !exited.get()) {
             write_line(&mut stdin, refusal).await?;
         }

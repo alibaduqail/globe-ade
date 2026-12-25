@@ -71,6 +71,7 @@ impl Submission {
                 model: self.model.id.clone(),
                 effort: self.effort,
                 permissions: self.permissions,
+                instructions: thread.instructions == Some(true),
             },
             model: self.model,
         })

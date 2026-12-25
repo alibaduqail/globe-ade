@@ -30,7 +30,8 @@ fn add_threads(
                     record.title = title;
                     let environment = s.spaces[0].environment.clone();
                     let graph = s.spaces[0].graph.clone();
-                    s.chat(record, &Default::default(), environment, graph, window, cx)
+                    let project = &s.spaces[0].project;
+                    s.chat(record, project, environment, graph, window, cx)
                 })
                 .collect();
             s.spaces[0].threads.splice(0..0, chats.clone());

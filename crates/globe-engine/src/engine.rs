@@ -206,13 +206,19 @@ impl Lists {
 }
 
 type Asks = dyn Fn(serde_json::Value) + Send + Sync;
-type Commands = dyn Fn(serde_json::Value, &mut dyn FnMut(serde_json::Value) -> bool) + Send + Sync;
+type Commands = dyn Fn(
+        serde_json::Value,
+        &std::os::unix::net::UnixStream,
+        &mut dyn FnMut(serde_json::Value) -> bool,
+    ) + Send
+    + Sync;
 
 struct Shared {
     /// New for each engine, so that an old cursor cannot name new events.
     run: String,
     outcomes: Mutex<remote::Outcomes>,
     jobs: changes::Jobs,
+    remote_prompts: Mutex<()>,
     #[cfg(feature = "test-support")]
     program: Mutex<Option<PathBuf>>,
     archive: Option<Archive>,
@@ -319,6 +325,7 @@ impl Engine {
             run: Uuid::new_v4().to_string(),
             outcomes: Mutex::default(),
             jobs: changes::Jobs::default(),
+            remote_prompts: Mutex::default(),
             #[cfg(feature = "test-support")]
             program: Mutex::default(),
             archive,
@@ -386,6 +393,23 @@ impl Engine {
 
     fn slots(&self) -> Vec<Arc<Slot>> {
         lock(&self.0.lists).threads.values().cloned().collect()
+    }
+
+    /// Holds remote submissions while the server checks and removes a project.
+    pub fn with_project_threads<T>(
+        &self,
+        root: &Path,
+        change: impl FnOnce(Vec<ThreadHandle>) -> T,
+    ) -> T {
+        let _prompts = lock(&self.0.remote_prompts);
+        let project = space_id(root);
+        let threads = self
+            .slots()
+            .into_iter()
+            .filter(|slot| slot.space == project)
+            .map(|slot| self.handle(slot))
+            .collect();
+        change(threads)
     }
 
     /// The desktop's spaces, in its order. Another computer has its own.

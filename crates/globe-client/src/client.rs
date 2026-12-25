@@ -391,6 +391,15 @@ impl Client {
         }
     }
 
+    /// A piece reached a sealed carrier before it had a whole message.
+    pub fn heard(&mut self, now: Instant) {
+        if matches!(self.auth, Auth::Channel)
+            && let Phase::On(alive) = &mut self.phase
+        {
+            alive.silent_at = now + SILENCE_LIMIT;
+        }
+    }
+
     /// Takes one text message from the computer.
     pub fn received(&mut self, now: Instant, text: &str) {
         match &mut self.phase {

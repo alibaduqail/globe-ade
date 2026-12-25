@@ -24,6 +24,8 @@ use std::{
 /// The longest text to another computer, and from there.
 pub(crate) const THERE: usize = 1 << 20;
 pub(crate) const BACK: usize = 16 << 20;
+/// A header from the host reporting pieces of a text that is still arriving.
+const ACTIVITY: u32 = u32::MAX;
 /// The longest first text.
 const ASKED: usize = 4 << 10;
 /// How long a window has to say what it wants.
@@ -54,16 +56,27 @@ pub fn dial(
         let (outgoing, out) = async_channel::bounded(QUEUE);
         // A window that doesn't read makes the other computer wait.
         let (heard, incoming) = async_channel::bounded(1);
+        let (active, activity) = async_channel::bounded(1);
         let (data, build, open) = (data.clone(), build.clone(), device.clone());
         // Without its thread both channels close, as when the connection ends.
         let _ = thread::Builder::new()
             .name("other computer".into())
-            .spawn(move || run(&data, &Asked { build, open }, &out, &heard));
-        Carrier { outgoing, incoming }
+            .spawn(move || run(&data, &Asked { build, open }, &out, &heard, &active));
+        Carrier {
+            outgoing,
+            incoming,
+            activity: Some(activity),
+        }
     }
 }
 
-fn run(data: &Path, asked: &Asked, out: &Receiver<String>, heard: &Sender<String>) -> Option<()> {
+fn run(
+    data: &Path,
+    asked: &Asked,
+    out: &Receiver<String>,
+    heard: &Sender<String>,
+    active: &Sender<()>,
+) -> Option<()> {
     let mut host = connect(data).ok()?;
     let mut text = serde_json::to_string(asked).ok()?;
     // A host that is older reads lines. This ends one that it can't read, so it
@@ -79,8 +92,13 @@ fn run(data: &Path, asked: &Asked, out: &Receiver<String>, heard: &Sender<String
         Some(())
     };
     let back = async {
-        while let Some(text) = read(&host, BACK).await.ok()? {
-            heard.send(text).await.ok()?;
+        while let Some(frame) = read_frame(&host, BACK).await.ok()? {
+            match frame {
+                Frame::Text(text) => heard.send(text).await.ok()?,
+                Frame::Activity => {
+                    let _ = active.try_send(());
+                }
+            }
         }
         Some(())
     };
@@ -118,18 +136,41 @@ pub(crate) async fn write(mut to: impl AsyncWrite + Unpin, text: &str) -> io::Re
     to.write_all(text.as_bytes()).await
 }
 
+pub(crate) async fn write_activity(mut to: impl AsyncWrite + Unpin) -> io::Result<()> {
+    to.write_all(&ACTIVITY.to_be_bytes()).await
+}
+
+enum Frame {
+    Text(String),
+    Activity,
+}
+
 /// The next text, or nothing once the other end has closed. A longer one than
 /// `most` is an error, before any of it is held.
 pub(crate) async fn read(
     mut from: impl AsyncRead + Unpin,
     most: usize,
 ) -> io::Result<Option<String>> {
+    loop {
+        match read_frame(&mut from, most).await? {
+            Some(Frame::Text(text)) => return Ok(Some(text)),
+            None => return Ok(None),
+            Some(Frame::Activity) => {}
+        }
+    }
+}
+
+async fn read_frame(mut from: impl AsyncRead + Unpin, most: usize) -> io::Result<Option<Frame>> {
     let mut length = [0; 4];
     match from.read_exact(&mut length).await {
         Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
         read => read?,
     }
-    let length = u32::from_be_bytes(length) as usize;
+    let length = u32::from_be_bytes(length);
+    if most == BACK && length == ACTIVITY {
+        return Ok(Some(Frame::Activity));
+    }
+    let length = length as usize;
     if length > most {
         return Err(io::Error::other("a text was too long"));
     }
@@ -138,5 +179,7 @@ pub(crate) async fn read(
     if text.len() < length {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
-    String::from_utf8(text).map(Some).map_err(io::Error::other)
+    String::from_utf8(text)
+        .map(|text| Some(Frame::Text(text)))
+        .map_err(io::Error::other)
 }

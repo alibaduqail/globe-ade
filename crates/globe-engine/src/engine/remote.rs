@@ -256,6 +256,7 @@ impl Engine {
         text: &str,
         settings: Settings,
     ) -> Pending {
+        let _prompts = lock(&self.0.remote_prompts);
         let spaces = lock(&self.0.lists).spaces.clone();
         let space = spaces.into_iter().find(|known| known.id() == space);
         if let Some(space) = &space
@@ -334,6 +335,7 @@ impl Engine {
         settings: Settings,
         seen: &Settings,
     ) -> Pending {
+        let _prompts = lock(&self.0.remote_prompts);
         self.on_thread(change, thread, |handle| {
             let checked = self.check(text, &settings);
             handle

@@ -164,22 +164,31 @@ fn reach(at: At, spaces: Vec<Space>, tell: Sender<Step>) {
 
 /// The question at Quit and what it explains, if there is something to ask.
 /// `phone` and `connect` are the ways in that are on.
-fn question(working: bool, phone: bool, connect: bool) -> Option<(&'static str, &'static str)> {
+fn question(
+    working: bool,
+    phone: bool,
+    connect: Option<bool>,
+) -> Option<(&'static str, &'static str)> {
     let title = match (working, phone, connect) {
-        (false, false, false) => return None,
+        (false, false, Some(false)) => return None,
         (true, ..) => "Agents are still working",
-        (_, true, true) => "Phone access and Globe Connect are on",
-        (_, true, false) => "Phone access is on",
-        (_, false, true) => "Globe Connect is on",
+        (_, true, Some(true)) => "Phone access and Globe Connect are on",
+        (_, true, Some(false)) => "Phone access is on",
+        (_, false, Some(true)) => "Globe Connect is on",
+        (_, _, None) => "Globe is still checking the host",
     };
     let detail = match connect {
-        true => {
+        Some(true) => {
             "Stopping ends every agent, and none of your devices can reach this computer. \
              Otherwise only this window closes, and the work goes on while this computer is awake."
         }
-        false => {
+        Some(false) => {
             "Stopping ends every agent and phone access. Otherwise only this window closes, and \
              the work goes on while this computer is awake."
+        }
+        None => {
+            "Stopping ends every agent and disconnects any devices using this computer. \
+             Close just the window to keep the host running."
         }
     };
     Some((title, detail))
@@ -399,7 +408,11 @@ impl Shell {
         let working =
             self.host.says == Says::Updating || self.host.apart() && self.engine.working() > 0;
         let phone = self.host.apart() && self.phone.read(cx).is_on();
-        let connect = self.host.apart() && self.connect.read(cx).is_on();
+        let connect = if self.host.apart() {
+            self.connect.read(cx).is_on()
+        } else {
+            Some(false)
+        };
         let Some((title, detail)) = question(working, phone, connect) else {
             return self.stop_and_quit(&StopAndQuit, window, cx);
         };
@@ -623,10 +636,30 @@ pub(super) mod tests {
     fn quitting_with_nothing_running_asks_nothing_and_ends_the_host(cx: &mut TestAppContext) {
         let served = Served::new();
         let (shell, cx) = served.open(cx);
+        let status = globe_host::connect::Status::default();
+        let report = globe_host::connect::Message { connect: status };
+        served
+            .engine
+            .tell_window_of_host(serde_json::to_value(report).unwrap());
+        until(cx, |cx| {
+            cx.read(|cx| shell.read(cx).connect.read(cx).is_on() == Some(false))
+        });
         cx.dispatch_action(Quit);
         assert!(!cx.has_pending_prompt());
         close(&shell, cx);
         assert_eq!(served.left(), Left::End { now: true });
+    }
+
+    #[gpui::test]
+    fn quitting_before_the_host_answers_lets_the_user_keep_it_running(cx: &mut TestAppContext) {
+        let served = Served::new();
+        let (shell, cx) = served.open(cx);
+        cx.dispatch_action(Quit);
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Close Window and Keep Going");
+        cx.run_until_parked();
+        close(&shell, cx);
+        assert_eq!(served.left(), Left::Bye);
     }
 
     #[gpui::test]
@@ -665,14 +698,14 @@ pub(super) mod tests {
 
     #[test]
     fn the_question_at_quit_names_what_is_on() {
-        assert_eq!(question(false, false, false), None);
+        assert_eq!(question(false, false, Some(false)), None);
         for (working, phone, connect, says) in [
             (true, true, true, "Agents are still working"),
             (false, true, false, "Phone access is on"),
             (false, false, true, "Globe Connect is on"),
             (false, true, true, "Phone access and Globe Connect are on"),
         ] {
-            let (title, detail) = question(working, phone, connect).unwrap();
+            let (title, detail) = question(working, phone, Some(connect)).unwrap();
             assert_eq!(title, says);
             assert_eq!(detail.contains("none of your devices"), connect);
         }

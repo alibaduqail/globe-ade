@@ -423,6 +423,7 @@ pub struct Sealed {
     /// Texts to send, and how much of the first has gone out.
     sending: VecDeque<String>,
     sent: usize,
+    received: u64,
     over: bool,
 }
 
@@ -451,6 +452,7 @@ impl Sealed {
             channel,
             sending: VecDeque::new(),
             sent: 0,
+            received: 0,
             over: false,
         }
     }
@@ -466,6 +468,7 @@ impl Sealed {
                     self.channel
                         .receive(&bytes)
                         .inspect_err(|_| self.over = true)?;
+                    self.received = self.received.wrapping_add(1);
                 }
                 Poll::Ready(Some(Ok(tungstenite::Message::Text(_)))) => {
                     self.over = true;
@@ -506,6 +509,11 @@ impl Sealed {
         let message = tungstenite::Message::binary(message);
         let sent = Pin::new(&mut self.socket).start_send(message);
         sent.map_err(|_| Broken::Lost)
+    }
+
+    /// Counts the pieces accepted by this channel, including flow-control reports.
+    pub fn received(&self) -> u64 {
+        self.received
     }
 
     /// The next text, or `None` once the other end is gone. Nothing is lost if

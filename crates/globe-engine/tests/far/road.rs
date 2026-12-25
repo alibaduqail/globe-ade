@@ -161,7 +161,11 @@ impl Road {
                 future::block_on(future::or(ended, carry));
             });
         }
-        Carrier { outgoing, incoming }
+        Carrier {
+            outgoing,
+            incoming,
+            activity: None,
+        }
     }
 
     /// Whether the message goes through, and whether the road is there after it.
@@ -249,6 +253,7 @@ pub fn puppet() -> (impl FnMut() -> Carrier + Send + 'static, Receiver<End>) {
         Carrier {
             outgoing,
             incoming: ours,
+            activity: None,
         }
     };
     (dial, dials)

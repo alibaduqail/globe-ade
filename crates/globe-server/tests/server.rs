@@ -6,7 +6,7 @@
 mod machine;
 
 use machine::{Machine, PROGRAM, installer, pack, release, until};
-use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+use std::{fs, os::unix::fs::PermissionsExt, path::Path, time::Duration};
 
 const NOBODY: &str = "http://127.0.0.1:9";
 const QUIET: &str = "#!/bin/sh\n";
@@ -317,4 +317,39 @@ fn an_update_replaces_the_program_and_starts_it() {
 
     let left = fs::read_dir(machine.folder.join("home/.local/bin")).unwrap();
     assert_eq!(left.count(), 1, "something was left beside the program");
+}
+
+#[test]
+fn up_resumes_an_install_whose_old_host_was_never_stopped() {
+    resumes_an_interrupted_update("up");
+}
+
+#[test]
+fn update_resumes_an_install_whose_old_host_was_never_stopped() {
+    resumes_an_interrupted_update("update");
+}
+
+fn resumes_an_interrupted_update(verb: &str) {
+    let machine = Machine::new("", QUIET);
+    linux(&machine, "x86_64");
+    let program = installed(&machine);
+    let globe = |args: &[&str]| machine.start(&program, args).ended();
+    assert!(globe(&["up"]).worked);
+    let old = machine.pid();
+
+    // Installing finished, but the process ended before telling the host.
+    let replacement = machine.folder.join("replacement");
+    fs::copy(PROGRAM, &replacement).unwrap();
+    fs::File::open(&replacement)
+        .unwrap()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(42))
+        .unwrap();
+    fs::rename(replacement, &program).unwrap();
+    let archive = "globe-server-x86_64-linux.tar.gz";
+    pack(&machine, archive, Path::new(&program).parent().unwrap());
+
+    let said = globe(&[verb]);
+    assert!(said.worked, "{verb}: {}", said.text);
+    assert_ne!(machine.pid(), old, "{verb} left the old host running");
+    assert!(globe(&["up"]).worked);
 }

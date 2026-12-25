@@ -8,16 +8,22 @@ use crate::{
     log::Log,
     spaces::Spaces,
 };
+use futures_lite::FutureExt;
 use globe_engine::{
     accounts::{Account, Provider, account},
     engine::{self, Engine, Space},
     models::{self, Catalog, Model, State},
 };
+use rustix::{
+    io::Errno,
+    net::{RecvFlags, recv},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     io,
+    os::unix::net::UnixStream,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -43,8 +49,8 @@ pub enum Ask {
     Add(PathBuf),
     Remove {
         folder: PathBuf,
-        /// Also when agents work there, which stops them.
-        stop: bool,
+        /// The turns that the person agreed to stop.
+        confirmed: Vec<(String, usize)>,
     },
     /// Each [`connect::Status`] from now on, until the asker is gone.
     Follow,
@@ -58,7 +64,7 @@ pub enum Answer {
     /// Whether that changed anything.
     Done(bool),
     /// So many agents work in the space, which stays.
-    Working(usize),
+    Working(Vec<(String, usize)>),
     Failed(String),
     Connect(connect::Status),
 }
@@ -67,6 +73,9 @@ pub enum Answer {
 pub struct Status {
     /// The version that runs, which an update may have replaced on disk.
     pub version: String,
+    /// Identifies the running executable, even when versions are equal.
+    #[serde(default)]
+    pub build: Option<String>,
     /// The turns under way.
     pub working: usize,
     pub connect: connect::Status,
@@ -98,8 +107,8 @@ fn hold<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// The latest status of Globe Connect, and who hears the next one.
 #[derive(Default)]
 struct Told {
-    last: connect::Status,
-    followers: Vec<mpsc::Sender<connect::Status>>,
+    last: Option<connect::Status>,
+    followers: Vec<async_channel::Sender<connect::Status>>,
 }
 
 #[derive(Default)]
@@ -111,6 +120,7 @@ struct Reading {
 pub(crate) struct Server {
     engine: Engine,
     data: PathBuf,
+    build: String,
     log: Log,
     /// Held while the list of spaces changes, on disk and in the engine.
     spaces: Mutex<()>,
@@ -121,10 +131,11 @@ pub(crate) struct Server {
 
 impl Server {
     /// Reads what an earlier host saved. Clients may come once it returns.
-    pub fn start(engine: Engine, data: PathBuf, log: Log) -> Arc<Self> {
+    pub fn start(engine: Engine, data: PathBuf, build: String, log: Log) -> Arc<Self> {
         let server = Self {
             engine,
             data,
+            build,
             log,
             spaces: Mutex::default(),
             told: Mutex::default(),
@@ -232,18 +243,25 @@ impl Server {
     /// Keeps the newest status, and passes it on.
     pub fn tell(&self, status: &connect::Status) {
         let mut told = hold(&self.told);
-        told.last = status.clone();
+        told.last = Some(status.clone());
         told.followers
-            .retain(|follower| follower.send(status.clone()).is_ok());
+            .retain(|follower| follower.try_send(status.clone()).is_ok());
     }
 
     /// Carries out one ask. `tell` says whether the asker still listens.
-    pub fn answer(&self, ask: Ask, connect: &Connect, tell: &mut dyn FnMut(Answer) -> bool) {
+    pub fn answer(
+        &self,
+        ask: Ask,
+        connect: &Connect,
+        stream: &UnixStream,
+        tell: &mut dyn FnMut(Answer) -> bool,
+    ) {
         let answer = match ask {
             Ask::Status => Answer::Status(Status {
                 version: env!("CARGO_PKG_VERSION").into(),
+                build: Some(self.build.clone()),
                 working: self.engine.working(),
-                connect: hold(&self.told).last.clone(),
+                connect: hold(&self.told).last.clone().unwrap_or_default(),
             }),
             // Whoever looks may have signed in just now.
             Ask::Accounts => {
@@ -251,34 +269,49 @@ impl Server {
                 Answer::Accounts(accounts())
             }
             Ask::Add(folder) => self.change(|spaces| spaces.add(&folder)),
-            Ask::Remove { folder, stop } => self.remove(&folder, stop),
+            Ask::Remove { folder, confirmed } => self.remove(&folder, &confirmed),
             Ask::Connect(ask) => {
                 connect.ask(ask);
                 Answer::Done(true)
             }
-            Ask::Follow => return self.follow(tell),
+            Ask::Follow => return self.follow(|| follows(stream), tell),
         };
         tell(answer);
     }
 
-    fn follow(&self, tell: &mut dyn FnMut(Answer) -> bool) {
-        let (sender, statuses) = mpsc::channel();
-        let now = {
+    fn follow(&self, stays: impl Fn() -> bool, tell: &mut dyn FnMut(Answer) -> bool) {
+        let (sender, statuses) = async_channel::unbounded();
+        {
             let mut told = hold(&self.told);
+            if let Some(status) = &told.last {
+                let _ = sender.try_send(status.clone());
+            }
             told.followers.push(sender);
-            told.last.clone()
-        };
-        if tell(Answer::Connect(now)) {
-            for status in statuses {
-                if !tell(Answer::Connect(status)) {
+        }
+        async_io::block_on(async {
+            while stays() {
+                let next = async { statuses.recv().await.ok() };
+                let check = async {
+                    async_io::Timer::after(Duration::from_millis(250)).await;
+                    None
+                };
+                if let Some(status) = next.or(check).await
+                    && !tell(Answer::Connect(status))
+                {
                     break;
                 }
             }
-        }
+        });
+        statuses.close();
+        hold(&self.told).followers.retain(|one| !one.is_closed());
     }
 
     fn change(&self, change: impl FnOnce(&mut Spaces) -> Result<bool, String>) -> Answer {
         let _spaces = hold(&self.spaces);
+        self.change_locked(change)
+    }
+
+    fn change_locked(&self, change: impl FnOnce(&mut Spaces) -> Result<bool, String>) -> Answer {
         let changed = Spaces::open(&self.data).and_then(|mut spaces| {
             let changed = change(&mut spaces)?;
             self.show(&spaces);
@@ -288,27 +321,42 @@ impl Server {
     }
 
     /// Takes a space off the list and closes its threads, which stay saved.
-    fn remove(&self, folder: &Path, stop: bool) -> Answer {
-        let of_space = || {
-            let threads = self.engine.watch_threads().threads;
-            let threads = threads
-                .into_iter()
-                .filter_map(|t| self.engine.thread(&t.id));
-            threads.filter(|thread| thread.read(|t| t.record().project == folder))
-        };
-        let working = of_space().filter(|thread| thread.busy()).count();
-        if working > 0 && !stop {
-            return Answer::Working(working);
-        }
-        // Off the list first, so that nobody starts a thread there meanwhile.
-        let answer = self.change(|spaces| spaces.remove(folder));
-        if matches!(answer, Answer::Done(true)) {
-            for thread in of_space() {
-                thread.close();
+    fn remove(&self, folder: &Path, confirmed: &[(String, usize)]) -> Answer {
+        let _spaces = hold(&self.spaces);
+        self.engine.with_project_threads(folder, |threads| {
+            let working = threads.iter().filter_map(|handle| {
+                handle.read(|thread| {
+                    if !thread.busy() {
+                        return None;
+                    }
+                    let turns = thread.record().session.turns();
+                    let running = turns.iter().rposition(|turn| {
+                        matches!(turn.state, globe_core::session::TurnState::Running { .. })
+                    });
+                    Some((handle.id().to_owned(), running.unwrap_or(turns.len())))
+                })
+            });
+            let working: Vec<_> = working.collect();
+            if working.iter().any(|turn| !confirmed.contains(turn)) {
+                return Answer::Working(working);
             }
-        }
-        answer
+            let answer = self.change_locked(|spaces| spaces.remove(folder));
+            if matches!(answer, Answer::Done(true)) {
+                for thread in threads {
+                    thread.close();
+                }
+            }
+            answer
+        })
     }
+}
+
+/// A command sends no more data after its greeting. EOF means the terminal left.
+fn follows(stream: &UnixStream) -> bool {
+    matches!(
+        recv(stream, &mut [0], RecvFlags::PEEK | RecvFlags::DONTWAIT),
+        Err(Errno::AGAIN | Errno::INTR)
+    )
 }
 
 /// Puts what one CLI offers into the catalog, as it says it.
@@ -376,4 +424,118 @@ pub fn change_spaces(
 ) -> io::Result<Result<bool, String>> {
     let _lock = lock(data)?;
     Ok(Spaces::open(data).and_then(|mut spaces| change(&mut spaces)))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use std::sync::mpsc;
+
+    fn idle_server() -> Server {
+        Server {
+            engine: Engine::new(None),
+            data: PathBuf::new(),
+            build: "test".into(),
+            log: Log(PathBuf::new()),
+            spaces: Mutex::default(),
+            told: Mutex::default(),
+            reading: Mutex::default(),
+            catalog: Arc::new(Mutex::new(Catalog::loading())),
+        }
+    }
+
+    #[test]
+    fn the_first_follow_answer_is_the_actual_connect_status() {
+        let server = idle_server();
+        let (send, answers) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                server.follow(|| true, &mut |answer| {
+                    send.send(answer).unwrap();
+                    false
+                });
+            });
+            let early = answers.recv_timeout(Duration::from_millis(100));
+            server.tell(&connect::Status {
+                state: connect::State::Waiting,
+                ..connect::Status::default()
+            });
+            let first =
+                early.unwrap_or_else(|_| answers.recv_timeout(Duration::from_secs(5)).unwrap());
+            assert!(
+                matches!(first, Answer::Connect(status) if status.state == connect::State::Waiting)
+            );
+        });
+    }
+    #[test]
+    fn a_follower_that_disconnects_while_connect_is_quiet_lets_go() {
+        let server = Arc::new(idle_server());
+        server.tell(&connect::Status::default());
+        let engine = Engine::new(None);
+        let kept = server.clone();
+        engine.on_command(move |_, stream, tell| {
+            kept.follow(|| follows(stream), &mut |answer| {
+                tell(serde_json::to_value(answer).unwrap())
+            });
+        });
+        let (client, host) = UnixStream::pair().unwrap();
+        let (done, ended) = mpsc::channel();
+        let follower = thread::spawn(move || done.send(engine.serve(host, "test")).unwrap());
+        let mut answers =
+            engine::command(client, serde_json::to_value(Ask::Follow).unwrap()).unwrap();
+        assert!(answers.next().is_some());
+        drop(answers);
+        let left = ended.recv_timeout(Duration::from_secs(2));
+        let followers = hold(&server.told).followers.len();
+        // Let the old implementation exit even if its worker is still waiting.
+        server.tell(&connect::Status::default());
+        follower.join().unwrap();
+        assert!(left.is_ok(), "the disconnected follower is still waiting");
+        assert_eq!(followers, 0);
+    }
+    #[test]
+    fn removing_a_project_asks_again_when_another_agent_has_started() {
+        use globe_engine::{archive::Worker, history::Record, thread::Action};
+
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().canonicalize().unwrap();
+        let program = folder.join("agent");
+        globe_testing::script(&program, "#!/bin/sh\nexec cat >/dev/null\n");
+        let mut server = idle_server();
+        server.data = folder.join("data");
+        std::fs::create_dir(&server.data).unwrap();
+        server.engine = Engine::new(Some(Worker::start(server.data.clone())));
+        server.engine.use_program(program);
+        let project = folder.join("project");
+        std::fs::create_dir(&project).unwrap();
+        assert!(matches!(
+            server.change(|spaces| spaces.add(&project)),
+            Answer::Done(true)
+        ));
+        let start = || {
+            let thread = server
+                .engine
+                .adopt(Record::new(project.clone()), Model::default());
+            thread.desk(Action::Submit("Go".into())).unwrap();
+            assert!(thread.read(|thread| thread.busy()));
+        };
+
+        let working = |confirmed: &[_]| match server.remove(&project, confirmed) {
+            Answer::Working(turns) => turns,
+            _ => Vec::new(),
+        };
+        start();
+        let first = working(&[]);
+        assert_eq!(first.len(), 1);
+        start();
+        let both = working(&first);
+        assert_eq!(both.len(), 2);
+        assert_eq!(server.engine.spaces().len(), 1);
+        assert!(matches!(server.remove(&project, &both), Answer::Done(true)));
+        assert_eq!(server.engine.working(), 0);
+        assert!(server.engine.spaces().is_empty());
+        server.engine.shutdown();
+    }
 }

@@ -184,6 +184,12 @@ fn up(data: &Path) -> Outcome {
     if !until(data, true, START) {
         return Err("Globe didn't start. To see why: journalctl --user -u globe-server".into());
     }
+    if matches!(
+        update::finish_installed(data)?,
+        Some(update::Restart::Pending)
+    ) {
+        return Ok(());
+    }
     println!("{}", join::join(data)?);
     println!(
         "{}",
@@ -272,21 +278,21 @@ fn remove(data: &Path, folder: &Path) -> Outcome {
         .canonicalize()
         .or_else(|_| std::path::absolute(folder))
         .map_err(|error| error.to_string())?;
-    let ask = |stop| {
-        let folder = folder.clone();
-        Ask::Remove { folder, stop }
+    let ask = |confirmed| Ask::Remove {
+        folder: folder.clone(),
+        confirmed,
     };
     let alone = |spaces: &mut Spaces| spaces.remove(&folder);
-    let mut removed = change(data, &ask(false), alone)?;
-    if let Answer::Working(count) = removed {
+    let mut removed = change(data, &ask(Vec::new()), alone)?;
+    while let Answer::Working(working) = removed {
         let answer = question(&format!(
             "{} Stop there and remove the space? [y/n]",
-            agents(count)
+            agents(working.len())
         ));
         if !matches!(answer.as_deref(), Some("y" | "yes")) {
             return Err("Nothing was changed.".into());
         }
-        removed = change(data, &ask(true), alone)?;
+        removed = change(data, &ask(working), alone)?;
     }
     match removed {
         Answer::Done(true) => println!(

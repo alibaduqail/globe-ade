@@ -772,6 +772,37 @@ fn a_draft_stays_with_its_settings() {
 }
 
 #[test]
+fn a_draft_returns_to_its_original_chat_after_it_disappears() {
+    let mut pair = Pair::new(&replay(TEXT, &[]));
+    let there = pair.computer.thread();
+    there.desk(Action::Submit("Hello.".into())).unwrap();
+    finish(&there);
+    let record = there.record();
+    let thread = pair.window.only_thread();
+    let id = thread.id().to_owned();
+    thread
+        .desk(Action::KeepDraft("Still writing".into()))
+        .unwrap();
+    there.close();
+    pair.window
+        .until("chat removed", |engine| engine.thread(&id).is_none());
+
+    pair.road.close();
+    pair.reopen();
+    pair.window.until("offline", |engine| {
+        matches!(engine.reach(), Some(Reach::Waiting(_)))
+    });
+    assert!(pair.window.engine.watch_threads().threads.is_empty());
+
+    pair.computer.engine.adopt(record, Model::default());
+    pair.road.open();
+    pair.window.engine.retry();
+    let restored = pair.window.only_thread();
+    assert_eq!(restored.id(), id);
+    assert_eq!(restored.read(|t| t.record().draft.clone()), "Still writing");
+}
+
+#[test]
 fn a_file_that_cannot_be_read_is_not_written_over() {
     for old in ["{\"version\": 9, \"threads\": {}}", "not json"] {
         let here = tempfile::tempdir().unwrap();
@@ -909,6 +940,7 @@ fn nothing_waits_for_a_computer_that_never_answers() {
             globe_engine::engine::Carrier {
                 outgoing,
                 incoming: ours,
+                activity: None,
             }
         };
         let window = Window::open(here.path(), Auth::Channel, dial);

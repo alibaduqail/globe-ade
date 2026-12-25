@@ -196,7 +196,11 @@ export function openChannel(
     const plain = opener.open(data);
     const [first] = plain;
     const rest = plain.subarray(1);
-    if (first === MORE || first === LAST) return piece(first, rest);
+    if (first === MORE || first === LAST) {
+      const text = piece(first, rest);
+      events.activity?.();
+      return text;
+    }
     if (first !== TAKEN || rest.length !== 4) throw rules();
     const count = new DataView(rest.buffer, rest.byteOffset).getUint32(0);
     // Nobody takes nothing, or more than was sent.

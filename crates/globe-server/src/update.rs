@@ -4,7 +4,7 @@
 use crate::{Outcome, agents, ask, question, runs, service, until};
 use globe_core::process::{Leftovers, Limit, capture};
 use globe_engine::engine;
-use globe_host::server::{Answer, Ask};
+use globe_host::server::{Answer, Ask, Status};
 use std::{
     env, fs,
     path::Path,
@@ -14,7 +14,35 @@ use std::{
 
 const INSTALLER: &str = include_str!("../../../scripts/install-server.sh");
 
+pub enum Restart {
+    Running,
+    Pending,
+}
+
+pub fn is_installed(status: &Status) -> bool {
+    match &status.build {
+        Some(build) => build == &globe_host::build_id(),
+        None => status.version == env!("CARGO_PKG_VERSION"),
+    }
+}
+
+/// Finishes a replacement that reached disk before the old host was stopped.
+pub fn finish_installed(data: &Path) -> Outcome<Option<Restart>> {
+    let Some(Answer::Status(status)) = ask(data, &Ask::Status)? else {
+        return Ok(None);
+    };
+    if is_installed(&status) {
+        return Ok(None);
+    }
+    let version = env!("CARGO_PKG_VERSION");
+    println!("Globe {version} is installed.");
+    restart(data, stop_now(version, status.working)).map(Some)
+}
+
 pub fn update(data: &Path) -> Outcome {
+    if finish_installed(data)?.is_some() {
+        return Ok(());
+    }
     let program = env::current_exe().map_err(|error| error.to_string())?;
     let folder = program.parent().unwrap_or(Path::new("/"));
     // Beside the program, so that replacing it is one step.
@@ -43,22 +71,30 @@ pub fn update(data: &Path) -> Outcome {
         Ok(Some(Answer::Status(status))) => status.working,
         _ => 0,
     };
-    let mut now = true;
-    if working > 0 {
-        let answer = question(&format!(
-            "{} Globe can start {version} when they have finished and takes no new prompts until \
-             then, or stop them now. An agent that waits for your answer is stopped either way. \
-             [finish/now]",
-            agents(working)
-        ));
-        now = answer.as_deref() == Some("now");
-    }
+    let now = stop_now(&version, working);
     fs::rename(&file, &program)
         .map_err(|error| format!("Globe can't replace {}: {error}", program.display()))?;
     println!("Globe {version} is installed.");
-    if !runs(data) {
-        return Ok(());
+    if runs(data) {
+        restart(data, now)?;
     }
+    Ok(())
+}
+
+fn stop_now(version: &str, working: usize) -> bool {
+    if working == 0 {
+        return true;
+    }
+    let answer = question(&format!(
+        "{} Globe can start {version} when they have finished and takes no new prompts until \
+         then, or stop them now. An agent that waits for your answer is stopped either way. \
+         [finish/now]",
+        agents(working)
+    ));
+    answer.as_deref() == Some("now")
+}
+
+fn restart(data: &Path, now: bool) -> Outcome<Restart> {
     let again = service::active();
     let ended = globe_host::connect(data).map(|stream| engine::end(stream, now));
     if !matches!(ended, Ok(Ok(()))) {
@@ -68,16 +104,18 @@ pub fn update(data: &Path) -> Outcome {
     }
     if !again {
         println!("The old one ends. Then start `globe-server run` again.");
+        Ok(Restart::Pending)
     } else if !now {
         println!("It starts when the agents have finished.");
+        Ok(Restart::Pending)
     } else if until(data, false, Duration::from_secs(60))
         && until(data, true, Duration::from_secs(60))
     {
         println!("It runs.");
+        Ok(Restart::Running)
     } else {
-        return Err("It didn't start. To see why: journalctl --user -u globe-server".into());
+        Err("It didn't start. To see why: journalctl --user -u globe-server".into())
     }
-    Ok(())
 }
 
 /// The version of a program that starts on this machine.

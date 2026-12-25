@@ -1,6 +1,6 @@
 use crate::git::{
-    Area, Change, Changes, Stop, Target, changes, command::text, create, diff, discard, stage,
-    unstage,
+    Area, Change, Changes, Lines, Stop, Target, changes, command::text, create, diff, discard,
+    recheck, stage, unstage,
 };
 use globe_testing::script;
 use std::{ffi::OsStr, fs, os::unix::fs::symlink, path::Path};
@@ -301,8 +301,8 @@ fn preview_skips_diff_drivers_and_refuses_binary_or_incomplete_text() {
     for data in [
         b"bin\0ary".to_vec(),
         vec![0xff],
-        vec![b'a'; 300_000],
-        vec![b'\n'; 5000],
+        vec![b'a'; 3 << 20],
+        vec![b'\n'; 60_000],
     ] {
         fs::write(&path, &data).expect("edit");
         assert!(discard(&target, &change).is_err());
@@ -345,6 +345,131 @@ fn only_what_was_shown_is_staged() {
     assert!(unstage(&target, &staged).is_err());
     unstage(&target, &changes(&target).expect("status").files).expect("unstage all");
     assert_eq!(git(&target.root, &["diff", "--cached", "--name-only"]), "");
+}
+
+/// Each change with its old path and its counts, such as `Staged R a -> b +1 -0`.
+fn described(changes: &Changes) -> Vec<String> {
+    let files = changes.files.iter().map(|file| {
+        let from = file.from.as_ref();
+        let from = from.map_or(String::new(), |from| format!("{} -> ", from.display()));
+        let lines = file
+            .lines
+            .map_or("binary".into(), |Lines { added, removed }| {
+                format!("+{added} -{removed}")
+            });
+        let path = file.path.display();
+        format!("{:?} {} {from}{path} {lines}", file.area, file.kind)
+    });
+    files.collect()
+}
+
+#[test]
+fn a_moved_file_is_one_change_before_it_is_staged_and_after_it_is_committed() {
+    let (_dir, target) = fixture();
+    let root = &target.root;
+    let text: String = (0..20).map(|i| format!("line {i}\n")).collect();
+    fs::write(root.join("long"), &text).expect("file");
+    fs::write(root.join("run"), "#!/bin/sh\n").expect("file");
+    save(root, "Two files");
+    let rename = |from: &str, to: &str| fs::rename(root.join(from), root.join(to)).expect("move");
+    let list = || described(&changes(&target).expect("status"));
+    let working = || {
+        list()
+            .into_iter()
+            .filter(|line| !line.starts_with("Committed"))
+            .collect::<Vec<_>>()
+    };
+
+    rename("shared", "moved");
+    assert_eq!(working(), ["Working R shared -> moved +0 -0"]);
+    let (moved, patch) = shown(&target, Area::Working, "moved");
+    assert_eq!(patch, Ok(String::new()));
+    discard(&target, &moved).expect("move back");
+    assert!(root.join("shared").exists() && !root.join("moved").exists());
+    // What came back stops an old click.
+    rename("shared", "moved");
+    fs::write(root.join("shared"), "start\n").expect("written again");
+    assert!(stage(&target, std::slice::from_ref(&moved)).is_err());
+    fs::remove_file(root.join("shared")).expect("gone again");
+    stage(&target, &[shown(&target, Area::Working, "moved").0]).expect("stage both");
+    assert_eq!(working(), ["Staged R shared -> moved +0 -0"]);
+    unstage(&target, &[shown(&target, Area::Staged, "moved").0]).expect("unstage both");
+    assert_eq!(working(), ["Working R shared -> moved +0 -0"]);
+
+    // Git finds one that was edited as well, once it is staged.
+    rename("long", "longer");
+    fs::write(root.join("longer"), format!("{text}one more\n")).expect("edit");
+    git(root, &["add", "-A"]);
+    let both = ["R long -> longer +1 -0", "R shared -> moved +0 -0"];
+    assert_eq!(working(), both.map(|line| format!("Staged {line}")));
+    let (_, patch) = shown(&target, Area::Staged, "longer");
+    let patch = patch.expect("only what was edited");
+    assert!(patch.contains("+one more\n") && !patch.contains("-line 1\n"));
+    commit(&target, "Move").expect("commit");
+    git(root, &["rm", "--quiet", "run"]);
+    commit(&target, "Remove").expect("commit");
+    assert_eq!(
+        list(),
+        ["A longer +21 -0", "R shared -> moved +0 -0"].map(|line| format!("Committed {line}"))
+    );
+    // One with other permissions is more than a move.
+    git(root, &["reset", "--quiet", "--hard", "HEAD~2"]);
+    rename("run", "start");
+    let program = <fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755);
+    fs::set_permissions(root.join("start"), program).expect("permissions");
+    assert_eq!(working(), ["Working D run +0 -1", "Working ? start +1 -0"]);
+}
+
+#[test]
+fn looking_at_some_files_again_finds_what_looking_at_all_does() {
+    let (_dir, target) = fixture();
+    let root = &target.root;
+    fs::write(root.join("bin"), b"a\0b").expect("binary");
+    fs::write(root.join("文"), "a\nb").expect("file");
+    fs::write(root.join("old"), "one\ntwo\nthree\nfour\n").expect("file");
+    save(root, "Files");
+    fs::write(root.join("bin"), b"a\0c").expect("binary");
+    fs::write(root.join("文"), "b\nc\nd").expect("edit");
+    fs::rename(root.join("old"), root.join("new")).expect("move");
+    fs::write(root.join("new"), "one\ntwo\nthree\nfour\nfive\n").expect("edit");
+    let mut list = changes(&target).expect("status");
+    assert_eq!(
+        described(&list)[..4],
+        [
+            "Working M bin binary",
+            "Working ? new +5 -0",
+            "Working D old +0 -4",
+            "Working M 文 +3 -2",
+        ]
+    );
+    let check = |list: &mut Changes, act: &dyn Fn(&[Change]) -> Result<(), String>, i: usize| {
+        let files = [list.files[i].clone()];
+        act(&files).expect("change");
+        *list = recheck(&target, list, &files).expect("some");
+        assert_eq!(*list, changes(&target).expect("all"));
+    };
+    let add = |files: &[Change]| stage(&target, files);
+    let remove = |files: &[Change]| unstage(&target, files);
+    check(&mut list, &add, 0);
+    check(&mut list, &add, 1);
+    check(&mut list, &add, 0);
+    assert_eq!(
+        described(&list)[..3],
+        [
+            "Working M 文 +3 -2",
+            "Staged M bin binary",
+            "Staged R old -> new +1 -0",
+        ]
+    );
+    check(&mut list, &remove, 1);
+    check(&mut list, &|files| discard(&target, &files[0]), 0);
+    super::commit(&target, "Move", &list, &Stop::default()).expect("as listed");
+    // A commit from elsewhere is more than these files.
+    let before = changes(&target).expect("status");
+    fs::write(root.join("bin"), "text").expect("edit");
+    save(root, "Elsewhere");
+    let after = recheck(&target, &before, &before.files[..1]).expect("some");
+    assert_eq!(after, changes(&target).expect("all"));
 }
 
 #[test]

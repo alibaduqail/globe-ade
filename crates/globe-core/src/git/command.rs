@@ -97,6 +97,9 @@ fn run_until(dir: &Path, args: &[&OsStr], stop: Option<&Stop>) -> Result<Output,
             "core.fsmonitor=false",
             "-c",
             "color.ui=false",
+            // Names in any script as they are, and not as numbers.
+            "-c",
+            "core.quotepath=false",
         ]);
     if !runs_hooks(args) {
         cmd.args(["-c", "core.hooksPath=/dev/null"]);

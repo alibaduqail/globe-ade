@@ -12,7 +12,7 @@ pub mod github;
 mod project;
 mod worktree;
 
-pub use changes::{changes, commit, diff, discard, push, stage, unstage};
+pub use changes::{changes, commit, diff, discard, push, recheck, stage, unstage};
 pub use command::Stop;
 pub use project::{Standing, bring_home, init, installed, standing};
 use worktree::validate;
@@ -152,7 +152,7 @@ impl From<Unusable> for String {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Area {
     Working,
     Staged,
@@ -162,10 +162,28 @@ pub enum Area {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
     pub path: PathBuf,
+    /// Where a renamed file was before.
+    pub from: Option<PathBuf>,
     pub area: Area,
     /// Git's letter for it, `?` for a new file or `U` for one in conflict.
     pub kind: char,
+    /// Nothing for a binary file, or one that is too large to count.
+    pub lines: Option<Lines>,
     seen: Seen,
+}
+
+impl Change {
+    /// Every path that Git has to be told about.
+    fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.from.iter().chain([&self.path]).map(PathBuf::as_path)
+    }
+}
+
+/// How many lines a change adds and removes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Lines {
+    pub added: usize,
+    pub removed: usize,
 }
 
 /// Which content a [`Change`] stands for, so that nobody stages, commits or
@@ -205,7 +223,7 @@ pub struct Changes {
     /// The base branch has all of the thread's commits.
     pub merged: bool,
     /// Files in conflict come first, then the other unstaged ones, the staged
-    /// ones and the committed ones.
+    /// ones and the committed ones. Each part is sorted by path.
     pub files: Vec<Change>,
     /// The thread's own commits, without what it took in from its base.
     pub commits: usize,

@@ -165,7 +165,7 @@ pub fn bring_home(
 }
 
 pub fn standing(project: &Path) -> Result<Standing, String> {
-    let status = status(&Checkout::open(project)?.root, None)?;
+    let status = status(&Checkout::open(project)?.root, &[])?;
     let files: BTreeSet<_> = status.files.into_iter().map(|file| file.path).collect();
     Ok(Standing {
         branch: status.branch,

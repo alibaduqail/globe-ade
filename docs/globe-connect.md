@@ -265,7 +265,7 @@ Past the day's limit no stream opens, and a message closes its connection. Remov
 
 ### What it keeps
 
-The device list: names, public keys and times. For each phone that wants alerts, the address that Apple gave it, its level and its key for alerts, until it switches them off or is removed. A count of what the day has used, and the times of the last hour's requests to join. For 15 minutes after a sign-in, the account and the GitHub user name. No email address, no content, no log of IP addresses. Deleting the account deletes the list. The two counts go at midnight UTC.
+The device list: names, public keys and times. For each phone that wants alerts, the address that Apple gave it, its level and its key for alerts, until it switches them off or is removed. A count of what the day has used, one of the alerts, and the times of the last hour's requests to join. For 15 minutes after a sign-in, the account and the GitHub user name. No email address, no content, no log of IP addresses. Deleting the account deletes the list. The counts go at midnight UTC.
 
 ## The channel
 

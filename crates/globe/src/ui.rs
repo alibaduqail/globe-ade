@@ -19,7 +19,7 @@ pub(crate) const STRONG: Shade = Shade(0xf2f1f7ff, 0xffffffff);
 /// Everything else that is text.
 pub(crate) const TEXT: Shade = Shade(0xdddce5ff, 0xffffffff);
 /// Explanations, paths and other text beside what matters.
-pub(crate) const MUTED: Shade = Shade(0xb0adbdff, 0xd8d6e1ff);
+pub(crate) const MUTED: Shade = Shade(0xb0adbdff, 0xe4e2ecff);
 /// Text that may be overlooked, and what can't be pressed now.
 pub(crate) const FAINT: Shade = Shade(0x9f9badff, 0xc8c5d2ff);
 
@@ -32,15 +32,15 @@ pub(crate) const RAISED: Shade = Shade(0x26262cff, 0x26262cff);
 /// Lines between parts, and around boxes.
 pub(crate) const BORDER: Shade = Shade(0xffffff16, 0xffffff80);
 /// Behind the row under the pointer, unless it is selected.
-pub(crate) const HOVER: Shade = Shade(0xffffff12, 0xffffff30);
+pub(crate) const HOVER: Shade = Shade(0xffffff12, 0xffffff24);
 /// Behind the selected row or tab.
-pub(crate) const SELECTED: Shade = Shade(0xb9a2ff30, 0xb9a2ff50);
+pub(crate) const SELECTED: Shade = Shade(0xb9a2ff30, 0xb9a2ff48);
 
 /// The main action, links and marks. Text on it is [`ON_ACCENT`].
 pub(crate) const ACCENT: Shade = Shade(0xd5cafcff, 0xe4dcffff);
 pub(crate) const ON_ACCENT: Shade = Shade(0x231b34ff, 0x000000ff);
 /// Errors, and what removes or ends something.
-pub(crate) const DANGER: Shade = Shade(0xffafa8ff, 0xffc9c4ff);
+pub(crate) const DANGER: Shade = Shade(0xffafa8ff, 0xffd2ceff);
 /// What the user should know before going on.
 pub(crate) const WARNING: Shade = Shade(0xf0ce84ff, 0xffe0a0ff);
 /// Done, added or signed in.
@@ -48,10 +48,12 @@ pub(crate) const GOOD: Shade = Shade(0x9fe3bdff, 0xc0f5d6ff);
 
 /// Second lines, headings and shortcuts in the sidebar.
 pub(crate) const SIDE_MUTED: Shade = Shade(0xffffffc4, 0xffffffff);
+/// Behind what the backdrop shows through.
+pub(crate) const NONE: Shade = Shade(0x00000000, 0x00000000);
 /// Behind the sidebar row under the pointer, unless it is selected.
 pub(crate) const SIDE_HOVER: Shade = Shade(0xffffff19, 0xffffff33);
 /// Behind the selected sidebar row. Dark, because the text on it is light.
-pub(crate) const SIDE_SELECTED: Shade = Shade(0x00000047, 0x00000099);
+pub(crate) const SIDE_SELECTED: Shade = Shade(0x00000055, 0x00000099);
 
 /// The line along the top of a pane. One height, so that lines meet in a split.
 pub(crate) const HEADER: Pixels = px(44.);
@@ -315,7 +317,7 @@ impl RenderOnce for Button {
                 Shade(0xff8f8618, 0xff8f8626),
             ),
             Kind::Quiet => (
-                Shade(0x00000000, 0x00000000),
+                NONE,
                 Shade(0xffffff18, 0xffffff30),
                 Shade(0xffffff0b, 0xffffff14),
             ),
@@ -443,4 +445,4 @@ impl Render for Tip {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

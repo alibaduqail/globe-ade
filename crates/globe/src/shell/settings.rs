@@ -7,6 +7,7 @@ use crate::{
     press::{Fixed, Press},
     spaces::Swipe,
     theme::HUES,
+    ui::{self, Tip, button},
 };
 use gpui::{prelude::*, *};
 
@@ -29,25 +30,6 @@ impl Panel {
             Self::Phone => "Phone access",
         }
     }
-}
-
-pub(super) fn button(id: impl Into<ElementId>, name: &'static str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .px(px(12.))
-        .h(px(30.))
-        .rounded(px(8.))
-        .bg(rgba(0xffffff12))
-        .text_size(px(13.))
-        .text_color(rgb(0xf2f1f7))
-        .font_weight(FontWeight::MEDIUM)
-        .cursor_pointer()
-        .hover(|s| s.bg(rgba(0xffffff22)))
-        .child(name)
 }
 
 impl Shell {
@@ -163,7 +145,7 @@ impl Shell {
                     .px(px(10.))
                     .mb(px(4.))
                     .text_size(px(12.))
-                    .text_color(rgba(0xffffffc7))
+                    .text_color(ui::SIDE_MUTED)
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Settings"),
             )
@@ -187,9 +169,12 @@ impl Shell {
                         .items_center()
                         .gap(px(10.))
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgba(0xffffff14)))
-                        .when(item == panel, |s| {
-                            s.bg(rgba(0xffffff28)).font_weight(FontWeight::MEDIUM)
+                        .role(Role::Button)
+                        .aria_label(item.title())
+                        .aria_selected(item == panel)
+                        .map(|s| match item == panel {
+                            true => s.bg(ui::SIDE_SELECTED).font_weight(FontWeight::MEDIUM),
+                            false => s.hover(|s| s.bg(ui::SIDE_HOVER)),
                         })
                         .child(
                             div()
@@ -207,7 +192,7 @@ impl Shell {
             .child(
                 div()
                     .px(px(10.))
-                    .text_color(rgba(0xffffffb5))
+                    .text_color(ui::SIDE_MUTED)
                     .text_size(px(12.))
                     .child("Active space"),
             )
@@ -258,7 +243,6 @@ impl Shell {
             Panel::Appearance => {
                 heading = heading.child(
                     button("reset-theme", "Reset theme")
-                        .debug_selector(|| "reset-theme".into())
                         .acts_on(self.spaces[self.active].id())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.set_theme(Theme::for_space(this.active), cx)
@@ -272,7 +256,6 @@ impl Shell {
                 } else {
                     heading = heading.child(
                         button("add-space", "+ Project")
-                            .debug_selector(|| "add-space".into())
                             .acts_on(Fixed)
                             .on_click(cx.listener(|this, _, w, cx| this.choose_folder(w, cx))),
                     );
@@ -283,26 +266,22 @@ impl Shell {
                 if let Some(picker) = &self.picker {
                     heading = heading.child(
                         button("refresh-projects", "Refresh")
-                            .debug_selector(|| "refresh-projects".into())
                             .acts_on(Fixed)
                             .on_click(cx.listener(|this, _, _, cx| this.refresh_projects(cx))),
                     );
                     picker.view(cx)
                 } else {
                     div()
-                        .text_color(rgb(0xb5b4bf))
+                        .text_color(ui::MUTED)
                         .child("Looking for local projects…")
                 }
             }
             Panel::Subscriptions => {
-                heading = heading.child(
-                    button("refresh", "Refresh")
-                        .debug_selector(|| "refresh".into())
-                        .acts_on(Fixed)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.subscriptions.update(cx, |view, cx| view.refresh(cx));
-                        })),
-                );
+                heading = heading.child(button("refresh", "Refresh").acts_on(Fixed).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.subscriptions.update(cx, |view, cx| view.refresh(cx));
+                    }),
+                ));
                 div().w_full().child(self.subscriptions.clone())
             }
             Panel::Phone => div().w_full().child(self.phone.clone()),
@@ -316,7 +295,7 @@ impl Shell {
             .gap(px(if compact { 18. } else { 27. }))
             .child(heading)
             .when_some(self.error, |s, message| {
-                s.child(div().text_color(rgb(0xffbba3)).child(message))
+                s.child(div().text_color(ui::DANGER).child(message))
             })
             .child(body);
         let section = div()
@@ -355,7 +334,7 @@ impl Shell {
                             .child(
                                 div()
                                     .size_full()
-                                    .bg(rgb(0x1b1b1f))
+                                    .bg(ui::CARD)
                                     .rounded(px(12.))
                                     .shadow_lg()
                                     .overflow_hidden()
@@ -415,7 +394,7 @@ impl Shell {
                                 div()
                                     .flex_shrink_0()
                                     .text_size(px(11.))
-                                    .text_color(rgb(0xc1b4f3))
+                                    .text_color(ui::ACCENT)
                                     .child("Active"),
                             )
                         }),
@@ -424,7 +403,7 @@ impl Shell {
                     div()
                         .text_size(px(12.))
                         .truncate()
-                        .text_color(rgb(0xd0ceda))
+                        .text_color(ui::TEXT)
                         .child(crate::models::name(&project.profile.model, cx)),
                 )
                 .child(
@@ -432,29 +411,29 @@ impl Shell {
                         .text_size(px(12.))
                         .truncate()
                         .text_ellipsis_start()
-                        .text_color(rgb(0xaaa9b5))
+                        .text_color(ui::MUTED)
                         .child(path),
                 );
 
             let arrow = |id: &'static str, label, direction: isize| {
-                let target = self.beside(index, direction);
+                let up = direction < 0;
                 button((id, index), label)
-                    .debug_selector(move || format!("{id}-{index}"))
-                    .role(Role::Button)
-                    .aria_label(format!(
+                    .name(format!(
                         "Move {} {}",
                         project.name(),
-                        if direction < 0 { "up" } else { "down" }
+                        if up { "up" } else { "down" }
                     ))
+                    .tip(if up { "Move up" } else { "Move down" })
                     .w(px(26.))
                     .px_0()
                     .text_size(px(15.))
-                    .when(target.is_none(), |s| s.opacity(0.3).cursor_default())
-                    .when(target.is_some(), |s| {
-                        s.acts_on(space.id()).on_click(
-                            cx.listener(move |this, id, _, cx| this.move_space(*id, direction, cx)),
-                        )
+                    .when(self.beside(index, direction).is_none(), |arrow| {
+                        arrow.off(if up { "Already first" } else { "Already last" })
                     })
+                    .acts_on(space.id())
+                    .on_click(
+                        cx.listener(move |this, id, _, cx| this.move_space(*id, direction, cx)),
+                    )
             };
             let mut controls = div().flex().items_center().gap(px(5.));
             if self.spaces.len() > 1 {
@@ -467,15 +446,15 @@ impl Shell {
                 controls = controls
                     .child(
                         button("edit-profile", "Edit")
-                            .debug_selector(|| "edit-profile".into())
+                            .name(format!("Edit {}", project.name()))
                             .acts_on(space.id())
                             .on_click(cx.listener(|this, _, w, cx| this.open_profile(w, cx))),
                     )
                     .when(self.spaces.len() > 1, |s| {
                         s.child(
                             button("remove", "Remove")
-                                .debug_selector(|| "remove".into())
-                                .text_color(rgb(0xffb6b0))
+                                .name(format!("Remove {}", project.name()))
+                                .danger()
                                 .acts_on(space.id())
                                 .on_click(cx.listener(|this, _, w, cx| this.remove(w, cx))),
                         )
@@ -483,7 +462,7 @@ impl Shell {
             } else {
                 controls = controls.child(
                     button(("activate", index), "Switch")
-                        .debug_selector(move || format!("activate-{index}"))
+                        .name(format!("Switch to {}", project.name()))
                         .acts_on(space.id())
                         .on_click(cx.listener(|this, id, w, cx| {
                             if let Some(i) = this.find(*id) {
@@ -499,7 +478,7 @@ impl Shell {
                 .gap(px(10.))
                 .py(px(13.))
                 .border_b_1()
-                .border_color(rgba(0xffffff14))
+                .border_color(ui::BORDER)
                 .child(project.emblem(36.))
                 .child(info)
                 .child(controls)
@@ -511,7 +490,7 @@ impl Shell {
             .child(
                 div()
                     .line_height(px(20.))
-                    .text_color(rgb(0xb5b4bf))
+                    .text_color(ui::MUTED)
                     .mb(px(8.))
                     .child(instructions),
             )
@@ -568,7 +547,7 @@ impl Shell {
                     .justify_between()
                     .h(px(if compact { 59. } else { 72. }))
                     .border_b_1()
-                    .border_color(rgba(0xffffff16))
+                    .border_color(ui::BORDER)
                     .child(
                         div()
                             .font_weight(FontWeight::MEDIUM)
@@ -584,14 +563,20 @@ impl Shell {
                                 div()
                                     .id((name, i))
                                     .debug_selector(move || format!("{name}-{i}"))
+                                    .role(Role::RadioButton)
+                                    .aria_label(format!("{name} color {}", hue.name()))
+                                    .aria_toggled((hue == selected).into())
+                                    .tooltip(Tip::view(hue.name()))
                                     .cursor_pointer()
                                     .size(px(if compact { 29. } else { 36. }))
                                     .rounded_full()
                                     .p(px(3.5))
                                     .border_2()
                                     .border_color(transparent_black())
-                                    .hover(|s| s.border_color(rgba(0xffffff55)))
-                                    .when(hue == selected, |s| s.border_color(color))
+                                    .map(|s| match hue == selected {
+                                        true => s.border_color(color),
+                                        false => s.hover(|s| s.border_color(rgba(0xffffff55))),
+                                    })
                                     .child(div().size_full().rounded_full().bg(color))
                                     .acts_on(self.spaces[self.active].id())
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -622,6 +607,7 @@ impl Shell {
                 .debug_selector(move || format!("app-icon-{index}"))
                 .role(Role::Button)
                 .aria_label(icon.name())
+                .tooltip(Tip::view(icon.name()))
                 .aria_selected(selected)
                 .cursor_pointer()
                 .flex_1()
@@ -647,14 +633,14 @@ impl Shell {
             .w_full()
             .mt(px(12.))
             .border_t_1()
-            .border_color(rgba(0xffffff16))
+            .border_color(ui::BORDER)
             .pt(px(16.))
             .child(
                 div()
                     .flex()
                     .justify_between()
                     .child(div().font_weight(FontWeight::MEDIUM).child("App icon"))
-                    .child(div().text_color(rgba(0xffffffaa)).child(self.icon.name())),
+                    .child(div().text_color(ui::MUTED).child(self.icon.name())),
             )
             .child(
                 div()
@@ -700,7 +686,7 @@ fn horizon() -> impl IntoElement {
             // GPUI clips canvas children to a rectangle. Round the four corners
             // after painting the gradient, texture and globe together.
             window.paint_quad(
-                outline(bounds.dilate(px(16.)), rgb(0x1b1b1f), BorderStyle::Solid)
+                outline(bounds.dilate(px(16.)), ui::CARD, BorderStyle::Solid)
                     .border_widths(px(16.))
                     .corner_radii(px(32.)),
             );

@@ -1,6 +1,9 @@
 //! The list of every space, opened from the space name in the sidebar.
 use super::Shell;
-use crate::press::{Fixed, Press};
+use crate::{
+    press::{Fixed, Press},
+    ui,
+};
 use gpui::{prelude::*, *};
 use gpui_component::input::{Enter, Escape, Input, InputEvent, InputState, MoveDown, MoveUp};
 use std::cmp::Reverse;
@@ -132,7 +135,7 @@ impl Shell {
                             div()
                                 .px(px(10.))
                                 .text_size(px(13.))
-                                .text_color(rgba(0xffffffba))
+                                .text_color(ui::SIDE_MUTED)
                                 .child("No spaces match"),
                         )
                     })
@@ -184,8 +187,8 @@ impl Shell {
             .gap(px(9.))
             .rounded(px(8.))
             .cursor_pointer()
-            .when(chosen, |s| s.bg(rgba(0xffffff26)))
-            .when(!chosen, |s| s.hover(|s| s.bg(rgba(0xffffff14))))
+            .when(chosen, |s| s.bg(ui::SIDE_SELECTED))
+            .when(!chosen, |s| s.hover(|s| s.bg(ui::SIDE_HOVER)))
             .child(
                 div()
                     .w(px(22.))
@@ -193,7 +196,7 @@ impl Shell {
                     .text_center()
                     .text_size(px(12.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgba(0xffffffa8))
+                    .text_color(ui::SIDE_MUTED)
                     .child(space.project.symbol()),
             )
             .child(
@@ -222,8 +225,8 @@ fn entry(id: &'static str, title: &'static str) -> Stateful<Div> {
         .items_center()
         .rounded(px(8.))
         .text_size(px(13.))
-        .text_color(rgba(0xffffffd9))
+        .text_color(ui::SIDE_MUTED)
         .cursor_pointer()
-        .hover(|s| s.bg(rgba(0xffffff18)).text_color(white()))
+        .hover(|s| s.bg(ui::SIDE_HOVER).text_color(white()))
         .child(title)
 }

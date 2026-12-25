@@ -1,8 +1,9 @@
 //! A group stores IDs in pane order. Sidebar rows and panes share the same chat entities.
-use super::{Page, Shell, Space, pane::reusable, sidebar::SpaceTip, status::Mark};
+use super::{Page, Shell, Space, pane::reusable, status::Mark};
 use crate::{
     chat::{self, Chat, State},
     press::Press,
+    ui::{self, Tip, button},
     work::{self, Part},
 };
 use gpui::{prelude::*, *};
@@ -282,19 +283,7 @@ impl Shell {
         let first = space.threads[panes[0]].entity_id();
         let second = space.threads[panes[1]].entity_id();
         let space_id = space.id();
-        let action = |id: &'static str, label: &'static str| {
-            div()
-                .id(id)
-                .debug_selector(move || id.into())
-                .role(Role::Button)
-                .aria_label(label)
-                .cursor_pointer()
-                .px(px(9.))
-                .py(px(4.))
-                .rounded(px(6.))
-                .hover(|s| s.bg(rgba(0xffffff14)).text_color(white()))
-                .child(label)
-        };
+        let action = |id: &'static str, label: &'static str| button(id, label).small().quiet();
         let bar = div()
             .h(px(36.))
             .flex_shrink_0()
@@ -303,9 +292,9 @@ impl Shell {
             .items_center()
             .gap(px(8.))
             .border_b_1()
-            .border_color(rgba(0xffffff12))
+            .border_color(ui::BORDER)
             .text_size(px(12.))
-            .text_color(rgb(0xcac5dd))
+            .text_color(ui::MUTED)
             .child(split_icon())
             .child(format!("{} threads", panes.len()))
             .child(div().flex_1())
@@ -392,7 +381,7 @@ impl Shell {
             .h(GROUP_HEADER)
             .flex_shrink_0()
             .text_size(px(12.))
-            .text_color(rgba(0xffffffde))
+            .text_color(ui::SIDE_MUTED)
             .cursor_pointer()
             .child(split_icon())
             .child("Thread group")
@@ -506,7 +495,6 @@ impl Shell {
             .gap(px(8.))
             .rounded(px(8.))
             .cursor_pointer()
-            .hover(|s| s.bg(rgba(0xffffff19)))
             .when(chat.drafted, |s| {
                 let ink = rgb(chat::color(State::Draft));
                 s.relative().bg(ink.opacity(0.16)).child(
@@ -521,8 +509,9 @@ impl Shell {
                         .bg(ink),
                 )
             })
-            .when(space.page == Page::Chat && space.selected == i, |s| {
-                s.bg(rgba(0xffffff26))
+            .map(|s| match space.page == Page::Chat && space.selected == i {
+                true => s.bg(ui::SIDE_SELECTED),
+                false => s.hover(|s| s.bg(ui::SIDE_HOVER)),
             })
             .when(lifted, |s| s.opacity(0.45))
             .child(
@@ -536,7 +525,7 @@ impl Shell {
                             div()
                                 .truncate()
                                 .text_size(px(11.))
-                                .text_color(rgba(0xffffffaa))
+                                .text_color(ui::SIDE_MUTED)
                                 .child(b),
                         )
                     }),
@@ -546,7 +535,7 @@ impl Shell {
                     .id(("thread-status", id))
                     .debug_selector(move || format!("thread-status-{i}"))
                     .flex_shrink_0()
-                    .tooltip(move |_, cx| cx.new(|_| SpaceTip(state.into())).into())
+                    .tooltip(Tip::view(state))
                     .child(mark.icon(px(15.), cx))
             }))
             .on_mouse_down(
@@ -574,13 +563,13 @@ impl Shell {
                     .debug_selector(move || format!("detach-thread-{i}"))
                     .role(Role::Button)
                     .aria_label("Remove from group")
-                    .tooltip(|_, cx| cx.new(|_| SpaceTip("Remove from group".into())).into())
+                    .tooltip(Tip::view("Remove from group"))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_center()
                     .rounded(px(5.))
-                    .size(px(21.))
+                    .size(px(24.))
                     .text_size(px(15.))
                     .opacity(0.6)
                     .group_hover("thread-row", |s| s.opacity(1.))

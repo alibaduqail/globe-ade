@@ -2,7 +2,10 @@ use super::{
     NewThread, OpenCommands, OpenSettings, Page, Shell, Theme, ToggleSidebar, fit_sidebar,
     pane::reusable, shortcuts,
 };
-use crate::press::{Fixed, Press};
+use crate::{
+    press::{Fixed, Press},
+    ui::{self, Tip, button},
+};
 use gpui::{prelude::*, *};
 
 impl Shell {
@@ -57,35 +60,21 @@ impl Shell {
         if self.panel.is_some() {
             return bar.when(self.profile.is_none(), |bar| {
                 bar.child(
-                    super::settings::button("done", "Done")
-                        .debug_selector(|| "done".into())
-                        .px(px(9.))
-                        .h(px(26.))
+                    button("done", "Done")
+                        .small()
                         .bg(rgba(0xffffff26))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .acts_on(Fixed)
                         .on_click(cx.listener(|this, _, w, cx| this.close_settings(w, cx))),
                 )
             });
         }
-        let control = |id: &'static str, label: &'static str, tip: SharedString| {
-            div()
-                .id(id)
-                .debug_selector(move || id.into())
-                .role(Role::Button)
-                .aria_label(label)
-                .tooltip(move |_, cx| cx.new(|_| SpaceTip(tip.clone())).into())
+        let control = |id: &'static str, label: &'static str, tip: String| {
+            button(id, label)
+                .tip(tip)
+                .quiet()
                 .w(px(24.))
                 .h(px(28.))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(7.))
-                .text_color(rgba(0xffffffe6))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgba(0xffffff22)))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .px_0()
         };
         let label = if self.sidebar_collapsed {
             "Show sidebar"
@@ -99,7 +88,7 @@ impl Shell {
             control(
                 "settings",
                 "Settings",
-                format!("Settings  {}", shortcuts::label(&OpenSettings, cx)).into(),
+                format!("Settings  {}", shortcuts::label(&OpenSettings, cx)),
             )
             .text_size(px(19.))
             .child(div().relative().bottom(px(1.)).child("⚙"))
@@ -117,8 +106,8 @@ impl Shell {
                 }
                 .into(),
             )
-            .aria_selected(graph)
-            .when(graph, |s| s.bg(rgba(0xffffff26)))
+            .selected(graph)
+            .bg(if graph { ui::SIDE_SELECTED } else { ui::NONE })
             .child(
                 svg()
                     .data(include_bytes!("../../../../assets/graph.svg"))
@@ -131,7 +120,7 @@ impl Shell {
             })),
         )
         .child(
-            control("toggle-sidebar", label, tip.into())
+            control("toggle-sidebar", label, tip)
                 .child(
                     svg()
                         .data(include_bytes!("../../../../assets/sidebar-toggle.svg"))
@@ -277,7 +266,7 @@ impl Shell {
             .gap(px(6.))
             .rounded(px(9.))
             .cursor_pointer()
-            .hover(|s| s.bg(rgba(0xffffff15)))
+            .hover(|s| s.bg(ui::SIDE_HOVER))
             .child(
                 div()
                     .min_w_0()
@@ -291,7 +280,7 @@ impl Shell {
                     .data(include_bytes!("../../../../assets/chevron.svg"))
                     .size(px(12.))
                     .flex_shrink_0()
-                    .text_color(rgba(0xffffffb8))
+                    .text_color(ui::SIDE_MUTED)
                     .when(open, |s| {
                         s.with_transformation(Transformation::rotate(percentage(0.5)))
                     }),
@@ -337,8 +326,10 @@ fn new_thread_row(selected: bool, cx: &Context<Shell>) -> Div {
                 .h(px(34.))
                 .rounded(px(9.))
                 .aria_selected(selected)
-                .bg(rgba(if selected { 0xffffff2b } else { 0xffffff14 }))
-                .hover(|s| s.bg(rgba(0xffffff26)))
+                .map(|s| match selected {
+                    true => s.bg(ui::SIDE_SELECTED),
+                    false => s.bg(rgba(0xffffff14)).hover(|s| s.bg(rgba(0xffffff26))),
+                })
                 .cursor_pointer()
                 .acts_on(Fixed)
                 .on_click(cx.listener(|this, _, w, cx| this.new_thread(w, cx)))
@@ -347,7 +338,7 @@ fn new_thread_row(selected: bool, cx: &Context<Shell>) -> Div {
                 .child(div().flex_1())
                 .child(
                     div()
-                        .text_color(rgba(0xffffffad))
+                        .text_color(ui::SIDE_MUTED)
                         .text_size(px(12.))
                         .child(shortcuts::label(&NewThread, cx)),
                 ),
@@ -358,6 +349,7 @@ fn new_thread_row(selected: bool, cx: &Context<Shell>) -> Div {
                 .debug_selector(|| "command-bar".into())
                 .role(Role::Button)
                 .aria_label("Command bar")
+                .tooltip(Tip::view("Search and commands"))
                 .rounded(px(9.))
                 .bg(rgba(0xffffff14))
                 .hover(|s| s.bg(rgba(0xffffff26)))
@@ -379,26 +371,8 @@ fn label(name: &'static str) -> Div {
         .pb(px(6.))
         .text_size(px(12.))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgba(0xffffffc8))
+        .text_color(ui::SIDE_MUTED)
         .child(name)
-}
-
-pub(crate) struct SpaceTip(pub(crate) SharedString);
-
-impl Render for SpaceTip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .rounded(px(8.))
-            .px(px(10.))
-            .py(px(6.))
-            .bg(rgb(0x292731))
-            .max_w(px(420.))
-            .truncate()
-            .text_color(white())
-            .font_family(".SystemUIFont")
-            .text_size(px(12.))
-            .child(self.0.clone())
-    }
 }
 
 fn graph_key(theme: Theme, compact: bool) -> Div {

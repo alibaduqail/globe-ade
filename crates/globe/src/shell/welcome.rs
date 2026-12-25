@@ -1,7 +1,8 @@
-use super::{Shell, settings::button};
+use super::Shell;
 use crate::{
-    press::{Fixed, Press},
+    press::Fixed,
     theme::{Grain, Hue, Theme},
+    ui::{self, button},
 };
 use gpui::{prelude::*, *};
 
@@ -42,7 +43,7 @@ impl Shell {
             .child(title)
             .when(step == Step::Accounts || self.picker.is_some(), |s| {
                 s.child(
-                    action("welcome-refresh", "Refresh")
+                    button("welcome-refresh", "Refresh")
                         .acts_on(Fixed)
                         .on_click(cx.listener(move |this, _, _, cx| match step {
                             Step::Accounts => {
@@ -64,13 +65,13 @@ impl Shell {
             .py(px(if compact { 12. } else { 32. }))
             .rounded(px(20.))
             .border_1()
-            .border_color(rgba(0xffffff1c))
-            .bg(rgb(0x1b1b1f))
+            .border_color(ui::BORDER)
+            .bg(ui::CARD)
             .shadow_lg()
             .text_size(px(14.))
             .child(heading)
             .when_some(self.error, |s, message| {
-                s.child(div().text_color(rgb(0xffbba3)).child(message))
+                s.child(div().text_color(ui::DANGER).child(message))
             });
         let footer = div()
             .flex()
@@ -85,30 +86,19 @@ impl Shell {
                     .min_h_0()
                     .overflow_y_scroll()
                     .child(self.subscriptions.clone());
-                let next = div()
-                    .id("welcome-next")
-                    .debug_selector(|| "welcome-next".into())
-                    .role(Role::Button)
-                    .aria_label("Continue")
-                    .cursor_pointer()
-                    .rounded(px(9.))
-                    .flex()
-                    .items_center()
-                    .text_size(px(14.))
-                    .child("Continue  →")
+                let next = button("welcome-next", "Continue  →")
+                    .name("Continue")
+                    .main()
                     .h(px(36.))
-                    .px(px(19.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .bg(rgb(0xd5cafc))
-                    .text_color(rgb(0x231b34))
-                    .hover(|s| s.bg(rgb(0xe4dcff)))
+                    .px(px(18.))
+                    .text_size(px(14.))
                     .acts_on(Fixed)
                     .on_click(
                         cx.listener(|this, _, w, cx| this.welcome_step(Step::Projects, w, cx)),
                     );
                 let footer = footer
                     .text_size(px(13.))
-                    .text_color(rgb(0xb9b7c5))
+                    .text_color(ui::MUTED)
                     .child("You can sign in later in Settings.")
                     .child(next);
                 (accounts.into_any_element(), footer)
@@ -118,20 +108,20 @@ impl Shell {
                     Some(picker) => picker.view(cx),
                     None => div()
                         .flex_1()
-                        .text_color(rgb(0xb5b4bf))
+                        .text_color(ui::MUTED)
                         .child("Looking for local projects…"),
                 };
-                let back = action("welcome-back", "←  Back")
-                    .bg(transparent_black())
+                let back = button("welcome-back", "←  Back")
+                    .quiet()
                     .acts_on(Fixed)
                     .on_click(
                         cx.listener(|this, _, w, cx| this.welcome_step(Step::Accounts, w, cx)),
                     );
-                let open = action("welcome-open", "Open folder…")
+                let open = button("welcome-open", "Open folder…")
                     .acts_on(Fixed)
                     .on_click(cx.listener(|this, _, w, cx| this.choose_folder(w, cx)));
-                let skip = action("welcome-skip", "Skip for now")
-                    .bg(transparent_black())
+                let skip = button("welcome-skip", "Skip for now")
+                    .quiet()
                     .acts_on(Fixed)
                     .on_click(cx.listener(|this, _, w, cx| this.finish_welcome(w, cx)));
                 let footer = footer
@@ -161,13 +151,6 @@ impl Shell {
                     .child(card.child(body).child(footer)),
             )
     }
-}
-
-fn action(id: &'static str, label: &'static str) -> Stateful<Div> {
-    button(id, label)
-        .debug_selector(move || id.into())
-        .role(Role::Button)
-        .aria_label(label)
 }
 
 fn brand(step: Step, width: Pixels) -> Div {

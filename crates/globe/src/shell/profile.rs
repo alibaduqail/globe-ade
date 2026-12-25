@@ -1,9 +1,10 @@
-use super::{Panel, Project, Shell, Theme, settings::button};
+use super::{Panel, Project, Shell, Theme};
 use crate::{
     logo,
     model_picker::{ModelPicker, Picked, popover},
     models::{self, Model},
     press::{Fixed, Press},
+    ui::{self, Tip, button},
 };
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -192,7 +193,7 @@ impl Editor {
         let caption = |label: &'static str| {
             div()
                 .text_size(px(13.))
-                .text_color(rgb(0xc9c7d3))
+                .text_color(ui::TEXT)
                 .font_weight(FontWeight::MEDIUM)
                 .mb(px(7.))
                 .child(label)
@@ -225,7 +226,7 @@ impl Editor {
                             .truncate()
                             .text_size(px(12.))
                             .text_color(rgba(0xffffffe0))
-                            .child(format!("{:?} · {:?}", theme.top, theme.bottom)),
+                            .child(format!("{} · {}", theme.top.name(), theme.bottom.name())),
                     ),
             );
         let symbols = div()
@@ -238,6 +239,7 @@ impl Editor {
                     .debug_selector(move || format!("profile-symbol-{i}"))
                     .role(Role::Button)
                     .aria_label(label)
+                    .tooltip(Tip::view(label))
                     .aria_selected(selected)
                     .flex_1()
                     .min_w_0()
@@ -248,7 +250,7 @@ impl Editor {
                     .justify_center()
                     .cursor_pointer()
                     .text_size(px(if i == 0 { 13. } else { 18. }))
-                    .bg(rgba(0xffffff0e))
+                    .bg(ui::HOVER)
                     .when(!selected, |s| s.hover(|s| s.bg(rgba(0xffffff24))))
                     .when(selected, |s| {
                         s.bg(rgb(theme.bottom.colors().1)).text_color(rgb(0x272032))
@@ -278,7 +280,7 @@ impl Editor {
                     div()
                         .mt(px(6.))
                         .text_size(px(12.))
-                        .text_color(rgb(0xaaa9b5))
+                        .text_color(ui::MUTED)
                         .truncate()
                         .text_ellipsis_start()
                         .child(path),
@@ -300,12 +302,8 @@ impl Editor {
                             .when(self.picker.is_some(), |el| el.opacity(0.)),
                     )
                     .child(
-                        button("profile-model", "")
-                            .debug_selector(|| "profile-model".into())
-                            .role(Role::Button)
-                            .aria_label("Choose the model for new threads")
+                        button("profile-model", "Choose the model for new threads")
                             .h(px(36.))
-                            .relative()
                             .children(self.picker.as_ref().map(popover))
                             .child(logo::mark(self.model.provider, px(15.)).mr(px(8.)))
                             .child(
@@ -327,31 +325,12 @@ impl Editor {
                     .flex()
                     .justify_end()
                     .gap(px(8.))
+                    .child(button("profile-cancel", "Cancel").acts_on(Fixed).on_click(
+                        cx.listener(|this, _, window, cx| this.finish_profile(false, window, cx)),
+                    ))
                     .child(
-                        button("profile-cancel", "Cancel")
-                            .debug_selector(|| "profile-cancel".into())
-                            .acts_on(Fixed)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.finish_profile(false, window, cx)
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("profile-save")
-                            .debug_selector(|| "profile-save".into())
-                            .role(Role::Button)
-                            .h(px(30.))
-                            .px(px(16.))
-                            .flex()
-                            .items_center()
-                            .rounded(px(8.))
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .cursor_pointer()
-                            .bg(rgb(0xd5cafc))
-                            .hover(|s| s.bg(rgb(0xe4dcff)))
-                            .text_color(rgb(0x231b34))
-                            .child("Save")
+                        button("profile-save", "Save")
+                            .main()
                             .acts_on(Fixed)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.finish_profile(true, window, cx)

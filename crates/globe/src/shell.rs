@@ -11,6 +11,7 @@ use crate::{
     press::{Fixed, Press},
     spaces::{Intent, Project, Settings, Swipe},
     theme::{self, Accent, Theme},
+    ui::{self, button},
     work::{self, Part},
 };
 use globe_core::login_shell;
@@ -19,7 +20,6 @@ use gpui::{prelude::*, *};
 use pane::{Pane, reusable};
 use phone::PhoneAccess;
 use settings::Panel;
-pub(crate) use sidebar::SpaceTip;
 pub(crate) use startup::Startup;
 use std::{path::PathBuf, sync::Arc, time::Instant};
 use subscriptions::Subscriptions;
@@ -275,6 +275,11 @@ impl Shell {
             }
         })
         .detach();
+        ui::look_again();
+        cx.observe_window_activation(window, |_, _, cx| Self::see(cx))
+            .detach();
+        cx.observe_window_appearance(window, |_, _, cx| Self::see(cx))
+            .detach();
         cx.on_release(Self::shutdown).detach();
         cx.on_app_quit(|this, cx| {
             this.shutdown(cx);
@@ -299,6 +304,13 @@ impl Shell {
         }
         this.error = this.error.or(load_error);
         this
+    }
+
+    /// Someone who left for the system's settings may have asked for more contrast.
+    fn see(cx: &mut App) {
+        if ui::look_again() {
+            cx.refresh_windows();
+        }
     }
 
     fn pane(
@@ -683,7 +695,7 @@ impl Shell {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(0x1b1b1f))
+            .bg(ui::CARD)
             .rounded(px(12.))
             .shadow_lg()
             .overflow_hidden();
@@ -696,10 +708,10 @@ impl Shell {
                     window.zoom_window();
                 }
             })
-            .h(px(53.))
+            .h(ui::HEADER)
             .flex_shrink_0()
             .border_b_1()
-            .border_color(rgba(0xffffff13))
+            .border_color(ui::BORDER)
             .flex()
             .items_center()
             .pl(px(23.))
@@ -709,10 +721,10 @@ impl Shell {
                 div()
                     .truncate()
                     .max_w(relative(0.28))
-                    .text_color(rgb(0xaaa7b7))
+                    .text_color(ui::MUTED)
                     .child(space.project.name()),
             )
-            .child(div().text_color(rgb(0xaaa7b7)).child("   /   "))
+            .child(div().text_color(ui::MUTED).child("   /   "))
             .child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
@@ -720,14 +732,8 @@ impl Shell {
             )
             .child(div().flex_1())
             .child(
-                div()
-                    .id("back")
-                    .debug_selector(|| "back".into())
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .cursor_pointer()
-                    .text_color(rgb(0xbab8cc))
-                    .hover(|s| s.text_color(white()))
-                    .child("Back to thread")
+                button("back", "Back to thread")
+                    .small()
                     .acts_on(Fixed)
                     .on_click(cx.listener(|this, _, window, cx| this.show(Page::Chat, window, cx))),
             );
@@ -737,7 +743,6 @@ impl Shell {
                     .flex_1()
                     .min_h_0()
                     .pb(px(10.))
-                    .bg(rgb(0x17171e))
                     .child(space.graph.clone()),
             )
             .child(
@@ -745,8 +750,7 @@ impl Shell {
                     .text_center()
                     .pb(px(18.))
                     .text_size(px(12.))
-                    .text_color(rgb(0xaba9b7))
-                    .bg(rgb(0x17171e))
+                    .text_color(ui::MUTED)
                     .child("Two-finger scroll to spin  ·  Click to stop  ·  Hover for a path"),
             )
     }
@@ -922,7 +926,7 @@ impl Render for Shell {
             );
         if let Some(stage) = self.importing {
             return root
-                .bg(rgb(0x1b1b1f))
+                .bg(ui::CARD)
                 .flex()
                 .flex_col()
                 .items_center()

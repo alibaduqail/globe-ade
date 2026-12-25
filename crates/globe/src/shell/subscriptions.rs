@@ -1,13 +1,10 @@
 //! Provider sign-ins belong to the computer, not to a project or its settings file.
-use super::{
-    Shell,
-    settings::{Panel, button},
-    welcome::Step,
-};
+use super::{Shell, settings::Panel, welcome::Step};
 use crate::{
     accounts::{self, Provider, Status},
     logo, models,
-    press::{Fixed, Press},
+    press::Fixed,
+    ui::{self, button},
 };
 use gpui::{prelude::*, *};
 use std::{
@@ -222,7 +219,7 @@ impl Subscriptions {
             .gap(px(13.))
             .py(px(20.))
             .border_b_1()
-            .border_color(rgba(0xffffff16))
+            .border_color(ui::BORDER)
             .child(logo::tile(provider));
         let detail = match state {
             State::Idle | State::Checking => "Checking sign-in…".to_owned(),
@@ -248,12 +245,7 @@ impl Subscriptions {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(name),
                 )
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .text_color(rgb(0xb2b0bf))
-                        .child(detail),
-                ),
+                .child(div().text_size(px(13.)).text_color(ui::MUTED).child(detail)),
         );
         match state {
             State::Idle | State::Checking => row,
@@ -264,21 +256,21 @@ impl Subscriptions {
                     .items_center()
                     .gap(px(7.))
                     .text_size(px(13.))
-                    .text_color(rgb(0x93dfba))
-                    .child(div().size(px(7.)).rounded_full().bg(rgb(0x85d9ae)))
+                    .text_color(ui::GOOD)
+                    .child(div().size(px(7.)).rounded_full().bg(ui::GOOD))
                     .child("Signed in"),
             ),
             State::Ready(Status::SignedOut) | State::Incomplete => row.child(
-                button(name, "Sign in")
-                    .debug_selector(move || format!("sign-in-{name}"))
+                button(format!("sign-in-{name}"), "Sign in")
+                    .name(format!("Sign in to {name}"))
                     .acts_on(Fixed)
                     .on_click(cx.listener(move |this, _, _, cx| this.sign_in(provider, cx))),
             ),
             State::SigningIn(job) => {
                 let flag = job.cancel.clone();
                 row.child(
-                    button(name, "Cancel")
-                        .debug_selector(move || format!("cancel-{name}"))
+                    button(format!("cancel-{name}"), "Cancel")
+                        .name(format!("Cancel signing in to {name}"))
                         .acts_on(Fixed)
                         .on_click(cx.listener(move |_, _, _, cx| {
                             flag.store(true, Ordering::Relaxed);
@@ -290,7 +282,7 @@ impl Subscriptions {
                 let missing = *status == Status::Missing;
                 row.child(
                     button(
-                        name,
+                        format!("help-{name}"),
                         if missing {
                             "Setup guide ↗"
                         } else {
@@ -326,13 +318,31 @@ impl Render for Subscriptions {
             (Provider::Claude, &self.claude),
             (Provider::Codex, &self.codex),
         ];
-        let fallback=sources.into_iter().filter_map(|(provider,state)|{
-            if !matches!(state,State::SigningIn(_)|State::Incomplete){return None;}
-            let command=match provider {Provider::Claude=>"claude auth login --claudeai",Provider::Codex=>"codex login"};
-            let message="If the browser didn’t open, cancel any pending sign-in, run this in Terminal, then refresh.";
-            Some(div().mt(px(14.)).text_size(px(13.)).text_color(rgb(0xc6c4d0))
-                .child(message)
-                .child(div().mt(px(6.)).font_family("Menlo").text_size(px(12.)).text_color(rgb(0xd9c7ff)).child(command)))
+        let code = ui::code(cx);
+        let fallback = sources.into_iter().filter_map(|(provider, state)| {
+            if !matches!(state, State::SigningIn(_) | State::Incomplete) {
+                return None;
+            }
+            let command = match provider {
+                Provider::Claude => "claude auth login --claudeai",
+                Provider::Codex => "codex login",
+            };
+            let message = "If the browser didn’t open, cancel any pending sign-in, run this in Terminal, then refresh.";
+            Some(
+                div()
+                    .mt(px(14.))
+                    .text_size(px(13.))
+                    .text_color(ui::MUTED)
+                    .child(message)
+                    .child(
+                        div()
+                            .mt(px(6.))
+                            .font_family(code.clone())
+                            .text_size(px(12.))
+                            .text_color(ui::ACCENT)
+                            .child(command),
+                    ),
+            )
         });
         div()
             .debug_selector(|| "accounts".into())
@@ -345,7 +355,7 @@ impl Render for Subscriptions {
                 div()
                     .debug_selector(move || if none { "needs-cli" } else { "sign-ins" }.into())
                     .mb(px(12.))
-                    .text_color(rgb(0xc6c4d0))
+                    .text_color(ui::MUTED)
                     .child(description),
             )
             .children(sources.map(|(provider, state)| Self::provider_row(provider, state, cx)))
@@ -355,7 +365,7 @@ impl Render for Subscriptions {
                     .mt(px(23.))
                     .text_size(px(13.))
                     .line_height(px(20.))
-                    .text_color(rgb(0xaaa9b7))
+                    .text_color(ui::MUTED)
                     .child(note),
             )
     }
@@ -386,6 +396,7 @@ mod tests {
     #[gpui::test]
     fn sign_in_is_explicit_and_cancel_does_not_affect_the_other_provider(cx: &mut TestAppContext) {
         let (accounts, cx) = cx.add_window_view(|_, cx| {
+            crate::initialize(cx);
             let mut view = Subscriptions::new(cx);
             view.claude = State::Ready(Status::SignedOut);
             view.codex = State::Ready(Status::SignedIn(None));
@@ -409,6 +420,7 @@ mod tests {
     #[gpui::test]
     fn cancel_does_not_start_a_new_sign_in_when_the_old_one_fails(cx: &mut TestAppContext) {
         let (accounts, cx) = cx.add_window_view(|_, cx| {
+            crate::initialize(cx);
             let mut view = Subscriptions::new(cx);
             view.claude = State::Ready(Status::SignedOut);
             view

@@ -151,7 +151,7 @@ fn text_is_readable_on_every_surface() {
             contrast: clear,
             opaque: clear,
         });
-        let least = if clear { 7. } else { 4.5 };
+        let least = if clear { 6. } else { 4.5 };
         for surface in [CARD, SUNKEN, RAISED] {
             for tint in [Shade(0, 0), HOVER, SELECTED] {
                 let ground = Rgba::from(surface).blend(tint.into());

@@ -1,8 +1,9 @@
-use super::{Shell, settings::button};
+use super::Shell;
 use crate::{
     discovery::{Candidate, Discovery},
     migration,
     press::{Fixed, Press},
+    ui::{self, button},
 };
 use gpui::{prelude::*, *};
 use std::{
@@ -114,14 +115,14 @@ impl Picker {
                             .child(
                                 div()
                                     .w(px(18.))
-                                    .text_color(rgb(0xc8bafa))
+                                    .text_color(ui::ACCENT)
                                     .child(if checked && !disabled { "☑" } else { "☐" }),
                             )
                             .child(name)
-                            .when(disabled, |s| s.opacity(0.45))
+                            .when(disabled, |s| s.text_color(ui::FAINT))
                             .when(!disabled, |s| {
                                 s.cursor_pointer()
-                                    .hover(|s| s.bg(rgba(0xffffff12)))
+                                    .hover(|s| s.bg(ui::HOVER))
                                     .acts_on(Fixed)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(p) = &mut this.picker {
@@ -186,7 +187,7 @@ impl Picker {
                         div()
                             .flex_shrink_0()
                             .text_size(px(11.))
-                            .text_color(rgb(0xc1b4f3))
+                            .text_color(ui::ACCENT)
                             .child(sources.clone()),
                     ),
             )
@@ -195,7 +196,7 @@ impl Picker {
                     .truncate()
                     .text_ellipsis_start()
                     .text_size(px(12.))
-                    .text_color(rgb(0xaaa9b5))
+                    .text_color(ui::MUTED)
                     .child(path.clone()),
             );
         div()
@@ -211,10 +212,10 @@ impl Picker {
             .px(px(12.))
             .gap(px(11.))
             .border_b_1()
-            .border_color(rgba(0xffffff12))
+            .border_color(ui::BORDER)
             .cursor_pointer()
-            .when(checked, |s| s.bg(rgb(0x3b3550)))
-            .when(!checked, |s| s.hover(|s| s.bg(rgba(0xffffff0e))))
+            .when(checked, |s| s.bg(ui::SELECTED))
+            .when(!checked, |s| s.hover(|s| s.bg(ui::HOVER)))
             .child(
                 div()
                     .flex_shrink_0()
@@ -226,8 +227,8 @@ impl Picker {
                         s.flex()
                             .items_center()
                             .justify_center()
-                            .bg(rgb(0xd5cafc))
-                            .text_color(rgb(0x231b34))
+                            .bg(ui::ACCENT)
+                            .text_color(ui::ON_ACCENT)
                             .child("✓")
                     }),
             )
@@ -252,7 +253,6 @@ impl Picker {
             "import-options",
             if self.editing { "Done" } else { "Options…" },
         )
-        .debug_selector(|| "import-options".into())
         .acts_on(Fixed)
         .on_click(cx.listener(|this, _, _, cx| {
             if let Some(p) = &mut this.picker {
@@ -264,7 +264,7 @@ impl Picker {
             return div().flex().flex_col().flex_1().min_h_0().gap(px(8.))
                 .child(div().flex().justify_between().items_center().child("What to import").child(settings))
                 .child(self.choices(cx))
-                .child(div().text_size(px(12.)).text_color(rgb(0xb5b4bf)).child("Existing chats and space profiles are preserved. Credentials and permissions stay with each app."));
+                .child(div().text_size(px(12.)).text_color(ui::MUTED).child("Existing chats and space profiles are preserved. Credentials and permissions stay with each app."));
         }
         let reviewing = self.filter == OTHER_FOLDERS;
         let other = (!self.indices_by_filter[OTHER_FOLDERS].is_empty())
@@ -275,12 +275,8 @@ impl Picker {
             .enumerate()
             .map(|(i, (id, label))| {
                 button(id, label)
-                    .px(px(7.))
-                    .text_size(px(12.))
-                    .debug_selector(move || id.into())
-                    .role(Role::Button)
-                    .aria_selected(i == self.filter)
-                    .when(i == self.filter, |s| s.bg(rgb(0x443c5d)))
+                    .small()
+                    .selected(i == self.filter)
                     .acts_on(Fixed)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(picker) = &mut this.picker {
@@ -298,8 +294,6 @@ impl Picker {
             "Select all"
         };
         let toggle_all = button("import-toggle-all", label)
-            .debug_selector(|| "import-toggle-all".into())
-            .role(Role::Button)
             .acts_on(label)
             .on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(picker) = &mut this.picker
@@ -323,23 +317,23 @@ impl Picker {
             .overflow_hidden()
             .rounded(px(10.))
             .border_1()
-            .border_color(rgba(0xffffff19))
-            .bg(rgb(0x18181d));
+            .border_color(ui::BORDER)
+            .bg(ui::SUNKEN);
         let list = if count == 0 {
             list.debug_selector(|| "import-empty".into())
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_color(rgb(0xb5b4bf))
-                .text_center()
+                .text_color(ui::MUTED)
                 .px(px(14.))
-                .child(if other.is_some() {
+                // A bare string would not wrap here, and lose both ends.
+                .child(div().min_w_0().text_center().child(if other.is_some() {
                     "No projects to show. Check Other folders for scratch workspaces and unrecognized projects."
                 } else if !self.include_existing && !self.existing.is_empty() {
                     "No new folders. Include existing spaces in Options to import their chats."
                 } else {
                     "No project folders found."
-                })
+                }))
         } else {
             let shell = cx.entity();
             let rows = uniform_list(("import-list", self.filter), count, move |range, _, cx| {
@@ -351,27 +345,12 @@ impl Picker {
             list.child(rows.size_full())
         };
         let selected = self.selected.len();
-        let action = div()
-            .id("import-selected")
-            .debug_selector(|| "import-selected".into())
-            .role(Role::Button)
-            .h(px(30.))
-            .px(px(16.))
-            .flex()
-            .items_center()
-            .rounded(px(8.))
-            .text_size(px(13.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .bg(rgb(0xd5cafc))
-            .text_color(rgb(0x231b34))
-            .child(format!("Import selected ({selected})"))
-            .when(selected == 0, |s| s.opacity(0.4))
-            .when(selected > 0, |s| {
-                s.cursor_pointer()
-                    .hover(|s| s.bg(rgb(0xe4dcff)))
-                    .acts_on(self.selected())
-                    .on_click(cx.listener(|this, _, w, cx| this.import_selected(w, cx)))
-            });
+        let action = button("import-selected", format!("Import selected ({selected})"))
+            .main()
+            .px(px(15.))
+            .when(selected == 0, |import| import.off("Select a project first"))
+            .acts_on(self.selected())
+            .on_click(cx.listener(|this, _, w, cx| this.import_selected(w, cx)));
         div()
             .w_full()
             .flex_1()
@@ -391,7 +370,7 @@ impl Picker {
                             .min_w_0()
                             .text_size(px(13.))
                             .line_height(px(18.))
-                            .text_color(rgb(0xb5b4bf))
+                            .text_color(ui::MUTED)
                             .child(if reviewing {
                                 "These may be one-off chats. Choose folders individually."
                             } else if self.options.history {
@@ -407,7 +386,7 @@ impl Picker {
                     div()
                         .debug_selector(|| "import-errors".into())
                         .text_size(px(13.))
-                        .text_color(rgb(0xffbba3))
+                        .text_color(ui::DANGER)
                         .child(format!(
                             "Couldn’t read projects from {}.",
                             self.errors.join(", ")
@@ -422,7 +401,7 @@ impl Picker {
                     .items_center()
                     .justify_between()
                     .text_size(px(13.))
-                    .text_color(rgb(0xb5b4bf))
+                    .text_color(ui::MUTED)
                     .child(
                         div()
                             .flex()

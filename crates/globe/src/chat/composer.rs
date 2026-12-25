@@ -3,8 +3,8 @@ use super::{Chat, requests::Verdict};
 use crate::{
     motion::reduce_motion,
     press::{Press, Serial},
-    shell::SpaceTip,
     theme::{Accent, ON_ACCENT},
+    ui::Tip,
 };
 use globe_core::session::{Status, Turn, TurnState};
 use globe_engine::thread::Thread;
@@ -23,7 +23,7 @@ fn round(id: &'static str, name: &'static str, size: Pixels) -> Stateful<Div> {
         .debug_selector(move || id.into())
         .role(Role::Button)
         .aria_label(name)
-        .tooltip(move |_, cx| cx.new(|_| SpaceTip(name.into())).into())
+        .tooltip(Tip::view(name))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .size(size)
         .flex_shrink_0()

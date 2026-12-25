@@ -1,7 +1,10 @@
 //! The row of spaces under the sidebar. It holds the ones in use, in their
 //! saved order, so a long list of projects doesn't crowd out the current work.
-use super::{Shell, shortcuts, sidebar::SpaceTip};
-use crate::press::{Fixed, Press};
+use super::{Shell, shortcuts};
+use crate::{
+    press::{Fixed, Press},
+    ui::{self, Tip},
+};
 use gpui::{prelude::*, *};
 use std::{
     cmp::Reverse,
@@ -88,7 +91,7 @@ impl Shell {
                         .debug_selector(|| "more-spaces".into())
                         .role(Role::Button)
                         .aria_label(format!("All spaces, {hidden} not shown"))
-                        .tooltip(|_, cx| cx.new(|_| SpaceTip("All spaces".into())).into())
+                        .tooltip(Tip::view("All spaces"))
                         .w(px(MORE))
                         .h(px(30.))
                         .flex()
@@ -97,8 +100,8 @@ impl Shell {
                         .rounded(px(9.))
                         .cursor_pointer()
                         .text_size(px(12.))
-                        .text_color(rgba(0xffffffc9))
-                        .hover(|s| s.bg(rgba(0xffffff32)).text_color(white()))
+                        .text_color(ui::SIDE_MUTED)
+                        .hover(|s| s.bg(ui::SIDE_HOVER).text_color(white()))
                         .child(format!("+{hidden}"))
                         .acts_on(Fixed)
                         .on_click(cx.listener(|this, _, w, cx| this.open_finder(w, cx))),
@@ -128,7 +131,7 @@ impl Shell {
             .role(Role::Button)
             .aria_selected(selected)
             .aria_label(tip.clone())
-            .tooltip(move |_, cx| cx.new(|_| SpaceTip(tip.clone())).into())
+            .tooltip(Tip::view(tip))
             .w(px(CELL))
             .h(px(32.))
             .flex_shrink_0()
@@ -144,9 +147,11 @@ impl Shell {
             } else {
                 13.
             }))
-            .text_color(rgba(0xffffffc9))
-            .when(selected, |s| s.bg(rgba(0xffffff26)).text_color(white()))
-            .hover(|s| s.bg(rgba(0xffffff32)).text_color(white()))
+            .text_color(ui::SIDE_MUTED)
+            .map(|s| match selected {
+                true => s.bg(ui::SIDE_SELECTED).text_color(white()),
+                false => s.hover(|s| s.bg(ui::SIDE_HOVER).text_color(white())),
+            })
             .child(symbol)
             .when_some(mark, |s, mark| {
                 s.child(

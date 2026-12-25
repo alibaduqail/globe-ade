@@ -1,7 +1,7 @@
 //! What Globe couldn’t read, and where it is, told in the sidebar. It also says
 //! when the last run ended without quitting.
 use super::Shell;
-use crate::{history::Listing, press::Press, shell::settings::button, spaces::Damage};
+use crate::{history::Listing, spaces::Damage, ui::button};
 use gpui::{prelude::*, *};
 use std::{
     collections::HashMap,
@@ -109,10 +109,7 @@ fn note(name: &'static str, message: String, path: Option<PathBuf>) -> Div {
         .text_color(rgb(0xffd2c2))
         .child(div().w_full().child(message))
         .children(path.map(|path| {
-            button(name, show)
-                .debug_selector(move || format!("show-{name}"))
-                .role(Role::Button)
-                .aria_label(show)
+            button(format!("show-{name}"), show)
                 .acts_on(path)
                 .on_click(|path, _, cx| cx.reveal_path(path))
         }))

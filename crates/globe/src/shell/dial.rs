@@ -1,7 +1,10 @@
 //! Turn the rim like a rotary control or scrub the face vertically.
 //! Dragging previews the texture without rewriting spaces.json on every move.
 use super::Shell;
-use crate::theme::{Grain, Theme};
+use crate::{
+    theme::{Grain, Theme},
+    ui,
+};
 use gpui::{prelude::*, *};
 use std::f32::consts::PI;
 
@@ -225,7 +228,7 @@ impl Shell {
                     .child(
                         div()
                             .text_size(px(12.))
-                            .text_color(rgb(0xa8a7b5))
+                            .text_color(ui::MUTED)
                             .child(if compact {
                                 "Drag to adjust"
                             } else {
@@ -235,9 +238,9 @@ impl Shell {
             )
             .child(
                 div()
-                    .font_family("Menlo")
+                    .font_family(ui::code(cx))
                     .text_size(px(13.))
-                    .text_color(rgb(0xd7d5e0))
+                    .text_color(ui::TEXT)
                     .child(format!("{percent}%")),
             )
             .child(dial)

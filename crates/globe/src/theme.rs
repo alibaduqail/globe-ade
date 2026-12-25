@@ -1,5 +1,6 @@
 //! A two-color gradient and a reusable, ordered dither tile. The grain is
 //! fixed to the window rather than regenerated while the transcript scrolls.
+use crate::ui;
 use gpui::{prelude::*, *};
 use image::{Frame, RgbaImage};
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,19 @@ pub const HUES: [Hue; 8] = [
 ];
 
 impl Hue {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Rose => "Rose",
+            Self::Coral => "Coral",
+            Self::Honey => "Honey",
+            Self::Moss => "Moss",
+            Self::Lagoon => "Lagoon",
+            Self::Ocean => "Ocean",
+            Self::Iris => "Iris",
+            Self::Slate => "Slate",
+        }
+    }
+
     pub fn colors(self) -> (u32, u32) {
         // The darker tone carries white type. The brighter one lights the nodes.
         match self {
@@ -187,13 +201,20 @@ impl Palette {
     }
 
     pub fn backdrop(self, tile: &Arc<RenderImage>, sidebar_width: Option<Pixels>) -> Div {
+        // What is behind the window shows through, unless that makes it hard to read.
+        let sight = ui::sight();
+        let clear = if sight.opaque || sight.contrast {
+            1.
+        } else {
+            SOLID
+        };
         div()
             .absolute()
             .size_full()
             .bg(linear_gradient(
                 163.,
-                linear_color_stop(self.top.opacity(0.81), 0.),
-                linear_color_stop(self.bottom.opacity(0.81), 1.),
+                linear_color_stop(self.top.opacity(clear), 0.),
+                linear_color_stop(self.bottom.opacity(clear), 1.),
             ))
             .child(div().size_full().bg(linear_gradient(
                 198.,
@@ -247,6 +268,8 @@ impl Palette {
     }
 }
 
+/// How much of the backdrop is its own colour.
+const SOLID: f32 = 0.81;
 const TILE: u32 = 160;
 pub fn dither() -> Arc<RenderImage> {
     const BAYER: [[i32; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
@@ -263,21 +286,12 @@ pub fn dither() -> Arc<RenderImage> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Grain, HUES, ON_ACCENT, Theme, dither};
-    use gpui::{Rgba, rgb};
+    use super::{Grain, HUES, ON_ACCENT, SOLID, Theme, dither};
+    use crate::ui::{self, tests::contrast};
+    use gpui::{Rgba, rgb, rgba, white};
 
     #[test]
     fn dark_text_is_readable_on_every_space_colour() {
-        let light = |color: Rgba| {
-            let part = |c: f32| {
-                if c <= 0.04045 {
-                    c / 12.92
-                } else {
-                    ((c + 0.055) / 1.055).powf(2.4)
-                }
-            };
-            0.2126 * part(color.r) + 0.7152 * part(color.g) + 0.0722 * part(color.b)
-        };
         for top in HUES {
             for bottom in HUES {
                 let theme = Theme {
@@ -287,8 +301,26 @@ mod tests {
                 };
                 let ink = theme.palette().ink;
                 assert_eq!(ink.a, 1.);
-                let contrast = (light(ink) + 0.05) / (light(rgb(ON_ACCENT)) + 0.05);
+                let contrast = contrast(rgb(ON_ACCENT), ink);
                 assert!(contrast >= 4.5, "{top:?} {bottom:?}: {contrast}");
+            }
+        }
+    }
+
+    /// The branch under the selected thread, the smallest text that is always there, over a
+    /// white window behind Globe, the worst there is. Both ends of the gradient are lighter
+    /// than what lies between them, and its shadow only darkens them.
+    #[test]
+    fn the_selected_thread_is_readable_in_every_theme() {
+        for theme in (0..6).map(Theme::for_space) {
+            let palette = theme.palette();
+            for end in [palette.top, palette.bottom] {
+                let backdrop = Rgba::from(white()).blend(end.opacity(SOLID));
+                for group in [rgba(0), rgba(0xffffff15)] {
+                    let row = backdrop.blend(group).blend(ui::SIDE_SELECTED.into());
+                    let contrast = contrast(ui::SIDE_MUTED.into(), row);
+                    assert!(contrast >= 4.5, "{theme:?}: {contrast}");
+                }
             }
         }
     }

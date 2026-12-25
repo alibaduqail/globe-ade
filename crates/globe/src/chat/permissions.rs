@@ -3,8 +3,8 @@ use super::{Chat, Picker};
 use crate::{
     accounts::Provider,
     press::{Fixed, Press},
-    shell::SpaceTip,
     theme::Accent,
+    ui::Tip,
 };
 use globe_core::runtime::Permissions;
 use globe_engine::thread::{Action, Thread};
@@ -146,7 +146,8 @@ impl Chat {
                 .debug_selector(|| "choose-permissions".into())
                 .role(Role::Button)
                 .aria_label(described.clone())
-                .tooltip(move |_, cx| cx.new(|_| SpaceTip(tip.clone())).into())
+                // It would cover the menu.
+                .when(menu.is_none(), |button| button.tooltip(Tip::view(tip)))
                 .relative()
                 .flex_shrink_0()
                 .h(px(30.))

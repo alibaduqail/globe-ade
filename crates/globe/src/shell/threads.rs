@@ -3,6 +3,7 @@ use crate::{
     chat::{Changed, Chat, Focused, Settled, Summary, scratch::OpenProject},
     history::{Listing, Record, millis},
     press::Press,
+    ui,
 };
 use globe_engine::engine::ThreadHandle;
 use gpui::{prelude::*, *};
@@ -118,7 +119,7 @@ fn fold(
         .role(Role::Button)
         .aria_label(format!("{title}, {count}"))
         .aria_expanded(open)
-        .text_color(rgba(0xffffffba))
+        .text_color(ui::SIDE_MUTED)
         .text_size(px(12.))
         .px(px(10.))
         .py(px(5.))

@@ -1,6 +1,6 @@
 //! What `globe-server status` says.
 
-use crate::{Outcome, agents, ask, join, service, service::Boot};
+use crate::{Outcome, agents, ask, join, service, service::Boot, update};
 use globe_engine::accounts::{Account, Provider};
 use globe_host::{
     Spaces,
@@ -15,9 +15,9 @@ pub fn show(data: &Path) -> Outcome {
     let boot = service::boot();
     if let Some(Answer::Status(status)) = &answer {
         println!("Globe {} runs. {}", status.version, agents(status.working));
-        if status.version != env!("CARGO_PKG_VERSION") {
+        if !update::is_installed(status) {
             println!(
-                "Version {} is installed, and starts when no agent works.",
+                "Version {} is installed. To finish changing versions: globe-server up",
                 env!("CARGO_PKG_VERSION")
             );
         }

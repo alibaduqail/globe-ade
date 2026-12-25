@@ -184,6 +184,12 @@ fn up(data: &Path) -> Outcome {
     if !until(data, true, START) {
         return Err("Globe didn't start. To see why: journalctl --user -u globe-server".into());
     }
+    if matches!(
+        update::finish_installed(data)?,
+        Some(update::Restart::Pending)
+    ) {
+        return Ok(());
+    }
     println!("{}", join::join(data)?);
     println!(
         "{}",

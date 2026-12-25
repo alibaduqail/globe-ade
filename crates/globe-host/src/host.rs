@@ -154,8 +154,14 @@ fn serve(options: Options) -> io::Result<()> {
     }
 
     // Before anybody can come in and find threads missing.
-    let server = (options.kind == Kind::Server)
-        .then(|| Server::start(engine.clone(), data.clone(), log.clone()));
+    let server = (options.kind == Kind::Server).then(|| {
+        Server::start(
+            engine.clone(),
+            data.clone(),
+            options.build.clone(),
+            log.clone(),
+        )
+    });
 
     let setup = Setup::new(data.clone());
     #[cfg(feature = "test-support")]

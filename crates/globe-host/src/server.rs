@@ -73,6 +73,9 @@ pub enum Answer {
 pub struct Status {
     /// The version that runs, which an update may have replaced on disk.
     pub version: String,
+    /// Identifies the running executable, even when versions are equal.
+    #[serde(default)]
+    pub build: Option<String>,
     /// The turns under way.
     pub working: usize,
     pub connect: connect::Status,
@@ -117,6 +120,7 @@ struct Reading {
 pub(crate) struct Server {
     engine: Engine,
     data: PathBuf,
+    build: String,
     log: Log,
     /// Held while the list of spaces changes, on disk and in the engine.
     spaces: Mutex<()>,
@@ -127,10 +131,11 @@ pub(crate) struct Server {
 
 impl Server {
     /// Reads what an earlier host saved. Clients may come once it returns.
-    pub fn start(engine: Engine, data: PathBuf, log: Log) -> Arc<Self> {
+    pub fn start(engine: Engine, data: PathBuf, build: String, log: Log) -> Arc<Self> {
         let server = Self {
             engine,
             data,
+            build,
             log,
             spaces: Mutex::default(),
             told: Mutex::default(),
@@ -254,6 +259,7 @@ impl Server {
         let answer = match ask {
             Ask::Status => Answer::Status(Status {
                 version: env!("CARGO_PKG_VERSION").into(),
+                build: Some(self.build.clone()),
                 working: self.engine.working(),
                 connect: hold(&self.told).last.clone().unwrap_or_default(),
             }),
@@ -431,6 +437,7 @@ mod tests {
         Server {
             engine: Engine::new(None),
             data: PathBuf::new(),
+            build: "test".into(),
             log: Log(PathBuf::new()),
             spaces: Mutex::default(),
             told: Mutex::default(),

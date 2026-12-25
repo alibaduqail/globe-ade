@@ -524,6 +524,8 @@ struct Window {
     state: State,
     memory: String,
     refused: Vec<String>,
+    /// The username as the host tells it, and why it took no other.
+    named: Option<(Option<String>, Option<String>)>,
 }
 
 impl Window {
@@ -554,9 +556,25 @@ impl Window {
             state: State::default(),
             memory: String::new(),
             refused: Vec::new(),
+            named: None,
         };
+        if window.name(None).0.is_none() {
+            window.name(Some("sam"));
+        }
         window.team(team);
         window
+    }
+
+    /// Says a name, or asks for it, and returns the answer.
+    fn name(&mut self, name: Option<&str>) -> (Option<String>, Option<String>) {
+        self.hear();
+        self.named = None;
+        self.say(Say::Name(name.map(String::from)));
+        until("the name", || {
+            self.hear();
+            self.named.is_some()
+        });
+        self.named.take().unwrap()
     }
 
     fn say(&self, say: Say) {
@@ -568,7 +586,6 @@ impl Window {
         self.say(Say::Team {
             space: self.space.clone(),
             team: team.clone(),
-            user: "sam".into(),
         });
         self.board();
     }
@@ -622,6 +639,7 @@ impl Window {
                 Told::Entry { space, entry } if space == self.space => self.state.apply(&entry),
                 Told::Memory { space, text } if space == self.space => self.memory = text,
                 Told::Refused { why, .. } => self.refused.push(why),
+                Told::Name { name, problem } => self.named = Some((name, problem)),
                 _ => {}
             }
         }
@@ -1222,6 +1240,39 @@ fn what_the_user_does_in_a_main_agents_chat_reaches_its_board() {
 }
 
 #[test]
+fn agents_reach_the_user_by_the_name_that_the_host_keeps() {
+    let mut fixture = Fixture::new();
+    fixture.host();
+    let mut window = Window::new(&fixture, &team(1));
+    let name = |name: &str| Some(name.to_owned());
+    for wrong in ["builder", "all", "two words"] {
+        let (kept, problem) = window.name(Some(wrong));
+        assert_eq!(kept, name("sam"));
+        assert!(problem.is_some(), "{wrong}");
+    }
+    window.post(None, "Go.");
+    let main = fixture.turn("main");
+    assert_eq!(window.name(Some("alex")), (name("alex"), None));
+    for text in ["@sam is nobody.", "@alex is here."] {
+        main.agent
+            .call("board_post", json!({"text": text}))
+            .unwrap();
+    }
+    window.until("the mention", |state| {
+        format!("{:?}", state.mentions().collect::<Vec<_>>()).contains("@alex is here.")
+    });
+    assert_eq!(window.state.mentions().count(), 1);
+
+    window.engine.leave(Left::End { now: true });
+    fixture.ended();
+    fixture.host();
+    let mut window = Window::new(&fixture, &team(1));
+    assert_eq!(window.name(None), (name("alex"), None));
+    // No name is an answer too.
+    assert_eq!(window.name(Some("")), (name(""), None));
+}
+
+#[test]
 fn a_new_model_for_the_main_agent_holds_from_its_next_prompt() {
     let mut fixture = Fixture::new();
     fixture.host();
@@ -1285,7 +1336,6 @@ fn a_removed_space_keeps_its_board_and_starts_nothing_until_it_is_back() {
     window.say(Say::Team {
         space: window.space.clone(),
         team: team(1),
-        user: "sam".into(),
     });
     until("another refusal", || {
         window.hear();
@@ -1309,8 +1359,7 @@ fn nothing_a_window_says_about_a_board_ends_the_host() {
     let mut bad = team(1);
     bad.seats.push(bad.seats[0].clone());
     for (space, team) in [(window.space.clone(), bad), ("../..".into(), team(1))] {
-        let user = "sam".into();
-        window.say(Say::Team { space, team, user });
+        window.say(Say::Team { space, team });
     }
     let task = TaskId(9);
     let facts = [

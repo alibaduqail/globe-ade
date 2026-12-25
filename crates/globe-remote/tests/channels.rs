@@ -42,6 +42,7 @@ impl Home {
             &computer.folder(),
             "Test computer".into(),
             computer.connections.clone(),
+            None,
             Arc::new(streams.relay()),
             kept.members.clone(),
         );
@@ -240,6 +241,7 @@ fn a_relay_that_announces_streams_keeps_no_phone_out() {
         &home.computer.folder(),
         "Test computer".into(),
         home.computer.connections.clone(),
+        None,
         Arc::new(relay),
         home.kept.members.clone(),
     )

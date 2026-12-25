@@ -3,6 +3,7 @@
 
 use crate::{
     Connections, End, Leave, Open, Shared, Way,
+    boards::Service,
     clock::Clock,
     connection::{Connection, Socket},
     host,
@@ -47,6 +48,7 @@ impl Channels {
         folder: &Path,
         name: String,
         connections: Connections,
+        boards: Option<Service>,
         relay: Arc<Relay>,
         members: Arc<Members>,
     ) -> io::Result<Self> {
@@ -56,6 +58,7 @@ impl Channels {
             clock: Clock::default(),
             host: host(folder, name)?,
             connections,
+            boards,
             open: Mutex::default(),
             #[cfg(feature = "test-support")]
             hooks: crate::hooks::Hooks::default(),
@@ -180,7 +183,7 @@ async fn serve(
     ended: Receiver<End>,
     told: &Told,
 ) {
-    let (shared, number) = (&*leave.shared, leave.number);
+    let (shared, number) = (&leave.shared, leave.number);
     let deadline = shared.clock.now() + SIGN_IN_LIMIT;
     let accepted = async { globe_connect::accept(relay, members, stream).await.ok() }
         .or(async {

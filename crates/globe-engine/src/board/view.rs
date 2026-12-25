@@ -5,7 +5,7 @@ use super::{
     words::{self, clip},
 };
 use globe_protocol::{
-    self as protocol, AuthorKind, MainState, MessageId, PostKind, ThreadId, limits,
+    self as protocol, AuthorKind, ErrorCode, MainState, MessageId, PostKind, ThreadId, limits,
 };
 use std::collections::HashMap;
 
@@ -13,12 +13,45 @@ use std::collections::HashMap;
 /// can be told from what the user wrote at the computer.
 const PHONE: &str = "phone:";
 
-/// The id of the entry that a message of a phone makes.
-pub fn phone_id(id: &MessageId) -> String {
-    format!("{PHONE}{}", id.as_str())
-}
-
 impl Board {
+    /// What the user did on a phone: a post or an answer. The same message again
+    /// does nothing, also after a restart.
+    pub fn from_phone(&mut self, id: &MessageId, fact: Fact) -> Result<(), protocol::Error> {
+        let id = format!("{PHONE}{}", id.as_str());
+        if self.state.knows(&id) {
+            return Ok(());
+        }
+        if self.state.limits(&fact).is_err() {
+            return Err(ErrorCode::InvalidMessage.into());
+        }
+        if let Err(message) = self.state.allowed(By::User, &fact) {
+            let code = match &fact {
+                Fact::Posted { task: Some(id), .. } if !self.state.tasks.contains_key(id) => {
+                    ErrorCode::NotFound
+                }
+                Fact::Answered { question, .. } if self.state.questions.contains_key(question) => {
+                    ErrorCode::InvalidMessage
+                }
+                Fact::Answered { .. } => ErrorCode::RequestClosed,
+                _ => {
+                    let code = ErrorCode::Failed;
+                    return Err(protocol::Error { code, message });
+                }
+            };
+            return Err(code.into());
+        }
+        let saved = self.user(&id, fact);
+        saved.map_err(|_| ErrorCode::CouldNotSave.into())
+    }
+
+    /// The threads of its agents.
+    pub fn threads(&self) -> Vec<String> {
+        let main = self.state.main.iter().map(|main| &main.thread);
+        let tasks = self.state.tasks.values();
+        let tasks = tasks.filter_map(|task| task.thread.as_ref());
+        main.chain(tasks).cloned().collect()
+    }
+
     /// What waits and what runs. `waits` says whether a thread needs the user.
     pub fn view(&self, waits: impl Fn(&str) -> bool) -> Option<protocol::Board> {
         let state = &self.state;

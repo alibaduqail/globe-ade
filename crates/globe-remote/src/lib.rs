@@ -20,6 +20,7 @@
 //! [`Listener::devices`] when [`Listener::changes`] fires and not on each frame.
 
 mod access;
+pub mod boards;
 mod channels;
 mod clock;
 mod connection;
@@ -40,7 +41,7 @@ use futures_lite::FutureExt;
 use globe_connect::Members;
 use globe_engine::engine::Engine;
 use globe_protocol::{
-    FEATURES, Hello, Host, HostId, VERSIONS,
+    BOARD, FEATURES, Hello, Host, HostId, VERSIONS,
     limits::{CONNECTIONS, SIGN_IN_LIMIT},
 };
 use std::{
@@ -69,6 +70,8 @@ pub struct Options {
     pub port: u16,
     /// The same as every other way in has, so that one limit holds for all.
     pub connections: Connections,
+    /// Without it, this computer has no message boards for a phone.
+    pub boards: Option<boards::Service>,
 }
 
 /// How many connections are open, over the listener and [`Channels`] together.
@@ -142,6 +145,7 @@ struct Shared {
     clock: Clock,
     host: Host,
     connections: Connections,
+    boards: Option<boards::Service>,
     open: Mutex<HashMap<u64, Open>>,
     #[cfg(feature = "test-support")]
     hooks: hooks::Hooks,
@@ -185,7 +189,14 @@ impl Shared {
             protocol: VERSIONS,
             host: self.host.clone(),
             globe: env!("CARGO_PKG_VERSION").into(),
-            features: FEATURES.map(str::to_owned).into(),
+            features: {
+                let board = self.boards.as_ref().map(|_| BOARD);
+                FEATURES
+                    .into_iter()
+                    .chain(board)
+                    .map(String::from)
+                    .collect()
+            },
         }
     }
 
@@ -260,6 +271,7 @@ impl Listener {
             clock,
             host,
             connections: options.connections,
+            boards: options.boards,
             open: Mutex::default(),
             #[cfg(feature = "test-support")]
             hooks: hooks::Hooks::default(),

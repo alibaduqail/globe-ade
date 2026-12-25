@@ -7,9 +7,10 @@ use super::{
 use futures_lite::FutureExt;
 use globe_connect::{
     Control, Members, Refused, Stopped, Unsigned,
+    alert::{Alert, Level, Phone},
     join::Approver,
     list::{Change, Device as Listed, Entry, Kind, Problem, values},
-    relay::{Message as ToRelay, Relay, Said, now},
+    relay::{Message as ToRelay, Relay, Said, Sealed, now},
     retry::{Awake, Backoff, LONGEST, LOOK},
 };
 use globe_remote::one_line;
@@ -74,6 +75,13 @@ struct Line {
     /// The relay didn't take an entry for this place. Nothing goes out for it
     /// before the person asks for something or the next connection.
     held: Option<usize>,
+    /// The phones that want alerts, once the relay said so.
+    phones: Option<Vec<Phone>>,
+    /// The alert that the relay has not answered yet.
+    alerting: Option<(u64, Alert)>,
+    /// Apple or the relay took no alert just now. Not before this time.
+    later: Option<Instant>,
+    tries: Backoff,
     ids: u64,
 }
 
@@ -89,6 +97,10 @@ impl Line {
             sent: None,
             deleting: None,
             held: None,
+            phones: None,
+            alerting: None,
+            later: None,
+            tries: Backoff::default(),
             ids: 0,
         }
     }
@@ -149,7 +161,69 @@ impl Line {
     }
 }
 
+/// The alert for each phone that wants it. The relay is only the one who says
+/// which those are, so the phone has to be on the list and its key signed.
+fn sealed(members: &Members, phones: &[Phone], needed: bool, alert: &Alert) -> Vec<Sealed> {
+    let list = members.list();
+    let Some(first) = list.first() else {
+        return Vec::new();
+    };
+    let wants = |phone: &&Phone| {
+        let listed = list.device(&phone.id);
+        listed.is_some_and(|device| device.kind == Kind::Phone)
+            && members.allows(&phone.id)
+            && (phone.level == Level::All || needed && phone.level == Level::Needed)
+            && phone.is_true(first)
+    };
+    let sealed = phones.iter().filter(wants).filter_map(|phone| {
+        let (id, sealed) = (phone.id.clone(), alert.seal(members.keys(), phone)?);
+        Some(Sealed { id, sealed })
+    });
+    sealed.collect()
+}
+
 impl Worker {
+    /// Sends the next alert, if none is on its way.
+    fn alert_next(&self, members: &Members, line: &mut Line) {
+        let Some(alerts) = &self.setup.alerts else {
+            return;
+        };
+        let early = line.later.is_some_and(|later| later > Instant::now());
+        if line.alerting.is_some() || early {
+            return;
+        }
+        line.later = None;
+        while let Some(phones) = &line.phones
+            && let Some((needed, alert)) = alerts.next()
+        {
+            let to = sealed(members, phones, needed, &alert);
+            if to.is_empty() {
+                alerts.done(&alert);
+                continue;
+            }
+            let id = line.id();
+            line.control.send(&ToRelay::Alert { id, needed, to });
+            line.alerting = Some((id, alert));
+            return;
+        }
+    }
+
+    /// The relay answered, with a code if it didn't take the alert.
+    fn alerted(&self, line: &mut Line, alert: &Alert, code: Option<&str>) {
+        match code {
+            // It stays, and goes again later.
+            Some("failed" | "limit") => {
+                line.later = Some(Instant::now() + line.tries.after(None));
+                return;
+            }
+            Some(_) => {}
+            None => line.tries = Backoff::default(),
+        }
+        if let Some(alerts) = &self.setup.alerts {
+            alerts.done(alert);
+        }
+    }
+
     /// This device is on the list. Lets the others reach it while it is on.
     pub(super) async fn serve(&mut self) -> Next {
         let (Some(relay), Some(joined)) = (self.setup.relay.clone(), self.kept.get()) else {
@@ -358,9 +432,19 @@ impl Worker {
             }
             self.adding = members.adding();
             self.requests = line.requests();
-            let said = match self.or(line.control.next()).await {
-                Woken::Done(Some(said)) => said,
-                Woken::Done(None) => return Ended::Lost,
+            self.alert_next(members, line);
+            let later = line.later;
+            let next = async { Some(line.control.next().await) }.or(async {
+                match later {
+                    Some(later) => async_io::Timer::at(later).await,
+                    None => std::future::pending().await,
+                };
+                None
+            });
+            let said = match self.or(next).await {
+                Woken::Done(Some(Some(said))) => said,
+                Woken::Done(Some(None)) => return Ended::Lost,
+                Woken::Done(None) => continue,
                 Woken::Asked(ask) => {
                     if let Some(next) = self.asked(joined, Some(line), ask) {
                         return Ended::Next(next);
@@ -417,7 +501,11 @@ impl Worker {
             }
             Said::Stream { stream, .. } if members.serves() => channels.answer(stream),
             Said::Gone => return Some(Ended::Gone),
+            Said::Alerts { phones } => line.phones = Some(phones),
             Said::Done { id } => {
+                if let Some((_, alert)) = line.alerting.take_if(|(sent, _)| *sent == id) {
+                    self.alerted(line, &alert, None);
+                }
                 if line.deleting == Some(id) {
                     self.forget();
                     return Some(Ended::Next(Next::Rest));
@@ -442,6 +530,9 @@ impl Worker {
                 }
             }
             Said::Error { id: Some(id), code } => {
+                if let Some((_, alert)) = line.alerting.take_if(|(sent, _)| *sent == id) {
+                    self.alerted(line, &alert, Some(&code));
+                }
                 if line.deleting.take_if(|deleting| *deleting == id).is_some() {
                     self.notice =
                         Some("Globe Connect didn’t delete the account. Try again.".into());

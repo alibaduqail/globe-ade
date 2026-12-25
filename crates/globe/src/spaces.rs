@@ -108,8 +108,9 @@ pub struct Settings {
     pub sidebar_width: Pixels,
     #[serde(default)]
     pub sidebar_collapsed: bool,
-    /// What agents write after `@` to reach the user. Empty until they choose.
-    #[serde(default)]
+    /// What agents write after `@` to reach the user, as an earlier Globe kept
+    /// it. The host has it now, and this goes once it took it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub username: String,
     /// Where the window was. None until it has been open once.
     #[serde(default, skip_serializing_if = "Option::is_none")]

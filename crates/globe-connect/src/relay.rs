@@ -4,6 +4,7 @@
 
 use crate::{
     Keys,
+    alert::Phone,
     bytes::{encode, hash, random},
     list::{Device, Entry},
 };
@@ -184,6 +185,19 @@ pub enum Message {
     DeleteAccount {
         id: u64,
     },
+    /// `needed` is false for a mere update.
+    Alert {
+        id: u64,
+        needed: bool,
+        to: Vec<Sealed>,
+    },
+}
+
+/// An alert that only this phone can read.
+#[derive(Debug, Serialize)]
+pub struct Sealed {
+    pub id: String,
+    pub sealed: String,
 }
 
 /// What the relay says. Nothing in it is checked yet.
@@ -233,6 +247,10 @@ pub enum Said {
     Stream {
         stream: String,
         from: String,
+    },
+    /// The phones that want alerts. It comes after the list.
+    Alerts {
+        phones: Vec<Phone>,
     },
     Done {
         id: u64,

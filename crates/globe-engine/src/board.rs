@@ -42,7 +42,6 @@ use std::{
 };
 pub use tools::{Brief, Who, tools};
 use uuid::Uuid;
-pub use view::phone_id;
 pub use wire::{Say, Told};
 
 /// An agent that the user defined for a space.
@@ -130,6 +129,25 @@ impl Team {
     }
 }
 
+/// Whether agents could call the user this. An empty name goes without one. A
+/// seat can have the name already, which [`Team::check`] says.
+pub fn check_username(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Ok(());
+    }
+    // The rules for the name of a seat, which also keep "main" and "all" free.
+    let seat = Seat {
+        name: name.into(),
+        ..Seat::default()
+    };
+    let alone = Team {
+        seats: vec![seat],
+        ..Team::default()
+    };
+    let checked = alone.check("");
+    checked.map_err(|why| why.replace("Name a seat with", "Use"))
+}
+
 /// The board of one space. One host at a time may have it open.
 pub struct Board {
     space: String,
@@ -188,6 +206,13 @@ impl Board {
         self.team = team;
         self.user = user.into();
         self.git = git;
+        Ok(())
+    }
+
+    /// The same for only the name of the user.
+    pub fn set_user(&mut self, user: &str) -> Result<(), String> {
+        self.team.check(user)?;
+        self.user = user.into();
         Ok(())
     }
 

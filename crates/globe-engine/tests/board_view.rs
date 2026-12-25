@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used)]
 
-use globe_engine::board::{Agent, Entry, Fact, Scene, Seen, TaskId, phone_id};
+use globe_engine::board::{Agent, Entry, Fact, Scene, Seen, TaskId};
 use globe_protocol::{AuthorKind, MainState, MessageId, PostKind, limits};
 use serde_json::{Value, json};
 
@@ -91,7 +91,7 @@ fn a_question_gets_its_answer_and_both_are_told() {
     news(&mut scene);
     let choice = 1;
     let answer = Fact::Answered { question, choice };
-    scene.board.user(&phone_id(&id(1)), answer).unwrap();
+    scene.board.from_phone(&id(1), answer).unwrap();
     let entries = news(&mut scene);
     let changed = scene.board.changed(&entries[0]);
     let [(None, asked), (None, answer)] = &changed[..] else {
@@ -115,11 +115,10 @@ fn a_question_gets_its_answer_and_both_are_told() {
 #[test]
 fn only_a_post_from_a_phone_names_its_message() {
     let mut scene = Scene::at_work();
-    let sent = phone_id(&id(2));
     for _ in 0..2 {
         scene
             .board
-            .user(&sent, posted(Some(4), "Use violet."))
+            .from_phone(&id(2), posted(Some(4), "Use violet."))
             .unwrap();
         // Also after a restart it counts once.
         scene.restart();
@@ -219,4 +218,35 @@ fn what_went_wrong_is_a_note_and_a_question_in_globes_words() {
     scene.says(None, "Go on.");
     let (main, _) = scene.board.page(None, None).unwrap();
     assert!(main.contains(asked));
+}
+
+#[test]
+fn a_phone_hears_why_something_was_not_done() {
+    use globe_protocol::ErrorCode::{Failed, InvalidMessage, NotFound, RequestClosed};
+    let mut scene = Scene::at_work();
+    let question = *scene.board.state().questions.keys().next().unwrap();
+    let answer = |question, choice| Fact::Answered { question, choice };
+    let dropped = Fact::Moved {
+        task: TaskId(4),
+        to: globe_engine::board::TaskState::Dropped,
+        text: String::new(),
+        needs_user: false,
+    };
+    scene.board.user("drop", dropped).unwrap();
+    let cases = [
+        (posted(Some(99), "Hello."), NotFound),
+        (posted(Some(4), "Too late."), Failed),
+        (posted(None, " "), InvalidMessage),
+        (answer(question, 2), InvalidMessage),
+        (answer(99, 0), RequestClosed),
+    ];
+    for (number, (fact, code)) in (10..).zip(cases) {
+        let error = scene.board.from_phone(&id(number), fact).unwrap_err();
+        assert_eq!(error.code, code);
+    }
+    scene.board.from_phone(&id(1), answer(question, 0)).unwrap();
+    let late = scene.board.from_phone(&id(2), answer(question, 1));
+    assert_eq!(late.unwrap_err().code, RequestClosed);
+    // The first one is known, so sending it again is no second answer.
+    scene.board.from_phone(&id(1), answer(question, 0)).unwrap();
 }

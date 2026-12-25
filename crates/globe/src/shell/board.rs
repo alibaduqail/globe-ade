@@ -97,19 +97,21 @@ impl Board {
         self.say(Say::Team {
             space: self.space.clone(),
             team: self.team.clone(),
-            user: self.user.clone(),
         });
     }
 
     /// Who works here, and the name that agents call the user by.
     pub fn set_team(&mut self, team: Team, user: &str, cx: &mut Context<Self>) {
-        if self.team == team && self.user == user {
-            return;
+        if self.user != user {
+            self.user = user.to_owned();
+            cx.notify();
         }
-        self.team = team;
-        self.user = user.to_owned();
-        self.link();
-        cx.notify();
+        // The host has the name already.
+        if self.team != team {
+            self.team = team;
+            self.link();
+            cx.notify();
+        }
     }
 
     pub fn is(&self, space: &str) -> bool {
@@ -286,6 +288,7 @@ impl Board {
                 };
                 self.refused = Some(Refused { sent, why });
             }
+            Told::Name { .. } => {}
         }
         cx.notify();
     }

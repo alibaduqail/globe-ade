@@ -307,6 +307,7 @@ impl Shell {
         }
         self.phone.read(cx).report_again();
         self.connect.read(cx).report_again();
+        self.say_name(None);
         for space in &self.spaces[..self.own_spaces()] {
             space.board.update(cx, |board, _| board.link());
         }

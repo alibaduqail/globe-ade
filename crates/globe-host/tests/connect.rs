@@ -88,6 +88,8 @@ impl Globe {
             name: name.into(),
             relay,
             connections: Connections::default(),
+            boards: None,
+            alerts: None,
         };
         let (tell, told) = mpsc::channel();
         let connect = Connect::start(computer.engine.clone(), setup, move |status| {
@@ -564,6 +566,8 @@ fn after_a_bug_it_starts_again_by_itself() {
         name: "Test computer".into(),
         relay: Some(relay),
         connections: Connections::default(),
+        boards: None,
+        alerts: None,
     };
     let (tell, told) = mpsc::channel();
     let bug = AtomicBool::new(true);
@@ -1080,6 +1084,7 @@ fn a_window_works_with_a_thread_of_another_computer_through_its_host() {
         &there.folder(),
         "Test server".into(),
         Connections::default(),
+        None,
         Arc::new(streams.relay()),
         members,
     )

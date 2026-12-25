@@ -20,6 +20,7 @@ use crate::{
 };
 use connect::{Asking, GlobeConnect};
 use globe_core::login_shell;
+use globe_engine::board::Told;
 use globe_engine::engine::{Engine, Feed};
 use gpui::{prelude::*, *};
 pub(crate) use host::{At, Claim};
@@ -262,9 +263,8 @@ pub struct Shell {
     crashed: Option<startup::Crash>,
     unread: unread::Unread,
     others: elsewhere::Others,
-    /// What agents write after `@` to reach the user.
-    username: String,
-    /// The field for it, while its page is open.
+    username: username::Username,
+    /// The field for it, while it is on the page.
     name_field: Option<Entity<gpui_component::input::InputState>>,
     /// Main Chat covers the active space.
     talk: Option<board::Spot>,
@@ -370,7 +370,7 @@ impl Shell {
                 kept: settings.elsewhere,
                 ..Default::default()
             },
-            username: settings.username,
+            username: username::Username::kept(settings.username),
             name_field: None,
             talk: None,
             talk_side: Self::pane(Self::talk_column, cx),
@@ -509,6 +509,9 @@ impl Shell {
                         Ok(globe_host::Said::Phone(status)) => {
                             shell.phone.update(cx, |phone, cx| phone.report(status, cx));
                         }
+                        Ok(globe_host::Said::Board(Told::Name { name, problem })) => {
+                            shell.hear_name(name, problem, window, cx);
+                        }
                         Ok(globe_host::Said::Board(told)) => shell.hear_board(told, cx),
                         Err(_) => {}
                     },
@@ -531,6 +534,7 @@ impl Shell {
         self.connect
             .update(cx, |connect, cx| connect.report(status, cx));
         self.follow_computers(window, cx);
+        self.ready_name_field(window, cx);
         // The entry in the settings has another name then.
         if was != self.connect.read(cx).is_set_up() {
             cx.notify();
@@ -708,7 +712,7 @@ impl Shell {
                 icon: self.icon,
                 sidebar_width: self.sidebar_width,
                 sidebar_collapsed: self.sidebar_collapsed,
-                username: self.username.clone(),
+                username: self.username.old().to_owned(),
                 notify: self.notify.on,
                 text_size: self.text_size,
                 motion: self.motion,

@@ -78,7 +78,7 @@ fn show_page(cx: &mut VisualTestContext) {
     click(cx, "phone");
 }
 
-pub(super) fn state(state: State) -> Status {
+pub(in crate::shell) fn state(state: State) -> Status {
     Status {
         state,
         who: Some("octocat".into()),
@@ -137,7 +137,7 @@ pub(super) fn asking(request: Request) -> Status {
     }
 }
 
-pub(super) fn compare(round: u64, code: &str) -> Status {
+pub(in crate::shell) fn compare(round: u64, code: &str) -> Status {
     state(State::Compare {
         round,
         code: code.into(),

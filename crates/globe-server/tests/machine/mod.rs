@@ -7,10 +7,9 @@ use std::{
     env,
     ffi::OsStr,
     fs,
-    io::{Read, Write},
+    io::Write,
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
-    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -216,44 +215,26 @@ pub fn until(what: &str, mut done: impl FnMut() -> bool) {
 pub struct Terminal {
     child: Child,
     pub input: Option<ChildStdin>,
-    text: Arc<Mutex<String>>,
-    readers: Vec<thread::JoinHandle<()>>,
+    screen: tempfile::NamedTempFile,
 }
 
 impl Terminal {
     fn start(command: &mut Command) -> Self {
-        let pipes = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = pipes.spawn().unwrap();
-        let text = Arc::<Mutex<String>>::default();
-        let follow = |mut from: Box<dyn Read + Send>| {
-            let text = text.clone();
-            thread::spawn(move || {
-                let mut bytes = [0; 4096];
-                while let Ok(count @ 1..) = from.read(&mut bytes) {
-                    let new = String::from_utf8_lossy(&bytes[..count]);
-                    text.lock().unwrap().push_str(&new);
-                }
-            })
-        };
-        // These commands end, and their children don't get the pipes.
-        let (out, error) = (child.stdout.take(), child.stderr.take());
-        let readers = vec![
-            follow(Box::new(out.unwrap())),
-            follow(Box::new(error.unwrap())),
-        ];
+        let screen = tempfile::NamedTempFile::new().unwrap();
+        // Both write at the end of what is there.
+        let out = || screen.as_file().try_clone().unwrap();
+        let command = command.stdin(Stdio::piped()).stdout(out()).stderr(out());
+        let mut child = command.spawn().unwrap();
         Self {
             input: child.stdin.take(),
             child,
-            text,
-            readers,
+            screen,
         }
     }
 
     pub fn text(&self) -> String {
-        self.text.lock().unwrap().clone()
+        let bytes = fs::read(self.screen.path()).unwrap();
+        String::from_utf8_lossy(&bytes).into_owned()
     }
 
     /// Waits until this is on the screen, and returns what came after it.
@@ -285,9 +266,6 @@ impl Terminal {
             status = self.child.try_wait().unwrap();
             status.is_some()
         });
-        for reader in self.readers.drain(..) {
-            let _ = reader.join();
-        }
         if env::var_os("GLOBE_TEST_SHOW").is_some() {
             println!("----\n{}", self.text());
         }

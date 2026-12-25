@@ -373,13 +373,3 @@ fn new_thread_row(selected: bool, cx: &Context<Shell>) -> Div {
                 .on_click(cx.listener(|this, _, w, cx| this.toggle_commands(w, cx))),
         )
 }
-
-fn label(name: &'static str) -> Div {
-    div()
-        .px(px(10.))
-        .pb(px(6.))
-        .text_size(px(12.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(ui::SIDE_MUTED)
-        .child(name)
-}

@@ -6,13 +6,13 @@
 
 This is the architecture document for Globe. Every design choice lives here or is linked from here.
 
-Globe is a local, single-user desktop app. It has no server beyond a listener for the user's own phone (§13), so the template's questions about replication, sharding and request throughput mostly don't apply. The scaling questions that do apply are local. How many agents can run at once? How many threads and projects does one person keep? How large does one transcript grow?
+Globe is a local, single-user desktop app. Other devices of the same user reach it through a listener or through a small relay that can't read what it passes on (§13), so the template's questions about replication, sharding and request throughput mostly don't apply. The scaling questions that do apply are local. How many agents can run at once? How many threads and projects does one person keep? How large does one transcript grow?
 
 When two goals conflict, use this order: agents and their work survive a crash, then the window stays responsive, then memory stays low, then new features.
 
 This file does not cover terminals, Run commands or split views.
 
-[Remote access and mobile clients](docs/remote-mobile-design.md) is a proposal for extending this design to iOS and Android. Its choices remain open until recorded here. Phone access is built: the listener in `crates/globe-remote`, its page in Settings and the phone app in `mobile/` (§4.1, §13.1, D23 to D25). The separate agent host is not.
+[Remote access and mobile clients](docs/remote-mobile-design.md) is a proposal for extending this design to iOS and Android. Its choices remain open until recorded here. These parts are built: phone access, with the phone app in `mobile/` (§13.1, D23 to D25), the agent host (§4.4, D27), and Globe Connect, which finds a person's devices for each other after one sign-in (§13.2, D28 to D30).
 
 Most sections separate what the code does today, marked **Now**, from the planned design, marked **Target**. A target item stays a proposal until the decision log in §15 marks it accepted.
 
@@ -55,7 +55,7 @@ Most sections separate what the code does today, marked **Now**, from the planne
 
 **Non-goals**
 - No agent loop of its own. Globe drives the Claude Code and Codex CLIs.
-- No accounts, cloud service or sync. Globe keeps its state on the local machine. The agents call their own model services.
+- No threads, code or settings in a cloud. Globe keeps its state on the machine where the agents run, and works without an account. Globe Connect is off until the user signs in, and its relay keeps only the list of the user's devices. The agents call their own model services.
 - No multi-user or shared workspaces. The message board connects one user's agents. It is not a team chat, and it does not connect to Slack, Discord or GitHub.
 - No security sandbox. A worktree separates changes. It does not contain a hostile agent.
 - No copy of Arc's branding or exact visuals.
@@ -175,12 +175,15 @@ Globe has no usage data yet. When these numbers were taken, on 2026-12-21, there
 | Engine | Owns every thread, the model lists and the list of spaces, and is the only one that asks for a thread to be saved. Applies agent output on its own threads. Serves the window and, through the same types, other clients: watches, and changes that carry an id. A window can also hold copies of the threads of an engine in another process, through the link (§4.4). | crate `globe-engine`, `engine.rs` | A busy window holds up no agent, and two clients can't save over each other. |
 | Phone listener | The network edge for a phone: a WebSocket server on 127.0.0.1, pairing and the list of paired phones. Speaks `globe-protocol` and decides nothing about threads. Nothing listens until the user turns **Phone access** on. | crate `globe-remote` | One thread accepts and each connection has its own, so a slow phone holds up only itself. `async-tungstenite` on `async-io` adds no async runtime. |
 | Tailscale publisher | Has `tailscale serve` bring phones to the listener, and takes that down again (§13.1) | The `tailscale` program, in `globe_remote::Tailscale` | Tailscale carries and encrypts the way, so Globe manages no certificate and runs no server on the internet (D24, D25). |
+| Globe Connect | Keeps this device's keys and its checked copy of the device list, joins, and carries sealed channels over the relay (§13.2) | crate `globe-connect`, run by the host in `globe_host::connect` | The keys and the list decide who gets in. The relay only carries. |
+| Relay | Finds the devices of one account for each other and passes sealed bytes between them. Keeps the device list and nothing about threads. | A Cloudflare Worker with Durable Objects, in `relay/` | Nothing to look after, and it sleeps while nobody uses it (D28). |
+| Always-on server | The host without a window, for a Linux machine that never sleeps | crate `globe-server` | Agents go on while every laptop is closed. See [docs/server.md](docs/server.md). |
 | Archive worker | One thread that loads and saves thread records and creates worktrees, in FIFO order | `archive.rs`, `history.rs` | File and Git work stays off the UI thread. One writer means saves never race each other. |
 | Primary store, the system of record | Thread records, the project list and preferences | JSON files in the data dir | No dependency, readable by people, atomic replace. |
 | Git | One worktree per thread, plus changes, commit, merge and push | The `git` CLI with a 90 s timeout, no prompts and a process-group kill, in `globe_core::git` | Uses the user's own Git configuration and credentials. |
 | Derived data | Project graph, sidebar list, transcript blocks | `index.rs` with a `notify` watcher on the active space, all in memory | Globe can rebuild each one from files and sessions at any time. |
 | Imports | Read other apps' history once, when the user asks | `/usr/bin/sqlite3` in read-only mode, and JSON lines, in `migration.rs` | A one-time read doesn't justify an SQLite dependency (D8). |
-| External services | Claude Code CLI, Codex CLI, their model APIs and their accounts | Child processes | Globe has no agent loop or account system of its own (D3, D4). |
+| External services | Claude Code CLI, Codex CLI, their model APIs and their accounts | Child processes | Globe has no agent loop of its own (D3). Its own sign-in only finds devices, and has nothing to do with these accounts (D28). |
 | Agent host | Runs the agents, writes every thread file, and runs phone access. Has no UI. The message board will live here too. | The same `globe` binary, started as `globe host`, crate `globe-host` | A crash in the window can't reach it (§4.4). |
 | **Target:** message board | Channels, posts and replies for each project, shared by the user and the agents | An append-only log in the host, and two MCP tools for the agents | Works the same for Claude Code and Codex (§4.5). |
 
@@ -269,7 +272,7 @@ The socket is a file in the data dir with mode 0600.
 - **One build.** The first lines compare a build id that the caller passes. A different one is refused by name, so the format needs no compatibility rules.
 - **Limits:** each line has a size limit for its kind, and the queue to the window holds 4,096 lines. A damaged line ends the link and nothing else.
 - **A lost link:** the engine lets go of what only a window holds, and agents, queues and open requests stay. The copies stay on screen, refuse changes and say why. After a restart of the engine, each thread that had events from the old one is replaced whole.
-- **Other clients talk to the engine that owns the threads.** A window's engine turns their changes away, so the phone listener and all Tailscale work run in the host (`globe_host::phone`). One thread does that work in order, so taking the handler down comes last. The settings page shows what it reports.
+- **Other clients talk to the engine that owns the threads.** A window's engine turns their changes away, so the phone listener, all Tailscale work (`globe_host::phone`) and Globe Connect (`globe_host::connect`) run in the host. One thread does each one's work in order, so taking the handler down comes last. The settings pages show what they report.
 
 ```
 globe (window)                  <data>/host/globe.sock              globe host <data>
@@ -284,7 +287,7 @@ lock window.lock                                           lock <data>/lock, hos
 - **Detached.** The host makes a session of its own first thing, with no pipes to the window.
 - **Leftover agents.** Each agent's process id, group and start time are written to `host/agents/` before its first prompt and removed once it is gone. A new host ends those whose start time still matches, before it serves anyone.
 - **Saving.** The host saves text that has waited 1.5 s, also when the agent goes quiet.
-- **Life.** A window that closes takes an idle host with it, unless phone access is on. After a crash, or with no window, it ends 10 minutes after the last turn. With phone access on it stays until **Stop All Agents and Quit**.
+- **Life.** A window that closes takes an idle host with it, unless phone access or Globe Connect is on. After a crash, or with no window, it ends 10 minutes after the last turn. With one of the two on it stays until **Stop All Agents and Quit**.
 - **The window** shows its first frame without waiting. It starts a new host when one dies, and stops after three deaths in a minute. After a window that didn't close, it opens to the sidebar.
 - **Another build** asks the old host to end: no new prompts, running turns finish, then it exits. The new window can't answer a request there, so once only turns that wait for an answer are left, they are stopped. Queued prompts are saved and wait in a paused queue. An open window whose own program was replaced can't start a host of its build any more. It says so and asks to be opened again.
 - **`SIGTERM`** ends a host like **Stop All Agents and Quit**: the agents stop, everything is saved, and their queues wait paused.
@@ -652,15 +655,16 @@ Globe writes each session to one store, so there are no dual writes. The provide
 - **Verification:** `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`, and the `verify-globe` skill, which screenshots the real window.
 - **Deploy:** GitHub Actions builds an ad-hoc signed macOS app and a Linux x86-64 binary for each commit. The macOS app is not notarized. To roll back, install an earlier artifact.
 - **Dependencies:** `cargo audit` runs daily and `cargo deny` checks licenses on each push. GPUI versions are pinned exactly.
-- **Config & secrets:** Globe stores no secrets. Each CLI keeps its own sign-in.
-- **Cost:** Globe itself costs nothing to run. Model usage bills to the user's provider accounts.
+- **Config & secrets:** Each CLI keeps its own sign-in. The only secrets of Globe's own are the two private keys of Globe Connect, in `connect/` in the data dir, readable by the user only. The relay holds the key that turns a GitHub or Apple account number into an account name, and the secrets of both sign-ins, as Worker secrets.
+- **Relay:** one person deploys it by hand, as `relay/README.md` says. It logs no address and no content. If it is down, computers and servers go on with their agents, and Tailscale still reaches them.
+- **Cost:** Globe itself costs nothing to run. The relay runs on Cloudflare's free plan, and limits what one account can send in a day. Model usage bills to the user's provider accounts.
 
 ---
 
 ## 13. Privacy, security & ethics  `[Ch 14]`
 
 - **Personal data collected:** prompts, replies, tool inputs and tool outputs, which can contain file contents and command output, plus project paths. The board will add the posts that agents and the user write. It stays on the local disk, unencrypted. A paired phone gets copies of transcripts, with each tool input and output cut at 4 KiB.
-- **Data minimization:** Globe stores no account data. The project graph skips likely secret files, such as `.env` files and keys, and is never saved.
+- **Data minimization:** Globe stores no data of the CLIs' accounts. What the relay keeps is in §13.2. The project graph skips likely secret files, such as `.env` files and keys, and is never saved.
 - **Retention & deletion:** **Now**, a user can archive a thread but can't delete it, and Globe never removes a worktree. **Target (F10):** **Delete thread** removes the thread's files and, after confirmation, its worktree. The provider's own copy, in `~/.claude/projects` or Codex's state, is outside Globe, and the delete dialog says so.
 - **Deleting a board post, target:** this removes the post from the board log and nothing else. The delete dialog says that copies may remain in the threads of agents that posted, read or were woken by the post, and with the providers that received it.
   - In Globe: such a thread holds the text as `board_post` input, as a `board_read` result or in the wake prompt. Those copies stay until the user deletes each thread (F10).
@@ -686,6 +690,19 @@ A paired phone can send prompts and approve commands, so it can do what the user
 - **Its own handler:** a handler is Globe's when it sends `/` under this computer's name to a port that Globe noted in `phone-access.json` before it made the handler. Turning the switch off and ending the host both remove it, because another program may take the port while no host runs. After a crash it stays, and the next start repairs it.
 - **The public name:** the listener takes a request from Tailscale only while the last reading showed Globe's handler. While Tailscale is not running, Globe looks again every 30 s.
 
+### 13.2 Globe Connect
+
+The user signs in once on each device, and every computer that is on shows up. [Globe Connect](docs/globe-connect.md) has the exact rules. What they protect:
+
+- **The relay is not trusted.** The right to use a computer is a key that never leaves the user's devices. Someone who takes over the relay, or the user's GitHub or Apple account, sees names of devices, public keys, addresses, times and sizes, and can cut connections. They can't read a thread, send a prompt, approve a command or add a device.
+- **A new device needs a person on an old one.** Both show the same six digits, made from the keys that each side saw. A signed entry then puts it on the device list. Each device checks every entry itself and never accepts a list that forgot something.
+- **Channels:** each connection is sealed from end to end with the Noise protocol, `XK` pattern. A computer looks the opener up on its own list before it says anything about a thread. After that the channel speaks the remote protocol, with the rights and the limits of a paired phone (§13.1).
+- **Servers are weaker on purpose.** A server can be opened. It can't open another device or approve one. So a break-in on a rented machine stays there.
+- **Removal** cuts a device off at each computer that knows of it. The relay can hold the news back, so devices also compare lists each time they connect.
+- **What the relay keeps:** the device list, a count of the day's use, and for 15 minutes after a sign-in the user name to show. It asks for no email address and drops the token of the sign-in at once.
+- **Off means off.** Nothing connects to the relay until the user signs in, and a switch turns it off again.
+- **Not covered:** a stolen phone that is unlocked, an approval given to a stranger by mistake, malware on a computer, a false update of Globe, and the company that rents out a server.
+
 ---
 
 ## 14. Risks & open questions
@@ -699,6 +716,9 @@ A paired phone can send prompts and approve commands, so it can do what the user
 | Connections that have not signed in count toward the listener's 8 | Another program, or another device on a shared tailnet, can keep a phone out by reconnecting | Each gets 10 s. Count signed-in phones apart if it happens. | Open |
 | One turn over 512 KiB is sent whole, and the phone app drops a connection that brings no whole message for 15 s | On a slow link that phone reconnects and asks again, and never catches up | Pages end at 20 turns or 512 KiB, and the write limit grows with size. Send large turns in parts if it happens. | Open |
 | A phone can't resume a paused queue or take a prompt out of it | After **Stop** or an error, queued prompts wait until someone is at the computer. New prompts from the phone still go out. | Add an operation to the protocol | Open |
+| The relay can hold back the news that a device was removed | A computer that was off, and that only the relay reaches, lets the removed device in until another device of the user's connects to it | Devices compare lists each time they connect. A phone says when the relay did not take a removal. | Open |
+| Anyone with a GitHub or Apple account can use the relay | It could fill the free plan | Limits for each account and address. A list of allowed accounts if it happens. | Owner |
+| Globe Connect has not run against the real Cloudflare, GitHub or Apple, nor `globe-server` on a real Linux machine | Surprises at the first use | `relay/README.md` and the CI job `server`, then one person tries all of it before others do | Open |
 | Funnel or the handler can change while Globe runs | The page shows the old state until it is opened again | Funnel can't open port 8790. Every visit to the page reads Tailscale again. | Open |
 | Codex behavior after a crash, and Codex board posts in a real turn, are untested | The design may need a Codex-specific step | Test both before §4.6, steps 1 and 5 | Open |
 | Terminals and Run commands start from the window's process | A window crash would still cut them off after the agents move to the host | Decide whether the host owns them before §4.6, step 4 | Open |
@@ -721,6 +741,9 @@ Newest entries first. **Requested** marks a product direction that a contributor
 
 | # | Date | Decision | Alternatives considered | Why | Trade-off we accept |
 |---|---|---|---|---|---|
+| D30 | 2026-12-24 | **Requested:** a program without a window, `globe-server`, keeps agents running on a Linux machine that is always on. It is the same host, and it can't open or approve other devices. | Run the desktop app on a virtual display. A hosted service that runs the agents. | A closed laptop stops nothing, and the user's own machine and subscriptions do the work. | The user looks after a Linux machine and its CLIs. Whoever hosts that machine can reach what is on it. |
+| D29 | 2026-12-24 | **Requested:** a window shows the threads of the user's other computers, through the same protocol as the phone. | Copy threads between computers. A second kind of link for desktops. | The threads stay where the agents run, so nothing has to be synced. One protocol means one set of checks. | What the protocol lacks can't be done from afar. A computer that sleeps can't be opened. |
+| D28 | 2026-12-24 | **Accepted: Globe Connect** supersedes D4 and changes D24 and D25. The user signs in with GitHub or Apple, and a relay of Globe's own finds the user's devices for each other. The relay can't open what it carries, and a person approves each new device on an old one. It is off until turned on. | Tailscale only (D25). Trust whoever signs in. Accounts with a login service of another company. Threads in a cloud. | Asking people to install and set up Tailscale on every device is too much. Keys on the devices keep a stolen account or a broken relay away from the computers. | Globe now runs a service, on Cloudflare, that must stay up for reaching other devices. A person compares six digits for each new device. With no old device left, the list starts again. Tailscale stays as the second way in. |
 | D27 | 2026-12-24 | **Requested:** the agents and phone access run in `globe host`, which outlives the window. Quit means stop, and closing only closes. | Keep one process. Keep phone access in the window. | A window crash or close costs no agent, and phones stay connected. | A process that can be running with nothing on screen. A host crash still interrupts every turn. |
 | D26 | 2026-12-24 | **Requested:** a window can link to an engine in another process. It holds copies of the threads, which take the same session events, and sends every change as a value. | A window that keeps no sessions and asks for what it draws. Send the events after the last `Seq` the window has. | Drawing code stays as it is and reads a thread without waiting. Sending a thread whole is simpler than proving that two processes agree about which events a number stands for after a crash. | Each process holds every thread. A thread that differs is sent whole. Both processes must be one build. |
 | D25 | 2026-12-23 | **Accepted: phone access** changes D4. Globe stays without an account or a cloud of its own, and a paired phone is a second device that reaches it through the user's Tailscale network. It is off until turned on. | Keep D4 and ship no phone access. Reach over the local network. A relay of Globe's own. | The phone app needs a way in, and Tailscale gives an encrypted one that only the user's devices are on. | The user installs Tailscale on both devices and trusts it. A lost phone with a key can run commands until it is removed or idle for 30 days. |

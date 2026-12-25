@@ -152,6 +152,29 @@ fn reach(at: At, spaces: Vec<Space>, tell: Sender<Step>) {
     }
 }
 
+/// The question at Quit and what it explains, if there is something to ask.
+/// `phone` and `connect` are the ways in that are on.
+fn question(working: bool, phone: bool, connect: bool) -> Option<(&'static str, &'static str)> {
+    let title = match (working, phone, connect) {
+        (false, false, false) => return None,
+        (true, ..) => "Agents are still working",
+        (_, true, true) => "Phone access and Globe Connect are on",
+        (_, true, false) => "Phone access is on",
+        (_, false, true) => "Globe Connect is on",
+    };
+    let detail = match connect {
+        true => {
+            "Stopping ends every agent, and none of your devices can reach this computer. \
+             Otherwise only this window closes, and the work goes on while this computer is awake."
+        }
+        false => {
+            "Stopping ends every agent and phone access. Otherwise only this window closes, and \
+             the work goes on while this computer is awake."
+        }
+    };
+    Some((title, detail))
+}
+
 impl Host {
     pub fn new(at: Option<At>, claim: Option<Claim>) -> Self {
         Self {
@@ -233,6 +256,7 @@ impl Shell {
             return self.host.says;
         }
         self.phone.read(cx).report_again();
+        self.connect.read(cx).report_again();
         // Those read before there was a link couldn't be settled yet.
         self.settle_every_idle(cx);
         match working {
@@ -336,7 +360,8 @@ impl Shell {
         }))
     }
 
-    /// Quit Globe. With agents at work or a phone able to reach it, asks first.
+    /// Quit Globe. With agents at work or another device able to reach it, asks
+    /// first.
     pub(super) fn quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
         if self.host.asking {
             return;
@@ -345,20 +370,14 @@ impl Shell {
         let working =
             self.host.says == Says::Updating || self.host.apart() && self.engine.working() > 0;
         let phone = self.host.apart() && self.phone.read(cx).is_on();
-        if !working && !phone {
+        let connect = self.host.apart() && self.connect.read(cx).is_on();
+        let Some((title, detail)) = question(working, phone, connect) else {
             return self.stop_and_quit(&StopAndQuit, window, cx);
-        }
-        let title = match working {
-            true => "Agents are still working",
-            false => "Phone access is on",
         };
         let answer = window.prompt(
             PromptLevel::Warning,
             title,
-            Some(
-                "Stopping ends every agent and phone access. Otherwise only this window closes, \
-                 and the work goes on while this computer is awake.",
-            ),
+            Some(detail),
             &[
                 "Stop Everything and Quit",
                 "Close Window and Keep Going",
@@ -393,8 +412,8 @@ impl Shell {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{At, Says, Step, reach};
+pub(super) mod tests {
+    use super::{At, Says, Step, question, reach};
     use crate::{
         chat::Chat,
         shell::{Quit, Shell, Startup, StopAndQuit},
@@ -419,16 +438,16 @@ mod tests {
 
     /// A host in this process, on a real socket, with a fake CLI that never
     /// finishes a turn.
-    struct Served {
+    pub(in crate::shell) struct Served {
         dir: tempfile::TempDir,
-        engine: Engine,
+        pub engine: Engine,
         /// How each link ended.
         left: mpsc::Receiver<Left>,
         links: Arc<Mutex<Vec<UnixStream>>>,
     }
 
     impl Served {
-        fn new() -> Self {
+        pub fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().join("project");
             std::fs::create_dir(&root).unwrap();
@@ -477,7 +496,7 @@ mod tests {
             }
         }
 
-        fn open<'a>(
+        pub fn open<'a>(
             &self,
             cx: &'a mut TestAppContext,
         ) -> (Entity<Shell>, &'a mut VisualTestContext) {
@@ -530,7 +549,10 @@ mod tests {
     }
 
     #[track_caller]
-    fn until(cx: &mut VisualTestContext, mut done: impl FnMut(&mut VisualTestContext) -> bool) {
+    pub(in crate::shell) fn until(
+        cx: &mut VisualTestContext,
+        mut done: impl FnMut(&mut VisualTestContext) -> bool,
+    ) {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             cx.run_until_parked();
@@ -603,6 +625,21 @@ mod tests {
         cx.run_until_parked();
         close(&shell, cx);
         assert_eq!(served.left(), Left::End { now: true });
+    }
+
+    #[test]
+    fn the_question_at_quit_names_what_is_on() {
+        assert_eq!(question(false, false, false), None);
+        for (working, phone, connect, says) in [
+            (true, true, true, "Agents are still working"),
+            (false, true, false, "Phone access is on"),
+            (false, false, true, "Globe Connect is on"),
+            (false, true, true, "Phone access and Globe Connect are on"),
+        ] {
+            let (title, detail) = question(working, phone, connect).unwrap();
+            assert_eq!(title, says);
+            assert_eq!(detail.contains("none of your devices"), connect);
+        }
     }
 
     #[gpui::test]

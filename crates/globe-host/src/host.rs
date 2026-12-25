@@ -4,6 +4,7 @@
 use crate::{
     agents,
     connect::{self, Connect},
+    far,
     log::Log,
     phone::{Ask, Phone, Setup, computer_name},
     server::Server,
@@ -209,7 +210,8 @@ fn serve(options: Options) -> io::Result<()> {
     }
 
     let (left, gone) = mpsc::channel();
-    accept(listener, engine.clone(), options.build, left, log.clone())?;
+    let serving = (engine.clone(), connect.clone());
+    accept(listener, serving, options.build, left, log.clone())?;
     let stays = || server.is_some() || phone.on() || connect.on();
     let look = || {
         if let Some(server) = &server {
@@ -232,7 +234,7 @@ fn serve(options: Options) -> io::Result<()> {
 /// Serves each window on a thread of its own, and says how each one left.
 fn accept(
     listener: UnixListener,
-    engine: Engine,
+    (engine, connect): (Engine, Arc<Connect>),
     build: String,
     left: mpsc::Sender<Left>,
     log: Log,
@@ -249,7 +251,15 @@ fn accept(
                 }
             };
             let (engine, build, left) = (engine.clone(), build.clone(), left.clone());
+            let connect = connect.clone();
             let served = thread::Builder::new().name("window".into()).spawn(move || {
+                if far::is_asked(&stream) {
+                    // For another computer, so it is no window of the engine's.
+                    if let Some(device) = far::asked(&stream, &build) {
+                        connect.carry(stream, &device);
+                    }
+                    return;
+                }
                 // Another build, or a second window, is told and nothing else.
                 if let Ok(how) = engine.serve(stream, &build) {
                     let _ = left.send(how);

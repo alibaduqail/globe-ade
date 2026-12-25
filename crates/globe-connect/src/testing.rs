@@ -176,7 +176,11 @@ async fn pass(mut from: Reads, mut to: Writes) {
 }
 
 impl Streams {
+    pub fn origin(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
     pub fn relay(&self) -> Relay {
-        Relay::at(&format!("http://127.0.0.1:{}", self.port)).expect("address")
+        Relay::at(&self.origin()).expect("address")
     }
 }

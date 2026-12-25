@@ -13,6 +13,7 @@ gpui.workspace = true
 gpui-rio = "=0.1.0"
 gpui-base = "=1.0.0"
 gpui-component = "=1.0.0"
+globe-connect = { path = "../globe-connect" }
 globe-core = { path = "../globe-core" }
 globe-engine = { path = "../globe-engine" }
 globe-host = { path = "../globe-host" }

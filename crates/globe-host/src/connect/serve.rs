@@ -360,7 +360,9 @@ impl Worker {
     }
 
     fn heard(&mut self, joined: &Joined, line: &mut Line, said: Said) -> Option<Ended> {
-        let Joined { members, channels } = joined;
+        let Joined {
+            members, channels, ..
+        } = joined;
         match said {
             Said::List { entries, online } => {
                 self.online = online.into_iter().collect();

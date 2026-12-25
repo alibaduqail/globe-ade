@@ -537,14 +537,30 @@ impl Sealed {
     /// It takes nothing meanwhile, so the other end has to keep reading while it
     /// sends more than the window.
     pub async fn send(&mut self, text: String) -> Result<(), Broken> {
+        self.queue(text);
+        poll_fn(|cx| self.poll_sent(cx)).await
+    }
+
+    /// Takes a text to send, which goes out during [`Sealed::poll_text`] and
+    /// [`Sealed::poll_sent`]. So a caller can go on reading meanwhile. It holds
+    /// what it is given, so wait for [`Sealed::sent`] before the next one.
+    pub fn queue(&mut self, text: String) {
         self.sending.push_back(text);
-        poll_fn(|cx| match self.work(cx) {
+    }
+
+    /// Whether every text has gone out.
+    pub fn sent(&self) -> bool {
+        self.sending.is_empty()
+    }
+
+    /// Sends what is queued, and takes no text meanwhile.
+    pub fn poll_sent(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Broken>> {
+        match self.work(cx) {
             Ok(true) => Poll::Ready(Ok(())),
             Ok(false) if self.over => Poll::Ready(Err(Broken::Lost)),
             Ok(false) => Poll::Pending,
             Err(why) => Poll::Ready(Err(why)),
-        })
-        .await
+        }
     }
 
     /// Closes it, and waits for the other end to do the same. The caller says for

@@ -1,5 +1,6 @@
 //! What the shell asks of a chat for the Escape key and the command bar.
 use super::{Chat, Page, Tool};
+use crate::live::Way;
 use gpui::{App, Context, Focusable, Window};
 
 impl Chat {
@@ -16,6 +17,11 @@ impl Chat {
             }
             return true;
         }
+        if self.reads() && self.finding(cx) {
+            let live = self.live(window, cx);
+            live.update(cx, |live, cx| live.close_find(window, cx));
+            return true;
+        }
         let tool = self.tools.active;
         if !self.can_open_tool(cx) || tool.is_none() || tool == Some(Tool::Terminal) {
             return false;
@@ -25,6 +31,62 @@ impl Chat {
         } else {
             self.hide_tool(window, cx);
         }
+        true
+    }
+
+    /// Whether the conversation is on screen, with something in it.
+    fn reads(&self) -> bool {
+        let covered = self.tools.active.is_some() && !self.tools.docked;
+        matches!(self.page, Page::Chat) && !covered && self.picker.is_none() && !self.unsent()
+    }
+
+    fn finding(&self, cx: &App) -> bool {
+        let shown = self.shown.as_ref();
+        shown.is_some_and(|shown| shown.live.read(cx).finding())
+    }
+
+    /// Moves through the conversation, unless the keyboard is in a tool beside
+    /// it. Returns whether it did.
+    pub(crate) fn go(&mut self, way: Way, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.reads() {
+            return false;
+        }
+        let live = self.live(window, cx);
+        let here = self.draft(window, cx).focus_handle(cx).is_focused(window)
+            || live.read(cx).find_focused(window, cx);
+        if self.tools.active.is_some() && !here {
+            return false;
+        }
+        if matches!(way, Way::Match(_)) && !self.finding(cx) {
+            return self.find(window, cx);
+        }
+        live.update(cx, |live, cx| live.go(way, cx));
+        true
+    }
+
+    /// Opens the search of what has the keyboard, or that of the conversation.
+    /// Returns whether there is one.
+    pub(crate) fn find(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Page::Review(review) = &self.page {
+            review.update(cx, |review, cx| review.find(window, cx));
+            return true;
+        }
+        let in_tool = self
+            .tool_focus(cx)
+            .is_some_and(|focus| focus.contains_focused(window, cx));
+        if self.tools.active == Some(Tool::Files)
+            && (in_tool || !self.tools.docked)
+            && matches!(self.page, Page::Chat)
+            && let Some(files) = self.tools.files()
+        {
+            files.update(cx, |files, cx| files.find(window, cx));
+            return true;
+        }
+        if !self.reads() {
+            return false;
+        }
+        let live = self.live(window, cx);
+        live.update(cx, |live, cx| live.open_find(window, cx));
         true
     }
 
@@ -69,5 +131,16 @@ impl Chat {
         if !self.tools.docked {
             self.tools.active = None;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn typed(&self, cx: &App) -> String {
+        self.draft_value(cx).to_string()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn find_state(&self, cx: &App) -> (Option<usize>, usize) {
+        let shown = self.shown.as_ref().expect("a chat on screen");
+        shown.live.read(cx).find_state()
     }
 }

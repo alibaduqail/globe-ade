@@ -52,8 +52,8 @@ pub(crate) fn glyph(gauge: &Gauge) -> Div {
     div()
         .relative()
         .flex_shrink_0()
-        .w(px(7.))
-        .h(px(14.))
+        .w(ui::pt(7.))
+        .h(ui::pt(14.))
         .rounded(px(2.))
         .bg(rgba(0xffffff2b))
         .when(lit > 0, |el| {

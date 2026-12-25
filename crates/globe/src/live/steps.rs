@@ -40,9 +40,9 @@ fn icon(work: Option<Work>, turn: Option<f32>) -> AnyElement {
         Work::Question => QUESTION,
         Work::Agent | Work::Other => TOOL,
     };
-    let mark = svg().data(data).size(px(15.)).text_color(ui::FAINT);
+    let mark = svg().data(data).size(ui::pt(15.)).text_color(ui::FAINT);
     // As wide as the globe, so that the words after them line up.
-    let place = div().flex().flex_shrink_0().justify_center().w(px(16.));
+    let place = div().flex().flex_shrink_0().justify_center().w(ui::pt(16.));
     place.child(mark).into_any_element()
 }
 
@@ -274,14 +274,14 @@ fn plain(
         .flex()
         .items_center()
         .gap(px(8.))
-        .h(px(26.))
+        .h(ui::pt(26.))
         .w_full()
         .mx(px(-6.))
         .px(px(6.))
         .rounded(px(7.))
         .hover(|row| row.bg(ui::HOVER))
         .cursor_pointer()
-        .text_size(px(13.))
+        .text_size(ui::pt(13.))
         .text_color(ui::MUTED)
         .child(icon)
         .child(
@@ -298,7 +298,7 @@ fn plain(
                     .min_w_0()
                     .truncate()
                     .font_family(code)
-                    .text_size(px(12.))
+                    .text_size(ui::pt(12.))
                     .text_color(ui::FAINT)
                     .child(subject),
             )
@@ -315,7 +315,7 @@ fn outcome(name: &'static str, color: Shade, text: String) -> Div {
     div()
         .debug_selector(move || name.into())
         .flex_shrink_0()
-        .text_size(px(12.))
+        .text_size(ui::pt(12.))
         .text_color(color)
         .child(text)
 }

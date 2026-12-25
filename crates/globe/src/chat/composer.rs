@@ -17,7 +17,7 @@ const MOON: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="46" heig
 const ORBIT: Duration = Duration::from_millis(2600);
 
 /// `name` is what the button does, for its tooltip and for screen readers.
-fn round(id: &'static str, name: &'static str, size: Pixels) -> Stateful<Div> {
+fn round(id: &'static str, name: &'static str, size: Rems) -> Stateful<Div> {
     div()
         .id(id)
         .debug_selector(move || id.into())
@@ -50,7 +50,13 @@ impl Chat {
             .flex()
             .items_center()
             .gap(px(10.))
-            .child(self.selector(cx).flex_1().w(px(0.)).h(px(30.)).ml(px(-5.)))
+            .child(
+                self.selector(cx)
+                    .flex_1()
+                    .w(px(0.))
+                    .h(ui::pt(30.))
+                    .ml(px(-5.)),
+            )
             .child(
                 ui::button("add-pictures", "Add pictures or files")
                     .icon(PICTURE)
@@ -71,13 +77,13 @@ impl Chat {
         typed: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        round(id, name, px(32.))
+        round(id, name, ui::pt(32.))
             .bg(ACCENT)
             .when(!typed, |button| button.opacity(0.35))
             .when(typed, |button| {
                 button.cursor_pointer().hover(|button| button.opacity(0.85))
             })
-            .child(svg().data(ARROW).size(px(15.)).text_color(ON_ACCENT))
+            .child(svg().data(ARROW).size(ui::pt(15.)).text_color(ON_ACCENT))
             .acts_on(id)
             .on_click(cx.listener(|this, id, w, cx| match *id {
                 "reply" => {
@@ -104,27 +110,31 @@ impl Chat {
             .read(|thread| thread.record().session.status() == Status::WaitingOnUser);
         let stopping = self.thread.stopping();
         let moving = !stopping && !waiting && !reduce_motion(cx);
-        let square = if small { px(8.) } else { px(10.) };
+        let square = ui::pt(if small { 8. } else { 10. });
         let name = if stopping { "Stopping" } else { "Stop" };
-        round("stop", name, if small { px(26.) } else { px(32.) })
+        round("stop", name, ui::pt(if small { 26. } else { 32. }))
             .bg(ui::HOVER)
             .when(!small && !stopping, |button| {
-                let moon = svg().data(MOON).absolute().size(px(46.)).text_color(accent);
+                let moon = svg()
+                    .data(MOON)
+                    .absolute()
+                    .size(ui::pt(46.))
+                    .text_color(accent);
                 button.child(
                     div()
                         .absolute()
-                        .left(px(-4.))
-                        .top(px(-4.))
-                        .size(px(40.))
+                        .left(ui::pt(-4.))
+                        .top(ui::pt(-4.))
+                        .size(ui::pt(40.))
                         .rounded_full()
                         .border_1()
                         .border_color(accent.opacity(0.27))
                         .child(
                             div()
                                 .absolute()
-                                .left(px(-4.))
-                                .top(px(-4.))
-                                .size(px(46.))
+                                .left(ui::pt(-4.))
+                                .top(ui::pt(-4.))
+                                .size(ui::pt(46.))
                                 .child(if moving {
                                     moon.with_timed_transformation(
                                         TimedTransformation::rotation(ORBIT, Default::default())

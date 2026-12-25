@@ -13,6 +13,8 @@ use gpui::{prelude::*, *};
 use gpui_component::ActiveTheme;
 use std::{cell::Cell, panic::Location, path::Path, rc::Rc};
 
+pub(crate) use crate::text_size::{pt, reading};
+
 /// A colour by what it is for.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Shade {
@@ -72,6 +74,10 @@ pub(crate) const ADDED_WORDS: Shade = Shade::Fixed(0x4a8dff66, 0x4a8dff80);
 pub(crate) const REMOVED_WORDS: Shade = Shade::Fixed(0xff9a3d42, 0xff9a3d52);
 /// Behind a character that was written out because nobody could see it.
 pub(crate) const ODD: Shade = Shade::Fixed(0xf0ce84ff, 0xffe0a0ff);
+/// Behind words that a search found, and behind the ones it is at. The text on
+/// them keeps its colour.
+pub(crate) const FOUND: Shade = Shade::Fixed(0xf0ce8440, 0xf0ce8466);
+pub(crate) const FOUND_HERE: Shade = Shade::Fixed(0x9a5b00ff, 0x8a4b00ff);
 /// What a click opens, in text.
 pub(crate) const LINK: Shade = Shade::Fixed(0x8ebcffff, 0xbcd7ffff);
 /// Words of a language, texts, numbers, types and calls in code. A comment is
@@ -431,14 +437,14 @@ impl RenderOnce for Button {
             .flex_shrink_0()
             .items_center()
             .justify_center()
-            .h(px(height))
+            .h(pt(height))
             // One of them is the border.
-            .px(px(side - 1.))
+            .px(pt(side - 1.))
             .rounded(px(radius))
             .border_1()
             .border_color(Shade::Fixed(0x00000000, 0xffffffa0))
             .whitespace_nowrap()
-            .text_size(px(size))
+            .text_size(pt(size))
             .font_weight(FontWeight::MEDIUM)
             .text_color(ink)
             .bg(rest)
@@ -450,13 +456,13 @@ impl RenderOnce for Button {
             .when(self.kind == Kind::Main, |s| {
                 s.font_weight(FontWeight::SEMIBOLD)
             })
-            .when(self.icon.is_some(), |s| s.w(px(height)).px_0())
+            .when(self.icon.is_some(), |s| s.w(pt(height)).px_0())
             .when(ringed, |s| s.child(ring(radius)));
         body = if !self.children.is_empty() {
             body.children(self.children)
         } else if let Some(icon) = self.icon {
             let ink = self.style.text.color.unwrap_or(ink.into());
-            body.child(svg().data(icon).size(px(16.)).text_color(ink))
+            body.child(svg().data(icon).size(pt(16.)).text_color(ink))
         } else {
             body.child(self.title)
         };

@@ -24,7 +24,7 @@ pub(super) fn line(words: &SharedString, value: Option<&SharedString>, cx: &App)
             .min_w_0()
             .when(!beside, |el| el.pl(px(10.)))
             .font_family(ui::code(cx))
-            .text_size(px(12.))
+            .text_size(ui::pt(12.))
             .child(value.clone())
     });
     div()
@@ -112,7 +112,7 @@ impl Chat {
                 .rounded(px(12.))
                 .border_1()
                 .border_color(ui::ASKS)
-                .text_size(px(13.))
+                .text_size(ui::pt(13.))
                 .child(
                     div()
                         .flex()

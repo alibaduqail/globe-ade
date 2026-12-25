@@ -37,6 +37,7 @@ mod shell;
 mod spaces;
 mod split;
 mod terminal;
+mod text_size;
 mod theme;
 mod ui;
 mod work;

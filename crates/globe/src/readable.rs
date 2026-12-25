@@ -16,7 +16,7 @@ pub(crate) enum Side {
 
 /// The room for the sign of a line, which is never part of its text. Beside
 /// Arabic or Hebrew it would move to the other end.
-pub(crate) const SIGN: Pixels = px(18.);
+pub(crate) const SIGN: f32 = 18.;
 
 impl Side {
     fn of(tone: Tone) -> Option<Self> {
@@ -60,6 +60,7 @@ impl Side {
         text: SharedString,
         words: &[Range<usize>],
         odd: &[Range<usize>],
+        found: &[Found],
     ) -> StyledText {
         let behind = match self {
             Self::Same => ui::NONE,
@@ -77,8 +78,36 @@ impl Side {
         };
         let words = words.iter().map(|range| (range.clone(), behind));
         let odd = odd.iter().map(|range| (range.clone(), odd_style));
-        StyledText::new(text).with_highlights(combine_highlights(words, odd))
+        let marks = combine_highlights(words, odd);
+        StyledText::new(text).with_highlights(combine_highlights(marks, highlights(found)))
     }
+}
+
+/// A place that a search found, and whether it is the one the user is at.
+pub(crate) type Found = (Range<usize>, bool);
+
+/// What is behind a place that a search found.
+pub(crate) fn found_ground(here: bool) -> Shade {
+    if here { ui::FOUND_HERE } else { ui::FOUND }
+}
+
+fn highlights(found: &[Found]) -> impl Iterator<Item = (Range<usize>, HighlightStyle)> {
+    found.iter().map(|(range, here)| {
+        let style = HighlightStyle {
+            background_color: Some(found_ground(*here).into()),
+            ..Default::default()
+        };
+        (range.clone(), style)
+    })
+}
+
+/// Text with the places marked that a search found.
+pub(crate) fn marked(text: SharedString, found: &[Found]) -> AnyElement {
+    if found.is_empty() {
+        return text.into_any_element();
+    }
+    let text = StyledText::new(text).with_highlights(highlights(found));
+    text.into_any_element()
 }
 
 /// The part of `ranges` that lies in `part`, counted from its start.
@@ -175,19 +204,24 @@ impl Piece {
         }
     }
 
-    pub fn view(&self, cx: &App) -> Div {
+    /// `found` are the places in [`Self::text`] that a search is at.
+    pub fn view(&self, found: &[Found], cx: &App) -> Div {
+        let text = || marked(self.text.clone(), found);
         let caption = |name: &SharedString| {
             div()
                 .flex_shrink_0()
                 .font_family(".SystemUIFont")
-                .text_size(px(12.))
+                .text_size(ui::pt(12.))
                 .text_color(ui::MUTED)
                 .child(name.clone())
         };
-        let value = div().min_w_0().font_family(ui::code(cx)).text_size(px(12.));
+        let value = div()
+            .min_w_0()
+            .font_family(ui::code(cx))
+            .text_size(ui::pt(12.));
         let row = div().flex().flex_shrink_0().w_full();
         if let Some(side) = Side::of(self.tone) {
-            let text = side.text(self.text.clone(), &self.words, &[]);
+            let text = side.text(self.text.clone(), &self.words, &[], found);
             let signs = signs(side, text.layout().clone(), self.goes_on);
             return row
                 .relative()
@@ -200,9 +234,9 @@ impl Piece {
                     };
                     row.debug_selector(move || selector.into())
                 })
-                .child(value.pl(SIGN).child(text).child(signs));
+                .child(value.pl(ui::pt(SIGN)).child(text).child(signs));
         }
-        let value = value.child(self.text.clone());
+        let value = value.child(text());
         match (self.tone, &self.name) {
             (Tone::File, name) => row
                 .debug_selector(|| "readable-file".into())
@@ -212,12 +246,12 @@ impl Piece {
                 .children(name.as_ref().map(caption)),
             (Tone::Question, _) => row
                 .debug_selector(|| "readable-question".into())
-                .child(div().text_color(ui::MUTED).child(self.text.clone())),
+                .child(div().text_color(ui::MUTED).child(text())),
             (Tone::Answer, _) => row
                 .debug_selector(|| "readable-answer".into())
                 .text_color(ui::STRONG)
                 .font_weight(FontWeight::SEMIBOLD)
-                .child(self.text.clone()),
+                .child(text()),
             // A short field fits beside its name. A long one goes under it.
             (_, Some(name)) if !self.text.contains('\n') && self.text.len() <= 80 => row
                 .items_baseline()
@@ -303,7 +337,7 @@ pub(crate) fn with_more_below(
                     .flex_shrink_0()
                     .pt(px(4.))
                     .text_center()
-                    .text_size(px(12.))
+                    .text_size(ui::pt(12.))
                     .text_color(ui::WARNING)
                     .child("↓ More below · scroll to read it all"),
             )

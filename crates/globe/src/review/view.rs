@@ -6,6 +6,7 @@ use super::{
 use crate::{
     press::{Press, Serial},
     readable::{SIGN, Side},
+    text_size,
     ui::{self, Button, button},
 };
 use globe_core::git::{Area, Change, Lines};
@@ -17,7 +18,7 @@ use gpui_component::{
 use std::ops::Range;
 
 /// The height of every row of the list, also of a heading.
-const ROW: Pixels = px(42.);
+const ROW: f32 = 42.;
 /// A shorter list is seen at a glance and needs no filter.
 const FILTERED: usize = 12;
 
@@ -49,7 +50,7 @@ fn counts(lines: Lines, cx: &App) -> Div {
         .flex_shrink_0()
         .gap(px(6.))
         .font_family(ui::code(cx))
-        .text_size(px(11.))
+        .text_size(ui::pt(11.))
         .children(side(Side::Added, lines.added))
         .children(side(Side::Removed, lines.removed))
 }
@@ -226,12 +227,12 @@ impl Review {
         div()
             .debug_selector(move || selector.into())
             .w_full()
-            .h(ROW)
+            .h(ui::pt(ROW))
             .flex()
             .items_center()
             .gap(px(7.))
             .px(px(11.))
-            .text_size(px(12.))
+            .text_size(ui::pt(12.))
             .child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
@@ -276,7 +277,7 @@ impl Review {
             .aria_label(format!("{title}, {}, {part}{place}", what(file)))
             .aria_selected(selected)
             .w_full()
-            .h(ROW)
+            .h(ui::pt(ROW))
             .flex()
             .items_center()
             .gap(px(9.))
@@ -302,7 +303,7 @@ impl Review {
                         // The end of a folder's path tells files of one module apart.
                         label(from_left(&detail.into()))
                             .text_ellipsis_start()
-                            .text_size(px(11.))
+                            .text_size(ui::pt(11.))
                             .text_color(ui::MUTED)
                     })),
             )
@@ -341,7 +342,7 @@ impl Review {
             .border_color(ui::BORDER)
             .when(narrow, |s| s.h(relative(0.36)).border_b_1())
             .when(!narrow, |s| {
-                s.w(relative(0.32)).max_w(px(350.)).border_r_1()
+                s.w(relative(0.32)).max_w(ui::pt(350.)).border_r_1()
             })
             .when(filter, |s| {
                 s.child(
@@ -384,7 +385,7 @@ impl Review {
         // Stage and Discard act on what was read, not on what is on its way.
         let reading = self.reading.is_some().then_some("Wait until it is shown");
         let mut header = bar()
-            .h(ui::HEADER)
+            .h(ui::pt(44.))
             .border_b_1()
             .child(
                 label(from_left(&title.into()))
@@ -505,7 +506,7 @@ impl Review {
                     div()
                         .id("git-question")
                         .mx(px(14.))
-                        .max_h(px(60.))
+                        .max_h(ui::pt(60.))
                         .overflow_y_scroll()
                         .child(question.clone()),
                 )
@@ -655,9 +656,9 @@ impl Review {
             .w_full()
             .flex()
             .font_family(ui::code(cx))
-            .text_size(px(12.))
-            .line_height(LINE)
-            .min_h(LINE);
+            .text_size(ui::pt(12.))
+            .line_height(ui::pt(LINE))
+            .min_h(ui::pt(LINE));
         let line = match &patch.rows[index] {
             patch::Row::Line(line) => line,
             patch::Row::Gap(name) => {
@@ -695,9 +696,9 @@ impl Review {
         let number = |number: &Option<u32>| {
             div()
                 .flex_shrink_0()
-                .w(px(patch.digits as f32 * 7. + 9.))
+                .w(ui::pt(patch.digits as f32 * 7. + 9.))
                 .text_right()
-                .text_size(px(11.))
+                .text_size(ui::pt(11.))
                 .text_color(ui::FAINT)
                 .children(number.map(|number| number.to_string()))
         };
@@ -708,7 +709,7 @@ impl Review {
             let marks = marks.iter();
             marks.map(|r| r.start + shift..r.end + shift).collect()
         };
-        let shown = side.text(from_left(text), &shifted(words), &shifted(odd));
+        let shown = side.text(from_left(text), &shifted(words), &shifted(odd), &[]);
         row.relative()
             .group("git-line")
             .pr(px(13.))
@@ -719,7 +720,7 @@ impl Review {
             .child(
                 div()
                     .flex_shrink_0()
-                    .w(SIGN + px(5.))
+                    .w(ui::pt(SIGN + 5.))
                     .text_center()
                     .font_weight(FontWeight::BOLD)
                     .text_color(side.ink())
@@ -742,7 +743,7 @@ impl Review {
                                 button(("git-quote", index), "Quote in chat")
                                     .small()
                                     // No higher than the line, or the next one covers it.
-                                    .h(LINE)
+                                    .h(ui::pt(LINE))
                                     .bg(ui::RAISED)
                                     .font_family(".SystemUIFont")
                                     .tip("Adds this line to your message")
@@ -770,12 +771,13 @@ impl Render for Review {
             .size_full()
             .flex()
             .flex_col()
-            .text_size(px(13.))
+            .text_size(ui::pt(13.))
             .child(self.header(cx))
             // Without a list something else has to hear the keys.
             .when(empty, |card| card.child(div().track_focus(&self.focus)));
         if let Some(snapshot) = &self.snapshot {
-            card = card.child(self.body(snapshot, window.viewport_size().width < px(960.), cx));
+            let narrow = window.viewport_size().width < px(960.) * text_size::scale(cx);
+            card = card.child(ui::reading(self.body(snapshot, narrow, cx)));
         }
         if let Some(notice) = &self.notice {
             let (id, color, message) = match notice {
@@ -801,7 +803,7 @@ impl Render for Review {
             );
         }
         if let Some(snapshot) = &self.snapshot {
-            card = card.child(self.footer(snapshot, cx));
+            card = card.child(ui::reading(self.footer(snapshot, cx)));
         }
         card
     }

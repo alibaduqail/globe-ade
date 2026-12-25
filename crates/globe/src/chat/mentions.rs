@@ -243,7 +243,7 @@ impl Chat {
             .max_h(px(200.).min(window.viewport_size().height * 0.35))
             .overflow_y_scroll()
             .track_scroll(&menu.scroll)
-            .text_size(px(12.))
+            .text_size(ui::pt(12.))
             .text_color(ui::TEXT)
             .children(rows)
             .when(menu.found.is_empty(), |list| {

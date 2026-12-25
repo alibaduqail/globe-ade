@@ -386,6 +386,11 @@ impl Reveal {
             .is_some_and(|reply| reply.block == block && reply.pace.words().next().is_some())
     }
 
+    /// For rows that were measured and not drawn.
+    pub fn forget_rows(&mut self) {
+        self.rows.clear();
+    }
+
     pub fn add_row(&mut self, row: Row) {
         self.rows.retain(|other| other.part != row.part);
         self.rows.push(row);

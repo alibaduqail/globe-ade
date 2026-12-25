@@ -211,14 +211,14 @@ impl Chat {
                 .bg(ui::RAISED)
                 .border_1()
                 .border_color(ui::ASKS)
-                .text_size(px(13.))
+                .text_size(ui::pt(13.))
                 .child(
                     div()
                         .flex()
                         .flex_shrink_0()
                         .justify_between()
                         .gap(px(8.))
-                        .text_size(px(12.))
+                        .text_size(ui::pt(12.))
                         .text_color(ui::MUTED)
                         .child(format!("{provider} asks"))
                         .when(others > 0, |line| {
@@ -236,7 +236,7 @@ impl Chat {
                             .debug_selector(|| "more-below".into())
                             .flex_shrink_0()
                             .text_center()
-                            .text_size(px(12.))
+                            .text_size(ui::pt(12.))
                             .text_color(ui::WARNING)
                             .child(match narrow {
                                 true => "↓ More below".to_owned(),

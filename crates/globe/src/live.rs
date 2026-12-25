@@ -1,9 +1,11 @@
 mod chunks;
 mod colours;
 mod drift;
+mod find;
 mod globe;
 mod links;
 mod output;
+mod paging;
 mod reveal;
 mod shown;
 mod steps;
@@ -18,28 +20,33 @@ use crate::{
     motion::reduce_motion,
     pictures,
     press::Fixed,
-    readable::{Piece, with_words},
+    readable::{Found, Piece, found_ground, marked, with_words},
+    text_size,
     ui::{self, button},
     work::{self, Part},
 };
 use chunks::{Body, Rows};
 pub(crate) use colours::install as colour_code;
 use drift::{Drift, Drifting, Frame, OVERSCAN, Page};
+use find::Find;
+pub(crate) use find::Look;
 use globe_core::{
     readable::{Block, Work, blocks, exchange, summary, visible},
     session::{
-        BlockId, BlockState, Item, ItemContent, Outcome, Picture, Session, Status, ToolCall,
-        ToolCallId, ToolInput, TurnState,
+        BlockId, BlockState, Item, ItemContent, Picture, Session, Status, ToolCall, ToolCallId,
+        ToolInput, TurnState,
     },
 };
 use gpui::{prelude::*, *};
 use gpui_base::TextSelection;
-use gpui_component::text::{TextView, TextViewState, TextViewStyle};
+use gpui_component::text::{RangeHighlight, TextView, TextViewState, TextViewStyle};
 pub(crate) use links::OpenFile;
 use links::{Asked, Target};
 use output::printed;
+use paging::Jump;
+pub(crate) use paging::Way;
 use reveal::{Next, ROOM, Reveal, Words};
-use shown::Shown;
+use shown::{Shown, Side};
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
@@ -51,7 +58,7 @@ use std::{
 };
 use steps::{Steps, is_step, speaks};
 
-/// The widest column of text.
+/// The widest column of text, at the usual text size.
 pub(crate) const COLUMN: f32 = 740.;
 /// The least room beside the text. The map takes it up on the right.
 const GUTTER: f32 = 54.;
@@ -60,6 +67,8 @@ const MAP_WIDTH: f32 = 42.;
 
 pub(crate) struct Live {
     list: ListState,
+    /// The text size that the rows were laid out for.
+    scale: f32,
     drift: Rc<RefCell<Drift>>,
     /// While the map is dragged, how far below the top of the viewport it was grabbed.
     scrub: Option<f32>,
@@ -96,6 +105,11 @@ pub(crate) struct Live {
     born: Instant,
     /// Wakes the view for the next frame of a slow motion.
     timer: Option<Task<()>>,
+    /// Where the next frame goes.
+    jump: Option<Jump>,
+    /// The last key went down a page, maybe to the end.
+    paged: bool,
+    find: Option<Find>,
 }
 
 /// What a chat shows, for [`Live::sync`].
@@ -127,7 +141,7 @@ impl Selection {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Key {
     /// What the prompt shows, above its words.
     Pictures(usize),
@@ -506,6 +520,7 @@ impl Live {
         list.set_follow_mode(FollowMode::Tail);
         Self {
             list,
+            scale: 1.,
             drift: Rc::default(),
             scrub: None,
             selection: None,
@@ -527,6 +542,9 @@ impl Live {
             words: Words::default(),
             born: cx.background_executor().now(),
             timer: None,
+            jump: None,
+            paged: false,
+            find: None,
         }
     }
 
@@ -574,7 +592,9 @@ impl Live {
     /// The bands of the given rows, at the width of the last frame.
     fn bands(&self, rows: Range<usize>) -> Vec<Band> {
         let width = f32::from(self.drift.borrow().viewport().size.width);
-        let width = (width - 2. * GUTTER).clamp(1., COLUMN);
+        // Larger text fills a line like the usual size does in a narrower column.
+        let width = (width - 2. * GUTTER).max(1.) / self.scale;
+        let width = width.min(COLUMN);
         let first = self.sections.partition_point(|s| s.end() <= rows.start);
         let mut bands = Vec::with_capacity(rows.len());
         for section in &self.sections[first..] {
@@ -582,7 +602,11 @@ impl Live {
             if parts.start >= rows.end {
                 break;
             }
-            bands.extend(parts.map(|row| section.band(row - section.start, width)));
+            bands.extend(parts.map(|row| {
+                let mut band = section.band(row - section.start, width);
+                band.height *= self.scale;
+                band
+            }));
         }
         bands
     }
@@ -701,20 +725,8 @@ impl Live {
             {
                 first_changed_row = first_changed_row.min(self.sections[at].start);
             }
-            if let TurnState::Finished(outcome) = &turn.state {
-                let notice = match outcome {
-                    Outcome::Completed if turn.items.is_empty() => Some("No reply".to_owned()),
-                    Outcome::Completed => None,
-                    Outcome::Failed { errors } if errors.is_empty() => {
-                        Some("Turn failed".to_owned())
-                    }
-                    Outcome::Failed { errors } => Some(errors.join("\n")),
-                    Outcome::Abandoned => Some(turn.reason.clone().unwrap_or_else(|| {
-                        "The agent ended before the reply was finished.".to_owned()
-                    })),
-                    Outcome::Interrupted => Some("Stopped".to_owned()),
-                };
-                if let Some(text) = notice {
+            if matches!(turn.state, TurnState::Finished(_)) {
+                if let Some(text) = find::notice(turn) {
                     self.section(&mut next, Key::Notice(i)).body = Body::plain(&visible(&text));
                 }
                 // A step that still runs in the background can change after its turn.
@@ -752,6 +764,7 @@ impl Live {
             self.list.remeasure_items(first_changed_row..common);
         }
         self.map_rows(first_changed_row.min(common)..old, count);
+        self.look_again(session, cx);
         cx.notify();
     }
 
@@ -932,6 +945,7 @@ impl Live {
                 let (room, words) = (live.room.get(), std::mem::take(&mut live.words));
                 live.reveal.paint_globe(room, origin, &words, window, cx);
                 live.schedule(window, cx);
+                live.settle_page(cx);
             }),
         ]
     }
@@ -981,15 +995,16 @@ impl Live {
         let section_ix = self.sections.partition_point(|s| s.start <= index) - 1;
         let section = &self.sections[section_ix];
         let part = index - section.start;
+        let found = self.marks(section, part);
         let row = div()
             .flex()
             .flex_col()
             .w_full()
-            .max_w(px(COLUMN))
+            .max_w(ui::pt(COLUMN))
             .pt(px(section.gap(part)))
-            .text_size(px(15.))
-            .line_height(px(24.))
-            .when(section.nested, |row| row.pl(px(23.)))
+            .text_size(ui::pt(15.))
+            .line_height(ui::pt(24.))
+            .when(section.nested, |row| row.pl(ui::pt(23.)))
             .text_color(rgb(0xe8e6f0));
         let content = match section.key {
             Key::Pictures(_) => row
@@ -1004,7 +1019,7 @@ impl Live {
                     .rounded_br(px(5.))
                     .bg(ui::BUBBLE)
                     .text_color(ui::STRONG)
-                    .child(section.body.part(part)),
+                    .child(marked(section.body.part(part), &found)),
             ),
             Key::Author(_) => {
                 let (provider, label) = match section.author.as_ref().or(section.next.as_ref()) {
@@ -1018,15 +1033,15 @@ impl Live {
                 row.flex_row()
                     .items_center()
                     .gap(px(8.))
-                    .text_size(px(14.))
+                    .text_size(ui::pt(14.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(logo::mark(provider, px(17.)))
+                    .child(logo::mark(provider, ui::pt(17.)))
                     .child(div().min_w_0().truncate().child(label))
             }
             Key::Notice(_) => row
-                .text_size(px(13.))
+                .text_size(ui::pt(13.))
                 .text_color(rgb(0xffbf9f))
-                .child(section.body.part(part)),
+                .child(marked(section.body.part(part), &found)),
             Key::Wait => {
                 let room = self.room.clone();
                 let height = self.reveal.room(cx.background_executor().now());
@@ -1050,8 +1065,8 @@ impl Live {
                             // Lower than the name of the file that faces the reader.
                             .items_end()
                             .pb(px(16.))
-                            .text_size(px(13.))
-                            .line_height(px(20.))
+                            .text_size(ui::pt(13.))
+                            .line_height(ui::pt(20.))
                             .text_color(color)
                             .opacity(self.reveal.body())
                             .child(text)
@@ -1066,13 +1081,13 @@ impl Live {
                     let mono = |text: SharedString, error: bool| {
                         div()
                             .font_family(ui::code(cx))
-                            .text_size(px(13.))
-                            .line_height(px(20.))
+                            .text_size(ui::pt(13.))
+                            .line_height(ui::pt(20.))
                             .when(error, |el| el.text_color(ui::DANGER))
-                            .child(text)
+                            .child(marked(text, &found))
                     };
                     let (label, content, padding) = if let Some(piece) = details.input.get(offset) {
-                        ("Input", piece.view(cx).line_height(px(20.)), 3.)
+                        ("Input", piece.view(&found, cx).line_height(ui::pt(20.)), 3.)
                     } else if offset < inputs {
                         let text = section.body.part(offset - details.input.len());
                         let text = visible(&text).into_owned().into();
@@ -1101,7 +1116,10 @@ impl Live {
                                     && [0, details.input.len(), inputs].contains(&offset),
                                 |el| {
                                     el.child(
-                                        div().text_color(ui::MUTED).text_size(px(12.)).child(label),
+                                        div()
+                                            .text_color(ui::MUTED)
+                                            .text_size(ui::pt(12.))
+                                            .child(label),
                                     )
                                 },
                             )
@@ -1115,10 +1133,18 @@ impl Live {
                         TextViewState::markdown(&shown.text, cx)
                     });
                     let watched = self.reveal.watches(block);
+                    let old = window.use_keyed_state(("live-found", index), cx, |_, _| Vec::new());
+                    let changed = *old.read(cx) != found;
                     state.update(cx, |state, cx| {
                         state.set_text(&shown.text, cx);
                         state.set_hit_testable(watched, cx);
+                        if changed {
+                            mark(state, &shown, &found, cx);
+                        }
                     });
+                    if changed {
+                        old.update(cx, |old, _| *old = found);
+                    }
                     if watched {
                         let (range, repeated) = section.body.place(part);
                         self.reveal.add_row(reveal::Row {
@@ -1161,6 +1187,10 @@ impl Live {
                             let folder = folder();
                             move |address| links::picture(address, &folder, block)
                         })
+                        .style(match shape.table {
+                            true => table_style(),
+                            false => reply_style(),
+                        })
                         .w_full();
                     let row = row.debug_selector(|| "live-answer".into());
                     match shape.table {
@@ -1172,7 +1202,7 @@ impl Live {
                             );
                             row.relative()
                                 .child(place.absolute().size_full())
-                                .child(view.style(table_style()))
+                                .child(view)
                         }
                         false => row.child(view),
                     }
@@ -1210,10 +1240,16 @@ impl Live {
     }
 
     /// Prepares the motion for a frame, before the list lays its rows out.
-    fn begin(&mut self, bounds: Bounds<Pixels>, window: &Window, cx: &App) {
+    fn begin(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let scale = text_size::scale(cx);
+        let rescaled = std::mem::replace(&mut self.scale, scale) != scale;
+        if rescaled {
+            self.list.remeasure();
+        }
+        let resized = rescaled || self.drift.borrow().viewport().size.width != bounds.size.width;
+        let jumped = self.land(bounds, window, cx);
         let mouse = window.mouse_position();
         let height = f32::from(bounds.size.height);
-        let resized = self.drift.borrow().viewport().size.width != bounds.size.width;
         let frame = Frame {
             now: cx.background_executor().now(),
             focus_y: match bounds.contains(&mouse) {
@@ -1221,7 +1257,7 @@ impl Live {
                 false => height * 0.45,
             },
             following: self.list.is_following_tail(),
-            still: self.scrub.is_some() || resized || reduce_motion(cx),
+            still: self.scrub.is_some() || resized || jumped || reduce_motion(cx),
         };
         self.drift.borrow_mut().begin(bounds, frame);
         if resized {
@@ -1364,8 +1400,8 @@ impl Live {
                         .py(px(5.))
                         .bg(ui::RAISED)
                         .text_color(ui::STRONG)
-                        .text_size(px(12.))
-                        .line_height(px(18.))
+                        .text_size(ui::pt(12.))
+                        .line_height(ui::pt(18.))
                         .child(SharedString::from(title.to_owned())),
                 )
                 .child(div().h(px(2.)).w(px(31.)).bg(ui::ACCENT)),
@@ -1376,6 +1412,8 @@ impl Live {
     fn map(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let view = cx.entity();
         let drift = self.drift.clone();
+        let column = COLUMN * text_size::scale(cx);
+        let marks = self.match_rows();
         let drag = cx.listener(|this, event: &MouseMoveEvent, _, cx| {
             if event.dragging() {
                 this.drag_map(event.position, cx);
@@ -1390,7 +1428,7 @@ impl Live {
             move |bounds, window, cx| view.update(cx, |live, cx| live.begin(bounds, window, cx)),
             move |bounds, _, window, cx| {
                 let width = f32::from(bounds.size.width);
-                let gutter = ((width - COLUMN) / 2.).max(GUTTER);
+                let gutter = ((width - column) / 2.).max(GUTTER);
                 let rail = Bounds::from_corners(
                     point(bounds.right() - px(gutter), bounds.top()),
                     bounds.bottom_right(),
@@ -1400,6 +1438,7 @@ impl Live {
                     && mouse.x >= bounds.right() - px(MAP_WIDTH)
                     && !reduce_motion(cx);
                 drift.borrow().paint(rail, hovered, window);
+                drift.borrow().paint_marks(&marks, rail, window);
                 window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture {
                         press(event, window, cx);
@@ -1486,6 +1525,7 @@ impl Render for Live {
                         ),
                 )
             })
+            .children(self.find_bar(cx))
             .children(self.asked_card(cx).map(|card| {
                 div()
                     .absolute()
@@ -1520,11 +1560,34 @@ impl Render for Live {
     }
 }
 
+/// Marks what a search found in a row of a reply.
+fn mark(
+    state: &mut TextViewState,
+    shown: &Shown,
+    found: &[Found],
+    cx: &mut Context<TextViewState>,
+) {
+    let text = state.rendered_text();
+    let marks = found.iter().filter_map(|(place, here)| {
+        let source = shown.at(place.start, Side::After)..shown.at(place.end, Side::Before);
+        let place = text.range_for_source(source)?;
+        Some(RangeHighlight::new(place, found_ground(*here)))
+    });
+    let marks: Vec<_> = marks.collect();
+    // Places that no longer fit the text are not worth a word.
+    let _ = state.set_range_highlights(marks, cx);
+}
+
+/// The library gives code a size in pixels, which would stay when the text around it grows.
+fn reply_style() -> TextViewStyle {
+    TextViewStyle::default().code_block(StyleRefinement::default().text_size(ui::pt(13.)))
+}
+
 /// A table that is too wide scrolls, instead of breaking the numbers in its cells.
 fn table_style() -> TextViewStyle {
     let mut table = StyleRefinement::default();
     table.overflow.x = Some(Overflow::Scroll);
-    TextViewStyle::default()
+    reply_style()
         .table(table)
         .table_cell(StyleRefinement::default().text_color(ui::TEXT))
 }
@@ -1532,6 +1595,8 @@ fn table_style() -> TextViewStyle {
 #[cfg(test)]
 #[cfg(target_os = "macos")]
 mod film;
+#[cfg(test)]
+mod reading_tests;
 #[cfg(test)]
 mod reveal_tests;
 #[cfg(test)]

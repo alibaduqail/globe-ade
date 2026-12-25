@@ -24,13 +24,13 @@ impl Chat {
             .child(
                 div()
                     .text_color(ui::MUTED)
-                    .text_size(px(13.))
+                    .text_size(ui::pt(13.))
                     .font_weight(FontWeight::MEDIUM)
                     .child(self.thread.choice().provider.name()),
             )
             .child(
                 div()
-                    .text_size(px(28.))
+                    .text_size(ui::pt(28.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("What are we working on?"),
             );
@@ -43,7 +43,7 @@ impl Chat {
                 div()
                     .truncate()
                     .text_ellipsis_start()
-                    .text_size(px(12.))
+                    .text_size(ui::pt(12.))
                     .text_color(ui::MUTED)
                     .child(ui::path(&self.working_directory())),
             )
@@ -63,6 +63,7 @@ impl Chat {
         let focus = draft.focus_handle(cx);
         let root = div()
             .debug_selector(|| "composer".into())
+            .key_context("Conversation")
             .group_drag_over::<ExternalPaths>(CHAT, |s| s.border_color(ui::ACCENT))
             // All of the box is the place to write. The buttons in it keep their
             // presses, and the pane around it would take the focus.
@@ -95,7 +96,7 @@ impl Chat {
                             .unwrap_or_default()
                     })
                     .w_full()
-                    .text_size(px(15.)),
+                    .text_size(ui::pt(15.)),
             )
             .child(self.composer_row(cx))
     }
@@ -195,7 +196,7 @@ impl Chat {
             .flex_col()
             .when(empty, |body| body.flex_1().min_h_0())
             .w_full()
-            .max_w(px(900.))
+            .max_w(ui::pt(900.))
             .px(inset)
             .pb(inset)
             .gap(px(10.));
@@ -217,9 +218,9 @@ impl Chat {
                 div()
                     .id("error")
                     .debug_selector(|| "thread-error".into())
-                    .max_h(px(65.))
+                    .max_h(ui::pt(65.))
                     .overflow_y_scroll()
-                    .text_size(px(13.))
+                    .text_size(ui::pt(13.))
                     .text_color(ui::DANGER)
                     .child(error),
             );
@@ -242,7 +243,7 @@ impl Chat {
                     .flex()
                     .items_center()
                     .gap(px(10.))
-                    .text_size(px(13.))
+                    .text_size(ui::pt(13.))
                     .text_color(ui::DANGER)
                     .child("Couldn’t save thread.")
                     .child(
@@ -257,7 +258,7 @@ impl Chat {
                 div()
                     .text_center()
                     .text_color(ui::MUTED)
-                    .text_size(px(13.))
+                    .text_size(ui::pt(13.))
                     .child("Archived · Restore this thread to continue."),
             );
         } else {
@@ -271,7 +272,7 @@ impl Chat {
                         .debug_selector(|| "settled-note".into())
                         .text_center()
                         .text_color(ui::MUTED)
-                        .text_size(px(13.))
+                        .text_size(ui::pt(13.))
                         .child("Settled · Your next message reopens this thread."),
                 );
             }
@@ -296,7 +297,7 @@ impl Chat {
                     }))
             })
             .child(self.header(show_tools, window, cx))
-            .child(
+            .child(ui::reading(
                 div()
                     .flex()
                     .flex_col()
@@ -308,6 +309,6 @@ impl Chat {
                         el.child(div().w_full().flex_1().min_h_0().child(live))
                     })
                     .child(body),
-            )
+            ))
     }
 }

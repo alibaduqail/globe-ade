@@ -2,9 +2,10 @@ use crate::{
     environment::Note,
     graph::Graph,
     history::Record,
-    live::{Live, OpenFile},
+    live::{Live, Look, OpenFile},
     model_picker::ModelPicker,
     models::{Catalog, Model},
+    text_size::TextSize,
 };
 use globe_core::session::RequestId;
 use globe_engine::{
@@ -279,6 +280,13 @@ impl Chat {
             chat.open_file(file.path.clone(), file.line, window, cx);
         })
         .detach();
+        cx.subscribe(&live, |chat, live, _: &Look, cx| {
+            let session = chat.thread.read(|thread| thread.record().session.clone());
+            live.update(cx, |live, cx| live.look(session, cx));
+        })
+        .detach();
+        cx.observe_global::<TextSize>(|chat, _| chat.resize_card())
+            .detach();
         Shown { draft, live, focus }
     }
 

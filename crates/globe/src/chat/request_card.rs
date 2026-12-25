@@ -64,6 +64,23 @@ pub(super) enum Scroll {
     Rows(ListState),
 }
 
+impl Chat {
+    /// The rows of a long request were measured for another text size.
+    pub(super) fn resize_card(&self) {
+        if let Some(Card {
+            body:
+                Body::Permission {
+                    scroll: Scroll::Rows(list),
+                    ..
+                },
+            ..
+        }) = &self.card
+        {
+            list.remeasure();
+        }
+    }
+}
+
 impl Scroll {
     /// Moves on by less than a screen, so that no line goes by unseen.
     pub fn read_on(&self) {
@@ -283,7 +300,7 @@ impl Row {
                 .text_color(ui::STRONG)
                 .child(titled(text, name.as_ref(), window, cx)),
             Self::Says(text, shade) => row.text_color(*shade).child(text.clone()),
-            Self::Piece(piece, _) => row.child(piece.view(cx)),
+            Self::Piece(piece, _) => row.child(piece.view(&[], cx)),
             Self::Offer(text) => row
                 .debug_selector(|| "session-offer".into())
                 .mt(px(4.))

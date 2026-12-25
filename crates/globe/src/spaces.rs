@@ -1,4 +1,7 @@
-use crate::{icon::Icon, models::Model, placement::Placement, saved_file, theme::Theme};
+use crate::{
+    icon::Icon, models::Model, motion::Motion, placement::Placement, saved_file,
+    text_size::TextSize, theme::Theme,
+};
 use gpui::{BackgroundExecutor, Pixels, ScrollDelta, ScrollEvent, TouchPhase, px};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -71,6 +74,10 @@ pub struct Settings {
     /// Whether to tell the user about threads while they are in another app.
     #[serde(default = "yes")]
     pub notify: bool,
+    #[serde(default)]
+    pub text_size: TextSize,
+    #[serde(default)]
+    pub motion: Motion,
 }
 
 fn yes() -> bool {
@@ -92,6 +99,8 @@ impl Default for Settings {
             window: None,
             removed: Vec::new(),
             notify: yes(),
+            text_size: TextSize::default(),
+            motion: Motion::default(),
         }
     }
 }

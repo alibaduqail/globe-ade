@@ -74,9 +74,9 @@ fn names<'a>(files: impl ExactSizeIterator<Item = &'a PathBuf>) -> String {
 fn note(id: &'static str, text: String, color: ui::Shade) -> Div {
     div()
         .debug_selector(move || id.into())
-        .max_w(px(620.))
-        .text_size(px(13.))
-        .line_height(px(19.))
+        .max_w(ui::pt(620.))
+        .text_size(ui::pt(13.))
+        .line_height(ui::pt(19.))
         .text_color(color)
         .child(text)
 }
@@ -309,6 +309,7 @@ impl Chat {
         let bar = div()
             .debug_selector(|| "bring-bar".into())
             .flex()
+            .flex_wrap()
             .flex_shrink_0()
             .items_center()
             .gap(px(8.))
@@ -317,8 +318,9 @@ impl Chat {
             .rounded(px(12.))
             .border_1()
             .border_color(ui::BORDER)
-            .text_size(px(13.));
-        let says = |text: String| div().flex_1().min_w_0().child(text);
+            .text_size(ui::pt(13.));
+        // Larger text puts the buttons on a line of their own.
+        let says = |text: String| div().flex_1().min_w(ui::pt(200.)).child(text);
         let close = |label: &'static str| {
             button("bring-close", label)
                 .small()
@@ -391,7 +393,7 @@ impl Chat {
                     says(why.clone())
                         .id("bring-failed")
                         .debug_selector(|| "bring-failed".into())
-                        .max_h(px(90.))
+                        .max_h(ui::pt(90.))
                         .overflow_y_scroll()
                         .text_color(ui::DANGER),
                 )

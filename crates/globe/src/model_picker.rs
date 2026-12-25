@@ -1015,6 +1015,8 @@ impl Render for ModelPicker {
                                         .appearance(false)
                                         .bordered(false)
                                         .cleanable(true)
+                                        // As the rest of the panel, at any text size.
+                                        .text_size(px(14.))
                                         .aria_label("Search or type a model ID"),
                                 ),
                             ),

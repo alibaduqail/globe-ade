@@ -421,7 +421,7 @@ fn app_icon_persists_across_spaces_and_theme_resets(cx: &mut TestAppContext) {
     let storage = tempfile::tempdir().unwrap();
     let file = storage.path().join("spaces.json");
     shell.update(cx, |s, _| s.preferences = Some(file.clone()));
-    cx.simulate_resize(size(px(1240.), px(820.)));
+    cx.simulate_resize(size(px(1240.), px(1000.)));
     cx.run_until_parked();
     add_project(cx);
     click(cx, "settings");
@@ -850,6 +850,7 @@ mod first_run;
 mod keyboard;
 mod leave;
 mod lifecycle;
+mod reading;
 mod safety;
 mod sidebar;
 mod split;

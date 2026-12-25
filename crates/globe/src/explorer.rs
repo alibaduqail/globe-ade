@@ -11,7 +11,7 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 use gpui_component::input::{
-    Editor, EditorState, Enter, Input, InputEvent, InputState, MoveDown, MoveUp,
+    Editor, EditorState, Enter, Input, InputEvent, InputState, MoveDown, MoveUp, Search,
 };
 use std::{
     ops::Range,
@@ -170,6 +170,21 @@ impl Explorer {
         }
     }
 
+    /// Goes to the search of what is on screen: the words of a file, or the files.
+    pub(crate) fn find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.preview.as_ref().map(|opened| &opened.view) {
+            Some(Some(View::Text(editor))) => {
+                editor.focus_handle(cx).focus(window, cx);
+                window.dispatch_action(Box::new(Search), cx);
+            }
+            Some(_) => self.back(window, cx),
+            None => self.search.update(cx, |search, cx| {
+                search.select_all(window, cx);
+                search.focus(window, cx);
+            }),
+        }
+    }
+
     /// The folder has a new list.
     fn listed(&mut self, cx: &mut Context<Self>) {
         let listing = self.folder.read(cx).listing.clone();
@@ -306,6 +321,7 @@ impl Explorer {
             let mut editor = EditorState::new(window, cx)
                 .line_number(true)
                 .soft_wrap(wrap)
+                .searchable(true)
                 .placeholder("Empty file")
                 .default_value(text);
             if let Some(line) = line {
@@ -443,7 +459,7 @@ impl Explorer {
             .flex()
             .items_center()
             .w_full()
-            .h(px(33.))
+            .h(ui::pt(33.))
             .px(px(10.))
             .gap(px(6.))
             .rounded(px(7.))
@@ -454,7 +470,7 @@ impl Explorer {
             })
             .child(
                 div()
-                    .w(px(14.))
+                    .w(ui::pt(14.))
                     .text_color(ui::ACCENT)
                     .child(match (entry.folder, link) {
                         (true, _) => "▸",
@@ -549,7 +565,7 @@ impl Explorer {
                 .flex_shrink_0()
                 .px(px(18.))
                 .py(px(8.))
-                .text_size(px(12.))
+                .text_size(ui::pt(12.))
                 .text_color(ui::WARNING)
                 .child(text)
         });
@@ -671,8 +687,8 @@ impl Explorer {
                 div()
                     .debug_selector(|| "explorer-note".into())
                     .flex_1()
-                    .min_w(px(150.))
-                    .text_size(px(12.))
+                    .min_w(ui::pt(150.))
+                    .text_size(ui::pt(12.))
                     .text_color(if opened.cut { ui::WARNING } else { ui::MUTED })
                     .child(opened.note.clone()),
             )
@@ -782,7 +798,7 @@ impl Explorer {
                     .bordered(false)
                     .h(relative(1.))
                     .font_family(ui::code(cx))
-                    .text_size(px(12.))
+                    .text_size(ui::pt(12.))
                     .aria_label("File preview"),
             ),
         };
@@ -822,7 +838,7 @@ impl Render for Explorer {
         .overflow_hidden()
         .flex()
         .flex_col()
-        .text_size(px(13.))
+        .text_size(ui::pt(13.))
         .text_color(ui::STRONG)
     }
 }
@@ -832,7 +848,7 @@ fn bar() -> Div {
         .flex()
         .flex_shrink_0()
         .items_center()
-        .h(ui::HEADER)
+        .h(ui::pt(44.))
         .px(px(12.))
         .gap(px(8.))
 }

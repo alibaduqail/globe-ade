@@ -5,6 +5,15 @@ use globe_core::git::Area;
 use gpui::{prelude::*, *};
 
 impl Review {
+    /// Goes to the filter, which is the search of this page.
+    pub fn find(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter.update(cx, |filter, cx| {
+            filter.select_all(window, cx);
+            filter.focus(window, cx);
+        });
+        cx.notify();
+    }
+
     /// Closes what is smaller than the page, and says whether there was any.
     pub fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if matches!(self.phase, Phase::Confirm { .. }) {

@@ -638,6 +638,8 @@ impl Shell {
         }
         controls
             .child(self.dither_control(theme, compact, cx))
+            .child(self.text_size_row(cx))
+            .child(self.motion_row(cx))
             .when(!cfg!(target_os = "linux"), |view| {
                 view.child(self.icon_picker(compact, cx))
             })
@@ -747,8 +749,8 @@ fn shortcuts_view(cx: &App) -> Div {
         .children(sections)
         .when(cfg!(target_os = "linux"), |list| {
             list.child(div().text_color(ui::MUTED).child(
-                "In the terminal, Ctrl+K, N, J, Q, S, Z and / belong to the program that runs \
-                 there. Add Shift to K, N, J and Q to reach Globe.",
+                "In the terminal, Ctrl+F, G, K, N, J, Q, S, Z and / belong to the program that \
+                 runs there. Add Shift to F, K, N, J and Q to reach Globe.",
             ))
         })
 }

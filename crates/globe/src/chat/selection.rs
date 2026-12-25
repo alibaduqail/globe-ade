@@ -114,11 +114,13 @@ impl Chat {
                 None => title.clone(),
             };
             // The level's name is the first thing to go. The small slider still shows it.
+            let rem = window.rem_size();
+            let sized = |size: f32| ui::pt(size).to_pixels(rem);
             let taken = match &permissions {
-                Some(_) => permissions::SMALL + GAP,
+                Some(_) => sized(permissions::SMALL) + GAP,
                 None => Pixels::ZERO,
             };
-            let named = level.filter(|_| room.width - taken >= px(250.));
+            let named = level.filter(|_| room.width - taken >= sized(250.));
             let pill = div()
                 .id("choose-model")
                 .debug_selector(|| "choose-model".into())
@@ -126,21 +128,21 @@ impl Chat {
                 .aria_label(label)
                 .relative()
                 .min_w_0()
-                .h(px(30.))
+                .h(ui::pt(30.))
                 .flex()
                 .items_center()
                 .gap(px(7.))
                 .pl(px(9.))
                 .pr(px(11.))
                 .rounded_full()
-                .text_size(px(13.))
+                .text_size(ui::pt(13.))
                 .bg(if picker.is_some() {
                     ui::SELECTED
                 } else {
                     ui::HOVER
                 })
                 .children(picker.as_ref().map(popover))
-                .child(logo::mark(model.provider, px(14.)))
+                .child(logo::mark(model.provider, ui::pt(14.)))
                 .child(
                     div()
                         .min_w_0()
@@ -154,7 +156,7 @@ impl Chat {
                         div()
                             .mx(px(2.))
                             .w(px(1.))
-                            .h(px(13.))
+                            .h(ui::pt(13.))
                             .flex_shrink_0()
                             .bg(ui::BORDER),
                     )
@@ -178,7 +180,7 @@ impl Chat {
                         })
                 });
             // The model keeps its room, so the permissions show their icon alone in a narrow pane.
-            let permissions = permissions.map(|button| button(room.width >= px(420.), window));
+            let permissions = permissions.map(|button| button(room.width >= sized(420.), window));
             div()
                 .size_full()
                 .flex()
@@ -229,7 +231,7 @@ impl Chat {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .text_size(px(12.))
+                    .text_size(ui::pt(12.))
                     .text_color(ui::MUTED)
                     .flex_shrink_0()
                     .child(div().min_w_0().flex_1().child(says))
@@ -254,7 +256,7 @@ impl Chat {
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .text_size(px(12.))
+                .text_size(ui::pt(12.))
                 .text_color(ui::MUTED)
                 .flex_shrink_0()
                 .child(

@@ -20,7 +20,7 @@ use std::{
 const SETTLE: &str = "secondary-shift-s";
 const UNDO: &str = "secondary-z";
 
-fn window(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
+pub(super) fn window(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
     let (shell, w) = setup(cx);
     w.update(|_, cx| cx.set_reduce_motion(true));
     w.simulate_resize(size(px(1320.), px(840.)));
@@ -29,7 +29,7 @@ fn window(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
 }
 
 /// A tool opens once Git has been asked about the folder.
-fn wait_for(w: &mut VisualTestContext, selector: &'static str) {
+pub(super) fn wait_for(w: &mut VisualTestContext, selector: &'static str) {
     let deadline = Instant::now() + Duration::from_secs(30);
     while w.debug_bounds(selector).is_none() {
         assert!(Instant::now() < deadline, "no {selector}");
@@ -39,7 +39,7 @@ fn wait_for(w: &mut VisualTestContext, selector: &'static str) {
 }
 
 /// Lists saved threads in the first space, the first one on screen.
-fn list(shell: &Entity<Shell>, w: &mut VisualTestContext, titles: &[&str]) {
+pub(super) fn list(shell: &Entity<Shell>, w: &mut VisualTestContext, titles: &[&str]) {
     w.update(|window, cx| {
         shell.update(cx, |s, cx| {
             let root = s.spaces[0].project.root.clone();
@@ -66,7 +66,7 @@ fn list(shell: &Entity<Shell>, w: &mut VisualTestContext, titles: &[&str]) {
     w.run_until_parked();
 }
 
-fn selected(shell: &Entity<Shell>, w: &VisualTestContext) -> Entity<Chat> {
+pub(super) fn selected(shell: &Entity<Shell>, w: &VisualTestContext) -> Entity<Chat> {
     shell.read_with(w, |s, _| {
         let space = &s.spaces[s.active];
         space.threads[space.selected].clone()
@@ -294,7 +294,7 @@ fn the_list_of_shortcuts_opens_from_a_key_and_the_command_bar(cx: &mut TestAppCo
     w.update(|_, cx| {
         let rows = crate::shell::shortcuts::list(cx);
         let rows: Vec<_> = rows.into_iter().flat_map(|(_, rows)| rows).collect();
-        assert_eq!(rows.len(), 22);
+        assert_eq!(rows.len(), 34);
         for (what, keys) in rows {
             assert!(
                 !keys.is_empty() && keys.iter().all(|k| !k.is_empty()),
@@ -324,10 +324,13 @@ fn on_linux_the_terminal_keeps_its_keys(cx: &mut TestAppContext) {
     w.simulate_keystrokes("ctrl-j");
     wait_for(w, "terminal-pane");
     let threads = shell.read_with(w, |s, _| s.spaces[0].threads.len());
-    w.simulate_keystrokes("ctrl-k ctrl-n ctrl-s ctrl-j ctrl-z ctrl-/");
+    w.simulate_keystrokes(
+        "ctrl-k ctrl-n ctrl-s ctrl-j ctrl-z ctrl-/ ctrl-f ctrl-home pageup alt-up",
+    );
     assert!(w.debug_bounds("palette").is_none());
     assert!(w.debug_bounds("sidebar").is_some());
     assert!(w.debug_bounds("terminal-pane").is_some());
+    assert!(w.debug_bounds("find-bar").is_none());
     assert!(w.debug_bounds("settings-panel").is_none());
     assert_eq!(
         shell.read_with(w, |s, _| s.spaces[0].threads.len()),

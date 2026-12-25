@@ -11,7 +11,7 @@ use gpui::{prelude::*, *};
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 
 /// The width of the button without its label.
-pub(super) const SMALL: Pixels = px(30.);
+pub(super) const SMALL: f32 = 30.;
 /// Space kept between the menu and the window's edge.
 const MARGIN: Pixels = px(8.);
 const WARNING: u32 = 0xffcc81;
@@ -49,7 +49,7 @@ fn mark(permissions: Permissions) -> Svg {
     };
     svg()
         .data(icon)
-        .size(px(14.))
+        .size(ui::pt(14.))
         .flex_shrink_0()
         .text_color(rgb(color))
 }
@@ -150,9 +150,9 @@ impl Chat {
             PopupMenuItem::element(move |_, _| {
                 div()
                     .debug_selector(|| "bypass-warning".into())
-                    .w(px(320.))
+                    .w(ui::pt(320.))
                     .py(px(6.))
-                    .text_size(px(13.))
+                    .text_size(ui::pt(13.))
                     .text_color(ui::TEXT)
                     .whitespace_normal()
                     .child(warning.clone())
@@ -236,14 +236,14 @@ impl Chat {
                 .when(menu.is_none(), |button| button.tooltip(Tip::view(tip)))
                 .relative()
                 .flex_shrink_0()
-                .h(px(30.))
-                .min_w(SMALL)
+                .h(ui::pt(30.))
+                .min_w(ui::pt(SMALL))
                 .flex()
                 .items_center()
                 .justify_center()
                 .gap(px(6.))
                 .rounded_full()
-                .text_size(px(13.))
+                .text_size(ui::pt(13.))
                 .text_color(rgb(if permissions == Permissions::Bypass {
                     WARNING
                 } else {
@@ -298,21 +298,26 @@ fn row(permissions: Permissions, provider: Provider, chosen: bool) -> Div {
                 .min_w_0()
                 .child(
                     div()
-                        .text_size(px(13.))
+                        .text_size(ui::pt(13.))
                         .font_weight(FontWeight::MEDIUM)
                         .child(name(permissions)),
                 )
                 .child(
                     div()
                         .truncate()
-                        .text_size(px(12.))
+                        .text_size(ui::pt(12.))
                         .text_color(rgb(0xaaa7b7))
                         .child(detail(permissions, provider)),
                 ),
         )
-        .child(div().size(px(14.)).flex_shrink_0().when(chosen, |place| {
-            place.child(svg().data(CHOSEN).size(px(14.)).text_color(ACCENT))
-        }))
+        .child(
+            div()
+                .size(ui::pt(14.))
+                .flex_shrink_0()
+                .when(chosen, |place| {
+                    place.child(svg().data(CHOSEN).size(ui::pt(14.)).text_color(ACCENT))
+                }),
+        )
 }
 
 /// One answer to the question about Bypass.
@@ -324,7 +329,7 @@ fn answer(id: &'static str, text: &'static str, mark: Svg) -> Div {
         .items_center()
         .gap(px(8.))
         .py(px(5.))
-        .text_size(px(13.))
+        .text_size(ui::pt(13.))
         .font_weight(FontWeight::MEDIUM)
         .child(mark)
         .child(text)

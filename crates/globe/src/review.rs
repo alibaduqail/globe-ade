@@ -1,4 +1,5 @@
 //! One review belongs to one checkout for its whole lifetime.
+use crate::text_size::{self, TextSize};
 use globe_core::{
     git::{self, Area, Change, Changes, Lines, Preview, Stop, Target},
     readable::visible,
@@ -63,7 +64,7 @@ enum Job {
 
 /// The height of a line that doesn't wrap, which the list expects of those that
 /// weren't on screen yet. Otherwise it couldn't scroll up by a page.
-const LINE: Pixels = px(20.);
+const LINE: f32 = 20.;
 
 /// The parts of the list, in their order.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -384,6 +385,8 @@ impl Review {
             notice: None,
             notice_scroll: ScrollHandle::new(),
         };
+        cx.observe_global::<TextSize>(|review, _| review.lines.remeasure())
+            .detach();
         review.start(Job::Refresh, window, cx);
         review
     }
@@ -483,7 +486,8 @@ impl Review {
                     if let Some(now) = now {
                         Arc::make_mut(&mut snapshot.changes).files[index] = now;
                     }
-                    review.lines.reset_with_uniform_height(body.rows(), LINE);
+                    let line = px(LINE * text_size::scale(cx));
+                    review.lines.reset_with_uniform_height(body.rows(), line);
                     snapshot.body = body;
                 }
                 cx.notify();
@@ -585,7 +589,7 @@ impl Review {
         if !same {
             let top = self.lines.logical_scroll_top();
             self.lines
-                .reset_with_uniform_height(snapshot.body.rows(), LINE);
+                .reset_with_uniform_height(snapshot.body.rows(), px(LINE * text_size::scale(cx)));
             // Somebody who reads on after a refresh stays about there.
             if same_file && top.item_ix < snapshot.body.rows() {
                 self.lines.scroll_to(top);

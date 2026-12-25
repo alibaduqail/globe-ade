@@ -374,6 +374,11 @@ impl Terminal {
         all_text(&self.grid.lock())
     }
 
+    #[cfg(test)]
+    pub(crate) fn text_size(&self) -> f32 {
+        self.style.font_size
+    }
+
     pub(crate) fn set_text_size(&mut self, size: f32) {
         self.style.font_size = size;
     }

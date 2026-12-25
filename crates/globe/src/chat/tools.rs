@@ -55,6 +55,10 @@ impl Tools {
         }
     }
 
+    pub(super) fn files(&self) -> Option<Entity<crate::explorer::Explorer>> {
+        self.files.clone()
+    }
+
     /// Whether closing the tools could stop a process or lose an edit.
     pub fn in_use(&self) -> bool {
         self.terminal.is_some() || self.run.is_some()
@@ -321,7 +325,7 @@ impl Chat {
         let panel = div().flex_1().min_h_0().min_w_0().overflow_hidden();
         Some(match self.tools.active? {
             Tool::GitHub => panel.child(self.tools.github.clone()?),
-            Tool::Files => panel.child(self.tools.files.clone()?),
+            Tool::Files => panel.child(ui::reading(self.tools.files.clone()?)),
             Tool::Run => panel.child(self.tools.run.clone()?),
             Tool::Terminal => panel.child(self.tools.terminal.clone()?),
         })

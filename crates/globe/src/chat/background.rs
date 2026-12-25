@@ -26,7 +26,7 @@ impl Chat {
                 .flex_shrink_0()
                 .items_center()
                 .gap(px(6.))
-                .text_size(px(12.))
+                .text_size(ui::pt(12.))
                 .text_color(ui::MUTED)
                 .child(div().min_w_0().flex_1().truncate().child(says))
                 .child(

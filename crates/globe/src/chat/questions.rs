@@ -221,7 +221,7 @@ impl Chat {
             .child(
                 div()
                     .flex_shrink_0()
-                    .w(px(14.))
+                    .w(ui::pt(14.))
                     .child(if selected { "✓" } else { empty }),
             )
             .child(

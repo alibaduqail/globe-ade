@@ -11,9 +11,9 @@ fn branch_icon(size: f32) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
-            let scale = size / 18.;
+            let scale = f32::from(bounds.size.width) / 18.;
             let at = |x: f32, y: f32| bounds.origin + point(px(x * scale), px(y * scale));
-            let mut path = PathBuilder::stroke(px(1.5));
+            let mut path = PathBuilder::stroke(px(1.5 * scale.max(1.)));
             path.move_to(at(4., 5.));
             path.line_to(at(4., 13.));
             path.move_to(at(4., 12.));
@@ -33,7 +33,7 @@ fn branch_icon(size: f32) -> impl IntoElement {
             }
         },
     )
-    .size(px(size))
+    .size(ui::pt(size))
     .flex_shrink_0()
 }
 
@@ -50,8 +50,8 @@ impl Chat {
             .flex_shrink_0()
             .px(px(6.))
             .gap(px(6.))
-            .h(px(18.))
-            .text_size(px(12.))
+            .h(ui::pt(18.))
+            .text_size(ui::pt(12.))
             .text_color(ui::MUTED)
             .child(branch_icon(14.));
         let name = |name: String| div().min_w_0().truncate().child(name);
@@ -133,7 +133,7 @@ impl Chat {
             .max_h(px(520.))
             .max_w(px(560.))
             .gap(px(12.))
-            .text_size(px(14.))
+            .text_size(ui::pt(14.))
             .text_color(ui::STRONG)
             .child(
                 div()
@@ -143,7 +143,7 @@ impl Chat {
                     .child(branch_icon(18.))
                     .child(
                         div()
-                            .text_size(px(22.))
+                            .text_size(ui::pt(22.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("A copy for this thread"),
                     ),
@@ -152,7 +152,7 @@ impl Chat {
                 div()
                     .truncate()
                     .text_ellipsis_start()
-                    .text_size(px(12.))
+                    .text_size(ui::pt(12.))
                     .text_color(ui::MUTED)
                     .child(ui::path(&repo.root)),
             )
@@ -169,7 +169,7 @@ impl Chat {
             .child(
                 div()
                     .text_color(if repo.dirty { ui::WARNING } else { ui::MUTED })
-                    .text_size(px(13.))
+                    .text_size(ui::pt(13.))
                     .child(note),
             )
             .when_some(self.thread.error(), |s, err| {
@@ -179,7 +179,7 @@ impl Chat {
                         .debug_selector(|| "git-setup-error".into())
                         .max_h(px(45.))
                         .overflow_y_scroll()
-                        .text_size(px(13.))
+                        .text_size(ui::pt(13.))
                         .text_color(ui::DANGER)
                         .child(err),
                 )
@@ -280,7 +280,7 @@ impl Setup {
             .when(i == 0, |s| {
                 s.child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(ui::pt(12.))
                         .text_color(ui::MUTED)
                         .child("Current"),
                 )

@@ -129,7 +129,7 @@ impl Chat {
             div()
                 .debug_selector(|| "outgoing".into())
                 .w_full()
-                .max_w(px(crate::live::COLUMN))
+                .max_w(ui::pt(crate::live::COLUMN))
                 .mx_auto()
                 .flex()
                 .flex_col()
@@ -147,15 +147,15 @@ impl Chat {
                             .rounded(px(17.))
                             .rounded_br(px(5.))
                             .bg(ui::BUBBLE)
-                            .text_size(px(15.))
-                            .line_height(px(24.))
+                            .text_size(ui::pt(15.))
+                            .line_height(ui::pt(24.))
                             .text_color(ui::STRONG)
                             .child(div().line_clamp(8).child(text.clone())),
                     )
                 })
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(ui::pt(12.))
                         .text_color(ui::MUTED)
                         .child(format!("{}…", step.trim_end_matches('…'))),
                 ),
@@ -189,12 +189,13 @@ impl Chat {
             div()
                 .debug_selector(|| "again-bar".into())
                 .flex()
+                .flex_wrap()
                 .flex_shrink_0()
                 .items_center()
                 .gap(px(6.))
-                .text_size(px(12.))
+                .text_size(ui::pt(12.))
                 .text_color(ui::MUTED)
-                .child(div().min_w_0().flex_1().child(says))
+                .child(div().min_w(ui::pt(200.)).flex_1().child(says))
                 .child(
                     button("try-again", "Try again")
                         .small()

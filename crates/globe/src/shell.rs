@@ -7,10 +7,11 @@ use crate::{
     history::Record,
     icon::Icon,
     models::{Catalog, Model},
-    motion::reduce_motion,
+    motion::{self, Motion, reduce_motion},
     placement::Placement,
     press::{Fixed, Press},
     spaces::{Intent, Project, Saver, Settings, Swipe},
+    text_size::{LargerText, SmallerText, TextSize, UsualTextSize},
     theme::{self, Theme},
     ui::{self, button},
     work::{self, Part},
@@ -90,6 +91,10 @@ pub(crate) fn register_menu(cx: &mut App) {
         MenuItem::action("Next thread that needs you", NextWaiting),
         MenuItem::action("Settle or reopen thread", SettleThread),
         MenuItem::action("Toggle terminal", ToggleTerminal),
+        MenuItem::action("Find in thread…", reading::Find),
+        MenuItem::action("Larger text", LargerText),
+        MenuItem::action("Smaller text", SmallerText),
+        MenuItem::action("Usual text size", UsualTextSize),
         MenuItem::action("Import projects…", ImportProjects),
         MenuItem::action("Welcome to Globe…", ShowWelcome),
         MenuItem::action("Toggle sidebar", ToggleSidebar),
@@ -220,6 +225,8 @@ pub struct Shell {
     question: Option<leave::Question>,
     undo: Option<undo::Undo>,
     notify: notify::Notify,
+    text_size: TextSize,
+    motion: Motion,
 }
 
 impl Shell {
@@ -290,7 +297,11 @@ impl Shell {
             question: None,
             undo: None,
             notify: notify::Notify::new(settings.notify),
+            text_size: settings.text_size,
+            motion: settings.motion,
         };
+        cx.set_global(this.text_size);
+        this.motion.choose(cx);
         for project in settings.projects {
             this.insert(project, window, cx);
         }
@@ -354,10 +365,14 @@ impl Shell {
         this
     }
 
-    /// Someone who left for the system's settings may have asked for more contrast.
+    /// Someone who left for the system's settings may have asked for more contrast,
+    /// or for less motion.
     fn see(cx: &mut App) {
-        if ui::look_again() {
+        let looks = ui::look_again();
+        if looks {
             crate::live::colour_code(cx);
+        }
+        if motion::look_again(cx) || looks {
             cx.refresh_windows();
         }
     }
@@ -529,6 +544,8 @@ impl Shell {
                 sidebar_width: self.sidebar_width,
                 sidebar_collapsed: self.sidebar_collapsed,
                 notify: self.notify.on,
+                text_size: self.text_size,
+                motion: self.motion,
                 projects: self.spaces.iter().map(|s| s.project.clone()).collect(),
                 window: self.placement.clone(),
                 removed: self.removed.clone(),
@@ -1067,6 +1084,7 @@ impl Render for Shell {
             .text_color(rgb(0xf2f2f4))
             .track_focus(&self.focus)
             .children(self.question_view(cx))
+            .map(|root| Self::text_size_keys(root, cx))
             .when(
                 cfg!(target_os = "linux")
                     && matches!(window.window_decorations(), Decorations::Client { .. })
@@ -1202,6 +1220,7 @@ impl Render for Shell {
                 }));
             root = Self::keyboard(root, cx);
             root = Self::answer_keys(root, cx);
+            root = Self::reading_keys(root, cx);
         }
         let listener = cx.listener(Self::on_swipe);
         root = root.child(
@@ -1274,6 +1293,7 @@ mod pane;
 mod peek;
 mod phone;
 mod profile;
+mod reading;
 mod settings;
 mod shortcuts;
 mod sidebar;

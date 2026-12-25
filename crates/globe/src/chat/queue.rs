@@ -158,7 +158,7 @@ impl Chat {
             .flex()
             .items_center()
             .gap(px(8.))
-            .min_h(px(25.))
+            .min_h(ui::pt(25.))
             .pl(px(8.))
             .text_color(ui::MUTED)
             .child(
@@ -195,7 +195,7 @@ impl Chat {
                 .pb(px(8.))
                 .border_b_1()
                 .border_color(ui::BORDER)
-                .text_size(px(12.))
+                .text_size(ui::pt(12.))
                 .text_color(ui::TEXT)
                 .child(title)
                 .child(
@@ -206,7 +206,7 @@ impl Chat {
                         .flex()
                         .flex_col()
                         .gap(px(2.))
-                        .max_h(px(150.))
+                        .max_h(ui::pt(150.))
                         .overflow_y_scroll()
                         .children(rows),
                 )
@@ -246,7 +246,7 @@ impl Chat {
                                     .unwrap_or_default()
                             })
                             .w_full()
-                            .text_size(px(13.)),
+                            .text_size(ui::pt(13.)),
                     ),
             )
             .children(shows.map(|shows| div().flex_shrink_0().text_color(ui::MUTED).child(shows)))
@@ -287,7 +287,7 @@ fn queue_row(
         .flex_shrink_0()
         .items_center()
         .gap(px(5.))
-        .h(px(25.))
+        .h(ui::pt(25.))
         .pl(px(8.))
         .child(div().min_w_0().flex_1().truncate().child(preview.clone()))
         .children(shows.map(|shows| div().flex_shrink_0().text_color(ui::MUTED).child(shows)))

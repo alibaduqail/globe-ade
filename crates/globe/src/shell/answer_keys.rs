@@ -25,7 +25,7 @@ impl Shell {
             }))
     }
 
-    fn chat_in_front(&self, window: &Window, cx: &App) -> Option<Entity<Chat>> {
+    pub(super) fn chat_in_front(&self, window: &Window, cx: &App) -> Option<Entity<Chat>> {
         let covered = self.finder.is_some()
             || self.thread_menu.is_some()
             || self.spaces[self.active].page != Page::Chat;

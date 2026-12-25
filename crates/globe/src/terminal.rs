@@ -1,6 +1,7 @@
 //! The chat retains this pane while hidden. Dropping Rio's entity ends its PTY.
 use crate::{
     press::Fixed,
+    text_size::{self, TextSize},
     ui::{self, button},
 };
 use globe_core::{git::Checked, login_shell};
@@ -24,20 +25,11 @@ pub(crate) mod rio {
 }
 use rio::{Program, Shell, Terminal};
 
-actions!(terminal, [LargerText, SmallerText, UsualTextSize]);
-
-/// The size of the text in every terminal and in Run, for as long as Globe runs.
-struct TextSize(f32);
-impl Global for TextSize {}
+/// The size of terminal text at the usual text size.
 const USUAL_SIZE: f32 = 13.;
 
 fn text_size(cx: &App) -> f32 {
-    cx.try_global::<TextSize>()
-        .map_or(USUAL_SIZE, |size| size.0)
-}
-
-fn set_text_size(size: f32, cx: &mut App) {
-    cx.set_global(TextSize(size.clamp(9., 36.)));
+    USUAL_SIZE * text_size::scale(cx)
 }
 
 /// Keeps the text of what `terminal` finds at the size the user chose.
@@ -97,9 +89,6 @@ pub(crate) fn screen(terminal: &Entity<Terminal>) -> Div {
         .key_context("Terminal")
         .relative()
         .size_full()
-        .on_action(|_: &LargerText, _, cx| set_text_size(text_size(cx) + 1., cx))
-        .on_action(|_: &SmallerText, _, cx| set_text_size(text_size(cx) - 1., cx))
-        .on_action(|_: &UsualTextSize, _, cx| set_text_size(USUAL_SIZE, cx))
         .child(first.absolute().inset_0())
         .child(terminal.clone())
         .child(last.absolute().inset_0())
@@ -314,7 +303,7 @@ impl Render for TerminalPane {
 
 #[cfg(test)]
 mod tests {
-    use super::{TerminalAction, TerminalPane, USUAL_SIZE, text_size};
+    use super::{TerminalAction, TerminalPane, TextSize, USUAL_SIZE};
     use globe_core::git::Workspace;
     use gpui::{
         AppContext, Entity, Modifiers, MouseButton, ScrollDelta, ScrollEvent, TestAppContext,
@@ -417,13 +406,13 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_keys_for_text_size_change_every_terminal(cx: &mut TestAppContext) {
-        let (_pane, _, cx) = open(cx);
-        let size = |cx: &mut VisualTestContext| cx.update(|_, cx| text_size(cx));
-        cx.simulate_keystrokes("secondary-= secondary-= secondary--");
-        assert_eq!(size(cx), USUAL_SIZE + 1.);
-        cx.simulate_keystrokes("secondary-0");
-        assert_eq!(size(cx), USUAL_SIZE);
+    fn an_open_terminal_takes_the_size_that_all_text_has(cx: &mut TestAppContext) {
+        let (pane, _, cx) = open(cx);
+        cx.update(|_, cx| cx.set_global(TextSize::from(150)));
+        pane.read_with(cx, |pane, cx| {
+            let terminal = pane.terminal.as_ref().ok().unwrap().0.read(cx);
+            assert_eq!(terminal.text_size(), USUAL_SIZE * 1.5);
+        });
     }
 
     #[gpui::test]

@@ -29,7 +29,7 @@ fn empty_graph(cx: &mut App) -> Entity<Graph> {
     cx.new(|_| Graph::new(Theme::for_space(0)))
 }
 
-fn open(cx: &mut TestAppContext) -> (Entity<Live>, &mut VisualTestContext) {
+pub(super) fn open(cx: &mut TestAppContext) -> (Entity<Live>, &mut VisualTestContext) {
     cx.update(crate::initialize);
     let (live, cx) = cx.add_window_view(|_, cx| Live::new(empty_graph(cx), cx));
     cx.simulate_resize(size(px(820.), px(620.)));

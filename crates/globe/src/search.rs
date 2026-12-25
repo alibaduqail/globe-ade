@@ -1,6 +1,7 @@
 //! How every search in Globe compares text: the command bar, Files, the list of
 //! spaces and the files behind `@`.
 use icu_normalizer::ComposingNormalizerBorrowed;
+use std::ops::Range;
 
 /// Text in the one form that searches compare. Capitals don't count. Neither
 /// does how a letter is stored: macOS can hand out `ü` and `ガ` in two parts
@@ -40,9 +41,78 @@ pub(crate) fn rank(query: &Key, name: &Key, around: &Key) -> Option<u8> {
     }
 }
 
+/// Every place in `text` that holds the whole query, in the order of the text.
+/// The end of a line counts as a space. In `markdown`, the signs around bold
+/// words and code don't come between a word and the next, because nobody sees
+/// them.
+pub(crate) fn places(query: &Key, text: &str, markdown: bool) -> Vec<Range<usize>> {
+    let Key(query) = query;
+    let query = query.trim();
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let signs = ['*', '`'];
+    let unseen = markdown && text.contains(signs) && !query.contains(signs);
+    if text.is_ascii() && !unseen {
+        let text = text.to_ascii_lowercase().replace('\n', " ");
+        let found = text.match_indices(query);
+        return found.map(|(at, _)| at..at + query.len()).collect();
+    }
+    // The text as it is compared, and which letter each of its bytes is from.
+    let (mut compared, mut from) = (String::new(), Vec::new());
+    let mut rest = text.char_indices().peekable();
+    while let Some((start, c)) = rest.next() {
+        let mut end = start + c.len_utf8();
+        if unseen && signs.contains(&c) {
+            continue;
+        }
+        if c.is_ascii() && rest.peek().is_none_or(|(_, next)| next.is_ascii()) {
+            compared.push(if c == '\n' {
+                ' '
+            } else {
+                c.to_ascii_lowercase()
+            });
+        } else {
+            // A letter goes with the marks that are stored after it.
+            let mut letter = Key::new(&text[start..end]).0;
+            while let Some((at, next)) = rest.peek().copied().filter(|(_, c)| !c.is_ascii()) {
+                let longer = Key::new(&text[start..at + next.len_utf8()]).0;
+                if longer == letter.clone() + &Key::new(next.encode_utf8(&mut [0; 4])).0 {
+                    break;
+                }
+                (letter, end) = (longer, at + next.len_utf8());
+                rest.next();
+            }
+            compared.push_str(&letter);
+        }
+        from.resize(compared.len(), (start, end));
+    }
+    let found = compared.match_indices(query);
+    found
+        .map(|(at, _)| from[at].0..from[at + query.len() - 1].1)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Key, matches, rank};
+    use super::{Key, matches, places, rank};
+
+    #[test]
+    fn a_text_gives_the_places_of_what_is_in_it() {
+        let found = |query: &str, text: &str, markdown| -> Vec<String> {
+            let places = places(&Key::new(query), text, markdown).into_iter();
+            places.map(|place| text[place].to_owned()).collect()
+        };
+        assert_eq!(found("rye", "Rye bread, rye", false), ["Rye", "rye"]);
+        assert_eq!(found("mül", "Herr Mu\u{308}ller", false), ["Mu\u{308}l"]);
+        assert_eq!(found("ガ", "カ\u{3099}ラス", false), ["カ\u{3099}"]);
+        assert_eq!(found("k", "カ é k", false), ["k"]);
+        assert_eq!(found("two lines", "on two\nlines", false), ["two\nlines"]);
+        // Bold words read on into the next.
+        assert_eq!(found("rye bread", "**rye** bread", true), ["rye** bread"]);
+        assert_eq!(found("**rye", "**rye** bread", true), ["**rye"]);
+        assert!(found(" ", "a b", false).is_empty());
+    }
 
     #[test]
     fn a_name_matches_however_its_letters_are_stored() {

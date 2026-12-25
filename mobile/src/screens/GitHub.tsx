@@ -12,6 +12,7 @@ import {
   View,
 } from 'react-native';
 import { github, matches, repository, type Entry, type FileChange } from '../github.ts';
+import { draftKey, dropDraft, keepDraft, readDraft, type Draft } from '../githubDrafts.ts';
 import { visible } from '../present.ts';
 import { GitHubAccount, useGitHubAccount } from '../ui/Accounts.tsx';
 import { Button } from '../ui/common.tsx';
@@ -24,7 +25,15 @@ type Session = { repo: string; token: string; oauth?: boolean };
 type Props = NativeBottomTabScreenProps<HomeTabs, 'GitHub'>;
 type API = ReturnType<typeof github>;
 
-export function GitHubScreen({ route, navigation }: Props) {
+/**
+ * A tab stays mounted, and each space has its own repository. So another space
+ * starts over, or a new pull request would go to the repository of the last one.
+ */
+export function GitHubScreen(props: Props) {
+  return <Repository key={props.route.params?.space ?? ''} {...props} />;
+}
+
+function Repository({ route, navigation }: Props) {
   const { spaces } = useClient();
   const account = useGitHubAccount();
   useEffect(() => client.openList(), []);
@@ -493,11 +502,9 @@ function Write({
   branch?: string;
   close: (created?: Entry, posted?: boolean) => void;
 }) {
-  const [title, setTitle] = useState('');
-  const [body, setBody] = useState('');
-  const [base, setBase] = useState('');
-  const [head, setHead] = useState(branch ?? '');
-  const [mode, setMode] = useState('Draft');
+  const key = draftKey(session.repo, number ?? (pulls ? 'pull' : 'issue'), branch);
+  const [{ title, body, base, head, ready }, setDraft] = useState(() => readDraft(key, branch));
+  const edit = (changes: Partial<Draft>) => setDraft(keepDraft(key, changes, branch));
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const pending = useRef<AbortController | null>(null);
@@ -518,15 +525,17 @@ function Write({
     try {
       if (number) {
         await api.comment(number, body);
+        dropDraft(key);
         if (!controller.signal.aborted) close(undefined, true);
       } else {
         const result = await api.create(
           title.trim(),
           body,
           creatingPull
-            ? { head: head.trim(), base: base.trim(), draft: mode === 'Draft' }
+            ? { head: head.trim(), base: base.trim(), draft: !ready }
             : undefined,
         );
+        dropDraft(key);
         if (!controller.signal.aborted) close(result);
       }
     } catch (problem) {
@@ -545,27 +554,47 @@ function Write({
       </Text>
       {creatingPull ? (
         <>
-          <Field label="Pushed source branch" value={head} set={setHead} />
-          <Field label="Target branch" value={base} set={setBase} />
-          <Choices items={['Draft', 'Ready']} selected={mode} choose={setMode} />
+          <Field label="Pushed source branch" value={head} set={(head) => edit({ head })} />
+          <Field label="Target branch" value={base} set={(base) => edit({ base })} />
+          <Choices
+            items={['Draft', 'Ready']}
+            selected={ready ? 'Ready' : 'Draft'}
+            choose={(mode) => edit({ ready: mode === 'Ready' })}
+          />
         </>
       ) : null}
-      {!number ? <Field label="Title" value={title} set={setTitle} /> : null}
-      <Field label={number ? 'Comment' : 'Description'} value={body} set={setBody} multiline />
+      {!number ? <Field label="Title" value={title} set={(title) => edit({ title })} /> : null}
+      <Field
+        label={number ? 'Comment' : 'Description'}
+        value={body}
+        set={(body) => edit({ body })}
+        multiline
+      />
       {error ? <Text style={styles.error}>{error}</Text> : null}
       <Button
         label={action}
         tone="primary"
         disabled={!valid || busy}
         onPress={() => {
-          if (!session.token) return Alert.alert('Reconnect with a GitHub token to post.');
+          if (!session.token)
+            return Alert.alert(
+              'Sign in with GitHub or reconnect with a token to post.',
+              'Your text is kept. Open this form again to send it.',
+            );
           Alert.alert(action + '?', session.repo + (number ? '#' + number : ' · ' + title), [
             { text: 'Cancel', style: 'cancel' },
             { text: action, onPress: () => void submit() },
           ]);
         }}
       />
-      <Button label="Cancel" disabled={busy} onPress={() => close()} />
+      <Button
+        label="Cancel"
+        disabled={busy}
+        onPress={() => {
+          dropDraft(key);
+          close();
+        }}
+      />
     </>
   );
 }

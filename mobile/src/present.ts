@@ -361,8 +361,8 @@ export const PERMISSIONS = {
   manual: { label: 'Manual', meaning: 'You answer each request.' },
   auto: { label: 'Auto', meaning: 'The provider’s own reviewer answers.' },
   bypass: {
-    label: 'Bypass permissions',
-    meaning: 'Nothing is asked, even outside the project folder.',
+    label: 'Full access',
+    meaning: 'Never asks, and can do anything you can, even merge and push.',
   },
 } as const;
 

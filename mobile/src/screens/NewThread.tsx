@@ -106,8 +106,8 @@ export function NewThreadScreen({
     };
     if (settings.permissions !== 'bypass') return send();
     Alert.alert(
-      'Start with Bypass permissions?',
-      `${PERMISSIONS.bypass.meaning} The agent can change or delete anything you can.`,
+      'Start with Full access?',
+      'The agent can then run any command as you, change or delete any file you can, and merge and push. It won’t ask, and Globe can’t undo it.',
       [
         { text: 'Cancel', style: 'cancel' },
         { text: 'Start anyway', style: 'destructive', onPress: send },
@@ -223,7 +223,7 @@ export function NewThreadScreen({
             label: waiting
               ? 'Starting'
               : bypass
-                ? 'Start with Bypass permissions'
+                ? 'Start with Full access'
                 : 'Start the thread',
             disabled: !connected || !settings || waiting,
             press: start,

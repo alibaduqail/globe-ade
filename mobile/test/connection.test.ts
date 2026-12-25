@@ -39,11 +39,11 @@ test('a lost session is retried after 0.25 s', () => {
   assert.equal(failAndWait(connected()), 250);
 });
 
-test('failed attempts back off from 1 s to 300 s with a random spread', () => {
+test('failed attempts back off from 1 s to 15 s with a random spread', () => {
   for (const [random, expected] of [
-    [0, [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 128_000, 150_000, 150_000]],
-    [0.5, [1_500, 3_000, 6_000, 12_000, 24_000, 48_000, 96_000, 192_000, 225_000, 225_000]],
-    [1, [2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 128_000, 256_000, 300_000, 300_000]],
+    [0, [1_000, 2_000, 4_000, 7_500, 7_500]],
+    [0.5, [1_500, 3_000, 6_000, 11_250, 11_250]],
+    [1, [2_000, 4_000, 8_000, 15_000, 15_000]],
   ] as const) {
     const r = rig({ random: () => random });
     r.client.start();
@@ -54,17 +54,32 @@ test('failed attempts back off from 1 s to 300 s with a random spread', () => {
   }
 });
 
-test('the backoff starts over after 30 s connected, and not before', () => {
+test('a computer with no room is asked less and less often, up to 300 s', () => {
+  const r = rig();
+  r.client.start();
+  const waits = Array.from({ length: 10 }, () => {
+    r.socket().receive({ type: 'error', error: { code: 'too_many_connections', message: '' } });
+    const state = r.connection();
+    assert.equal(state.phase, 'waiting');
+    const delay = state.phase === 'waiting' ? state.retryAt - r.clock.now() : 0;
+    r.clock.advance(delay);
+    return delay;
+  });
+  assert.deepEqual(waits.slice(0, 5), [1_000, 2_000, 4_000, 8_000, 16_000]);
+  assert.deepEqual(waits.slice(-2), [150_000, 150_000]);
+});
+
+test('the backoff starts over after 5 s connected, and not before', () => {
   const r = connected();
   assert.equal(failAndWait(r), 250);
   // A computer that keeps dropping new sessions is asked less and less often.
   for (const expected of [1_000, 2_000, 4_000]) {
     r.signIn();
-    r.live(29_999);
+    r.live(4_999);
     assert.equal(failAndWait(r), expected);
   }
   r.signIn();
-  r.live(30_000);
+  r.live(5_000);
   assert.equal(failAndWait(r), 250);
   assert.equal(failAndWait(r), 1_000);
 });
@@ -126,10 +141,22 @@ test('back within 10 s, the connection is left as it is', () => {
   assert.equal(r.sockets.length, 1);
 });
 
+test('back after more than 15 s, it connects again at once', () => {
+  const r = connected();
+  openWithSnapshot(r);
+  r.client.setForeground(false);
+  r.clock.sleep(15_001);
+  r.client.setForeground(true);
+  // The computer has dropped the phone by now, so no answer may go that way.
+  assert.equal(r.sockets.length, 2);
+  assert.equal(r.connection().phase, 'connecting');
+  assert.equal(r.client.getState().open['thread-1']?.statusLive, false);
+});
+
 test('back after more than 10 s, the socket has 1.5 s to answer', () => {
   const r = connected();
   r.client.setForeground(false);
-  r.clock.sleep(600_000);
+  r.clock.sleep(15_000);
   r.client.setForeground(true);
   assert.equal(r.socket().sent.at(-1)?.op, 'ping');
   r.clock.advance(1_499);
@@ -165,10 +192,35 @@ test('the network returning retries at once', () => {
   const sockets = r.sockets.length;
   r.client.setOnline(false);
   assert.equal(r.connection().phase, 'offline');
-  r.clock.advance(3_600_000);
+  r.clock.advance(29_999);
   assert.equal(r.sockets.length, sockets);
   r.client.setOnline(true);
   assert.equal(r.sockets.length, sockets + 1);
+});
+
+test('a report of being offline that is wrong does not end the tries', () => {
+  const r = backedOff();
+  r.client.setOnline(false);
+  let sockets = r.sockets.length;
+  for (let i = 0; i < 3; i += 1) {
+    assert.equal(r.connection().phase, 'offline');
+    r.clock.advance(30_000);
+    assert.equal(r.sockets.length, ++sockets);
+    r.socket().fail();
+  }
+  r.clock.advance(30_000);
+  r.signIn();
+  r.live(5_000);
+  assert.equal(failAndWait(r), 250, 'a session proves that the phone is online');
+});
+
+test('another network starts an attempt that is under way again', () => {
+  const r = rig();
+  r.client.start();
+  r.clock.advance(3_000);
+  r.client.setOnline(true);
+  assert.equal(r.sockets.length, 2);
+  assert.equal(r.sockets[0]?.closed, true);
 });
 
 test('a network report probes a live connection instead of dropping it', () => {
@@ -265,7 +317,7 @@ test('watches open again after a send that failed while restoring them', () => {
   r.signIn();
   assert.deepEqual(
     r.socket().sent.map((m) => m.thread ?? m.op),
-    ['sign_in', 'watch_threads', 'thread-1', 'thread-2'],
+    ['sign_in', 'thread-1', 'thread-2', 'watch_threads'],
   );
 });
 

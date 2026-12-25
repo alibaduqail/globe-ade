@@ -240,6 +240,7 @@ const hostCases = {
   remove_thread: object({ watch: string, thread: string }),
   snapshot: object({ watch: string, cursor, turns: list(turn), earlier: boolean }),
   changes: object({ watch: string, cursor, changes }),
+  early_status: object({ watch: string, status }),
   status: object({ watch: string, status }),
 };
 const hostMessage = union('type', hostCases);

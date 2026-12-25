@@ -1,6 +1,6 @@
 // The few pieces every screen uses.
 
-import { useEffect, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import {
   AccessibilityInfo,
   Pressable,
@@ -12,7 +12,7 @@ import {
   type ViewStyle,
 } from 'react-native';
 import type { ClientState } from '../client.ts';
-import { spaceColors, timeLabel } from '../present.ts';
+import { canTryNow, spaceColors, timeLabel } from '../present.ts';
 import type { Space } from '../protocol.ts';
 import { Icon, type IconName } from './Icon.tsx';
 import { CHROME_SCALE, colors, type } from './theme.ts';
@@ -214,19 +214,38 @@ export function Notice({
   );
 }
 
+/** How long a wait can last before it looks stuck. */
+const LATE = 4_000;
+
+/** Whether `waiting` has been so for a few seconds. */
+function useLate(waiting: boolean): boolean {
+  const [late, setLate] = useState(false);
+  useEffect(() => {
+    setLate(false);
+    if (!waiting) return;
+    const timer = setTimeout(() => setLate(true), LATE);
+    return () => clearTimeout(timer);
+  }, [waiting]);
+  return waiting && late;
+}
+
 /** Says that what is shown may be old, and since when. */
 export function ConnectionStrip({
   state,
   live,
+  patient = false,
   retry,
 }: {
   state: ClientState;
   /** What this screen shows is up to date. */
   live: boolean;
+  /** The screen already says that it is connecting, so this waits a moment first. */
+  patient?: boolean;
   retry: () => void;
 }) {
   const { connection, host, lastContact } = state;
-  if (live) return null;
+  const late = useLate(!live);
+  if (live || (patient && !late)) return null;
   const name = host?.name ?? 'your computer';
   const what = {
     connecting: `Connecting to ${name}…`,
@@ -241,7 +260,7 @@ export function ConnectionStrip({
     lastContact && !coming ? ` Last contact ${timeLabel(lastContact, Date.now())}.` : '';
   return (
     <Notice text={what + since} tone={coming ? 'plain' : 'warning'}>
-      {connection.phase === 'waiting' || connection.phase === 'offline' ? (
+      {canTryNow(connection.phase, late) ? (
         <Button label="Try now" tone="quiet" onPress={retry} style={styles.retry} />
       ) : null}
     </Notice>

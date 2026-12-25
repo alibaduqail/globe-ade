@@ -35,8 +35,11 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   PERMISSIONS,
   STATE_COLORS,
+  TAKEN,
+  comingLabel,
   denyText,
   isAtEnd,
+  lostNotice,
   otherQueued,
   permissionNotes,
   promptRows,
@@ -49,6 +52,7 @@ import {
   type PromptAction,
   type PromptRow,
 } from '../present.ts';
+import type { ActReply } from '../acts.ts';
 import type { Answer, Item, Settings, Turn } from '../protocol.ts';
 import { createRows, replyText, type Row } from '../rows.ts';
 import { stateLabel } from '../threads.ts';
@@ -199,7 +203,7 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
     [id],
   );
   const { chosen } = route.params;
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ text: string; good?: boolean } | null>(null);
   const { groups, refresh } = useModels();
   // Model and effort are the user's choice. Permissions are the thread's.
   const settings: Settings | null =
@@ -214,7 +218,15 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
   const reason = request ? denyText(draft, replyTo.current, request.id) : undefined;
 
   const running = runningTurn(turns);
-  const stopping = running?.state === 'stopping' || status?.state === 'stopping';
+  const acts = state.acts.filter((act) => act.message.thread === id);
+  const lost = acts.find((act) => act.lost);
+  const answering = acts.flatMap(({ message }) =>
+    message.op === 'answer' && message.request === request?.id ? [message.answer.kind] : [],
+  )[0];
+  const stopping =
+    running?.state === 'stopping' ||
+    status?.state === 'stopping' ||
+    acts.some(({ message }) => message.op === 'stop' && message.turn === running?.id);
   /** The turn that was on screen when the finger went down on Stop. */
   const stopTarget = useRef<string | null>(null);
   const sentAt = useRef(0);
@@ -231,32 +243,48 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
       Keyboard.dismiss();
       follow();
     } catch {
-      setNotice('This phone couldn’t save the prompt, so it wasn’t sent. Your text is still here.');
+      setNotice({
+        text: 'This phone couldn’t save the prompt, so it wasn’t sent. Your text is still here.',
+      });
     }
   }
 
   async function answer(requestId: string, value: Answer) {
     // It may have closed since the screen was drawn.
     if (!client.getState().open[id]?.status?.requests.some((r) => r.id === requestId)) {
-      setNotice('Your answer didn’t count. The request was already answered or withdrawn.');
+      setNotice({
+        text: 'Your answer didn’t count. The request was already answered or withdrawn.',
+      });
       return;
     }
-    setNotice(null);
     if (value.kind === 'deny' && value.message !== undefined) {
       value = { kind: 'deny', message: typed.current };
     }
+    const sent = client.answer(id, requestId, value);
+    // A second tap, from before the button could show the first.
+    if (!sent) return;
+    setNotice(null);
     if (value.kind !== 'choices') {
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
     }
-    const reply = await client.answer(id, requestId, value);
-    setNotice(replyNotice(reply, 'answer'));
-    if (reply.kind === 'result' && value.kind === 'deny' && value.message) setDraft('');
+    const reply = await sent;
+    report(reply, 'answer');
+    if (reply.kind !== 'result') return;
+    if (!reply.dropped) AccessibilityInfo.announceForAccessibility(TAKEN[value.kind]);
+    if (value.kind === 'deny' && value.message) setDraft('');
   }
 
   async function stop(turn: string) {
+    const sent = client.stopTurn(id, turn);
+    if (!sent) return;
     setNotice(null);
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Heavy);
-    setNotice(replyNotice(await client.stopTurn(id, turn), 'stop'));
+    report(await sent, 'stop');
+  }
+
+  function report(reply: ActReply, what: 'answer' | 'stop') {
+    const text = replyNotice(reply, what);
+    setNotice(text === null ? null : { text, good: reply.kind === 'result' });
   }
 
   function act(action: PromptAction, row: PromptRow) {
@@ -285,10 +313,7 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
   const branch = visible(thread?.branch ?? '');
   const where = [spaceName, thread && title].filter(Boolean).join(' · ');
   /** On its way to being up to date, which the heading says. */
-  const coming =
-    !live &&
-    !gone &&
-    (state.connection.phase === 'connected' || state.connection.phase === 'connecting');
+  const coming = live || gone ? null : comingLabel(state.connection.phase);
   const word = thread ? stateLabel(status ?? thread) : '';
   const color = coming ? colors.link : thread && STATE_COLORS[status?.state ?? thread.state];
   const asks =
@@ -296,7 +321,7 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
 
   useLayoutEffect(() => {
     const heading = (
-      <Heading title={title} space={spaceName} word={coming ? 'Catching up…' : word} color={color} />
+      <Heading title={title} space={spaceName} word={coming ?? word} color={color} />
     );
     navigation.setOptions({
       title: Platform.OS === 'ios' ? '' : title,
@@ -336,7 +361,12 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
   return (
     <KeyboardAvoidingView behavior="padding" keyboardVerticalOffset={header} style={styles.screen}>
       <View style={styles.notices}>
-        <ConnectionStrip state={state} live={live || !!gone || coming} retry={client.retry} />
+        <ConnectionStrip
+          state={state}
+          live={live || !!gone}
+          patient={!!coming}
+          retry={client.retry}
+        />
         {status?.error ? <Notice text={visible(status.error)} tone="warning" /> : null}
         {gone && !archived ? (
           <Notice
@@ -425,8 +455,9 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
       </View>
 
       <View style={[styles.bottom, { paddingBottom: keyboard ? 8 : insets.bottom + 4 }]}>
+        {lost ? <Notice text={lostNotice(lost)} tone="warning" /> : null}
         {notice ? (
-          <Notice text={notice} tone="warning">
+          <Notice text={notice.text} tone={notice.good ? 'plain' : 'warning'}>
             <Button label="OK" tone="quiet" onPress={() => setNotice(null)} />
           </Notice>
         ) : null}
@@ -437,7 +468,8 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
             agent={providerName(status!.settings.model.provider)}
             where={where}
             count={status!.requests.length}
-            live={live}
+            live={view?.statusLive ?? false}
+            sending={answering}
             reason={reason}
             answer={(value) => void answer(request.id, value)}
           />

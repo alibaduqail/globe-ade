@@ -1,0 +1,18 @@
+{
+  "about": "Written by the test write_the_example in crates/globe-connect/src/alert.rs. Every key here is made up. `by` and `to` are the computer and the phone of devices.json.",
+  "alertSecret": "uImSKf2Fif6vgGhNLM8uhVi7W3bZGW3YKUa9p2YguSg",
+  "alerts": {
+    "id": 1,
+    "key": "JsTz1swxglFoUytySDDe8PxW8ip_P3xo9jSDsQ_BME8",
+    "level": "needed",
+    "sandbox": true,
+    "sig": "f64jaJFmhkNf7ErzWSn1afrOtKOxhhozxTbMlAwYUmThL_Y6f3DJWF6I0OVMq5Y4L6VI9WoiqiEyq4XDziJjAQ",
+    "token": "0000000000000000000000000000000000000000000000000000000000000000",
+    "type": "alerts"
+  },
+  "body": "{\"by\":\"qTAUs6ydR4pLm2LH5x-MP3W1AE8YBdBUoDT_Qqqm-LE\",\"to\":\"3D0pTF8mwwJy_tjrRm8wO7zSJjbMtmfZgE2U4_zB-VY\",\"at\":1800000000000,\"space\":\"space-1\",\"entry\":11,\"task\":5,\"title\":\"Codex PR tester mentioned you\",\"text\":\"@sam Should the test cover the setting of the system too?\"}",
+  "by": "qTAUs6ydR4pLm2LH5x-MP3W1AE8YBdBUoDT_Qqqm-LE",
+  "first": "lIb_Lb-qJ555xMeomL4JJ-dcht0nQcDlzh9YilGLyu0",
+  "sealed": "ovTVs5AWcs_Cd-158AyNkVIn3f8mTvQK4kdsf6RyulHaSgPEma0Itmh8bGZ73Btc_5lLD3h0hdUr7ez4g5AHhpgKmKwQYllUM1rSIp81WLxAg-IGZsNrzECaoxwKXo_fi_EBfzGLE8PqHIjgIrQ9B1aGRku8leuyKITPm06HLWHsIQzGXm12wAUj60JM9g1dLzcRidON5Gnw-6zB3Zj3k6iPJttAyIYx8vlCxxPPBOqj58VXDoq6N1beuvwqSElkN0AfeV-6uCB-CJrDMZno_10JjffwPhghYaOKNoHjx-nA5f0Q2xkIcoTx-8qQ_ca3TDSRFLBfZQ5oBwKKi2hcOh2EzZaplVqVpUY6La1fJU5d_wkZw5-SAEHjV6a-4aZNyY9n86nj2V3SuxnpPdsFWFC1-LQWpNLujJRCr_FW1UdswOA83-W0etc6OJp7R66y7ulLLA0UadsEx4RvwcpB4kIwt-pC5muIIYcKeXtDIGFT8akGaUs7_ouTk9pPHcGXlo6yub1kFjWpV1sFIkhOwJdIRhf5QKe7K27PcbB3U0bfSr4ZSNIFGEq692xE-OllF9wVoXBA3qBMBeV52AUu",
+  "to": "3D0pTF8mwwJy_tjrRm8wO7zSJjbMtmfZgE2U4_zB-VY"
+}

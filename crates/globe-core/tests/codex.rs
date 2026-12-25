@@ -430,6 +430,7 @@ fn withdrawn_request_stop_then_failed_turn() {
         "test",
         r#"
 cat <<'JSON'
+(node:7) Warning: old
 {"method":"error","params":{"threadId":"thread","turnId":"t","willRetry":true,"error":{"message":"busy","codexErrorInfo":"serverOverloaded"}}}
 {"id":5,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread","turnId":"t","itemId":"cmd","command":"pwd"}}
 {"method":"serverRequest/resolved","params":{"threadId":"thread","requestId":5}}

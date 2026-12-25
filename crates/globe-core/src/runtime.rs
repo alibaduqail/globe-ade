@@ -565,10 +565,15 @@ impl Reader {
                 Ready::Line(_) | Ready::Exit => {}
             }
             self.eof = matches!(ready, Ready::Exit | Ready::Line(0));
-            let text = std::str::from_utf8(line).map_err(Error::other)?.trim();
+            // A tool's output can hold any bytes, and one of them is no reason to
+            // lose the agent.
+            let text = String::from_utf8_lossy(line);
+            let text = text.trim();
             #[cfg(feature = "test-support")]
             assert!(text != PANIC, "a test asked for this");
-            if !text.is_empty() {
+            // Every message of either protocol is an object. Other text comes from
+            // something that the CLI loaded, such as a warning.
+            if text.starts_with('{') {
                 let content = text.to_owned();
                 line.clear();
                 return Ok(Some(Incoming::Line(content)));
@@ -672,7 +677,11 @@ async fn exchange(
             }
             Incoming::Line(line) => line,
         };
+        // A broken message could have been a request, and nobody would answer it.
         let line = claude::parse(&text).map_err(Error::other)?;
+        if let Some(refusal) = line.refusal().filter(|_| !exited.get()) {
+            write_line(&mut stdin, refusal).await?;
+        }
         if let Some(stop) = &mut stopping {
             stop.answered |= line.answers() == Some(&stop.id);
         }

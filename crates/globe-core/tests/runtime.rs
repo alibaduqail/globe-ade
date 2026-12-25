@@ -509,9 +509,55 @@ fn a_click_after_a_withdrawal_never_reaches_the_child() {
 }
 
 #[test]
+fn a_line_that_is_not_from_the_protocol_does_not_end_the_agent() {
+    let dir = tempdir().unwrap();
+    let result = common::results("text")[0].to_string();
+    let result = result.replace('\'', "'\\''");
+    let program = executable(
+        dir.path(),
+        &format!("echo '(node:7) Warning: old'\nprintf 'caf\\351\\n'\nprintf '%s\\n' '{result}'"),
+    );
+    let (_runtime, updates) = start(program, checked(dir.path()), &Session::new());
+    assert_eq!(event(&updates), Event::ProcessStarted);
+    assert!(matches!(event(&updates), Event::TurnFinished { .. }));
+}
+
+/// The recording shows that the CLI takes this answer and goes on.
+#[test]
+fn a_request_that_globe_does_not_know_is_refused_at_once() {
+    let answer = common::records("refused-request")
+        .into_iter()
+        .find(|r| r.dir == "in" && r.msg["type"] == "control_response")
+        .expect("the host refused");
+    let id = answer.msg["response"]["request_id"].as_str().unwrap();
+    let known = r#"{"subtype":"can_use_tool","tool_name":"Bash"}"#;
+    for request in [r#"{"subtype":"brand_new"}"#, known] {
+        let dir = tempdir().unwrap();
+        let line =
+            format!(r#"{{"type":"control_request","request_id":"{id}","request":{request}}}"#);
+        let program = executable(
+            dir.path(),
+            &format!(
+                "printf '%s\\n' '{line}'\nIFS= read -r msg\nprintf '%s\\n' \"$msg\" > received"
+            ),
+        );
+        let (_runtime, updates) = start(program, checked(dir.path()), &Session::new());
+        assert_eq!(event(&updates), Event::ProcessStarted);
+        assert!(matches!(event(&updates), Event::Unrecognized { .. }));
+        assert_eq!(event(&updates), Event::ProcessExited { code: Some(0) });
+        let sent = fs::read_to_string(dir.path().join("received")).unwrap();
+        let sent: serde_json::Value = serde_json::from_str(&sent).unwrap();
+        assert_eq!(sent, answer.msg);
+    }
+}
+
+#[test]
 fn malformed_output_cannot_leave_an_agent_waiting_for_permission() {
     let dir = tempdir().unwrap();
-    let program = executable(dir.path(), "echo 'not a JSON line'\nexec /bin/sleep 60");
+    let program = executable(
+        dir.path(),
+        "echo '{\"type\":\"control_request\",'\nexec /bin/sleep 60",
+    );
     let (_runtime, updates) = start(program, checked(dir.path()), &Session::new());
     assert_eq!(event(&updates), Event::ProcessStarted);
     assert!(matches!(next(&updates), Update::Error(message) if message.contains("not JSON")));

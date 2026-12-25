@@ -332,7 +332,7 @@ impl Thread {
         make: impl FnOnce(&Stop) -> Result<Worktree, String> + Send + 'static,
     ) {
         let stop = Stop::default();
-        self.error = None;
+        self.clear_error();
         self.preparing = Some(Preparation::Creating(purpose, stop.clone()));
         self.changed();
         self.effects

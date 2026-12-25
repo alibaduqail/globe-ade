@@ -25,7 +25,11 @@ pub struct Incoming(Parsed);
 #[derive(Debug)]
 enum Parsed {
     Known(Wire),
-    Unknown(String),
+    Unknown {
+        kind: String,
+        /// The id, if it is a request, which the CLI waits to have answered.
+        request: Option<String>,
+    },
 }
 
 impl Incoming {
@@ -35,6 +39,25 @@ impl Incoming {
             Parsed::Known(Wire::ControlResponse { response }) => Some(&response.request_id),
             _ => None,
         }
+    }
+
+    /// The answer to a request that this module does not know, without which the
+    /// agent would wait for ever.
+    pub(crate) fn refusal(&self) -> Option<String> {
+        let Parsed::Unknown {
+            request: Some(request),
+            ..
+        } = &self.0
+        else {
+            return None;
+        };
+        let line = HostWire::ControlResponse {
+            response: Reply::Error {
+                request_id: request.clone(),
+                error: "Globe can't answer this request.".to_owned(),
+            },
+        };
+        Some(serde_json::to_string(&line).expect("host lines hold only strings and JSON values"))
     }
 }
 
@@ -59,7 +82,12 @@ pub fn parse(line: &str) -> Result<Incoming, NotJson> {
         return Ok(Incoming(Parsed::Known(wire)));
     }
     let value: Value = serde_json::from_str(line).map_err(NotJson)?;
-    Ok(Incoming(Parsed::Unknown(kind_of(&value))))
+    let request = value["request_id"].as_str();
+    let request = request.filter(|_| value["type"] == "control_request");
+    Ok(Incoming(Parsed::Unknown {
+        kind: kind_of(&value),
+        request: request.map(str::to_owned),
+    }))
 }
 
 /// Names a line this module does not know by its discriminating fields, such
@@ -127,7 +155,7 @@ impl Decoder {
     pub fn decode(&mut self, incoming: Incoming) -> Vec<Event> {
         let wire = match incoming.0 {
             Parsed::Known(wire) => wire,
-            Parsed::Unknown(kind) => return vec![Event::Unrecognized { kind }],
+            Parsed::Unknown { kind, .. } => return vec![Event::Unrecognized { kind }],
         };
         match wire {
             Wire::System(System::Init {
@@ -633,7 +661,10 @@ pub fn parse_host_line(line: &str) -> Option<HostLine> {
             request_id,
             request: HostRequest::Interrupt,
         } => (Command::Interrupt, Some(request_id)),
-        HostWire::ControlRequest { .. } => return None,
+        HostWire::ControlRequest { .. }
+        | HostWire::ControlResponse {
+            response: Reply::Error { .. },
+        } => return None,
     };
     Some(HostLine {
         command,
@@ -1179,6 +1210,10 @@ enum Reply {
     Success {
         request_id: String,
         response: Behavior,
+    },
+    Error {
+        request_id: String,
+        error: String,
     },
 }
 

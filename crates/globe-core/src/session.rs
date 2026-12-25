@@ -652,10 +652,9 @@ impl Session {
             request,
             decision: Decision::Deny { .. },
         }) = &event
+            && let Some(call) = self.asked_about(request)
         {
-            if let Some(call) = self.asked_about(request) {
-                call.declined = true;
-            }
+            call.declined = true;
         }
         if matches!(
             event,

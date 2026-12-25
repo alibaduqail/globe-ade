@@ -13,6 +13,7 @@
 {"BlockCompleted":{"block":3,"content":{"ToolCall":{"call":"c","name":"Bash","input":{"command":"ls"}}},"aborted":false}}
 {"ToolFinished":{"call":"c","output":"a.txt","is_error":false}}
 {"RequestOpened":{"request":"r","call":"c","ask":{"Permission":{"tool":"Bash","input":{"command":"ls"},"description":null,"grants":[]}}}}
+{"RequestOpened":{"request":"w","call":"c","ask":{"Permission":{"tool":"Bash","input":{"command":"make install"},"description":null,"grants":[],"why":{"reason":"Outside","path":"/etc/hosts"}}}}}
 {"RequestOpened":{"request":"q","call":"c","ask":{"Question":{"questions":[{"text":"Which?","header":null,"options":[{"label":"A","description":"First"}],"multi_select":false}],"input":{}}}}}
 {"RequestWithdrawn":{"request":"r"}}
 {"TurnFinished":{"outcome":"Completed"}}

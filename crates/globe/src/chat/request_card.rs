@@ -85,7 +85,8 @@ pub(super) enum Row {
     /// A sentence, with a name in it that is set as code.
     Title(SharedString, Option<Range<usize>>),
     Says(SharedString, Shade),
-    Piece(Piece),
+    /// Part of a block, and whether it goes on with the row before.
+    Piece(Piece, bool),
     /// The line above what "Allow for session" covers.
     Offer(SharedString),
     Grant(SharedString, Option<SharedString>),
@@ -213,7 +214,10 @@ fn rows(
         }
         block.text = unmistakable(&block.text, block.tone);
     }
-    rows.extend(pieces(blocks).into_iter().map(Row::Piece));
+    for block in blocks {
+        let pieces = pieces(vec![block]).into_iter().enumerate();
+        rows.extend(pieces.map(|(i, piece)| Row::Piece(piece, i > 0)));
+    }
     // Under the request itself, so that a small window shows that first.
     if !asked.grants.is_empty() {
         let words = format!("“Allow for session” covers, while {provider} runs:");
@@ -239,7 +243,7 @@ impl Row {
     fn spoken(&self) -> SharedString {
         match self {
             Self::Title(text, _) | Self::Says(text, _) | Self::Offer(text) => text.clone(),
-            Self::Piece(piece) => match &piece.name {
+            Self::Piece(piece, _) => match &piece.name {
                 Some(name) => format!("{name}: {}", piece.text).into(),
                 None => piece.text.clone(),
             },
@@ -257,11 +261,11 @@ impl Row {
     /// Whether `next` goes on with the same change or the same text, so that no
     /// gap belongs between them.
     fn runs_into(&self, next: Option<&Self>) -> bool {
-        let (Self::Piece(this), Some(Self::Piece(next))) = (self, next) else {
+        let (Self::Piece(this, _), Some(Self::Piece(next, goes_on))) = (self, next) else {
             return false;
         };
         let line = |p: &Piece| matches!(p.tone, Tone::Same | Tone::Removed | Tone::Added);
-        line(this) && line(next) || this.tone == next.tone && next.name.is_none()
+        *goes_on || line(this) && line(next)
     }
 
     fn view(&self, index: usize, next: Option<&Self>, window: &Window, cx: &App) -> Stateful<Div> {
@@ -279,7 +283,7 @@ impl Row {
                 .text_color(ui::STRONG)
                 .child(titled(text, name.as_ref(), window, cx)),
             Self::Says(text, shade) => row.text_color(*shade).child(text.clone()),
-            Self::Piece(piece) => row.child(piece.view(cx)),
+            Self::Piece(piece, _) => row.child(piece.view(cx)),
             Self::Offer(text) => row
                 .debug_selector(|| "session-offer".into())
                 .mt(px(4.))

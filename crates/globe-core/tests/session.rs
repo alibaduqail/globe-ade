@@ -1,8 +1,8 @@
 //! Reducer rules that no recording exercises.
 
 use globe_core::session::{
-    Ask, BlockContent, BlockId, BlockKind, BlockState, Command, Event, ItemContent, Outcome,
-    RequestId, Session, SessionId, Status, ToolCallId, TurnState,
+    Ask, BlockContent, BlockId, BlockKind, BlockState, Command, Decision, Event, ItemContent,
+    Outcome, RequestId, Session, SessionId, Status, ToolCallId, TurnState,
 };
 use std::sync::Arc;
 
@@ -164,4 +164,57 @@ fn a_loaded_session_still_finds_its_blocks_and_open_turns() {
     session.apply(started(10));
     assert_eq!(session.turns().len(), 4);
     assert_eq!(session.status(), Status::Working);
+}
+
+/// The transcript shows what the user chose, also after a restart. An answer to
+/// a command keeps nothing.
+#[test]
+fn a_question_keeps_what_the_user_chose() {
+    let answers = |tool: &str, input: serde_json::Value, answered: serde_json::Value| {
+        let call = ToolCallId::new("c");
+        let request = RequestId::new("r");
+        let mut session = Session::new();
+        session.apply(Event::Sent(Command::Prompt("Go".into())));
+        session.apply(Event::BlockCompleted {
+            block: serde_json::from_str("1").unwrap(),
+            content: BlockContent::ToolCall {
+                call: call.clone(),
+                name: tool.into(),
+                input: input.clone(),
+            },
+            aborted: false,
+        });
+        session.apply(Event::RequestOpened {
+            request: request.clone(),
+            call: call.clone(),
+            ask: Ask::Question {
+                questions: Vec::new(),
+                input,
+            },
+        });
+        assert_eq!(session.asking().collect::<Vec<_>>(), [&call]);
+        session.apply(Event::Sent(Command::Answer {
+            request,
+            decision: Decision::Allow { input: answered },
+        }));
+        assert_eq!(session.asking().count(), 0);
+        let saved = serde_json::to_string(&session).unwrap();
+        let session: Session = serde_json::from_str(&saved).unwrap();
+        match &session.turns()[0].items[0].content {
+            ItemContent::ToolCall(call) => call.answers.clone(),
+            other => panic!("not a call: {other:?}"),
+        }
+    };
+    let input = serde_json::json!({"questions": [
+        {"question": "When?", "options": [{"label": "16:00"}]},
+        {"question": "Bags?", "options": [{"label": "Paper"}]},
+    ]});
+    let mut answered = input.clone();
+    answered["answers"] = serde_json::json!({"When?": "16:00", "Bags?": "Paper"});
+    assert_eq!(
+        answers("AskUserQuestion", input, answered),
+        ["16:00", "Paper"]
+    );
+    let command = serde_json::json!({"command": "ls"});
+    assert!(answers("Bash", command.clone(), command).is_empty());
 }

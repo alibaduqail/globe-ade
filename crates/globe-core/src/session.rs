@@ -240,8 +240,9 @@ pub enum Ask {
         /// What allowing for the session would cover. Empty when the agent
         /// offers no such thing.
         grants: Vec<Grant>,
-        #[serde(default)]
-        why: Why,
+        /// Boxed, because it is rarely there and every event would be longer.
+        #[serde(default, skip_serializing_if = "Why::unsaid")]
+        why: Box<Why>,
     },
     /// The agent's questions, and the tool input they came in, which an answer
     /// builds on.
@@ -258,6 +259,12 @@ pub struct Why {
     pub reason: Option<String>,
     /// The path that stopped it, as when a command writes outside the folder.
     pub path: Option<String>,
+}
+
+impl Why {
+    fn unsaid(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// Something an agent offers to stop asking about until its process ends.

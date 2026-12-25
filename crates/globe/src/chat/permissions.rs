@@ -159,7 +159,7 @@ impl Chat {
             })
             .disabled(true),
             PopupMenuItem::element(|_, _| {
-                let mark = Some(mark(Permissions::Bypass));
+                let mark = mark(Permissions::Bypass);
                 answer("bypass-yes", "Turn on Bypass permissions", mark)
             })
             .accessibility_label("Turn on Bypass permissions")
@@ -170,8 +170,11 @@ impl Chat {
                 });
             }),
             // Last, where the pointer is after it chose Bypass in the menu before.
-            PopupMenuItem::element(|_, _| answer("bypass-no", "Keep asking me", None))
-                .accessibility_label("Keep asking me"),
+            PopupMenuItem::element(|_, _| {
+                let mark = mark(Permissions::Manual);
+                answer("bypass-no", "Keep asking me", mark)
+            })
+            .accessibility_label("Keep asking me"),
         ];
         self.permissions_menu("Turn on Bypass permissions?", items, window, cx);
     }
@@ -313,7 +316,7 @@ fn row(permissions: Permissions, provider: Provider, chosen: bool) -> Div {
 }
 
 /// One answer to the question about Bypass.
-fn answer(id: &'static str, text: &'static str, mark: Option<Svg>) -> Div {
+fn answer(id: &'static str, text: &'static str, mark: Svg) -> Div {
     div()
         .debug_selector(move || id.into())
         .flex()
@@ -323,7 +326,7 @@ fn answer(id: &'static str, text: &'static str, mark: Option<Svg>) -> Div {
         .py(px(5.))
         .text_size(px(13.))
         .font_weight(FontWeight::MEDIUM)
-        .children(mark)
+        .child(mark)
         .child(text)
 }
 

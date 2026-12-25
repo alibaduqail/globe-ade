@@ -351,7 +351,7 @@ impl Decoder {
                 vec![Event::RequestOpened {
                     request: RequestId::new(request_id),
                     call: ToolCallId::new(tool_use_id),
-                    ask: ask(tool_name, input, description, grants, why),
+                    ask: ask(tool_name, input, description, grants, Box::new(why)),
                 }]
             }
             Wire::ControlCancelRequest { request_id } => vec![Event::RequestWithdrawn {
@@ -586,7 +586,7 @@ fn ask(
     input: Value,
     description: Option<String>,
     grants: Vec<Grant>,
-    why: Why,
+    why: Box<Why>,
 ) -> Ask {
     if tool == QUESTION
         && let Some(questions) = questions(&input)
@@ -1136,7 +1136,7 @@ enum ControlRequest {
         blocked_path: Option<String>,
         /// Why the CLI asks, in words.
         #[serde(default)]
-        decision_reason: Value,
+        decision_reason: Box<Value>,
     },
 }
 

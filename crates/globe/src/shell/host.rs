@@ -387,7 +387,8 @@ mod tests {
             .save(&dir.path().join("spaces.json"))
             .unwrap();
             let agent = dir.path().join("agent");
-            globe_testing::script(&agent, "#!/bin/sh\nexec cat >/dev/null\n");
+            // Its output stays open. One that closes it counts as ended a second later.
+            globe_testing::script(&agent, "#!/bin/sh\nwhile read -r line; do :; done\n");
             let engine = Engine::new(Some(Worker::start(dir.path().to_owned())));
             engine.use_program(agent);
             let listener =

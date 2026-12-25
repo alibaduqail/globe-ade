@@ -1,4 +1,4 @@
-use super::{Chat, Record, Worker, click, open, wait};
+use super::{Chat, Record, Worker, begun, click, open, wait};
 use crate::{
     accounts::Provider,
     chat::Changed,
@@ -94,7 +94,7 @@ fn one_button_sends_stops_or_queues(cx: &mut TestAppContext) {
     w.simulate_input("first");
     let place = w.debug_bounds("send").unwrap();
     click(w, "send");
-    wait(&chat, w, |c| c.thread.can_queue() || !c.thread.busy());
+    wait(&chat, w, begun);
     assert_eq!(buttons(w), [false, true, false]);
     assert_eq!(w.debug_bounds("stop").unwrap(), place);
     w.simulate_input("second");
@@ -144,7 +144,7 @@ fn queued_turns_wait_for_success_and_keep_the_new_draft(cx: &mut TestAppContext)
         chat.update(w, |c, _| c.thread.use_program(program(tmp.path())));
         w.simulate_input("first");
         click(w, "send");
-        wait(&chat, w, |c| c.thread.can_queue() || !c.thread.busy());
+        wait(&chat, w, begun);
         w.simulate_input("second");
         click(w, "queue");
         assert!(w.debug_bounds("queue-bar").is_some());
@@ -194,7 +194,7 @@ fn failed_turn_leaves_followup_for_review(cx: &mut TestAppContext) {
     chat.update(w, |c, _| c.thread.use_program(script));
     w.simulate_input("first");
     click(w, "send");
-    wait(&chat, w, |c| c.thread.can_queue() || !c.thread.busy());
+    wait(&chat, w, begun);
     w.simulate_input("follow-up");
     click(w, "queue");
     fs::write(tmp.path().join("release"), "").unwrap();
@@ -233,7 +233,7 @@ fn check_submission(cx: &mut TestAppContext, queued: bool) {
     chat.update(w, |c, _| c.thread.use_program(program(tmp.path())));
     w.simulate_input("first");
     click(w, "send");
-    wait(&chat, w, |c| c.thread.can_queue() || !c.thread.busy());
+    wait(&chat, w, begun);
     let cwd = chat.read_with(w, |c, _| c.working_directory());
     if !queued {
         fs::write(cwd.join("release"), "").unwrap();
@@ -312,7 +312,7 @@ fn queue_behind_a_running_turn<'a>(
     chat.update(w, |c, _| c.thread.use_program(program(temp)));
     w.simulate_input("first");
     click(w, "send");
-    wait(&chat, w, |c| c.thread.can_queue() || !c.thread.busy());
+    wait(&chat, w, begun);
     w.simulate_input("deploy once");
     click(w, "queue");
     (chat, w)
@@ -565,7 +565,7 @@ fn a_level_reported_late_does_not_hold_back_a_queued_prompt(cx: &mut TestAppCont
     chat.update(w, |c, _| c.thread.use_program(program(tmp.path())));
     w.simulate_input("first");
     click(w, "send");
-    wait(&chat, w, |c| c.thread.can_queue() || !c.thread.busy());
+    wait(&chat, w, begun);
     w.simulate_input("second");
     click(w, "queue");
     set(w, Some("high"));
@@ -738,7 +738,7 @@ fn a_new_mode_leaves_the_running_reply_alone_and_pauses_the_queue(cx: &mut TestA
     choose(w, "permissions-bypass");
     w.simulate_input("first");
     click(w, "send");
-    wait(&chat, w, |c| c.thread.can_queue() || !c.thread.busy());
+    wait(&chat, w, begun);
     w.simulate_input("second");
     click(w, "queue");
     assert!(w.debug_bounds("permissions-next").is_none());

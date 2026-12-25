@@ -1,6 +1,6 @@
 //! Prompts written during a reply. They go out one at a time, while each reply ends well.
 
-use super::{Effect, Refusal, Thread, submission::Submission};
+use super::{Effect, Refusal, Thread, checkout::Preparation, submission::Submission};
 use crate::{
     history::{Delivered, Delivery},
     models::Catalog,
@@ -119,12 +119,18 @@ impl Thread {
     }
 
     fn queue_refusal(&self) -> Option<Refusal> {
-        if self.preparing.is_some() {
-            Some(Refusal::Busy)
-        } else if self.stopping {
+        let step = self.preparing.as_ref();
+        if self.stopping {
             Some(Refusal::Stopping)
         } else if self.record.queue.sending {
             Some(Refusal::Sending)
+        } else if step.is_some_and(Preparation::has_prompt)
+            || matches!(self.pending, Some(Command::Prompt(_)))
+        {
+            // Its reply is still to come. If it never goes out, the queue pauses.
+            None
+        } else if step.is_some() {
+            Some(Refusal::Busy)
         } else if matches!(
             // The draft may be on its way to the agent as the reason for this decline.
             self.pending,

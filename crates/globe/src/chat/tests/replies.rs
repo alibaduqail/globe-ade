@@ -96,7 +96,7 @@ impl Run {
         chat.update(w, |c, _| c.thread.use_program(agent(dir.path())));
         w.simulate_input("first");
         click(w, "send");
-        wait(&chat, w, |c| c.thread.can_queue() || !c.thread.busy());
+        wait(&chat, w, super::begun);
         let run = Self {
             dir,
             _worker: worker,

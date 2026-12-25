@@ -63,6 +63,12 @@ fn wait(chat: &Entity<Chat>, cx: &mut VisualTestContext, condition: impl Fn(&Cha
     cx.run_until_parked();
 }
 
+/// The agent has the prompt, or it came to nothing.
+fn begun(chat: &Chat) -> bool {
+    let open = |thread: &Thread| thread.record().session.turn_open();
+    chat.thread.read(open) || !chat.thread.busy()
+}
+
 /// Waits for something outside the chat, such as a file that a shell writes.
 fn wait_for(
     cx: &mut VisualTestContext,

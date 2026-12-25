@@ -1,6 +1,8 @@
 //! What is typed goes to the composer, stays there until the agent has it, and
 //! can be had again.
-use super::{Chat, Record, Worker, click, composer::program, open, wait, worktrees::project};
+use super::{
+    Chat, Record, Worker, begun, click, composer::program, open, wait, worktrees::project,
+};
 use globe_core::session::{BlockId, BlockKind, Command, Event, Outcome};
 use globe_engine::thread::Thread;
 use gpui::{
@@ -112,15 +114,24 @@ fn a_sent_prompt_leaves_the_composer_and_goes_out_once(cx: &mut TestAppContext) 
     w.executor().advance_clock(Duration::from_millis(300));
     w.run_until_parked();
     assert!(w.debug_bounds("outgoing").is_some());
+    // It can be queued already. The first one still shows and is still saved.
+    click(w, "queue");
+    assert!(w.debug_bounds("outgoing").is_some());
+    assert_eq!(kept(&chat, w), "first");
+    w.simulate_input("unsent");
     steps.close();
-    wait(&chat, w, |c| c.thread.can_queue());
+    wait(&chat, w, |c| {
+        c.thread.agent().is_some() && c.turns().len() == 1
+    });
     assert!(w.debug_bounds("outgoing").is_none());
-    assert_eq!(draft(&chat, w), "and more\n");
-    assert_eq!(kept(&chat, w), "and more\n");
+    assert_eq!(draft(&chat, w), "unsent");
+    assert_eq!(kept(&chat, w), "unsent");
     let cwd = chat.read_with(w, |c, _| c.working_directory());
     fs::write(cwd.join("release"), "").unwrap();
-    wait(&chat, w, |c| !c.thread.busy());
-    assert_eq!(prompts(&cwd).len(), 1);
+    wait(&chat, w, |c| c.turns().len() == 2 && !c.thread.busy());
+    let sent = prompts(&cwd);
+    assert_eq!(sent.len(), 2);
+    assert!(sent[0].contains("first") && sent[1].contains("and more"));
     chat.update(w, |c, _| c.shutdown());
 }
 
@@ -136,6 +147,8 @@ fn a_prompt_that_never_left_comes_back_before_what_was_typed_since(cx: &mut Test
     let steps = chat.read_with(w, |c, _| c.thread.engine().hold_steps());
     w.simulate_input("first");
     click(w, "send");
+    w.simulate_input("queued");
+    click(w, "queue");
     w.simulate_input("and more");
     click(w, "stop");
     steps.close();
@@ -143,6 +156,7 @@ fn a_prompt_that_never_left_comes_back_before_what_was_typed_since(cx: &mut Test
     assert_eq!(draft(&chat, w), "first\n\nand more");
     assert_eq!(kept(&chat, w), "first\n\nand more");
     assert!(chat.read_with(w, |c, _| c.turns().is_empty()));
+    chat.read_with(w, |c, _| assert!(c.thread.queue().paused()));
     chat.update(w, |c, _| c.shutdown());
 }
 
@@ -259,7 +273,7 @@ fn every_queued_message_can_be_changed_while_the_queue_goes_on(cx: &mut TestAppC
     chat.update(w, |c, _| c.thread.use_program(program(tmp.path())));
     w.simulate_input("first");
     click(w, "send");
-    wait(&chat, w, |c| c.thread.can_queue());
+    wait(&chat, w, begun);
     for text in ["second", "third", "fourth"] {
         w.simulate_input(text);
         click(w, "queue");
@@ -302,7 +316,7 @@ fn closing_keeps_the_words_of_a_message_that_is_being_rewritten(cx: &mut TestApp
     chat.update(w, |c, _| c.thread.use_program(program(tmp.path())));
     w.simulate_input("first");
     click(w, "send");
-    wait(&chat, w, |c| c.thread.can_queue());
+    wait(&chat, w, begun);
     w.simulate_input("second");
     click(w, "queue");
     click(w, "queue-edit-0");

@@ -442,7 +442,8 @@ impl Chat {
             let sent = self.thread.desk_if_heard(send(text.to_string()));
             if matches!(sent, Some(Ok(_))) {
                 field.update(cx, |field, cx| field.set_value("", window, cx));
-                self.outgoing = Some(resend::Outgoing::new(text.into(), cx));
+                let before = self.outgoing.take();
+                self.outgoing = Some(resend::Outgoing::new(text.into(), before, cx));
             }
             self.hear(window, cx);
             if let Some(sent) = sent {
@@ -513,9 +514,10 @@ impl Chat {
                 Notice::Taken { queued } => {
                     self.mentions = Default::default();
                     if queued {
-                        // A decline can join the queue too, and it is still in the composer.
-                        if self.outgoing.take().is_none() {
-                            self.clear_draft(window, cx);
+                        match self.outgoing.take() {
+                            Some(queued) => self.outgoing = queued.before.map(|before| *before),
+                            // A decline can join the queue too, and it is still in the composer.
+                            None => self.clear_draft(window, cx),
                         }
                         self.track_reply(cx);
                         cx.notify();

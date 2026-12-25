@@ -1,5 +1,5 @@
 //! Where the transcript is after the user sends something while reading further up.
-use super::{Chat, Record, Worker, click, composer::program, open, wait};
+use super::{Chat, Record, Worker, begun, click, composer::program, open, wait};
 use globe_core::session::{Command, Event, Outcome};
 use gpui::{Entity, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, px};
 use std::fs;
@@ -71,7 +71,7 @@ fn only_what_the_user_sends_now_moves_the_transcript(cx: &mut TestAppContext) {
     long_history(&chat, w);
     w.simulate_input("first");
     w.simulate_keystrokes("enter");
-    wait(&chat, w, |c| c.thread.can_queue());
+    wait(&chat, w, begun);
 
     // A queued follow-up shows above the composer, so the reader stays put, also when it is sent.
     scroll_up(w);
@@ -87,7 +87,7 @@ fn only_what_the_user_sends_now_moves_the_transcript(cx: &mut TestAppContext) {
     fs::remove_file(&release).unwrap();
     w.simulate_input("third");
     w.simulate_keystrokes("enter");
-    wait(&chat, w, |c| c.thread.can_queue());
+    wait(&chat, w, begun);
     w.simulate_input("fourth");
     w.simulate_keystrokes("enter");
     // The queue waits while the model picker is open, and stays paused after it.

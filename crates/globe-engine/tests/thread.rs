@@ -175,7 +175,7 @@ fn a_queued_prompt_goes_out_when_the_reply_ends() {
     let two = include_str!("../../../fixtures/claude-code/two-turns.jsonl");
     let mut owner = Owner::new(&replay(two, &[RESULT]));
     owner.submit("Reply with only the word: one.");
-    owner.run_until(Thread::can_queue);
+    owner.run_until(replying);
     owner.submit("Reply with only the word: two.");
     assert_eq!(owner.thread.queue().len(), 1);
     fs::write(owner.dir.path().join("release"), "").unwrap();
@@ -193,7 +193,7 @@ fn a_notice_about_something_else_does_not_hold_the_queue() {
     let two = include_str!("../../../fixtures/claude-code/two-turns.jsonl");
     let mut owner = Owner::new(&replay(two, &[RESULT]));
     owner.submit("Reply with only the word: one.");
-    owner.run_until(Thread::can_queue);
+    owner.run_until(replying);
     owner.submit("Reply with only the word: two.");
     owner.thread.report("Open GitHub elsewhere.".into());
     assert_eq!(owner.thread.error(), Some("Open GitHub elsewhere."));
@@ -258,7 +258,7 @@ fn a_queued_message_is_rewritten_in_its_place_while_the_others_go_on() {
     let always = once.replacen("set -eu\n", "set -eu\nwhile :; do\n", 1) + "done\n";
     let mut owner = Owner::new(&always);
     owner.submit("first");
-    owner.run_until(Thread::can_queue);
+    owner.run_until(replying);
     for text in ["second", "\n  third", "fourth"] {
         owner.submit(text);
     }
@@ -319,7 +319,7 @@ fn a_queued_prompt_that_went_out_as_globe_quit_does_not_wait_too() {
     let two = include_str!("../../../fixtures/claude-code/two-turns.jsonl");
     let mut owner = Owner::new(&replay(two, &[]));
     owner.submit("Reply with only the word: one.");
-    owner.run_until(Thread::can_queue);
+    owner.run_until(replying);
     owner.submit("Reply with only the word: two.");
     owner.run_until(|thread| thread.queue().sending() || thread.queue().is_empty());
     assert!(
@@ -397,6 +397,11 @@ fn stop_interrupts_the_reply() {
 
 const HELPERS: &str = include_str!("../../../fixtures/claude-code/background-agents.jsonl");
 const BUILD: &str = include_str!("../../../fixtures/claude-code/background-command.jsonl");
+
+/// The agent has the prompt.
+fn replying(thread: &Thread) -> bool {
+    thread.record().session.turn_open()
+}
 
 fn turns(thread: &Thread) -> usize {
     thread.record().session.turns().len()

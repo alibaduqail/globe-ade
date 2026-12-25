@@ -18,11 +18,14 @@ const SOON: Duration = Duration::from_millis(250);
 pub(super) struct Outgoing {
     pub text: String,
     late: bool,
+    /// The prompt that was on its way when this one was sent, until it is known
+    /// that this one waits in the queue.
+    pub before: Option<Box<Outgoing>>,
     _timer: Task<()>,
 }
 
 impl Outgoing {
-    pub fn new(text: String, cx: &mut Context<Chat>) -> Self {
+    pub fn new(text: String, before: Option<Self>, cx: &mut Context<Chat>) -> Self {
         let timer = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SOON).await;
             let _ = this.update(cx, |chat, cx| {
@@ -35,6 +38,7 @@ impl Outgoing {
         Self {
             text,
             late: false,
+            before: before.map(Box::new),
             _timer: timer,
         }
     }
@@ -206,7 +210,7 @@ impl Chat {
         };
         self.expect_same_models(cx);
         match self.thread.desk(Action::Submit(prompt.clone())) {
-            Ok(_) => self.outgoing = Some(Outgoing::new(prompt, cx)),
+            Ok(_) => self.outgoing = Some(Outgoing::new(prompt, None, cx)),
             Err(Refusal::Failed(_)) => cx.notify(),
             Err(_) => {}
         }

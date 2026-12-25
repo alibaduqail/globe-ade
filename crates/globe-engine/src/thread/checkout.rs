@@ -39,6 +39,17 @@ impl Preparation {
         }
     }
 
+    /// Whether a prompt goes out once this is done.
+    pub fn has_prompt(&self) -> bool {
+        match self {
+            Self::Opening(submission) => submission.is_some(),
+            Self::Recording(purpose)
+            | Self::Creating(purpose, _)
+            | Self::Saving(purpose)
+            | Self::Checking(purpose) => matches!(purpose, Some(Purpose::Prompt(_))),
+        }
+    }
+
     /// Returns the prompt if nothing was written down about it yet.
     pub fn cancel(&mut self) -> Option<Submission> {
         match self {

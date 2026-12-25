@@ -340,6 +340,7 @@ impl Record {
     pub fn bare(&self) -> bool {
         self.unsent()
             && !self.drafted()
+            && self.queue.is_empty()
             && self.untitled()
             && self.origin.is_none()
             && !self.pinned

@@ -1,0 +1,222 @@
+//! A board as a phone gets it.
+
+#![allow(clippy::unwrap_used)]
+
+use globe_engine::board::{Agent, Entry, Fact, Scene, Seen, TaskId, phone_id};
+use globe_protocol::{AuthorKind, MainState, MessageId, PostKind, limits};
+use serde_json::{Value, json};
+
+const TESTER: Agent = Agent::Task(TaskId(5));
+
+fn id(number: u32) -> MessageId {
+    let id = format!("00000000-0000-4000-8000-{number:012}");
+    id.try_into().unwrap()
+}
+
+fn posted(task: Option<u64>, text: &str) -> Fact {
+    Fact::Posted {
+        task: task.map(TaskId),
+        text: text.into(),
+        needs_user: false,
+    }
+}
+
+fn view(scene: &Scene) -> Value {
+    serde_json::to_value(scene.board.view(|_| false).unwrap()).unwrap()
+}
+
+fn news(scene: &mut Scene) -> Vec<Entry> {
+    scene.board.news()
+}
+
+#[test]
+fn a_board_says_who_waits_who_works_and_as_what() {
+    let mut scene = Scene::at_work();
+    let board = view(&scene);
+    assert_eq!(board["username"], "sam");
+    let main = json!({"kind": "main", "name": "Claude Orchestrator", "provider": "claude", "model": "claude-opus-5-6"});
+    let tester = json!({"kind": "task", "name": "Codex PR tester", "provider": "codex", "model": "gpt-6.1-terra"});
+    assert_eq!(
+        board["main"],
+        json!({"state": "running", "thread": "thread-1", "by": main})
+    );
+    assert_eq!(board["questions"][0]["by"], main);
+    assert_eq!(board["questions"][0]["options"], json!(["Violet", "Blue"]));
+    assert_eq!(board["mentions"][0]["by"], tester);
+    assert_eq!(board["mentions"][0]["task"], 5);
+    let [builder, test] = board["tasks"].as_array().unwrap().as_slice() else {
+        panic!("{board}");
+    };
+    assert_eq!(builder["branch"], "globe/add-a-dark-mode");
+    assert_eq!(
+        (&builder["replies"], &test["replies"]),
+        (&json!(0), &json!(1))
+    );
+    assert_eq!((&test["state"], &test["by"]), (&json!("working"), &tester));
+
+    let waits = scene.board.view(|thread| thread != "thread-2").unwrap();
+    assert_eq!(waits.main.state, MainState::Waiting);
+    let attention: Vec<bool> = waits
+        .tasks
+        .iter()
+        .map(|task| task.needs_attention)
+        .collect();
+    assert_eq!(attention, [false, true]);
+
+    // Writing in the task answers what was asked there.
+    scene.says(Some(TaskId(5)), "Yes.");
+    let board = view(&scene);
+    assert_eq!(board["mentions"], json!([]));
+    assert_eq!(board["questions"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn before_its_first_turn_an_agent_has_the_seat_of_the_team() {
+    let mut scene = Scene::default();
+    let board = view(&scene);
+    assert_eq!(board["main"]["state"], "idle");
+    assert_eq!(board["main"]["by"]["name"], "Claude Orchestrator");
+    assert!(board["main"].get("thread").is_none());
+    let task = json!({"seat": "codex-pr-tester", "title": "Test", "text": "Test it."});
+    scene.does(Agent::Main, "task_assign", task);
+    let board = view(&scene);
+    assert_eq!(board["tasks"][0]["by"]["name"], "Codex PR tester");
+    assert_eq!(board["tasks"][0]["by"]["provider"], "codex");
+}
+
+#[test]
+fn a_question_gets_its_answer_and_both_are_told() {
+    let mut scene = Scene::at_work();
+    let question = *scene.board.state().questions.keys().next().unwrap();
+    news(&mut scene);
+    let choice = 1;
+    let answer = Fact::Answered { question, choice };
+    scene.board.user(&phone_id(&id(1)), answer).unwrap();
+    let entries = news(&mut scene);
+    let changed = scene.board.changed(&entries[0]);
+    let [(None, asked), (None, answer)] = &changed[..] else {
+        panic!("{changed:?}");
+    };
+    assert_eq!(asked.id, question);
+    assert!(matches!(
+        asked.kind,
+        PostKind::Question {
+            choice: Some(1),
+            ..
+        }
+    ));
+    assert_eq!(answer.kind, PostKind::Answer { question, choice });
+    assert_eq!((answer.text.as_str(), &answer.post_id), ("Blue", &None));
+    // A page says the same.
+    let (page, _) = scene.board.page(None, None).unwrap();
+    assert!(page.contains(asked) && page.contains(answer));
+}
+
+#[test]
+fn only_a_post_from_a_phone_names_its_message() {
+    let mut scene = Scene::at_work();
+    let sent = phone_id(&id(2));
+    for _ in 0..2 {
+        scene
+            .board
+            .user(&sent, posted(Some(4), "Use violet."))
+            .unwrap();
+        // Also after a restart it counts once.
+        scene.restart();
+    }
+    scene.says(Some(TaskId(4)), "From the window.");
+    let (page, earlier) = scene.board.page(Some(4), None).unwrap();
+    assert!(!earlier);
+    let of: Vec<_> = page
+        .iter()
+        .filter(|post| post.by.kind == AuthorKind::User)
+        .map(|post| (post.text.as_str(), post.post_id.clone()))
+        .collect();
+    assert_eq!(
+        of,
+        [("Use violet.", Some(id(2))), ("From the window.", None)]
+    );
+}
+
+#[test]
+fn a_place_has_its_own_posts_in_pages() {
+    let mut scene = Scene::at_work();
+    let kinds = |page: Vec<globe_protocol::Post>| -> Vec<String> {
+        let kind = |post| serde_json::to_value(post).unwrap()["kind"].take();
+        page.iter()
+            .map(|post| kind(post).as_str().unwrap().into())
+            .collect()
+    };
+    let (main, _) = scene.board.page(None, None).unwrap();
+    assert_eq!(kinds(main), ["text", "task", "task", "question"]);
+    let (task, _) = scene.board.page(Some(5), None).unwrap();
+    assert_eq!(kinds(task), ["task", "note", "text"]);
+    assert_eq!(scene.board.page(Some(6), None), None);
+
+    for number in 0..60 {
+        scene.says(None, &format!("Post {number}."));
+    }
+    let (latest, earlier) = scene.board.page(None, None).unwrap();
+    assert!(earlier);
+    assert_eq!(latest.len(), limits::BOARD_POSTS);
+    assert_eq!(latest.last().unwrap().text, "Post 59.");
+    let (first, earlier) = scene.board.page(None, Some(latest[0].id)).unwrap();
+    assert!(!earlier);
+    assert_eq!(first.len() + latest.len(), 64);
+    assert!(first.last().unwrap().id < latest[0].id);
+
+    // Long ones end the page sooner.
+    for _ in 0..5 {
+        scene.says(None, &"a".repeat(limits::POST_BYTES));
+    }
+    let (long, earlier) = scene.board.page(None, None).unwrap();
+    assert_eq!((long.len(), earlier), (3, true));
+}
+
+#[test]
+fn a_removed_post_loses_its_text_and_a_long_mention_is_cut() {
+    let mut scene = Scene::at_work();
+    scene.says(None, "Never mind.");
+    let post = *scene.board.state().posts.keys().last().unwrap();
+    news(&mut scene);
+    scene.board.user("gone", Fact::Removed { post }).unwrap();
+    let entries = news(&mut scene);
+    let changed = scene.board.changed(&entries[0]);
+    assert!(changed[0].1.removed && changed[0].1.text.is_empty());
+
+    let text = format!("@sam {}", "ä".repeat(5000));
+    scene.does(TESTER, "board_post", json!({"text": text}));
+    let board = scene.board.view(|_| false).unwrap();
+    let cut = &board.mentions.last().unwrap().text;
+    assert!(cut.len() <= limits::BOARD_WAITING_BYTES && cut.ends_with('…'));
+}
+
+#[test]
+fn what_went_wrong_is_a_note_and_a_question_in_globes_words() {
+    use globe_engine::board::End::{Done, Failed};
+    let mut scene = Scene::at_work();
+    let end = |who, how| Seen::Ended {
+        who,
+        how,
+        by_user: false,
+        text: "No quota.".into(),
+    };
+    scene.sees(end(TESTER, Done));
+    scene.sees(end(Agent::Main, Failed));
+    let (task, _) = scene.board.page(Some(5), None).unwrap();
+    let last = task.last().unwrap();
+    assert_eq!(last.text, "Codex PR tester ended its turn without a report");
+    assert_eq!(
+        (last.by.kind, &last.kind),
+        (AuthorKind::Globe, &PostKind::Note)
+    );
+    let board = scene.board.view(|_| false).unwrap();
+    assert!(board.paused);
+    let (main, _) = scene.board.page(None, None).unwrap();
+    let asked = main.last().unwrap();
+    assert_eq!(asked.text, board.questions.last().unwrap().text);
+    // It stays readable once the user has gone on without an answer.
+    scene.says(None, "Go on.");
+    let (main, _) = scene.board.page(None, None).unwrap();
+    assert!(main.contains(asked));
+}

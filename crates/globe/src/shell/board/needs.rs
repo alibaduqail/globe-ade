@@ -4,7 +4,7 @@ use super::{
     Board, Need, Place,
     channel::{options, relist},
     post,
-    rows::{Answer, says},
+    rows::Answer,
     talk::Spot,
 };
 use crate::{
@@ -240,7 +240,7 @@ impl Shell {
         };
         let (text, choices) = match answer {
             Some(_) => post::asked(read, seq, &entry.fact),
-            None => (says(&entry.fact).unwrap_or_default().to_owned(), Vec::new()),
+            None => (entry.fact.says().unwrap_or_default().to_owned(), Vec::new()),
         };
         let (place, name) = match entry.task.and_then(|id| read.task(id).map(|t| (id, t))) {
             Some((id, task)) => (Place::Task(id), visible(&task.title).into_owned()),

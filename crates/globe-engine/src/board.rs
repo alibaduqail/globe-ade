@@ -12,10 +12,13 @@
 mod conductor;
 mod log;
 mod mention;
+#[cfg(feature = "test-support")]
+mod scene;
 mod state;
 #[cfg(test)]
 mod tests;
 mod tools;
+mod view;
 mod wire;
 mod words;
 
@@ -23,6 +26,8 @@ use crate::{models::Model, saved_file};
 pub use conductor::{Seen, Step};
 use globe_core::runtime::Permissions;
 use log::Log;
+#[cfg(feature = "test-support")]
+pub use scene::Scene;
 use serde::{Deserialize, Serialize};
 pub use state::{
     Agent, By, End, Entry, Fact, Main, Post, Question, Refusal, State, Task, TaskId, TaskState,
@@ -37,6 +42,7 @@ use std::{
 };
 pub use tools::{Brief, Who, tools};
 use uuid::Uuid;
+pub use view::phone_id;
 pub use wire::{Say, Told};
 
 /// An agent that the user defined for a space.

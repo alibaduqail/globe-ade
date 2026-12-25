@@ -695,7 +695,6 @@ fn branch(chat: &crate::chat::Chat) -> Option<String> {
 
 #[gpui::test]
 fn archiving_ends_the_terminal_whoever_does_it(cx: &mut TestAppContext) {
-    use globe_engine::engine::Organize;
     cx.update(crate::initialize);
     cx.executor().allow_parking();
     let temp = tempfile::tempdir().unwrap();
@@ -721,10 +720,11 @@ fn archiving_ends_the_terminal_whoever_does_it(cx: &mut TestAppContext) {
         if from_here {
             chat.update_in(w, |chat, window, cx| chat.toggle_archive(window, cx));
         } else {
-            let (engine, id) = chat.read_with(w, |chat, _| {
-                (chat.thread.engine().clone(), chat.id().to_owned())
-            });
-            engine.organize("phone", &id, Organize::Archive(true));
+            // The engine takes it for another device, and only tells the window.
+            chat.read_with(w, |chat, _| {
+                chat.thread.desk_with(|thread| thread.toggle_archive())
+            })
+            .unwrap();
         }
         wait(&chat, w, |chat| {
             chat.thread.archived() && !chat.tools.in_use()

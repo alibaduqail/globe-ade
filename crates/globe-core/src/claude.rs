@@ -18,6 +18,26 @@ use crate::session::{
     Question, RequestId, Retry, Session, SessionId, Task, TaskId, ToolCallId,
 };
 
+/// How every Claude Code of ours starts, also one that only lists models.
+///
+/// In a folder that somebody else wrote, its `.claude/settings.json` can name a
+/// command that prints the API key and a server for the requests. With `--print`
+/// the CLI uses both before the first reply and asks nobody. So only the user's
+/// own settings count. Safe mode keeps out the rest: hooks, plugins, skills, MCP
+/// servers and `CLAUDE.md`.
+pub const ARGS: [&str; 10] = [
+    "--print",
+    "--setting-sources",
+    "user",
+    "--safe-mode",
+    "--strict-mcp-config",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+];
+
 /// One stdout line, parsed. A line of a type this module does not know still
 /// parses, and decodes to [`Event::Unrecognized`].
 #[derive(Debug)]

@@ -119,6 +119,8 @@ fn play(session: &mut Session, scenario: &str) {
         args.windows(2)
             .any(|a| a == ["--permission-prompt-tool", "stdio"])
     );
+    // The settings of the folder can hold commands of whoever wrote it.
+    assert!(args.windows(2).any(|a| a == ["--setting-sources", "user"]));
     assert!(args.contains(&"--safe-mode") && args.contains(&"--strict-mcp-config"));
     assert!(!args.contains(&"--effort"));
     assert!(

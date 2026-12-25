@@ -252,7 +252,8 @@ impl Server<'_> {
             .to_str()
             .ok_or_else(|| Error::other("Codex requires a UTF-8 project path."))?;
         let mut params = json!({
-            "cwd":cwd,"sandbox":rules.sandbox,"approvalPolicy":rules.approval,"approvalsReviewer":rules.reviewer
+            "cwd":cwd,"sandbox":rules.sandbox,"approvalPolicy":rules.approval,"approvalsReviewer":rules.reviewer,
+            "config":{"projects":untrusted(&launch.cwd)}
         });
         if let Some(model) = &launch.settings.model {
             params["model"] = json!(model);
@@ -353,6 +354,24 @@ impl Server<'_> {
         })
         .await
     }
+}
+
+/// Every folder whose settings Codex would read for a thread in `cwd`, marked as
+/// one that the user doesn't trust.
+///
+/// Without this, opening a thread that may write makes Codex save the project as
+/// trusted in the user's own settings, and nobody is asked. It then starts the
+/// MCP servers, hooks and rules in the project's `.codex` folder, which are
+/// commands that somebody else may have written.
+fn untrusted(cwd: &Path) -> Value {
+    // Codex looks a folder up by the path it was given and by the real one.
+    let real = cwd.canonicalize().unwrap_or_default();
+    let folders = cwd.ancestors().chain(real.ancestors());
+    let marked = folders.filter_map(|folder| {
+        let folder = folder.to_str().filter(|folder| !folder.is_empty())?;
+        Some((folder.to_owned(), json!({"trust_level":"untrusted"})))
+    });
+    Value::Object(marked.collect())
 }
 
 fn field<'a>(object: &'a Value, key: &str) -> io::Result<&'a str> {

@@ -68,7 +68,7 @@ One JSON object per line:
 ## How the CLI was started
 
 ```sh
-claude --print --model haiku --safe-mode --strict-mcp-config \
+claude --print --model haiku --setting-sources user --safe-mode --strict-mcp-config \
   --input-format stream-json --output-format stream-json \
   --include-partial-messages --verbose
 ```
@@ -76,6 +76,8 @@ claude --print --model haiku --safe-mode --strict-mcp-config \
 `models` adds `--no-session-persistence`. Scenarios in which the host answers a request, and the two that name a permission mode, add `--permission-prompt-tool stdio`. That flag changes what the session offers. With it, `init` lists 30 tools instead of 25. The extra ones are `AskUserQuestion`, `EnterPlanMode`, `ExitPlanMode`, `SendToProject` and `SendToProjectContext`.
 
 The scenarios without an account add `--permission-prompt-tool stdio --permission-mode manual`. They run with an empty settings folder and `TZ=UTC`.
+
+`--setting-sources user` keeps out the project's own `.claude/settings.json`, which can name a command and a server that the CLI would use without asking. Recordings made up to 2026-12-25 ran without it, in folders that have no such file.
 
 `--safe-mode` and `--strict-mcp-config` turn off the user's plugins, skills, hooks, and MCP servers. A normal session in a real project will have more tools and may emit messages these files do not contain.
 

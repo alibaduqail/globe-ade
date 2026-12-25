@@ -257,18 +257,7 @@ pub fn load(provider: Provider, known: Vec<Entry>, publish: &Lists) -> Result<()
     match provider {
         Provider::Claude => ask(
             provider,
-            // Safe mode keeps the user's hooks and plugins from running just to list models.
-            &[
-                "--print",
-                "--safe-mode",
-                "--strict-mcp-config",
-                "--no-session-persistence",
-                "--input-format",
-                "stream-json",
-                "--output-format",
-                "stream-json",
-                "--verbose",
-            ],
+            &[&claude::ARGS[..], &["--no-session-persistence"]].concat(),
             publish,
             move |stdin, stdout, publish| survey(stdin, stdout, &known, publish),
         ),

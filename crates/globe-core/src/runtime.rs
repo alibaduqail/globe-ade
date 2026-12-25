@@ -321,16 +321,9 @@ fn launch(executable: &Path, cwd: &Path, protocol: &Protocol) -> io::Result<Chil
         Permissions::Bypass => "bypassPermissions",
     };
     process.args(["--permission-mode", mode]);
+    process.args(claude::ARGS);
     process.args([
-        "--print",
-        "--safe-mode",
-        "--strict-mcp-config",
-        "--input-format",
-        "stream-json",
-        "--output-format",
-        "stream-json",
         "--include-partial-messages",
-        "--verbose",
         "--permission-prompt-tool",
         "stdio",
     ]);

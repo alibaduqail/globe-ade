@@ -96,6 +96,7 @@ class Session:
                 "claude",
                 "--print",
                 "--model", MODEL,
+                "--setting-sources", "user",
                 "--safe-mode",
                 "--strict-mcp-config",
                 "--input-format", "stream-json",

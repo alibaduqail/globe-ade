@@ -220,6 +220,16 @@ JSON
         );
         assert_eq!(lines[2]["params"]["modelProvider"], "local");
         assert_eq!(lines[2]["params"]["sandbox"], "workspace-write");
+        // Codex reads settings, with commands in them, from the folder and from
+        // each one above it, unless the user is said not to trust it.
+        let real = dir.path().canonicalize().expect("real folder");
+        for folder in dir.path().ancestors().chain(real.ancestors()) {
+            let folder = folder.to_str().expect("folder");
+            assert_eq!(
+                lines[2]["params"]["config"]["projects"][folder],
+                json!({"trust_level":"untrusted"})
+            );
+        }
         if i == 1 {
             assert_eq!(lines[2]["params"]["threadId"], "thread");
         }

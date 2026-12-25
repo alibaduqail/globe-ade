@@ -398,7 +398,8 @@ mod tests {
     #[gpui::test]
     fn ending_a_terminal_asks_while_a_command_runs(cx: &mut TestAppContext) {
         let (pane, actions, cx) = open(cx);
-        enter(cx, "echo rea''dy; sleep 60");
+        // The program says it, so it has the keyboard by then.
+        enter(cx, "sh -c 'echo ready; sleep 60; :'");
         wait_for_line(&pane, cx, "ready");
         click(cx, "terminal-end");
         assert!(actions.get().is_none());

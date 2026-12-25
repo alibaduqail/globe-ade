@@ -599,8 +599,8 @@ mod tests {
     #[test]
     fn a_command_ends_while_a_process_that_left_its_group_has_the_terminal_open() {
         let tmp = tempfile::tempdir().unwrap();
-        // Job control gives the child a group of its own, which nothing ends.
-        let command = "set -m; trap '' HUP; sleep 20 & echo $! > child; echo done";
+        let command = "perl -MPOSIX -e 'setsid; open F, q(>up); close F; sleep 60' & \
+                       echo $! > child; until [ -e up ]; do sleep 0.05; done; echo done";
         let (end, _, feed) = run_in(tmp.path(), command);
         assert_eq!(end, End::Succeeded);
         assert!(feed.text().contains("done"), "{}", feed.text());
@@ -613,7 +613,7 @@ mod tests {
     fn dropping_a_runner_stops_a_shell_that_floods_the_output() {
         let tmp = tempfile::tempdir().unwrap();
         let mut runner = Runner::default();
-        let command = "touch ready; while true; do echo running; done";
+        let command = "yes running | head -5000; touch ready; while true; do echo running; done";
         let (end, text) = stopped(tmp.path(), command, move |stop| {
             runner.stop = Some(stop.clone());
             drop(runner);

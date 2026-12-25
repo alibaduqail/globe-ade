@@ -59,7 +59,7 @@ impl Thread {
                 agent.forget |= !agent.allowed.is_empty();
             }
             self.retire_agent();
-            self.error = None;
+            self.clear_error();
             self.save();
             self.changed();
         }

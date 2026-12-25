@@ -42,7 +42,7 @@ impl Thread {
         if text.trim().is_empty() {
             return Err(Refusal::Empty);
         }
-        self.error = None;
+        self.clear_error();
         let model = self.model(catalog);
         if let Err(error) = model.validate() {
             self.error = Some(error.clone());

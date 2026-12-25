@@ -162,7 +162,7 @@ impl Thread {
     /// Lets a paused queue go on.
     pub fn resume_queue(&mut self, catalog: &Catalog) -> Result<(), Refusal> {
         self.record.queue.paused = false;
-        self.error = None;
+        self.clear_error();
         self.advance(catalog)
     }
 

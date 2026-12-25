@@ -246,11 +246,15 @@ pub struct Thread {
     held: bool,
     /// A turn ended since [`Thread::mark_read`].
     unread: bool,
+    /// What went wrong with the agent, its folder or a prompt.
     error: Option<String>,
     /// The error that says the worktree is gone. See [`Thread::folder_gone`].
     gone: Option<String>,
     /// The project is a repository without a commit.
     no_commit: bool,
+    /// Something to tell the user that has nothing to do with the agent, so it
+    /// neither holds the queue nor counts as a failure of the thread.
+    notice: Option<String>,
     save_error: bool,
     dirty: bool,
     /// The events since the last save.
@@ -287,6 +291,7 @@ impl Thread {
             error: None,
             gone: None,
             no_commit: false,
+            notice: None,
             save_error: false,
             dirty: false,
             unsaved: Vec::new(),
@@ -368,7 +373,7 @@ impl Thread {
     }
 
     pub fn error(&self) -> Option<&str> {
-        self.error.as_deref()
+        self.error.as_deref().or(self.notice.as_deref())
     }
 
     /// The provider can no longer resume this thread's session, so only a
@@ -385,12 +390,13 @@ impl Thread {
     }
 
     /// Shows a failure of something done for this thread, such as reading its files.
-    pub fn report(&mut self, error: String) {
-        self.error = Some(error);
+    pub fn report(&mut self, notice: String) {
+        self.notice = Some(notice);
     }
 
     pub fn clear_error(&mut self) {
         self.error = None;
+        self.notice = None;
     }
 
     /// The last save failed.

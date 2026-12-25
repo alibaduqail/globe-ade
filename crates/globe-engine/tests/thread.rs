@@ -187,6 +187,21 @@ fn a_queued_prompt_goes_out_when_the_reply_ends() {
     assert_eq!(owner.thread.state(), State::Done);
 }
 
+/// Such as a tool that needs a worktree, or files that can't be listed.
+#[test]
+fn a_notice_about_something_else_does_not_hold_the_queue() {
+    let two = include_str!("../../../fixtures/claude-code/two-turns.jsonl");
+    let mut owner = Owner::new(&replay(two, &[RESULT]));
+    owner.submit("Reply with only the word: one.");
+    owner.run_until(Thread::can_queue);
+    owner.submit("Reply with only the word: two.");
+    owner.thread.report("Open GitHub elsewhere.".into());
+    assert_eq!(owner.thread.error(), Some("Open GitHub elsewhere."));
+    fs::write(owner.dir.path().join("release"), "").unwrap();
+    owner.run_until(|thread| thread.record().session.turns().len() == 2 && !thread.busy());
+    assert_eq!(owner.thread.state(), State::Done);
+}
+
 #[test]
 fn a_queued_prompt_survives_a_restart_and_waits_for_the_user() {
     let mut owner = Owner::new(&replay(TEXT, &[RESULT]));

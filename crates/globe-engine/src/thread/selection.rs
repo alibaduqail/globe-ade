@@ -75,7 +75,7 @@ impl Thread {
     }
 
     fn selected(&mut self) {
-        self.error = None;
+        self.clear_error();
         self.save();
         self.changed();
     }
@@ -92,7 +92,7 @@ impl Thread {
             source.session = None;
         }
         self.agent = None;
-        self.error = None;
+        self.clear_error();
         self.lost = false;
         self.save();
         Ok(())

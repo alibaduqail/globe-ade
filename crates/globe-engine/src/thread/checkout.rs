@@ -239,7 +239,7 @@ impl Thread {
         if self.preparing.is_some() {
             return Err(Refusal::Busy);
         }
-        self.error = None;
+        self.clear_error();
         if let Some((cwd, _)) = self.in_workspace(Purpose::Folder)? {
             self.effects.push(Effect::Ready(cwd));
         }

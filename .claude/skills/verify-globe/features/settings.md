@@ -8,9 +8,12 @@ Open Settings from the sidebar, the macOS app menu or ⌘,. Use Done or Esc to r
 - `cargo test accounts::` checks status parsing and subprocess cleanup with local test commands.
 - On macOS, open **AI subscriptions** to check the sign-ins that Claude Code and Codex report. A tool that reports API key use should not show a subscription. No email, organization ID or key fragment should appear.
 
+- `cargo test shell::connect` and `cargo test shell::phone` check the page for phones and computers without a relay or Tailscale. In a build without the address of a relay the page is called **Phone access** and shows only the way over Tailscale. For pictures of every state and a run against the practice relay, see "Looking at every state" in `docs/globe-connect.md`.
+
 ## Selectors
 
 - Navigation uses `settings`, `settings-panel`, `appearance`, `spaces`, `subscriptions` and `done`.
 - Appearance uses `Top-0` through `Top-7`, `Bottom-0` through `Bottom-7`, `dither` and `reset-theme`. Test a rim click, vertical drag beyond the dial, Esc cancellation, double-click reset and keyboard adjustments. `cargo test theme::` covers migration of Smooth, Fine and Bold to 0%, 50% and 100%.
 - Spaces uses `add-space`, `activate-0` and subsequent indices for inactive spaces, and `remove` for the active one when multiple spaces exist.
+- Phones and computers uses `globe-connect`, `connect-switch`, `connect-state`, `connect-code`, `connect-link`, `connect-joining`, `connect-notice`, `asks-to-join`, `join-sheet`, `connect-device-0` and subsequent indices, and `connect-tailscale`, which unfolds `phone-access`. That one has `phone-switch`, `phone-state`, `pair-phone`, `pair-qr`, `phone-device-0` and `remove-phone-0`.
 - AI subscriptions uses `accounts`, `needs-cli` when neither CLI is installed, `refresh`, and provider-specific selectors such as `sign-in-Claude Code`, `cancel-Claude Code` and `signed-in-Codex`.

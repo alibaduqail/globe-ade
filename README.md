@@ -117,14 +117,14 @@ Its short log is `host.log` in Globe's data folder. It holds starts, stops and c
 
 Globe Connect needs a small service of its own to find your devices, and there is no public one yet. [The relay](relay/README.md) says how to run yours and how to build Globe with its address. Until then, use a phone through Tailscale as described below.
 
-1. Open **Settings**, then **Globe Connect**, and sign in with GitHub or Apple in the browser.
+1. On a computer, open **Settings**, then **Phones and computers**, and sign in with GitHub or Apple in the browser. On a phone, the sign-in is under **Globe Connect** in the app's settings.
 2. Do the same on the next device. Both show six digits. Compare them, and approve the new device on the one that you already have.
 
 Good to know:
 
 - Your chats and prompts are encrypted from one device to the other. The service sees device names, sizes and times, and nothing of what you write. [How it works](docs/globe-connect.md) has the details.
 - Nobody gets in with your GitHub or Apple account alone. A device that you already have must approve each new one.
-- Any of your phones and computers can use the others with all that Globe can do there. If you lose one, remove it at once in **Settings**, then **Globe Connect**. A server can be opened but can't open the others.
+- Any of your phones and computers can use the others with all that Globe can do there. If you lose one, remove it at once on the same page of another one. A server can be opened but can't open the others.
 - A computer has to be awake. For agents that never stop, [set up a server](#keep-agents-running-on-a-server).
 - On your phone, a thread's menu shows what the agent changed. Files, the terminal and Run work only on the computer that has the project.
 
@@ -142,7 +142,7 @@ You need:
 
 Then:
 
-1. On the computer, open **Settings**, then **Phone access**, and turn it on. If something is in the way, the page says what to do.
+1. On the computer, open **Settings**, then **Phone access**, and turn it on. In a build with Globe Connect, it is under **Pair a phone over Tailscale** in **Phones and computers**. If something is in the way, the page says what to do.
 2. Click **Pair a phone**.
 3. In the phone app, scan the QR code, or type the address and the code. A code works once, for 5 minutes.
 

@@ -32,6 +32,11 @@ function oneOf<const T extends readonly string[]>(...values: T): Check<T[number]
   return (value) => (values.includes(value as string) ? (value as T[number]) : fail());
 }
 
+/** A word that a newer computer may add to. One that this app doesn't know is `unknown`. */
+function word<const T extends readonly string[]>(...values: T): Check<T[number] | 'unknown'> {
+  return (value) => (values.includes(string(value)) ? (value as T[number]) : 'unknown');
+}
+
 function optional<T>(check: Check<T>): Check<T | undefined> {
   return (value) => (value === undefined ? undefined : check(value));
 }
@@ -204,6 +209,70 @@ const modelGroup = object({
   ),
 });
 
+const author = object({
+  kind: word('user', 'globe', 'main', 'task'),
+  name: string,
+  provider: optional(string),
+  model: optional(string),
+});
+const taskState = word('assigned', 'working', 'ready', 'blocked', 'done', 'dropped');
+const board = object({
+  space: string,
+  username: string,
+  paused: boolean,
+  main: object({
+    state: word('idle', 'running', 'waiting'),
+    thread: optional(string),
+    by: author,
+  }),
+  questions: list(
+    object({ id: count, by: author, text: string, options: list(string), at_ms: count }),
+  ),
+  mentions: list(
+    object({ id: count, task: optional(count), by: author, text: string, at_ms: count }),
+  ),
+  tasks: list(
+    object({
+      id: count,
+      name: string,
+      seat: string,
+      title: string,
+      state: taskState,
+      running: boolean,
+      thread: optional(string),
+      branch: optional(string),
+      needs_attention: boolean,
+      by: author,
+      replies: count,
+    }),
+  ),
+});
+const postCases = {
+  text: nothing,
+  question: object({ options: list(string), choice: optional(count) }),
+  answer: object({ question: count, choice: count }),
+  task: object({ task: count, title: string }),
+  state: object({ state: taskState }),
+  note: nothing,
+  unknown: nothing,
+};
+const postKind = union('kind', postCases);
+const post = both(
+  object({
+    id: count,
+    at_ms: count,
+    by: author,
+    post_id: optional(string),
+    text: string,
+    removed: boolean,
+  }),
+  /** A kind from a newer computer still has a text to show. */
+  (value) => {
+    const kind = string(record(value).kind);
+    return postKind(Object.hasOwn(postCases, kind) ? value : { kind: 'unknown' });
+  },
+);
+
 const hostError = object({
   code: string,
   message: string,
@@ -236,6 +305,7 @@ const result = union('kind', {
   ...plainCases,
   change_list: object({ files: list(changedFile), total: count }),
   change_diff: changeDiff,
+  earlier_posts: object({ posts: list(post), earlier: boolean }),
   // The first reply to a change, which is never itself an outcome.
   outcome: object({ result: optional(union('kind', plainCases)), error: optional(hostError) }),
 });
@@ -265,6 +335,11 @@ const hostCases = {
   changes: object({ watch: string, cursor, changes }),
   early_status: object({ watch: string, status }),
   status: object({ watch: string, status }),
+  boards: object({ watch: string, username: optional(string), boards: list(board) }),
+  put_board: object({ watch: string, board }),
+  remove_board: object({ watch: string, space: string }),
+  posts: object({ watch: string, posts: list(post), earlier: boolean }),
+  put_post: object({ watch: string, post }),
 };
 const hostMessage = union('type', hostCases);
 
@@ -289,6 +364,11 @@ export type Question = Infer<typeof question>;
 export type ModelGroup = Infer<typeof modelGroup>;
 export type ChangedFile = Infer<typeof changedFile>;
 export type ChangeDiff = Infer<typeof changeDiff>;
+export type Author = Infer<typeof author>;
+export type Board = Infer<typeof board>;
+export type BoardTask = Board['tasks'][number];
+export type TaskState = Infer<typeof taskState>;
+export type Post = Infer<typeof post>;
 
 export type Answer =
   | { kind: 'allow' }
@@ -319,6 +399,12 @@ export type Op =
   | { op: 'start_fresh'; thread: string; turn: string }
   | { op: 'list_changes'; thread: string }
   | { op: 'read_change'; thread: string; change: string }
+  | { op: 'watch_boards' }
+  | { op: 'watch_posts'; space: string; task?: number }
+  | { op: 'load_earlier_posts'; space: string; task?: number; before: number }
+  | { op: 'post'; space: string; task?: number; text: string }
+  | { op: 'choose'; space: string; question: number; choice: number }
+  | { op: 'set_username'; username: string }
   | { op: 'outcome'; of: string }
   | { op: 'ping' };
 
@@ -342,7 +428,7 @@ export type Organize = WithoutThread<
 >;
 
 /** The parts that a computer may have or not, as `hello` names them. */
-export type Feature = 'organize' | 'changes';
+export type Feature = 'organize' | 'changes' | 'board';
 
 /** The protocol versions this app speaks. */
 export const PROTOCOL = { min: 1, max: 1 };
@@ -351,6 +437,7 @@ export const LIMITS = {
   messageBytes: 1024 * 1024,
   /** A prompt, or the text that goes with a denial. */
   textBytes: 200 * 1024,
+  postBytes: 16 * 1024,
   deviceNameChars: 64,
   titleChars: 120,
 };

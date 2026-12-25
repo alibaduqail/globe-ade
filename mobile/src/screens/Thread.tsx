@@ -229,7 +229,7 @@ export function ThreadScreen({ navigation, route }: NativeStackScreenProps<Route
   const reason = request ? denyText(draft, replyTo.current, request.id) : undefined;
 
   const running = runningTurn(turns);
-  const acts = state.acts.filter((act) => act.message.thread === id);
+  const acts = state.acts.filter(({ message }) => 'thread' in message && message.thread === id);
   const lost = acts.find((act) => act.lost);
   const answering = acts.flatMap(({ message }) =>
     message.op === 'answer' && message.request === request?.id ? [message.answer.kind] : [],

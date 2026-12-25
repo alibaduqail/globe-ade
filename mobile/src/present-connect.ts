@@ -176,7 +176,7 @@ export function hasUnsent(
       ({ message, state }) =>
         state !== 'started' &&
         state !== 'queued' &&
-        about(message.op === 'start_thread' ? message.space : message.thread),
+        about('thread' in message ? message.thread : message.space),
     )
   );
 }

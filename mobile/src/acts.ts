@@ -1,10 +1,10 @@
-// Answers and Stops on their way. Each goes once. When the connection ends
+// Answers, choices and Stops on their way. Each goes once. When the connection ends
 // before the reply, the computer is asked what became of it, never told again.
 
 import type { Reply } from './connection.ts';
 import type { Op } from './protocol.ts';
 
-export type ActOp = Extract<Op, { op: 'answer' | 'stop' }>;
+export type ActOp = Extract<Op, { op: 'answer' | 'stop' | 'choose' }>;
 
 export type Act = {
   /** The id of the message, which the computer keeps with its first reply. */
@@ -17,8 +17,10 @@ export type Act = {
 /** `dropped` if the reply was lost and had to be asked for. */
 export type ActReply = Reply & { dropped?: true };
 
-const target = (message: ActOp) =>
-  JSON.stringify([message.thread, message.op === 'answer' ? message.request : message.turn]);
+function target(message: ActOp): string {
+  if (message.op === 'choose') return JSON.stringify([message.space, message.question]);
+  return JSON.stringify([message.thread, message.op === 'answer' ? message.request : message.turn]);
+}
 
 export function createActs(changed: () => void, settled: (act: Act, reply: ActReply) => void) {
   let acts: Act[] = [];

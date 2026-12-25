@@ -9,7 +9,7 @@ import { createAccount, type ConnectState } from './connect/account.ts';
 import type { AlertsPhone } from './connect/alerts.ts';
 import type { Device } from './connect/list.ts';
 import type { RelayDeps } from './connect/relay.ts';
-import { createComputer, type Computer, type ThreadView } from './computer.ts';
+import { createComputer, type Computer, type PlaceView, type ThreadView } from './computer.ts';
 import {
   TIMINGS,
   chooseVersion,
@@ -26,6 +26,7 @@ import {
   LIMITS,
   parseHostMessage,
   type Answer,
+  type Board,
   type HostError,
   type Organize,
   type Settings,
@@ -35,6 +36,7 @@ import {
 import {
   COMPUTERS_KEY,
   PAIRING_KEY,
+  USERNAME_KEY,
   createDrafts,
   readJson,
   scoped,
@@ -42,7 +44,7 @@ import {
   type Store,
 } from './storage.ts';
 
-export type { ThreadView } from './computer.ts';
+export type { PlaceView, ThreadView } from './computer.ts';
 export type { ConnectState, DeviceRow, RequestRow } from './connect/account.ts';
 
 export type ClientDeps = ConnectionDeps & {
@@ -75,6 +77,8 @@ export type ComputerState = {
   sameAs: string | null;
   /** The optional parts it has, by name. An older Globe has none. */
   features: readonly string[];
+  /** What agents call the user there. Missing if it was never asked, or has no boards. */
+  username?: string;
 };
 
 export type ClientState = {
@@ -88,6 +92,12 @@ export type ClientState = {
   /** Of all computers. */
   spaces: Space[];
   threads: Thread[];
+  /** One for each space that has a team. */
+  boards: Board[];
+  /** The places on them that are open, by `placeKey`. */
+  places: Readonly<Record<string, PlaceView>>;
+  /** What the person said that agents should call them. `null` before they were asked. */
+  username: { name: string } | null;
   /** Whether any computer keeps its threads up to date. */
   listLive: boolean;
   /** The threads that are open, by id. */
@@ -152,7 +162,7 @@ function createScope(key: string) {
     return {
       ...own,
       message:
-        message.op === 'send_prompt'
+        'thread' in message
           ? { ...message, thread: id(message.thread) }
           : { ...message, space: id(message.space) },
       ...(own.thread !== undefined && { thread: id(own.thread) }),
@@ -166,7 +176,23 @@ function createScope(key: string) {
     spaces: each<Space>((space) => ({ ...space, id: id(space.id) })),
     threads: each<Thread>((one) => ({ ...one, id: id(one.id), space: id(one.space) })),
     outbox: each<OutboxItem>(item),
-    acts: each<Act>((act) => ({ ...act, message: { ...act.message, thread: id(act.message.thread) } })),
+    acts: each<Act>(({ message, ...act }) => ({
+      ...act,
+      message:
+        'thread' in message
+          ? { ...message, thread: id(message.thread) }
+          : { ...message, space: id(message.space) },
+    })),
+    boards: each<Board>((board) => {
+      const inScope = <T extends { thread?: string }>(one: T): T =>
+        one.thread === undefined ? one : { ...one, thread: id(one.thread) };
+      return {
+        ...board,
+        space: id(board.space),
+        main: inScope(board.main),
+        tasks: board.tasks.map(inScope),
+      };
+    }),
   };
 }
 
@@ -182,6 +208,8 @@ function createFlat<T>() {
     return all;
   };
 }
+
+const NO_BOARDS: readonly Board[] = [];
 
 const unreachable: Refusal = { code: 'unreachable', message: "Couldn't reach your computer." };
 const cancelled: Refusal = { code: 'cancelled', message: 'Pairing was cancelled.' };
@@ -246,6 +274,8 @@ export function createClient(deps: ClientDeps) {
   const flatThreads = createFlat<Thread>();
   const flatOutbox = createFlat<OutboxItem>();
   const flatActs = createFlat<Act>();
+  const flatBoards = createFlat<Board>();
+  let username = readJson<{ name: string }>(data, USERNAME_KEY);
 
   // The computers.
 
@@ -281,6 +311,11 @@ export function createClient(deps: ClientDeps) {
         },
         hello(host) {
           member.host = host.id;
+        },
+        unnamed() {
+          // Whoever skipped the question here may still be asked there.
+          if (!username?.name) return;
+          void computer.request({ op: 'set_username', username: username.name });
         },
       },
     );
@@ -341,7 +376,8 @@ export function createClient(deps: ClientDeps) {
   /** Lets go of a computer that is gone, once no screen shows a thread of it. */
   function release(member: Member) {
     if (member.key === MAIN || isInUse(member) || member.removed || attempt?.member === member) return;
-    if (member.computer.open.length === 0) members.delete(member.key);
+    const { open, places } = member.computer;
+    if (open.length + places.length === 0) members.delete(member.key);
   }
 
   /** Forgets the key first, so that a phone that dies here can't connect again. */
@@ -422,6 +458,7 @@ export function createClient(deps: ClientDeps) {
       lastContact: computer.lastContact,
       sameAs: twin?.key ?? null,
       features: computer.features,
+      username: computer.boards?.username,
     };
   }
 
@@ -444,6 +481,13 @@ export function createClient(deps: ClientDeps) {
       connect,
       spaces: flatSpaces(all.map(({ scope, computer }) => scope.spaces(computer.list.spaces))),
       threads: flatThreads(all.map(({ scope, computer }) => scope.threads(computer.list.threads))),
+      boards: flatBoards(all.map(({ scope, computer }) => scope.boards(computer.boards?.boards ?? NO_BOARDS))),
+      places: Object.fromEntries(
+        all.flatMap(({ key, computer }) =>
+          computer.places.map(([place, view]) => [scopeId(key, place), view]),
+        ),
+      ),
+      username,
       listLive: all.some(({ computer }) => computer.listLive),
       open: Object.fromEntries(
         all.flatMap(({ key, computer }) =>
@@ -644,6 +688,52 @@ export function createClient(deps: ClientDeps) {
     async loadEarlier(thread: string): Promise<void> {
       const { member, id } = find(thread);
       await member?.computer.loadEarlier(id);
+    },
+
+    /** Watches a place of a board until the returned function is called. */
+    openPlace(space: string, task?: number): () => void {
+      const { member, id } = find(space);
+      if (!member) return () => {};
+      const close = member.computer.openPlace(id, task);
+      return () => {
+        close();
+        release(member);
+      };
+    },
+    async loadEarlierPosts(space: string, task?: number): Promise<void> {
+      const { member, id } = find(space);
+      await member?.computer.loadEarlierPosts(id, task);
+    },
+    sendPost(space: string, task: number | undefined, text: string): string | null {
+      const { computer, id } = mustFind(space);
+      return computer.sendPost(id, task, text);
+    },
+    choose(space: string, question: number, choice: number): Promise<ActReply> | null {
+      const { member, id } = find(space);
+      return member ? member.computer.choose(id, question, choice) : Promise.resolve(notSent);
+    },
+    /**
+     * What agents call the person, kept here and told to every computer that
+     * is connected. Empty is to go without. Says what the computers answered,
+     * by the computer's key.
+     */
+    async setUsername(name: string): Promise<Map<string, Reply>> {
+      username = { name };
+      data.set(USERNAME_KEY, JSON.stringify(username));
+      changed();
+      const asked = inUse()
+        .filter(({ computer }) => computer.features.includes('board'))
+        .map(async ({ key, computer }): Promise<[string, Reply]> => [
+          key,
+          await computer.request({ op: 'set_username', username: name }),
+        ]);
+      return new Map(await Promise.all(asked));
+    },
+    /** The person was asked and goes on without telling. */
+    skipUsername() {
+      username = { name: '' };
+      data.set(USERNAME_KEY, JSON.stringify(username));
+      changed();
     },
 
     /** `seen` is what the thread showed when the user pressed send. */

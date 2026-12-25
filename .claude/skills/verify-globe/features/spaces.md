@@ -16,11 +16,11 @@ Quit, then cut `spaces.json` in half in the data folder. After launch the sideba
 
 ## Import projects
 
-On the first launch, check the Claude Code and Codex sign-in rows. **Continue** also works without signing in. Choose **Open folder**, **Skip for now**, or select projects to migrate. Reopen the wizard from **globe → Welcome to Globe…**. It should preserve existing spaces. On the Projects step, Enter opens the folder picker while nothing is selected.
+On the first launch, check the Claude Code and Codex sign-in rows. Without a CLI each row has an install command, and the page notices an install by itself. Going on also works without signing in. Choose **New project…**, **Open folder…**, **Skip for now**, or select projects to migrate. A page then says how many chats came and what couldn't be read. Reopen the wizard from **globe → Welcome to Globe…**. It should preserve existing spaces. On the Projects step, Enter opens the folder picker while nothing is selected.
 
 With neither CLI installed, the accounts page says that one of them has to be installed first, and each row keeps its **Setup guide** link. Returning to the Globe window checks the missing and signed-out rows again, both there and in **Settings → AI subscriptions**.
 
-**Skip for now** starts in a scratch folder that Globe keeps next to its settings, unless Globe was started from a project folder. An empty thread there says so and has **Open a project folder…**, which does what **Add project…** does. Threads in a project don't show it.
+**Skip for now** starts in `~/GlobeProjects/Untitled`, which Globe makes at that moment. An empty thread there says so and has **Open a project folder…** and **New project…**. What was typed there moves into the project. Threads in a project don't show them. The Git checkbox of **New project…** appears only when Git is installed.
 
 Open **Settings → Import projects** or press **Command+Shift+I** in the workspace. The project list includes explicit T3 Code and Codex desktop projects and visited folders with project files. A single chat in a repository still counts. Switch source filters to check that selections persist. Import reads all supported local histories for the selected folders.
 

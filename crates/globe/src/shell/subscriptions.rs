@@ -13,7 +13,11 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
+
+/// How often the page looks for a CLI that somebody may be installing.
+const LOOK_EVERY: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
 pub(super) struct Subscriptions {
@@ -21,6 +25,8 @@ pub(super) struct Subscriptions {
     codex: State,
     /// Providers with a check running.
     looking: HashSet<Provider>,
+    /// Waits to look for a CLI that is missing. It ends when nobody sees the page.
+    waiting: Option<Task<()>>,
     /// Every check asked for, since tests don't run the CLIs.
     #[cfg(test)]
     pub(super) asked: Vec<Provider>,
@@ -43,10 +49,19 @@ struct Login {
 
 fn guide(provider: Provider, install: bool) -> &'static str {
     match (provider, install) {
-        (Provider::Claude, true) => "https://code.claude.com/docs/en/quickstart",
+        // Says how to open a terminal and paste the command.
+        (Provider::Claude, true) => "https://code.claude.com/docs/en/terminal-guide",
         (Provider::Claude, false) => "https://code.claude.com/docs/en/authentication",
-        (Provider::Codex, true) => "https://developers.openai.com/codex/cli/",
+        (Provider::Codex, true) => "https://learn.chatgpt.com/docs/codex/cli",
         (Provider::Codex, false) => "https://developers.openai.com/codex/auth/",
+    }
+}
+
+/// The installers from the two pages above.
+fn installer(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Claude => "curl -fsSL https://claude.ai/install.sh | bash",
+        Provider::Codex => "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
     }
 }
 
@@ -95,6 +110,48 @@ impl Subscriptions {
                 job.cancel.store(true, Ordering::Relaxed);
             }
         }
+    }
+
+    /// Whether an agent is installed and signed in. Nothing before both checks
+    /// are back.
+    pub fn ready(&self) -> Option<bool> {
+        let mut known = true;
+        for state in [&self.claude, &self.codex] {
+            match state {
+                State::Ready(Status::SignedIn(_) | Status::ApiKey) => return Some(true),
+                State::Idle | State::Checking => known = false,
+                _ => {}
+            }
+        }
+        known.then_some(false)
+    }
+
+    /// Looks for a missing CLI every few seconds while the page is on screen.
+    /// Drawing starts the wait, and a page that nobody sees isn't drawn again.
+    fn wait_for_install(&mut self, cx: &mut Context<Self>) {
+        let providers = [Provider::Claude, Provider::Codex];
+        let missing: Vec<_> = providers
+            .into_iter()
+            .filter(|provider| matches!(self.state(*provider), State::Ready(Status::Missing)))
+            .collect();
+        if missing.is_empty() || self.waiting.is_some() {
+            return;
+        }
+        self.waiting = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(LOOK_EVERY).await;
+            let arrived = cx.background_spawn(async move {
+                // A test has no installer to wait for.
+                cfg!(test) || missing.into_iter().any(accounts::arrived)
+            });
+            let arrived = arrived.await;
+            let _ = this.update(cx, |view, cx| {
+                view.waiting = None;
+                if arrived {
+                    view.look_again(cx);
+                }
+                cx.notify();
+            });
+        }));
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -210,7 +267,48 @@ impl Subscriptions {
         .detach();
     }
 
-    fn provider_row(provider: Provider, state: &State, cx: &mut Context<Self>) -> Div {
+    /// What to paste into Terminal to get this agent.
+    fn install_command(provider: Provider, cx: &mut Context<Self>) -> Div {
+        let name = provider.name();
+        let command = installer(provider);
+        div()
+            .debug_selector(move || format!("install-{name}"))
+            .mb(px(16.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .pl(px(12.))
+            .pr(px(6.))
+            .py(px(6.))
+            .rounded(px(9.))
+            .bg(ui::SUNKEN)
+            .border_1()
+            .border_color(ui::BORDER)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .font_family(ui::code(cx))
+                    .text_size(px(12.))
+                    .child(command),
+            )
+            .child(
+                button(format!("copy-install-{name}"), "Copy")
+                    .name(format!("Copy the command that installs {name}"))
+                    .small()
+                    .acts_on(command)
+                    .on_click(|command, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string((*command).into()));
+                    }),
+            )
+    }
+
+    fn provider_row(
+        provider: Provider,
+        state: &State,
+        divided: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let name = provider.name();
         let mut row = div()
             .w_full()
@@ -218,14 +316,21 @@ impl Subscriptions {
             .items_center()
             .gap(px(13.))
             .py(px(20.))
-            .border_b_1()
-            .border_color(ui::BORDER)
+            .when(divided, |row| row.border_b_1().border_color(ui::BORDER))
             .child(logo::tile(provider));
         let detail = match state {
             State::Idle | State::Checking => "Checking sign-in…".to_owned(),
             State::Ready(Status::SignedIn(plan)) => account(provider, *plan),
             State::Ready(Status::ApiKey) => "Using an API key".to_owned(),
-            State::Ready(Status::Missing) => "Not found where your terminal looks".to_owned(),
+            State::Ready(Status::Missing) => match provider {
+                Provider::Claude => {
+                    "Not installed. Made by Anthropic, needs a paid Claude plan or an API account."
+                        .to_owned()
+                }
+                Provider::Codex => {
+                    "Not installed. Made by OpenAI, needs a ChatGPT or an API account.".to_owned()
+                }
+            },
             State::Ready(Status::Unavailable) => "Couldn’t verify sign-in".to_owned(),
             State::Ready(Status::SignedOut) => "Signed out".to_owned(),
             State::SigningIn(job) if job.cancel.load(Ordering::Relaxed) => "Cancelling…".to_owned(),
@@ -284,7 +389,7 @@ impl Subscriptions {
                     button(
                         format!("help-{name}"),
                         if missing {
-                            "Setup guide ↗"
+                            "How to install ↗"
                         } else {
                             "Sign-in help ↗"
                         },
@@ -308,12 +413,37 @@ impl Render for Subscriptions {
         let none = [&self.claude, &self.codex]
             .iter()
             .all(|state| matches!(state, State::Ready(Status::Missing)));
+        self.wait_for_install(cx);
         let description = if none {
-            "Globe runs Claude Code or Codex. Install one of them with its setup guide, then come back here."
+            "Globe needs one of these agents to do the work. Each is a separate program, and needs an account with its maker. Open the Terminal app, paste the command of the one you want and press Return. Globe notices when it is there, and then you can sign in here."
         } else {
-            "Sign in with Claude or ChatGPT for all your spaces. Globe checks for existing CLI sign-ins on this computer."
+            "Sign in once, for all your projects. If you use Claude Code or Codex on this computer already, Globe uses the same sign-in."
         };
-        let note = "Each tool manages its own credentials. Globe doesn’t save tokens or API keys.";
+        let note = |title, text| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(
+                    div()
+                        .text_color(ui::TEXT)
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(title),
+                )
+                .child(text)
+        };
+        let own_rules = (!matches!(self.claude, State::Ready(Status::Missing))).then(|| {
+            note(
+                "What Claude Code leaves out here",
+                "Globe starts Claude Code without your CLAUDE.md files, skills, plugins, hooks, custom commands and MCP servers. Put what matters in your message, or ask Claude to read the file.",
+            )
+            .debug_selector(|| "claude-leaves-out".into())
+        });
+        let privacy = note(
+            "What leaves this computer",
+            "Your messages, and what an agent reads or runs in your project, go to Anthropic or OpenAI under your own account. Globe has no server and collects nothing. It keeps your chats on this computer, not encrypted, and never saves your password or API key. A phone you connect gets a copy of your chats.",
+        )
+        .debug_selector(|| "what-leaves".into());
         let sources = [
             (Provider::Claude, &self.claude),
             (Provider::Codex, &self.codex),
@@ -358,15 +488,27 @@ impl Render for Subscriptions {
                     .text_color(ui::MUTED)
                     .child(description),
             )
-            .children(sources.map(|(provider, state)| Self::provider_row(provider, state, cx)))
+            .children(sources.map(|(provider, state)| {
+                div()
+                    .child(Self::provider_row(provider, state, !none, cx))
+                    .when(none, |s| {
+                        s.border_b_1()
+                            .border_color(ui::BORDER)
+                            .child(Self::install_command(provider, cx))
+                    })
+            }))
             .children(fallback)
             .child(
                 div()
                     .mt(px(23.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.))
                     .text_size(px(13.))
                     .line_height(px(20.))
                     .text_color(ui::MUTED)
-                    .child(note),
+                    .children(own_rules)
+                    .child(privacy),
             )
     }
 }

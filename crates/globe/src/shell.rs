@@ -169,7 +169,8 @@ pub struct Shell {
     grain: Arc<RenderImage>,
     welcome: Option<welcome::Step>,
     placeholder: bool,
-    importing: Option<&'static str>,
+    new_project: Option<new_project::Form>,
+    importing: Option<imports::Import>,
     panel: Option<Panel>,
     commands: Option<commands::Commands>,
     scan: Option<Task<()>>,
@@ -234,6 +235,7 @@ impl Shell {
             grain: theme::dither(),
             welcome: None,
             placeholder: first_run,
+            new_project: None,
             importing: None,
             panel: None,
             commands: None,
@@ -287,8 +289,8 @@ impl Shell {
         .detach();
         Self::follow_return(window, cx);
         if let Some(preferences) = &this.preferences {
-            let folder = startup::scratch_folder(preferences);
-            cx.set_global(crate::chat::scratch::Scratch(folder));
+            let folders = startup::scratch_folders(preferences);
+            cx.set_global(crate::chat::scratch::Scratch(folders));
         }
         let paths: Vec<_> = std::env::args_os()
             .skip(1)
@@ -503,6 +505,12 @@ impl Shell {
     }
 
     fn open_folders(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        // While a new project is on screen, the picker asks where it goes.
+        if let (Some(form), Some(path)) = (&mut self.new_project, paths.first()) {
+            form.put_in(path);
+            cx.notify();
+            return;
+        }
         self.add_projects(paths, Default::default(), window, cx);
     }
 
@@ -514,6 +522,8 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let count = self.spaces.len();
+        let space = &self.spaces[self.active];
+        let from = space.threads[space.selected].clone();
         let mut opened = false;
         let mut target = self.active;
         for path in paths {
@@ -551,6 +561,8 @@ impl Shell {
         if !opened {
             return;
         }
+        // A request typed before there was a project belongs in the project.
+        let typed = from.update(cx, |chat, cx| chat.take_scratch_draft(window, cx));
         if self.placeholder {
             self.active = target;
             self.finish_welcome(window, cx);
@@ -563,14 +575,23 @@ impl Shell {
         } else {
             self.switch(target, window, cx);
         }
+        if let Some(text) = typed {
+            self.new_thread(window, cx);
+            let space = &self.spaces[self.active];
+            let chat = space.threads[space.selected].clone();
+            chat.update(cx, |chat, cx| chat.give_draft(&text, window, cx));
+        }
     }
 
     fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let result = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
-            multiple: true,
-            prompt: Some("Open in Globe".into()),
+            multiple: self.new_project.is_none(),
+            prompt: Some(match self.new_project {
+                Some(_) => "Choose".into(),
+                None => "Open in Globe".into(),
+            }),
         });
         cx.spawn_in(window, async move |this, cx| {
             let paths = result.await;
@@ -923,38 +944,8 @@ impl Render for Shell {
                     )
                 },
             );
-        if let Some(stage) = self.importing {
-            return root
-                .bg(ui::CARD)
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(15.))
-                .child(
-                    self.spaces[self.active]
-                        .project
-                        .theme
-                        .backdrop(&self.grain, None),
-                )
-                .child(
-                    svg()
-                        .data(include_bytes!("../../../assets/globe-mark.svg"))
-                        .size(px(68.))
-                        .text_color(rgb(0xd1ffed)),
-                )
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(24.))
-                        .child("Importing projects"),
-                )
-                .child(
-                    div()
-                        .debug_selector(|| "import-progress".into())
-                        .text_size(px(14.))
-                        .child(stage),
-                );
+        if let Some(import) = &self.importing {
+            return self.import_view(import, root, cx);
         }
         if let Some(step) = self.welcome {
             return root
@@ -969,8 +960,15 @@ impl Render for Shell {
                             this.choose_folder(w, cx)
                         }
                         (welcome::Step::Projects, "escape") => {
-                            this.welcome_step(welcome::Step::Accounts, w, cx)
+                            if !this
+                                .picker
+                                .as_mut()
+                                .is_some_and(imports::Picker::close_options)
+                            {
+                                this.welcome_step(welcome::Step::Accounts, w, cx)
+                            }
                         }
+                        (welcome::Step::New, "escape") => this.leave_new_project(w, cx),
                         _ => return,
                     }
                     cx.stop_propagation();
@@ -1103,6 +1101,7 @@ mod dial;
 mod finder;
 mod imports;
 mod keyboard;
+mod new_project;
 mod pane;
 mod peek;
 mod phone;

@@ -42,6 +42,12 @@ fn installed(provider: Provider) -> Option<PathBuf> {
     })
 }
 
+/// Whether a CLI that was missing has been installed since. It starts nothing, so
+/// it can be asked every few seconds.
+pub(crate) fn arrived(provider: Provider) -> bool {
+    provider.program().is_some()
+}
+
 /// Blocks for up to half a minute. Call it off the main thread.
 pub(crate) fn status(provider: Provider) -> Status {
     let Some(program) = installed(provider) else {

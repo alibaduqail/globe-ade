@@ -1,6 +1,9 @@
 use super::{Page, Shell, Space, startup::Threads, thread_groups::Row};
 use crate::{
-    chat::{Changed, Chat, Focused, Settled, Summary, scratch::OpenProject},
+    chat::{
+        Changed, Chat, Focused, Settled, Summary,
+        scratch::{OpenAccounts, OpenProject, StartProject},
+    },
     history::{Listing, Record, millis},
     press::Press,
     ui,
@@ -296,6 +299,15 @@ impl Shell {
         .detach();
         cx.subscribe_in(&chat, window, |shell, _, _: &OpenProject, window, cx| {
             shell.choose_folder(window, cx);
+        })
+        .detach();
+        cx.subscribe_in(&chat, window, |shell, _, _: &StartProject, window, cx| {
+            shell.welcome_step(super::welcome::Step::New, window, cx);
+        })
+        .detach();
+        cx.subscribe_in(&chat, window, |shell, _, _: &OpenAccounts, window, cx| {
+            shell.open_settings(window, cx);
+            shell.select_panel(super::Panel::Subscriptions, window, cx);
         })
         .detach();
         // A streaming reply notifies the chat all the time. The sidebar only

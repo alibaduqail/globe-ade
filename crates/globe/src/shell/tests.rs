@@ -1037,10 +1037,11 @@ fn import_projects_dismisses_without_opening_and_rechecks_moved_folders(cx: &mut
     click(cx, "import-row-0");
     folder.close().unwrap();
     click(cx, "import-selected");
-    shell.read_with(cx, |s, _| {
-        assert_eq!(s.spaces.len(), 1);
-        assert!(s.error.is_some());
-    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("import-problem").is_some());
+    cx.simulate_keystrokes("enter");
+    assert!(cx.debug_bounds("import-problem").is_none());
+    shell.read_with(cx, |s, _| assert_eq!(s.spaces.len(), 1));
 }
 
 #[gpui::test]
@@ -1103,6 +1104,17 @@ fn welcome_import_restores_a_chat_and_drops_the_placeholder(cx: &mut TestAppCont
     assert!(!settings.exists());
     click(cx, "import-selected");
     cx.run_until_parked();
+    let title = shell.read_with(cx, |s, _| match &s.importing {
+        Some(super::imports::Import::Finished(outcome)) => outcome.title(),
+        _ => panic!("the import says nothing"),
+    });
+    assert_eq!(title, "Imported 1 chat in 1 project");
+    assert!(cx.debug_bounds("import-problem").is_none());
+    // The threads that load behind the result don't take its keys.
+    cx.update(|w, cx| shell.update(cx, |s, cx| s.focus_page(w, cx)));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("import-done").is_none());
     assert!(cx.debug_bounds("welcome").is_none());
     let saved = super::Settings::load(&settings).unwrap();
     assert_eq!(saved.projects.len(), 1);
@@ -1145,6 +1157,7 @@ fn welcome_can_skip_both_sign_in_and_import(cx: &mut TestAppContext) {
         shell.update(cx, |s, cx| {
             s.preferences = Some(file.clone());
             s.placeholder = true;
+            s.spaces[0].project.root = temp.path().join("GlobeProjects/Untitled");
             s.welcome_step(super::welcome::Step::Accounts, w, cx);
         })
     });
@@ -1154,6 +1167,8 @@ fn welcome_can_skip_both_sign_in_and_import(cx: &mut TestAppContext) {
     assert_eq!(super::Settings::load(&file).unwrap().projects.len(), 1);
     assert!(cx.debug_bounds("welcome").is_none());
     assert!(cx.debug_bounds("settings").is_some());
+    // The folder is made now, and not for someone who opens their own.
+    assert!(temp.path().join("GlobeProjects/Untitled").is_dir());
 }
 
 #[gpui::test]

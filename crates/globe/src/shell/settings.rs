@@ -40,6 +40,8 @@ impl Shell {
         }
         let space = &self.spaces[self.active];
         if self.panel.is_none()
+            // An import covers the page, and its result is closed with a key.
+            && self.importing.is_none()
             && space.page == Page::Chat
             && !space.threads[space.selected].read(cx).summary().archived
         {

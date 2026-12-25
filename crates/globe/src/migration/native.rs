@@ -27,10 +27,11 @@ pub(super) fn read(home: &Path, roots: &[PathBuf], data: &mut Data) {
     for root in roots {
         let read = claude_folders(&sessions, root).and_then(|dirs| {
             // A folder that can't be read doesn't take the next one with it.
-            let read = dirs
-                .iter()
-                .map(|dir| claude(dir, root, data, imports.get(root)));
-            read.fold(Ok(()), |all, one| all.and(one))
+            let mut result = Ok(());
+            for dir in dirs {
+                result = result.and(claude(&dir, root, data, imports.get(root)));
+            }
+            result
         });
         if read.is_err() && !data.errors.contains(&"Claude Code") {
             data.errors.push("Claude Code");

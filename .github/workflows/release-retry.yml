@@ -1,0 +1,51 @@
+name: Retry release
+
+# GitHub often has no Mac to give, and ends a job that has waited 15 minutes for one.
+# A release then has no downloads, because `publish` needs the archive of each system.
+# This starts the Mac job again until it gets a Mac, up to 20 times. A build that ran and
+# failed stays failed, and a run that someone cancelled stays cancelled.
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+
+permissions:
+  actions: write
+
+concurrency:
+  group: retry-${{ github.event.workflow_run.id }}
+
+jobs:
+  retry:
+    # A tag, whose name is in `head_branch`, or the run by hand before it.
+    if: >-
+      github.event.workflow_run.conclusion == 'failure'
+      && (github.event.workflow_run.event == 'workflow_dispatch'
+      || github.event.workflow_run.event == 'push'
+      && startsWith(github.event.workflow_run.head_branch, 'v'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN: ${{ github.event.workflow_run.id }}
+      PAUSE: 60
+    steps:
+      - run: |
+          ask() { gh run view "$RUN" --json status,conclusion,jobs --jq "$1" || echo unknown; }
+          for try in $(seq 20); do
+            until [ "$(ask .status)" = completed ]; do sleep "$PAUSE"; done
+            if [ "$(ask .conclusion)" = success ]; then
+              echo "Everything is built."
+              exit 0
+            fi
+            mac=$(ask '.jobs[] | select(.name == "macos") | "\(.conclusion) \(.steps | length)"')
+            if [ "$mac" != "cancelled 0" ]; then
+              echo "The Mac was not what was missing: $mac"
+              exit 1
+            fi
+            echo "Try $try: GitHub had no Mac."
+            gh run rerun "$RUN" --failed || true
+            sleep "$PAUSE"
+          done
+          exit 1

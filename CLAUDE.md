@@ -50,7 +50,7 @@ Run `. "$HOME/.cargo/env"` first in a fresh shell.
 - `scripts/perf.sh` prints the UI thread cost of startup, streaming, the waiting globe, saving, frames and the project graph. Compare two commits on the same machine, in alternating runs. `scripts/perf-launch.sh` times the real window.
 - `scripts/film.sh <out-dir> [ms,ms,…]` draws a scripted turn of a chat off screen and saves pictures of it, without opening a window.
 - `scripts/screenshot.sh "$PWD/.verify/globe/<name>.png"` saves a picture of the real window.
-- `scripts/package.sh` builds the archive that people download. To release, raise `version` in [Cargo.toml](Cargo.toml), add its section to [CHANGELOG.md](CHANGELOG.md), merge, start the [release workflow](.github/workflows/release.yml) by hand on `main` (`gh workflow run release.yml`), and push a tag such as `v0.1.0` once that run is green. The tag builds, starts and publishes the archives.
+- `scripts/package.sh` builds the archive that people download. To release, raise `version` in [Cargo.toml](Cargo.toml), add its section to [CHANGELOG.md](CHANGELOG.md), merge, start the [release workflow](.github/workflows/release.yml) by hand on `main` (`gh workflow run release.yml`), and push a tag such as `v0.1.0` once that run is green. The tag builds, starts and publishes the archives. When GitHub has no Mac, [another workflow](.github/workflows/release-retry.yml) starts that job again, so give a run without a Mac time before you step in.
 - `scripts/clean.sh` frees most of the disk space of this checkout and keeps the built libraries. Each worktree has its own `target` folder, and Cargo removes nothing from it.
 - `scripts/open.sh` opens the app for the owner to try, and leaves it open. Use it whenever they ask to see the app.
 

@@ -17,6 +17,9 @@ pub(super) fn run(dir: &Path, args: &[&OsStr]) -> Result<Output, String> {
         // Hooks, signing and filters such as Git LFS are the user's own programs.
         login_shell::wait();
     }
+    let own_ssh = (command == Some("push"))
+        .then(|| text(dir, &["config", "--get", "core.sshCommand"].map(OsStr::new)).ok())
+        .flatten();
     let mut cmd = Command::new("/usr/bin/git");
     // An inherited Git environment can silently redirect the index or working tree.
     for (name, _) in std::env::vars_os() {
@@ -31,7 +34,7 @@ pub(super) fn run(dir: &Path, args: &[&OsStr]) -> Result<Output, String> {
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_MERGE_AUTOEDIT", "no")
         .env("GIT_EDITOR", "false")
-        .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
+        .env("GIT_SSH_COMMAND", ssh(own_ssh))
         .env("PATH", login_shell::path())
         .args([
             "--no-pager",
@@ -45,6 +48,21 @@ pub(super) fn run(dir: &Path, args: &[&OsStr]) -> Result<Output, String> {
         cmd.args(["-c", "core.hooksPath=/dev/null"]);
     }
     bounded(cmd.args(args), "Git", Duration::from_secs(90))
+}
+
+/// The repository's own SSH command, which can name a key. Nobody could answer
+/// a question from SSH, so it must not ask.
+fn ssh(own: Option<String>) -> String {
+    let own = own.filter(|command| !command.trim().is_empty());
+    let command = own.unwrap_or_else(|| "ssh".into());
+    let program = command.split_whitespace().next().unwrap_or_default();
+    let program = program.trim_matches(['\'', '"']);
+    if program.rsplit('/').next() == Some("ssh") {
+        format!("{command} -o BatchMode=yes")
+    } else {
+        // A script or another client may not take the option.
+        command
+    }
 }
 
 fn runs_hooks(args: &[&OsStr]) -> bool {

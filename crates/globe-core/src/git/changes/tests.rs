@@ -2,6 +2,7 @@ use crate::git::{
     Area, Change, Target, changes, command::text, commit, create, diff, discard, push, stage,
     unstage,
 };
+use globe_testing::script;
 use std::{ffi::OsStr, fs, os::unix::fs::symlink, path::Path};
 use tempfile::{TempDir, tempdir};
 
@@ -392,4 +393,28 @@ fn background_work_from_a_commit_hook_outlives_the_commit() {
         sleep(Duration::from_millis(20));
     }
     assert!(done.exists());
+}
+
+#[test]
+fn a_push_uses_the_repositorys_own_ssh_command() {
+    let (dir, target) = fixture();
+    let ran = dir.path().join("ran");
+    let connect = |name: &str| {
+        let ssh = dir.path().join(name);
+        script(
+            &ssh,
+            &format!("#!/bin/sh\necho \"$@\" > '{}'\nexit 1\n", ran.display()),
+        );
+        let command = format!("'{}' -i work-key", ssh.display());
+        git(&target.project, &["config", "core.sshCommand", &command]);
+        let url = "ssh://git@example.invalid/project.git";
+        git(&target.project, &["config", "remote.origin.url", url]);
+        let head = git(&target.root, &["rev-parse", "HEAD"]);
+        push(&target, &head).expect_err("nobody answers");
+        fs::read_to_string(&ran).expect("the command of the repository ran")
+    };
+    assert!(connect("ssh").starts_with("-i work-key -o BatchMode=yes"));
+    // Only SSH itself is sure to take the option.
+    let other = connect("work-ssh");
+    assert!(other.starts_with("-i work-key") && !other.contains("BatchMode"));
 }

@@ -353,7 +353,7 @@ impl Section {
         })
         .when(line.background > 0 && !line.live, |row| {
             let text = format!("{} in background", line.background);
-            row.child(outcome("live-background", 0x918d9f, text))
+            row.child(outcome("live-background", ui::FAINT, text))
         })
         .when(line.declined > 0, |row| {
             let text = format!("{} declined", line.declined);
@@ -388,7 +388,11 @@ impl Details {
         )
         .child(div().flex_1())
         .when(self.background, |row| {
-            row.child(outcome("live-background", 0x918d9f, "In background".into()))
+            row.child(outcome(
+                "live-background",
+                ui::FAINT,
+                "In background".into(),
+            ))
         })
         .when(self.declined, |row| {
             row.child(outcome("live-declined", ui::WARNING, "Declined".into()))

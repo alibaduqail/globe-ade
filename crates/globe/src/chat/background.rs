@@ -1,7 +1,7 @@
 //! What the agent left running when its reply ended.
 
-use super::{Chat, view::button};
-use crate::press::Press;
+use super::Chat;
+use crate::ui::{self, button};
 use globe_core::{readable::visible, session::Task};
 use gpui::{prelude::*, *};
 
@@ -27,10 +27,11 @@ impl Chat {
                 .items_center()
                 .gap(px(6.))
                 .text_size(px(12.))
-                .text_color(rgb(0xc6badf))
+                .text_color(ui::MUTED)
                 .child(div().min_w_0().flex_1().truncate().child(says))
                 .child(
                     button("stop-background", "Stop")
+                        .small()
                         .acts_on(shown)
                         .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
                 ),

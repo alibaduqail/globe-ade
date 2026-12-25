@@ -12,6 +12,13 @@
 - **A second window** says that Globe is already open, and changes nothing.
 - **A loss of power costs less text.** Globe saves a running reply after 1.5 seconds instead of two.
 
+**Main Chat** gives each project a main agent that you talk to. It splits the work, hands it to sub-agents and tells you how it goes.
+
+- **Who does what** is up to you: each agent has a name, a model, an effort and permissions. Every post shows the agent’s name and the logo of its provider.
+- **Needs you** collects what waits for you, from every project. An agent that needs you writes your name after an `@`.
+- **Project memory** is kept for each project, and every new chat there starts with it.
+- **On an iPhone,** the app has Main Chat too. With Globe Connect it can alert you, for every update or only when an agent needs you. Nobody between your devices can read an alert.
+
 **Globe Connect** lets you reach your agents from a phone or another computer. Sign in once and approve each new device from one you already use.
 
 - **Phones and computers** in Settings lists your devices and lets you remove ones you no longer use.

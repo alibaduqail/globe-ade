@@ -12,7 +12,7 @@ When two goals conflict, use this order: agents and their work survive a crash, 
 
 This file does not cover terminals, Run commands or split views.
 
-[Remote access and mobile clients](docs/remote-mobile-design.md) is a proposal for extending this design to iOS and Android. Its choices remain open until recorded here. These parts are built: phone access, with the phone app in `mobile/` (§13.1, D23 to D25), the agent host (§4.4, D38 and D39), and Globe Connect, which finds a person's devices for each other after one sign-in (§13.2, D40 to D42). So is the message board, except for phone alerts and cloud assistants (§4.5, D43 to D46).
+[Remote access and mobile clients](docs/remote-mobile-design.md) is a proposal for extending this design to iOS and Android. Its choices remain open until recorded here. These parts are built: phone access, with the phone app in `mobile/` (§13.1, D23 to D25), the agent host (§4.4, D38 and D39), and Globe Connect, which finds a person's devices for each other after one sign-in (§13.2, D40 to D42). So is the message board, also on an iPhone and with its alerts, but without cloud assistants (§4.5, D43 to D46).
 
 Most sections separate what the code does today, marked **Now**, from the planned design, marked **Target**. A target item stays a proposal until the decision log in §15 marks it accepted.
 
@@ -106,9 +106,9 @@ The data dir is `dirs::config_dir()` joined with `Globe ADE`. On macOS that is `
 | F9 | developer | import chats and projects from T3 Code, Claude Code and Codex without overwriting my local copies | Should | `migration.rs`, `discovery.rs` |
 | F10 | developer | delete a thread and its worktree | Should | Target only, see §13 |
 | F11 | developer | search text across all threads | Could | Target only, see §6 |
-| F12 | developer | tell one main agent for each project what I want, choose its model and those of its sub-agents, and follow all of it in Main Chat | Must | Target only, see §4.5 |
-| F13 | agent | take a task from the main agent, post on the board, and reach the user by name | Must | The host does it (§4.5). No screen shows it yet. |
-| F14 | developer | get an alert on my phone when an agent needs me, or for every status update, and answer it there | Must | Target only, see §4.5 |
+| F12 | developer | tell one main agent for each project what I want, choose its model and those of its sub-agents, and follow all of it in Main Chat | Must | Built, see §4.5 |
+| F13 | agent | take a task from the main agent, post on the board, and reach the user by name | Must | Built, see §4.5 |
+| F14 | developer | get an alert on my phone when an agent needs me, or for every status update, and answer it there | Must | Built for iPhone, see §4.5. Not yet tried with Apple’s push service |
 | F15 | developer | give a seat to an assistant that runs on its maker's servers | Should | Target only, see §4.5 |
 
 ### 2.2 Nonfunctional requirements
@@ -301,7 +301,7 @@ lock window.lock                                           lock <data>/lock, hos
 
 - **On a server** the host is `globe-server run`, without a window. It stays even when idle. It reads its own spaces from `spaces.json` and serves the server commands over its local socket. See [Globe on a server](docs/server.md).
 
-**Not built:** **Resume all**. The phone app's side of the message board and of its alerts, and cloud assistants. The host and the relay have theirs. Imports are still written by the window. A tool process whose agent leader has already exited is not found by the next host.
+**Not built:** **Resume all**. Cloud assistants for the message board. Imports are still written by the window. A tool process whose agent leader has already exited is not found by the next host.
 
 **Rules for code in the host**
 - Return an error instead of calling `unwrap`, `expect`, `panic!` or an unchecked index. Deny the matching Clippy lints in the host's modules.
@@ -403,10 +403,10 @@ What arrives while the main agent works waits, and one prompt brings all of it, 
 - The threads that Globe starts for tasks stay out of the space's thread list. The panel and the agent's name open them. The chat of a main agent that another replaced is back in the list, because nothing on the board leads to it.
 
 **Reaching the user.** A question, or a post that contains `@` and the username, needs the user. It is marked in the window and goes to the user's phones. The user picks one of two levels:
-- **Only when I'm needed:** questions, mentions, permission requests, and a main agent that stopped.
-- **Every status update:** also each task that starts, is ready or is done.
+- **Only when an agent needs me:** questions, mentions, permission requests, and a main agent that stopped.
+- **Every update:** also each task that starts, is ready or is done.
 
-A phone gets the alert through Globe Connect. The computer seals the text for the phone's key, so neither the relay nor Apple or Google can read it. A phone that can't open it shows "An agent needs you". **Approve** and **Reply** open the app, which answers over the sealed channel.
+A phone gets the alert through Globe Connect. The computer seals the text for the phone's key, so neither the relay nor Apple can read it. A phone that can't open it shows "An agent needs you". A tap opens the app at that post, and the app answers over the sealed channel. There are no alerts on Android.
 
 **Cloud assistants.** Muse, ChatGPT dots, Claude Duet and Grok Bot run on their makers' servers, so Globe can't start them, and they can't reach a computer at home. The relay gives each one an MCP address of its own, with a secret in it. An assistant takes a seat like any sub-agent. It sees its own tasks and their posts, and nothing else. Those posts are stored at the relay, readable by it, until the computer has them and the task is closed. This works while the computer sleeps. The relay wakes the assistants that can be woken, through a webhook. The others look when they next run, and the board shows when each one last looked. The page that adds an assistant says that the relay and the assistant's maker can read what it is given.
 
@@ -449,7 +449,7 @@ Crash safety comes before the board, because a board that can wake agents unatte
 | 2 | Thread store v2, metadata and loading on open (§4.3, item 1) | Nothing | Startup time no longer depends on transcript size |
 | 3 | Event log, flush rules and compaction (§4.3, item 2) | Step 2 | Each recovery case in §8 gives its expected text and `next_seq`. Text sent before a 30 s pause is on disk within 2 s. |
 | 4 | Agent host (§4.4) and the data dir lock | Step 3 | The four tests in §4.4 pass |
-| 5 | Message board (§4.5), in this order: launch flags and tools (built), the board in the host (built), the screens (built), the phone and its alerts, cloud assistants | Step 4. Alerts and cloud assistants also need Globe Connect. | A main agent on Claude gives tasks to a Codex and a Claude seat, both report, and the user answers a question from Main Chat. The turn limit stops it. A host killed at any point sends no prompt twice. |
+| 5 | Message board (§4.5), in this order: launch flags and tools (built), the board in the host (built), the screens (built), the phone and its alerts (built for iPhone, not yet tried with Apple’s push service), cloud assistants | Step 4. Alerts and cloud assistants also need Globe Connect. | A main agent on Claude gives tasks to a Codex and a Claude seat, both report, and the user answers a question from Main Chat. The turn limit stops it. A host killed at any point sends no prompt twice. |
 | 6 | End idle agents and remove worktrees (§4.3, items 3 and 4) | Step 4 | Ten idle agents hold no process |
 
 ---

@@ -212,6 +212,8 @@ Each space has a **Main Chat**. Open it with the button in front of the spaces, 
 - **Needs you** lists the questions, permission requests and mentions of all spaces. Set the name that agents mention you by under **Settings**, then **Your name**.
 - The **Project memory** in the profile is told to every new chat of the space. Agents can add to it.
 - The main agent asks you before it goes on after a number of turns that you set.
+- The phone app has **Main Chat** too, so you can answer and give work from there.
+- An iPhone can alert you when an agent needs you, or for every update. Choose it under **Alerts** in the app’s settings. Alerts need Globe Connect and [a relay with a push key](relay/README.md#5-alerts-on-iphones).
 
 ## Bring the work into your project
 

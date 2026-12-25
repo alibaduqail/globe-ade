@@ -2,10 +2,13 @@
 use crate::{
     files,
     press::{Fixed, Press},
+    search::{self, Key},
     ui::{self, button},
 };
 use gpui::{prelude::*, *};
-use gpui_component::input::{Enter, Escape, Input, InputEvent, InputState, MoveDown, MoveUp};
+use gpui_component::input::{
+    Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, OutdentInline,
+};
 use std::path::PathBuf;
 
 pub(crate) struct Entry {
@@ -23,15 +26,15 @@ pub(crate) enum Pick {
 struct Candidate {
     entry: Entry,
     pick: Pick,
-    lower_title: String,
-    lower_detail: String,
+    title: Key,
+    detail: Key,
 }
 
 impl Candidate {
     fn new(entry: Entry, pick: Pick) -> Self {
         Self {
-            lower_title: entry.title.to_lowercase(),
-            lower_detail: entry.detail.to_lowercase(),
+            title: Key::new(&entry.title),
+            detail: Key::new(&entry.detail),
             entry,
             pick,
         }
@@ -47,23 +50,6 @@ impl Candidate {
             detail: format!("File · {}", path.display()),
         };
         Self::new(entry, Pick::File(path))
-    }
-
-    fn rank(&self, query: &str) -> Option<u8> {
-        if query.is_empty() || self.lower_title == query {
-            Some(0)
-        } else if self.lower_title.starts_with(query) {
-            Some(1)
-        } else if self.lower_title.contains(query) {
-            Some(2)
-        } else if query
-            .split_whitespace()
-            .all(|word| self.lower_title.contains(word) || self.lower_detail.contains(word))
-        {
-            Some(3)
-        } else {
-            None
-        }
     }
 }
 
@@ -145,14 +131,14 @@ impl Palette {
     }
 
     fn filter(&mut self, selected: Option<usize>, cx: &mut Context<Self>) {
-        let query = self.search.read(cx).value().trim().to_lowercase();
+        let query = Key::new(self.search.read(cx).value().trim());
         self.results.clear();
-        self.results.extend(
-            self.catalog
-                .iter()
-                .enumerate()
-                .filter_map(|(index, candidate)| candidate.rank(&query).map(|rank| (rank, index))),
-        );
+        self.results
+            .extend(self.catalog.iter().enumerate().filter_map(
+                |(index, Candidate { title, detail, .. })| {
+                    Some((search::rank(&query, title, detail)?, index))
+                },
+            ));
         self.results.sort_unstable();
         self.cursor = selected
             .and_then(|current| self.results.iter().position(|&(_, index)| index == current))
@@ -258,6 +244,9 @@ impl Render for Palette {
             .text_size(px(13.))
             .capture_action(cx.listener(|this, _: &MoveDown, _, cx| this.step(true, cx)))
             .capture_action(cx.listener(|this, _: &MoveUp, _, cx| this.step(false, cx)))
+            // The page behind the bar must not get the focus, and what is typed next.
+            .capture_action(cx.listener(|this, _: &IndentInline, _, cx| this.step(true, cx)))
+            .capture_action(cx.listener(|this, _: &OutdentInline, _, cx| this.step(false, cx)))
             .capture_action(cx.listener(|this, _: &Escape, _, cx| this.choose(Pick::Cancel, cx)))
             .capture_action(cx.listener(|this, _: &Enter, _, cx| {
                 cx.stop_propagation();

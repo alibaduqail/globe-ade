@@ -2,10 +2,13 @@
 use super::Shell;
 use crate::{
     press::{Fixed, Press},
+    search::{self, Key},
     ui,
 };
 use gpui::{prelude::*, *};
-use gpui_component::input::{Enter, Escape, Input, InputEvent, InputState, MoveDown, MoveUp};
+use gpui_component::input::{
+    Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, OutdentInline,
+};
 use std::cmp::Reverse;
 
 pub(super) struct Finder {
@@ -59,15 +62,16 @@ impl Shell {
 
     /// Indices of the spaces that match the search, in list order.
     fn found(&self, finder: &Finder, cx: &App) -> Vec<usize> {
-        let query = finder.search.read(cx).value().to_lowercase();
+        let query = Key::new(&finder.search.read(cx).value());
         finder
             .order
             .iter()
             .filter_map(|id| self.find(*id))
             .filter(|&i| {
                 let project = &self.spaces[i].project;
-                let text = format!("{} {}", project.name(), project.root.display()).to_lowercase();
-                query.split_whitespace().all(|word| text.contains(word))
+                let folder = project.root.to_string_lossy();
+                let texts = [&Key::new(&project.name()), &Key::new(&folder)];
+                search::matches(&query, &texts)
             })
             .collect()
     }
@@ -110,6 +114,11 @@ impl Shell {
             .gap(px(8.))
             .capture_action(cx.listener(|this, _: &MoveDown, _, cx| this.step_finder(true, cx)))
             .capture_action(cx.listener(|this, _: &MoveUp, _, cx| this.step_finder(false, cx)))
+            // Tab would take the focus out of the list and leave it open.
+            .capture_action(cx.listener(|this, _: &IndentInline, _, cx| this.step_finder(true, cx)))
+            .capture_action(
+                cx.listener(|this, _: &OutdentInline, _, cx| this.step_finder(false, cx)),
+            )
             .capture_action(cx.listener(|this, _: &Escape, window, cx| {
                 cx.stop_propagation();
                 this.close_finder(window, cx);

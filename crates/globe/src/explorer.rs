@@ -2,6 +2,7 @@
 use crate::{
     files,
     press::{Fixed, Press, Subject},
+    search::{self, Key},
     ui::{self, button},
 };
 use gpui::{prelude::*, *};
@@ -133,12 +134,12 @@ impl Explorer {
         let Load::Ready(paths) = &self.files else {
             return;
         };
-        let query = self.search.read(cx).value().trim().to_lowercase();
+        let query = Key::new(&self.search.read(cx).value());
         if !query.is_empty() {
             self.rows.extend(
                 paths
                     .iter()
-                    .filter(|path| path.to_string_lossy().to_lowercase().contains(&query))
+                    .filter(|path| search::matches(&query, &[&Key::new(&path.to_string_lossy())]))
                     .map(|path| Entry {
                         path: path.clone(),
                         folder: false,

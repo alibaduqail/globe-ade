@@ -30,6 +30,7 @@ mod press;
 mod readable;
 mod review;
 mod runner;
+mod search;
 mod shell;
 mod spaces;
 mod split;

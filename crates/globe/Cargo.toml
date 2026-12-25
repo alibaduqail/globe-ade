@@ -13,6 +13,8 @@ workspace = true
 gpui.workspace = true
 gpui-rio = "=0.1.0"
 gpui-base = "=1.0.0"
+# GPUI builds it already, to check the names in web addresses.
+icu_normalizer = "2"
 gpui-component = "=1.0.0"
 globe-core = { path = "../globe-core" }
 globe-engine = { path = "../globe-engine" }

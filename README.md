@@ -111,9 +111,26 @@ Agents run in a process of their own, `globe host`, which the window starts. A c
 
 Its short log is `host.log` in Globe's data folder. It holds starts, stops and crashes, and no conversation.
 
-## Use Globe from your phone
+## Use Globe on all your devices
 
-**Phone access** lets a phone read your threads, send prompts and answer the agent on this computer. It is off until you turn it on. Phones stay connected when you close the window. The computer has to be awake.
+**Globe Connect** brings your computers, your phone and a server together. Sign in once on each. The projects of your other computers then appear below your own, and on your phone. You read, prompt, answer and stop there as if it ran here. The agents run on the computer that has the project, and go on when you close the window or the laptop that you look from.
+
+Globe Connect needs a small service of its own to find your devices, and there is no public one yet. [The relay](relay/README.md) says how to run yours and how to build Globe with its address. Until then, use a phone through Tailscale as described below.
+
+1. Open **Settings**, then **Globe Connect**, and sign in with GitHub or Apple in the browser.
+2. Do the same on the next device. Both show six digits. Compare them, and approve the new device on the one that you already have.
+
+Good to know:
+
+- Your chats and prompts are encrypted from one device to the other. The service sees device names, sizes and times, and nothing of what you write. [How it works](docs/globe-connect.md) has the details.
+- Nobody gets in with your GitHub or Apple account alone. A device that you already have must approve each new one.
+- Any of your phones and computers can use the others with all that Globe can do there. If you lose one, remove it at once in **Settings**, then **Globe Connect**. A server can be opened but can't open the others.
+- A computer has to be awake. For agents that never stop, [set up a server](#keep-agents-running-on-a-server).
+- Files, changes, the terminal and Run work only on the computer that has the project.
+
+## Use your phone through Tailscale
+
+This works without Globe Connect. **Phone access** lets a phone read your threads, send prompts and answer the agent on this computer. It is off until you turn it on. Phones stay connected when you close the window. The computer has to be awake.
 
 A paired phone can approve commands, and it can start threads on **Bypass permissions**, which never ask. Pair only phones that you control.
 
@@ -141,7 +158,7 @@ Good to know:
 
 ## Keep agents running on a server
 
-`globe-server` runs your agents on a Linux machine that is always on, without a window. [Globe on a server](docs/server.md) says how to set it up.
+`globe-server` runs your agents on a Linux machine that is always on, without a window. Your phone and your computers reach it through Globe Connect. [Globe on a server](docs/server.md) says how to set it up.
 
 ## Before an agent makes changes
 

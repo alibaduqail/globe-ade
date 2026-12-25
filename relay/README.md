@@ -26,7 +26,7 @@ pnpm dev
 
 You need a Cloudflare account and a GitHub account. Start on Workers Free. Sign in with Apple needs an Apple Developer Program membership, usually US$99 a year, and a primary App ID on that team. You can add it later. The sign-in page offers only the providers you set up.
 
-The phone, computer and server must all use the same relay. This source has no default relay address. Before you set it up for your devices, ask the person who builds Globe to provide phone and computer builds for your address. The server can also take the address at startup. See [Globe on a server](../docs/server.md). The browser test below works without those builds.
+The phone, computer and server must all use the same relay. This source has no default relay address. The last step below puts yours in. The browser test works before that.
 
 Nobody has run these steps against the real services yet.
 
@@ -124,6 +124,15 @@ echo "<relay>/sign-in?c=$c&name=Test"
 ```
 
 It ends on "Go back to Globe". Close the page. This test checks browser sign-in. It creates no device list and does not check joining or connections between devices. Its temporary sign-in expires 15 minutes after you click the provider's button.
+
+### 6. Build Globe with its address
+
+Write `<relay>` into the source in two places, then build the apps again:
+
+- `ADDRESS` in `crates/globe-connect/src/relay.rs`, for the computer and the server.
+- `RELAY_ADDRESS` in `mobile/src/platform.ts`, for the phone.
+
+To try it first, start a computer or a server with `GLOBE_RELAY=<relay>` in its environment. That goes before the address in the source. A released phone app takes only the one in the source.
 
 ### Later
 

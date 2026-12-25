@@ -131,9 +131,12 @@ pub struct Theme {
 }
 
 impl Theme {
+    /// How many different themes [`Theme::for_space`] has.
+    pub const USUAL: usize = 6;
+
     pub fn for_space(i: usize) -> Self {
         use Hue as H;
-        let pairs = [
+        let pairs: [_; Self::USUAL] = [
             (H::Coral, H::Iris),
             (H::Lagoon, H::Ocean),
             (H::Rose, H::Slate),

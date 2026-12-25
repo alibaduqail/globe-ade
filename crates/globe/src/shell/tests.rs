@@ -711,7 +711,8 @@ fn removing_a_space_saves_the_sent_prompt_before_the_next_ui_batch(cx: &mut Test
     }
     view.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            s.remove(w, cx);
+            let space = s.spaces[s.active].id();
+            s.remove(space, w, cx);
             assert_eq!(s.spaces.len(), 1);
             s.open_folders(vec![path], w, cx);
             s.engine.finish_saving();
@@ -844,7 +845,9 @@ mod answer_keys;
 mod cost;
 mod first_run;
 mod keyboard;
+mod leave;
 mod lifecycle;
+mod safety;
 mod sidebar;
 mod split;
 use split::drag;

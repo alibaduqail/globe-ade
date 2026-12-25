@@ -1,7 +1,7 @@
 use super::{Page, Shell, Space, startup::Threads, thread_groups::Row};
 use crate::{
     chat::{
-        Changed, Chat, Focused, Settled, Summary,
+        Changed, Chat, Closing, Focused, Settled, Summary,
         scratch::{OpenAccounts, OpenProject, StartProject},
     },
     history::{Listing, Record, millis},
@@ -285,12 +285,30 @@ impl Shell {
         })
         .detach();
         cx.subscribe_in(&chat, window, |shell, chat, _: &Changed, window, cx| {
-            if !chat.read(cx).summary().open() {
+            let chat_state = chat.read(cx).summary();
+            if !chat_state.open() {
                 shell.remove_closed_member(chat, window, cx);
+            }
+            let space = &mut shell.spaces[shell.active];
+            if space.threads[space.selected] == *chat {
+                let last = Some(chat.read(cx).id().to_owned());
+                // A new thread was selected before there was anything to return to.
+                if chat_state.open() && !chat_state.vacant && space.project.last_thread != last {
+                    space.project.last_thread = last;
+                    shell.save();
+                }
+                if chat_state.archived {
+                    // Its composer is gone, and the focus with it.
+                    shell.focus_page(window, cx);
+                }
             }
             shell.mark_read(cx);
             shell.watch_selected(cx);
             cx.notify();
+        })
+        .detach();
+        cx.subscribe(&chat, |shell, chat, closing: &Closing, cx| {
+            shell.offer_thread(&chat, closing.archived, cx);
         })
         .detach();
         cx.subscribe_in(&chat, window, |shell, chat, _: &Settled, window, cx| {
@@ -418,12 +436,18 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Ok(listing) = result else {
-            self.error = Some("Couldn’t load threads");
-            cx.notify();
-            return;
-        };
         let root = &self.spaces[i].project.root;
+        let listing = match result {
+            Ok(listing) => listing,
+            Err(error) => {
+                self.unread.unlisted.insert(root.clone(), error);
+                cx.notify();
+                return;
+            }
+        };
+        if self.unread.unlisted.remove(root).is_some() {
+            cx.notify();
+        }
         if self.unread.threads(root, &listing) && i == self.active {
             cx.notify();
         }
@@ -566,7 +590,7 @@ impl Shell {
     }
 
     pub(super) fn settle_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.spaces[self.active].page == Page::Chat {
+        if self.spaces[self.active].page == Page::Chat && !self.just_took(cx) {
             self.focused_chat(window, cx)
                 .update(cx, |chat, cx| chat.toggle_settled(cx));
         }

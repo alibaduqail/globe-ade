@@ -3,6 +3,7 @@ use crate::{
     archive::{Archive, Worker},
     crash,
     history::Listing,
+    placement::Placement,
     spaces::{Damage, Opened, Project, Settings},
     theme::Theme,
 };
@@ -32,11 +33,18 @@ pub(super) struct Crash {
     /// Where panics are written down. Not every crash can write one, such as a
     /// loss of power.
     pub log: Option<PathBuf>,
+    /// The thread that was on screen.
+    pub thread: Option<String>,
 }
 
 pub(super) type Threads = Receiver<Result<Listing, String>>;
 
 impl Startup {
+    /// Where the window was.
+    pub fn placement(&self) -> Option<&Placement> {
+        self.settings.window.as_ref()
+    }
+
     pub fn begin(preferences: Option<PathBuf>) -> Self {
         let Opened {
             mut settings,
@@ -73,6 +81,8 @@ impl Startup {
             let log = preferences.as_ref().map(|p| p.with_file_name(crash::FILE));
             Crash {
                 log: log.filter(|log| log.exists()),
+                thread: (settings.projects.get(settings.active))
+                    .and_then(|project| project.last_thread.clone()),
             }
         });
         let threads = worker

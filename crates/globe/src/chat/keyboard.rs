@@ -1,6 +1,6 @@
 //! What the shell asks of a chat for the Escape key and the command bar.
 use super::{Chat, Page, Tool};
-use gpui::{Context, Focusable, Window};
+use gpui::{App, Context, Focusable, Window};
 
 impl Chat {
     /// Returns from a tool to the prompt, and says whether it did. A tool
@@ -23,6 +23,18 @@ impl Chat {
 
     pub(crate) fn tool_open(&self) -> bool {
         self.tools.active.is_some()
+    }
+
+    /// Whether there is only the conversation, without a tool, a picker or the changes.
+    pub(crate) fn shows_only_chat(&self) -> bool {
+        !self.tool_open() && self.picker.is_none() && matches!(self.page, Page::Chat)
+    }
+
+    /// Whether the composer has the focus and nothing in it.
+    pub(crate) fn composes_nothing(&self, window: &Window, cx: &App) -> bool {
+        self.draft_field().is_some_and(|draft| {
+            draft.focus_handle(cx).is_focused(window) && draft.read(cx).value().is_empty()
+        })
     }
 
     /// Whether the name field can open.

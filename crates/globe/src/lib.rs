@@ -25,6 +25,7 @@ mod model_picker;
 mod models;
 mod motion;
 mod palette;
+mod placement;
 mod press;
 mod readable;
 mod review;
@@ -131,11 +132,12 @@ pub fn run() {
         initialize(cx);
         quit_on_signals(cx);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
-        let bounds = Bounds::centered(None, size(px(1320.), px(840.)), cx);
-        cx.open_window(
+        let (bounds, display_id) = placement::choose(startup.placement(), cx);
+        let opened = cx.open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(720.), px(500.))),
+                window_bounds: Some(bounds),
+                display_id,
+                window_min_size: Some(placement::LEAST),
                 titlebar: Some(TitlebarOptions {
                     title: Some("globe".into()),
                     appears_transparent: true,
@@ -150,8 +152,21 @@ pub fn run() {
                 let shell = cx.new(|cx| Shell::new(startup, window, cx));
                 cx.new(|cx| gpui_component::Root::new(shell, window, cx))
             },
-        )
-        .detach_and_log_err(cx);
+        );
+        cx.spawn(async move |_| {
+            if let Err(error) = opened.await {
+                eprintln!("Globe couldn’t open a window: {error:#}");
+                if cfg!(target_os = "linux") {
+                    eprintln!(
+                        "Check that you are signed in to a desktop, and that a graphics driver \
+                         with Vulkan is installed, such as mesa-vulkan-drivers."
+                    );
+                }
+                // Nothing is open that could be lost.
+                std::process::exit(1);
+            }
+        })
+        .detach();
         cx.activate(true);
     });
 }

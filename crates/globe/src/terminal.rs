@@ -143,6 +143,8 @@ impl Render for TerminalPane {
             .py(px(8.));
         div()
             .debug_selector(|| "terminal-pane".into())
+            // Some shortcuts belong to the shell in here.
+            .key_context("Terminal")
             .size_full()
             .flex()
             .flex_col()

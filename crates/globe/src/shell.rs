@@ -8,8 +8,9 @@ use crate::{
     icon::Icon,
     models::{Catalog, Model},
     motion::reduce_motion,
+    placement::Placement,
     press::{Fixed, Press},
-    spaces::{Intent, Project, Settings, Swipe},
+    spaces::{Intent, Project, Saver, Settings, Swipe},
     theme::{self, Theme},
     ui::{self, button},
     work::{self, Part},
@@ -21,7 +22,11 @@ use pane::{Pane, reusable};
 use phone::PhoneAccess;
 use settings::Panel;
 pub(crate) use startup::Startup;
-use std::{path::PathBuf, sync::Arc, time::Instant};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use subscriptions::Subscriptions;
 
 actions!(
@@ -44,6 +49,8 @@ actions!(
         EditSpace,
         AllowRequest,
         StopReply,
+        TakeBack,
+        ShowShortcuts,
         Quit
     ]
 );
@@ -65,7 +72,7 @@ pub(crate) fn terminal_keys(cx: &App) -> String {
 
 pub(crate) fn register_menu(cx: &mut App) {
     shortcuts::bind(cx);
-    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &Quit, cx| leave::quit(cx));
     cx.set_menus([Menu::new("globe").items([
         MenuItem::action("Command bar…", OpenCommands),
         MenuItem::action("New thread", NewThread),
@@ -80,6 +87,7 @@ pub(crate) fn register_menu(cx: &mut App) {
         MenuItem::action("Previous space", PreviousSpace),
         MenuItem::action("Space profile…", EditSpace),
         MenuItem::action("Settings…", OpenSettings),
+        MenuItem::action("Keyboard shortcuts", ShowShortcuts),
         MenuItem::separator(),
         MenuItem::action("Quit globe", Quit),
     ])]);
@@ -87,6 +95,10 @@ pub(crate) fn register_menu(cx: &mut App) {
 
 const SIDEBAR_TOP: Pixels = px(44.);
 const CARD_INSET: Pixels = px(8.);
+/// As many removed spaces as Globe remembers.
+const REMEMBERED: usize = 20;
+/// Moving a window tells of every step on the way.
+const WINDOW_RESTS: Duration = Duration::from_millis(500);
 
 fn fit_sidebar(width: Pixels, viewport: Pixels) -> Pixels {
     let room = viewport - CARD_INSET - px(448.);
@@ -187,6 +199,13 @@ pub struct Shell {
     error: Option<&'static str>,
     crashed: Option<startup::Crash>,
     unread: unread::Unread,
+    saver: Saver,
+    /// Where the window is, for the next start.
+    placement: Option<Placement>,
+    placement_rests: Option<Task<()>>,
+    removed: Vec<Project>,
+    question: Option<leave::Question>,
+    undo: Option<undo::Undo>,
 }
 
 impl Shell {
@@ -251,6 +270,12 @@ impl Shell {
             error: None,
             crashed,
             unread: unread::Unread::new(damage),
+            saver: Saver::new(cx.background_executor().clone()),
+            placement: settings.window,
+            placement_rests: None,
+            removed: settings.removed,
+            question: None,
+            undo: None,
         };
         for project in settings.projects {
             this.insert(project, window, cx);
@@ -264,12 +289,18 @@ impl Shell {
         for (index, reply) in threads {
             this.receive_threads(index, reply, window, cx);
         }
-        // Opening a folder below saves the spaces, which clears the message.
-        let load_error = this.error;
         Self::settle_idle_threads(cx);
         // Outside the settings, only a chat shows model names, and it draws itself.
         crate::models::share(&this.engine, cx);
         this.follow_engine(window, cx);
+        this.follow_saves(cx);
+        let shell = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            let asks = shell.update(cx, |shell, cx| shell.asks_to_quit(window, cx));
+            !asks.unwrap_or(false)
+        });
+        cx.observe_window_bounds(window, |this, window, cx| this.follow_window(window, cx))
+            .detach();
         cx.observe_global::<Catalog>(|shell, cx| {
             crate::models::share(&shell.engine, cx);
             if shell.panel.is_some() {
@@ -292,18 +323,18 @@ impl Shell {
             let folders = startup::scratch_folders(preferences);
             cx.set_global(crate::chat::scratch::Scratch(folders));
         }
-        let paths: Vec<_> = std::env::args_os()
-            .skip(1)
-            .map(PathBuf::from)
-            .filter(|p| !test && p.is_dir())
-            .collect();
+        let named = std::env::args_os().skip(1).filter(|_| !cfg!(test));
+        let named = named.filter(|word| !word.as_encoded_bytes().starts_with(b"-"));
+        let (paths, missing): (Vec<_>, Vec<_>) = named.map(PathBuf::from).partition(|p| p.is_dir());
+        if !missing.is_empty() {
+            this.error = Some("Couldn’t find the folder that Globe was started with");
+        }
         if first_run && paths.is_empty() {
             this.welcome_step(welcome::Step::Accounts, window, cx);
         } else {
             this.activate(window, cx);
             this.open_folders(paths, window, cx);
         }
-        this.error = this.error.or(load_error);
         this
     }
 
@@ -346,6 +377,40 @@ impl Shell {
         .detach();
     }
 
+    /// Hears how each save of the spaces ended.
+    fn follow_saves(&self, cx: &mut Context<Self>) {
+        let outcomes = self.saver.outcomes.clone();
+        cx.spawn(async move |this, cx| {
+            while let Ok(outcome) = outcomes.recv().await {
+                let heard = this.update(cx, |shell, cx| {
+                    let failed = outcome.err().map(|error| error.kind().to_string());
+                    if shell.unread.unsaved != failed {
+                        // A hidden sidebar would hide what went wrong.
+                        shell.sidebar_collapsed &= failed.is_none();
+                        shell.unread.unsaved = failed;
+                        cx.notify();
+                    }
+                });
+                if heard.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn follow_window(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let place = Some(Placement::of(window, cx));
+        if self.placement == place {
+            return;
+        }
+        self.placement = place;
+        self.placement_rests = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(WINDOW_RESTS).await;
+            let _ = this.update(cx, |shell, _| shell.save());
+        }));
+    }
+
     /// Gives a test shell somewhere to save.
     #[cfg(test)]
     fn use_storage(&mut self, root: PathBuf, cx: &App) {
@@ -354,6 +419,10 @@ impl Shell {
     }
 
     fn shutdown(&mut self, cx: &mut App) {
+        if self.placement_rests.take().is_some() {
+            self.save();
+        }
+        self.saver.finish();
         // Phones first, so that none asks a stopping engine for anything.
         self.phone.update(cx, |phone, _| phone.shutdown());
         self.engine.shutdown();
@@ -441,8 +510,10 @@ impl Shell {
                 sidebar_width: self.sidebar_width,
                 sidebar_collapsed: self.sidebar_collapsed,
                 projects: self.spaces.iter().map(|s| s.project.clone()).collect(),
+                window: self.placement.clone(),
+                removed: self.removed.clone(),
             };
-            self.error = snapshot.save(file).err().map(|_| "Couldn’t save spaces");
+            self.saver.save(file.clone(), snapshot);
         }
     }
 
@@ -542,18 +613,23 @@ impl Shell {
                 i
             } else {
                 let i = self.spaces.len();
-                self.insert(
-                    Project {
-                        profile: profiles.remove(&root).unwrap_or_default(),
+                let profile = profiles.remove(&root);
+                let known = self.removed.iter().position(|p| p.root == root);
+                let mut project = match known {
+                    Some(known) => self.removed.remove(known),
+                    None => Project {
+                        profile: Default::default(),
                         root,
-                        theme: Theme::for_space(i),
+                        theme: self.free_theme(),
                         last_thread: None,
                         groups: Default::default(),
                         used_ms: 0,
                     },
-                    window,
-                    cx,
-                );
+                };
+                if let Some(profile) = profile {
+                    project.profile = profile;
+                }
+                self.insert(project, window, cx);
                 self.load_threads(i, window, cx);
                 i
             };
@@ -583,6 +659,16 @@ impl Shell {
         }
     }
 
+    /// Colours that no other space has, as long as there are some.
+    fn free_theme(&self) -> Theme {
+        let count = self.spaces.len();
+        let mut themes = (count..count + Theme::USUAL).map(Theme::for_space);
+        let used = |theme: &Theme| self.spaces.iter().any(|s| s.project.theme == *theme);
+        themes
+            .find(|theme| !used(theme))
+            .unwrap_or_else(|| Theme::for_space(count))
+    }
+
     fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let result = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -599,10 +685,13 @@ impl Shell {
                 let _ = this.update(cx, |shell, cx| match paths {
                     Ok(Ok(Some(folders))) => shell.open_folders(folders, window, cx),
                     Ok(Ok(None)) => {}
-                    _ => {
-                        shell.error = Some("Couldn’t open folder");
+                    Ok(Err(error)) => {
+                        shell.error = Some(no_picker(&error.to_string()));
+                        shell.sidebar_collapsed = false;
                         cx.notify();
                     }
+                    // The picker went away with the app.
+                    Err(_) => {}
                 });
             });
         })
@@ -613,21 +702,31 @@ impl Shell {
         self.spaces.iter().position(|s| s.id() == space)
     }
 
-    fn remove(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.spaces.len() == 1 {
+    fn remove(&mut self, space: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.find(space).filter(|_| self.spaces.len() > 1) else {
             return;
-        }
+        };
         self.slide = None;
         self.profile = None;
-        self.spaces.remove(self.active).shutdown(cx);
+        let space = self.spaces.remove(index);
+        space.shutdown(cx);
+        if self.active > index {
+            self.active -= 1;
+        }
         self.active = self.active.min(self.spaces.len() - 1);
+        let root = space.project.root.clone();
+        self.removed.retain(|project| project.root != root);
+        self.removed.push(space.project);
+        let extra = self.removed.len().saturating_sub(REMEMBERED);
+        self.removed.drain(..extra);
+        self.offer_space(root, index, cx);
         self.activate(window, cx);
         self.save();
         cx.notify();
     }
 
     fn on_swipe(&mut self, e: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.commands.is_some() || cx.has_active_drag() {
+        if self.commands.is_some() || self.question.is_some() || cx.has_active_drag() {
             return;
         }
         if self.sidebar_drag_offset.is_some() {
@@ -647,10 +746,24 @@ impl Shell {
         {
             return;
         }
+        // What is open in a chat scrolls sideways itself, or has nothing to do with spaces.
+        let over_page = self.sidebar_collapsed || e.position.x >= self.sidebar_size(window).width;
+        if space.page == Page::Chat
+            && !over_peek
+            && over_page
+            && (space.panes(cx).into_iter()).any(|i| !space.threads[i].read(cx).shows_only_chat())
+        {
+            return;
+        }
         let now = cx.background_executor().now();
         let over_globe =
             space.page == Page::Graph && !over_peek && space.graph.read(cx).contains(e.position);
-        match self.swipe.feed(e, now, over_globe) {
+        let linux = cx.platform_info().os == OperatingSystem::Linux;
+        let swiped = ScrollEvent {
+            delta: Swipe::distance(e.delta, linux),
+            ..e.clone()
+        };
+        match self.swipe.feed(&swiped, now, over_globe) {
             Intent::Rotate => space.graph.update(cx, |g, cx| g.scroll(e, now, cx)),
             Intent::Pass => return,
             Intent::Preview(dx) => {
@@ -826,7 +939,13 @@ impl Shell {
         }
     }
 
-    fn sidebar_rail(&self, sidebar: Size<Pixels>, frame: &SlideFrame, window: &Window) -> Div {
+    fn sidebar_rail(
+        &self,
+        sidebar: Size<Pixels>,
+        frame: &SlideFrame,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let panels = div()
             .relative()
             .flex_1()
@@ -844,12 +963,27 @@ impl Shell {
             .flex_col()
             .pb(px(10.))
             .child(panels)
+            .when(!self.sidebar_collapsed, |rail| {
+                let bar = self.undo_bar(cx);
+                rail.children(bar.map(|bar| bar.mx(px(14.)).my(px(6.))))
+            })
             .child(
                 div()
                     .h(px(42.))
                     .flex_shrink_0()
                     .child(reusable(&self.switcher, window)),
             )
+    }
+}
+
+/// Why there is no folder picker, and what to do about it.
+fn no_picker(error: &str) -> &'static str {
+    if error.contains("xdg-desktop-portal") {
+        "This desktop has no folder picker. Install xdg-desktop-portal-gtk and sign in again, or \
+         start Globe in a terminal with a folder: globe ~/my-project"
+    } else {
+        "Couldn’t open the folder picker. Try again, or start Globe in a terminal with a folder: \
+         globe ~/my-project"
     }
 }
 
@@ -911,6 +1045,7 @@ impl Render for Shell {
             .font_family(".SystemUIFont")
             .text_color(rgb(0xf2f2f4))
             .track_focus(&self.focus)
+            .children(self.question_view(cx))
             .when(
                 cfg!(target_os = "linux")
                     && matches!(window.window_decorations(), Decorations::Client { .. })
@@ -937,7 +1072,7 @@ impl Render for Shell {
                                     |window| window.zoom_window(),
                                 ))
                                 .child(window_button("window-close", "Close", "×", |window| {
-                                    window.remove_window()
+                                    leave::close(window)
                                 })),
                         )
                         .with_priority(2),
@@ -975,40 +1110,42 @@ impl Render for Shell {
                 }))
                 .child(self.welcome_view(step, viewport, cx));
         }
-        root = root.on_action(cx.listener(|this, _: &OpenSettings, w, cx| {
-            this.commands = None;
-            this.open_settings(w, cx)
-        }));
+        let asking = self.question.is_some();
+        if !asking {
+            root = root
+                .on_action(cx.listener(|this, _: &OpenSettings, w, cx| {
+                    this.commands = None;
+                    this.open_settings(w, cx)
+                }))
+                .on_action(cx.listener(|this, _: &ShowShortcuts, w, cx| {
+                    this.commands = None;
+                    this.open_panel(Panel::Shortcuts, w, cx);
+                }))
+                .capture_action(cx.listener(|this, _: &OpenCommands, w, cx| {
+                    cx.stop_propagation();
+                    if this.panel.is_some() {
+                        this.close_settings(w, cx);
+                    }
+                    this.toggle_commands(w, cx);
+                }));
+            root = Self::undo_key(root, cx);
+        }
         if let Some(panel) = self.panel {
             let ink = self.spaces[self.active].project.theme.palette().ink;
             return root
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                    if event.keystroke.key == "escape" {
-                        if this.profile.is_some() {
-                            this.escape_profile(window, cx);
-                        } else {
-                            this.close_settings(window, cx);
-                        }
-                        cx.stop_propagation();
-                    }
-                }))
+                .when(!asking, |root| Self::settings_keys(root, cx))
                 .child(self.settings_view(panel, viewport, width, cx))
                 .child(self.title_bar(width, ink, cx))
                 .child(self.sidebar_handle(width, cx));
         }
-        root = root.capture_action(cx.listener(|this, _: &OpenCommands, w, cx| {
-            cx.stop_propagation();
-            this.toggle_commands(w, cx);
-        }));
-        if self.commands.is_none() {
+        if self.commands.is_none() && !asking {
             root = root
                 .on_action(cx.listener(|this, _: &ShowWelcome, w, cx| {
                     this.slide = None;
                     this.welcome_step(welcome::Step::Accounts, w, cx);
                 }))
                 .on_action(cx.listener(|this, _: &ImportProjects, w, cx| {
-                    this.open_settings(w, cx);
-                    this.select_panel(Panel::Import, w, cx);
+                    this.open_panel(Panel::Import, w, cx);
                 }))
                 .on_action(cx.listener(|this, _: &ToggleSidebar, w, cx| this.toggle_sidebar(w, cx)))
                 .on_action(cx.listener(|this, _: &ToggleTerminal, w, cx| {
@@ -1069,7 +1206,7 @@ impl Render for Shell {
                     .size_full()
                     .flex()
                     .when(!collapsed, |s| {
-                        s.child(self.sidebar_rail(size(width, viewport.height), &frame, window))
+                        s.child(self.sidebar_rail(size(width, viewport.height), &frame, window, cx))
                     })
                     .child(
                         div()
@@ -1085,6 +1222,14 @@ impl Render for Shell {
             )
             .when(collapsed, |s| {
                 s.child(self.peek_view(size(width, viewport.height), &frame, window, cx))
+                    // In the free strip above the card.
+                    .children(self.undo_bar(cx).map(|bar| {
+                        let room = viewport.width - width - px(130.);
+                        bar.absolute()
+                            .top(px(4.))
+                            .left(width)
+                            .max_w(room.clamp(px(180.), px(320.)))
+                    }))
             })
             .child(self.title_bar(width, frame.palette.ink, cx))
             .when(!collapsed && self.slide.is_none(), |s| {
@@ -1101,6 +1246,7 @@ mod dial;
 mod finder;
 mod imports;
 mod keyboard;
+mod leave;
 mod new_project;
 mod pane;
 mod peek;
@@ -1116,6 +1262,7 @@ mod switcher;
 mod thread_groups;
 mod thread_menu;
 mod threads;
+mod undo;
 mod unread;
 mod welcome;
 

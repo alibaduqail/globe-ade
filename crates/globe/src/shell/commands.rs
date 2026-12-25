@@ -1,5 +1,6 @@
 use super::{
-    EditSpace, NewThread, OpenSettings, Page, SettleThread, Shell, ToggleSidebar, shortcuts,
+    EditSpace, ImportProjects, NewThread, OpenSettings, Page, SettleThread, Shell, ShowShortcuts,
+    ToggleSidebar, ToggleTerminal, settings::Panel, shortcuts,
 };
 use crate::{
     chat::{Chat, State, Tool},
@@ -15,6 +16,8 @@ enum Destination {
     New,
     Add,
     Settings,
+    Panel(Panel),
+    Welcome,
     Profile,
     Graph,
     Sidebar,
@@ -60,6 +63,17 @@ impl Shell {
         add("Add project", "Action", Destination::Add);
         add("Space profile", &keys(&EditSpace), Destination::Profile);
         add("Settings", &keys(&OpenSettings), Destination::Settings);
+        let pages = [
+            (Panel::Spaces, "Action · Settings".to_owned()),
+            (Panel::Import, keys(&ImportProjects)),
+            (Panel::Subscriptions, "Action · Settings".to_owned()),
+            (Panel::Phone, "Action · Settings".to_owned()),
+            (Panel::Shortcuts, keys(&ShowShortcuts)),
+        ];
+        for (panel, detail) in pages {
+            add(panel.title(), &detail, Destination::Panel(panel));
+        }
+        add("Welcome to Globe", "Action", Destination::Welcome);
         add("Project graph", "Action", Destination::Graph);
         add(
             "Toggle sidebar",
@@ -73,7 +87,7 @@ impl Shell {
         if cwd.is_some() {
             add(
                 "Toggle terminal",
-                "Action · Control + backtick",
+                &keys(&ToggleTerminal),
                 Destination::Open(Tool::Terminal),
             );
             add(
@@ -193,6 +207,11 @@ impl Shell {
             Some(Destination::New) => self.new_thread(w, cx),
             Some(Destination::Add) => self.choose_folder(w, cx),
             Some(Destination::Settings) => self.open_settings(w, cx),
+            Some(Destination::Panel(panel)) => self.open_panel(*panel, w, cx),
+            Some(Destination::Welcome) => {
+                self.slide = None;
+                self.welcome_step(super::welcome::Step::Accounts, w, cx);
+            }
             Some(Destination::Profile) => self.open_profile(w, cx),
             Some(Destination::Graph) => self.show(Page::Graph, w, cx),
             Some(Destination::Sidebar) => self.toggle_sidebar(w, cx),

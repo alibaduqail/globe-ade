@@ -168,7 +168,7 @@ impl Shell {
                     .absolute()
                     .size_full(),
                 )
-                .child(self.sidebar_rail(sidebar, frame, window)),
+                .child(self.sidebar_rail(sidebar, frame, window, cx)),
         )
     }
 }

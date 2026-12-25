@@ -47,6 +47,12 @@ impl EventEmitter<Changed> for Chat {}
 pub(crate) struct Settled;
 impl EventEmitter<Settled> for Chat {}
 
+/// The user settled or archived the chat, and nothing has moved yet.
+pub(crate) struct Closing {
+    pub archived: bool,
+}
+impl EventEmitter<Closing> for Chat {}
+
 /// The user moved into this chat's pane.
 pub(crate) struct Focused;
 impl EventEmitter<Focused> for Chat {}
@@ -576,6 +582,9 @@ impl Chat {
         if self.thread.desk(Action::ToggleArchive).is_err() {
             return;
         }
+        if self.thread.archived() {
+            cx.emit(Closing { archived: true });
+        }
         self.tools = Tools::default();
         self.follow_quiet(cx);
         self.focus(window, cx);
@@ -584,6 +593,9 @@ impl Chat {
     pub fn toggle_settled(&mut self, cx: &mut Context<Self>) {
         if self.thread.desk(Action::ToggleSettled).is_err() {
             return;
+        }
+        if self.thread.settled() {
+            cx.emit(Closing { archived: false });
         }
         self.follow_quiet(cx);
         if self.thread.settled() {

@@ -1,10 +1,11 @@
-use crate::{icon::Icon, models::Model, saved_file, theme::Theme};
-use gpui::{Pixels, ScrollEvent, TouchPhase, px};
+use crate::{icon::Icon, models::Model, placement::Placement, saved_file, theme::Theme};
+use gpui::{BackgroundExecutor, Pixels, ScrollDelta, ScrollEvent, TouchPhase, px};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -60,6 +61,13 @@ pub struct Settings {
     pub sidebar_width: Pixels,
     #[serde(default)]
     pub sidebar_collapsed: bool,
+    /// Where the window was. None until it has been open once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<Placement>,
+    /// Spaces the user removed, the latest last. Adding the folder again brings
+    /// its settings back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<Project>,
 }
 
 fn default_sidebar_width() -> Pixels {
@@ -74,6 +82,8 @@ impl Default for Settings {
             icon: Icon::default(),
             sidebar_width: default_sidebar_width(),
             sidebar_collapsed: false,
+            window: None,
+            removed: Vec::new(),
         }
     }
 }
@@ -205,11 +215,64 @@ impl Settings {
             Ok(serde_json::to_writer_pretty(file, self)?)
         })?;
         // Written before it replaces the old file, so that a system crash can't leave neither.
-        // `sync_all` also waits until a Mac's drive has emptied its cache. That took 5 ms, and
-        // up to 27 ms, for this file, which is too long for the thread that draws.
+        // `sync_all` also waits until a Mac's drive has emptied its cache, and quitting waits
+        // for this.
         rustix::fs::fsync(temp.as_file())?;
         temp.persist(file)?;
         Ok(())
+    }
+}
+
+/// Writes the spaces away from the thread that draws, because a busy disk can
+/// take its time. Only the newest state counts, so one that waits is replaced.
+pub struct Saver {
+    waiting: Arc<Mutex<Option<(PathBuf, Settings)>>>,
+    /// Held while a state is taken and written, which keeps them in order.
+    writing: Arc<Mutex<()>>,
+    executor: BackgroundExecutor,
+    told: async_channel::Sender<io::Result<()>>,
+    /// How each write ended.
+    pub outcomes: async_channel::Receiver<io::Result<()>>,
+}
+
+impl Saver {
+    pub fn new(executor: BackgroundExecutor) -> Self {
+        let (told, outcomes) = async_channel::unbounded();
+        Self {
+            waiting: Default::default(),
+            writing: Default::default(),
+            executor,
+            told,
+            outcomes,
+        }
+    }
+
+    pub fn save(&self, file: PathBuf, settings: Settings) {
+        *self.waiting.lock().unwrap_or_else(PoisonError::into_inner) = Some((file, settings));
+        let (waiting, writing) = (self.waiting.clone(), self.writing.clone());
+        let told = self.told.clone();
+        let write = async move { write_waiting(&waiting, &writing, &told) };
+        self.executor.spawn(write).detach();
+    }
+
+    /// Returns once the last state is in the file.
+    pub fn finish(&self) {
+        write_waiting(&self.waiting, &self.writing, &self.told);
+    }
+}
+
+fn write_waiting(
+    waiting: &Mutex<Option<(PathBuf, Settings)>>,
+    writing: &Mutex<()>,
+    told: &async_channel::Sender<io::Result<()>>,
+) {
+    let _turn = writing.lock().unwrap_or_else(PoisonError::into_inner);
+    let next = waiting
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    if let Some((file, settings)) = next {
+        let _ = told.try_send(settings.save(&file));
     }
 }
 
@@ -258,6 +321,15 @@ pub enum Intent {
 }
 
 impl Swipe {
+    /// How far a scroll moved. GPUI triples what a touchpad reports on Linux, where
+    /// a short brush would otherwise switch the space.
+    pub fn distance(delta: ScrollDelta, linux: bool) -> ScrollDelta {
+        match delta {
+            ScrollDelta::Pixels(by) if linux => ScrollDelta::Pixels(by / 3.),
+            delta => delta,
+        }
+    }
+
     // macOS can send phase-less momentum after the finger lifts. Commit at
     // most one space per gesture, and leave vertical motion entirely to the page.
     pub fn feed(&mut self, e: &ScrollEvent, now: Instant, over_globe: bool) -> Intent {
@@ -323,7 +395,7 @@ impl Swipe {
 
 #[cfg(test)]
 mod tests {
-    use super::{Icon, Intent, Project, Settings, Swipe, Theme};
+    use super::{Icon, Intent, Project, Saver, Settings, Swipe, Theme};
     use gpui::{ScrollDelta, ScrollEvent, TouchPhase, point, px};
     use std::time::Instant;
     #[test]
@@ -354,6 +426,47 @@ mod tests {
             gesture.feed(&event, now, false),
             Intent::Switch(-1)
         ));
+    }
+
+    #[test]
+    fn a_short_brush_on_a_linux_touchpad_stays_in_the_space() {
+        let brush = ScrollDelta::Pixels(point(px(90.), px(0.)));
+        let feed = |linux| {
+            let event = ScrollEvent {
+                delta: Swipe::distance(brush, linux),
+                ..Default::default()
+            };
+            Swipe::default().feed(&event, Instant::now(), false)
+        };
+        assert!(matches!(feed(false), Intent::Switch(-1)));
+        assert!(matches!(feed(true), Intent::Preview(_)));
+    }
+
+    #[gpui::test]
+    fn only_the_newest_state_is_written_and_quitting_waits_for_it(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("spaces.json");
+        let saver = Saver::new(cx.executor());
+        let save = |width| {
+            let state = Settings {
+                sidebar_width: px(width),
+                ..Default::default()
+            };
+            saver.save(file.clone(), state);
+        };
+        save(300.);
+        save(310.);
+        assert!(!file.exists(), "the caller waited for the disk");
+        cx.run_until_parked();
+        let width = || Settings::load(&file).unwrap().sidebar_width;
+        assert_eq!(width(), px(310.));
+        assert_eq!(saver.outcomes.len(), 1);
+        save(320.);
+        saver.finish();
+        assert_eq!(width(), px(320.));
+        // What was scheduled before has nothing left to write.
+        cx.run_until_parked();
+        assert_eq!(saver.outcomes.len(), 2);
     }
 
     #[test]
@@ -466,6 +579,7 @@ mod tests {
             icon: Icon::ALL[1],
             sidebar_width: px(366.),
             sidebar_collapsed: true,
+            ..Default::default()
         };
         saved.save(&file).unwrap();
         let read = Settings::load(&file).unwrap();

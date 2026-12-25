@@ -4,10 +4,10 @@ use super::{CARD_INSET, Page, Shell, Theme, imports::Picker};
 use crate::{
     discovery::{self, Discovery},
     icon::Icon,
-    press::{Fixed, Press},
+    press::Fixed,
     spaces::Swipe,
     theme::HUES,
-    ui::{self, Tip, button},
+    ui::{self, button},
 };
 use gpui::{prelude::*, *};
 
@@ -18,16 +18,39 @@ pub(super) enum Panel {
     Import,
     Subscriptions,
     Phone,
+    Shortcuts,
 }
 
 impl Panel {
-    fn title(self) -> &'static str {
+    const ALL: [Self; 6] = [
+        Self::Appearance,
+        Self::Spaces,
+        Self::Import,
+        Self::Subscriptions,
+        Self::Phone,
+        Self::Shortcuts,
+    ];
+
+    pub(super) fn title(self) -> &'static str {
         match self {
             Self::Appearance => "Appearance",
             Self::Spaces => "Spaces",
             Self::Import => "Import projects",
             Self::Subscriptions => "AI subscriptions",
             Self::Phone => "Phone access",
+            Self::Shortcuts => "Keyboard shortcuts",
+        }
+    }
+
+    /// Its name in tests, and the sign beside it.
+    fn mark(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Appearance => ("appearance", "◐"),
+            Self::Spaces => ("spaces", "❖"),
+            Self::Import => ("import-projects", "↓"),
+            Self::Subscriptions => ("subscriptions", "✦"),
+            Self::Phone => ("phone", "▮"),
+            Self::Shortcuts => ("shortcuts", "⇧"),
         }
     }
 }
@@ -64,6 +87,36 @@ impl Shell {
             self.focus_page(window, cx);
             cx.notify();
         }
+    }
+
+    pub(super) fn open_panel(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings(window, cx);
+        self.select_panel(panel, window, cx);
+    }
+
+    /// The keys that work while Settings is open. Tab reaches the rest.
+    pub(super) fn settings_keys(root: Div, cx: &mut Context<Self>) -> Div {
+        root.on_action(cx.listener(|this, _: &super::NewThread, w, cx| {
+            this.close_settings(w, cx);
+            this.new_thread(w, cx);
+        }))
+        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            match event.keystroke.key.as_str() {
+                "escape" if this.profile.is_some() => this.escape_profile(window, cx),
+                "escape" => this.close_settings(window, cx),
+                // On a page these keys may belong to what has the focus.
+                key @ ("up" | "down") if this.focus.is_focused(window) => {
+                    let at = Panel::ALL.iter().position(|p| Some(*p) == this.panel);
+                    let to =
+                        at.and_then(|at| at.checked_add_signed(if key == "up" { -1 } else { 1 }));
+                    if let Some(panel) = to.and_then(|to| Panel::ALL.get(to)) {
+                        this.select_panel(*panel, window, cx);
+                    }
+                }
+                _ => return,
+            }
+            cx.stop_propagation();
+        }))
     }
 
     pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -151,46 +204,36 @@ impl Shell {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Settings"),
             )
-            .children(
-                [
-                    (Panel::Appearance, "appearance", "◐"),
-                    (Panel::Spaces, "spaces", "❖"),
-                    (Panel::Import, "import-projects", "↓"),
-                    (Panel::Subscriptions, "subscriptions", "✦"),
-                    (Panel::Phone, "phone", "▮"),
-                ]
-                .into_iter()
-                .map(|(item, id, icon)| {
-                    div()
-                        .id(id)
-                        .debug_selector(move || id.into())
-                        .h(px(39.))
-                        .rounded(px(10.))
-                        .px(px(11.))
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .cursor_pointer()
-                        .role(Role::Button)
-                        .aria_label(item.title())
-                        .aria_selected(item == panel)
-                        .map(|s| match item == panel {
-                            true => s.bg(ui::SIDE_SELECTED).font_weight(FontWeight::MEDIUM),
-                            false => s.hover(|s| s.bg(ui::SIDE_HOVER)),
-                        })
-                        .child(
-                            div()
-                                .w(px(20.))
-                                .text_size(px(19.))
-                                .text_center()
-                                .child(icon),
-                        )
-                        .child(item.title())
-                        .acts_on(Fixed)
-                        .on_click(cx.listener(move |this, _, w, cx| this.select_panel(item, w, cx)))
-                }),
-            )
+            .children(Panel::ALL.into_iter().map(|item| {
+                let (id, icon) = item.mark();
+                button(id, item.title())
+                    .quiet()
+                    .selected(item == panel)
+                    .bg(if item == panel {
+                        ui::SIDE_SELECTED
+                    } else {
+                        ui::NONE
+                    })
+                    .h(px(39.))
+                    .rounded(px(10.))
+                    .px(px(11.))
+                    .justify_start()
+                    .gap(px(10.))
+                    .text_size(px(14.))
+                    .when(item != panel, |s| s.font_weight(FontWeight::NORMAL))
+                    .child(
+                        div()
+                            .w(px(20.))
+                            .text_size(px(19.))
+                            .text_center()
+                            .child(icon),
+                    )
+                    .child(item.title())
+                    .acts_on(Fixed)
+                    .on_click(cx.listener(move |this, _, w, cx| this.select_panel(item, w, cx)))
+            }))
             .child(div().flex_1())
+            .children(self.undo_bar(cx).map(|bar| bar.mb(px(8.))))
             .child(
                 div()
                     .px(px(10.))
@@ -287,6 +330,7 @@ impl Shell {
                 div().w_full().child(self.subscriptions.clone())
             }
             Panel::Phone => div().w_full().child(self.phone.clone()),
+            Panel::Shortcuts => shortcuts_view(cx),
         };
         let content = div()
             .w_full()
@@ -296,9 +340,7 @@ impl Shell {
             .flex_col()
             .gap(px(if compact { 18. } else { 27. }))
             .child(heading)
-            .when_some(self.error, |s, message| {
-                s.child(div().text_color(ui::DANGER).child(message))
-            })
+            .children(self.error_notes(cx))
             .child(body);
         let section = div()
             .id(title)
@@ -368,7 +410,7 @@ impl Shell {
     }
 
     fn space_list(&self, cx: &mut Context<Self>) -> Div {
-        let instructions = "Use the arrows to change swipe order. Removing a space keeps its folder and files on this computer.";
+        let instructions = "Use the arrows to change swipe order. Removing a space keeps its files and chats. Add the folder again to get its chats, look and commands back.";
         let rows = self.spaces.iter().enumerate().map(|(index, space)| {
             let project = &space.project;
             let active = index == self.active;
@@ -458,7 +500,9 @@ impl Shell {
                                 .name(format!("Remove {}", project.name()))
                                 .danger()
                                 .acts_on(space.id())
-                                .on_click(cx.listener(|this, _, w, cx| this.remove(w, cx))),
+                                .on_click(
+                                    cx.listener(|this, id, w, cx| this.remove_or_ask(*id, w, cx)),
+                                ),
                         )
                     })
             } else {
@@ -562,23 +606,16 @@ impl Shell {
                             .items_center()
                             .children(HUES.into_iter().enumerate().map(|(i, hue)| {
                                 let color = rgb(hue.colors().1);
-                                div()
-                                    .id((name, i))
-                                    .debug_selector(move || format!("{name}-{i}"))
-                                    .role(Role::RadioButton)
-                                    .aria_label(format!("{name} color {}", hue.name()))
-                                    .aria_toggled((hue == selected).into())
-                                    .tooltip(Tip::view(hue.name()))
-                                    .cursor_pointer()
+                                button((name, i), format!("{name} color {}", hue.name()))
+                                    .tip(hue.name())
+                                    .quiet()
+                                    .selected(hue == selected)
+                                    .bg(ui::NONE)
                                     .size(px(if compact { 29. } else { 36. }))
                                     .rounded_full()
                                     .p(px(3.5))
                                     .border_2()
-                                    .border_color(transparent_black())
-                                    .map(|s| match hue == selected {
-                                        true => s.border_color(color),
-                                        false => s.hover(|s| s.border_color(rgba(0xffffff55))),
-                                    })
+                                    .when(hue == selected, |s| s.border_color(color))
                                     .child(div().size_full().rounded_full().bg(color))
                                     .acts_on(self.spaces[self.active].id())
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -604,22 +641,19 @@ impl Shell {
     fn icon_picker(&self, compact: bool, cx: &mut Context<Self>) -> Div {
         let icons = Icon::ALL.into_iter().enumerate().map(|(index, icon)| {
             let selected = self.icon == icon;
-            div()
-                .id(("app-icon", index))
-                .debug_selector(move || format!("app-icon-{index}"))
-                .role(Role::Button)
-                .aria_label(icon.name())
-                .tooltip(Tip::view(icon.name()))
-                .aria_selected(selected)
-                .cursor_pointer()
+            button(("app-icon", index), icon.name())
+                .tip(icon.name())
+                .quiet()
+                .selected(selected)
+                .bg(ui::NONE)
                 .flex_1()
                 .min_w_0()
+                .h_auto()
+                .px_0()
                 .aspect_square()
                 .rounded(px(if compact { 9. } else { 14. }))
                 .border_2()
-                .border_color(transparent_black())
-                .when(!selected, |s| s.hover(|s| s.border_color(rgba(0xffffff55))))
-                .when(selected, |s| s.border_color(rgb(0xffffff)))
+                .when(selected, |s| s.border_color(ui::STRONG))
                 .child(img(icon.preview()).size_full())
                 .acts_on(Fixed)
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -652,6 +686,66 @@ impl Shell {
                     .children(icons),
             )
     }
+}
+
+/// Every shortcut that Globe binds, with each key that works for it.
+fn shortcuts_view(cx: &App) -> Div {
+    let key = |text: String| {
+        div()
+            .flex_shrink_0()
+            .px(px(8.))
+            .py(px(2.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(ui::BORDER)
+            .bg(ui::RAISED)
+            .text_size(px(13.))
+            .text_color(ui::STRONG)
+            .child(text)
+    };
+    let row = |(what, keys): (&'static str, Vec<String>)| {
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .py(px(7.))
+            .border_b_1()
+            .border_color(ui::BORDER)
+            .child(div().min_w_0().text_color(ui::TEXT).child(what))
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .gap(px(6.))
+                    .children(keys.into_iter().map(key)),
+            )
+    };
+    let sections = super::shortcuts::list(cx).into_iter().map(|(name, rows)| {
+        div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .pb(px(4.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(name),
+            )
+            .children(rows.into_iter().map(row))
+    });
+    div()
+        .debug_selector(|| "shortcuts-list".into())
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(24.))
+        .children(sections)
+        .when(cfg!(target_os = "linux"), |list| {
+            list.child(div().text_color(ui::MUTED).child(
+                "In the terminal, Ctrl+K, N, J, Q, S, Z and / belong to the program that runs \
+                 there. Add Shift to K, N, J and Q to reach Globe.",
+            ))
+        })
 }
 
 // A wireframe horizon lets the preview show contrast against the space's

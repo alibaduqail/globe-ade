@@ -229,8 +229,7 @@ impl Shell {
             .flex()
             .flex_col()
             .child(self.space_header(index, finder.is_some(), cx))
-            .children(self.unread_notes(index))
-            .when_some(self.error, |s, message| s.child(label(message)));
+            .children(self.unread_notes(index, cx));
         let Some(finder) = finder else {
             return column
                 .child(new_thread_row(self.on_new_thread(index, cx), cx))

@@ -123,17 +123,7 @@ impl Channel {
 
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let rows = rows::rows(self.board.read(cx), self.place, &self.zone);
-        let same = |(a, b): &(&Row, &Row)| a == b;
-        let (old, new) = (self.rows.len(), rows.len());
-        let head = self.rows.iter().zip(&rows).take_while(same).count();
-        let tail = self.rows[head..]
-            .iter()
-            .rev()
-            .zip(rows[head..].iter().rev());
-        let tail = tail.take_while(same).count();
-        if head < old.max(new) {
-            self.list.splice(head..old - tail, new - tail - head);
-        }
+        relist(&self.list, &self.rows, &rows);
         self.rows = rows;
 
         if let Some((id, text)) = &self.sending
@@ -579,6 +569,17 @@ impl Render for Channel {
             .child(self.header(cx))
             .child(body)
             .child(self.composer(cx))
+    }
+}
+
+/// Lays out again only the rows that changed.
+pub(super) fn relist<T: PartialEq>(list: &ListState, old: &[T], new: &[T]) {
+    let same = |(a, b): &(&T, &T)| a == b;
+    let head = old.iter().zip(new).take_while(same).count();
+    let tail = old[head..].iter().rev().zip(new[head..].iter().rev());
+    let tail = tail.take_while(same).count();
+    if head < old.len().max(new.len()) {
+        list.splice(head..old.len() - tail, new.len() - tail - head);
     }
 }
 

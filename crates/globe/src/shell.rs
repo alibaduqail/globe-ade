@@ -221,6 +221,7 @@ pub struct Shell {
     talk_side: Entity<Pane>,
     /// The closed tasks show in it too.
     older: bool,
+    needs: board::NeedsPage,
 }
 
 impl Shell {
@@ -293,6 +294,7 @@ impl Shell {
             talk: None,
             talk_side: Self::pane(Self::talk_column, cx),
             older: false,
+            needs: board::NeedsPage::new(Self::pane(Self::needs_page, cx)),
         };
         for project in settings.projects {
             this.insert(project, window, cx);
@@ -533,12 +535,21 @@ impl Shell {
 
     /// Makes another space active, and stays in Main Chat if that is open.
     fn turn_to(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let main = board::Spot::At(board::Place::Main);
+        self.turn(index, self.talk.map(|_| main), window, cx);
+    }
+
+    fn turn(
+        &mut self,
+        index: usize,
+        talk: Option<board::Spot>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if index == self.active || index >= self.spaces.len() {
             return;
         }
-        if self.talk.is_some() {
-            self.talk = Some(board::Spot::At(board::Place::Main));
-        }
+        self.talk = talk;
         self.profile = None;
         self.finder = None;
         let from = self.active;
@@ -546,8 +557,8 @@ impl Shell {
         self.touch_space(index);
         self.spaces[from].graph.update(cx, |g, _| g.stop());
         self.active = index;
-        if self.talk.is_some() {
-            self.channel(index, board::Place::Main, window, cx);
+        if let Some(board::Spot::At(place)) = talk {
+            self.channel(index, place, window, cx);
         }
         self.activate(window, cx);
         self.look(window, cx);

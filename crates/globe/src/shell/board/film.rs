@@ -13,7 +13,7 @@ use crate::{
     theme::Theme,
 };
 use globe_core::runtime::Permissions;
-use globe_engine::board::{Agent, By, End, Fact, Seat, TaskId, TaskState, Team, Told};
+use globe_engine::board::{Agent, By, Fact, Seat, TaskId, TaskState, Team, Told};
 use gpui::{AnyWindowHandle, AppContext as _, Entity, HeadlessAppContext, Window, px, size};
 use std::{path::PathBuf, sync::Arc};
 
@@ -131,7 +131,7 @@ and `cargo clippy` before you call work done.\n- Ask before anything reaches `ma
              I still have to test it against a locked file.",
         ),
     );
-    let docs = script.assign("writer", "Describe the health check in the README");
+    script.assign("writer", "Describe the health check in the README");
     script.add(
         By::User,
         posted("Nice. How far is the health check?", false),
@@ -144,7 +144,6 @@ and `cargo clippy` before you call work done.\n- Ask before anything reaches `ma
             true,
         ),
     );
-    let _ = docs;
     script.add(
         By::Main,
         Fact::Asked {
@@ -280,9 +279,18 @@ fn film() {
         film.take(&format!("main-chat{size}"));
         film.show(Spot::At(Place::Task(TaskId(task))));
         film.take(&format!("task{size}"));
+        let mut other = film.script(2);
+        other.now = super::post::now_ms() - 24 * 60 * MINUTE;
+        other.add(
+            By::Main,
+            posted("@sam The notes are sorted. Nothing left to do here.", true),
+        );
+        film.hear([other.board()]);
+        film.show(Spot::Needs);
+        film.take(&format!("needs{size}"));
+        film.show(Spot::At(Place::Main));
         let shell = film.shell.clone();
         film.act(move |w, cx| shell.update(cx, |shell, cx| shell.turn_to(1, w, cx)));
         film.take(&format!("empty{size}"));
-        let _ = End::Done;
     }
 }

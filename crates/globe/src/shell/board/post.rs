@@ -15,7 +15,7 @@ use globe_core::readable::visible;
 use globe_engine::board::{By, Fact, Post, TaskId, TaskState};
 use gpui::{prelude::*, *};
 use gpui_component::text::{TextView, TextViewState};
-use jiff::Timestamp;
+use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use std::rc::Rc;
 
 pub(super) const MUTED: u32 = 0xa5a1b3;
@@ -117,22 +117,164 @@ fn avatar(name: &str, by: By, accent: Rgba) -> Div {
     tile.child(letter.to_uppercase().to_string())
 }
 
-impl Channel {
-    pub(super) fn time(&self, at_ms: u64) -> String {
-        let at = Timestamp::from_millisecond(at_ms as i64).unwrap_or_default();
-        at.to_zoned(self.zone.clone()).strftime("%H:%M").to_string()
-    }
+fn time(at_ms: u64, zone: &TimeZone) -> String {
+    let at = Timestamp::from_millisecond(at_ms as i64).unwrap_or_default();
+    at.to_zoned(zone.clone()).strftime("%H:%M").to_string()
+}
 
+fn day_name(date: Date, zone: &TimeZone) -> String {
+    let today = rows::date(now_ms(), zone);
+    if date == today {
+        "Today".into()
+    } else if Some(date) == today.yesterday().ok() {
+        "Yesterday".into()
+    } else if date.year() == today.year() {
+        date.strftime("%A, %-d %B").to_string()
+    } else {
+        date.strftime("%-d %B %Y").to_string()
+    }
+}
+
+/// When something was written, for a list that has no headings for days.
+pub(super) fn when(at_ms: u64, zone: &TimeZone) -> String {
+    let day = rows::date(at_ms, zone);
+    let time = time(at_ms, zone);
+    match day == rows::date(now_ms(), zone) {
+        true => time,
+        false => format!("{} {time}", day_name(day, zone)),
+    }
+}
+
+/// A post as blocks, which are drawn and measured one by one.
+pub(super) fn cut(by: By, text: &str) -> Rc<Body> {
+    let text = text.trim().replace("\r\n", "\n");
+    // Nobody else's words can hide some of themselves.
+    Rc::new(Body::markdown(&match by {
+        By::User => text,
+        _ => visible(&text).into_owned(),
+    }))
+}
+
+/// How many blocks a long post shows at first.
+pub(super) fn start(body: &Body) -> usize {
+    let (mut bytes, mut lines, mut start) = (0, 0, 0);
+    while start < body.len() && (start == 0 || bytes < START_BYTES && lines < START_LINES) {
+        bytes += body.bytes(start);
+        lines += body.row(start).lines as usize;
+        start += 1;
+    }
+    start
+}
+
+/// The first `shown` blocks. `name` keeps what the user selected in them apart
+/// from other posts.
+pub(super) fn blocks(
+    name: String,
+    body: &Body,
+    shown: usize,
+    window: &mut Window,
+    cx: &mut App,
+) -> Div {
+    let name = SharedString::from(name);
+    let mut column = div()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .text_size(px(14.))
+        .line_height(px(21.));
+    for part in 0..shown {
+        let words = body.part(part);
+        let key = (name.clone(), part);
+        let state = window.use_keyed_state(key, cx, |_, cx| TextViewState::markdown(&words, cx));
+        let gap = match part {
+            0 => 0.,
+            _ => body.row(part).gap.into(),
+        };
+        column = column.child(
+            div().w_full().pt(px(gap)).child(
+                // Links open nothing and pictures aren't fetched.
+                TextView::new(&state)
+                    .link(|_, _| None)
+                    .image_source(|_| ImageSource::from("disabled-image"))
+                    .w_full(),
+            ),
+        );
+    }
+    column
+}
+
+/// The model that writes as `by`, as the team has it now.
+fn model(board: &Board, by: By, cx: &App) -> Option<String> {
+    let seat = match by {
+        By::Main => &board.team().main,
+        By::Task(id) => {
+            let seat = &board.task(id)?.seat;
+            board.team().seats.iter().find(|s| s.name == *seat)?
+        }
+        _ => return None,
+    };
+    Some(models::name(&seat.model, cx))
+}
+
+/// A row with the author's picture and name, and `content` beside it.
+pub(super) fn signed(
+    board: &Board,
+    post: &Post,
+    when: String,
+    aside: Option<Div>,
+    content: AnyElement,
+    cx: &App,
+) -> Div {
+    let state = board.state();
+    let name = match post.by {
+        By::User if !board.user().is_empty() => board.user().to_owned(),
+        by => state.map(|state| author(state, by)).unwrap_or_default(),
+    };
+    let accent = cx.global::<Accent>().0;
+    let quiet = |text: String| {
+        div()
+            .flex_shrink_0()
+            .text_size(px(12.))
+            .text_color(rgb(MUTED))
+            .child(text)
+    };
+    div()
+        .flex()
+        .gap(px(GAP))
+        .pt(px(8.))
+        .child(avatar(&name, post.by, accent).mt(px(2.)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .gap(px(7.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(name),
+                        )
+                        .children(model(board, post.by, cx).map(quiet))
+                        .child(quiet(when))
+                        .children(aside),
+                )
+                .child(content),
+        )
+}
+
+impl Channel {
     fn body(&mut self, seq: u64, by: By, text: &str) -> Rc<Body> {
-        let body = self.bodies.entry(seq).or_insert_with(|| {
-            let text = text.trim().replace("\r\n", "\n");
-            // Nobody else's words can hide some of themselves.
-            Rc::new(Body::markdown(&match by {
-                By::User => text,
-                _ => visible(&text).into_owned(),
-            }))
-        });
-        body.clone()
+        let body = self.bodies.entry(seq);
+        body.or_insert_with(|| cut(by, text)).clone()
     }
 
     /// Markdown, as a reply in a chat shows it. `whole` leaves out the button
@@ -147,41 +289,11 @@ impl Channel {
         cx: &mut Context<Self>,
     ) -> Div {
         let body = self.body(seq, by, text);
-        let (mut bytes, mut lines, mut start) = (0, 0, 0);
-        while start < body.len() && (start == 0 || bytes < START_BYTES && lines < START_LINES) {
-            bytes += body.bytes(start);
-            lines += body.row(start).lines as usize;
-            start += 1;
-        }
+        let start = start(&body);
         let long = !whole && start < body.len();
         let open = self.whole.contains(&seq);
         let shown = if long && !open { start } else { body.len() };
-        let mut column = div()
-            .w_full()
-            .min_w_0()
-            .overflow_hidden()
-            .text_size(px(14.))
-            .line_height(px(21.));
-        for part in 0..shown {
-            let words = body.part(part);
-            let key = (SharedString::from(format!("post-{seq}")), part);
-            let state =
-                window.use_keyed_state(key, cx, |_, cx| TextViewState::markdown(&words, cx));
-            let gap = if part == 0 {
-                0.
-            } else {
-                body.row(part).gap.into()
-            };
-            column = column.child(
-                div().w_full().pt(px(gap)).child(
-                    // Links open nothing and pictures aren't fetched.
-                    TextView::new(&state)
-                        .link(|_, _| None)
-                        .image_source(|_| ImageSource::from("disabled-image"))
-                        .w_full(),
-                ),
-            );
-        }
+        let column = blocks(format!("post-{seq}"), &body, shown, window, cx);
         column.when(long, |column| {
             let title = if open { "Show less" } else { "Show more" };
             column.child(
@@ -194,69 +306,6 @@ impl Channel {
                 ),
             )
         })
-    }
-
-    /// The model that writes as `by`, as the team has it now.
-    fn model(&self, by: By, cx: &App) -> Option<String> {
-        let board = self.board.read(cx);
-        let seat = match by {
-            By::Main => &board.team().main,
-            By::Task(id) => {
-                let seat = &board.task(id)?.seat;
-                board.team().seats.iter().find(|s| s.name == *seat)?
-            }
-            _ => return None,
-        };
-        Some(models::name(&seat.model, cx))
-    }
-
-    /// A row with the author's picture and name, and `content` beside it.
-    fn signed(&self, post: &Post, aside: Option<Div>, content: AnyElement, cx: &App) -> Div {
-        let board = self.board.read(cx);
-        let state = board.state();
-        let name = match post.by {
-            By::User if !board.user().is_empty() => board.user().to_owned(),
-            by => state.map(|state| author(state, by)).unwrap_or_default(),
-        };
-        let accent = cx.global::<Accent>().0;
-        let quiet = |text: String| {
-            div()
-                .flex_shrink_0()
-                .text_size(px(12.))
-                .text_color(rgb(MUTED))
-                .child(text)
-        };
-        div()
-            .flex()
-            .gap(px(GAP))
-            .pt(px(8.))
-            .child(avatar(&name, post.by, accent).mt(px(2.)))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_baseline()
-                            .gap(px(7.))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(name),
-                            )
-                            .children(self.model(post.by, cx).map(quiet))
-                            .child(quiet(self.time(post.at_ms)))
-                            .children(aside),
-                    )
-                    .child(content),
-            )
     }
 
     pub(super) fn row(
@@ -278,7 +327,9 @@ impl Channel {
             Row::Day(date) => return line.child(self.day(*date)).into_any_element(),
             Row::Note { seq, text } => {
                 let time = self.board.read(cx).state().and_then(|s| s.posts.get(seq));
-                let time = time.map(|post| self.time(post.at_ms)).unwrap_or_default();
+                let time = time
+                    .map(|post| self::time(post.at_ms, &self.zone))
+                    .unwrap_or_default();
                 let text = visible(text).into_owned();
                 return line
                     .pl(px(18. + AVATAR + GAP))
@@ -305,20 +356,18 @@ impl Channel {
                 replies,
             } => {
                 let card = self.card(id, state, working, replies, cx);
-                self.signed(&post, None, card.into_any_element(), cx)
+                signed(
+                    self.board.read(cx),
+                    &post,
+                    time(post.at_ms, &self.zone),
+                    None,
+                    card.into_any_element(),
+                    cx,
+                )
             }
             Row::Prompt(id) => self.prompt(id, &post, window, cx),
             Row::Question { answer, .. } => {
-                let state = board.state();
-                let open = state.and_then(|state| state.questions.get(&seq));
-                let (text, choices) = match (&post.fact, open) {
-                    (Fact::Asked { text, options }, _) => (text.clone(), options.clone()),
-                    (_, Some(open)) => (open.text.clone(), open.options.clone()),
-                    (fact, None) => (
-                        note(fact, "main").unwrap_or_default(),
-                        vec!["Go on".into(), "Stop here".into()],
-                    ),
-                };
+                let (text, choices) = asked(board, seq, &post.fact);
                 let words = self.text(seq, post.by, &text, false, window, cx);
                 let buttons = (answer != rows::Answer::Skipped)
                     .then(|| options(&self.board, seq, &choices, answer, cx));
@@ -328,7 +377,14 @@ impl Channel {
                     .gap(px(5.))
                     .child(words)
                     .children(buttons);
-                self.signed(&post, None, content.into_any_element(), cx)
+                signed(
+                    self.board.read(cx),
+                    &post,
+                    time(post.at_ms, &self.zone),
+                    None,
+                    content.into_any_element(),
+                    cx,
+                )
             }
             Row::Post {
                 joined, removed, ..
@@ -352,7 +408,14 @@ impl Channel {
                     words.pl(px(AVATAR + GAP)).pt(px(3.))
                 } else {
                     let aside = moved.map(|to| chip(to, post.by));
-                    self.signed(&post, aside, words.into_any_element(), cx)
+                    signed(
+                        self.board.read(cx),
+                        &post,
+                        time(post.at_ms, &self.zone),
+                        aside,
+                        words.into_any_element(),
+                        cx,
+                    )
                 };
                 // The user finds what was meant for them while scrolling.
                 if needs_user && !removed {
@@ -375,17 +438,8 @@ impl Channel {
         line.child(row).into_any_element()
     }
 
-    fn day(&self, date: jiff::civil::Date) -> Div {
-        let today = rows::date(now_ms(), &self.zone);
-        let name = if date == today {
-            "Today".into()
-        } else if Some(date) == today.yesterday().ok() {
-            "Yesterday".into()
-        } else if date.year() == today.year() {
-            date.strftime("%A, %-d %B").to_string()
-        } else {
-            date.strftime("%-d %B %Y").to_string()
-        };
+    fn day(&self, date: Date) -> Div {
+        let name = day_name(date, &self.zone);
         let rule = || div().flex_1().h(px(1.)).bg(rgba(0xffffff14));
         div()
             .debug_selector(|| "board-day".into())
@@ -498,7 +552,7 @@ impl Channel {
         let heading = format!(
             "Prompt from main to {} · {}",
             visible(&task.name),
-            self.time(post.at_ms)
+            time(post.at_ms, &self.zone)
         );
         div()
             .debug_selector(|| "task-prompt".into())
@@ -516,6 +570,19 @@ impl Channel {
                     .child(heading),
             )
             .child(words)
+    }
+}
+
+/// What a question says and its options.
+pub(super) fn asked(board: &Board, seq: u64, fact: &Fact) -> (String, Vec<String>) {
+    let open = board.state().and_then(|state| state.questions.get(&seq));
+    match (fact, open) {
+        (Fact::Asked { text, options }, _) => (text.clone(), options.clone()),
+        (_, Some(open)) => (open.text.clone(), open.options.clone()),
+        (fact, None) => (
+            note(fact, "main").unwrap_or_default(),
+            vec!["Go on".into(), "Stop here".into()],
+        ),
     }
 }
 

@@ -6,7 +6,10 @@ use super::{
 };
 use crate::shell::{
     Shell, shared,
-    tests::{add_project, click, finish_slide, setup},
+    tests::{
+        add_project, click, finish_slide, setup,
+        sidebar::{feed, prompt, question, started},
+    },
 };
 use globe_engine::board::{By, Entry, Fact, Say, TaskId, TaskState, Told};
 use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, px, size};
@@ -422,4 +425,67 @@ fn main_chat_and_its_box_fit_a_small_window(cx: &mut TestAppContext) {
     assert!(card.contains(&composer.origin) && card.contains(&composer.bottom_right()));
     let shown = cx.debug_bounds("task-card-4").unwrap();
     assert!(shown.right() < card.right() && shown.bottom() < composer.top());
+}
+
+#[gpui::test]
+fn needs_you_gathers_every_space_and_answers_there(cx: &mut TestAppContext) {
+    let (shell, mut two, cx) = open_talk(cx);
+    let mut one = script(&shell, cx, 0);
+    let task = one.assign("builder", "Health check");
+    let mention = Fact::Posted {
+        task: Some(TaskId(task)),
+        text: "@sam which port?".into(),
+        needs_user: true,
+    };
+    one.add(By::Task(TaskId(task)), mention);
+    hear(&shell, cx, [one.board()]);
+    click(cx, "needs");
+    assert!(shows(cx, "needs-space-0") && shows(cx, "need-2"));
+    assert!(!shows(cx, "needs-space-1"));
+
+    let options = ["Yes".to_owned(), "No".to_owned()].to_vec();
+    let text = "Merge it?".into();
+    let asked = two.add(By::Main, Fact::Asked { text, options });
+    hear(&shell, cx, two.news());
+    assert!(shows(cx, "needs-space-1"));
+    said(&shell, cx, 1);
+    click(cx, "answer-3-0");
+    let said_now = said(&shell, cx, 1);
+    let [Say::Did { id, fact, .. }] = &said_now[..] else {
+        panic!("{said_now:?}");
+    };
+    let choice = 0;
+    assert_eq!(
+        *fact,
+        Fact::Answered {
+            question: asked,
+            choice
+        }
+    );
+    two.add_as(id, By::User, fact.clone());
+    hear(&shell, cx, two.news());
+    assert!(!shows(cx, "needs-space-1"));
+
+    // The mention is in the thread of a task in the other space.
+    cx.update(|window, _| window.activate_window());
+    click(cx, "need-open-2");
+    assert!(shows(cx, "task-thread"));
+    assert_eq!(shell.read_with(cx, |shell, _| shell.active), 0);
+    assert_eq!(needs(&shell, cx, 0), []);
+    click(cx, "needs");
+    assert!(shows(cx, "needs-empty"));
+}
+
+#[gpui::test]
+fn a_chat_that_waits_for_a_permission_is_listed_and_opens(cx: &mut TestAppContext) {
+    let (shell, _, cx) = open_talk(cx);
+    let chat = shell.read_with(cx, |shell, _| shell.spaces[0].threads[0].clone());
+    feed(&chat, cx, vec![prompt(), started(), question()]);
+    assert!(shows(cx, "needs-badge"));
+    click(cx, "needs");
+    click(cx, "need-thread");
+    shell.read_with(cx, |shell, _| {
+        assert_eq!((shell.active, shell.talk), (0, None));
+        assert_eq!(shell.spaces[0].threads[shell.spaces[0].selected], chat);
+    });
 }

@@ -2,7 +2,6 @@
 //! Main Chat over the active space, and knows which place is on screen.
 use super::{Board, Place, channel::Channel, channel::Go};
 use crate::{
-    chat::State,
     shell::{Shell, Space, Swipe, shared},
     spaces::Project,
 };
@@ -20,12 +19,7 @@ pub(in crate::shell) enum Spot {
 impl Space {
     /// How many things in this space wait for the user.
     pub(in crate::shell) fn needs(&self, cx: &App) -> usize {
-        let waiting = |thread: &&Entity<crate::chat::Chat>| {
-            thread
-                .read(cx)
-                .with_summary(|chat| chat.state == State::Waiting && !chat.archived)
-        };
-        self.glance.needs + self.threads.iter().filter(waiting).count()
+        self.glance.needs + self.waiting(cx).count()
     }
 }
 
@@ -87,6 +81,9 @@ impl Shell {
         }
         if self.talk.is_some() && (was != *now || i == self.active) {
             self.talk_side.update(cx, |_, cx| cx.notify());
+        }
+        if self.talk == Some(Spot::Needs) {
+            self.needs.pane.update(cx, |_, cx| cx.notify());
         }
         if i == self.active {
             self.look(window, cx);
@@ -164,6 +161,18 @@ impl Shell {
         self.look(window, cx);
         self.focus_page(window, cx);
         cx.notify();
+    }
+
+    /// Goes to a part of Main Chat in any space.
+    pub(super) fn turn_talk(
+        &mut self,
+        index: usize,
+        spot: Spot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.turn(index, Some(spot), window, cx);
+        self.show_talk(spot, window, cx);
     }
 
     pub(in crate::shell) fn toggle_talk(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -186,6 +186,7 @@ impl Shell {
         div()
             .h(px(BOX + 10.))
             .w_full()
+            .relative()
             .flex()
             .items_center()
             .child(
@@ -210,14 +211,6 @@ impl Shell {
                     .cursor_pointer()
                     .when(!selected, |s| s.opacity(0.78).hover(|s| s.opacity(1.)))
                     .child(space.project.emblem(BOX - 8.))
-                    .when(needs > 0, |s| {
-                        s.child(
-                            badge("space-box-badge", needs)
-                                .absolute()
-                                .top(px(-6.))
-                                .right(px(-7.)),
-                        )
-                    })
                     .acts_on(space.id())
                     .on_click(cx.listener(|this, id, w, cx| {
                         let Some(i) = this.find(*id) else { return };
@@ -228,6 +221,15 @@ impl Shell {
                         }
                     })),
             )
+            // After the box, whose ring would cross it.
+            .when(needs > 0, |s| {
+                s.child(
+                    badge("space-box-badge", needs)
+                        .absolute()
+                        .top(px(1.))
+                        .left(px(BOX - 10.)),
+                )
+            })
             .into_any_element()
     }
 
@@ -450,7 +452,7 @@ impl Shell {
                 let channel = self.channel(self.active, place, window, cx);
                 reusable(&channel, window)
             }
-            Spot::Needs => Empty.into_any_element(),
+            Spot::Needs => reusable(&self.needs.pane, window),
         }
     }
 }

@@ -303,11 +303,13 @@ impl Board {
 }
 
 mod channel;
+mod needs;
 mod post;
 mod rail;
 mod rows;
 mod talk;
 pub(super) use channel::Channel;
+pub(super) use needs::NeedsPage;
 pub(super) use rail::badge;
 pub(super) use talk::Spot;
 #[cfg(all(test, target_os = "macos"))]

@@ -823,7 +823,7 @@ fn commands_persist_for_only_their_space(cx: &mut TestAppContext) {
 mod cost;
 mod first_run;
 mod lifecycle;
-mod sidebar;
+pub(super) mod sidebar;
 mod split;
 use split::drag;
 

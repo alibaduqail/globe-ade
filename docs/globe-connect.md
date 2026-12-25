@@ -283,3 +283,57 @@ A computer ends every channel of a device as soon as its list says that the devi
 Any phone or computer can remove any device. It signs a `remove` entry and appends it. Then it opens its channels again, so that every computer it reaches hears of it even if the relay keeps quiet. A computer that is off hears of it from the first device or relay that reaches it.
 
 If the device that goes had approved others, Globe names them and offers to remove them too.
+
+## On the computer's screen
+
+`crates/globe/src/shell/connect.rs` is the page in Settings, `connect/asking.rs` is the card and the sheet for a device that wants to join, and `connect/text.rs` is what they say. They show the `Status` of `crates/globe-host/src/connect.rs` and send its `Ask`s. The phone app uses the same words, in `mobile/src/present-connect.ts`.
+
+- While the state is `NotSetUp`, the page is the one for phone access and has its name.
+- The browser opens once for each press of the button, and only for the sign-in page of this build's relay, or for one on this computer.
+- An answer to a code counts only for the code that was drawn when the person pressed.
+- The card takes neither the screen nor the keyboard. Only opening the sheet makes a code.
+- `Device::added_by` is a name. Two devices can have the same one, so the question before a removal shows the names of all that it would take, and says when it is in doubt.
+
+### Looking at every state
+
+These pictures need no relay and no account. `CONNECT_WIDTH` and `CONNECT_HEIGHT` change the size of the window. This works on macOS only:
+
+```sh
+CONNECT_PICTURES=/tmp/globe-connect cargo test --locked -p globe --lib pictures -- --ignored
+```
+
+For the real thing, run the practice relay in one terminal. It has two invented computers, Laptop and Box:
+
+```sh
+(cd relay && pnpm install --frozen-lockfile)
+(cd mobile && pnpm install --frozen-lockfile && node scripts/practice-connect.ts)
+```
+
+In another terminal, open a window with a home folder of its own, so that it doesn't touch your threads, your sign-ins or the Globe that you use:
+
+```sh
+cargo build --locked -p globe
+H=$(mktemp -d /tmp/globe.XXXX)
+env -i HOME="$H" CFFIXED_USER_HOME="$H" TMPDIR="$H" PATH=/usr/bin:/bin \
+    GLOBE_RELAY=http://localhost:8797 target/debug/globe "$H"
+```
+
+Open **Settings**, then **Phones and computers**. A third terminal says what happens next, with `curl 127.0.0.1:8798/COMMAND`:
+
+| To see | Do |
+| --- | --- |
+| Signing in | Press **Sign in**. The page in the browser signs in too, or `sign-in` does it for you |
+| The first device | `empty` before signing in |
+| Waiting for another device | `first` before signing in |
+| The code to compare | `look`, which also prints the code that Laptop shows |
+| The other device approved first | `look`, then `approve`, then **It is the same** |
+| Codes match, not approved yet | `look`, then **It is the same**. `approve` ends it |
+| Refused | `refuse` |
+| A device that asks | `ask-box` or `ask-laptop`. `code` prints the code on its screen, `withdraw` ends it |
+| No connection | `down`, and `up` ends it |
+| A newer Globe elsewhere | `newer`. After `up`, switch off and on again |
+| Not in the account any more | `empty` |
+| Two different device lists | `fork` |
+| Off, leaving and signed out | The switch, and **Leave with this computer** |
+
+Without `GLOBE_RELAY`, the same window shows the page as it is today. Quit with **Stop Everything and Quit**, and delete the folder.

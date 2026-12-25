@@ -197,7 +197,7 @@ fn every_state_is_either_joining_or_standing_or_neither() {
     assert_eq!(next(State::Off), None);
     assert_eq!(next(State::On), None);
     assert_eq!(next(trouble(Fix::Wait)), Some(Ask::Retry));
-    assert_eq!(next(trouble(Fix::Update)), Some(Ask::Retry));
+    assert_eq!(next(trouble(Fix::Update)), None);
     assert_eq!(next(trouble(Fix::JoinAgain)), Some(Ask::SignIn));
     assert!(!standing(&State::Off).unwrap().on);
     assert!(standing(&trouble(Fix::Wait)).unwrap().on);

@@ -276,7 +276,7 @@ fn every_state_shows_its_next_step(cx: &mut TestAppContext) {
         ),
         (state(State::On), "connect-switch", Ask::Switch(false)),
         (trouble(Fix::Wait), "connect-next", Ask::Retry),
-        (trouble(Fix::Update), "connect-next", Ask::Retry),
+        (trouble(Fix::Update), "connect-switch", Ask::Switch(false)),
         (trouble(Fix::JoinAgain), "connect-sign-in", Ask::SignIn),
         (
             state(State::Confirmed {
@@ -289,6 +289,9 @@ fn every_state_shows_its_next_step(cx: &mut TestAppContext) {
     ] {
         desk.say(&shell, cx, &status);
         assert!(shows(cx, "connect-who"), "{status:?}");
+        // No button that does nothing.
+        let offers = shows(cx, "connect-next") || shows(cx, "connect-sign-in");
+        assert_eq!(offers, matches!(asks, Ask::Retry | Ask::SignIn));
         click(cx, control);
         if asks == Ask::Cancel {
             click(cx, "connect-confirm");
@@ -515,8 +518,11 @@ fn the_keyboard_reaches_every_control(cx: &mut TestAppContext) {
     let (shell, cx) = desk.open(cx);
     desk.say(&shell, cx, &state(State::Off));
     show_page(cx);
-    cx.simulate_keystrokes("tab");
-    cx.run_until_parked();
+    // After the five sections of the settings comes the switch.
+    for _ in 0..6 {
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+    }
     press(cx, "space");
     desk.wait_for(cx, &[Ask::Switch(true)]);
 

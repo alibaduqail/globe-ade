@@ -156,7 +156,7 @@ pub(super) struct Standing {
     pub on: bool,
     pub text: String,
     pub warning: bool,
-    /// The one next step, if there is something to do.
+    /// The one next step, if a button can do it.
     pub next: Option<(&'static str, Ask)>,
 }
 
@@ -181,11 +181,12 @@ pub(super) fn standing(state: &State) -> Option<Standing> {
             on: true,
             text: plain(why),
             warning: true,
-            next: Some(match fix {
-                Fix::Wait => ("Try now", Ask::Retry),
-                Fix::Update => ("Try again", Ask::Retry),
-                Fix::JoinAgain => ("Join again", Ask::SignIn),
-            }),
+            next: match fix {
+                Fix::Wait => Some(("Try now", Ask::Retry)),
+                // `why` says to update, and nothing here can do it.
+                Fix::Update => None,
+                Fix::JoinAgain => Some(("Join again", Ask::SignIn)),
+            },
         },
         _ => return None,
     })

@@ -5,7 +5,7 @@
 use super::{Engine, Inner, Listed, Space, ThreadHandle, lock};
 use crate::{
     models::{Catalog, Model},
-    thread::{Change, State, Thread},
+    thread::{Change, Message, State, Thread},
 };
 use async_channel::{Receiver, Sender};
 use globe_core::{
@@ -62,7 +62,7 @@ pub struct Status {
     /// A paused queue waits for the person at the computer.
     pub paused: bool,
     /// Each waiting prompt, with the change id of a remote client's.
-    pub queue: Vec<(Option<String>, String)>,
+    pub queue: Vec<(Option<String>, Message)>,
     /// The one request that can be answered now.
     pub request: Option<Request>,
     /// Whether a decline takes its reason to the agent. Otherwise the reason is
@@ -92,7 +92,7 @@ impl Status {
             queue: thread
                 .queue()
                 .prompts()
-                .map(|(id, text)| (id.map(str::to_owned), text.to_owned()))
+                .map(|(id, message)| (id.map(str::to_owned), message.clone()))
                 .collect(),
             request: waiting
                 .then(|| record.session.requests().first().cloned())
@@ -150,11 +150,15 @@ impl Engine {
 impl ThreadHandle {
     /// Watches this thread. With the cursor of an earlier watch, it starts with
     /// only what that one missed, if the engine still has it. A thread that was
-    /// shut down pushes nothing and its channel is closed.
-    pub fn watch(&self, after: Option<&Cursor>) -> ThreadWatch {
+    /// shut down pushes nothing and its channel is closed. There is nothing to
+    /// watch before [`ThreadHandle::opened`].
+    pub fn watch(&self, after: Option<&Cursor>) -> Option<ThreadWatch> {
         let (sender, pushes) = async_channel::bounded(THREAD_BACKLOG);
         let run = &self.engine.0.run;
         let mut inner = self.lock();
+        if !inner.thread.record().opened() {
+            return None;
+        }
         inner.thread.start_log();
         let record = inner.thread.record();
         let seq = record.session.event_count();
@@ -184,7 +188,7 @@ impl ThreadHandle {
             });
             watched.pushes.push(sender);
         }
-        ThreadWatch {
+        Some(ThreadWatch {
             cursor: Cursor {
                 run: run.clone(),
                 seq,
@@ -192,7 +196,7 @@ impl ThreadHandle {
             start,
             status,
             pushes,
-        }
+        })
     }
 
     /// Tells this thread's watchers what is new. Runs under its lock.

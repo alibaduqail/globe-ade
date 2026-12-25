@@ -1,106 +1,102 @@
-use super::{Chat, Page};
+use super::{Chat, Page, scratch::OpenAccounts};
 use crate::{
     history::Source,
     live::{Live, Update},
-    press::{Fixed, Press},
+    press::Fixed,
+    ui::{self, button},
 };
 use globe_engine::thread::Thread;
 use gpui::{prelude::*, *};
 use gpui_component::input::Textarea;
 
-pub(super) fn button(name: &'static str, title: impl Into<SharedString>) -> Stateful<Div> {
-    div()
-        .id(name)
-        .debug_selector(move || name.into())
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .flex()
-        .items_center()
-        .justify_center()
-        .flex_shrink_0()
-        .h(px(29.))
-        .px(px(11.))
-        .rounded(px(8.))
-        .text_size(px(13.))
-        .cursor_pointer()
-        .text_color(rgb(0xdddce5))
-        .bg(rgba(0xffffff0c))
-        .hover(|s| s.opacity(0.8))
-        .child(title.into())
-}
+/// Where a file can be dropped, all of which leads to the composer.
+const CHAT: &str = "chat";
 
 impl Chat {
-    fn welcome(&self, cx: &mut Context<Self>) -> Div {
+    fn welcome(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let heading = div()
-            .flex_1()
-            .min_h_0()
-            .overflow_hidden()
+            // In the middle if it fits, and otherwise its start shows first.
+            .my_auto()
             .flex()
             .flex_col()
-            .justify_center()
+            .flex_shrink_0()
             .gap(px(10.))
             .child(
                 div()
-                    .text_color(rgb(0xb6abdf))
-                    .text_size(px(13.))
+                    .text_color(ui::MUTED)
+                    .text_size(ui::pt(13.))
                     .font_weight(FontWeight::MEDIUM)
                     .child(self.thread.choice().provider.name()),
             )
             .child(
                 div()
-                    .text_size(px(28.))
+                    .text_size(ui::pt(28.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("What are we working on?"),
             );
         let scratch = self.in_scratch(cx);
-        heading
-            .child(div().text_size(px(13.)).text_color(rgb(0xaaa7b7)).child(
-                if self.thread.read(|thread| thread.record().worktree().is_some()) {
-                    "The agent will work on this thread’s branch in its own folder."
-                } else if self.thread.repository() {
-                    "Sending or opening a tool creates an isolated branch from HEAD. Uncommitted edits stay here."
-                } else if scratch {
-                    "This chat works in a scratch folder, not in one of your projects."
-                } else {
-                    "The agent can read and change files directly in this folder."
-                },
-            ))
-            .map(|column| {
-                if scratch {
-                    return column.child(self.open_project_button(cx));
-                }
-                column.child(
-                    div()
-                        .truncate()
-                        .text_size(px(12.))
-                        .text_color(rgb(0xaaa7b7))
-                        .child(self.working_directory().display().to_string()),
-                )
-            })
+        let text = heading.children(self.folder_notes(scratch)).map(|column| {
+            if scratch {
+                return column.child(self.open_project_button(cx));
+            }
+            column.child(
+                div()
+                    .truncate()
+                    .text_ellipsis_start()
+                    .text_size(ui::pt(12.))
+                    .text_color(ui::MUTED)
+                    .child(ui::path(&self.working_directory())),
+            )
+        });
+        div()
+            .id("welcome-text")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .child(text)
     }
 
     fn composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let draft = self.draft(window, cx);
+        let focus = draft.focus_handle(cx);
         let root = div()
             .debug_selector(|| "composer".into())
+            .key_context("Conversation")
+            .group_drag_over::<ExternalPaths>(CHAT, |s| s.border_color(ui::ACCENT))
+            // All of the box is the place to write. The buttons in it keep their
+            // presses, and the pane around it would take the focus.
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                focus.focus(window, cx);
+                window.prevent_default();
+            })
             .flex()
             .flex_col()
             .flex_shrink_0()
             .border_1()
-            .border_color(rgba(0xffffff22))
+            .border_color(ui::BORDER)
             .rounded(px(16.))
-            .bg(rgb(0x26262c))
+            .bg(ui::RAISED)
             .px(px(14.))
             .py(px(12.))
             .gap(px(9.))
-            .children(self.queue_bar(cx));
-        self.with_mentions(root, cx)
+            .children(self.queue_bar(cx))
+            .children(self.pictures_bar(cx));
+        let root = self.with_recall(root, cx);
+        let chat = cx.entity().downgrade();
+        Self::choice_keys(self.with_mentions(root, window, cx), cx)
             .child(
                 Textarea::new(&draft)
                     .appearance(false)
                     .bordered(false)
                     .aria_label("Message agent")
+                    .on_paste(move |item, window, cx| {
+                        chat.update(cx, |chat, cx| chat.paste(item, window, cx))
+                            .unwrap_or_default()
+                    })
                     .w_full()
-                    .text_size(px(15.)),
+                    .text_size(ui::pt(15.)),
             )
             .child(self.composer_row(cx))
     }
@@ -120,7 +116,7 @@ impl Render for Chat {
                     .flex()
                     .justify_center()
                     .items_center()
-                    .text_color(rgb(0xaaa7b7))
+                    .text_color(ui::MUTED)
                     .gap(px(16.))
                     .child("Reading branches…")
                     .child(
@@ -164,7 +160,7 @@ impl Chat {
         show_tools: bool,
     ) -> Div {
         let empty = self.unsent();
-        if self.needs_sync && !empty {
+        if self.needs_sync && !empty && self.thread.opened_here() {
             let live = self.live(window, cx);
             let (model, session, sources) = self.thread.read(|thread| {
                 let record = thread.record();
@@ -182,6 +178,7 @@ impl Chat {
                 sources: &sources,
                 next: Some(&next),
                 folder: &folder,
+                pictures: self.thread.read(Thread::pictures_folder),
                 arrived: self.unshown.take(),
             };
             live.update(cx, |live, cx| live.sync(update, cx));
@@ -199,23 +196,46 @@ impl Chat {
             .flex_col()
             .when(empty, |body| body.flex_1().min_h_0())
             .w_full()
-            .max_w(px(900.))
+            .max_w(ui::pt(900.))
             .px(inset)
             .pb(inset)
             .gap(px(10.));
+        let outgoing = self.outgoing_view();
         if empty {
-            body = body.child(self.welcome(cx));
+            // Where the transcript is about to show it.
+            body = body.child(match outgoing {
+                Some(outgoing) => {
+                    let outgoing = outgoing.flex_1().min_h_0().overflow_hidden();
+                    outgoing.pt(px(26.)).into_any_element()
+                }
+                None => self.welcome(cx).into_any_element(),
+            });
+        } else {
+            body = body.children(outgoing);
         }
         if let Some(error) = self.thread.error() {
             body = body.child(
                 div()
                     .id("error")
-                    .max_h(px(65.))
+                    .debug_selector(|| "thread-error".into())
+                    .max_h(ui::pt(65.))
                     .overflow_y_scroll()
-                    .text_size(px(13.))
-                    .text_color(rgb(0xffafa8))
+                    .text_size(ui::pt(13.))
+                    .text_color(ui::DANGER)
                     .child(error),
             );
+        }
+        if self.thread.read(Thread::needs_accounts) {
+            body = body.child(
+                div().flex().child(
+                    button("open-accounts", "Open Accounts")
+                        .acts_on(Fixed)
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenAccounts))),
+                ),
+            );
+        }
+        if self.thread.read(Thread::folder_gone) {
+            body = body.child(self.recreate_button(cx));
         }
         if self.thread.read(Thread::save_error) {
             body = body.child(
@@ -223,8 +243,8 @@ impl Chat {
                     .flex()
                     .items_center()
                     .gap(px(10.))
-                    .text_size(px(13.))
-                    .text_color(rgb(0xffafa8))
+                    .text_size(ui::pt(13.))
+                    .text_color(ui::DANGER)
                     .child("Couldn’t save thread.")
                     .child(
                         button("retry", "Retry")
@@ -237,8 +257,8 @@ impl Chat {
             body = body.child(
                 div()
                     .text_center()
-                    .text_color(rgb(0xbab6ca))
-                    .text_size(px(13.))
+                    .text_color(ui::MUTED)
+                    .text_size(ui::pt(13.))
                     .child("Archived · Restore this thread to continue."),
             );
         } else {
@@ -251,13 +271,17 @@ impl Chat {
                     div()
                         .debug_selector(|| "settled-note".into())
                         .text_center()
-                        .text_color(rgb(0xbab6ca))
-                        .text_size(px(13.))
+                        .text_color(ui::MUTED)
+                        .text_size(ui::pt(13.))
                         .child("Settled · Your next message reopens this thread."),
                 );
             }
             body = body
+                .children(self.background_bar(cx))
+                .children(self.bring_bar(cx))
+                .children(self.instructions_bar(cx))
                 .children(self.handoff_bar(cx))
+                .children(self.again_bar(cx))
                 .child(self.composer(window, cx));
         }
         body = body.children(self.checkout_line(cx));
@@ -266,8 +290,15 @@ impl Chat {
             .flex()
             .flex_col()
             .relative()
+            .when(!self.thread.archived(), |chat| {
+                chat.group(CHAT)
+                    .on_drag_move(super::attach::feel)
+                    .on_drop(cx.listener(|this, dropped: &ExternalPaths, window, cx| {
+                        this.attach(dropped.paths(), window, cx);
+                    }))
+            })
             .child(self.header(show_tools, window, cx))
-            .child(
+            .child(ui::reading(
                 div()
                     .flex()
                     .flex_col()
@@ -279,6 +310,6 @@ impl Chat {
                         el.child(div().w_full().flex_1().min_h_0().child(live))
                     })
                     .child(body),
-            )
+            ))
     }
 }

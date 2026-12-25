@@ -47,12 +47,16 @@ impl Limit {
     }
 }
 
+/// How long Git may clean up after it was told to end.
+const GRACE: Duration = Duration::from_secs(2);
+
 /// Processes that outlive a command which exited by itself. A command that
 /// fails here, times out or is cancelled always loses its whole group.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Leftovers {
     Stop,
-    /// Git hooks and credential helpers can start work meant to continue.
+    /// Git hooks and credential helpers can start work meant to continue. A
+    /// command that has to end gets a moment to remove its lock files first.
     Keep,
 }
 
@@ -115,6 +119,13 @@ pub(crate) fn capture_with_progress(
     let status = if result.is_ok() && leftovers == Leftovers::Keep {
         child.wait()
     } else {
+        if leftovers == Leftovers::Keep && result.is_err() {
+            let _ = kill_process_group(pid, Signal::TERM);
+            let grace = Instant::now() + GRACE;
+            while Instant::now() < grace && matches!(waitid(WaitId::Pid(pid), options), Ok(None)) {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
         stop_group(&mut child)
     };
     result?;

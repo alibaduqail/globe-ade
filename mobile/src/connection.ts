@@ -21,8 +21,11 @@ import { isAllowedUrl } from './pairing-link.ts';
 export const TIMINGS = {
   lostRetry: 250,
   backoffFirst: 1_000,
-  backoffMax: 300_000,
-  stableAfter: 30_000,
+  backoffMax: 15_000,
+  /** For a computer that has no room. */
+  crowdedMax: 300_000,
+  stableAfter: 5_000,
+  offlineRetry: 30_000,
   open: 15_000,
   ping: 5_000,
   silence: 15_000,
@@ -185,7 +188,7 @@ export function createConnection(deps: ConnectionDeps, events: ConnectionEvents)
     setState({ phase: 'connecting' });
     tell();
     const mine = generation;
-    after('open', TIMINGS.open, lose);
+    after('open', TIMINGS.open, () => lose());
     try {
       socket = deps.open(target.url, {
         message: (data) => mine === generation && receive(data),
@@ -196,8 +199,8 @@ export function createConnection(deps: ConnectionDeps, events: ConnectionEvents)
     }
   }
 
-  /** The socket is gone, or has to go. */
-  function lose() {
+  /** The socket is gone, or has to go. `crowded` if the computer has no room. */
+  function lose(crowded = false) {
     if (!target) return;
     // A code works once, so pairing is never tried again by itself.
     if (target.auth.kind === 'pair' && state.phase !== 'connected') {
@@ -218,18 +221,23 @@ export function createConnection(deps: ConnectionDeps, events: ConnectionEvents)
       return;
     }
     const lostSession = state.phase === 'connected';
+    // A session that outlived a report of being offline proved it wrong.
+    if (lostSession) online = true;
     if (lostSession && clock.now() - connectedAt >= TIMINGS.stableAfter) resetBackoff();
     const tell = drop();
-    if (!online) {
-      setState({ phase: 'offline' });
-    } else if (!foreground) {
-      setState({ phase: 'waiting', retryAt: clock.now() });
+    if (!foreground) {
+      setState(online ? { phase: 'waiting', retryAt: clock.now() } : { phase: 'offline' });
+    } else if (!online) {
+      goOffline();
     } else {
       let delay = TIMINGS.lostRetry;
       if (lostSession && !quickRetryUsed) {
         quickRetryUsed = true;
       } else {
-        const ceiling = Math.min(TIMINGS.backoffMax, TIMINGS.backoffFirst * 2 ** (rung + 1));
+        const ceiling = Math.min(
+          crowded ? TIMINGS.crowdedMax : TIMINGS.backoffMax,
+          TIMINGS.backoffFirst * 2 ** (rung + 1),
+        );
         rung += 1;
         delay = (ceiling / 2) * (1 + deps.random());
       }
@@ -239,9 +247,15 @@ export function createConnection(deps: ConnectionDeps, events: ConnectionEvents)
     tell();
   }
 
+  /** Offline reports are often wrong and may never be taken back, so it still tries. */
+  function goOffline() {
+    after('retry', TIMINGS.offlineRetry, start);
+    setState({ phase: 'offline' });
+  }
+
   /** Pings, and gives up on a computer that says nothing. */
   function keepAlive() {
-    after('silence', TIMINGS.silence, lose);
+    after('silence', TIMINGS.silence, () => lose());
     after('ping', TIMINGS.ping, function ping() {
       // Scheduled first, so that a send that fails cancels it with the rest.
       after('ping', TIMINGS.ping, ping);
@@ -254,7 +268,7 @@ export function createConnection(deps: ConnectionDeps, events: ConnectionEvents)
     cancel('ping');
     cancel('silence');
     probing = true;
-    after('probe', TIMINGS.probe, lose);
+    after('probe', TIMINGS.probe, () => lose());
     send(deps.newId(), { op: 'ping' }, (reply) => {
       if (reply.kind !== 'result') return;
       probing = false;
@@ -310,8 +324,9 @@ export function createConnection(deps: ConnectionDeps, events: ConnectionEvents)
   function onError(error: HostError) {
     const ends = error.code === 'device_removed' || error.code === 'version_mismatch';
     const signingIn = handshake.step !== 'done';
-    if (error.code !== 'too_many_connections' && (ends || signingIn)) refuse(error);
-    else lose();
+    const crowded = error.code === 'too_many_connections';
+    if (!crowded && (ends || signingIn)) refuse(error);
+    else lose(crowded);
   }
 
   function receive(data: unknown) {
@@ -323,7 +338,7 @@ export function createConnection(deps: ConnectionDeps, events: ConnectionEvents)
       return;
     }
     if (handshake.step === 'done' && foreground && !probing) {
-      after('silence', TIMINGS.silence, lose);
+      after('silence', TIMINGS.silence, () => lose());
     }
     if (message === 'unknown') return;
     if (message.type === 'error') {
@@ -379,11 +394,14 @@ export function createConnection(deps: ConnectionDeps, events: ConnectionEvents)
       resetBackoff();
       start();
     },
-    disconnect() {
+    /** Returns whether a sign-in or a pairing was with the computer. */
+    disconnect(): boolean {
+      const asked = handshake.step === 'auth';
       target = null;
       const tell = drop();
       setState({ phase: 'stopped' });
       tell();
+      return asked;
     },
     /** The user asks to try again, also after most refusals. */
     retry() {
@@ -402,18 +420,20 @@ export function createConnection(deps: ConnectionDeps, events: ConnectionEvents)
       }
       resetBackoff();
       if (state.phase === 'connected') {
-        if (probing || clock.now() - leftAt > TIMINGS.longBackground) probe();
+        const away = clock.now() - leftAt;
+        // The computer drops a phone that says nothing for this long.
+        if (away > TIMINGS.silence) start();
+        else if (probing || away > TIMINGS.longBackground) probe();
         else keepAlive();
       } else if (state.phase === 'waiting' || state.phase === 'offline') {
         start();
       } else if (state.phase === 'connecting') {
         if (target?.auth.kind === 'device') start();
-        else after('open', TIMINGS.open, lose);
+        else after('open', TIMINGS.open, () => lose());
       }
     },
     /** Also called when the network changes while staying online. */
     setOnline(next: boolean) {
-      const returned = next && !online;
       online = next;
       if (!foreground) return;
       if (state.phase === 'connected') {
@@ -422,14 +442,13 @@ export function createConnection(deps: ConnectionDeps, events: ConnectionEvents)
         return;
       }
       if (!next) {
-        if (state.phase !== 'waiting') return;
-        cancel('retry');
-        setState({ phase: 'offline' });
+        if (state.phase === 'waiting') goOffline();
         return;
       }
       resetBackoff();
       if (state.phase === 'waiting' || state.phase === 'offline') start();
-      else if (state.phase === 'connecting' && returned && target?.auth.kind === 'device') start();
+      // An attempt over the network that was there before can only time out.
+      else if (state.phase === 'connecting' && target?.auth.kind === 'device') start();
     },
   };
 }

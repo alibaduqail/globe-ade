@@ -11,7 +11,7 @@ One file per thing a user can see or do. Add a file when a feature lands, and ke
 | Space profiles and model selection | [profiles.md](profiles.md) |
 | Git worktrees and change review | [git.md](git.md) |
 | Project spaces and graph | [spaces.md](spaces.md) |
-| Settings and AI subscriptions | [settings.md](settings.md) |
+| Settings and Accounts | [settings.md](settings.md) |
 | Terminal | [terminal.md](terminal.md) |
 | Space commands | [commands.md](commands.md) |
 | File explorer | [files.md](files.md) |

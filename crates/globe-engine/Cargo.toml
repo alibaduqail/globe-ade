@@ -16,12 +16,11 @@ test-support = []
 [dependencies]
 async-channel = "2"
 async-io = "2"
-dirs = "6"
 futures-lite = "2"
 globe-core = { path = "../globe-core" }
 rustix = { version = "1", features = ["fs"] }
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 tempfile = "3"
 uuid = { version = "1", features = ["v4", "v5"] }
 

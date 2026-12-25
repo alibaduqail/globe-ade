@@ -26,8 +26,11 @@ Usage: scripts/record-claude-session.py <out-dir> [scenario ...]
 
 Each run spends a little of the signed-in account's usage. The scenarios use
 the cheapest model to keep that small. `models` sends no prompt and spends none.
+The scenarios in OFFLINE use no account. They run against `stand_in_api.py`,
+with a settings folder of their own.
 """
 
+import base64
 import datetime
 import json
 import os
@@ -35,10 +38,14 @@ import queue
 import re
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import threading
 import time
+import zlib
+
+from stand_in_api import Api, error, reply, text as words, tool as use
 
 MODEL = "haiku"
 TIMEOUT_S = 120
@@ -64,6 +71,9 @@ INHERITED = (
     "CLAUDE_PID",
 )
 
+# What could sign an offline session in to a real account.
+CREDENTIALS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")
+
 # Routes permission prompts to the host over the same pipe.
 ASK_HOST = ("--permission-prompt-tool", "stdio")
 
@@ -75,8 +85,9 @@ class Failed(Exception):
 
 
 class Session:
-    def __init__(self, workdir, extra_args):
-        env = {k: v for k, v in os.environ.items() if k not in INHERITED}
+    def __init__(self, workdir, extra_args, extra_env):
+        without = (*INHERITED, *CREDENTIALS) if extra_env else INHERITED
+        env = {k: v for k, v in os.environ.items() if k not in without} | extra_env
         self.workdir = workdir
         self.log = []
         self.lock = threading.Lock()
@@ -88,6 +99,7 @@ class Session:
                 "claude",
                 "--print",
                 "--model", MODEL,
+                "--setting-sources", "user",
                 "--safe-mode",
                 "--strict-mcp-config",
                 "--input-format", "stream-json",
@@ -488,6 +500,123 @@ def session_edits(session):
     wrote_no_settings(session)
 
 
+def background_command(session):
+    session.say("Run the build in the background.")
+    session.wait_result()
+    session.wait_result()
+
+
+def background_agents(session):
+    session.say("Ask two helpers.")
+    request = wait_permission(session, ("Bash",), "second.txt")
+    session.wait_result()
+    # The first helper is done, and the second still waits for an answer.
+    session.wait_result()
+    allow(session, request)
+    session.wait_result()
+
+
+def background_interrupt(session):
+    session.say("Run the build in the background.")
+    session.wait_result()
+    session.wait_deltas(5)
+    session.interrupt("interrupt-1")
+    session.wait_result()
+
+
+def background_stop(session):
+    session.say("Ask a helper and run the build.")
+    wait_permission(session, ("Bash",), "second.txt")
+    session.wait_result()
+    session.interrupt("interrupt-1")
+    left = session.wait(is_task_list, "the tasks that go on")["tasks"]
+    session.wait(is_answer, "the answer to the interrupt")
+    for task in left:
+        session.send(
+            {
+                "type": "control_request",
+                "request_id": f"stop-{task['task_id']}",
+                "request": {"subtype": "stop_task", "task_id": task["task_id"]},
+            }
+        )
+        session.wait(is_answer, "the answer to a stop")
+    # Long enough to see that no turn follows.
+    time.sleep(1.5)
+
+
+def background_prompt(session):
+    session.say("Run the build in the background.")
+    session.wait_result()
+    session.wait(lambda m: m.get("subtype") == "task_notification", "the end of the build")
+    # It crosses the turn that Claude Code starts by itself.
+    session.say("Say hello.")
+    session.wait_result()
+    session.wait_result()
+
+
+def foreground_agent(session):
+    session.say("Ask a helper.")
+    allow(session, wait_permission(session, ("Bash",), "second.txt"))
+    session.wait_result()
+
+
+def is_task_list(msg):
+    return msg.get("subtype") == "background_tasks_changed"
+
+
+def is_answer(msg):
+    return msg.get("type") == "control_response"
+
+
+def one_turn(session):
+    session.say("Say hello.")
+    session.wait_result()
+
+
+def png(width, height, color):
+    """A picture in one color."""
+
+    def chunk(kind, data):
+        check = zlib.crc32(kind + data)
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", check)
+
+    head = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    rows = (b"\0" + bytes(color) * width) * height
+    parts = chunk(b"IHDR", head), chunk(b"IDAT", zlib.compress(rows)), chunk(b"IEND", b"")
+    return b"\x89PNG\r\n\x1a\n" + b"".join(parts)
+
+
+def picture_block(data):
+    source = {"type": "base64", "media_type": "image/png", "data": base64.b64encode(data).decode()}
+    return {"type": "image", "source": source}
+
+
+def pictures(session):
+    """Two pictures with words, and one without."""
+    orange, blue = png(60, 40, (255, 64, 32)), png(40, 60, (32, 64, 255))
+    said = {"type": "text", "text": "Which colors are these?"}
+    session.say([picture_block(orange), picture_block(blue), said])
+    session.wait_result()
+    session.say([picture_block(orange)])
+    session.wait_result()
+
+
+def refused_request(session):
+    session.say("Write the date.")
+    request = wait_permission(session, ("Bash",), "second.txt")
+    session.send(
+        {
+            "type": "control_response",
+            "response": {
+                "subtype": "error",
+                "request_id": request["request_id"],
+                "error": "Globe can't answer this request.",
+            },
+        }
+    )
+    session.wait_result()
+
+
 def models(session):
     for request_id, request in (
         ("models", {"subtype": "initialize"}),
@@ -553,6 +682,107 @@ SCENARIOS = {
 }
 
 
+BUILD = use("Bash", command="sleep 1; echo built", description="Build", run_in_background=True)
+DATE = use("Bash", command="date > second.txt", description="Write the date")
+ONE_COMMAND = [
+    ("<task-notification>", reply(words("The build is done. " * 6, chunks=24, pause=0.02))),
+    ("Say hello.", reply(words("Hello."))),
+    ("running in background", reply(words("It builds in the background."))),
+    ("Run the build", reply(BUILD)),
+]
+
+
+def helper(name, prompt, **more):
+    return use(
+        "Agent", description=name, prompt=prompt, subagent_type="general-purpose", **more
+    )
+
+
+HELPERS = [
+    ("<task-notification>", reply(words("One helper is done."))),
+    ("agent launched", reply(words("The helpers are at work."), after=0.5)),
+    ("FIRST", reply(words("There was nothing to do."), after=1.5)),
+    ("SECOND", reply(words("I will write the date."), DATE)),
+    ("tool_result", reply(words("The date is written."))),
+    ("Ask two helpers", reply(helper("Look around", "FIRST"), helper("Write the date", "SECOND"))),
+    ("Ask a helper and", reply(helper("Write the date", "SECOND"), BUILD)),
+    ("Ask a helper", reply(helper("Write the date", "SECOND", run_in_background=False))),
+    ("Write the date", reply(DATE)),
+]
+
+
+def refusal(status, kind, message, **more):
+    return [("Say hello.", error(status, kind, message, **more)), ("Say hello.", reply(words("Hello.")))]
+
+
+PICTURES = [
+    ("Which colors", reply(words("Orange and blue."))),
+    ('"type": "image"', reply(words("Orange again."))),
+]
+
+# In 2030, so that recording again gives the same words.
+RESET = "1893456000"
+LIMIT = refusal(
+    429,
+    "rate_limit_error",
+    "This request would exceed your account's rate limit.",
+    x_should_retry="false",
+    anthropic_ratelimit_unified_status="rejected",
+    anthropic_ratelimit_unified_reset=RESET,
+    anthropic_ratelimit_unified_representative_claim="five_hour",
+)
+API_KEY = {"ANTHROPIC_API_KEY": "not-a-key"}
+SUBSCRIPTION = {"CLAUDE_CODE_OAUTH_TOKEN": "not-a-token"}
+
+# name -> what the stand-in for the API answers, and how the session signs in.
+OFFLINE = {
+    "background-agents": (HELPERS, API_KEY),
+    "background-command": (ONE_COMMAND, API_KEY),
+    "background-interrupt": (ONE_COMMAND, API_KEY),
+    "background-prompt": (ONE_COMMAND, API_KEY),
+    "background-stop": (HELPERS, API_KEY),
+    "subagent": (HELPERS, API_KEY),
+    "refused-request": (HELPERS, API_KEY),
+    "retry": (refusal(529, "overloaded_error", "Overloaded", times=3), API_KEY),
+    "usage-limit": (LIMIT, SUBSCRIPTION),
+    "api-error": (refusal(400, "invalid_request_error", "The request is not valid."), API_KEY),
+    "signed-out": ([], {}),
+    # The rules match what Claude Code passes on, so a reply that names a color proves that
+    # the API got a picture.
+    "pictures": (PICTURES, API_KEY),
+}
+MANUAL = (*ASK_HOST, "--permission-mode", "manual")
+SCENARIOS |= {
+    "background-agents": [("background-agents", background_agents, MANUAL)],
+    "background-command": [("background-command", background_command, MANUAL)],
+    "background-interrupt": [("background-interrupt", background_interrupt, MANUAL)],
+    "background-prompt": [("background-prompt", background_prompt, MANUAL)],
+    "background-stop": [("background-stop", background_stop, MANUAL)],
+    "subagent": [("subagent", foreground_agent, MANUAL)],
+    "refused-request": [("refused-request", refused_request, MANUAL)],
+    "retry": [("retry", one_turn, MANUAL)],
+    "usage-limit": [("usage-limit", one_turn, MANUAL)],
+    "api-error": [("api-error", one_turn, MANUAL)],
+    "signed-out": [("signed-out", one_turn, MANUAL)],
+    "pictures": [("pictures", pictures, MANUAL)],
+}
+
+
+def offline(name):
+    """The API stand-in for a scenario, and what sends Claude Code to it."""
+    rules, account = OFFLINE[name]
+    api = Api(rules)
+    return api, {
+        "ANTHROPIC_BASE_URL": api.url,
+        "CLAUDE_CONFIG_DIR": os.path.join(ROOT, "config"),
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+        "DISABLE_TELEMETRY": "1",
+        # The words of a limit name the time zone.
+        "TZ": "UTC",
+        **account,
+    }
+
+
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 ID = re.compile(rf"\b(?:{UUID}|(?:msg|req|toolu)_[A-Za-z0-9]{{8,}})\b")
 STAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z")
@@ -567,8 +797,10 @@ LEAKS = (
 class Scrubber:
     """Removes what is personal from a recording, the same way every time."""
 
-    def __init__(self):
+    def __init__(self, offline):
+        self.offline = offline
         self.ids = {}
+        self.tasks = {}
         self.first_stamp = None
         self.signed_blocks = set()
 
@@ -593,7 +825,26 @@ class Scrubber:
         moved = EPOCH + (at - self.first_stamp)
         return moved.strftime("%Y-%m-%dT%H:%M:%S.") + f"{moved.microsecond // 1000:03d}Z"
 
+    def _task(self, task):
+        """Notes the ids of a background task, and moves its times."""
+        for key in ("task_id", "run_id"):
+            if key in task:
+                names = [name for name in self.tasks.values() if name.startswith(key[:-3])]
+                self.tasks.setdefault(task[key], f"{key[:-3]}-{len(names) + 1}")
+        moved = dict(task)
+        for key in ("start_time", "end_time"):
+            if key in task:
+                since = task[key] / 1000 - self.first_stamp.timestamp()
+                moved[key] = round((EPOCH.timestamp() + since) * 1000)
+        return moved
+
     def message(self, msg):
+        if msg.get("type") == "system" and "task" in msg.get("subtype", ""):
+            msg = self._task(msg)
+            if "tasks" in msg:
+                msg["tasks"] = [self._task(task) for task in msg["tasks"]]
+            if "patch" in msg:
+                msg["patch"] = self._task(msg["patch"])
         if msg.get("type") == "system" and msg.get("subtype") == "init":
             msg = {
                 **msg,
@@ -615,13 +866,11 @@ class Scrubber:
                 msg = {**msg, "response": {**msg["response"], "response": answer}}
         if msg.get("type") == "rate_limit_event":
             info = msg.get("rate_limit_info", {})
-            msg = {
-                **msg,
-                "rate_limit_info": {
-                    "status": info.get("status"),
-                    "rateLimitType": info.get("rateLimitType"),
-                },
-            }
+            # A real account's figures are nobody's business. These are made up.
+            kept = {"status": info.get("status"), "rateLimitType": info.get("rateLimitType")}
+            if self.offline:
+                kept = info
+            msg = {**msg, "rate_limit_info": kept}
         # A thinking block's signature holds the model's thinking, encrypted.
         if msg.get("type") == "stream_event":
             delta = msg["event"].get("delta", {})
@@ -641,6 +890,10 @@ class Scrubber:
 
         text = json.dumps(msg, ensure_ascii=False)
         text = STAMP.sub(self._stamp, ID.sub(self._id, text))
+        # The folder for a task's output is named after the user's number.
+        text = re.sub(r"/claude-\d+/", "/claude-0/", text)
+        for task, name in self.tasks.items():
+            text = text.replace(task, name)
         msg = json.loads(text)
         if "credential_expires_at" in msg:
             msg["credential_expires_at"] = "2027-01-01T00:00:00.000Z"
@@ -651,7 +904,9 @@ def streamed_text(log):
     """Everything the model streamed, joined, so a leak split across chunks shows."""
     parts = []
     for entry in log:
-        delta = entry["msg"].get("event", {}).get("delta", {})
+        if entry["msg"].get("type") != "stream_event":
+            continue
+        delta = entry["msg"]["event"].get("delta", {})
         parts.append(delta.get("text") or delta.get("partial_json") or delta.get("thinking") or "")
     return "".join(parts)
 
@@ -679,8 +934,8 @@ def make_workdir(name):
     return workdir
 
 
-def record(file_name, script, extra_args, workdir, out_dir, scrubber):
-    session = Session(workdir, extra_args)
+def record(file_name, script, extra_args, extra_env, workdir, out_dir, scrubber):
+    session = Session(workdir, extra_args, extra_env)
     failure = None
     try:
         script(session)
@@ -726,16 +981,20 @@ def run(names, out_dir):
     try:
         for name in names:
             workdir = make_workdir(name)
-            scrubber = Scrubber()
+            scrubber = Scrubber(name in OFFLINE)
             first_session = None
+            api, env = offline(name) if name in OFFLINE else (None, {})
             try:
                 for file_name, script, extra_args in SCENARIOS[name]:
                     args = [arg.replace("{session}", first_session or "") for arg in extra_args]
-                    session = record(file_name, script, args, workdir, out_dir, scrubber)
+                    session = record(file_name, script, args, env, workdir, out_dir, scrubber)
                     first_session = first_session or session
             except Failed as error:
                 failures.append(str(error))
                 print(f"FAILED {error}", file=sys.stderr)
+            finally:
+                if api:
+                    api.close()
     finally:
         shutil.rmtree(ROOT, ignore_errors=True)
     if failures:

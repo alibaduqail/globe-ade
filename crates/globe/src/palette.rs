@@ -1,11 +1,15 @@
 //! The shell owns command targets. The palette only ranks and selects them.
 use crate::{
-    files,
+    files::{Folder, Follow, Listing},
     press::{Fixed, Press},
+    search::{self, Key},
+    ui::{self, button},
 };
 use gpui::{prelude::*, *};
-use gpui_component::input::{Enter, Escape, Input, InputEvent, InputState, MoveDown, MoveUp};
-use std::path::PathBuf;
+use gpui_component::input::{
+    Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, OutdentInline,
+};
+use std::{path::PathBuf, sync::Arc};
 
 pub(crate) struct Entry {
     pub title: String,
@@ -22,15 +26,15 @@ pub(crate) enum Pick {
 struct Candidate {
     entry: Entry,
     pick: Pick,
-    lower_title: String,
-    lower_detail: String,
+    title: Key,
+    detail: Key,
 }
 
 impl Candidate {
     fn new(entry: Entry, pick: Pick) -> Self {
         Self {
-            lower_title: entry.title.to_lowercase(),
-            lower_detail: entry.detail.to_lowercase(),
+            title: Key::new(&entry.title),
+            detail: Key::new(&entry.detail),
             entry,
             pick,
         }
@@ -47,23 +51,6 @@ impl Candidate {
         };
         Self::new(entry, Pick::File(path))
     }
-
-    fn rank(&self, query: &str) -> Option<u8> {
-        if query.is_empty() || self.lower_title == query {
-            Some(0)
-        } else if self.lower_title.starts_with(query) {
-            Some(1)
-        } else if self.lower_title.contains(query) {
-            Some(2)
-        } else if query
-            .split_whitespace()
-            .all(|word| self.lower_title.contains(word) || self.lower_detail.contains(word))
-        {
-            Some(3)
-        } else {
-            None
-        }
-    }
 }
 
 pub(crate) struct Palette {
@@ -74,6 +61,10 @@ pub(crate) struct Palette {
     cursor: usize,
     scroll: UniformListScrollHandle,
     status: Option<String>,
+    /// How many of the catalog are not files.
+    commands: usize,
+    files: Option<Follow>,
+    reading: Option<Task<()>>,
 }
 
 impl EventEmitter<Pick> for Palette {}
@@ -97,6 +88,9 @@ impl Palette {
 
         let mut palette = Self {
             search,
+            commands: entries.len(),
+            files: None,
+            reading: None,
             catalog: entries
                 .into_iter()
                 .enumerate()
@@ -110,16 +104,13 @@ impl Palette {
         palette.filter(None, cx);
         if let Some(root) = cwd {
             palette.status = Some("Looking for files…".into());
-            cx.spawn(async move |this, cx| {
-                let files = cx
-                    .background_spawn(async move {
-                        files::scan(&root)
-                            .map(|paths| paths.into_iter().map(Candidate::file).collect())
-                    })
-                    .await;
-                let _ = this.update(cx, |this, cx| this.load(files, cx));
-            })
-            .detach();
+            palette.files = Some(Folder::each(&root, cx, |this, listed, cx| match listed {
+                Ok(listing) => this.read(listing, cx),
+                Err(error) => {
+                    this.status = Some(error);
+                    cx.notify();
+                }
+            }));
         }
         palette
     }
@@ -128,30 +119,46 @@ impl Palette {
         self.search.focus_handle(cx)
     }
 
-    fn load(&mut self, files: Result<Vec<Candidate>, String>, cx: &mut Context<Self>) {
-        match files {
-            Ok(files) => {
-                let selected = self.results.get(self.cursor).map(|&(_, index)| index);
-                self.catalog.extend(files);
-                self.status = None;
-                self.filter(selected, cx);
-            }
-            Err(error) => {
-                self.status = Some(error);
-                cx.notify();
-            }
-        }
+    fn read(&mut self, listing: Arc<Listing>, cx: &mut Context<Self>) {
+        self.reading = Some(cx.spawn(async move |this, cx| {
+            let list = listing.clone();
+            let read = async move { list.paths.iter().cloned().map(Candidate::file).collect() };
+            let files = cx.background_spawn(read).await;
+            let _ = this.update(cx, |this, cx| this.load(files, listing.limit(), cx));
+        }));
+    }
+
+    fn load(&mut self, files: Vec<Candidate>, limit: Option<String>, cx: &mut Context<Self>) {
+        let selected = self.results.get(self.cursor).map(|&(_, index)| index);
+        // A new list can have other files in the old places.
+        let pick = selected.map(|index| self.catalog[index].pick.clone());
+        self.catalog.truncate(self.commands);
+        self.catalog.extend(files);
+        self.status = limit;
+        let selected = pick.and_then(|pick| self.catalog.iter().position(|c| c.pick == pick));
+        self.filter(selected, cx);
     }
 
     fn filter(&mut self, selected: Option<usize>, cx: &mut Context<Self>) {
-        let query = self.search.read(cx).value().trim().to_lowercase();
+        let query = Key::new(self.search.read(cx).value().trim());
         self.results.clear();
-        self.results.extend(
-            self.catalog
-                .iter()
-                .enumerate()
-                .filter_map(|(index, candidate)| candidate.rank(&query).map(|rank| (rank, index))),
-        );
+        self.results
+            .extend(self.catalog.iter().enumerate().filter_map(
+                |(index, Candidate { title, detail, .. })| {
+                    let rank = search::rank(&query, title, detail)?;
+                    // A project has many files and only one action by that name, so
+                    // files wait behind the actions whose title has the word.
+                    let word = index < self.commands && search::starts_a_word(&query, title);
+                    let place = match rank {
+                        0 => 0,
+                        1 if index < self.commands => 1,
+                        2 if word => 2,
+                        1 => 3,
+                        rank => rank + 2,
+                    };
+                    Some((place, index))
+                },
+            ));
         self.results.sort_unstable();
         self.cursor = selected
             .and_then(|current| self.results.iter().position(|&(_, index)| index == current))
@@ -197,8 +204,10 @@ impl Palette {
             .px(px(10.))
             .rounded(px(7.))
             .cursor_pointer()
-            .when(i == self.cursor, |el| el.bg(rgb(0x443c5d)))
-            .hover(|el| el.bg(rgb(0x51476f)))
+            .map(|el| match i == self.cursor {
+                true => el.bg(ui::SELECTED),
+                false => el.hover(|el| el.bg(ui::HOVER)),
+            })
             .child(
                 div()
                     .flex_1()
@@ -210,8 +219,10 @@ impl Palette {
                 div()
                     .max_w(relative(0.50))
                     .truncate()
+                    // The end of a path tells two spaces apart.
+                    .text_ellipsis_middle()
                     .text_size(px(12.))
-                    .text_color(rgb(0xc3bed3))
+                    .text_color(ui::MUTED)
                     .child(entry.detail.clone()),
             )
             .acts_on(pick.clone())
@@ -246,13 +257,16 @@ impl Render for Palette {
             .p(px(10.))
             .rounded(px(14.))
             .border_1()
-            .border_color(rgba(0xffffff23))
+            .border_color(ui::BORDER)
             .bg(rgb(0x24242d))
             .shadow_lg()
-            .text_color(rgb(0xf4f0fd))
+            .text_color(ui::STRONG)
             .text_size(px(13.))
             .capture_action(cx.listener(|this, _: &MoveDown, _, cx| this.step(true, cx)))
             .capture_action(cx.listener(|this, _: &MoveUp, _, cx| this.step(false, cx)))
+            // The page behind the bar must not get the focus, and what is typed next.
+            .capture_action(cx.listener(|this, _: &IndentInline, _, cx| this.step(true, cx)))
+            .capture_action(cx.listener(|this, _: &OutdentInline, _, cx| this.step(false, cx)))
             .capture_action(cx.listener(|this, _: &Escape, _, cx| this.choose(Pick::Cancel, cx)))
             .capture_action(cx.listener(|this, _: &Enter, _, cx| {
                 cx.stop_propagation();
@@ -283,16 +297,9 @@ impl Render for Palette {
                             ),
                     )
                     .child(
-                        div()
-                            .id("palette-cancel")
-                            .debug_selector(|| "palette-cancel".into())
-                            .role(Role::Button)
-                            .aria_label("Close command bar")
-                            .cursor_pointer()
-                            .rounded(px(6.))
-                            .p(px(6.))
-                            .hover(|el| el.bg(rgba(0xffffff16)))
-                            .child("Cancel")
+                        button("palette-cancel", "Cancel")
+                            .name("Close command bar")
+                            .quiet()
                             .acts_on(Fixed)
                             .on_click(cx.listener(|this, _, _, cx| this.choose(Pick::Cancel, cx))),
                     ),
@@ -313,7 +320,7 @@ impl Render for Palette {
                                 div()
                                     .debug_selector(|| "palette-empty".into())
                                     .p(px(10.))
-                                    .text_color(rgb(0xc3bed3))
+                                    .text_color(ui::MUTED)
                                     .child("No matches"),
                             )
                         },
@@ -325,7 +332,7 @@ impl Render for Palette {
                     .px(px(5.))
                     .truncate()
                     .text_size(px(12.))
-                    .text_color(rgb(0xbab5ca))
+                    .text_color(ui::MUTED)
                     .child(
                         self.status
                             .as_deref()
@@ -338,7 +345,7 @@ impl Render for Palette {
 
 #[cfg(test)]
 mod tests {
-    use super::{Candidate, Entry, Palette, Pick};
+    use super::{Candidate, Entry, Folder, Palette, Pick};
     use gpui::{AppContext, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
     use gpui_component::Root;
     use std::{fs, path::PathBuf};
@@ -415,6 +422,24 @@ mod tests {
     }
 
     #[gpui::test]
+    fn an_action_comes_before_the_files_with_its_word(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..9 {
+            fs::write(dir.path().join(format!("terminal{i}.rs")), "").unwrap();
+        }
+        let (view, cx) = open(cx, Some(dir.path().to_owned()));
+        let mut events = cx.events(&view);
+        cx.simulate_input("terminal");
+        cx.simulate_keystrokes("enter down enter down enter");
+        assert_eq!(events.try_recv().unwrap(), Pick::Index(2));
+        assert_eq!(events.try_recv().unwrap(), Pick::Index(0));
+        assert_eq!(
+            events.try_recv().unwrap(),
+            Pick::File("terminal0.rs".into())
+        );
+    }
+
+    #[gpui::test]
     fn file_search_returns_the_relative_path(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join("src")).unwrap();
@@ -430,6 +455,22 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_new_list_replaces_the_files_and_says_when_some_are_missing(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("test.rs"), "").unwrap();
+        let (view, cx) = open(cx, Some(dir.path().to_owned()));
+        let folder = cx.update(|_, cx| Folder::at(dir.path(), cx));
+        assert_eq!(view.read_with(cx, |view, _| view.status.clone()), None);
+        folder.update(cx, |folder, cx| folder.cut(cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            let status = view.status.as_deref().unwrap();
+            assert!(status.ends_with("Some are not listed."), "{status}");
+            assert_eq!(view.catalog.len(), view.commands + 1);
+        });
+    }
+
+    #[gpui::test]
     fn late_scan_keeps_the_highlighted_command_and_latest_query(cx: &mut TestAppContext) {
         let (view, cx) = open(cx, None);
         let mut events = cx.events(&view);
@@ -437,10 +478,11 @@ mod tests {
         cx.simulate_keystrokes("down");
         view.update(cx, |view, cx| {
             view.load(
-                Ok(vec![
+                vec![
                     Candidate::file("term".into()),
                     Candidate::file("other".into()),
-                ]),
+                ],
+                None,
                 cx,
             );
         });

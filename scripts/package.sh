@@ -18,11 +18,14 @@ Darwin)
     ;;
 Linux)
     name="globe-$version-linux-$(uname -m)"
-    archive="$out/$name.tar.gz"
+    archive="$out/$name.tar.xz"
     cargo build --release --locked -p globe >&2
     mkdir "$out/$name"
-    cp target/release/globe LICENSE "$licenses" "$out/$name/"
-    tar -C "$out" -czf "$archive" "$name"
+    cp target/release/globe LICENSE "$licenses" assets/fonts/NotoSans-OFL.txt assets/linux/* "$out/$name/"
+    cp assets/icons/deep-jade.png "$out/$name/app.globe-ade.globe.png"
+    # The program keeps the names of its functions, because `crash.log` is no use without
+    # them. They take 1 MB of this archive. With gzip it would be 8 MB larger.
+    XZ_OPT=-9e tar -C "$out" -cJf "$archive" "$name"
     ;;
 *)
     echo "Globe runs on macOS and Linux." >&2

@@ -1,9 +1,10 @@
-use super::{Panel, Project, Shell, Theme, settings::button};
+use super::{Panel, Project, Shell, Theme};
 use crate::{
-    logo,
+    glyph, logo,
     model_picker::{ModelPicker, Picked, popover},
     models::{self, Model},
     press::{Fixed, Press},
+    ui::{self, Tip, button},
 };
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -25,6 +26,7 @@ pub(super) struct Editor {
     name: Entity<InputState>,
     symbol: String,
     model: Model,
+    instructions: Option<bool>,
     picker: Option<Entity<ModelPicker>>,
     from_sidebar: bool,
 }
@@ -90,6 +92,7 @@ impl Shell {
         let from_sidebar = self.panel.is_none();
         self.open_settings(window, cx);
         self.panel = Some(Panel::Spaces);
+        self.page_scroll = ScrollHandle::new();
         let project = &self.spaces[self.active].project;
         let name = cx.new(|cx| {
             InputState::new(window, cx)
@@ -113,6 +116,7 @@ impl Shell {
             name,
             symbol: project.profile.symbol.clone(),
             model: project.profile.model.clone(),
+            instructions: project.instructions,
             picker: None,
             from_sidebar,
         });
@@ -128,10 +132,12 @@ impl Shell {
             profile.name = editor.name.read(cx).value().trim().to_owned();
             profile.symbol = editor.symbol;
             self.set_default(editor.model, cx);
+            self.set_instructions(self.active, editor.instructions, cx);
         }
         if editor.from_sidebar {
             self.close_settings(window, cx);
         } else {
+            self.page_scroll = ScrollHandle::new();
             self.focus_page(window, cx);
             cx.notify();
         }
@@ -175,6 +181,41 @@ impl Shell {
 }
 
 impl Editor {
+    /// Goes beside Cancel and Save, because the smallest window has no room for
+    /// another line.
+    fn instructions_switch(&self, cx: &mut Context<Shell>) -> Div {
+        const NAME: &str = "Project instructions";
+        let on = self.instructions == Some(true);
+        div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap(px(10.))
+            .child(
+                ui::switch("profile-instructions", NAME, on)
+                    .acts_on(if on { "turn off" } else { "turn on" })
+                    .on_click(cx.listener(move |shell, _, _, cx| {
+                        if let Some(editor) = &mut shell.profile {
+                            editor.instructions = Some(!on);
+                            cx.notify();
+                        }
+                    })),
+            )
+            .child(
+                div()
+                    .id("profile-instructions-name")
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(13.))
+                    .text_color(ui::TEXT)
+                    .tooltip(Tip::view(
+                        "Agents follow the project’s CLAUDE.md or AGENTS.md. A Codex thread keeps what it started with",
+                    ))
+                    .child(NAME),
+            )
+    }
+
     pub(super) fn view(&self, project: &Project, cx: &mut Context<Shell>) -> Div {
         let theme = project.theme;
         let name = self.name.read(cx).value();
@@ -188,11 +229,11 @@ impl Editor {
         } else {
             self.symbol.clone()
         };
-        let path = project.root.to_string_lossy().replace(['\n', '\r'], " ");
+        let path = ui::path(&project.root).replace(['\n', '\r'], " ");
         let caption = |label: &'static str| {
             div()
                 .text_size(px(13.))
-                .text_color(rgb(0xc9c7d3))
+                .text_color(ui::TEXT)
                 .font_weight(FontWeight::MEDIUM)
                 .mb(px(7.))
                 .child(label)
@@ -225,7 +266,7 @@ impl Editor {
                             .truncate()
                             .text_size(px(12.))
                             .text_color(rgba(0xffffffe0))
-                            .child(format!("{:?} · {:?}", theme.top, theme.bottom)),
+                            .child(format!("{} · {}", theme.top.name(), theme.bottom.name())),
                     ),
             );
         let symbols = div()
@@ -238,6 +279,7 @@ impl Editor {
                     .debug_selector(move || format!("profile-symbol-{i}"))
                     .role(Role::Button)
                     .aria_label(label)
+                    .tooltip(Tip::view(label))
                     .aria_selected(selected)
                     .flex_1()
                     .min_w_0()
@@ -248,7 +290,7 @@ impl Editor {
                     .justify_center()
                     .cursor_pointer()
                     .text_size(px(if i == 0 { 13. } else { 18. }))
-                    .bg(rgba(0xffffff0e))
+                    .bg(ui::HOVER)
                     .when(!selected, |s| s.hover(|s| s.bg(rgba(0xffffff24))))
                     .when(selected, |s| {
                         s.bg(rgb(theme.bottom.colors().1)).text_color(rgb(0x272032))
@@ -278,7 +320,7 @@ impl Editor {
                     div()
                         .mt(px(6.))
                         .text_size(px(12.))
-                        .text_color(rgb(0xaaa9b5))
+                        .text_color(ui::MUTED)
                         .truncate()
                         .text_ellipsis_start()
                         .child(path),
@@ -300,12 +342,8 @@ impl Editor {
                             .when(self.picker.is_some(), |el| el.opacity(0.)),
                     )
                     .child(
-                        button("profile-model", "")
-                            .debug_selector(|| "profile-model".into())
-                            .role(Role::Button)
-                            .aria_label("Choose the model for new threads")
+                        button("profile-model", "Choose the model for new threads")
                             .h(px(36.))
-                            .relative()
                             .children(self.picker.as_ref().map(popover))
                             .child(logo::mark(self.model.provider, px(15.)).mr(px(8.)))
                             .child(
@@ -315,7 +353,7 @@ impl Editor {
                                     .truncate()
                                     .child(models::name(&self.model, cx)),
                             )
-                            .child("⌄")
+                            .child(glyph::OPEN.draw(px(16.), ui::MUTED))
                             .acts_on(Fixed)
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.choose_default(window, cx)),
@@ -325,33 +363,15 @@ impl Editor {
             .child(
                 div()
                     .flex()
-                    .justify_end()
+                    .items_center()
                     .gap(px(8.))
+                    .child(self.instructions_switch(cx))
+                    .child(button("profile-cancel", "Cancel").acts_on(Fixed).on_click(
+                        cx.listener(|this, _, window, cx| this.finish_profile(false, window, cx)),
+                    ))
                     .child(
-                        button("profile-cancel", "Cancel")
-                            .debug_selector(|| "profile-cancel".into())
-                            .acts_on(Fixed)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.finish_profile(false, window, cx)
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("profile-save")
-                            .debug_selector(|| "profile-save".into())
-                            .role(Role::Button)
-                            .h(px(30.))
-                            .px(px(16.))
-                            .flex()
-                            .items_center()
-                            .rounded(px(8.))
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .cursor_pointer()
-                            .bg(rgb(0xd5cafc))
-                            .hover(|s| s.bg(rgb(0xe4dcff)))
-                            .text_color(rgb(0x231b34))
-                            .child("Save")
+                        button("profile-save", "Save")
+                            .main()
                             .acts_on(Fixed)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.finish_profile(true, window, cx)

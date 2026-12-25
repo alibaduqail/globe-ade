@@ -12,25 +12,37 @@ concurrency:
 jobs:
   check:
     runs-on: macos-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       # rust-toolchain.toml selects the compiler, rustfmt and clippy.
       - run: rustup show
+      # GitHub keeps 10 GB for the whole repository. Every branch can read what `main`
+      # saved, and no other branch can read what a pull request saves, so only `main` does.
+      # Raise the number in `prefix-key` to drop old files that nothing uses any more.
       - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: scripts/check.sh
 
   linux:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y sqlite3 libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libfreetype-dev libxcb1-dev
       - run: rustup show
       - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: scripts/check.sh
 
   # The phone app. It only runs when the app or the recorded exchanges changed.
   mobile:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:

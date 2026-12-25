@@ -1,4 +1,5 @@
-use super::{Fixed, Press, Serial, Subject, button};
+use super::{Fixed, Press, Serial, Subject};
+use crate::ui::button;
 use gpui::{
     Context, InteractiveElement, IntoElement, Modifiers, MouseButton, ParentElement, Render,
     Styled, TestAppContext, VisualTestContext, Window, div, px,
@@ -14,7 +15,7 @@ struct Panel {
 #[derive(Clone, Copy)]
 enum Kind {
     Named,
-    Library,
+    Shared,
     Start,
     Cancel,
     Always,
@@ -26,9 +27,14 @@ impl Render for Panel {
         let fill = div().id("button").size_full();
         match self.kind {
             Kind::Named => fill.acts_on(self.name).on_click(act).into_any_element(),
-            Kind::Library => div()
+            Kind::Shared => div()
                 .size_full()
-                .child(button("button", self.name, act).size_full())
+                .child(
+                    button("button", "")
+                        .size_full()
+                        .acts_on(self.name)
+                        .on_click(act),
+                )
                 .into_any_element(),
             Kind::Start => fill
                 .acts_on(Fixed)
@@ -76,7 +82,7 @@ fn replace(
 
 #[gpui::test]
 fn a_release_never_acts_on_a_replacement(cx: &mut TestAppContext) {
-    for kind in [Kind::Named, Kind::Library] {
+    for kind in [Kind::Named, Kind::Shared] {
         let [released, clicked] = replace(cx, (kind, "a"), (kind, "b"));
         assert!(released.is_empty());
         assert_eq!(clicked, ["b"]);

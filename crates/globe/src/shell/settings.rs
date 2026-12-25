@@ -1,12 +1,15 @@
 //! Settings replace the workspace temporarily. Keep each space's active page,
 //! selection and scroll position alive when switching sections or closing.
+use super::reading::{PageBack, PageOn, ToEnd, ToStart};
 use super::{CARD_INSET, Page, Shell, Theme, imports::Picker};
 use crate::{
     discovery::{self, Discovery},
+    glyph::{self, Glyph},
     icon::Icon,
-    press::{Fixed, Press},
+    press::Fixed,
     spaces::Swipe,
     theme::HUES,
+    ui::{self, button},
 };
 use gpui::{prelude::*, *};
 
@@ -18,48 +21,60 @@ pub(super) enum Panel {
     Subscriptions,
     GitHub,
     Phone,
+    Shortcuts,
+    Notifications,
 }
 
 impl Panel {
-    fn title(self) -> &'static str {
+    const ALL: [Self; 8] = [
+        Self::Appearance,
+        Self::Spaces,
+        Self::Import,
+        Self::Subscriptions,
+        Self::GitHub,
+        Self::Phone,
+        Self::Notifications,
+        Self::Shortcuts,
+    ];
+
+    pub(super) fn title(self) -> &'static str {
         match self {
             Self::Appearance => "Appearance",
             Self::Spaces => "Spaces",
             Self::Import => "Import projects",
-            Self::Subscriptions => "AI subscriptions",
+            Self::Subscriptions => "Accounts",
             Self::GitHub => "GitHub",
             Self::Phone => "Phone access",
+            Self::Shortcuts => "Keyboard shortcuts",
+            Self::Notifications => "Notifications",
+        }
+    }
+
+    /// Its name in tests, and the icon beside it.
+    fn mark(self) -> (&'static str, Glyph) {
+        match self {
+            Self::Appearance => ("appearance", glyph::APPEARANCE),
+            Self::Spaces => ("spaces", glyph::SPACES),
+            Self::Import => ("import-projects", glyph::IMPORT),
+            Self::Subscriptions => ("subscriptions", glyph::ACCOUNTS),
+            Self::GitHub => ("github-settings", glyph::BRANCH),
+            Self::Phone => ("phone", glyph::PHONE),
+            Self::Shortcuts => ("shortcuts", glyph::KEYBOARD),
+            Self::Notifications => ("notifications", glyph::BELL),
         }
     }
 }
 
-pub(super) fn button(id: impl Into<ElementId>, name: &'static str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .px(px(12.))
-        .h(px(30.))
-        .rounded(px(8.))
-        .bg(rgba(0xffffff12))
-        .text_size(px(13.))
-        .text_color(rgb(0xf2f1f7))
-        .font_weight(FontWeight::MEDIUM)
-        .cursor_pointer()
-        .hover(|s| s.bg(rgba(0xffffff22)))
-        .child(name)
-}
-
 impl Shell {
     pub(super) fn focus_page(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.mark_read(cx);
+        self.mark_read(window, cx);
         if self.profile.is_some() || self.commands.is_some() || self.finder.is_some() {
             return;
         }
         let space = &self.spaces[self.active];
         if self.panel.is_none()
+            // An import covers the page, and its result is closed with a key.
+            && self.importing.is_none()
             && space.page == Page::Chat
             && !space.threads[space.selected].read(cx).summary().archived
         {
@@ -79,9 +94,55 @@ impl Shell {
             self.finder = None;
             self.swipe = Swipe::default();
             self.panel = Some(Panel::Appearance);
+            self.page_scroll = ScrollHandle::new();
             self.focus_page(window, cx);
             cx.notify();
         }
+    }
+
+    pub(super) fn open_panel(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings(window, cx);
+        self.select_panel(panel, window, cx);
+    }
+
+    /// The keys that work while Settings is open. Tab reaches the rest.
+    pub(super) fn settings_keys(root: Div, cx: &mut Context<Self>) -> Div {
+        fn moves<A: Action>(root: Div, by: f32, cx: &mut Context<Shell>) -> Div {
+            root.on_action(cx.listener(move |this, _: &A, _, cx| {
+                // The last lines of a page are the first of the next.
+                let page = this.page_scroll.bounds().size.height * 0.9;
+                ui::page(&this.page_scroll, page * by);
+                cx.notify();
+            }))
+        }
+        // Further than any page is long.
+        const FAR: f32 = 1000.;
+        let root = moves::<PageBack>(root, -1., cx);
+        let root = moves::<PageOn>(root, 1., cx);
+        let root = moves::<ToStart>(root, -FAR, cx);
+        let root = moves::<ToEnd>(root, FAR, cx);
+        root.on_action(cx.listener(|this, _: &super::NewThread, w, cx| {
+            this.close_settings(w, cx);
+            this.new_thread(w, cx);
+        }))
+        .on_action(cx.listener(|this, _: &super::EditSpace, w, cx| this.open_profile(w, cx)))
+        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            match event.keystroke.key.as_str() {
+                "escape" if this.profile.is_some() => this.escape_profile(window, cx),
+                "escape" => this.close_settings(window, cx),
+                // On a page these keys may belong to what has the focus.
+                key @ ("up" | "down") if this.focus.is_focused(window) => {
+                    let at = Panel::ALL.iter().position(|p| Some(*p) == this.panel);
+                    let to =
+                        at.and_then(|at| at.checked_add_signed(if key == "up" { -1 } else { 1 }));
+                    if let Some(panel) = to.and_then(|to| Panel::ALL.get(to)) {
+                        this.select_panel(*panel, window, cx);
+                    }
+                }
+                _ => return,
+            }
+            cx.stop_propagation();
+        }))
     }
 
     pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -118,6 +179,7 @@ impl Shell {
             self.phone.update(cx, |phone, cx| phone.cancel_pairing(cx));
         }
         self.panel = Some(panel);
+        self.page_scroll = ScrollHandle::new();
         self.focus_page(window, cx);
         if panel == Panel::Phone {
             self.phone.update(cx, |phone, cx| phone.check(cx));
@@ -173,52 +235,38 @@ impl Shell {
                     .px(px(10.))
                     .mb(px(4.))
                     .text_size(px(12.))
-                    .text_color(rgba(0xffffffc7))
+                    .text_color(ui::SIDE_MUTED)
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Settings"),
             )
-            .children(
-                [
-                    (Panel::Appearance, "appearance", "◐"),
-                    (Panel::Spaces, "spaces", "❖"),
-                    (Panel::Import, "import-projects", "↓"),
-                    (Panel::Subscriptions, "subscriptions", "✦"),
-                    (Panel::GitHub, "github-settings", "⑂"),
-                    (Panel::Phone, "phone", "▮"),
-                ]
-                .into_iter()
-                .map(|(item, id, icon)| {
-                    div()
-                        .id(id)
-                        .debug_selector(move || id.into())
-                        .h(px(39.))
-                        .rounded(px(10.))
-                        .px(px(11.))
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgba(0xffffff14)))
-                        .when(item == panel, |s| {
-                            s.bg(rgba(0xffffff28)).font_weight(FontWeight::MEDIUM)
-                        })
-                        .child(
-                            div()
-                                .w(px(20.))
-                                .text_size(px(19.))
-                                .text_center()
-                                .child(icon),
-                        )
-                        .child(item.title())
-                        .acts_on(Fixed)
-                        .on_click(cx.listener(move |this, _, w, cx| this.select_panel(item, w, cx)))
-                }),
-            )
+            .children(Panel::ALL.into_iter().map(|item| {
+                let (id, icon) = item.mark();
+                button(id, item.title())
+                    .quiet()
+                    .selected(item == panel)
+                    .bg(if item == panel {
+                        ui::SIDE_SELECTED
+                    } else {
+                        ui::NONE
+                    })
+                    .h(px(39.))
+                    .rounded(px(10.))
+                    .px(px(11.))
+                    .justify_start()
+                    .gap(px(10.))
+                    .text_size(px(14.))
+                    .when(item != panel, |s| s.font_weight(FontWeight::NORMAL))
+                    .child(icon.draw(px(18.), rgba(0xffffffe6)))
+                    .child(item.title())
+                    .acts_on(Fixed)
+                    .on_click(cx.listener(move |this, _, w, cx| this.select_panel(item, w, cx)))
+            }))
             .child(div().flex_1())
+            .children(self.undo_bar(cx).map(|bar| bar.mb(px(8.))))
             .child(
                 div()
                     .px(px(10.))
-                    .text_color(rgba(0xffffffb5))
+                    .text_color(ui::SIDE_MUTED)
                     .text_size(px(12.))
                     .child("Active space"),
             )
@@ -249,7 +297,7 @@ impl Shell {
         let card_width = viewport.width - sidebar_width - CARD_INSET;
         let compact = card_width < px(643.) || viewport.height < px(640.);
         let title = if self.profile.is_some() {
-            "Space profile"
+            "Edit space"
         } else {
             panel.title()
         };
@@ -269,7 +317,6 @@ impl Shell {
             Panel::Appearance => {
                 heading = heading.child(
                     button("reset-theme", "Reset theme")
-                        .debug_selector(|| "reset-theme".into())
                         .acts_on(self.spaces[self.active].id())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.set_theme(Theme::for_space(this.active), cx)
@@ -282,8 +329,7 @@ impl Shell {
                     editor.view(&self.spaces[self.active].project, cx)
                 } else {
                     heading = heading.child(
-                        button("add-space", "+ Project")
-                            .debug_selector(|| "add-space".into())
+                        button("add-space", "Add project…")
                             .acts_on(Fixed)
                             .on_click(cx.listener(|this, _, w, cx| this.choose_folder(w, cx))),
                     );
@@ -294,30 +340,28 @@ impl Shell {
                 if let Some(picker) = &self.picker {
                     heading = heading.child(
                         button("refresh-projects", "Refresh")
-                            .debug_selector(|| "refresh-projects".into())
                             .acts_on(Fixed)
                             .on_click(cx.listener(|this, _, _, cx| this.refresh_projects(cx))),
                     );
                     picker.view(cx)
                 } else {
                     div()
-                        .text_color(rgb(0xb5b4bf))
+                        .text_color(ui::MUTED)
                         .child("Looking for local projects…")
                 }
             }
             Panel::Subscriptions => {
-                heading = heading.child(
-                    button("refresh", "Refresh")
-                        .debug_selector(|| "refresh".into())
-                        .acts_on(Fixed)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.subscriptions.update(cx, |view, cx| view.refresh(cx));
-                        })),
-                );
+                heading = heading.child(button("refresh", "Refresh").acts_on(Fixed).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.subscriptions.update(cx, |view, cx| view.refresh(cx));
+                    }),
+                ));
                 div().w_full().child(self.subscriptions.clone())
             }
             Panel::GitHub => div().w_full().child(self.github_account.clone()),
             Panel::Phone => div().w_full().child(self.phone.clone()),
+            Panel::Shortcuts => shortcuts_view(cx),
+            Panel::Notifications => self.notify_panel(cx),
         };
         let content = div()
             .w_full()
@@ -327,15 +371,15 @@ impl Shell {
             .flex_col()
             .gap(px(if compact { 18. } else { 27. }))
             .child(heading)
-            .when_some(self.error, |s, message| {
-                s.child(div().text_color(rgb(0xffbba3)).child(message))
-            })
+            .children(self.error_notes(cx))
             .child(body);
         let section = div()
             .id(title)
             .debug_selector(|| "settings-panel".into())
             .size_full()
-            .when(panel != Panel::Import, |s| s.overflow_y_scroll())
+            .when(panel != Panel::Import, |s| {
+                s.overflow_y_scroll().track_scroll(&self.page_scroll)
+            })
             .px(px(if compact { 24. } else { 40. }))
             .py(px(if compact { 26. } else { 52. }))
             .child(
@@ -367,7 +411,7 @@ impl Shell {
                             .child(
                                 div()
                                     .size_full()
-                                    .bg(rgb(0x1b1b1f))
+                                    .bg(ui::CARD)
                                     .rounded(px(12.))
                                     .shadow_lg()
                                     .overflow_hidden()
@@ -399,11 +443,11 @@ impl Shell {
     }
 
     fn space_list(&self, cx: &mut Context<Self>) -> Div {
-        let instructions = "Use the arrows to change swipe order. Removing a space keeps its folder and files on this computer.";
+        let instructions = "Use the arrows to change swipe order. Removing a space keeps its files and threads. Add the folder again to get its threads, look and commands back.";
         let rows = self.spaces.iter().enumerate().map(|(index, space)| {
             let project = &space.project;
             let active = index == self.active;
-            let path = project.root.to_string_lossy().replace(['\n', '\r'], " ");
+            let path = ui::path(&project.root).replace(['\n', '\r'], " ");
             let info = div()
                 .flex_1()
                 .min_w_0()
@@ -427,7 +471,7 @@ impl Shell {
                                 div()
                                     .flex_shrink_0()
                                     .text_size(px(11.))
-                                    .text_color(rgb(0xc1b4f3))
+                                    .text_color(ui::ACCENT)
                                     .child("Active"),
                             )
                         }),
@@ -436,7 +480,7 @@ impl Shell {
                     div()
                         .text_size(px(12.))
                         .truncate()
-                        .text_color(rgb(0xd0ceda))
+                        .text_color(ui::TEXT)
                         .child(crate::models::name(&project.profile.model, cx)),
                 )
                 .child(
@@ -444,58 +488,57 @@ impl Shell {
                         .text_size(px(12.))
                         .truncate()
                         .text_ellipsis_start()
-                        .text_color(rgb(0xaaa9b5))
+                        .text_color(ui::MUTED)
                         .child(path),
                 );
 
-            let arrow = |id: &'static str, label, direction: isize| {
-                let target = self.beside(index, direction);
-                button((id, index), label)
-                    .debug_selector(move || format!("{id}-{index}"))
-                    .role(Role::Button)
-                    .aria_label(format!(
+            let arrow = |id: &'static str, icon, direction: isize| {
+                let up = direction < 0;
+                button((id, index), if up { "Move up" } else { "Move down" })
+                    .icon(icon)
+                    .name(format!(
                         "Move {} {}",
                         project.name(),
-                        if direction < 0 { "up" } else { "down" }
+                        if up { "up" } else { "down" }
                     ))
                     .w(px(26.))
-                    .px_0()
-                    .text_size(px(15.))
-                    .when(target.is_none(), |s| s.opacity(0.3).cursor_default())
-                    .when(target.is_some(), |s| {
-                        s.acts_on(space.id()).on_click(
-                            cx.listener(move |this, id, _, cx| this.move_space(*id, direction, cx)),
-                        )
+                    .when(self.beside(index, direction).is_none(), |arrow| {
+                        arrow.off(if up { "Already first" } else { "Already last" })
                     })
+                    .acts_on(space.id())
+                    .on_click(
+                        cx.listener(move |this, id, _, cx| this.move_space(*id, direction, cx)),
+                    )
             };
             let mut controls = div().flex().items_center().gap(px(5.));
             if self.spaces.len() > 1 {
-                controls =
-                    controls
-                        .child(arrow("space-up", "↑", -1))
-                        .child(arrow("space-down", "↓", 1));
+                controls = controls
+                    .child(arrow("space-up", glyph::UP, -1))
+                    .child(arrow("space-down", glyph::DOWN, 1));
             }
             if active {
                 controls = controls
                     .child(
                         button("edit-profile", "Edit")
-                            .debug_selector(|| "edit-profile".into())
+                            .name(format!("Edit {}", project.name()))
                             .acts_on(space.id())
                             .on_click(cx.listener(|this, _, w, cx| this.open_profile(w, cx))),
                     )
                     .when(self.spaces.len() > 1, |s| {
                         s.child(
                             button("remove", "Remove")
-                                .debug_selector(|| "remove".into())
-                                .text_color(rgb(0xffb6b0))
+                                .name(format!("Remove {}", project.name()))
+                                .danger()
                                 .acts_on(space.id())
-                                .on_click(cx.listener(|this, _, w, cx| this.remove(w, cx))),
+                                .on_click(
+                                    cx.listener(|this, id, w, cx| this.remove_or_ask(*id, w, cx)),
+                                ),
                         )
                     })
             } else {
                 controls = controls.child(
                     button(("activate", index), "Switch")
-                        .debug_selector(move || format!("activate-{index}"))
+                        .name(format!("Switch to {}", project.name()))
                         .acts_on(space.id())
                         .on_click(cx.listener(|this, id, w, cx| {
                             if let Some(i) = this.find(*id) {
@@ -511,7 +554,7 @@ impl Shell {
                 .gap(px(10.))
                 .py(px(13.))
                 .border_b_1()
-                .border_color(rgba(0xffffff14))
+                .border_color(ui::BORDER)
                 .child(project.emblem(36.))
                 .child(info)
                 .child(controls)
@@ -523,7 +566,7 @@ impl Shell {
             .child(
                 div()
                     .line_height(px(20.))
-                    .text_color(rgb(0xb5b4bf))
+                    .text_color(ui::MUTED)
                     .mb(px(8.))
                     .child(instructions),
             )
@@ -580,7 +623,7 @@ impl Shell {
                     .justify_between()
                     .h(px(if compact { 59. } else { 72. }))
                     .border_b_1()
-                    .border_color(rgba(0xffffff16))
+                    .border_color(ui::BORDER)
                     .child(
                         div()
                             .font_weight(FontWeight::MEDIUM)
@@ -593,16 +636,15 @@ impl Shell {
                             .items_center()
                             .children(HUES.into_iter().enumerate().map(|(i, hue)| {
                                 let color = rgb(hue.colors().1);
-                                div()
-                                    .id((name, i))
-                                    .debug_selector(move || format!("{name}-{i}"))
-                                    .cursor_pointer()
+                                button((name, i), format!("{name} color {}", hue.name()))
+                                    .tip(hue.name())
+                                    .quiet()
+                                    .selected(hue == selected)
+                                    .bg(ui::NONE)
                                     .size(px(if compact { 29. } else { 36. }))
                                     .rounded_full()
                                     .p(px(3.5))
                                     .border_2()
-                                    .border_color(transparent_black())
-                                    .hover(|s| s.border_color(rgba(0xffffff55)))
                                     .when(hue == selected, |s| s.border_color(color))
                                     .child(div().size_full().rounded_full().bg(color))
                                     .acts_on(self.spaces[self.active].id())
@@ -621,6 +663,8 @@ impl Shell {
         }
         controls
             .child(self.dither_control(theme, compact, cx))
+            .child(self.text_size_row(cx))
+            .child(self.motion_row(cx))
             .when(!cfg!(target_os = "linux"), |view| {
                 view.child(self.icon_picker(compact, cx))
             })
@@ -629,21 +673,19 @@ impl Shell {
     fn icon_picker(&self, compact: bool, cx: &mut Context<Self>) -> Div {
         let icons = Icon::ALL.into_iter().enumerate().map(|(index, icon)| {
             let selected = self.icon == icon;
-            div()
-                .id(("app-icon", index))
-                .debug_selector(move || format!("app-icon-{index}"))
-                .role(Role::Button)
-                .aria_label(icon.name())
-                .aria_selected(selected)
-                .cursor_pointer()
+            button(("app-icon", index), icon.name())
+                .tip(icon.name())
+                .quiet()
+                .selected(selected)
+                .bg(ui::NONE)
                 .flex_1()
                 .min_w_0()
+                .h_auto()
+                .px_0()
                 .aspect_square()
                 .rounded(px(if compact { 9. } else { 14. }))
                 .border_2()
-                .border_color(transparent_black())
-                .when(!selected, |s| s.hover(|s| s.border_color(rgba(0xffffff55))))
-                .when(selected, |s| s.border_color(rgb(0xffffff)))
+                .when(selected, |s| s.border_color(ui::STRONG))
                 .child(img(icon.preview()).size_full())
                 .acts_on(Fixed)
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -659,14 +701,14 @@ impl Shell {
             .w_full()
             .mt(px(12.))
             .border_t_1()
-            .border_color(rgba(0xffffff16))
+            .border_color(ui::BORDER)
             .pt(px(16.))
             .child(
                 div()
                     .flex()
                     .justify_between()
                     .child(div().font_weight(FontWeight::MEDIUM).child("App icon"))
-                    .child(div().text_color(rgba(0xffffffaa)).child(self.icon.name())),
+                    .child(div().text_color(ui::MUTED).child(self.icon.name())),
             )
             .child(
                 div()
@@ -676,6 +718,66 @@ impl Shell {
                     .children(icons),
             )
     }
+}
+
+/// Every shortcut that Globe binds, with each key that works for it.
+fn shortcuts_view(cx: &App) -> Div {
+    let key = |text: String| {
+        div()
+            .flex_shrink_0()
+            .px(px(8.))
+            .py(px(2.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(ui::BORDER)
+            .bg(ui::RAISED)
+            .text_size(px(13.))
+            .text_color(ui::STRONG)
+            .child(text)
+    };
+    let row = |(what, keys): (&'static str, Vec<String>)| {
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .py(px(7.))
+            .border_b_1()
+            .border_color(ui::BORDER)
+            .child(div().min_w_0().text_color(ui::TEXT).child(what))
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .gap(px(6.))
+                    .children(keys.into_iter().map(key)),
+            )
+    };
+    let sections = super::shortcuts::list(cx).into_iter().map(|(name, rows)| {
+        div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .pb(px(4.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(name),
+            )
+            .children(rows.into_iter().map(row))
+    });
+    div()
+        .debug_selector(|| "shortcuts-list".into())
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(24.))
+        .children(sections)
+        .when(cfg!(target_os = "linux"), |list| {
+            list.child(div().text_color(ui::MUTED).child(
+                "In the terminal, Ctrl+F, G, K, N, J, Q, S, Z and / belong to the program that \
+                 runs there. Add Shift to F, K, N, J and Q to reach Globe.",
+            ))
+        })
 }
 
 // A wireframe horizon lets the preview show contrast against the space's
@@ -712,7 +814,7 @@ fn horizon() -> impl IntoElement {
             // GPUI clips canvas children to a rectangle. Round the four corners
             // after painting the gradient, texture and globe together.
             window.paint_quad(
-                outline(bounds.dilate(px(16.)), rgb(0x1b1b1f), BorderStyle::Solid)
+                outline(bounds.dilate(px(16.)), ui::CARD, BorderStyle::Solid)
                     .border_widths(px(16.))
                     .corner_radii(px(32.)),
             );

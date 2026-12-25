@@ -5,7 +5,7 @@ import { blocks, type Blocks } from './markdown.ts';
 import type { Item, Turn } from './protocol.ts';
 
 export type Row =
-  | { key: string; type: 'prompt'; turn: string; text: string }
+  | { key: string; type: 'prompt'; turn: string; text: string; pictures: number }
   /** One Markdown block of a reply. */
   | { key: string; type: 'block'; turn: string; item: string; raw: string }
   /** Thinking or a tool call, folded until the user opens it. */
@@ -32,7 +32,8 @@ export function createRows() {
     for (const turn of turns) {
       const id = turn.id;
       if (turn.prompt !== undefined) {
-        add({ key: `${id}/prompt`, type: 'prompt', turn: id, text: turn.prompt });
+        const pictures = turn.pictures ?? 0;
+        add({ key: `${id}/prompt`, type: 'prompt', turn: id, text: turn.prompt, pictures });
       }
       for (const item of turn.items) {
         const key = `${id}/${item.id}`;

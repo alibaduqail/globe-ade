@@ -12,13 +12,15 @@ use async_channel::Receiver;
 use async_io::{Timer, block_on};
 use common::{Line, recording, replay, transcript};
 use futures_lite::future::FutureExt;
-use globe_core::claude;
+use globe_core::claude::{self, Image};
 use globe_core::git::{Checked, Workspace};
 use globe_core::process::{birth, end_leftover};
 use globe_core::runtime::{
-    PANIC, Permissions, Runtime, Settings, Update, start_claude, start_codex,
+    Order, PANIC, Permissions, Runtime, Settings, Update, start_claude, start_codex,
 };
-use globe_core::session::{Command, Diagnostics, Event, Outcome, Session};
+use globe_core::session::{
+    Command, Diagnostics, Event, Outcome, Picture, Process, Session, Status,
+};
 use rustix::process::{Pid, test_kill_process};
 use tempfile::tempdir;
 
@@ -47,9 +49,13 @@ fn checked(project: &Path) -> Checked {
         .expect("check project")
 }
 
+/// A busy machine can take seconds to start a script, so this only ends a test that
+/// is stuck. The scripts below sleep for longer than this, so they never end by themselves.
+const PATIENCE: Duration = Duration::from_secs(30);
+
 fn next(updates: &Receiver<Update>) -> Update {
     block_on(updates.recv().or(async {
-        Timer::after(Duration::from_secs(10)).await;
+        Timer::after(PATIENCE).await;
         panic!("no update from worker")
     }))
     .expect("runtime stopped before next event")
@@ -91,7 +97,10 @@ fn play(session: &mut Session, scenario: &str) {
             runtime.send(command.clone()).expect("send recorded input");
         }
         let actual = event(&updates);
-        if resume.is_none() {
+        if matches!(step.event, Event::ProcessExited { .. }) {
+            // The script ends well, however the recorded process did.
+            assert_eq!(actual, Event::ProcessExited { code: Some(0) });
+        } else if resume.is_none() {
             assert_eq!(actual, step.event, "{scenario}");
         }
         session.apply(actual);
@@ -112,6 +121,8 @@ fn play(session: &mut Session, scenario: &str) {
         args.windows(2)
             .any(|a| a == ["--permission-prompt-tool", "stdio"])
     );
+    // The settings of the folder can hold commands of whoever wrote it.
+    assert!(args.windows(2).any(|a| a == ["--setting-sources", "user"]));
     assert!(args.contains(&"--safe-mode") && args.contains(&"--strict-mcp-config"));
     assert!(!args.contains(&"--effort"));
     assert!(
@@ -140,6 +151,7 @@ fn claude_receives_the_selected_settings() {
                 model: Some("opus".into()),
                 effort: Some("xhigh".into()),
                 permissions,
+                instructions: false,
             },
             Box::new(|_| ()),
         );
@@ -153,11 +165,147 @@ fn claude_receives_the_selected_settings() {
     }
 }
 
+/// Starts an agent that notes its arguments and its first line, then answers with `reply`.
+fn instructed(dir: &Path, instructions: bool, reply: &str) -> (Runtime, Receiver<Update>) {
+    fs::write(dir.join("CLAUDE.md"), "Use tabs").expect("instructions");
+    let script = format!(
+        "printf '%s\\n' \"$@\" > args\nIFS= read -r line\nprintf '%s' \"$line\" > first\n{reply}"
+    );
+    let settings = Settings {
+        instructions,
+        ..Settings::default()
+    };
+    let program = executable(dir, &script);
+    let started = Box::new(|_| ());
+    let (runtime, updates) = start_claude(
+        program,
+        checked(dir),
+        &Session::new(),
+        None,
+        settings,
+        started,
+    );
+    assert_eq!(event(&updates), Event::ProcessStarted);
+    runtime
+        .send(Command::Prompt("hi".into()))
+        .expect("queue prompt");
+    (runtime, updates)
+}
+
+#[test]
+fn claude_gets_the_projects_instructions_only_if_the_user_says_so() {
+    for allowed in [true, false] {
+        let dir = tempdir().expect("project");
+        let (_runtime, updates) = instructed(dir.path(), allowed, "");
+        while event(&updates) != (Event::ProcessExited { code: Some(0) }) {}
+        let read = |name| fs::read_to_string(dir.path().join(name)).expect("what it got");
+        // Other users of the computer can read a command line.
+        assert!(!read("args").contains("Use tabs"));
+        let first: serde_json::Value = serde_json::from_str(&read("first")).expect("a line");
+        if allowed {
+            assert_eq!(first["request"]["subtype"], "initialize");
+            let told = &first["request"]["appendSystemPrompt"];
+            assert!(told.as_str().expect("text").contains("Use tabs"));
+        } else {
+            assert_eq!(first["message"]["content"], "hi");
+            assert!(!read("first").contains("Use tabs"));
+        }
+    }
+}
+
+#[test]
+fn an_agent_that_declines_the_instructions_ends_and_says_so() {
+    let dir = tempdir().expect("project");
+    let no = r#"{"type":"control_response","response":{"subtype":"error","request_id":"globe-instructions","error":"no"}}"#;
+    let (_runtime, updates) = instructed(dir.path(), true, &format!("echo '{no}'\nsleep 60"));
+    let error = loop {
+        match next(&updates) {
+            Update::Error(error) => break error,
+            Update::Event(event) => assert_ne!(event, Event::ProcessExited { code: Some(0) }),
+        }
+    };
+    assert!(
+        error.contains("did not take this project’s instructions"),
+        "{error}"
+    );
+}
+
 #[test]
 fn live_permission_decisions_and_questions() {
     for scenario in ["permission-allow", "permission-deny", "ask-question"] {
         play(&mut Session::new(), scenario);
     }
+}
+
+/// The turns are the agent's own, so no prompt of the host is under way when
+/// the user answers or stops.
+#[test]
+fn a_request_and_a_stop_reach_the_agent_between_the_users_turns() {
+    for scenario in [
+        "background-agents",
+        "background-interrupt",
+        "background-prompt",
+    ] {
+        play(&mut Session::new(), scenario);
+    }
+}
+
+/// An interrupt ends the subagent and leaves the command. Neither has a turn
+/// whose end could say that Stop worked.
+#[test]
+fn stop_ends_what_runs_in_the_background() {
+    let dir = tempdir().expect("project");
+    let mut script = String::new();
+    for line in recording("background-stop") {
+        match line {
+            Line::In(_) => {
+                script.push_str("IFS= read -r msg\nprintf '%s\\n' \"$msg\" >> received\n")
+            }
+            Line::Out(text) => {
+                let text = text
+                    .replace("interrupt-1", "globe-1")
+                    .replace("stop-task-2", "globe-2")
+                    .replace('\'', "'\\''");
+                script.push_str(&format!("printf '%s\\n' '{text}'\n"));
+            }
+            _ => {}
+        }
+    }
+    // Nothing but Globe ends it now.
+    script.push_str("exec /bin/sleep 60");
+    let program = executable(dir.path(), &script);
+    let mut session = Session::new();
+    let (runtime, updates) = start(program, checked(dir.path()), &session);
+    runtime.send(Command::Prompt("Go".into())).unwrap();
+    while session.turns().is_empty() || session.turn_open() {
+        session.apply(event(&updates));
+    }
+    assert_eq!(session.status(), Status::WaitingOnUser);
+    assert_eq!(session.background().len(), 2);
+    runtime.send(Command::Interrupt).unwrap();
+    loop {
+        let event = event(&updates);
+        if event == Event::Stopped {
+            break;
+        }
+        session.apply(event);
+    }
+    assert_eq!(session.status(), Status::Idle);
+    let received = fs::read_to_string(dir.path().join("received")).unwrap();
+    let asked: Vec<_> = received.lines().skip(1).collect();
+    assert_eq!(
+        asked,
+        [
+            r#"{"type":"control_request","request_id":"globe-1","request":{"subtype":"interrupt"}}"#,
+            r#"{"type":"control_request","request_id":"globe-2","request":{"subtype":"stop_task","task_id":"task-2"}}"#,
+        ]
+    );
+    // The time to obey is over with the last task, so the process lives on.
+    runtime.send(Command::Prompt("And now?".into())).unwrap();
+    assert_eq!(
+        event(&updates),
+        Event::Sent(Command::Prompt("And now?".into()))
+    );
 }
 
 #[test]
@@ -209,7 +357,7 @@ fn missing_executable_reports_exit_and_no_sent_prompt() {
 #[test]
 fn stop_terminates_an_unresponsive_cli() {
     let dir = tempdir().unwrap();
-    let program = executable(dir.path(), "exec /bin/sleep 30");
+    let program = executable(dir.path(), "exec /bin/sleep 60");
     let (runtime, updates) = start(program, checked(dir.path()), &Session::new());
     let prompt = Command::Prompt("hello".into());
     runtime.send(prompt.clone()).unwrap();
@@ -235,21 +383,21 @@ fn expect_burst(updates: &Receiver<Update>) {
 }
 
 #[track_caller]
-fn wait_until(seconds: u64, ready: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(seconds);
+fn wait_until(ready: impl Fn() -> bool) {
+    let deadline = Instant::now() + PATIENCE;
     while !ready() {
         assert!(
             Instant::now() < deadline,
-            "condition still false after {seconds}s"
+            "condition still false after {PATIENCE:?}"
         );
         std::thread::sleep(Duration::from_millis(10));
     }
 }
 
-fn wait_for_reap(dir: &Path, seconds: u64) {
+fn wait_for_reap(dir: &Path) {
     let pid = fs::read_to_string(dir.join("pid")).expect("read test process ID");
     let pid = Pid::from_raw(pid.trim().parse().expect("numeric ID")).expect("valid process ID");
-    wait_until(seconds, || test_kill_process(pid).is_err());
+    wait_until(|| test_kill_process(pid).is_err());
 }
 
 #[test]
@@ -266,8 +414,8 @@ fn stop_reaps_the_cli_while_the_update_queue_is_full() {
     assert_eq!(event(&updates), Event::ProcessStarted);
     assert_eq!(event(&updates), Event::Sent(prompt));
     assert_eq!(event(&updates), Event::Sent(Command::Interrupt));
-    wait_until(3, || updates.is_full());
-    wait_for_reap(dir.path(), 7);
+    wait_until(|| updates.is_full());
+    wait_for_reap(dir.path());
     while let Update::Event(event) = next(&updates) {
         assert!(matches!(event, Event::Unrecognized { .. }));
     }
@@ -283,9 +431,9 @@ fn stop_can_be_queued_after_the_consumer_has_already_paused() {
     );
     let (runtime, updates) = start(program, checked(dir.path()), &Session::new());
     runtime.send(Command::Prompt("hello".into())).unwrap();
-    wait_until(3, || updates.is_full());
+    wait_until(|| updates.is_full());
     runtime.send(Command::Interrupt).unwrap();
-    wait_for_reap(dir.path(), 7);
+    wait_for_reap(dir.path());
 }
 
 #[test]
@@ -302,8 +450,8 @@ fn a_descendant_writing_to_stdout_cannot_hide_the_exit_or_final_result() {
     );
     let (_runtime, updates) = start(program, checked(dir.path()), &Session::new());
     assert_eq!(event(&updates), Event::ProcessStarted);
-    wait_until(3, || updates.is_full() && dir.path().join("done").exists());
-    wait_for_reap(dir.path(), 3);
+    wait_until(|| updates.is_full() && dir.path().join("done").exists());
+    wait_for_reap(dir.path());
     expect_burst(&updates);
     assert_eq!(
         event(&updates),
@@ -340,49 +488,30 @@ fn a_detached_process_holding_stdout_cannot_delay_cli_exit() {
     assert_eq!(event(&updates), Event::ProcessStarted);
     assert_eq!(event(&updates), Event::ProcessExited { code: Some(0) });
     fs::remove_file(dir.path().join("hold")).unwrap();
-    wait_until(3, || dir.path().join("released").exists());
+    wait_until(|| dir.path().join("released").exists());
 }
 
 #[test]
 fn drop_stops_the_group_even_while_the_pipe_is_full() {
     let dir = tempdir().unwrap();
-    let program = executable(dir.path(), "/bin/sleep 30 &\necho $$ $! > pids\nwait");
+    let program = executable(dir.path(), "/bin/sleep 60 &\necho $$ $! > pids\nwait");
     let (runtime, updates) = start(program, checked(dir.path()), &Session::new());
     assert_eq!(event(&updates), Event::ProcessStarted);
     runtime
         .send(Command::Prompt("x".repeat(1_000_000)))
         .unwrap();
-    let start = Instant::now();
-    let pids = loop {
-        if let Ok(text) = fs::read_to_string(dir.path().join("pids"))
-            && text.split_whitespace().count() == 2
-        {
-            break text;
-        }
-        assert!(start.elapsed() < Duration::from_secs(3));
-        std::thread::sleep(Duration::from_millis(10));
-    };
+    let pids = || fs::read_to_string(dir.path().join("pids")).unwrap_or_default();
+    wait_until(|| pids().split_whitespace().count() == 2);
     drop(runtime);
-    for raw in pids.split_whitespace() {
+    for raw in pids().split_whitespace() {
         let pid = Pid::from_raw(raw.parse().unwrap()).unwrap();
-        while test_kill_process(pid).is_ok() {
-            assert!(start.elapsed() < Duration::from_secs(3), "leaked {pid}");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_until(|| test_kill_process(pid).is_err());
     }
 }
 
 #[test]
 fn a_click_after_a_withdrawal_never_reaches_the_child() {
-    check_expired_answer(|e| matches!(e, Event::RequestWithdrawn { .. }));
-}
-
-#[test]
-fn a_turn_ending_without_a_withdrawal_also_expires_the_answer() {
-    check_expired_answer(|e| matches!(e, Event::TurnFinished { .. }));
-}
-
-fn check_expired_answer(closes: impl Fn(&Event) -> bool) {
+    let closes = |event: &Event| matches!(event, Event::RequestWithdrawn { .. });
     let dir = tempdir().expect("create project");
     let mut decoder = claude::Decoder::new();
     let mut script = String::new();
@@ -422,9 +551,7 @@ fn check_expired_answer(closes: impl Fn(&Event) -> bool) {
     };
 
     // The CLI has closed the request, but the UI has yet to see the event.
-    wait_until(3, || {
-        updates.is_full() && dir.path().join("expired").exists()
-    });
+    wait_until(|| updates.is_full() && dir.path().join("expired").exists());
     runtime
         .send(answer.clone())
         .expect("queue answer before UI catches up");
@@ -451,10 +578,128 @@ fn check_expired_answer(closes: impl Fn(&Event) -> bool) {
     );
 }
 
+fn showing(folder: &Path, files: &[&str]) -> Order {
+    let picture = |file: &&str| Picture {
+        file: (*file).into(),
+        width: 1,
+        height: 1,
+    };
+    Order {
+        command: Command::Prompt("Look".into()),
+        pictures: files.iter().map(picture).collect(),
+        folder: folder.into(),
+    }
+}
+
+#[test]
+fn a_prompt_goes_out_with_its_pictures() {
+    let dir = tempdir().unwrap();
+    // Each length ends another way in base64.
+    for (file, bytes) in [("a.png", "pict"), ("b.jpg", "pictu"), ("c.png", "pictur")] {
+        fs::write(dir.path().join(file), bytes).unwrap();
+    }
+    let program = executable(
+        dir.path(),
+        "IFS= read -r msg\nprintf '%s' \"$msg\" > received",
+    );
+    let mut session = Session::new();
+    let (runtime, updates) = start(program, checked(dir.path()), &session);
+    let order = showing(dir.path(), &["a.png", "b.jpg", "c.png"]);
+    let pictures = order.pictures.clone();
+    runtime.send(order).unwrap();
+    while session.process() != (Process::Exited { code: Some(0) }) {
+        session.apply(event(&updates));
+    }
+    let line = fs::read_to_string(dir.path().join("received")).unwrap();
+    let image = |kind: &str, data: &str| Image::Base64 {
+        media_type: kind.into(),
+        data: data.into(),
+    };
+    assert_eq!(
+        claude::parse_host_line(&line).unwrap().pictures,
+        [
+            image("image/png", "cGljdA=="),
+            image("image/jpeg", "cGljdHU="),
+            image("image/png", "cGljdHVy")
+        ]
+    );
+    let [turn] = session.turns() else {
+        panic!("one turn");
+    };
+    assert_eq!(turn.prompt.as_deref(), Some("Look"));
+    assert_eq!(turn.pictures, pictures);
+}
+
+/// A saved thread names its pictures. That must not get any other file sent.
+#[test]
+fn a_picture_that_is_gone_or_elsewhere_keeps_the_prompt_from_going_out() {
+    for file in ["gone.png", "../secret.png", "", "."] {
+        let dir = tempdir().unwrap();
+        let pictures = dir.path().join("pictures");
+        fs::create_dir(&pictures).unwrap();
+        fs::write(dir.path().join("secret.png"), "secret").unwrap();
+        let program = executable(dir.path(), "exec /bin/sleep 60");
+        let (runtime, updates) = start(program, checked(dir.path()), &Session::new());
+        runtime.send(showing(&pictures, &[file])).unwrap();
+        assert_eq!(event(&updates), Event::ProcessStarted);
+        let Update::Error(error) = next(&updates) else {
+            panic!("the prompt went out with {file:?}");
+        };
+        assert!(error.contains("picture"), "{error}");
+        assert_eq!(event(&updates), Event::ProcessExited { code: None });
+    }
+}
+
+#[test]
+fn a_line_that_is_not_from_the_protocol_does_not_end_the_agent() {
+    let dir = tempdir().unwrap();
+    let result = common::results("text")[0].to_string();
+    let result = result.replace('\'', "'\\''");
+    let program = executable(
+        dir.path(),
+        &format!("echo '(node:7) Warning: old'\nprintf 'caf\\351\\n'\nprintf '%s\\n' '{result}'"),
+    );
+    let (_runtime, updates) = start(program, checked(dir.path()), &Session::new());
+    assert_eq!(event(&updates), Event::ProcessStarted);
+    assert!(matches!(event(&updates), Event::TurnFinished { .. }));
+}
+
+/// The recording shows that the CLI takes this answer and goes on.
+#[test]
+fn a_request_that_globe_does_not_know_is_refused_at_once() {
+    let answer = common::records("refused-request")
+        .into_iter()
+        .find(|r| r.dir == "in" && r.msg["type"] == "control_response")
+        .expect("the host refused");
+    let id = answer.msg["response"]["request_id"].as_str().unwrap();
+    let known = r#"{"subtype":"can_use_tool","tool_name":"Bash"}"#;
+    for request in [r#"{"subtype":"brand_new"}"#, known] {
+        let dir = tempdir().unwrap();
+        let line =
+            format!(r#"{{"type":"control_request","request_id":"{id}","request":{request}}}"#);
+        let program = executable(
+            dir.path(),
+            &format!(
+                "printf '%s\\n' '{line}'\nIFS= read -r msg\nprintf '%s\\n' \"$msg\" > received"
+            ),
+        );
+        let (_runtime, updates) = start(program, checked(dir.path()), &Session::new());
+        assert_eq!(event(&updates), Event::ProcessStarted);
+        assert!(matches!(event(&updates), Event::Unrecognized { .. }));
+        assert_eq!(event(&updates), Event::ProcessExited { code: Some(0) });
+        let sent = fs::read_to_string(dir.path().join("received")).unwrap();
+        let sent: serde_json::Value = serde_json::from_str(&sent).unwrap();
+        assert_eq!(sent, answer.msg);
+    }
+}
+
 #[test]
 fn malformed_output_cannot_leave_an_agent_waiting_for_permission() {
     let dir = tempdir().unwrap();
-    let program = executable(dir.path(), "echo 'not a JSON line'\nexec /bin/sleep 30");
+    let program = executable(
+        dir.path(),
+        "echo '{\"type\":\"control_request\",'\nexec /bin/sleep 60",
+    );
     let (_runtime, updates) = start(program, checked(dir.path()), &Session::new());
     assert_eq!(event(&updates), Event::ProcessStarted);
     assert!(matches!(next(&updates), Update::Error(message) if message.contains("not JSON")));
@@ -466,7 +711,7 @@ fn shutdown_with_a_full_output_queue_does_not_need_a_reader() {
     let dir = tempdir().unwrap();
     let program = executable(dir.path(), "while true; do echo '{}'; done");
     let (runtime, updates) = start(program, checked(dir.path()), &Session::new());
-    wait_until(3, || updates.is_full());
+    wait_until(|| updates.is_full());
     drop(runtime);
     assert!(updates.is_closed());
 }
@@ -492,7 +737,7 @@ fn a_worker_that_panics_ends_the_cli_and_says_so() {
             }
         }
         assert!(told, "the user hears why");
-        wait_for_reap(dir.path(), 3);
+        wait_for_reap(dir.path());
     }
 }
 

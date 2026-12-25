@@ -1,8 +1,11 @@
 //! The folder a thread works in. Nothing starts before it has been checked.
 use super::{Effect, Refusal, Thread, submission::Submission};
-use crate::{archive::Created, history::Record, models::Catalog};
-use globe_core::git::{self, Checked, Target, Workspace, Worktree};
-use std::path::PathBuf;
+use crate::models::Catalog;
+use globe_core::{
+    git::{self, Checked, Stop, Target, Unusable, Workspace, Worktree},
+    login_shell,
+};
+use std::path::{Path, PathBuf};
 
 /// What a folder is being readied for.
 pub(super) enum Purpose {
@@ -14,28 +17,52 @@ pub(super) enum Purpose {
 /// A step that takes time. It has no purpose once that was cancelled, or when
 /// the user only asked for a worktree.
 pub(super) enum Preparation {
+    /// Reading the transcript that a prompt goes on from.
+    Opening(Option<Submission>),
     /// Writing down a remote client's prompt before it goes anywhere.
     Recording(Option<Purpose>),
-    Creating(Option<Purpose>),
+    Creating(Option<Purpose>, Stop),
+    /// Writing down that the thread has a worktree, before anything runs there.
+    Saving(Option<Purpose>),
     Checking(Option<Purpose>),
 }
 
 impl Preparation {
     pub fn label(&self) -> &'static str {
         match self {
+            Self::Opening(_) => "Opening…",
             Self::Recording(_) => "Sending…",
-            Self::Creating(None) | Self::Checking(None) => "Finishing setup…",
-            Self::Creating(_) => "Creating worktree…",
-            Self::Checking(_) => "Checking worktree…",
+            Self::Creating(_, stop) if stop.stopped() => "Stopping…",
+            Self::Creating(..) | Self::Saving(_) => "Making the copy…",
+            Self::Checking(None) => "Finishing setup…",
+            Self::Checking(_) => "Checking the copy…",
         }
     }
 
-    pub fn cancel_prompt(&mut self) {
+    /// Whether a prompt goes out once this is done.
+    pub fn has_prompt(&self) -> bool {
         match self {
-            Self::Recording(purpose) | Self::Creating(purpose) | Self::Checking(purpose) => {
+            Self::Opening(submission) => submission.is_some(),
+            Self::Recording(purpose)
+            | Self::Creating(purpose, _)
+            | Self::Saving(purpose)
+            | Self::Checking(purpose) => matches!(purpose, Some(Purpose::Prompt(_))),
+        }
+    }
+
+    /// Returns the prompt if nothing was written down about it yet.
+    pub fn cancel(&mut self) -> Option<Submission> {
+        match self {
+            Self::Opening(submission) => return submission.take(),
+            Self::Creating(purpose, stop) => {
+                stop.now();
+                *purpose = None;
+            }
+            Self::Recording(purpose) | Self::Saving(purpose) | Self::Checking(purpose) => {
                 *purpose = None;
             }
         }
+        None
     }
 }
 
@@ -48,43 +75,118 @@ pub fn disk_lookups() -> usize {
     LOOKUPS.get()
 }
 
+#[derive(PartialEq)]
+enum Found {
+    Nothing,
+    /// There is no commit for a branch to start at, so the thread works in the
+    /// project itself, as it does without Git.
+    NoCommit,
+    Repository,
+}
+
 /// Asks the disk about each parent folder. Drawing reads [`Thread::repository`].
 #[expect(clippy::disallowed_methods, reason = "the cost tests count the calls")]
-fn in_repository(record: &Record) -> bool {
+fn find_repository(project: &Path) -> Found {
     #[cfg(feature = "test-support")]
     LOOKUPS.set(LOOKUPS.get() + 1);
-    git::checkout_root(&record.project).is_some()
+    match git::checkout_root(project) {
+        None => Found::Nothing,
+        Some(root) if git::has_commit(root) => Found::Repository,
+        Some(_) => Found::NoCommit,
+    }
+}
+
+/// A few words of a prompt or a title, for the name of a branch. Nothing when
+/// none of them can be written in ASCII.
+fn slug(text: &str) -> String {
+    let mut slug = String::new();
+    // A long word is a link, a path or a key.
+    let words = text.split_whitespace().filter(|word| word.len() <= 24);
+    let parts = words.flat_map(|word| word.split(|c: char| !c.is_ascii_alphanumeric()));
+    for part in parts.filter(|part| !part.is_empty()).take(6) {
+        if slug.len() + part.len() > 36 {
+            break;
+        }
+        slug.push_str(&part.to_ascii_lowercase());
+        slug.push('-');
+    }
+    slug
 }
 
 impl Thread {
-    /// Whether the project was found in a Git repository. Reads no disk.
+    /// Whether the project was found in a Git repository that has a commit.
+    /// Reads no disk.
     pub fn repository(&self) -> bool {
         self.repository
     }
 
-    /// Checks each parent folder on disk until one is a repository, so only a
-    /// thread on screen does it. Returns whether it was found just now.
-    pub fn look_for_repository(&mut self) -> bool {
-        if self.repository {
-            return false;
-        }
-        self.repository = in_repository(&self.record);
-        self.repository
+    /// Whether the project was found in a Git repository without a commit.
+    pub fn awaits_commit(&self) -> bool {
+        self.no_commit
     }
 
+    /// Checks each parent folder on disk until one is a repository, so only a
+    /// thread on screen does it. Returns whether the answer changed. A thread
+    /// with a worktree hears later which branch it is on.
+    pub fn look_for_repository(&mut self) -> bool {
+        if self.repository {
+            if self.preparing.is_none() {
+                self.look();
+            }
+            return false;
+        }
+        let found = find_repository(&self.record.project);
+        let before = (self.repository, self.no_commit);
+        self.repository = found == Found::Repository;
+        self.no_commit = found == Found::NoCommit;
+        before != (self.repository, self.no_commit)
+    }
+
+    /// Asks which branch the worktree is on.
+    pub(super) fn look(&mut self) {
+        if let Some(target) = self.target() {
+            self.effects.push(Effect::Look(Workspace::Worktree(target)));
+        }
+    }
+
+    /// The result of an [`Effect::Look`].
+    pub fn looked(&mut self, place: &Checked) {
+        if let Some(branch) = place.branch()
+            && self.record.follow_branch(branch)
+        {
+            self.save();
+            self.changed();
+        }
+    }
+
+    /// The branch that a new worktree gets: a few words of the thread's title or
+    /// of what it is about to be asked, and enough of its id to be the only one.
     pub fn default_branch(&self) -> String {
-        format!("globe/{}", &self.record.id[..8])
+        self.branch_for(&self.record.draft)
+    }
+
+    fn branch_for(&self, prompt: &str) -> String {
+        let words = if self.record.untitled() {
+            super::opening(prompt)
+        } else {
+            &self.record.title
+        };
+        match slug(words) {
+            slug if slug.is_empty() => format!("globe/{}", &self.record.id[..8]),
+            slug => format!("globe/{slug}{}", &self.record.id[..4]),
+        }
     }
 
     /// Checks the disk, so that a repository created a moment ago counts. Don't
     /// call it to draw.
     pub fn needs_worktree(&self) -> bool {
-        self.can_branch() && (self.repository || in_repository(&self.record))
+        self.can_branch()
+            && (self.repository || find_repository(&self.record.project) == Found::Repository)
     }
 
     /// Whether the thread may still move to its own worktree, if it is in Git.
     pub fn can_branch(&self) -> bool {
-        (self.record.session.turns().is_empty()
+        (self.record.unsent()
             || self.record.origin.as_ref().is_some_and(|origin| {
                 self.record
                     .sources
@@ -148,7 +250,7 @@ impl Thread {
         if self.preparing.is_some() {
             return Err(Refusal::Busy);
         }
-        self.error = None;
+        self.clear_error();
         if let Some((cwd, _)) = self.in_workspace(Purpose::Folder)? {
             self.effects.push(Effect::Ready(cwd));
         }
@@ -160,15 +262,20 @@ impl Thread {
         &mut self,
         purpose: Purpose,
     ) -> Result<Option<(Checked, Purpose)>, Refusal> {
-        if self.record.worktree().is_some() {
+        // The check also waits for the user's PATH, off this thread.
+        if self.record.worktree().is_some() || login_shell::asking() && !self.needs_worktree() {
             self.check_workspace(purpose)?;
         } else if self.needs_worktree() {
-            self.create_checkout(self.default_branch(), None, Some(purpose))?;
+            let branch = match &purpose {
+                Purpose::Prompt(submission) => self.branch_for(&submission.entry().1.text),
+                Purpose::Folder => self.default_branch(),
+            };
+            self.create_checkout(branch, None, Some(purpose))?;
         } else {
             // A project folder has no branch to check, so nothing waits for it.
             return match Workspace::Project(self.record.project.clone()).check() {
                 Ok(cwd) => Ok(Some((cwd, purpose))),
-                Err(error) => Err(self.fail_folder(error)),
+                Err(error) => Err(self.fail_folder(error.to_string())),
             };
         }
         Ok(None)
@@ -195,33 +302,83 @@ impl Thread {
             return Err(Refusal::NoWorktree);
         }
         let Some(archive) = &self.archive else {
-            return Err(
-                self.fail_folder("Globe storage is unavailable. Cannot create a worktree.".into())
-            );
+            return Err(self.fail_folder(
+                "Globe can’t reach its storage, so it can’t make a copy of the project.".into(),
+            ));
         };
-        let reply = archive.create(&self.record, branch, base);
-        self.error = None;
-        self.preparing = Some(Preparation::Creating(purpose));
-        self.changed();
-        self.effects.push(Effect::Create(reply));
+        let (project, root) = (
+            self.record.project.clone(),
+            archive.worktree_root(&self.record),
+        );
+        self.make(purpose, move |stop| {
+            git::create(&project, &root, &branch, base.as_deref(), stop)
+        });
         Ok(())
     }
 
+    /// Whether the error on show is that the worktree was deleted, which
+    /// [`Thread::recreate_folder`] can mend.
+    pub fn folder_gone(&self) -> bool {
+        self.gone.is_some() && self.gone == self.error && !self.busy()
+    }
+
+    /// Makes a deleted worktree again on its branch, and sends nothing.
+    pub fn recreate_folder(&mut self) -> Result<(), Refusal> {
+        if self.archived() {
+            return Err(Refusal::Archived);
+        }
+        if self.busy() {
+            return Err(Refusal::Busy);
+        }
+        let Some(target) = self.target() else {
+            return Err(Refusal::NoWorktree);
+        };
+        self.make(None, move |stop| git::recreate(&target, stop));
+        Ok(())
+    }
+
+    fn make(
+        &mut self,
+        purpose: Option<Purpose>,
+        make: impl FnOnce(&Stop) -> Result<Worktree, String> + Send + 'static,
+    ) {
+        let stop = Stop::default();
+        self.clear_error();
+        self.preparing = Some(Preparation::Creating(purpose, stop.clone()));
+        self.changed();
+        self.effects
+            .push(Effect::Create(Box::new(move || make(&stop))));
+    }
+
     /// The result of an [`Effect::Create`].
-    pub fn created(&mut self, result: Result<Created, String>) {
-        let Some(Preparation::Creating(purpose)) = self.preparing.take() else {
+    pub fn created(&mut self, result: Result<Worktree, String>) {
+        let Some(Preparation::Creating(purpose, stop)) = self.preparing.take() else {
             return;
         };
-        let created = match result {
-            Ok(created) => created,
-            Err(error) => {
-                self.fail_folder(error);
-                return;
+        match (result, &self.archive) {
+            (Ok(tree), Some(archive)) => {
+                let archive = archive.clone();
+                self.move_to(tree);
+                let reply = archive.save(&self.record, std::mem::take(&mut self.unsaved));
+                self.last_save = std::time::Instant::now();
+                self.dirty = false;
+                self.preparing = Some(Preparation::Saving(purpose));
+                self.effects.push(Effect::Record(reply));
             }
-        };
-        self.move_to(created.tree);
-        self.save_error = created.save_error.is_some();
-        if let Some(error) = created.save_error {
+            // The user knows that they stopped it.
+            (Err(_), _) if stop.stopped() => {}
+            (Err(error), _) => {
+                self.fail_folder(error);
+            }
+            (Ok(_), None) => {}
+        }
+        self.changed();
+    }
+
+    /// The thread's new worktree is written down, or `result` says why not.
+    pub(super) fn moved(&mut self, purpose: Option<Purpose>, result: Result<(), String>) {
+        self.save_error = result.is_err();
+        if let Err(error) = result {
             self.fail_folder(error);
         } else if let Some(purpose) = purpose {
             // A failure shows in `error`.
@@ -232,12 +389,12 @@ impl Thread {
 
     fn check_workspace(&mut self, purpose: Purpose) -> Result<(), Refusal> {
         let Some(workspace) = self.workspace() else {
-            return Err(self.fail_folder("Cannot locate this thread’s worktree.".into()));
+            return Err(
+                self.fail_folder("Globe can’t find this thread’s copy of the project.".into())
+            );
         };
         if self.save_error {
-            return Err(
-                self.fail_folder("Save this thread before continuing in its worktree.".into())
-            );
+            return Err(self.fail_folder("Save this thread before you go on in its copy.".into()));
         }
         self.preparing = Some(Preparation::Checking(Some(purpose)));
         self.changed();
@@ -246,10 +403,13 @@ impl Thread {
     }
 
     /// The result of an [`Effect::Check`].
-    pub fn checked(&mut self, catalog: &Catalog, result: Result<Checked, String>) {
+    pub fn checked(&mut self, catalog: &Catalog, result: Result<Checked, Unusable>) {
         let Some(Preparation::Checking(purpose)) = self.preparing.take() else {
             return;
         };
+        if let Ok(place) = &result {
+            self.looked(place);
+        }
         match (result, purpose) {
             (Ok(cwd), Some(Purpose::Folder)) => self.effects.push(Effect::Ready(cwd)),
             (Ok(cwd), Some(Purpose::Prompt(submission))) => {
@@ -258,12 +418,17 @@ impl Thread {
             }
             (Err(error), _) => {
                 if !self.busy() {
-                    self.agent = None;
+                    self.end_agent();
                 }
-                self.fail_folder(format!("Couldn’t verify the worktree. {error}"));
+                self.fail_folder(error.to_string());
+                if matches!(error, Unusable::Gone(_)) {
+                    self.gone = self.error.clone();
+                }
             }
             _ => {}
         }
+        // A reply can have ended well while a tool waited for this check.
+        let _ = self.go_on(catalog);
         self.changed();
     }
 }

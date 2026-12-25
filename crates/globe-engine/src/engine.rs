@@ -15,16 +15,18 @@ pub use remote::{Accepted, Answer, Pending, Rejection, Settings, Verdict};
 pub use watch::{Cursor, ListChange, ListWatch, Push, Start, Status, ThreadWatch};
 
 use crate::{
-    archive::{Archive, Created, Worker},
+    archive::{Archive, Worker},
     history::Record,
     models::{Catalog, Model},
-    thread::{Acted, Action, Effect, Queue, State, Summary, Thread},
+    store::Unopened,
+    thread::{Acted, Action, Effect, Message, Queue, State, Summary, Thread},
 };
 use async_channel::{Receiver, Sender};
 use async_io::{Timer, block_on};
 use futures_lite::future::FutureExt;
 use globe_core::{
     git::{Checked, Workspace},
+    login_shell,
     runtime::Update,
     session::{BlockId, Event, RequestId},
 };
@@ -53,6 +55,8 @@ pub struct Space {
     pub colors: (u32, u32),
     /// The model a new thread here starts with.
     pub model: Model,
+    /// Whether agents here get the project's own instructions, if the user has said.
+    pub instructions: Option<bool>,
 }
 
 impl Space {
@@ -89,9 +93,11 @@ pub enum Notice {
     /// See [`Effect::Taken`].
     Taken { queued: bool },
     /// The agent has the prompt the desktop sent.
-    Sent(String),
+    Sent(Message),
     /// The agent has the desktop's decline.
     Declined(String),
+    /// The transcript is here now, or the thread has an error that says why not.
+    Opened,
     /// The thread changed folder.
     Moved,
     /// The folder the desktop asked to open is checked.
@@ -146,7 +152,6 @@ enum By {
 enum Reply {
     Save(Receiver<Result<(), String>>),
     Record(Receiver<Result<(), String>>),
-    Create(Receiver<Result<Created, String>>),
 }
 
 #[derive(Default)]
@@ -204,6 +209,8 @@ struct Inner {
     /// told of it, so that its composer keeps the same words.
     theirs: Option<String>,
     watched: Option<watch::Watched>,
+    /// Who waits for the transcript.
+    openers: Vec<Sender<()>>,
     #[cfg(feature = "test-support")]
     trip: bool,
 }
@@ -280,10 +287,16 @@ impl Engine {
             let held = self.0.catalog.write();
             *held.unwrap_or_else(PoisonError::into_inner) = catalog;
         }
-        // The settings of a watched thread can read differently now.
+        // The settings of a watched thread can read differently now, and lists come
+        // after an install.
         for slot in self.slots() {
             let handle = self.handle(slot);
-            handle.publish(&mut handle.lock());
+            let mut inner = handle.lock();
+            if inner.thread.look_for_provider() {
+                handle.carry_out(&mut inner, By::Engine);
+            } else {
+                handle.publish(&mut inner);
+            }
         }
     }
 
@@ -297,6 +310,7 @@ impl Engine {
 
     /// The desktop's spaces, in its order.
     pub fn set_spaces(&self, spaces: Vec<Space>) {
+        login_shell::set_projects(spaces.iter().map(|space| space.root.clone()).collect());
         let mut lists = lock(&self.0.lists);
         // One that comes back has its threads to load again.
         lists
@@ -354,6 +368,7 @@ impl Engine {
                 closed: false,
                 theirs: None,
                 watched: None,
+                openers: Vec::new(),
                 #[cfg(feature = "test-support")]
                 trip: false,
             }),
@@ -367,6 +382,24 @@ impl Engine {
             engine: self.clone(),
             slot,
         }
+    }
+
+    /// The title of another thread whose agent works in the project's own folder
+    /// now, where two of them write over each other's files.
+    pub fn also_working_in(&self, project: &Path, id: &str) -> Option<String> {
+        let space = space_id(project);
+        let slots: Vec<_> = lock(&self.0.lists)
+            .threads
+            .values()
+            .filter(|slot| slot.space == space && slot.id != id)
+            .cloned()
+            .collect();
+        slots.into_iter().find_map(|slot| {
+            self.handle(slot).read(|thread| {
+                let here = thread.at_work() && thread.record().worktree().is_none();
+                here.then(|| thread.record().heading().into_owned())
+            })
+        })
     }
 
     pub fn thread(&self, id: &str) -> Option<ThreadHandle> {
@@ -481,6 +514,7 @@ reads! {
     record: Record = |t| t.record().clone();
     repository: bool = |t| t.repository();
     request_id: Option<RequestId> = |t| t.request_id();
+    opened_here: bool = |t| t.record().opened();
     settled: bool = |t| t.settled();
     state: State = |t| t.state();
     stopping: bool = |t| t.stopping();
@@ -553,13 +587,22 @@ impl ThreadHandle {
                 // The desktop's composer had no part in another client's change.
                 Effect::Taken { .. } if by == By::Client => continue,
                 Effect::Taken { queued } => Notice::Taken { queued },
-                Effect::Sent(text) | Effect::Declined(text)
+                Effect::Sent(Message { text, .. }) | Effect::Declined(text)
                     if inner.theirs.take_if(|theirs| *theirs == text).is_some() =>
                 {
                     continue;
                 }
-                Effect::Sent(text) => Notice::Sent(text),
+                Effect::Sent(message) => Notice::Sent(message),
                 Effect::Declined(message) => Notice::Declined(message),
+                Effect::Opened => {
+                    inner.openers.clear();
+                    Notice::Opened
+                }
+                Effect::Open(archive, transcript) => {
+                    let handle = self.clone();
+                    thread::spawn(move || handle.open(&archive, transcript));
+                    continue;
+                }
                 Effect::Moved => Notice::Moved,
                 Effect::Ready(cwd) => Notice::Ready(cwd),
                 Effect::Agent(agent, updates) => {
@@ -572,8 +615,23 @@ impl ThreadHandle {
                     thread::spawn(move || handle.check(workspace));
                     continue;
                 }
-                Effect::Create(reply) => {
-                    self.wait_for(Reply::Create(reply));
+                Effect::Create(make) => {
+                    let handle = self.clone();
+                    thread::spawn(move || {
+                        let made = make();
+                        handle.engine.wait_while_held();
+                        handle.act(By::Engine, |inner| inner.thread.created(made));
+                    });
+                    continue;
+                }
+                Effect::Look(workspace) => {
+                    let handle = self.clone();
+                    thread::spawn(move || {
+                        // Whatever is wrong with the folder is said when it is used.
+                        if let Ok(place) = workspace.check() {
+                            handle.act(By::Engine, |inner| inner.thread.looked(&place));
+                        }
+                    });
                     continue;
                 }
                 Effect::Save(reply) => {
@@ -629,16 +687,37 @@ impl ThreadHandle {
                     inner.thread.recorded(&self.engine.catalog(), saved)
                 });
             }
-            Reply::Create(reply) => {
-                self.engine.wait_while_held();
-                let created = reply.recv_blocking().unwrap_or_else(stopped);
-                self.act(By::Engine, |inner| inner.thread.created(created));
-            }
         }
+    }
+
+    fn open(&self, archive: &Archive, transcript: Unopened) {
+        let opened = catch_unwind(AssertUnwindSafe(|| archive.open(transcript)));
+        let opened = opened.unwrap_or_else(|_| Err("Couldn’t read this conversation.".into()));
+        let mut inner = self.lock();
+        // Nobody is left to tell.
+        if !inner.closed {
+            inner.thread.opened(&self.engine.catalog(), opened);
+            self.carry_out(&mut inner, By::Engine);
+        }
+    }
+
+    /// Reads the transcript if need be. The channel closes once that is done,
+    /// or at once when the transcript is here.
+    pub fn opened(&self) -> Receiver<()> {
+        let (waiting, opened) = async_channel::bounded(1);
+        self.act(By::Client, |inner| {
+            if !inner.thread.record().opened() && !inner.closed {
+                inner.thread.open_transcript();
+                inner.openers.push(waiting);
+            }
+        });
+        opened
     }
 
     fn check(&self, workspace: Workspace) {
         self.engine.wait_while_held();
+        // The agent may be in a folder that only the user's shell knows.
+        login_shell::wait();
         let result = workspace.check();
         self.act(By::Engine, |inner| {
             inner.thread.checked(&self.engine.catalog(), result)
@@ -725,6 +804,12 @@ impl ThreadHandle {
         std::mem::take(&mut self.lock().news)
     }
 
+    /// Whether [`Notice::Moved`] waits in the news.
+    pub fn moved_unheard(&self) -> bool {
+        let notices = &self.lock().news.notices;
+        notices.iter().any(|notice| matches!(notice, Notice::Moved))
+    }
+
     /// For an operation that needs no window. Its notices stay for
     /// [`ThreadHandle::take_news`].
     pub fn take_changed(&self) -> bool {
@@ -752,7 +837,9 @@ impl ThreadHandle {
             let _ = pump.join();
         }
         self.act(By::Engine, |inner| inner.thread.shutdown());
-        self.lock().watched = None;
+        let mut inner = self.lock();
+        inner.watched = None;
+        inner.openers.clear();
     }
 
     /// Shuts the thread down and takes it off every list.

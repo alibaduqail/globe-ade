@@ -1,6 +1,6 @@
 //! One GitHub.com account for the desktop, shared with GitHub CLI.
-use super::settings::button;
-use crate::press::{Fixed, Press};
+use crate::press::Fixed;
+use crate::ui::button;
 use globe_core::git::github::{self, Account};
 use gpui::{prelude::*, *};
 use std::sync::{
@@ -137,7 +137,6 @@ impl Render for AccountView {
                     let code = code.clone();
                     controls = controls.child(
                         button("github-device", "Copy code and open GitHub")
-                            .debug_selector(|| "github-device".into())
                             .acts_on(Fixed)
                             .on_click(move |_, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
@@ -147,7 +146,6 @@ impl Render for AccountView {
                 }
                 controls = controls.child(
                     button("github-cancel", "Cancel")
-                        .debug_selector(|| "github-cancel".into())
                         .acts_on(Fixed)
                         .on_click(cx.listener(|this, _, _, cx| this.check(cx))),
                 );
@@ -163,7 +161,6 @@ impl Render for AccountView {
                         card = card.child(install);
                         controls = controls.child(
                             button("github-install", "Installation guide")
-                                .debug_selector(|| "github-install".into())
                                 .acts_on(Fixed)
                                 .on_click(|_, _, cx| cx.open_url("https://cli.github.com/")),
                         );
@@ -172,7 +169,6 @@ impl Render for AccountView {
                         let url = format!("https://github.com/{name}");
                         controls = controls.child(
                             button("github-profile", "View profile")
-                                .debug_selector(|| "github-profile".into())
                                 .acts_on(Fixed)
                                 .on_click(move |_, _, cx| cx.open_url(&url)),
                         );
@@ -180,8 +176,7 @@ impl Render for AccountView {
                     State::Ready(Account::SignedOut) | State::Incomplete => {
                         controls = controls.child(
                             button("github-login", "Sign in with GitHub")
-                                .debug_selector(|| "github-login".into())
-                                .bg(rgb(0x297642))
+                                .main()
                                 .acts_on(Fixed)
                                 .on_click(cx.listener(|this, _, _, cx| this.start(true, cx))),
                         );
@@ -190,7 +185,6 @@ impl Render for AccountView {
                 }
                 controls = controls.child(
                     button("github-check", "Refresh")
-                        .debug_selector(|| "github-check".into())
                         .acts_on(Fixed)
                         .on_click(cx.listener(|this, _, _, cx| this.check(cx))),
                 );

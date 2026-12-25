@@ -60,6 +60,31 @@ test('the cache is bounded', () => {
   assert.equal(entries.size, 0);
 });
 
+test('saving again writes out only the turns that changed', () => {
+  const cache = createCache(memoryStore());
+  let read = 0;
+  const counted = (id: string, size: number) => ({
+    ...turn(id, size),
+    get state() {
+      read += 1;
+      return 'completed' as const;
+    },
+  });
+  // Far more than fits, as after scrolling back through a long thread.
+  const old = Array.from({ length: 60 }, (_, i) => counted(`${i}`, 30_000));
+  const turns = [...old, counted('last', 10)];
+  cache.writeThread('t', copy(turns));
+  assert.ok(read < 20, `${read}, and the turns that don't fit are left alone`);
+  read = 0;
+  const grown = [...old, counted('last', 20)];
+  cache.writeThread('t', copy(grown));
+  assert.equal(read, 1);
+  const kept = cache.readThread('t')!;
+  assert.deepEqual(kept.turns, JSON.parse(JSON.stringify(grown.slice(-kept.turns.length))));
+  assert.equal(kept.earlier, true);
+  assert.deepEqual(kept.cursor, { run: 'r', seq: 1 });
+});
+
 test('a damaged entry reads as nothing', () => {
   const cache = createCache(memoryStore(new Map([['cache.v1.thread.t', '{"turns":']])));
   assert.equal(cache.readThread('t'), null);

@@ -1,10 +1,13 @@
 //! Ties the list to [`Flow`]. The list lays its rows out before it places the first one, so the
 //! first row to be placed works out the motion of them all from the sizes of this very frame.
 
-use crate::flow::{Band, Flow, REACH, Row};
+use crate::{
+    flow::{Band, Flow, MAP_INSET, REACH, Row},
+    ui,
+};
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, Element, ElementId, GlobalElementId,
-    InspectorElementId, LayoutId, ListOffset, Pixels, Window, point, px,
+    InspectorElementId, LayoutId, ListOffset, Pixels, Rgba, Window, fill, point, px, size,
 };
 use std::{
     cell::RefCell,
@@ -191,6 +194,40 @@ impl Drift {
         }
     }
 
+    /// Marks rows at the edge of the map, over their lines.
+    pub fn paint_marks(&self, rows: &[(usize, bool)], rail: Bounds<Pixels>, window: &mut Window) {
+        let track = f32::from(rail.size.height) - 2. * MAP_INSET;
+        if self.limit() == 0. || track <= 0. {
+            return;
+        }
+        let mark = |row: usize, here: bool, window: &mut Window| {
+            let Some(band) = self.bands.get(row) else {
+                return;
+            };
+            let y = MAP_INSET + track * band.top / self.total();
+            let (width, height) = if here { (30., 4.) } else { (12., 2.5) };
+            let place = point(rail.right() - px(width + 3.), rail.top() + px(y));
+            let color = if here { ui::STRONG } else { ui::WARNING };
+            let mark = Bounds::new(place, size(px(width), px(height)));
+            window.paint_quad(fill(mark, Rgba::from(color)).corner_radii(px(1.)));
+        };
+        // Matches that share a line of pixels need one mark.
+        let mut last = f32::NEG_INFINITY;
+        for &(row, _) in rows {
+            let y = self
+                .bands
+                .get(row)
+                .map_or(0., |b| track * b.top / self.total());
+            if y - last >= 2. {
+                last = y;
+                mark(row, false, window);
+            }
+        }
+        if let Some(&(row, _)) = rows.iter().find(|(_, here)| *here) {
+            mark(row, true, window);
+        }
+    }
+
     /// The place in the list that puts `offset` at the top of the viewport.
     pub fn list_offset(&self, offset: f32) -> ListOffset {
         let y = offset - OVERSCAN;
@@ -203,6 +240,19 @@ impl Drift {
             item_ix,
             offset_in_item: px(y - top),
         }
+    }
+
+    /// How far the conversation is scrolled with `place` at the top of the viewport.
+    pub fn offset_of(&self, place: ListOffset) -> f32 {
+        let row = self.bands.get(place.item_ix);
+        let top = row.map_or(self.total(), |band| band.top - lead(place.item_ix, band));
+        top + f32::from(place.offset_in_item) + OVERSCAN
+    }
+
+    /// Where a row starts, with the space above it.
+    pub fn start_of(&self, row: usize) -> f32 {
+        let band = self.bands.get(row);
+        band.map_or(self.total(), |band| band.top - band.gap)
     }
 
     /// The row at `y` pixels from the top of the conversation.

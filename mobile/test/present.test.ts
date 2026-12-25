@@ -7,6 +7,8 @@ import type { OutboxItem } from '../src/outbox.ts';
 import type { Permissions, Thread, ThreadState, Turn } from '../src/protocol.ts';
 import {
   ago,
+  canTryNow,
+  comingLabel,
   denyLabel,
   denyText,
   effortName,
@@ -18,6 +20,7 @@ import {
   permissionNotes,
   promptRows,
   replyNotice,
+  requestTitle,
   runningTurn,
   sawEnd,
   sections,
@@ -221,6 +224,24 @@ test('an answer that did not count says so', () => {
   assert.match(replyNotice({ kind: 'not_sent' }, 'answer')!, /offline/);
   // A turn that had ended needs no message.
   assert.equal(replyNotice(error('turn_ended'), 'stop'), null);
+});
+
+test('a request is named the same way on screen and aloud', () => {
+  const base = { id: 'r', deny_text: 'sent' } as const;
+  const permission = { ...base, kind: 'permission', tool: 'Ba\u202esh', input: {} } as const;
+  assert.equal(requestTitle(permission, 'Claude'), 'Allow Claude to use Ba⟨U+202E⟩sh?');
+  assert.equal(requestTitle({ ...base, kind: 'question', questions: [] }, 'Codex'), 'Codex asks');
+});
+
+test('a thread that is not there yet says what it waits for', () => {
+  assert.equal(comingLabel('connecting'), 'Connecting…');
+  assert.equal(comingLabel('connected'), 'Catching up…');
+  assert.equal(comingLabel('waiting'), null);
+  // An attempt gets a moment before the user is offered another.
+  assert.equal(canTryNow('connecting', false), false);
+  assert.equal(canTryNow('connecting', true), true);
+  assert.equal(canTryNow('waiting', false), true);
+  assert.equal(canTryNow('connected', true), false);
 });
 
 test('Stop names the turn that runs', () => {

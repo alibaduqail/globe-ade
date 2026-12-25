@@ -2,6 +2,7 @@
 // threads and the prompts on their way. `subscribe` and `getState` fit React's
 // `useSyncExternalStore`. Nothing here writes to a log.
 
+import { createActs, type Act, type ActOp, type ActReply } from './acts.ts';
 import {
   TIMINGS,
   chooseVersion,
@@ -56,6 +57,8 @@ export type ClientDeps = ConnectionDeps & {
 export type ThreadView = ThreadCopy & {
   /** False while what is shown may be old. */
   live: boolean;
+  /** The status is up to date, which can be before the turns are. Requests can be answered. */
+  statusLive: boolean;
   /** Why the computer refused to show the thread. */
   error: HostError | null;
 };
@@ -70,6 +73,8 @@ export type ClientState = {
   /** The threads that are open, by id. */
   open: Readonly<Record<string, ThreadView>>;
   outbox: readonly OutboxItem[];
+  /** Answers and Stops whose result is not known yet. */
+  acts: readonly Act[];
   /** When the computer was last heard from, for text that says what may be old. */
   lastContact: number | null;
 };
@@ -107,6 +112,14 @@ export function createClient(deps: ClientDeps) {
   const open = new Map<string, Open>();
   const listeners = new Set<() => void>();
   const outbox = createOutbox(data, changed);
+  const acts = createActs(changed, ({ message }, reply) => {
+    const thread = open.get(message.thread);
+    if (message.op !== 'answer' || reply.kind !== 'result' || !thread?.view.status) return;
+    // The computer took the answer, so the request is closed before a status says so.
+    const { status } = thread.view;
+    const requests = status.requests.filter((request) => request.id !== message.request);
+    thread.view = { ...thread.view, status: { ...status, requests } };
+  });
 
   /** Remembers now as the last time the computer was known to be there. */
   function touch() {
@@ -124,7 +137,7 @@ export function createClient(deps: ClientDeps) {
         listWatch = null;
         for (const thread of open.values()) {
           thread.watch = null;
-          thread.view = { ...thread.view, live: false };
+          thread.view = { ...thread.view, live: false, statusLive: false };
         }
       }
       if (next.phase === 'refused') {
@@ -136,8 +149,13 @@ export function createClient(deps: ClientDeps) {
     },
     connected() {
       finishPairing(null);
+      for (const { id, lost } of acts.all()) {
+        if (!lost) continue;
+        connection.send(deps.newId(), { op: 'outcome', of: id }, (reply) =>
+          acts.outcome(id, reply),
+        );
+      }
       // A listener may have opened a watch already, on hearing of the connection.
-      if (listRefs > 0 && !listWatch) watchList();
       for (const [id, thread] of open) if (!thread.watch) watchThread(id, thread);
       for (const item of outbox.items()) {
         if (item.state !== 'queued' && item.state !== 'unknown') continue;
@@ -145,6 +163,8 @@ export function createClient(deps: ClientDeps) {
           outbox.answered(item.id, reply),
         );
       }
+      // Last, because it can be long and what someone looks at must not wait for it.
+      if (listRefs > 0 && !listWatch) watchList();
     },
     paired(device, key) {
       if (!pairingWith) return;
@@ -161,7 +181,12 @@ export function createClient(deps: ClientDeps) {
       }
     },
     push(push) {
-      if (push.type === 'snapshot' || push.type === 'changes' || push.type === 'status') {
+      if (
+        push.type === 'early_status' ||
+        push.type === 'snapshot' ||
+        push.type === 'changes' ||
+        push.type === 'status'
+      ) {
         for (const [id, thread] of open) {
           if (thread.watch === push.watch) return applyToThread(id, thread, push);
         }
@@ -186,6 +211,7 @@ export function createClient(deps: ClientDeps) {
       listLive,
       open: Object.fromEntries([...open].map(([id, thread]) => [id, thread.view])),
       outbox: outbox.items(),
+      acts: acts.all(),
       lastContact,
     };
   }
@@ -208,8 +234,9 @@ export function createClient(deps: ClientDeps) {
     listLive = false;
     lastContact = null;
     for (const thread of open.values()) {
-      thread.view = { ...emptyCopy, live: false, error: null };
+      thread.view = { ...emptyCopy, live: false, statusLive: false, error: null };
     }
+    acts.clear();
     // One store that fails must not keep the others from being emptied.
     for (const erase of [
       () => secrets.delete(PAIRING_KEY),
@@ -228,6 +255,13 @@ export function createClient(deps: ClientDeps) {
     return new Promise((resolve) => connection.send(deps.newId(), op, resolve));
   }
 
+  function act(message: ActOp): Promise<ActReply> | null {
+    const id = deps.newId();
+    return acts.start(id, message, () =>
+      connection.send(id, message, (reply) => acts.replied(id, reply)),
+    );
+  }
+
   function unwatch(watch: string) {
     connection.send(deps.newId(), { op: 'unwatch', watch });
   }
@@ -241,7 +275,7 @@ export function createClient(deps: ClientDeps) {
   function watchThread(id: string, thread: Open) {
     const watch = deps.newId();
     thread.watch = watch;
-    thread.view = { ...thread.view, live: false, error: null };
+    thread.view = { ...thread.view, live: false, statusLive: false, error: null };
     const after = thread.view.cursor ?? undefined;
     connection.send(watch, { op: 'watch_thread', thread: id, after }, (reply) => {
       if (reply.kind !== 'error' || thread.watch !== watch) return;
@@ -288,7 +322,8 @@ export function createClient(deps: ClientDeps) {
     }
     // A status ends the catching up that a new watch starts with.
     const live = thread.view.live || push.type === 'status';
-    thread.view = { ...thread.view, ...next, live };
+    const statusLive = thread.view.statusLive || live || push.type === 'early_status';
+    thread.view = { ...thread.view, ...next, live, statusLive };
     if (push.type !== 'changes' || clock.now() - thread.savedAt >= SAVE_EVERY) save(id, thread);
     seen(thread.view.turns);
     changed();
@@ -381,6 +416,13 @@ export function createClient(deps: ClientDeps) {
         });
       });
     },
+    /** Returns whether the computer may have paired this phone already. */
+    cancelPairing(): boolean {
+      if (!pairingDone) return false;
+      const asked = connection.disconnect();
+      finishPairing(cancelled);
+      return asked;
+    },
     /** `confirmed` is false when the computer still lists this phone. */
     unpair(): Promise<{ confirmed: boolean }> {
       return new Promise((resolve) => {
@@ -419,7 +461,7 @@ export function createClient(deps: ClientDeps) {
           refs: 0,
           watch: null,
           savedAt: 0,
-          view: { ...cached, live: false, error: null },
+          view: { ...cached, live: false, statusLive: false, error: null },
         };
         open.set(id, thread);
         if (state.connection.phase === 'connected') watchThread(id, thread);
@@ -474,14 +516,15 @@ export function createClient(deps: ClientDeps) {
     draft: drafts.get,
     setDraft: drafts.set,
 
-    answer(thread: string, requestId: string, answer: Answer): Promise<Reply> {
+    /** `null` while an earlier answer to this request is on its way. */
+    answer(thread: string, requestId: string, answer: Answer): Promise<ActReply> | null {
       if (answer.kind === 'deny' && byteLength(answer.message ?? '') > LIMITS.textBytes) {
         return Promise.resolve({ kind: 'error', error: tooLarge });
       }
-      return request({ op: 'answer', thread, request: requestId, answer });
+      return act({ op: 'answer', thread, request: requestId, answer });
     },
     /** `turn` is the running turn that the user sees. */
-    stopTurn: (thread: string, turn: string) => request({ op: 'stop', thread, turn }),
+    stopTurn: (thread: string, turn: string) => act({ op: 'stop', thread, turn }),
     markRead: (thread: string) => request({ op: 'mark_read', thread }),
     listModels: () => request({ op: 'list_models' }),
   };

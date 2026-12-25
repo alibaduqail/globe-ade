@@ -1,8 +1,8 @@
 //! Reducer rules that no recording exercises.
 
 use globe_core::session::{
-    Ask, BlockContent, BlockId, BlockKind, BlockState, Command, Event, ItemContent, Outcome,
-    RequestId, Session, SessionId, Status, ToolCallId, TurnState,
+    Ask, BlockContent, BlockId, BlockKind, BlockState, Command, Decision, Event, ItemContent,
+    Outcome, Picture, RequestId, Session, SessionId, Status, ToolCallId, TurnState,
 };
 use std::sync::Arc;
 
@@ -49,7 +49,7 @@ fn queued_prompts_start_and_finish_in_the_order_they_were_sent() {
 }
 
 #[test]
-fn finishing_a_turn_closes_requests_even_without_a_withdrawal() {
+fn a_request_outlives_its_turn_and_ends_with_the_process() {
     let mut session = Session::new();
     session.apply(turn_started());
     session.apply(Event::RequestOpened {
@@ -60,16 +60,18 @@ fn finishing_a_turn_closes_requests_even_without_a_withdrawal() {
             input: serde_json::json!({}),
             description: None,
             grants: Vec::new(),
+            why: Default::default(),
         },
     });
     assert_eq!(session.status(), Status::WaitingOnUser);
 
     session.apply(Event::TurnFinished {
-        outcome: Outcome::Interrupted,
+        outcome: Outcome::Completed,
     });
+    assert_eq!(session.requests().len(), 1);
+    assert_eq!(session.status(), Status::WaitingOnUser);
+    session.apply(Event::ProcessExited { code: Some(0) });
     assert!(session.requests().is_empty());
-    session.apply(turn_started());
-    assert_eq!(session.status(), Status::Working);
 }
 
 fn block(id: u64) -> BlockId {
@@ -162,4 +164,103 @@ fn a_loaded_session_still_finds_its_blocks_and_open_turns() {
     session.apply(started(10));
     assert_eq!(session.turns().len(), 4);
     assert_eq!(session.status(), Status::Working);
+}
+
+/// The transcript shows what the user chose, also after a restart. An answer to
+/// a command keeps nothing.
+#[test]
+fn a_question_keeps_what_the_user_chose() {
+    let answers = |tool: &str, input: serde_json::Value, answered: serde_json::Value| {
+        let call = ToolCallId::new("c");
+        let request = RequestId::new("r");
+        let mut session = Session::new();
+        session.apply(Event::Sent(Command::Prompt("Go".into())));
+        session.apply(Event::BlockCompleted {
+            block: serde_json::from_str("1").unwrap(),
+            content: BlockContent::ToolCall {
+                call: call.clone(),
+                name: tool.into(),
+                input: input.clone(),
+            },
+            aborted: false,
+        });
+        session.apply(Event::RequestOpened {
+            request: request.clone(),
+            call: call.clone(),
+            ask: Ask::Question {
+                questions: Vec::new(),
+                input,
+            },
+        });
+        assert_eq!(session.asking().collect::<Vec<_>>(), [&call]);
+        session.apply(Event::Sent(Command::Answer {
+            request,
+            decision: Decision::Allow { input: answered },
+        }));
+        assert_eq!(session.asking().count(), 0);
+        let saved = serde_json::to_string(&session).unwrap();
+        let session: Session = serde_json::from_str(&saved).unwrap();
+        match &session.turns()[0].items[0].content {
+            ItemContent::ToolCall(call) => call.answers.clone(),
+            other => panic!("not a call: {other:?}"),
+        }
+    };
+    let input = serde_json::json!({"questions": [
+        {"question": "When?", "options": [{"label": "16:00"}]},
+        {"question": "Bags?", "options": [{"label": "Paper"}]},
+    ]});
+    let mut answered = input.clone();
+    answered["answers"] = serde_json::json!({"When?": "16:00", "Bags?": "Paper"});
+    assert_eq!(
+        answers("AskUserQuestion", input, answered),
+        ["16:00", "Paper"]
+    );
+    let command = serde_json::json!({"command": "ls"});
+    assert!(answers("Bash", command.clone(), command).is_empty());
+}
+
+#[test]
+fn a_prompt_keeps_its_pictures_wherever_it_moves() {
+    let picture = |file: &str| Picture {
+        file: file.into(),
+        width: 2,
+        height: 1,
+    };
+    let prompt = |text: &str| Event::Sent(Command::Prompt(text.into()));
+    let attached = |file| Event::Attached {
+        pictures: vec![picture(file)],
+    };
+    let mut session = Session::new();
+    for event in [
+        attached("lost.png"),
+        // The process ended before it said that the prompt went out.
+        Event::ProcessStarted,
+        prompt("none"),
+        attached("a.png"),
+        prompt("one"),
+        // The running turn turns out to be the agent's own.
+        Event::TurnStarted {
+            session: SessionId::new("s"),
+            model: "m".into(),
+            cwd: "/".into(),
+        },
+        Event::TurnUnprompted,
+    ] {
+        session.apply(event);
+    }
+    let shown = |session: &Session| -> Vec<_> {
+        let turns = session.turns().iter();
+        turns
+            .map(|turn| (turn.prompt.clone(), turn.pictures.clone()))
+            .collect()
+    };
+    let expected = [
+        (None, vec![]),
+        (Some("none".into()), vec![]),
+        (Some("one".into()), vec![picture("a.png")]),
+    ];
+    assert_eq!(shown(&session), expected);
+    let saved = serde_json::to_string(&session).expect("save");
+    let loaded: Session = serde_json::from_str(&saved).expect("load");
+    assert_eq!(shown(&loaded), expected);
 }

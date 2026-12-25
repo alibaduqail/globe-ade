@@ -1,6 +1,6 @@
 //! The setup and review pages of a thread's folder.
-use super::Chat;
-use crate::review::{Closed, Review};
+use super::{Chat, tools::Opening};
+use crate::review::{Closed, Quote, Renamed, Review};
 use globe_core::git::{self, Repository};
 use globe_engine::thread::{Action, Done, Thread};
 use gpui::{prelude::*, *};
@@ -27,6 +27,11 @@ impl Chat {
     pub(crate) fn look_for_repository(&mut self, cx: &mut Context<Self>) {
         if self.thread.desk(Action::LookForRepository) == Ok(Done::Yes) {
             cx.notify();
+        }
+        // The user may have edited the project meanwhile. What a thread did only
+        // changes with a reply or in Changes.
+        if self.shown.is_some() && self.unsent() {
+            self.look_at_folders(cx);
         }
     }
 
@@ -120,23 +125,67 @@ impl Chat {
         }
     }
 
+    /// Opens Changes once the folder is checked, so that a deleted one is said,
+    /// and can be mended, in the chat.
     pub(crate) fn open_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.thread.busy() || self.thread.archived() {
-            return;
+        let ready = |t: &Thread| !t.busy() && !t.archived() && t.target().is_some();
+        if self.thread.read(ready) && matches!(self.page, Page::Chat) && !self.bringing() {
+            self.picker = None;
+            self.hold();
+            self.open(Opening::Changes, window, cx);
         }
+    }
+
+    pub(super) fn show_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(target) = self.thread.read(Thread::target) else {
             return;
         };
-        self.picker = None;
-        let review = cx.new(|cx| Review::new(target, window, cx));
-        cx.subscribe_in(&review, window, |this, _, _: &Closed, w, cx| {
-            this.back_to_chat(w, cx)
-        })
-        .detach();
+        let review = match &self.tools.review {
+            Some(review) => {
+                review.update(cx, |review, cx| review.reopen(target, window, cx));
+                review.clone()
+            }
+            None => {
+                let review = cx.new(|cx| Review::new(target, window, cx));
+                cx.subscribe_in(&review, window, |this, _, _: &Closed, w, cx| {
+                    this.back_to_chat(w, cx)
+                })
+                .detach();
+                cx.subscribe_in(&review, window, |this, _, event: &Quote, w, cx| {
+                    this.quote(&event.0, w, cx)
+                })
+                .detach();
+                cx.subscribe(&review, |this, _, _: &Renamed, _| {
+                    let _ = this.thread.desk(Action::LookForRepository);
+                })
+                .detach();
+                self.tools.review.insert(review).clone()
+            }
+        };
         self.page = Page::Review(review);
         self.hold();
         self.focus(window, cx);
         cx.notify();
+    }
+
+    /// Puts a line of the changes into the message, on lines of its own.
+    fn quote(&mut self, quote: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.draft(window, cx).update(cx, |draft, cx| {
+            let value = draft.value();
+            let before = value.get(..draft.cursor()).unwrap_or_default();
+            let gap = match before {
+                "" => "",
+                before if before.ends_with('\n') => "\n",
+                _ => "\n\n",
+            };
+            draft.insert(format!("{gap}{quote}\n"), window, cx);
+        });
+        self.back_to_chat(window, cx);
+    }
+
+    /// Whether Changes is open and may be left for something else.
+    pub(crate) fn reviewing(&self, cx: &App) -> bool {
+        matches!(&self.page, Page::Review(review) if !review.read(cx).busy())
     }
 
     pub(super) fn back_to_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -150,6 +199,7 @@ impl Chat {
         }
         self.page = Page::Chat;
         self.hold();
+        self.look_at_folders(cx);
         self.focus(window, cx);
         cx.notify();
     }

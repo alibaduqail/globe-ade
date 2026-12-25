@@ -3,11 +3,15 @@ use crate::{
     archive::{Archive, Worker},
     crash,
     history::Listing,
+    placement::Placement,
     spaces::{Damage, Opened, Project, Settings},
     theme::Theme,
 };
 use async_channel::Receiver;
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 /// What the shell needs from disk. None of it needs a window, so the app
 /// starts reading while macOS is still creating the first one.
@@ -29,11 +33,18 @@ pub(super) struct Crash {
     /// Where panics are written down. Not every crash can write one, such as a
     /// loss of power.
     pub log: Option<PathBuf>,
+    /// The thread that was on screen.
+    pub thread: Option<String>,
 }
 
 pub(super) type Threads = Receiver<Result<Listing, String>>;
 
 impl Startup {
+    /// Where the window was.
+    pub fn placement(&self) -> Option<&Placement> {
+        self.settings.window.as_ref()
+    }
+
     pub fn begin(preferences: Option<PathBuf>) -> Self {
         let Opened {
             mut settings,
@@ -44,15 +55,15 @@ impl Startup {
             .map(Settings::open)
             .unwrap_or_default();
         if settings.projects.is_empty() {
-            let root = std::env::current_dir()
-                .ok()
-                .filter(|p| p.parent().is_some() && Some(p) != dirs::home_dir().as_ref())
-                .or_else(|| {
-                    let scratch = scratch_folder(preferences.as_ref()?);
-                    std::fs::create_dir_all(&scratch).ok()?;
-                    Some(scratch)
-                })
-                .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
+            let root = match &preferences {
+                Some(file) => projects_folder(file).join("Untitled"),
+                None => std::env::current_dir().unwrap_or_default(),
+            };
+            // On the first run the welcome asks for a project first. Then only
+            // skipping it makes this folder.
+            if !first_run {
+                let _ = std::fs::create_dir_all(&root);
+            }
             settings.projects.push(Project {
                 root: root.canonicalize().unwrap_or(root),
                 theme: Theme::for_space(0),
@@ -60,6 +71,7 @@ impl Startup {
                 last_thread: None,
                 groups: Default::default(),
                 used_ms: 0,
+                instructions: None,
             });
         }
         let worker = preferences
@@ -70,6 +82,8 @@ impl Startup {
             let log = preferences.as_ref().map(|p| p.with_file_name(crash::FILE));
             Crash {
                 log: log.filter(|log| log.exists()),
+                thread: (settings.projects.get(settings.active))
+                    .and_then(|project| project.last_thread.clone()),
             }
         });
         let threads = worker
@@ -93,10 +107,25 @@ impl Startup {
     }
 }
 
-/// Where the first chat works when the user has not chosen a project.
-pub(super) fn scratch_folder(preferences: &std::path::Path) -> PathBuf {
-    let folder = preferences.with_file_name("Workspace");
-    folder.canonicalize().unwrap_or(folder)
+/// Where Globe makes the folders of projects it is asked to start. The user's
+/// work belongs in plain sight, not beside Globe's own files.
+pub(super) fn projects_folder(preferences: &Path) -> PathBuf {
+    let home = dirs::home_dir()
+        // A test keeps to its own folder.
+        .filter(|home| !cfg!(test) || preferences.starts_with(home))
+        .or_else(|| Some(preferences.parent()?.to_owned()))
+        .unwrap_or_default();
+    home.canonicalize().unwrap_or(home).join("GlobeProjects")
+}
+
+/// The folders for someone who has not chosen a project. Earlier versions
+/// kept theirs beside the settings.
+pub(super) fn scratch_folders(preferences: &Path) -> [PathBuf; 2] {
+    let before = preferences.with_file_name("Workspace");
+    [
+        projects_folder(preferences).join("Untitled"),
+        before.canonicalize().unwrap_or(before),
+    ]
 }
 
 /// The archive reads one project at a time, so the space on screen goes first.
@@ -105,7 +134,13 @@ fn load(archive: &Archive, settings: &Settings) -> Vec<(usize, Threads)> {
     order.sort_by_key(|&i| i != settings.active);
     order
         .into_iter()
-        .map(|i| (i, archive.load(settings.projects[i].root.clone())))
+        .map(|i| {
+            let project = &settings.projects[i];
+            // Only one thread is on screen, and only that one has to be read.
+            let last = project.last_thread.clone();
+            let last = last.filter(|_| i == settings.active);
+            (i, archive.load(project.root.clone(), last))
+        })
         .collect()
 }
 
@@ -142,6 +177,7 @@ mod tests {
                         last_thread: None,
                         groups: Default::default(),
                         used_ms: 0,
+                        instructions: None,
                     })
                     .collect(),
                 active: 2,
@@ -161,8 +197,10 @@ mod tests {
             History::new(self.dir.path().into()).save(&record).unwrap();
         }
 
-        /// Starts up with every thread already read, before a window exists.
-        fn begin(&self) -> Startup {
+        /// Starts up with every thread already listed, before a window exists.
+        fn begin(&self, cx: &TestAppContext) -> Startup {
+            // Transcripts are read on threads of their own.
+            cx.executor().allow_parking();
             let mut startup = Startup::begin(Some(self.dir.path().join("spaces.json")));
             startup.worker.as_mut().unwrap().finish();
             startup
@@ -190,7 +228,7 @@ mod tests {
         let store = Store::new();
         store.save(0, "First", vec![]);
         store.save(2, "Third", vec![]);
-        let startup = store.begin();
+        let startup = store.begin(cx);
         let order: Vec<_> = startup.threads.iter().map(|(i, _)| *i).collect();
         assert_eq!(order, [2, 0, 1]);
         cx.update(crate::initialize);
@@ -214,7 +252,7 @@ mod tests {
         let store = Store::new();
         store.save(2, "Third", vec![]);
         cx.update(crate::initialize);
-        let startup = store.begin();
+        let startup = store.begin(cx);
         let (root, cx) = cx.add_window_view(|window, cx| {
             let shell = cx.new(|cx| Shell::new(startup, window, cx));
             gpui_component::Root::new(shell, window, cx)
@@ -234,7 +272,8 @@ mod tests {
     #[gpui::test]
     fn only_a_visible_change_redraws_when_a_space_loads(cx: &mut TestAppContext) {
         let store = Store::new();
-        let (shell, cx) = show(cx, store.begin());
+        let startup = store.begin(cx);
+        let (shell, cx) = show(cx, startup);
         let redraws = Rc::new(Cell::new(0));
         let count = redraws.clone();
         cx.update(|_, cx| {

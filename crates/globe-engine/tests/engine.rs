@@ -6,7 +6,7 @@ mod common;
 
 use common::{RESULT, replay};
 use globe_core::{
-    runtime::{Permissions, Update},
+    runtime::{ACCOUNTS, Permissions, Update},
     session::{BlockState, Item, ItemContent, RequestId, TurnState},
 };
 use globe_engine::{
@@ -17,7 +17,7 @@ use globe_engine::{
     },
     history::{Delivered, Delivery, History, Record},
     models::{Catalog, Model},
-    thread::{Action, Change, Refusal, Reply, State},
+    thread::{Action, Change, Effect, Refusal, Reply, State, Thread},
 };
 use std::{
     fs,
@@ -56,6 +56,7 @@ impl Host {
             symbol: "P".into(),
             colors: (0, 0),
             model: Model::default(),
+            instructions: None,
         }]);
         engine
     }
@@ -86,15 +87,39 @@ impl Host {
     fn restart(&mut self) {
         self.engine.shutdown();
         self.engine = Self::engine(self.dir.path());
-        for record in self.saved() {
+        // Without their transcripts, as the desktop does.
+        let archive = self.engine.archive().unwrap();
+        let listing = archive.load(self.project(), None).recv_blocking();
+        for record in listing.unwrap().unwrap().records {
             self.engine.adopt(record, Model::default());
         }
         self.engine.loaded(&self.project());
     }
 
+    /// Every transcript on disk.
+    fn transcripts(&self) -> Vec<PathBuf> {
+        let folders = |path: PathBuf| {
+            let entries = fs::read_dir(path).unwrap();
+            entries.map(|entry| entry.unwrap().path())
+        };
+        folders(self.dir.path().join("support/threads/v2"))
+            .flat_map(folders)
+            .map(|thread| thread.join("snapshot.json"))
+            .collect()
+    }
+
     /// The lines the CLI was sent.
     fn received(&self) -> usize {
         fs::read_to_string(self.project().join("received")).map_or(0, |lines| lines.lines().count())
+    }
+
+    /// Started means that the prompt is in the pipe. A slow CLI reads it later.
+    fn wait_for_lines(&self, count: usize) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while self.received() < count {
+            assert!(Instant::now() < deadline, "the CLI never read the prompt");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn release(&self, file: &str) {
@@ -137,7 +162,7 @@ struct Client {
 
 impl Client {
     fn new(thread: &ThreadHandle) -> Self {
-        let watch = thread.watch(None);
+        let watch = thread.watch(None).unwrap();
         let turns = match &watch.start {
             Start::Snapshot(turns) => turns
                 .iter()
@@ -293,6 +318,91 @@ fn the_same_prompt_id_sends_once_even_after_a_restart() {
 }
 
 #[test]
+fn a_saved_thread_is_read_when_a_client_wants_it() {
+    let mut host = Host::new(&replay(TEXT, &[]));
+    let thread = host.thread();
+    let mut client = Client::new(&thread);
+    verdict(send(&host, "a", &thread, "What is a git worktree?")).unwrap();
+    client.until(Client::finished);
+    let id = thread.id().to_owned();
+    let said = client.text();
+
+    // Watched first, as when a phone opens it.
+    host.restart();
+    let thread = host.engine.thread(&id).unwrap();
+    assert!(!thread.opened_here());
+    assert_eq!(thread.state(), State::Done);
+    assert!(thread.watch(None).is_none());
+    // Closed, and not answered.
+    assert!(thread.opened().recv_blocking().is_err());
+    let mut client = Client::new(&thread);
+    assert_eq!(client.text(), said);
+    assert!(client.finished());
+    client.until(|c| c.status.state == State::Done);
+
+    // Prompted first, with nobody watching.
+    host.restart();
+    let thread = host.engine.thread(&id).unwrap();
+    let sent = send(&host, "b", &thread, "And a branch?");
+    assert_eq!(verdict(sent), Ok(Accepted::Started));
+    let mut client = Client::new(&thread);
+    assert_eq!(client.turns.len(), 2, "the first turn is still there");
+    assert_eq!(client.turns[1].prompt_id.as_deref(), Some("b"));
+    client.until(Client::finished);
+    host.wait_for_lines(2);
+}
+
+#[test]
+fn a_prompt_gets_its_answer_when_the_space_closes_before_the_transcript_is_here() {
+    let mut host = Host::new(&replay(TEXT, &[]));
+    let mut record = Record::new(host.project());
+    // Long enough to close the space first.
+    let long = "reply ".repeat(4_000_000);
+    record.session.import_exchange("Go".into(), long);
+    let id = record.id.clone();
+    let history = History::new(host.dir.path().join("support"));
+    history.save(&record).unwrap();
+    host.restart();
+    let thread = host.engine.thread(&id).unwrap();
+    let sent = send(&host, "a", &thread, "And a branch?");
+    assert_eq!(thread.preparing(), Some("Opening…"));
+    thread.close();
+    assert!(matches!(verdict(sent), Err(Rejection::Failed(_))));
+    let again = host.engine.outcome("a").map(verdict);
+    assert!(matches!(again, Some(Err(Rejection::Failed(_)))));
+    assert_eq!(host.received(), 0);
+}
+
+#[test]
+fn a_transcript_that_cannot_be_read_is_never_saved_over() {
+    let mut host = Host::new(&replay(TEXT, &[]));
+    let thread = host.thread();
+    let mut client = Client::new(&thread);
+    verdict(send(&host, "a", &thread, "What is a git worktree?")).unwrap();
+    client.until(Client::finished);
+    let id = thread.id().to_owned();
+    host.engine.shutdown();
+    let transcripts = host.transcripts();
+    let [damaged] = &transcripts[..] else {
+        panic!("{transcripts:?}")
+    };
+    fs::write(damaged, "{").unwrap();
+
+    host.restart();
+    let thread = host.engine.thread(&id).unwrap();
+    let refused = verdict(send(&host, "b", &thread, "And a branch?"));
+    assert!(matches!(refused, Err(Rejection::Failed(_))), "{refused:?}");
+    assert!(thread.error().unwrap().contains("read this conversation"));
+    assert!(!thread.busy());
+    assert!(thread.watch(None).is_none());
+    // What the thread is called can still change.
+    thread.desk(Action::Rename("Broken".into())).unwrap();
+    host.engine.shutdown();
+    assert_eq!(fs::read_to_string(damaged).unwrap(), "{");
+    assert_eq!(host.received(), 1);
+}
+
+#[test]
 fn either_client_answers_a_request_and_only_the_first_counts() {
     for desktop_first in [false, true] {
         let host = Host::new(&replay(ALLOW, &[]));
@@ -342,13 +452,13 @@ fn a_client_that_lost_its_connection_gets_what_it_missed() {
     verdict(send(&host, "p", &thread, "What is a git worktree?")).unwrap();
     client.until(|c| c.text().ends_with("check out a"));
     let mut missed = Client {
-        watch: thread.watch(Some(&client.cursor)),
+        watch: thread.watch(Some(&client.cursor)).unwrap(),
         ..client
     };
     // A current cursor has missed nothing.
     assert!(matches!(&missed.watch.start, Start::Changes(c) if c.is_empty()));
     // The connection drops, and the reply goes on without it.
-    missed.watch = thread.watch(None);
+    missed.watch = thread.watch(None).unwrap();
     let kept = (missed.turns.clone(), missed.cursor.clone());
     let mut other = Client::new(&thread);
     drop(missed);
@@ -357,7 +467,7 @@ fn a_client_that_lost_its_connection_gets_what_it_missed() {
     other.until(Client::finished);
     assert_eq!(other.status.state, State::Done);
 
-    let back = thread.watch(Some(&kept.1));
+    let back = thread.watch(Some(&kept.1)).unwrap();
     let Start::Changes(changes) = &back.start else {
         panic!("the engine still had what was missed");
     };
@@ -372,7 +482,7 @@ fn a_client_that_lost_its_connection_gets_what_it_missed() {
         run: "another run".into(),
         ..kept.1
     };
-    let fresh = thread.watch(Some(&stranger));
+    let fresh = thread.watch(Some(&stranger)).unwrap();
     assert!(matches!(fresh.start, Start::Snapshot(turns) if turns.len() == 1));
 }
 
@@ -408,7 +518,7 @@ fn a_watcher_that_never_reads_is_dropped_and_holds_nothing_up() {
     );
     let host = Host::new(&script);
     let thread = host.thread();
-    let idle = thread.watch(None);
+    let idle = thread.watch(None).unwrap();
     let mut client = Client::new(&thread);
     verdict(send(&host, "p", &thread, "Say x")).unwrap();
     client.until(Client::finished);
@@ -685,12 +795,7 @@ fn started_under(host: &Host, mode: Permissions) -> (ThreadHandle, Client) {
     let engine = &host.engine;
     let pending = engine.send_prompt(&change, thread.id(), "Go", under(mode), &settings());
     assert_eq!(verdict(pending), Ok(Accepted::Started));
-    // Started means that the prompt is in the pipe. A slow CLI reads it later.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while host.received() == 0 {
-        assert!(Instant::now() < deadline, "the CLI never read the prompt");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    host.wait_for_lines(1);
     (thread, client)
 }
 
@@ -1011,4 +1116,261 @@ fn git(path: &Path, args: &[&str]) {
         .status()
         .unwrap();
     assert!(status.success(), "{args:?}");
+}
+
+/// Waits until this holds for a thread that the desktop follows.
+fn until(thread: &ThreadHandle, done: impl Fn(&Thread) -> bool) {
+    let wake = thread.wake();
+    while !thread.read(&done) {
+        wake.recv_blocking().unwrap();
+    }
+}
+
+/// Waits for this many replies that ended well.
+fn replied(thread: &ThreadHandle, count: usize) {
+    until(thread, |t| {
+        assert_eq!(t.error(), None);
+        t.record().session.turns().len() == count && !t.busy()
+    });
+    assert_eq!(thread.state(), State::Done);
+}
+
+fn branch(thread: &ThreadHandle) -> String {
+    thread.read(|t| t.branch_name().unwrap().to_owned())
+}
+
+/// A project in Git, and an agent that first runs `work` in its folder.
+fn in_git(work: &str) -> Host {
+    let first = format!("#!/bin/sh\nset -eu\n{work}\n");
+    let host = Host::new(&replay(TEXT, &[]).replacen("#!/bin/sh\nset -eu\n", &first, 1));
+    git(&host.project(), &["init", "-b", "main"]);
+    git(&host.project(), &["config", "user.name", "Globe"]);
+    git(
+        &host.project(),
+        &["config", "user.email", "test@example.invalid"],
+    );
+    git(&host.project(), &["commit", "--allow-empty", "-m", "Base"]);
+    host
+}
+
+#[test]
+fn a_thread_goes_on_wherever_its_agent_took_the_branch() {
+    let mut host = in_git(
+        "[ -e ../moved ] || { git switch -q -c feature/x; git commit -q --amend --allow-empty -m New; }",
+    );
+    let thread = host.thread();
+    submit(&thread, "Fix the login timeout, please");
+    until(&thread, |t| t.branch_name().is_some());
+    let named = format!("globe/fix-the-login-timeout-please-{}", &thread.id()[..4]);
+    assert_eq!(branch(&thread), named);
+    // Told when the reply ends, without another prompt.
+    until(&thread, |t| t.branch_name() == Some("feature/x"));
+    replied(&thread, 1);
+    let root = thread.read(|t| t.working_directory());
+    git(&root, &["switch", "--detach"]);
+    fs::write(root.join("../moved"), "").unwrap();
+    submit(&thread, "And the logout");
+    replied(&thread, 2);
+    assert_eq!(branch(&thread), "feature/x");
+    drop(thread);
+    host.restart();
+    let saved = host.saved().remove(0);
+    assert_eq!(saved.worktree().unwrap().branch, "feature/x");
+}
+
+#[test]
+fn a_project_without_a_commit_is_worked_in_directly() {
+    let host = Host::new(&replay(TEXT, &[]));
+    git(&host.project(), &["init", "-b", "main"]);
+    let thread = host.thread();
+    thread.desk(Action::LookForRepository).unwrap();
+    assert!(thread.read(|t| t.awaits_commit() && !t.repository()));
+    submit(&thread, "Start a project");
+    replied(&thread, 1);
+    assert!(host.project().join("received").exists());
+    assert!(thread.record().worktree().is_none());
+
+    git(&host.project(), &["commit", "--allow-empty", "-m", "Base"]);
+    let next = host.thread();
+    submit(&next, "Go on");
+    replied(&next, 1);
+    assert!(next.record().worktree().is_some());
+    // The first thread keeps the folder it has worked in.
+    submit(&thread, "And here");
+    replied(&thread, 2);
+    assert!(thread.record().worktree().is_none());
+}
+
+/// Opening a terminal checks the folder, and the reply can end meanwhile.
+#[test]
+fn a_queued_prompt_waits_for_a_tool_that_opens_and_then_goes() {
+    let host = in_git("");
+    let once = replay(TEXT, &[RESULT]);
+    let always = once.replacen("set -eu\n", "set -eu\nwhile :; do\n", 1) + "done\n";
+    globe_testing::script(&host.dir.path().join("held"), &always);
+    let thread = host.thread();
+    thread.use_program(host.dir.path().join("held"));
+    submit(&thread, "First");
+    until(&thread, |t| t.record().session.turn_open());
+    submit(&thread, "Second");
+    let steps = host.engine.hold_steps();
+    thread.desk(Action::OpenFolder).unwrap();
+    let root = thread.read(|t| t.working_directory());
+    fs::write(root.join("release"), "").unwrap();
+    until(&thread, |t| !t.record().session.turn_open());
+    assert!(!thread.queue().paused());
+    steps.close();
+    replied(&thread, 2);
+}
+
+/// As after an install, which ends with new model lists.
+#[test]
+fn an_agent_that_arrived_is_not_called_missing_any_more() {
+    let host = Host::new(&replay(TEXT, &[]));
+    let thread = host.thread();
+    let says = |why: &str| {
+        let error = format!("{why} You can set it up under {ACCOUNTS}.");
+        let _ = thread.desk(Action::FailFolder(error));
+        let _ = thread.take_news();
+        host.engine.set_models(host.engine.models());
+        (thread.error().is_some(), thread.take_news().changed)
+    };
+    assert_eq!(says("Claude Code isn’t installed."), (false, true));
+    assert_eq!(says("Codex isn’t installed."), (false, true));
+    assert_eq!(says("Something else is wrong."), (true, false));
+}
+
+#[test]
+fn a_thread_gets_its_deleted_folder_back() {
+    let host = in_git("");
+    let thread = host.thread();
+    submit(&thread, "修复登录");
+    replied(&thread, 1);
+    // No word of it fits a branch name, so the id stands alone.
+    assert_eq!(branch(&thread), format!("globe/{}", &thread.id()[..8]));
+    let root = thread.read(|t| t.working_directory());
+    // Nobody has told Globe of the new name yet.
+    git(&root, &["branch", "-m", "tidy/name"]);
+    fs::remove_dir_all(&root).unwrap();
+    submit(&thread, "Go on");
+    until(&thread, |t| t.error().is_some());
+    assert!(thread.read(|t| t.folder_gone()));
+    assert_eq!(thread.record().session.turns().len(), 1);
+    thread.desk(Action::RecreateFolder).unwrap();
+    until(&thread, |t| !t.busy());
+    assert!(thread.read(|t| !t.folder_gone() && t.error().is_none()));
+    assert_eq!(branch(&thread), "tidy/name");
+    submit(&thread, "Go on");
+    replied(&thread, 2);
+    assert!(root.join("received").exists());
+}
+
+#[test]
+fn stopping_a_checkout_sends_nothing_and_the_next_try_works() {
+    let host = in_git("");
+    let project = host.project();
+    let started = host.dir.path().join("started");
+    let release = host.dir.path().join("release");
+    fs::write(project.join(".gitattributes"), "slow filter=slow\n").unwrap();
+    fs::write(project.join("slow"), "slow\n").unwrap();
+    git(&project, &["add", "."]);
+    git(&project, &["commit", "-m", "Slow"]);
+    let smudge = format!(
+        "touch '{}'; while ! test -e '{}'; do sleep 0.05; done; cat",
+        started.display(),
+        release.display()
+    );
+    git(&project, &["config", "filter.slow.smudge", &smudge]);
+    let thread = host.thread();
+    let other = host.thread();
+    submit(&thread, "Try this");
+    while !started.exists() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // A slow checkout holds up nothing that another thread saves.
+    other
+        .desk(Action::Rename("Saved meanwhile".into()))
+        .unwrap();
+    while !host.saved().iter().any(|r| r.title == "Saved meanwhile") {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    thread.desk(Action::Stop).unwrap();
+    until(&thread, |t| !t.busy());
+    assert_eq!(thread.error(), None);
+    assert!(thread.record().worktree().is_none());
+    assert!(thread.record().session.turns().is_empty());
+    fs::write(&release, "").unwrap();
+    submit(&thread, "Try this");
+    replied(&thread, 1);
+}
+
+#[test]
+fn a_checkout_that_ends_before_the_stop_reaches_it_is_kept() {
+    let host = in_git("");
+    let archive = host.engine.archive();
+    let mut thread = Thread::new(Record::new(host.project()), archive, Model::default());
+    thread.use_program(host.dir.path().join("replay"));
+    let catalog = Catalog::loading();
+    thread.submit(&catalog, "Do not send").unwrap();
+    let make = thread.take_effects().into_iter().find_map(|e| match e {
+        Effect::Create(make) => Some(make),
+        _ => None,
+    });
+    let made = make.expect("a checkout")();
+    thread.stop().unwrap();
+    thread.created(made);
+    // It is on record before anything else may happen there.
+    let effects = thread.take_effects();
+    assert!(effects.iter().any(|e| matches!(e, Effect::Record(_))));
+    assert!(thread.busy());
+    thread.recorded(&catalog, Ok(()));
+    assert!(!thread.busy() && thread.agent().is_none());
+    assert!(thread.working_directory().join(".git").exists());
+}
+
+#[test]
+fn a_clients_prompt_keeps_its_id_when_it_crosses_a_turn_of_the_agents_own() {
+    let crossed = include_str!("../../../fixtures/claude-code/background-prompt.jsonl");
+    let host = Host::new(&replay(crossed, &[]));
+    let thread = host.thread();
+    let mut client = Client::new(&thread);
+    let first = send(&host, "a", &thread, "Run the build in the background.");
+    assert_eq!(verdict(first), Ok(Accepted::Started));
+    client.until(|c| c.finished() && c.status.state == State::Done);
+    let second = send(&host, "b", &thread, "Say hello.");
+    assert_eq!(verdict(second), Ok(Accepted::Started));
+    client.until(|c| c.turns.len() == 3 && c.finished());
+    let ids: Vec<_> = client
+        .turns
+        .iter()
+        .map(|t| t.prompt_id.as_deref())
+        .collect();
+    assert_eq!(ids, [Some("a"), None, Some("b")]);
+    assert_eq!(client.turns[1].prompt, None);
+    assert_eq!(client.turns[2].prompt.as_deref(), Some("Say hello."));
+}
+
+#[test]
+fn an_agent_with_the_old_permissions_ends_with_the_last_thing_it_left_running() {
+    let build = include_str!("../../../fixtures/claude-code/background-command.jsonl");
+    let ends = [(r#""status":"completed""#, "release")];
+    let host = Host::new(&replay(build, &ends));
+    let thread = host.thread();
+    let mut client = Client::new(&thread);
+    verdict(send(
+        &host,
+        "a",
+        &thread,
+        "Run the build in the background.",
+    ))
+    .unwrap();
+    client.until(|c| c.finished() && c.status.state == State::Background);
+    let agent = thread.agent();
+    let auto = Action::ChangePermissionsAtTheComputer(Permissions::Auto);
+    thread.desk(auto).unwrap();
+    assert_eq!(thread.agent(), agent);
+    client.until(|c| c.status.running_permissions == Some(Permissions::Manual));
+    host.release("release");
+    client.until(|c| c.status.running_permissions.is_none());
+    assert_eq!(thread.agent(), None);
 }

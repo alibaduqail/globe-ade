@@ -9,7 +9,10 @@
 
 pub mod claude;
 pub mod git;
+pub mod instructions;
+pub mod login_shell;
 pub mod process;
+pub mod reach;
 pub mod readable;
 pub mod runtime;
 pub mod session;

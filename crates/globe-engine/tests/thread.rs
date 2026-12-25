@@ -512,3 +512,73 @@ fn a_session_that_cannot_be_resumed_asks_for_a_fresh_start() {
     assert!(!owner.thread.session_lost() && owner.thread.error().is_none());
     assert_eq!(owner.thread.record().resume(&Model::default()), None);
 }
+
+#[test]
+fn a_thread_that_waited_when_globe_closed_says_so_and_is_never_settled_alone() {
+    let ask = include_str!("../../../fixtures/claude-code/permission-allow.jsonl");
+    let mut owner = Owner::new(&replay(ask, &[]));
+    owner.submit("Create hello.txt");
+    owner.run_until(|thread| thread.request_id().is_some());
+    let note = |owner: &Owner| owner.thread.summary().note.unwrap_or_default().into_owned();
+    let asked = "Create hello.txt containing only \"hi\" and verify it?";
+    assert_eq!(note(&owner), asked);
+    // Two starts, because the first one reads what the second one saved.
+    for _ in 0..2 {
+        owner.restart();
+        assert_eq!(owner.thread.state(), State::CutOff);
+        assert_eq!(note(&owner), "Closed before you answered.");
+        assert!(!owner.thread.settle_if_idle(u64::MAX, false));
+        owner.open();
+    }
+    assert!(owner.thread.mark_read());
+    owner.carry_out();
+    assert!(!owner.thread.settle_if_idle(u64::MAX, false));
+}
+
+#[test]
+fn a_reply_nobody_read_stays_unread_after_a_restart() {
+    let mut owner = Owner::new(&replay(TEXT, &[]));
+    owner.submit("What is a git worktree?");
+    owner.run_until(|thread| !thread.busy());
+    owner.restart();
+    assert!(owner.thread.summary().unread);
+    assert!(!owner.thread.settle_if_idle(u64::MAX, false));
+    assert!(owner.thread.mark_read());
+    owner.carry_out();
+    owner.restart();
+    assert!(!owner.thread.summary().unread);
+    assert!(owner.thread.settle_if_idle(u64::MAX, false));
+}
+
+#[test]
+fn a_reply_that_a_crash_cut_off_is_unread() {
+    let mut owner = Owner::new(&replay(TEXT, &[RESULT]));
+    owner.submit("What is a git worktree?");
+    owner.run_until(|thread| !thread.record().session.turns().is_empty());
+    owner.thread.save();
+    owner.carry_out();
+    // Another start reads what is there, and nobody shut this one down.
+    let disk = History::new(owner.dir.path().join("support"));
+    let record = disk.list(owner.dir.path()).unwrap().records.remove(0);
+    let thread = Thread::new(record, None, Model::default());
+    assert_eq!(thread.state(), State::CutOff);
+    assert!(thread.summary().unread);
+}
+
+#[test]
+fn a_list_can_tell_what_a_thread_is_doing_and_what_was_left_in_it() {
+    let mut owner = Owner::new(&replay(TEXT, &[RESULT]));
+    owner.submit("What is a git worktree?");
+    owner.run_until(|thread| !thread.record().session.turns().is_empty());
+    assert_eq!(owner.thread.summary().note.as_deref(), Some("Thinking"));
+    owner
+        .thread
+        .enqueue(&owner.catalog, "And a branch?")
+        .unwrap();
+    owner.carry_out();
+    owner.thread.keep_draft("also the footer");
+    owner.restart();
+    let summary = owner.thread.summary();
+    assert!(summary.unsent && !summary.drafted);
+    assert_eq!(summary.queued, 1);
+}

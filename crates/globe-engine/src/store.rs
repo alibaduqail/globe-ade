@@ -515,6 +515,8 @@ impl History {
         }
         // Without one, an empty transcript could be saved over the real one.
         let outline = record.outline.take().ok_or_else(|| invalid("No outline"))?;
+        // Nobody has seen how that ended.
+        record.unread |= outline.cut_off();
         record.outline = Some(outline.settled());
         // A new thread has no events. A crash can leave it with its first ones
         // before `meta.json` says so, and an empty thread is not listed.

@@ -3,7 +3,7 @@ use crate::{accounts::Provider, models::Model, thread::Queue};
 use globe_core::{
     git::Worktree,
     runtime::Permissions,
-    session::{Session, SessionId, TurnState},
+    session::{Outcome, Session, SessionId, TurnState},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -134,6 +134,9 @@ pub struct Origin {
 pub(crate) struct Outline {
     turns: usize,
     last: Option<TurnState>,
+    /// Why the last turn was cut off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
 }
 
 impl Outline {
@@ -142,7 +145,15 @@ impl Outline {
         Self {
             turns: turns.len(),
             last: turns.last().map(|turn| turn.state.clone()),
+            reason: turns.last().and_then(|turn| turn.reason.clone()),
         }
+    }
+
+    /// Globe went away in the middle of the last turn.
+    pub fn cut_off(&self) -> bool {
+        self.last.as_ref().is_some_and(|last| {
+            !matches!(last, TurnState::Finished(_)) && last.without_process() == Outcome::Abandoned
+        })
     }
 
     /// As it is once nothing runs any more.
@@ -169,6 +180,9 @@ pub struct Record {
     /// Done for now. The next prompt reopens the thread.
     #[serde(default)]
     pub settled: bool,
+    /// Something ended that the user has not seen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) unread: bool,
     /// When the thread last sent a prompt, finished a turn or was reopened.
     /// Zero means unknown, and loading replaces it with the file's time.
     #[serde(default)]
@@ -214,6 +228,7 @@ impl Record {
             archived: false,
             pinned: false,
             settled: false,
+            unread: false,
             updated_ms: 0,
             draft: String::new(),
             queue: Queue::default(),
@@ -288,6 +303,24 @@ impl Record {
             Some(outline) => outline.last.as_ref(),
             None => self.session.turns().last().map(|turn| &turn.state),
         }
+    }
+
+    /// Why the last turn was cut off, if it was and somebody knew.
+    pub(crate) fn cut_off_reason(&self) -> Option<&str> {
+        match &self.outline {
+            Some(outline) => outline.reason.as_deref(),
+            None => self.session.turns().last()?.reason.as_deref(),
+        }
+    }
+
+    /// The last turn did not get to its end, so there is something left to do.
+    pub(crate) fn unfinished(&self) -> bool {
+        matches!(
+            self.last_turn(),
+            Some(TurnState::Finished(
+                Outcome::Abandoned | Outcome::Failed { .. }
+            ))
+        )
     }
 
     pub fn untitled(&self) -> bool {

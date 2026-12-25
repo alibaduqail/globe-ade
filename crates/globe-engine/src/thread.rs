@@ -15,13 +15,17 @@ use crate::{
 use checkout::Purpose;
 use globe_core::{
     git::{Checked, Workspace, Worktree},
+    readable,
     runtime::{ACCOUNTS, Runtime, Settings, Update},
-    session::{BlockId, Command, Decision, Event, Grant, Outcome, Session, Status, TurnState},
+    session::{
+        BlockId, Command, Decision, Event, Grant, Outcome, Session, Status, Turn, TurnState,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -107,6 +111,15 @@ pub struct Summary<'a> {
     /// Busy, or with something in the background that ends with the agent.
     pub at_work: bool,
     pub can_settle: bool,
+    /// What it asks, the step it is on or why its last reply failed.
+    pub note: Option<Cow<'a, str>>,
+    /// A thread that has started holds text the user has not sent.
+    pub unsent: bool,
+    /// How many prompts wait for a reply to end, or for the user.
+    pub queued: usize,
+    /// See [`Record::updated_ms`].
+    pub used_ms: u64,
+    pub model: Cow<'a, Model>,
 }
 
 impl Summary<'_> {
@@ -119,6 +132,8 @@ impl Summary<'_> {
         Summary {
             title: self.title.into_owned().into(),
             branch: self.branch.map(|branch| branch.into_owned().into()),
+            note: self.note.map(|note| note.into_owned().into()),
+            model: Cow::Owned(self.model.into_owned()),
             ..self
         }
     }
@@ -244,8 +259,6 @@ pub struct Thread {
     /// Whether the project was found in a Git repository.
     repository: bool,
     held: bool,
-    /// A turn ended since [`Thread::mark_read`].
-    unread: bool,
     /// What went wrong with the agent, its folder or a prompt.
     error: Option<String>,
     /// The error that says the worktree is gone. See [`Thread::folder_gone`].
@@ -287,7 +300,6 @@ impl Thread {
             opening: false,
             preparing: None,
             held: false,
-            unread: false,
             error: None,
             gone: None,
             no_commit: false,
@@ -506,11 +518,62 @@ impl Thread {
             settled: self.settled(),
             drafted: self.record.drafted() && self.open() && !self.busy(),
             vacant: self.vacant(),
-            unread: self.unread,
+            unread: self.record.unread,
             needs_attention: self.needs_attention(),
             busy: self.busy(),
             at_work: self.at_work(),
             can_settle: self.can_settle(),
+            note: self.note(),
+            unsent: !self.record.unsent() && !self.record.draft.trim().is_empty(),
+            queued: self.record.queue.len(),
+            used_ms: self.record.updated_ms,
+            model: Cow::Borrowed(self.active_choice()),
+        }
+    }
+
+    /// See [`Summary::note`].
+    fn note(&self) -> Option<Cow<'_, str>> {
+        if let Some(step) = self.preparing() {
+            return Some(step.into());
+        }
+        let session = &self.record.session;
+        let status = session.status();
+        let asked = session.requests().first();
+        let asked = asked.filter(|_| status == Status::WaitingOnUser && self.pending.is_none());
+        if let Some(request) = asked {
+            let folder = self.working_directory();
+            return Some(readable::asks(&request.ask, &[&folder]).into());
+        }
+        if self.replying() {
+            if let Some(retry) = session.retry() {
+                return Some(retry.reason.as_str().into());
+            }
+            let open = |turn: &&Arc<Turn>| !matches!(turn.state, TurnState::Finished(_));
+            let Some(turn) = session.turns().iter().rev().take_while(open).last() else {
+                return Some("Starting".into());
+            };
+            let folder = self.working_directory();
+            return Some(readable::step(turn, &[&folder]).into());
+        }
+        if let Some(error) = &self.error {
+            return Some(readable::line(error).into());
+        }
+        if self.save_error {
+            return Some("Couldn’t save this thread".into());
+        }
+        if let Some(task) = session.background().first() {
+            return Some(readable::line(&task.description).into());
+        }
+        match self.record.last_turn() {
+            Some(TurnState::Finished(Outcome::Failed { errors })) => Some(match errors.first() {
+                Some(error) => readable::line(error).into(),
+                None => "The reply failed".into(),
+            }),
+            Some(TurnState::Finished(Outcome::Abandoned)) => {
+                let reason = self.record.cut_off_reason();
+                Some(reason.unwrap_or("The reply was cut off").into())
+            }
+            _ => None,
         }
     }
 
@@ -559,7 +622,11 @@ impl Thread {
 
     /// Returns whether there was anything unread.
     pub fn mark_read(&mut self) -> bool {
-        std::mem::take(&mut self.unread)
+        let unread = std::mem::take(&mut self.record.unread);
+        if unread {
+            self.save();
+        }
+        unread
     }
 
     pub fn rename(&mut self, name: &str) -> Result<(), Refusal> {
@@ -613,14 +680,17 @@ impl Thread {
     }
 
     /// Settles a thread that nobody has used for a week, or a new one that has
-    /// a worktree and no text. `in_use` is the owner's reason to keep it, such as
+    /// a worktree and no text. One with something left to do or to read stays, or
+    /// it would be gone from view for the one person who has to go on with it.
+    /// `in_use` is the owner's reason to keep it, such as
     /// an open terminal. This skips the save, because the next
     /// launch reaches the same answer. Returns whether it did.
     pub fn settle_if_idle(&mut self, now_ms: u64, in_use: bool) -> bool {
         let idle = self.open()
             && (self.record.bare() || self.record.idle(now_ms))
             && !self.at_work()
-            && !self.unread
+            && !self.record.unread
+            && !self.record.unfinished()
             && !in_use
             && self.record.draft.trim().is_empty()
             && self.record.queue.is_empty();
@@ -633,7 +703,7 @@ impl Thread {
     fn settle(&mut self) {
         // The next prompt starts a new process and resumes the same session.
         self.agent = None;
-        self.unread = false;
+        self.record.unread = false;
         self.record.settled = true;
     }
 
@@ -994,6 +1064,9 @@ impl Thread {
         if !self.left_running() {
             self.error.take_if(|error| error == prompts::LEFT_RUNNING);
         }
+        let ended = active && !self.replying();
+        let goes_on = completed && !self.record.queue.is_empty() && !self.record.queue.paused;
+        self.record.unread |= ended && !goes_on;
         // The owner calls [`Thread::save_if_dirty`] when it is due and the agent pauses.
         if self.dirty && (checkpoint || self.last_save.elapsed() >= SAVE_EVERY) {
             self.save()
@@ -1007,13 +1080,43 @@ impl Thread {
                 // The agent may have changed the branch.
                 self.look();
             }
-            self.unread = true;
+            if !self.record.unread {
+                self.record.unread = true;
+                self.dirty = true;
+            }
         }
         if before != (self.state(), self.at_work()) || checkpoint {
             self.changed();
             other = true;
         }
         streamed.filter(|_| !other)
+    }
+
+    /// Says why the reply, or the question in it, ends now. The user did not
+    /// stop it and may not remember it, so it counts as unread.
+    fn close_early(&mut self) {
+        let session = &self.record.session;
+        let asked = match session.status() {
+            Status::WaitingOnUser => true,
+            Status::Working => false,
+            _ => return,
+        };
+        let known = session.turns().last().is_some_and(|t| t.reason.is_some());
+        if session.turn_open() && !known {
+            let reason = match asked {
+                true => "Closed before you answered.",
+                false => "Closed before the reply ended.",
+            };
+            let model = self.active_choice().clone();
+            self.record_event(
+                Event::CutOff {
+                    reason: reason.into(),
+                },
+                &model,
+            );
+        }
+        self.record.unread = true;
+        self.dirty = true;
     }
 
     /// Stops the agent and keeps everything it said. Nothing is left to carry out.
@@ -1036,6 +1139,7 @@ impl Thread {
                     self.record_event(event, &agent.model);
                 }
             }
+            self.close_early();
             // A process stopped this way says no last word. Loading the file
             // would add the end for it, so add it now, or a watcher keeps a
             // reply that still streams.

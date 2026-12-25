@@ -13,7 +13,11 @@ use std::path::{Component, Path};
 
 use serde_json::Value;
 
-use crate::{claude, runtime::codex, session::Grant};
+use crate::{
+    claude,
+    runtime::codex,
+    session::{Ask, Grant, ItemContent, ToolInput, Turn},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
@@ -234,9 +238,70 @@ pub fn tally<'a>(calls: impl IntoIterator<Item = (Work, &'a [String])>) -> Strin
     line
 }
 
+/// What the agent asks, as one short question. It only tells threads apart in a
+/// list. The user answers what [`blocks`] shows.
+pub fn asks(ask: &Ask, folders: &[&Path]) -> String {
+    let (tool, input, description) = match ask {
+        Ask::Question { questions, .. } => {
+            let first = questions.first().map(|question| line(&question.text));
+            return first.unwrap_or_else(|| "Has a question".into());
+        }
+        Ask::Permission {
+            tool,
+            input,
+            description,
+            ..
+        } => (tool, input, description),
+    };
+    let subject = summary(input, folders);
+    let verb = match Work::of(tool) {
+        Work::Edit => "Edit",
+        Work::Command => "Run",
+        Work::Read => "Read",
+        Work::Search => "Search for",
+        Work::Web | Work::Agent | Work::Other => return format!("Use {}?", line(tool)),
+    };
+    // An agent describes a command in fewer words than the command has.
+    let said = description.as_deref().map(line).unwrap_or_default();
+    let what = match Work::of(tool) {
+        Work::Command if !said.is_empty() => said,
+        _ => format!("{verb} {subject}"),
+    };
+    format!("{}?", what.trim_end_matches(['?', '.', ' ']))
+}
+
+/// What a running turn is doing now. It changes with the step, not with each
+/// word that arrives.
+pub fn step(turn: &Turn, folders: &[&Path]) -> String {
+    // Calls that run at the same time are the last ones, so a long turn costs
+    // no more than a short one.
+    let underway = turn.items.iter().rev().take(16).find_map(|item| {
+        let ItemContent::ToolCall(call) = &item.content else {
+            return None;
+        };
+        (call.result.is_none() && !call.refused()).then_some(call)
+    });
+    let Some(call) = underway else {
+        let writes = turn.items.last().map(|item| &item.content);
+        return match writes {
+            Some(ItemContent::Text(_)) => "Writing".into(),
+            _ => "Thinking".into(),
+        };
+    };
+    let subject = match &call.input {
+        ToolInput::Complete(input) => summary(input, folders),
+        ToolInput::Partial(_) => String::new(),
+    };
+    match Work::of(&call.name).verb(Went::Underway) {
+        Some(verb) => format!("{verb} {subject}").trim_end().to_owned(),
+        None if subject.is_empty() => format!("Using {}", line(&call.name)),
+        None => subject,
+    }
+}
+
 /// The first line of `text` that says something, with its spaces collapsed so
 /// that they can't push anything to another part of the row.
-fn line(text: &str) -> String {
+pub fn line(text: &str) -> String {
     const LONGEST: usize = 200;
     let mut lines = text.lines().filter(|line| !line.trim().is_empty());
     let Some(first) = lines.next() else {
@@ -457,11 +522,68 @@ fn changed(out: &mut Vec<Block>, change: codex::items::Change, folders: &[&Path]
 
 #[cfg(test)]
 mod tests {
-    use super::{Block, Tone, Work, blocks, summary, tally, visible};
+    use super::{Block, Tone, Work, asks, blocks, step, summary, tally, visible};
+    use crate::session::{Ask, BlockContent, Command, Event, Session};
     use serde_json::{Value, json};
     use std::path::Path;
 
     const FOLDER: &str = "/work/tree";
+
+    #[test]
+    fn a_request_is_one_short_question() {
+        let ask = |tool: &str, input: Value, description: Option<&str>| {
+            let ask = Ask::Permission {
+                tool: tool.into(),
+                input,
+                description: description.map(Into::into),
+                grants: Vec::new(),
+            };
+            asks(&ask, &[Path::new(FOLDER)])
+        };
+        let command = json!({"command": "cargo test --locked"});
+        assert_eq!(
+            ask("Bash", command.clone(), Some("Run tests")),
+            "Run tests?"
+        );
+        assert_eq!(ask("Bash", command, None), "Run cargo test --locked?");
+        let file = json!({"file_path": "/work/tree/src/hours.ts"});
+        // The CLI describes an edit by the file's name, which says less.
+        assert_eq!(ask("Write", file, Some("hours.ts")), "Edit src/hours.ts?");
+        assert_eq!(
+            ask("mcp__mail__send", json!({}), None),
+            "Use mcp__mail__send?"
+        );
+        let question = json!({"Question": {
+            "questions": [{"text": "Which closing time?", "header": null, "options": [], "multi_select": false}],
+            "input": {},
+        }});
+        let question: Ask = serde_json::from_value(question).unwrap();
+        assert_eq!(asks(&question, &[]), "Which closing time?");
+    }
+
+    #[test]
+    fn a_step_changes_with_the_work_and_not_with_each_word() {
+        let mut session = Session::new();
+        session.apply(Event::Sent(Command::Prompt("Go".into())));
+        let now = |session: &Session| step(&session.turns()[0], &[Path::new(FOLDER)]);
+        assert_eq!(now(&session), "Thinking");
+        let mut say = |number: u64, content: BlockContent| {
+            session.apply(Event::BlockCompleted {
+                block: serde_json::from_value(number.into()).unwrap(),
+                content,
+                aborted: false,
+            });
+            now(&session)
+        };
+        assert_eq!(say(1, BlockContent::Text("I will look".into())), "Writing");
+        let read = json!({"ToolCall": {
+            "call": "c1", "name": "Read", "input": {"file_path": "/work/tree/a.rs"},
+        }});
+        assert_eq!(
+            say(2, serde_json::from_value(read).unwrap()),
+            "Reading a.rs"
+        );
+    }
 
     /// Each block as one string, such as `timeout: 5` or `removed| - old`.
     fn shown(input: Value) -> Vec<String> {

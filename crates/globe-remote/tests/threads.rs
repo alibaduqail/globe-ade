@@ -90,6 +90,32 @@ fn the_list_follows_the_threads() {
     entry(&mut phone, &|m| m["thread"]["unread"] == false);
 }
 
+/// The desk shows each step of an agent. A phone on a slow link is only told what
+/// it can show.
+#[test]
+fn a_phone_is_not_told_the_same_about_a_thread_twice() {
+    let computer = Computer::new(&replay(ALLOW, &[]));
+    let (mut phone, _) = computer.pair();
+    let watch = phone.send("watch_threads", Value::Null);
+    phone.reply(&watch);
+    let space = phone.next()["spaces"][0]["id"].clone();
+    let fields = json!({"space": space, "text": "Create hello.txt", "settings": settings()});
+    let started = phone.result("start_thread", fields);
+    let thread = started["thread"].as_str().unwrap().to_owned();
+    let mut told = Vec::new();
+    while told.last().is_none_or(|t: &Value| t["state"] != "done") {
+        let entry = phone.find(|m| m["type"] == "put_thread")["thread"].clone();
+        if entry["state"] == "waiting" && entry != *told.last().unwrap_or(&Value::Null) {
+            let mut watched = phone.watch_thread(&thread, None);
+            let request = watched.request(&mut phone);
+            let allow = answer(&thread, &request, json!({"kind": "allow"}));
+            phone.result("answer", allow);
+        }
+        told.push(entry);
+    }
+    assert!(told.windows(2).all(|pair| pair[0] != pair[1]), "{told:#?}");
+}
+
 #[test]
 fn a_permission_shows_its_exact_input_and_only_the_first_answer_counts() {
     let computer = Computer::new(&replay(ALLOW, &[]));

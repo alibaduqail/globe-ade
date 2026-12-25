@@ -29,6 +29,7 @@ use globe_protocol::{
     },
 };
 use std::{
+    collections::HashMap,
     convert::Infallible,
     net::{Shutdown, TcpStream},
     pin::Pin,
@@ -86,6 +87,9 @@ enum Event {
 
 struct ListWatch {
     id: MessageId,
+    /// What the phone has of each thread. The engine also says things about one
+    /// that a phone isn't told, such as each step.
+    sent: HashMap<protocol::ThreadId, protocol::Thread>,
     pushes: Pin<Box<Receiver<ListChange>>>,
 }
 
@@ -289,8 +293,7 @@ impl Connection<'_> {
                 // The phone reconnects and catches up.
                 Event::Listed(index, change) => {
                     let change = change.ok_or(Close::Now)?;
-                    let watch = self.lists[index].id.clone();
-                    if let Some(message) = self.listed(watch, change) {
+                    if let Some(message) = self.listed(index, change) {
                         self.push(message).await?;
                     }
                 }
@@ -633,28 +636,33 @@ impl Connection<'_> {
         let watch = self.shared.engine.watch_threads();
         let catalog = self.shared.engine.models();
         let spaces = watch.spaces.iter();
+        // The app lists no archived thread, and a long history of them
+        // would hold up everything after it on a slow link.
+        let threads: Vec<_> = watch
+            .threads
+            .iter()
+            .filter(|listed| !listed.summary.archived)
+            .filter_map(convert::listed)
+            .collect();
+        let sent = threads.iter().map(|t| (t.id.clone(), t.clone())).collect();
         let list = HostMessage::List {
             watch: id.clone(),
             spaces: spaces
                 .filter_map(|space| convert::space(space, &catalog))
                 .collect(),
-            // The app lists no archived thread, and a long history of them
-            // would hold up everything after it on a slow link.
-            threads: watch
-                .threads
-                .iter()
-                .filter(|listed| !listed.summary.archived)
-                .filter_map(convert::listed)
-                .collect(),
+            threads,
         };
         self.lists.push(ListWatch {
             id: id.clone(),
+            sent,
             pushes: Box::pin(watch.changes),
         });
         vec![HostMessage::reply(id, Response::Done), list]
     }
 
-    fn listed(&self, watch: MessageId, change: ListChange) -> Option<HostMessage> {
+    fn listed(&mut self, index: usize, change: ListChange) -> Option<HostMessage> {
+        let list = &mut self.lists[index];
+        let watch = list.id.clone();
         Some(match change {
             ListChange::Space(space) => HostMessage::PutSpace {
                 watch,
@@ -664,14 +672,19 @@ impl Connection<'_> {
                 watch,
                 space: space.try_into().ok()?,
             },
-            ListChange::Thread(listed) => HostMessage::PutThread {
-                watch,
-                thread: convert::listed(&listed)?,
-            },
-            ListChange::ThreadRemoved(thread) => HostMessage::RemoveThread {
-                watch,
-                thread: thread.try_into().ok()?,
-            },
+            ListChange::Thread(listed) => {
+                let thread = convert::listed(&listed)?;
+                let before = list.sent.insert(thread.id.clone(), thread.clone());
+                if before.as_ref() == Some(&thread) {
+                    return None;
+                }
+                HostMessage::PutThread { watch, thread }
+            }
+            ListChange::ThreadRemoved(thread) => {
+                let thread = thread.try_into().ok()?;
+                list.sent.remove(&thread);
+                HostMessage::RemoveThread { watch, thread }
+            }
         })
     }
 

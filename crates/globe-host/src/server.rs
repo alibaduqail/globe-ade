@@ -49,8 +49,8 @@ pub enum Ask {
     Add(PathBuf),
     Remove {
         folder: PathBuf,
-        /// Also when agents work there, which stops them.
-        stop: bool,
+        /// The turns that the person agreed to stop.
+        confirmed: Vec<(String, usize)>,
     },
     /// Each [`connect::Status`] from now on, until the asker is gone.
     Follow,
@@ -64,7 +64,7 @@ pub enum Answer {
     /// Whether that changed anything.
     Done(bool),
     /// So many agents work in the space, which stays.
-    Working(usize),
+    Working(Vec<(String, usize)>),
     Failed(String),
     Connect(connect::Status),
 }
@@ -263,7 +263,7 @@ impl Server {
                 Answer::Accounts(accounts())
             }
             Ask::Add(folder) => self.change(|spaces| spaces.add(&folder)),
-            Ask::Remove { folder, stop } => self.remove(&folder, stop),
+            Ask::Remove { folder, confirmed } => self.remove(&folder, &confirmed),
             Ask::Connect(ask) => {
                 connect.ask(ask);
                 Answer::Done(true)
@@ -302,6 +302,10 @@ impl Server {
 
     fn change(&self, change: impl FnOnce(&mut Spaces) -> Result<bool, String>) -> Answer {
         let _spaces = hold(&self.spaces);
+        self.change_locked(change)
+    }
+
+    fn change_locked(&self, change: impl FnOnce(&mut Spaces) -> Result<bool, String>) -> Answer {
         let changed = Spaces::open(&self.data).and_then(|mut spaces| {
             let changed = change(&mut spaces)?;
             self.show(&spaces);
@@ -311,26 +315,33 @@ impl Server {
     }
 
     /// Takes a space off the list and closes its threads, which stay saved.
-    fn remove(&self, folder: &Path, stop: bool) -> Answer {
-        let of_space = || {
-            let threads = self.engine.watch_threads().threads;
-            let threads = threads
-                .into_iter()
-                .filter_map(|t| self.engine.thread(&t.id));
-            threads.filter(|thread| thread.read(|t| t.record().project == folder))
-        };
-        let working = of_space().filter(|thread| thread.busy()).count();
-        if working > 0 && !stop {
-            return Answer::Working(working);
-        }
-        // Off the list first, so that nobody starts a thread there meanwhile.
-        let answer = self.change(|spaces| spaces.remove(folder));
-        if matches!(answer, Answer::Done(true)) {
-            for thread in of_space() {
-                thread.close();
+    fn remove(&self, folder: &Path, confirmed: &[(String, usize)]) -> Answer {
+        let _spaces = hold(&self.spaces);
+        self.engine.with_project_threads(folder, |threads| {
+            let working = threads.iter().filter_map(|handle| {
+                handle.read(|thread| {
+                    if !thread.busy() {
+                        return None;
+                    }
+                    let turns = thread.record().session.turns();
+                    let running = turns.iter().rposition(|turn| {
+                        matches!(turn.state, globe_core::session::TurnState::Running { .. })
+                    });
+                    Some((handle.id().to_owned(), running.unwrap_or(turns.len())))
+                })
+            });
+            let working: Vec<_> = working.collect();
+            if working.iter().any(|turn| !confirmed.contains(turn)) {
+                return Answer::Working(working);
             }
-        }
-        answer
+            let answer = self.change_locked(|spaces| spaces.remove(folder));
+            if matches!(answer, Answer::Done(true)) {
+                for thread in threads {
+                    thread.close();
+                }
+            }
+            answer
+        })
     }
 }
 
@@ -476,5 +487,48 @@ mod tests {
         follower.join().unwrap();
         assert!(left.is_ok(), "the disconnected follower is still waiting");
         assert_eq!(followers, 0);
+    }
+    #[test]
+    fn removing_a_project_asks_again_when_another_agent_has_started() {
+        use globe_engine::{archive::Worker, history::Record, thread::Action};
+
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().canonicalize().unwrap();
+        let program = folder.join("agent");
+        globe_testing::script(&program, "#!/bin/sh\nexec cat >/dev/null\n");
+        let mut server = idle_server();
+        server.data = folder.join("data");
+        std::fs::create_dir(&server.data).unwrap();
+        server.engine = Engine::new(Some(Worker::start(server.data.clone())));
+        server.engine.use_program(program);
+        let project = folder.join("project");
+        std::fs::create_dir(&project).unwrap();
+        assert!(matches!(
+            server.change(|spaces| spaces.add(&project)),
+            Answer::Done(true)
+        ));
+        let start = || {
+            let thread = server
+                .engine
+                .adopt(Record::new(project.clone()), Model::default());
+            thread.desk(Action::Submit("Go".into())).unwrap();
+            assert!(thread.read(|thread| thread.busy()));
+        };
+
+        let working = |confirmed: &[_]| match server.remove(&project, confirmed) {
+            Answer::Working(turns) => turns,
+            _ => Vec::new(),
+        };
+        start();
+        let first = working(&[]);
+        assert_eq!(first.len(), 1);
+        start();
+        let both = working(&first);
+        assert_eq!(both.len(), 2);
+        assert_eq!(server.engine.spaces().len(), 1);
+        assert!(matches!(server.remove(&project, &both), Answer::Done(true)));
+        assert_eq!(server.engine.working(), 0);
+        assert!(server.engine.spaces().is_empty());
+        server.engine.shutdown();
     }
 }

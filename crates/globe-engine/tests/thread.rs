@@ -66,9 +66,16 @@ impl Owner {
                         let saved = matches!(reply.recv_blocking(), Ok(Ok(())));
                         self.thread.saved(saved);
                     }
+                    Effect::Open(archive, transcript) => {
+                        let read = archive.open(transcript);
+                        self.thread.opened(&self.catalog, read);
+                    }
                     Effect::Sent(text) => self.sent.push(text),
                     Effect::Record(_) => panic!("no remote client asked"),
-                    Effect::Changed | Effect::Taken { .. } | Effect::Declined(_) => {}
+                    Effect::Changed
+                    | Effect::Opened
+                    | Effect::Taken { .. }
+                    | Effect::Declined(_) => {}
                     Effect::Check(_) | Effect::Create(_) | Effect::Moved | Effect::Ready(_) => {
                         panic!("a folder outside Git needs no step")
                     }
@@ -82,12 +89,21 @@ impl Owner {
         self.thread.shutdown();
         self.worker.finish();
         let support = self.dir.path().join("support");
-        let saved = History::new(support.clone()).load(self.dir.path()).unwrap();
         self.worker = Worker::start(support);
+        let listing = self.worker.archive.load(self.dir.path().into(), None);
+        let saved = listing.recv_blocking().unwrap().unwrap().records;
         let archive = Some(self.worker.archive.clone());
         self.thread = Thread::new(saved[0].clone(), archive, Model::default());
         self.thread.use_program(self.dir.path().join("replay"));
         self.agent = None;
+    }
+
+    /// Reads the transcript, as showing the thread does.
+    fn open(&mut self) {
+        assert!(!self.thread.record().opened());
+        self.thread.open_transcript();
+        self.carry_out();
+        assert!(self.thread.record().opened());
     }
 
     fn submit(&mut self, text: &str) {
@@ -191,6 +207,7 @@ fn a_queued_prompt_survives_a_restart_and_waits_for_the_user() {
     owner.carry_out();
     owner.run_until(|thread| thread.queue().len() == 1);
     owner.restart();
+    owner.open();
     // The first one has its turn, so it does not wait any more.
     assert_eq!(owner.thread.queue().preview(), Some("And a tag?"));
     let turn = owner.thread.record().session.turns().last().unwrap();
@@ -221,6 +238,7 @@ fn a_queued_prompt_that_went_out_as_globe_quit_does_not_wait_too() {
         std::thread::yield_now();
     }
     owner.restart();
+    owner.open();
     assert_eq!(owner.thread.record().session.turns().len(), 2);
     assert!(owner.thread.queue().is_empty());
 }

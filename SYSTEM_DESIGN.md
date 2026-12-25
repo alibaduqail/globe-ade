@@ -79,7 +79,7 @@ Most sections separate what the code does today, marked **Now**, from the planne
                   +--------------------------------------------------------------------+
 ```
 
-The data dir is `dirs::config_dir()` joined with `Globe ADE`. On macOS that is `~/Library/Application Support/Globe ADE`. On Linux it is `~/.config/Globe ADE`. It holds `spaces.json`, `threads/v1/` and `worktrees/`.
+The data dir is `dirs::config_dir()` joined with `Globe ADE`. On macOS that is `~/Library/Application Support/Globe ADE`. On Linux it is `~/.config/Globe ADE`. It holds `spaces.json`, `threads/` and `worktrees/`.
 
 ---
 
@@ -115,7 +115,7 @@ The scale target is about 10 times a heavy user today: 1,500 threads, 5 GB of tr
 | **UI thread work per save** | Under 1 ms, whatever the thread length | A save shares the turns with the archive worker instead of copying them. It takes 0.02 ms of UI thread time for a 38 MB thread (§3). |
 | **Startup to a usable sidebar** | Under 500 ms, whatever the total transcript size | Each space parses every one of its threads at startup, archived threads included. The space on screen loads first, so with 1,500 generated threads (about 140 MB) its sidebar is ready after 31 ms of the headless benchmark. Starting the window adds a few hundred ms (§3). |
 | **Open a thread** | p95 under 300 ms for a 50 MB thread | Every thread is already in memory, because startup paid for it. |
-| **Durability** | No loss of acknowledged prompts or finished turns. At most 2 s of streamed text lost on a crash or power loss. | Not met. A crash loses everything since the last successful save. A save is asked for within 2 s of the first unsaved text, also when the agent then goes quiet. A checkpoint (prompt queued or sent, turn started, request opened, turn finished, process exited) queues a save at once, but that save waits behind other archive jobs, including worktree creation. A crash can therefore lose an acknowledged prompt or a finished turn. Text that an agent writes after Globe crashes never reaches Globe's transcript. |
+| **Durability** | No loss of acknowledged prompts or finished turns. At most 2 s of streamed text lost on a crash or power loss. | Not met. A save is asked for within 2 s of the first unsaved text, also when the agent then goes quiet, and adds only what is new. A checkpoint (prompt queued or sent, turn started, request opened, turn finished, process exited) queues a save at once. But a save waits behind other archive jobs, including worktree creation, so a crash during a slow checkout can lose an acknowledged prompt or a finished turn. Text that an agent writes after Globe crashes never reaches Globe's transcript. |
 | **Disk writes while streaming** | Proportional to the bytes streamed | Proportional to the thread size times the save count: about 19 MB/s for a 38 MB thread (§3). |
 | **Concurrent agents** | 10 running at once without UI slowdown. An idle agent holds no process. | A chat keeps its CLI process until the process exits, the chat is settled or archived, or Globe quits. There is no limit. |
 | **Availability** | Globe works offline, except for the agents' own model calls. | Met. |
@@ -136,9 +136,9 @@ Globe has no usage data yet. When these numbers were taken, on 2026-12-21, there
 | Snapshot cost, 38 MB thread | serialize 37 ms, write and fsync 24 to 32 ms, parse 39 ms | Measured on an Apple M3 Pro with a release build, median of 7 runs, in two runs. The benchmark built a `Session` with `Session::import_exchange` and timed `serde_json::to_vec`, a write with `sync_all`, and `serde_json::from_slice`. The session held text only. Real sessions hold many small JSON values for tool input, so real parse costs are higher. |
 | Snapshot cost, 5 MB thread | serialize 5 ms, write and fsync 8 to 10 ms, parse 5 ms | Same benchmark. |
 | UI thread work per save, 38 MB thread | 0.02 ms, down from 3.6 ms when each save cloned the text | Thread CPU time of `Thread::save` on an Apple M2 with a release build, median of 5 saves, middle of 3 runs, on 2026-12-22. The thread had 600 turns of text. |
-| Disk writes while one large thread streams | about 19 MB/s, or 68 GB per hour | `Thread::receive` rewrites the 38 MB snapshot about every 2 s while text keeps arriving. Inferred from the measured size and the code. |
-| Archive worker load | about 65 ms per save of a 38 MB thread, or 3% of one core for each large streaming thread | Serialize plus write, every 2 s. All saves share the one archive thread. Its queue is unbounded. Queued saves share every turn and block that has not changed since. |
-| Startup parse | at least 0.4 s and 410 MB resident now, at least 5 s and 5 GB at the target | Parse ran at about 1 GB/s in the benchmark. Every space loads every thread at startup. Inferred lower bound. |
+| Disk writes while one large thread streams | the new text and about 60 bytes per chunk, with a new snapshot each time the log outgrows the last one | Before the log, every save rewrote the transcript: about 19 MB/s for a 38 MB thread. |
+| Archive worker load | 1.2 ms of CPU time per save of a 38 MB thread, down from 42 to 49 ms | Median of 5 saves of one new prompt on an Apple M2 with a release build, in two alternating runs of each build on 2026-12-24, while the machine did other work. The save took 10 to 12 ms from asking to done, down from 66 to 81 ms, and most of that is the sync. |
+| Listing threads at startup | 15 to 44 ms for 320 real threads in 28 projects | Reads only `meta.json`. Measured on an Apple M2 with the test profile, two runs on 2026-12-25. Reading every transcript, as before, takes at least 5 s and 5 GB at the target scale. |
 | Memory per agent process | 160 to 200 MB resident | Two `claude` processes on one Mac, sampled once with `ps` on 2026-12-21. This is a sample, not a profile. |
 | Ten idle agents | about 2 GB resident | 10 times 200 MB. Inferred. |
 | Memory of an agent host with no UI | 1.6 MiB with no agents, 4.6 MiB with 10, 12.4 MiB with 50 | Measured on an Apple M3 Pro with a release build, one run each. The test process used `globe_core::runtime` to supervise fake agents that only sleep. It held no transcripts, so a real host uses more. |
@@ -149,11 +149,11 @@ Globe has no usage data yet. When these numbers were taken, on 2026-12-21, there
 
 **Verdict:** One machine is enough at the target scale. The limits come from the storage design and the process lifecycle, not from hardware.
 
-1. Each save rewrites the whole transcript, so the cost grows with thread length.
-2. Startup parses every transcript of every project and keeps all of them in memory.
+1. A save adds only what is new (§4.3, item 2). Before that, its cost grew with thread length.
+2. A list reads no transcript (§4.3, item 1). Before that, startup parsed all of them and kept them in memory. An opened one still stays in memory.
 3. Globe never reclaims agent processes or worktrees.
 
-§4.3 removes each limit without a database or a new dependency.
+§4.3 removes the last one too, without a database or a new dependency.
 
 **Where the memory goes.** Rust keeps Globe's own share small. It does not change the agents' share, because each agent is a separate CLI process that Globe doesn't write. With 10 agents, the CLIs use about 2 GB and Globe uses a small fraction of that. Ending idle agents (§4.3, item 3) saves more memory than any change to Globe's own code.
 
@@ -200,15 +200,19 @@ Globe has no usage data yet. When these numbers were taken, on 2026-12-21, there
 
 Four changes remove the limits from §3. §4.4 then moves the agents and the archive worker out of the window's process. Each change ships on its own and ends with a test that proves it.
 
-1. **Thread store v2: metadata apart from the transcript, and transcripts loaded on open.** Each thread gets a directory. A small `meta.json` holds the title, settled and archive state, pin, draft, model, effort, permissions, sources, worktree, origin, `updated_ms` and turn count. The sidebar reads only the `meta.json` files. A chat loads its transcript when the user opens it. Unload transcripts from memory only after a measurement shows memory pressure.
-2. **Append-only event log with compaction.** `Session` already folds numbered events (§5.1), so store the events instead of the whole session. The thread buffers the events since its last flush and sends only those to the archive worker. The worker appends them to `events.jsonl`, one `{"seq": n, "event": ...}` object per line. The worker compacts on its own thread. When the log grows larger than the snapshot, the worker reads `snapshot.json`, replays the log, writes a new snapshot with a temporary file and a rename, then truncates the log. Load reads the snapshot and replays each event whose `seq` is at or above the snapshot's next sequence number, so every crash point converges (§8).
-   - Keep one row per event, and never merge rows. `Session::apply` numbers each event it applies, so a merged row leaves `next_seq` too low, and a crash before the truncate then replays text twice (§8).
-   - Flush on a timer that starts when the first unsaved event arrives, so text reaches the disk within 2 s even if the agent goes quiet. Flush a checkpoint event at once. A prompt or a finished turn counts as acknowledged only after its row is synced to disk.
-   - Create worktrees on a different thread, so that a slow checkout can't delay an append.
-   - UI thread work per save becomes proportional to the new events.
-   - Disk writes become proportional to the log's bytes. Each row adds about 60 bytes to its chunk of text. Compaction runs only after the log outgrows the snapshot, so it adds at most about twice the log's bytes.
-   - Each queued archive job holds only new events, so queue memory follows the stream rate.
-   - The change needs `Serialize` and `Deserialize` on `Event` and the types it holds. It needs no new mutation API, because replay calls `Session::apply`.
+1. **Thread store v2: metadata apart from the transcript, and transcripts loaded on open. Built.** Each thread has a folder. A small `meta.json` holds the title, settled and archive state, pin, draft, queue, model, effort, permissions, sources, worktree, origin and `updated_ms`, with an outline of the transcript: how many turns it has and how the last one ended. A list reads only the `meta.json` files, so its cost doesn't depend on how long the transcripts are. `Record::outline` stands in for the transcript until it is read, and a save of such a record writes only `meta.json`.
+   - A chat reads its transcript when it is first shown. The thread on screen at launch comes with its transcript, so that the first frame shows it.
+   - The transcript is read on a thread of its own, because the archive worker may be busy with a worktree. Reading changes nothing on disk, so it needs no turn.
+   - A prompt to a thread that isn't open yet, as from a phone, waits in `Preparation::Opening` until it is.
+   - If a transcript can't be read, the thread shows why, takes no prompt and is never saved over.
+   - Transcripts stay in memory once read. Unload them only after a measurement shows memory pressure.
+2. **Append-only event log with compaction. Built.** `Session` folds numbered events (§5.1), so Globe stores the events and not only the result. The thread keeps the events since its last save and sends them to the archive worker with a cheap copy of its record. The worker adds them to `events.jsonl`, one `{"seq": n, "event": ...}` object per line. When the log would grow longer than the snapshot, and longer than 64 KiB, the worker writes a new `snapshot.json` from the record instead and ends the log. Load reads the snapshot and replays each event whose `seq` is at or above the snapshot's next sequence number, so every crash point converges (§8).
+   - One row per event, and rows are never merged. `Session::apply` numbers each event it applies, so a merged row would leave `next_seq` too low, and a crash before the log ends would then replay text twice (§8).
+   - A save falls back to a whole snapshot whenever the log can't be continued: after a failed save, after a log that couldn't be read in full, when a file is not as long as Globe left it, and when the events it was given don't follow the last one on disk. So a missed event costs one large write and never a wrong transcript.
+   - `meta.json` is ready before the transcript changes and put in place after it, so only a rename comes between a turn and what goes with it, such as the queue it left. Streamed text doesn't change it, so those saves write only the log.
+   - A save asked for by streamed text waits at most 2 s, and a checkpoint is saved at once.
+   - Each row adds about 60 bytes to its chunk of text. Snapshots add at most about twice the log's bytes.
+   - **Target:** create worktrees on a different thread. A checkout runs on the archive worker, so a slow one still delays every save.
 3. **Agent process lifecycle.** End an agent's CLI process after 10 minutes idle, when the session status is `Idle` and no request is open. The next prompt resumes the provider session with the saved id, the same way `Record::resume` resumes after a restart. Show the count of running agents in the sidebar. Add a hard limit only if 10 running agents measurably slow the UI.
 4. **Worktree lifecycle and a data dir lock.** Add a **Remove checkout** action for archived or merged threads. It runs `git worktree remove`, which refuses a dirty tree, then `git worktree prune`. Never remove a worktree that has unmerged commits or uncommitted changes without the user's confirmation. At startup, take an advisory lock on a `lock` file in the data dir, so that a second Globe instance can't write the same files or resume the same provider session. After §4.4 ships, the agent host holds this lock.
 
@@ -329,7 +333,7 @@ A post without a mention wakes nobody. It waits until an agent reads the channel
 
 ### 4.6 Build order
 
-Step 1 is done. The owner decides when the next one begins.
+Steps 1 to 3 are done. The owner decides when the next one begins.
 
 Crash safety comes before the board, because a board that can wake agents unattended makes a crash cost more.
 
@@ -348,11 +352,11 @@ Crash safety comes before the board, because a board that can wake agents unatte
 
 ### 5.1 Model type
 - [ ] **Relational**
-- [x] **Document.** A thread is a tree that Globe loads whole: turns, items and tool calls, in one file per thread.
+- [x] **Document.** A thread is a tree that Globe loads whole: turns, items and tool calls, in one folder per thread.
 - [ ] **Graph.** The project graph is derived data, held in memory.
-- [x] **Event log / event sourcing.** A `Session` is the fold of its `Event`s. **Now**, Globe stores only the folded state. **Target**, Globe stores the events and folds them on load (§4.3, item 2).
+- [x] **Event log / event sourcing.** A `Session` is the fold of its `Event`s. Globe stores a snapshot of the folded state and the events since (§4.3, item 2).
 
-**Choice and reason:** One document per thread, because every read loads one whole thread and no query crosses threads. The reducer makes an event log the natural record. Every change already goes through `Session::apply`, which numbers it.
+**Choice and reason:** One document per thread, because every read loads one whole thread and no query crosses threads. The reducer makes an event log the natural record. Every change goes through `Session::apply`, which numbers it.
 
 ### 5.2 Entities
 
@@ -361,10 +365,11 @@ Settings(projects: [Project], active, icon, sidebar_width, sidebar_collapsed)   
 Project(root PK absolute path, theme, profile: Profile, last_thread -> Record.id, used_ms)
 Profile(name, symbol, model: Model)
 Model(provider: Claude | Codex, id?, backend?)
-Record(id PK canonical UUIDv4, project FK -> Project.root, title, archived, pinned,  file: threads/v1/<UUIDv5 of project path>/<id>.json
+Record(id PK canonical UUIDv4, project FK -> Project.root, title, archived, pinned,  folder: threads/v2/<UUIDv5 of project path>/<id>/
        settled, updated_ms, draft?,
        model?, effort?, permissions: Manual | Auto | Bypass, worktree?: Worktree, origin?: Origin, sources: {turn index -> Source},
-       session: Session, deliveries: [Delivery], queue: [Queued])
+       deliveries: [Delivery], queue: [Queued], copied_ms?,
+       outline: (turns, last?: TurnState))                                           file: meta.json
 Queued(text, model, effort?, permissions, id?)      a prompt that waits for a reply to end. The queue is paused when it loads.
 Delivery(id, turn?, asked: Prompt | Queued | Thread)          a change from another client, saved before its prompt goes out
 Source(model, session?: SessionId, resolved)        the provider session that produced turns from this index on
@@ -372,7 +377,8 @@ Origin(t3, native_ids: [(Provider, id)], updated_ms, turns, branch?, linked_root
 Worktree(branch, base?, start, subdir)               checkout at worktrees/<Record.id>, or at origin.linked_root
 Agents, one line each(process id, start time)     running/<UUIDv4>.agents, one per running Globe, locked while it runs
 
-Session(next_seq, info?: SessionInfo, process, turns: [Turn], diagnostics)      open requests are not stored
+Session(next_seq, info?: SessionInfo, process, turns: [Turn], diagnostics)      file: snapshot.json. Of open requests, only the ids are stored.
+Row(seq, event: Event)                              one event since the snapshot       file: events.jsonl
 Turn(prompt?, state: Queued | Running | Finished(outcome), items: [Item])
 Item(block: BlockId, state: Streaming | Completed | Aborted, content: Text | Thinking | ToolCall)
 ToolCall(call: ToolCallId, name, input: Partial | Complete, result?: ToolResult)
@@ -394,9 +400,9 @@ Cursor(thread -> Record.id, last_seen: seq)                      which posts an 
 
 | Query | Frequency | Now | Target |
 |---|---|---|---|
-| List a space's threads for the sidebar | each space at startup, and after an import | Parse every full record in the project directory, then sort by file modification time | Read only the `meta.json` files, then sort by `updated_ms` |
-| Open a thread | each selection | Already in memory | The archive worker reads the snapshot and replays the log |
-| Save while streaming | each checkpoint, and about every 2 s while text keeps arriving | Share the turns with the worker, which rewrites the whole record | Append the new events |
+| List a space's threads for the sidebar | each space at startup, and after an import | Read only the `meta.json` files, then sort by `updated_ms` | Same |
+| Open a thread | the first time it is shown, or a phone asks for it | Read the snapshot and replay the log | Same |
+| Save while streaming | each checkpoint, and about every 2 s while text keeps arriving | Append the new events, and write a snapshot when the log outgrows the last one | Same |
 | Resume a provider session | the first prompt after a process starts | `Record::resume` takes the last `Source` from the same provider | Same |
 | Match a provider session id during an import | each import | Scan the project's records | Same, through `origin.native_ids` in `meta.json` |
 | Search text across threads | none yet | Not supported | A derived index, if F11 ships (§6) |
@@ -408,12 +414,13 @@ Cursor(thread -> Record.id, last_seen: seq)                      which posts an 
 Code and tests enforce each of these rules. Do not weaken one without a decision log entry.
 
 - Only `Session::apply` changes a session. Each event it applies gets a strictly increasing `Seq`. Globe derives the status from turns, requests and process state, and never stores it apart.
-- The user can answer a request only while it is displayed and still open. `Event::request_expiry` closes a request when it is answered or withdrawn, when its turn ends and when the process exits. Globe never persists an open request.
-- A thread id is a canonical UUID equal to the file stem. A record loads only from its own project's directory. A worktree `subdir` has only normal path components, and the project path ends with it.
-- Globe never saves over a file of its own that it couldn't read in full. Before anything replaces such a `spaces.json`, it copies it to `spaces-unreadable-<n>.json` beside it, never over an earlier copy. Without a copy it writes no `spaces.json`. Each project and each setting loads on its own, a thread file that can't be read stays where it is, and the sidebar says what is missing and where.
+- The user can answer a request only while it is displayed and still open. `Event::request_expiry` closes a request when it is answered or withdrawn, when its turn ends and when the process exits. Loading a thread closes every request. The snapshot keeps the ids of the open ones, so that an answer replayed after it still finds its call. The log notes that one was opened, but never what may be allowed for the session.
+- A thread id is a canonical UUID equal to the name of its folder. A record loads only from its own project's directory. A worktree `subdir` has only normal path components, and the project path ends with it.
+- Globe never saves over a file of its own that it couldn't read in full. Before anything replaces such a `spaces.json`, it copies it to `spaces-unreadable-<n>.json` beside it, never over an earlier copy. Without a copy it writes no `spaces.json`. Each project and each setting loads on its own, a thread that can't be read stays where it is, and the sidebar says what is missing and where. A log with lines that can't be read is renamed to `events.jsonl.kept-<n>` once a snapshot holds the rest.
+- Reading a thread changes nothing on disk. An import, or a second Globe, can read while another process writes.
 - A record that loads with process state `Running` receives `ProcessExited`. That event abandons unfinished turns and keeps their streamed text, marked `Aborted`.
 - Acknowledged prompts and partial replies survive closing a chat, a space or the window. `Engine::shutdown` drains every thread before the archive worker finishes.
-- An import never overwrites a local thread. `History::import` uses `persist_noclobber`, and each provider session id maps to one thread per project and provider.
+- An import never overwrites a local thread. `History::import` puts `meta.json` in place with `persist_noclobber`, and each provider session id maps to one thread per project and provider.
 - One damaged file never hides other threads. Load skips the file and reports it.
 - Nothing waits for an agent, Git, the disk or a watcher while a thread is locked.
 - A change from another client runs once for each id. A prompt's id is on disk before the prompt goes to the agent. A prompt that the record can't show to have gone or not comes back as unknown, and is never sent again.
@@ -431,7 +438,7 @@ Code and tests enforce each of these rules. Do not weaken one without a decision
 
 - A record holds its title, pin, settled and archive state, draft, model, effort and permissions, and nothing else holds them. `updated_ms` is the time of the last prompt, finished turn or reopening. A record from before that field takes the time of its file. A thread that settles after a week is not saved for it, because `updated_ms` gives the same answer at the next launch. `Project.last_thread` in `spaces.json` repeats one thread id. If that thread is missing, Globe shows the latest thread.
 - The provider keeps its own copy of the conversation, and Globe never syncs the two. They differ by design. Globe keeps what it displayed, and the provider keeps what the model saw.
-- **Target:** `meta.json` repeats the turn count and `updated_ms` from the transcript. The archive worker writes both in the same job. When they disagree, load trusts the transcript and rewrites `meta.json`.
+- `meta.json` repeats the turn count and the end of the last turn from the transcript. The archive worker writes both in the same job. Only a list uses them. Once a thread is open, Globe goes by the transcript, and the next save writes them again.
 
 ---
 
@@ -439,8 +446,8 @@ Code and tests enforce each of these rules. Do not weaken one without a decision
 
 This section applies, because transcripts reach tens of megabytes per thread and gigabytes per user.
 
-- **Primary engine, now:** one JSON snapshot per thread at `threads/v1/<UUIDv5 of the project path>/<thread id>.json`. `History::save` writes a private temporary file in the same directory, calls `sync_all`, then renames it over the old file. `Settings::save` writes `spaces.json` the same way, with `fsync` in place of `sync_all`, because it runs on the UI thread. On a Mac, that leaves the file in the drive's cache, so a sudden loss of power can still lose it. Both use `saved_file::prepare`, so the file mode is 0600.
-- **Primary engine, target:** one directory per thread at `threads/v2/<project key>/<thread id>/`, holding `meta.json`, `snapshot.json` and `events.jsonl` (§4.3).
+- **Primary engine:** one folder per thread at `threads/v2/<UUIDv5 of the project path>/<thread id>/`, holding `meta.json`, `snapshot.json` and `events.jsonl` (§4.3). `meta.json` and the snapshot are written to a private temporary file in the same folder, synced with `sync_all`, then renamed over the old one. An append is synced before the save counts. `Settings::save` writes `spaces.json` with `fsync` in place of `sync_all`, because it runs on the UI thread. On a Mac, that leaves the file in the drive's cache, so a sudden loss of power can still lose it. All of them go through `saved_file`, so the mode is 0600.
+- **Threads of earlier builds:** one JSON file per thread in `threads/v1`. `store::v1` reads them and never changes them. The archive worker copies each into a folder when no other work waits, 320 threads in about 3 s on an M2 MacBook Air. If an earlier build goes on with a thread after that, its file wins at the next start, and the folder it replaces is renamed to `<thread id>.kept-<n>`. A file wins only if the thread was last used there, so a newer file time alone changes nothing. It never stands in for a folder that can't be read, because that folder can hold turns the file lacks.
 - **Message board, target:** one append-only log per project at `board/v1/<project key>/log.jsonl`, mode 0600. Deleting a post rewrites this log without it. Copies of the text can remain elsewhere (§13).
 - **Paired phones:** `devices.json` and `host-id`, mode 0600, written with `saved_file::prepare` and an fsync of the file and its folder. A `devices.json` that can't be read is renamed to `devices.unreadable-<ms>.json`, and nobody gets in until they pair again. The time of last use is written at most once an hour.
 - **Phone access:** `phone-access.json` beside `spaces.json` holds whether it is on and which ports a Tailscale handler of Globe's may send to. A missing or unreadable file means off. The listener's files are in `phone/` beside it.
@@ -472,13 +479,14 @@ This section applies, because transcripts reach tens of megabytes per thread and
 ### 7.2 Evolution rules
 
 - An older and a newer Globe build must each read the other's files, so that a rollback works. Give every new field `#[serde(default)]`. Never reuse a field for a new meaning. The code already follows this rule for `pinned`, `model`, `sources` and `origin`.
-- Upgrade old records at load, in one function. Today that function is `read_snapshot`. The next save writes the upgraded form.
+- Upgrade old records at load, in one function. For files of `threads/v1` that function is `store::v1::read`. The next save writes the upgraded form.
 - A value that a build doesn't know, such as a new provider, makes it leave out the project or thread that holds it (§8). It keeps the file, and its next save of `spaces.json` doesn't include that project.
-- A layout change that old builds can't read gets a new version directory, as `threads/v1` becomes `threads/v2`. The new build reads v1 when v2 lacks a thread, writes v2, and leaves v1 untouched for one release, so a downgraded build still sees the old threads. A downgraded build can't see threads created after the upgrade, and the release notes must say so.
-- **Target:** once events are persisted, the event format is public. Never rename a variant or a field. Add new ones with defaults. Replay never skips a row it can't read, because that would leave `next_seq` too low and replay later text twice (§8). It follows these rules:
+- A layout change that old builds can't read gets a new version directory, as `threads/v1` became `threads/v2`. The new build reads v1 when v2 lacks a thread, writes v2, and leaves v1 untouched for at least one release, so a downgraded build still sees the old threads. A downgraded build can't see threads created after the upgrade, and the release notes must say so.
+- Events are on disk, so their format is public. Never rename a variant or a field. Add new ones with defaults. Replay never skips a row it can't read, because that would leave `next_seq` too low and replay later text twice (§8). It follows these rules:
   - If the row's `seq` is readable and its event is not, replay applies `Event::Unrecognized` in its place. That counts the row in `Diagnostics` and advances `next_seq`.
   - If the `seq` is unreadable too, replay works it out from the rows around it, because sequence numbers have no gaps. Before it applies a readable row, it applies one `Event::Unrecognized` for each missing number from `next_seq` up to that row. Unreadable rows at the end take the numbers after the last readable row. Numbers below `next_seq` are already in the snapshot, so replay does not count them again.
-  - If no row is readable, nothing shows whether the snapshot already includes them. Load keeps the snapshot, sets the log aside and reports it.
+  - A row further ahead than the unreadable rows before it explain does not belong to this snapshot. Replay stops there, and the log counts as damaged.
+  - If no row is readable, nothing shows whether the snapshot already includes them. Load keeps the snapshot, and the next save keeps the log beside it.
 
 ---
 
@@ -504,41 +512,43 @@ This section applies, because transcripts reach tens of megabytes per thread and
 | Agents wake each other in a loop (target) | The board shows that wakes are paused | The step limit, the hourly limit and the **Automatic wakes** switch (§4.5). |
 | The board is unavailable (target) | The agent sees a tool error and continues | `globe board-bridge` returns an error instead of waiting. |
 | The disk is full or a save fails | The chat badge shows **Error** | The chat sets `save_error`. The previous snapshot stays intact. |
-| A thread file is damaged, or holds a value this build doesn't know | That thread is missing. The sidebar of its space says how many are, and in which folder. Other threads load. | Load skips the file, leaves it where it is and counts it. |
+| `meta.json` of a thread is damaged, or holds a value this build doesn't know | That thread is missing. The sidebar of its space says how many are, and in which folder. Other threads load. | Load skips the thread, leaves its files where they are and counts it. |
+| `snapshot.json` of a thread is damaged | The thread is listed. Opening it says that the conversation can't be read, and where the files are. It takes no prompt. | The transcript is never replaced, because only a record with its transcript writes one. |
 | `spaces.json` is damaged, can't be opened, or holds a value this build doesn't know | The sidebar says what couldn't be read and shows where the file is kept. The welcome screens don't appear. Projects that can be read load. If Globe couldn't copy the file, the sidebar says that changes to spaces won't be saved. | `Settings::open` loads each project and each setting on its own and copies the file before anything can save over it. Without a copy, Globe writes no `spaces.json`. |
 | Git hangs, for example on a push over the network | An error after 90 s | The timeout kills the Git process group. Git never prompts. |
 | Globe creates a worktree, then the record save fails | An error on the chat | The worktree path follows from the thread id, so the next save reconnects them. |
-| A second Globe instance runs | Lost updates and a doubly resumed provider session | **Now:** not handled. **Target:** the host holds the data dir lock, and a second window connects to the same host. |
+| A second Globe instance runs | Lost updates and a doubly resumed provider session | **Now:** mostly not handled. A save that finds a file changed writes a whole snapshot, so a transcript is one instance's or the other's and never a mix. **Target:** the host holds the data dir lock, and a second window connects to the same host. |
 | The user moves or renames a project folder | The project's threads disappear from its space | **Now:** not handled, because the store key is a UUIDv5 of the path. See §14. |
 | A release is bad | Depends on the bug | Install an earlier one from the releases page. §7.2 keeps the data readable. |
 
-**Target:** each crash point in the event-log store must converge on the next load.
+Each crash point in the event log converges on the next load.
 
 | Crash point | What is left on disk | What load does |
 |---|---|---|
-| During an append | A partial last line in `events.jsonl` | Removes the incomplete last line from the file, so that the next append starts a new row. |
+| During an append | A partial last line in `events.jsonl` | Leaves out the incomplete last line. The next save writes a snapshot, so that no row is added behind it. |
 | After an append, before compaction | The old snapshot and the full log | Replays each event at or above `snapshot.next_seq`. |
 | After the new snapshot's rename, before the log is truncated | The new snapshot and the old log | Skips each event below `next_seq`, so no event applies twice. This works only if the snapshot's `next_seq` equals the live session's. |
-| During the replace of `meta.json` | The old `meta.json` | Corrects the turn count and `updated_ms` from the transcript at the next open. |
+| After the transcript, before the new `meta.json` | The old `meta.json` | Shows the new turn. A queued prompt that became that turn still waits in the paused queue. |
 
-Recovery must restore both the text and `next_seq`. The tests for §4.6, step 3, use a snapshot with `next_seq` 3 and a log where deltas A, B and C are events 3, 4 and 5. Each case has its own expected result.
+Recovery restores both the text and `next_seq`. The tests in `store/log.rs` use a snapshot with `next_seq` 3 and a log where deltas A, B and C are events 3, 4 and 5. Each case has its own expected result.
 
-| Case | Text | `next_seq` | Unrecognized events | Log |
+| Case | Text | `next_seq` | Unrecognized events | Log, at the next save |
 |---|---|---|---|---|
 | All rows are intact | `ABC` | 6 | 0 | Kept |
-| The crash interrupts the append of C | `AB` | 5 | 0 | Kept, without the partial row |
-| B's event is unreadable, and its `seq` is readable | `AC` | 6 | 1 | Kept |
-| B's whole row is unreadable | `AC` | 6 | 1 | Kept |
-| C's whole row is unreadable, but its line is complete | `AB` | 6 | 1 | Kept |
-| No row is readable | None from the log | 3 | 0 | Set aside and reported |
+| The crash interrupts the append of C | `AB` | 5 | 0 | Replaced by a snapshot |
+| B's event is unreadable, and its `seq` is readable | `AC` | 6 | 1 | Set aside |
+| B's whole row is unreadable | `AC` | 6 | 1 | Set aside |
+| C's whole row is unreadable, but its line is complete | `AB` | 6 | 1 | Set aside |
+| B is missing | `A` | 4 | 0 | Set aside |
+| No row is readable | None from the log | 3 | 0 | Set aside |
 
-Each test then loads the same log over the snapshot it produced, as after a crash between the rename and the truncate. The result must not change. These rules passed every case in a throwaway program that used the current reducer. An earlier draft merged A and B into one row, and that log gave `ABCC`.
+Each test then replays the same log over its own result, as after a crash between the rename and the truncate. The result must not change. An earlier draft merged A and B into one row, and that log gave `ABCC`.
 
 Checklist:
 - [x] Every network call has a timeout. Globe makes no network calls itself. Git has 90 s, and **Stop** has 5 s. The CLIs own the timeouts for model calls.
 - [x] Retries are capped. Globe never retries an agent turn on its own.
-- [x] Operations that may run twice are idempotent. Imports use `persist_noclobber` and provider ids. Saves replace whole files. A change from another client carries an id. In the target design, replay skips events by `Seq`, and the board skips a post id it already has.
-- [x] Event order comes from `Seq`, not from clocks. The one exception is the sidebar, which sorts by file modification time. That is acceptable on one machine, and the target design sorts by `updated_ms`.
+- [x] Operations that may run twice are idempotent. Imports use `persist_noclobber` and provider ids. A save replaces a file whole or adds numbered rows, and replay skips the ones a snapshot has. A change from another client carries an id. In the target design, the board skips a post id it already has.
+- [x] Event order comes from `Seq`, not from clocks. The one exception is the sidebar, which sorts by `updated_ms`. That is acceptable on one machine.
 - [ ] A restore test. Users rely on their own backups. **Target:** a test that copies the data dir while a thread streams, then loads the copy.
 
 ---
@@ -576,9 +586,9 @@ N/A: Globe runs on one machine, with no server to replicate or shard.
 
 The local form of partitioning still applies.
 
-- Data is partitioned by project, with one directory each, and by thread, with one file each. In the target design each thread gets one directory. No query crosses partitions. A future search index would be the first.
+- Data is partitioned by project, with one directory each, and by thread, with one directory each. No query crosses partitions. A future search index would be the first.
 - Work is partitioned by agent. Each live agent has one runtime thread and one process group, and agents share nothing except the UI thread. In the target design they also share the message board.
-- The hot spot is one very large thread, up to 50 MB of transcript. §4.3, item 2, makes its save cost proportional to new events.
+- The hot spot is one very large thread, up to 50 MB of transcript. Its save cost is proportional to the new events (§4.3, item 2).
 
 ---
 
@@ -601,13 +611,14 @@ Globe writes each session to one store, so there are no dual writes. The provide
 
 | Job | Trigger | Input to output | Idempotent? | If it fails… |
 |---|---|---|---|---|
-| Save a thread | Checkpoints, user edits, and an update that arrives at least 2 s after the last save | `Record` to a JSON file | Yes, a whole-file replace | Error badge. The last snapshot stays. |
-| Load threads | A space opens | Files to records | Yes | Load skips the damaged file. |
+| Save a thread | Checkpoints, user edits, and an update that arrives at least 2 s after the last save | New events to the log, or a snapshot. Then `meta.json`. | Yes, keyed by `Seq` | Error badge. What was saved before stays, and the next save writes a snapshot. |
+| List threads | A space opens | `meta.json` files to records | Yes | A damaged one is skipped and counted. |
+| Read a transcript | A chat is first shown, a phone asks, or a prompt goes to a closed thread | Snapshot and log to a session | Yes | The thread shows why. Showing it again after a restart tries again. |
 | Create a worktree | The first prompt in a Git thread | Project to a worktree plus a saved record | Partly. It refuses a folder that is not empty. | Error on the chat. |
 | Scan a project | A space shows its graph, or files change | Files to a graph snapshot | Yes | Unreadable files appear without links. |
 | Import history | The user starts an import | Other apps' state to new records | Yes, through no-clobber writes and id matching | Damaged rows are skipped and reported once. |
 | Check accounts, discover models | Settings and the model picker | CLI output to a status or a model list | Yes | Shown as a status. |
-| **Target:** compact a thread | The log is larger than the snapshot, at a checkpoint | Snapshot and log to a new snapshot | Yes, keyed by `Seq` | The old snapshot and the log stay valid. |
+| Copy a thread of an earlier build | Nothing else waits, after a space loads | A file of `threads/v1` to a folder | Yes | The old file stays, and the next start tries again. |
 | **Target:** wake an agent, if automatic wakes are on | A mention of an idle agent, or a turn that ends with unread mentions | Unread mentions to one new turn | Yes. The cursor moves when the turn starts, so one mention starts one turn. | The mention stays unread, and the next turn end tries again. |
 
 ### 11.3 Streams & queues
@@ -616,7 +627,7 @@ Globe writes each session to one store, so there are no dual writes. The provide
 - **Watchers:** each has its own bounded queue, and the engine never waits for one (§8). A thread keeps its recent changes for a client that comes back: up to 2,000 or 1 MiB, whichever is reached first.
 - **Agent updates:** bounded at 1,024. If the engine falls behind, the runtime blocks on send and stops reading the CLI's stdout, and then the CLI blocks on its pipe. That chain is the backpressure. Commands are bounded at 8, and a full command queue returns "The agent is busy."
 - **Window updates, target:** the host never waits for the window. It drops a window that falls behind, and the window catches up by `Seq` (§4.4).
-- **Archive jobs:** **Now**, the queue is unbounded, and a waiting save job keeps the old copy of each block that has changed since. **Target:** each job holds only new events, so queue memory follows the stream rate.
+- **Archive jobs:** the queue is unbounded. A waiting save holds its new events, and the old copy of each block that has changed since, because it can still turn into a snapshot.
 - **Delivery guarantee:** exactly once while Globe runs. **Now**, a crash loses every event since the last successful save, plus everything the agent does afterwards (§4.4). **Target:** a host crash loses at most 2 s of the events the host received.
 - **Ordering:** each agent's events keep `Seq` order. Archive jobs run in FIFO order.
 
@@ -681,8 +692,6 @@ A paired phone can send prompts and approve commands, so it can do what the user
 | Codex behavior after a crash, and Codex board posts in a real turn, are untested | The design may need a Codex-specific step | Test both before §4.6, steps 1 and 5 | Open |
 | Terminals and Run commands start from the window's process | A window crash would still cut them off after the agents move to the host | Decide whether the host owns them before §4.6, step 4 | Open |
 | Linux desktops may end the host together with the window | The crash guarantee could fail on some desktops | Run the first test in §4.4 on GNOME and KDE | Open |
-| Each save rewrites the whole transcript | Disk wear and battery drain on long runs. Dropped frames at 120 Hz on very long threads. | §4.3, item 2 | Owner to accept D10 |
-| Startup parses every transcript | Slow launch and high memory at the target scale | §4.3, item 1 | Owner to accept D10 |
 | Agent processes are never reclaimed | About 200 MB per idle agent | §4.3, item 3 | Owner to accept D11 |
 | Worktrees are never removed | The disk fills, faster when agents create build output | §4.3, item 4 | Owner to accept D12 |
 | Two Globe instances | Lost updates and a doubly resumed provider session | The host holds the data dir lock (§4.4) | Owner to accept D13 |
@@ -699,6 +708,7 @@ Newest entries first. **Requested** marks a product direction that a contributor
 
 | # | Date | Decision | Alternatives considered | Why | Trade-off we accept |
 |---|---|---|---|---|---|
+| D30 | 2026-12-24 | **Accepted: thread store v2** (D10). The worker compacts from the record that a save carries, and a save it can't add to the log becomes a snapshot. | Read the snapshot and replay the log to compact, as D10 had it. Repair a damaged log in place. | One rule covers a failed save, a damaged log and a new thread. Reading changes no file, so an import can read while the app writes. | A save still copies the block that is streaming. An older build doesn't see threads made after the upgrade. |
 | D29 | 2026-12-24 | **Requested:** queued prompts are saved with their thread, and the queue is paused when it loads | Keep the queue in memory, as before. Go on with the queue at the next start. | A quit or a crash lost messages the user had already written and handed over. Nobody watches a start, so nothing may go out by itself. | Each queued prompt saves the thread's file, until D10. After a restart the user clicks **Resume**. |
 | D28 | 2026-12-24 | **Requested:** the first step of crash safety. Each Globe lists its agents in a locked file, and the next start ends what a crash left. After a crash Globe opens without the last thread. Unsent text is saved in every thread. | One shared list of agents. Tell a dead Globe by its process id. End agents by name. | A lock is dropped by the system however a process ends, and a file per Globe has one writer. A start time tells an agent from a later process with the same id. | On macOS the start time comes from `ps`, which adds some milliseconds on the agent's own thread at each start. Each pause in typing rewrites the thread's file, until D10. |
 | D27 | 2026-12-24 | **Requested:** a request can be allowed for the session, with only what the agent offers, kept no longer than its process | Match commands in Globe. Keep the rules Claude Code suggests saving in the project. | The agent decides what matches, so Globe can’t widen it by mistake, and nothing lasts beyond what the user can see in the thread | Some repeated requests have no such choice, and a restart asks again |

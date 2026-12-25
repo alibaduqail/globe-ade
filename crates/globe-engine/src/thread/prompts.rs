@@ -2,7 +2,7 @@
 
 use super::{
     Agent, Effect, Refusal, Thread,
-    checkout::Purpose,
+    checkout::{Preparation, Purpose},
     submission::{Confirmed, Submission},
 };
 use crate::{accounts::Provider, history::Delivered, models::Catalog};
@@ -48,7 +48,7 @@ impl Thread {
             return Err(self.missing_provider());
         }
         // The model on the button must not move under a prompt that is already on its way.
-        if self.record.session.turns().is_empty() || self.choice().id.is_none() {
+        if self.record.unsent() || self.choice().id.is_none() {
             self.record.model = Some(model);
         }
         self.effects.push(Effect::Taken { queued: false });
@@ -63,6 +63,12 @@ impl Thread {
         catalog: &Catalog,
         mut submission: Submission,
     ) -> Result<(), Refusal> {
+        if !self.record.opened() {
+            self.open_transcript();
+            self.preparing = Some(Preparation::Opening(Some(submission)));
+            self.changed();
+            return Ok(());
+        }
         if let Some((id, asked)) = submission.id.take() {
             return self.record_delivery(id, asked, Purpose::Prompt(submission));
         }
@@ -195,7 +201,9 @@ impl Thread {
         self.record.queue.paused = true;
         let mut cancelled = false;
         if let Some(pending) = &mut self.preparing {
-            pending.cancel_prompt();
+            if let Some(submission) = pending.cancel_prompt() {
+                self.refuse(submission, Refusal::Failed("Not sent.".into()));
+            }
             self.pause_queue();
             self.changed();
             cancelled = true;

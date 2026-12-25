@@ -164,7 +164,7 @@ impl Chat {
         show_tools: bool,
     ) -> Div {
         let empty = self.unsent();
-        if self.needs_sync && !empty {
+        if self.needs_sync && !empty && self.thread.opened_here() {
             let live = self.live(window, cx);
             let (model, session, sources) = self.thread.read(|thread| {
                 let record = thread.record();
@@ -210,6 +210,7 @@ impl Chat {
             body = body.child(
                 div()
                     .id("error")
+                    .debug_selector(|| "thread-error".into())
                     .max_h(px(65.))
                     .overflow_y_scroll()
                     .text_size(px(13.))

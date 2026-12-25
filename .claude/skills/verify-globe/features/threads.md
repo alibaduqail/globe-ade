@@ -18,7 +18,7 @@ The text is saved a second after typing pauses, and when the space closes. Reope
 
 ### Thread files that can't be read
 
-Quit, cut one file under `threads/v1/<project key>/` in half, and launch again. The sidebar of that space says how many threads couldn't be read and in which folder, with a button that shows it. The file stays where it is, and other spaces say nothing. Selectors are `unread-threads` and `show-unread-threads`.
+Quit, cut the `meta.json` of one thread under `threads/v2/<project key>/` in half, and launch again. The sidebar of that space says how many threads couldn't be read and in which folder, with a button that shows it. The files stay where they are, and other spaces say nothing. Cut `snapshot.json` instead, and the thread is listed, but opening it says that the conversation can't be read, and a prompt goes nowhere. Cut `events.jsonl`, and the thread opens with everything before the cut. Selectors are `unread-threads` and `show-unread-threads`.
 
 ### Settled threads
 

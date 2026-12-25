@@ -221,7 +221,7 @@ pub fn prompt(thread: &str, text: &str) -> Value {
 
 /// Waits for the thread to finish every turn, without going through the listener.
 pub fn finish(thread: &ThreadHandle) {
-    let watch = thread.watch(None);
+    let watch = thread.watch(None).unwrap();
     let finished = || {
         thread.read(|thread| {
             let turns = thread.record().session.turns();

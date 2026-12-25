@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 /// One change the desktop makes. Each is the [`Thread`] method of its name.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Action {
+    OpenTranscript,
     LookForRepository,
     TogglePin,
     MarkRead,
@@ -84,6 +85,7 @@ impl Thread {
         let done = |()| Done::Yes;
         // The arms that fall through can't refuse.
         match action {
+            Action::OpenTranscript => self.open_transcript(),
             Action::Hold(held) => self.set_held(held),
             Action::Remember => self.remember(),
             Action::Save => self.save(),

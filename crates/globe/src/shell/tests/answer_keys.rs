@@ -28,7 +28,9 @@ impl Agent {
     /// What the CLI has been told since its prompt, such as `r1 allow`.
     fn told(&self) -> Vec<String> {
         let sent = fs::read_to_string(self.dir.path().join("received")).unwrap_or_default();
-        sent.lines()
+        // The shell writes a long line in parts, so the last one can be cut off.
+        sent.split_inclusive('\n')
+            .filter(|line| line.ends_with('\n'))
             .filter_map(|line| {
                 let line: Value = serde_json::from_str(line).unwrap();
                 match line["type"].as_str()? {

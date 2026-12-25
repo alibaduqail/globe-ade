@@ -59,7 +59,7 @@ impl BlockId {
 }
 
 /// What the host sends to the agent.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Command {
     Prompt(String),
     Answer {
@@ -69,15 +69,17 @@ pub enum Command {
     Interrupt,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Decision {
     /// Run the tool with this input.
     Allow {
+        #[serde(deserialize_with = "deserialize_tool_input")]
         input: Value,
     },
     /// Run it, and stop asking about what `grants` covers until the agent's
     /// process ends.
     AllowForSession {
+        #[serde(deserialize_with = "deserialize_tool_input")]
         input: Value,
         grants: Vec<Grant>,
     },
@@ -86,8 +88,9 @@ pub enum Decision {
     },
 }
 
-/// Everything that can happen to a session.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Everything that can happen to a session. Threads are saved as these, so never
+/// rename a variant or a field, and give a new field a default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Event {
     Sent(Command),
     TurnStarted {
@@ -155,29 +158,31 @@ impl Event {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BlockKind {
     Text,
     Thinking,
     ToolCall { call: ToolCallId, name: String },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BlockContent {
     Text(String),
     Thinking(String),
     ToolCall {
         call: ToolCallId,
         name: String,
+        #[serde(deserialize_with = "deserialize_tool_input")]
         input: Value,
     },
 }
 
 /// What a request asks of the user.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Ask {
     Permission {
         tool: String,
+        #[serde(deserialize_with = "deserialize_tool_input")]
         input: Value,
         description: Option<String>,
         /// What allowing for the session would cover. Empty when the agent
@@ -188,12 +193,13 @@ pub enum Ask {
     /// builds on.
     Question {
         questions: Vec<Question>,
+        #[serde(deserialize_with = "deserialize_tool_input")]
         input: Value,
     },
 }
 
 /// Something an agent offers to stop asking about until its process ends.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Grant {
     /// Use a tool when its input matches the rule. Without a rule, any input.
     Tool { tool: String, rule: Option<String> },
@@ -209,7 +215,7 @@ pub enum Grant {
     Host { host: String, protocol: String },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Question {
     pub text: String,
     pub header: Option<String>,
@@ -217,7 +223,7 @@ pub struct Question {
     pub multi_select: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Choice {
     pub label: String,
     pub description: Option<String>,
@@ -321,7 +327,7 @@ pub enum ToolInput {
     Complete(#[serde(deserialize_with = "deserialize_tool_input")] Value),
 }
 
-// The snapshot has more enclosing objects than a CLI reply. Parse the input
+// What Globe saves has more enclosing objects than a CLI reply. Parse the input
 // separately so it gets the same JSON depth limit without disabling the limit.
 fn deserialize_tool_input<'de, D: serde::Deserializer<'de>>(data: D) -> Result<Value, D::Error> {
     let raw = Box::<serde_json::value::RawValue>::deserialize(data)?;
@@ -480,6 +486,10 @@ pub struct Session {
     // Requests can only be answered during the turn that opened them.
     #[serde(skip)]
     requests: Vec<Request>,
+    /// The call that each open request is about. These are saved, so that an
+    /// answer replayed after a snapshot still finds its call.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    asked: Vec<(RequestId, ToolCallId)>,
     diagnostics: Diagnostics,
 }
 
@@ -501,7 +511,10 @@ impl Session {
         }
         match event.request_expiry() {
             RequestExpiry::One(id) => self.close_request(id),
-            RequestExpiry::All => self.requests.clear(),
+            RequestExpiry::All => {
+                self.requests.clear();
+                self.asked.clear();
+            }
             RequestExpiry::None => {}
         }
         match event {
@@ -541,11 +554,14 @@ impl Session {
                 output,
                 is_error,
             } => self.tool_finished(&call, ToolResult { output, is_error }),
-            Event::RequestOpened { request, call, ask } => self.requests.push(Request {
-                id: request,
-                call,
-                ask,
-            }),
+            Event::RequestOpened { request, call, ask } => {
+                self.asked.push((request.clone(), call.clone()));
+                self.requests.push(Request {
+                    id: request,
+                    call,
+                    ask,
+                });
+            }
             Event::TurnFinished { outcome } => {
                 let index = self.running_index().or_else(|| self.oldest_queued());
                 match index {
@@ -675,7 +691,7 @@ impl Session {
 
     /// A request that is not about a tool call of the transcript marks nothing.
     fn decline(&mut self, id: &RequestId) {
-        let Some(call) = self.request(id).map(|r| r.call.clone()) else {
+        let Some((_, call)) = self.asked.iter().find(|(asked, _)| asked == id).cloned() else {
             return;
         };
         let found = self
@@ -689,9 +705,12 @@ impl Session {
     }
 
     fn close_request(&mut self, id: &RequestId) {
-        match self.requests.iter().position(|r| r.id == *id) {
+        if let Some(i) = self.requests.iter().position(|r| r.id == *id) {
+            self.requests.remove(i);
+        }
+        match self.asked.iter().position(|(asked, _)| asked == id) {
             Some(i) => {
-                self.requests.remove(i);
+                self.asked.remove(i);
             }
             None => self.diagnostics.unmatched += 1,
         }

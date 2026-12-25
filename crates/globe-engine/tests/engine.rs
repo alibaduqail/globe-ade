@@ -86,10 +86,25 @@ impl Host {
     fn restart(&mut self) {
         self.engine.shutdown();
         self.engine = Self::engine(self.dir.path());
-        for record in self.saved() {
+        // Without their transcripts, as the desktop does.
+        let archive = self.engine.archive().unwrap();
+        let listing = archive.load(self.project(), None).recv_blocking();
+        for record in listing.unwrap().unwrap().records {
             self.engine.adopt(record, Model::default());
         }
         self.engine.loaded(&self.project());
+    }
+
+    /// Every transcript on disk.
+    fn transcripts(&self) -> Vec<PathBuf> {
+        let folders = |path: PathBuf| {
+            let entries = fs::read_dir(path).unwrap();
+            entries.map(|entry| entry.unwrap().path())
+        };
+        folders(self.dir.path().join("support/threads/v2"))
+            .flat_map(folders)
+            .map(|thread| thread.join("snapshot.json"))
+            .collect()
     }
 
     /// The lines the CLI was sent.
@@ -137,7 +152,7 @@ struct Client {
 
 impl Client {
     fn new(thread: &ThreadHandle) -> Self {
-        let watch = thread.watch(None);
+        let watch = thread.watch(None).unwrap();
         let turns = match &watch.start {
             Start::Snapshot(turns) => turns
                 .iter()
@@ -293,6 +308,91 @@ fn the_same_prompt_id_sends_once_even_after_a_restart() {
 }
 
 #[test]
+fn a_saved_thread_is_read_when_a_client_wants_it() {
+    let mut host = Host::new(&replay(TEXT, &[]));
+    let thread = host.thread();
+    let mut client = Client::new(&thread);
+    verdict(send(&host, "a", &thread, "What is a git worktree?")).unwrap();
+    client.until(Client::finished);
+    let id = thread.id().to_owned();
+    let said = client.text();
+
+    // Watched first, as when a phone opens it.
+    host.restart();
+    let thread = host.engine.thread(&id).unwrap();
+    assert!(!thread.opened_here());
+    assert_eq!(thread.state(), State::Done);
+    assert!(thread.watch(None).is_none());
+    // Closed, and not answered.
+    assert!(thread.opened().recv_blocking().is_err());
+    let mut client = Client::new(&thread);
+    assert_eq!(client.text(), said);
+    assert!(client.finished());
+    client.until(|c| c.status.state == State::Done);
+
+    // Prompted first, with nobody watching.
+    host.restart();
+    let thread = host.engine.thread(&id).unwrap();
+    let sent = send(&host, "b", &thread, "And a branch?");
+    assert_eq!(verdict(sent), Ok(Accepted::Started));
+    let mut client = Client::new(&thread);
+    assert_eq!(client.turns.len(), 2, "the first turn is still there");
+    assert_eq!(client.turns[1].prompt_id.as_deref(), Some("b"));
+    client.until(Client::finished);
+    assert_eq!(host.received(), 2);
+}
+
+#[test]
+fn a_prompt_gets_its_answer_when_the_space_closes_before_the_transcript_is_here() {
+    let mut host = Host::new(&replay(TEXT, &[]));
+    let mut record = Record::new(host.project());
+    // Long enough to close the space first.
+    let long = "reply ".repeat(4_000_000);
+    record.session.import_exchange("Go".into(), long);
+    let id = record.id.clone();
+    let history = History::new(host.dir.path().join("support"));
+    history.save(&record).unwrap();
+    host.restart();
+    let thread = host.engine.thread(&id).unwrap();
+    let sent = send(&host, "a", &thread, "And a branch?");
+    assert_eq!(thread.preparing(), Some("Opening…"));
+    thread.close();
+    assert!(matches!(verdict(sent), Err(Rejection::Failed(_))));
+    let again = host.engine.outcome("a").map(verdict);
+    assert!(matches!(again, Some(Err(Rejection::Failed(_)))));
+    assert_eq!(host.received(), 0);
+}
+
+#[test]
+fn a_transcript_that_cannot_be_read_is_never_saved_over() {
+    let mut host = Host::new(&replay(TEXT, &[]));
+    let thread = host.thread();
+    let mut client = Client::new(&thread);
+    verdict(send(&host, "a", &thread, "What is a git worktree?")).unwrap();
+    client.until(Client::finished);
+    let id = thread.id().to_owned();
+    host.engine.shutdown();
+    let transcripts = host.transcripts();
+    let [damaged] = &transcripts[..] else {
+        panic!("{transcripts:?}")
+    };
+    fs::write(damaged, "{").unwrap();
+
+    host.restart();
+    let thread = host.engine.thread(&id).unwrap();
+    let refused = verdict(send(&host, "b", &thread, "And a branch?"));
+    assert!(matches!(refused, Err(Rejection::Failed(_))), "{refused:?}");
+    assert!(thread.error().unwrap().contains("read this conversation"));
+    assert!(!thread.busy());
+    assert!(thread.watch(None).is_none());
+    // What the thread is called can still change.
+    thread.desk(Action::Rename("Broken".into())).unwrap();
+    host.engine.shutdown();
+    assert_eq!(fs::read_to_string(damaged).unwrap(), "{");
+    assert_eq!(host.received(), 1);
+}
+
+#[test]
 fn either_client_answers_a_request_and_only_the_first_counts() {
     for desktop_first in [false, true] {
         let host = Host::new(&replay(ALLOW, &[]));
@@ -342,13 +442,13 @@ fn a_client_that_lost_its_connection_gets_what_it_missed() {
     verdict(send(&host, "p", &thread, "What is a git worktree?")).unwrap();
     client.until(|c| c.text().ends_with("check out a"));
     let mut missed = Client {
-        watch: thread.watch(Some(&client.cursor)),
+        watch: thread.watch(Some(&client.cursor)).unwrap(),
         ..client
     };
     // A current cursor has missed nothing.
     assert!(matches!(&missed.watch.start, Start::Changes(c) if c.is_empty()));
     // The connection drops, and the reply goes on without it.
-    missed.watch = thread.watch(None);
+    missed.watch = thread.watch(None).unwrap();
     let kept = (missed.turns.clone(), missed.cursor.clone());
     let mut other = Client::new(&thread);
     drop(missed);
@@ -357,7 +457,7 @@ fn a_client_that_lost_its_connection_gets_what_it_missed() {
     other.until(Client::finished);
     assert_eq!(other.status.state, State::Done);
 
-    let back = thread.watch(Some(&kept.1));
+    let back = thread.watch(Some(&kept.1)).unwrap();
     let Start::Changes(changes) = &back.start else {
         panic!("the engine still had what was missed");
     };
@@ -372,7 +472,7 @@ fn a_client_that_lost_its_connection_gets_what_it_missed() {
         run: "another run".into(),
         ..kept.1
     };
-    let fresh = thread.watch(Some(&stranger));
+    let fresh = thread.watch(Some(&stranger)).unwrap();
     assert!(matches!(fresh.start, Start::Snapshot(turns) if turns.len() == 1));
 }
 
@@ -408,7 +508,7 @@ fn a_watcher_that_never_reads_is_dropped_and_holds_nothing_up() {
     );
     let host = Host::new(&script);
     let thread = host.thread();
-    let idle = thread.watch(None);
+    let idle = thread.watch(None).unwrap();
     let mut client = Client::new(&thread);
     verdict(send(&host, "p", &thread, "Say x")).unwrap();
     client.until(Client::finished);

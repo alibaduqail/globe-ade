@@ -6,7 +6,7 @@ use crate::{
 };
 use globe_engine::engine::ThreadHandle;
 use gpui::{prelude::*, *};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 const IDLE_CHECK: Duration = Duration::from_secs(60 * 60);
 const ROW_GAP: Pixels = px(3.);
@@ -350,7 +350,8 @@ impl Shell {
         let Some(archive) = self.engine.archive() else {
             return;
         };
-        let reply = archive.load(self.spaces[index].project.root.clone());
+        let project = &self.spaces[index].project;
+        let reply = archive.load(project.root.clone(), project.last_thread.clone());
         self.await_threads(index, reply, window, cx);
     }
 
@@ -430,14 +431,11 @@ impl Shell {
         }
         // A space nobody has opened since this was recorded counts as used when
         // one of its threads was.
-        let saved = records.iter().filter_map(|record| record.saved).max();
-        let saved = saved
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |time| time.as_millis() as u64);
+        let used = records.iter().map(|record| record.updated_ms).max();
         let width = self.sidebar_size(window).width;
         let shown = self.shown_spaces(width, cx);
         let project = &mut self.spaces[i].project;
-        project.used_ms = project.used_ms.max(saved);
+        project.used_ms = project.used_ms.max(used.unwrap_or_default());
         let switched = shown != self.shown_spaces(width, cx);
         let project = &self.spaces[i].project;
         let last = project.last_thread.as_deref();

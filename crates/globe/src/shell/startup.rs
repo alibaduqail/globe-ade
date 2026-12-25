@@ -105,7 +105,13 @@ fn load(archive: &Archive, settings: &Settings) -> Vec<(usize, Threads)> {
     order.sort_by_key(|&i| i != settings.active);
     order
         .into_iter()
-        .map(|i| (i, archive.load(settings.projects[i].root.clone())))
+        .map(|i| {
+            let project = &settings.projects[i];
+            // Only one thread is on screen, and only that one has to be read.
+            let last = project.last_thread.clone();
+            let last = last.filter(|_| i == settings.active);
+            (i, archive.load(project.root.clone(), last))
+        })
         .collect()
 }
 
@@ -161,8 +167,10 @@ mod tests {
             History::new(self.dir.path().into()).save(&record).unwrap();
         }
 
-        /// Starts up with every thread already read, before a window exists.
-        fn begin(&self) -> Startup {
+        /// Starts up with every thread already listed, before a window exists.
+        fn begin(&self, cx: &TestAppContext) -> Startup {
+            // Transcripts are read on threads of their own.
+            cx.executor().allow_parking();
             let mut startup = Startup::begin(Some(self.dir.path().join("spaces.json")));
             startup.worker.as_mut().unwrap().finish();
             startup
@@ -190,7 +198,7 @@ mod tests {
         let store = Store::new();
         store.save(0, "First", vec![]);
         store.save(2, "Third", vec![]);
-        let startup = store.begin();
+        let startup = store.begin(cx);
         let order: Vec<_> = startup.threads.iter().map(|(i, _)| *i).collect();
         assert_eq!(order, [2, 0, 1]);
         cx.update(crate::initialize);
@@ -214,7 +222,7 @@ mod tests {
         let store = Store::new();
         store.save(2, "Third", vec![]);
         cx.update(crate::initialize);
-        let startup = store.begin();
+        let startup = store.begin(cx);
         let (root, cx) = cx.add_window_view(|window, cx| {
             let shell = cx.new(|cx| Shell::new(startup, window, cx));
             gpui_component::Root::new(shell, window, cx)
@@ -234,7 +242,8 @@ mod tests {
     #[gpui::test]
     fn only_a_visible_change_redraws_when_a_space_loads(cx: &mut TestAppContext) {
         let store = Store::new();
-        let (shell, cx) = show(cx, store.begin());
+        let startup = store.begin(cx);
+        let (shell, cx) = show(cx, startup);
         let redraws = Rc::new(Cell::new(0));
         let count = redraws.clone();
         cx.update(|_, cx| {

@@ -211,6 +211,7 @@ impl Chat {
         let focus = cx.focus_handle();
         cx.on_focus_in(&focus, window, |_, _, cx| cx.emit(Focused))
             .detach();
+        let _ = self.thread.desk(Action::OpenTranscript);
         let _ = self.thread.desk(Action::LookForRepository);
         self.asked = self.thread.request_id();
         let wake = self.thread.wake();
@@ -472,6 +473,11 @@ impl Chat {
                     if message == globe_engine::thread::denial(&self.draft_value(cx)) {
                         self.clear_draft(window, cx);
                     }
+                }
+                // What it says is not news, so nothing in it arrives on screen.
+                Notice::Opened => {
+                    self.needs_sync = true;
+                    cx.notify();
                 }
                 Notice::Moved => self.leave_folder(window, cx),
                 Notice::Ready(cwd) => {

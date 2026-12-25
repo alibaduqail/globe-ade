@@ -28,9 +28,8 @@ fn add_threads(
                 .map(|title| {
                     let mut record = Record::new(root.clone());
                     record.title = title;
-                    let environment = s.spaces[0].environment.clone();
-                    let graph = s.spaces[0].graph.clone();
-                    s.chat(record, &Default::default(), environment, graph, window, cx)
+                    let home = s.spaces[0].home();
+                    s.chat(record, &Default::default(), home, window, cx)
                 })
                 .collect();
             s.spaces[0].threads.splice(0..0, chats.clone());

@@ -49,9 +49,28 @@ impl Project {
     }
 }
 
+/// What this computer remembers of a space on another one. Its colors, name and
+/// model are those of the other computer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Elsewhere {
+    /// The computer's id on the device list.
+    pub computer: String,
+    /// What stands for the space's folder here.
+    pub root: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_thread: Option<String>,
+    #[serde(default, skip_serializing_if = "crate::groups::ThreadGroups::is_empty")]
+    pub groups: crate::groups::ThreadGroups,
+    #[serde(default)]
+    pub used_ms: u64,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Settings {
+    /// Only those of this computer, also when others are on screen.
     pub projects: Vec<Project>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub elsewhere: Vec<Elsewhere>,
     #[serde(default)]
     pub active: usize,
     #[serde(default)]
@@ -70,6 +89,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             projects: Vec::new(),
+            elsewhere: Vec::new(),
             active: 0,
             icon: Icon::default(),
             sidebar_width: default_sidebar_width(),
@@ -323,7 +343,7 @@ impl Swipe {
 
 #[cfg(test)]
 mod tests {
-    use super::{Icon, Intent, Project, Settings, Swipe, Theme};
+    use super::{Elsewhere, Icon, Intent, Project, Settings, Swipe, Theme};
     use gpui::{ScrollDelta, ScrollEvent, TouchPhase, point, px};
     use std::time::Instant;
     #[test]
@@ -452,6 +472,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("globe-prefs-{}", std::process::id()));
         let file = dir.join("spaces.json");
         let saved = Settings {
+            elsewhere: vec![Elsewhere {
+                computer: "laptop".into(),
+                root: "/dev/null/a-space".into(),
+                last_thread: Some("a-thread".into()),
+                groups: Default::default(),
+                used_ms: 7,
+            }],
             projects: (0..2)
                 .map(|i| Project {
                     root: dir.join(i.to_string()),
@@ -470,6 +497,7 @@ mod tests {
         saved.save(&file).unwrap();
         let read = Settings::load(&file).unwrap();
         assert_eq!(read.projects, saved.projects);
+        assert_eq!(read.elsewhere, saved.elsewhere);
         assert_eq!(read.active, 1);
         assert_eq!(read.icon, saved.icon);
         assert_eq!(read.sidebar_width, saved.sidebar_width);

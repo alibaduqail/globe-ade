@@ -113,10 +113,15 @@ impl Shell {
         let symbol = space.project.symbol();
         let mark = self.space_mark(i, cx);
         let mut tip = space.project.name();
+        if let Some(computer) = space.computer_name(cx) {
+            tip.push_str(&format!(" on {computer}"));
+        }
         if let Some(mark) = mark {
             tip.push_str(&format!(" · {}", mark.label()));
         }
-        if selected {
+        if selected && space.is_elsewhere() {
+            tip.push_str(" · All spaces");
+        } else if selected {
             tip.push_str(" · Edit profile");
         } else if i < 9 {
             tip.push_str(&format!("  {}", shortcuts::space_label(i, cx)));
@@ -165,7 +170,12 @@ impl Shell {
                 )
             });
         let id = space.id();
-        if selected {
+        if selected && space.is_elsewhere() {
+            // Its profile is on the other computer.
+            button
+                .acts_on(id)
+                .on_click(cx.listener(|this, _, w, cx| this.open_finder(w, cx)))
+        } else if selected {
             button
                 .acts_on(id)
                 .on_click(cx.listener(|this, _, w, cx| this.open_profile(w, cx)))

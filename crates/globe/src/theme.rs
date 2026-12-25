@@ -133,6 +133,26 @@ impl Theme {
         }
     }
 
+    /// The theme of a space on another computer, which sends the two colors.
+    /// One that this version doesn't know becomes the closest.
+    pub fn of_colors((top, bottom): (u32, u32)) -> Self {
+        let far = |a: u32, b: u32| {
+            let part = |shift: u32| i64::from((a >> shift) & 0xff) - i64::from((b >> shift) & 0xff);
+            [16, 8, 0].map(part).iter().map(|d| d * d).sum::<i64>()
+        };
+        let hue = |color| {
+            let near = HUES
+                .into_iter()
+                .min_by_key(|hue| far(hue.colors().0, color));
+            near.unwrap_or(Hue::Slate)
+        };
+        Self {
+            top: hue(top),
+            bottom: hue(bottom),
+            grain: Grain::default(),
+        }
+    }
+
     pub fn palette(self) -> Palette {
         let (top, warm) = self.top.colors();
         let (bottom, cool) = self.bottom.colors();

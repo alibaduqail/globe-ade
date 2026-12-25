@@ -1,8 +1,5 @@
 use super::{Chat, view::button};
-use crate::{
-    models::Catalog,
-    press::{Press, Serial},
-};
+use crate::press::{Press, Serial};
 use globe_engine::thread::{Action, Done, Thread};
 use gpui::{prelude::*, *};
 
@@ -42,9 +39,10 @@ impl Chat {
             })
             .child(div().min_w_0().flex_1().truncate().child(preview));
         if !sending {
-            let catalog = cx.global::<Catalog>();
+            let catalog = self.catalog(cx);
             let resumable = |thread: &Thread| !thread.busy() && thread.next_matches(catalog);
-            if self.thread.read(resumable) {
+            let resume = Action::ResumeQueue { first: first.0 };
+            if self.thread.read(resumable) && self.thread.allows(&resume) {
                 row = row.child(button("queue-resume", "Resume").acts_on(first).on_click(
                     cx.listener(|this, &Serial(first), w, cx| {
                         this.hold();
@@ -56,6 +54,8 @@ impl Chat {
                     }),
                 ));
             }
+        }
+        if !sending && self.thread.allows(&Action::TakeQueued { first: first.0 }) {
             row = row
                 .child(
                     button("queue-edit", "Edit")

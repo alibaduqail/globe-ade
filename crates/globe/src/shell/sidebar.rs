@@ -106,7 +106,8 @@ impl Shell {
             .acts_on(Fixed)
             .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
         )
-        .child(
+        // The files of another computer aren't here to draw.
+        .children((!space.is_elsewhere()).then(|| {
             control(
                 "graph-toggle",
                 "Project graph",
@@ -128,8 +129,8 @@ impl Shell {
             .acts_on(space.id())
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.show(if graph { Page::Chat } else { Page::Graph }, window, cx)
-            })),
-        )
+            }))
+        }))
         .child(
             control("toggle-sidebar", label, tip.into())
                 .child(
@@ -240,6 +241,7 @@ impl Shell {
             .flex()
             .flex_col()
             .child(self.space_header(index, finder.is_some(), cx))
+            .children(self.whereabouts(index, cx))
             .children(self.unread_notes(index))
             .when_some(self.error, |s, message| s.child(label(message)))
             .when_some(self.host_line(cx), ParentElement::child);
@@ -270,7 +272,11 @@ impl Shell {
             .aria_label(format!("{name}, switch space"))
             .aria_expanded(open)
             .h(px(34.))
-            .mb(px(7.))
+            .mb(px(if self.spaces[index].is_elsewhere() {
+                0.
+            } else {
+                7.
+            }))
             .px(px(10.))
             .flex_shrink_0()
             .flex()
@@ -299,6 +305,28 @@ impl Shell {
             )
             .acts_on(Fixed)
             .on_click(cx.listener(|this, _, window, cx| this.open_finder(window, cx)))
+    }
+
+    /// The computer that a space is on, below its name, and whether that can be
+    /// reached. Nothing for a space of this computer.
+    fn whereabouts(&self, index: usize, cx: &App) -> Option<Div> {
+        let computer = self.spaces[index].computer.as_ref()?.read(cx);
+        let text = match computer.line() {
+            Some(line) => format!("{} · {}", computer.name, line.short),
+            None => computer.name.to_string(),
+        };
+        Some(
+            div()
+                .debug_selector(|| "space-computer".into())
+                .flex_shrink_0()
+                .px(px(10.))
+                .mt(px(-5.))
+                .mb(px(9.))
+                .truncate()
+                .text_size(px(12.))
+                .text_color(rgba(0xffffffba))
+                .child(text),
+        )
     }
 
     /// The part of the sidebar that scrolls.

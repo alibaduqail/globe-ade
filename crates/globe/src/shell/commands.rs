@@ -55,7 +55,9 @@ impl Shell {
         add("Add project", "Action", Destination::Add);
         add("Space profile", &keys(&EditSpace), Destination::Profile);
         add("Settings", &keys(&OpenSettings), Destination::Settings);
-        add("Project graph", "Action", Destination::Graph);
+        if !self.spaces[self.active].is_elsewhere() {
+            add("Project graph", "Action", Destination::Graph);
+        }
         add(
             "Toggle sidebar",
             &keys(&ToggleSidebar),
@@ -85,7 +87,7 @@ impl Shell {
                 add("Review changes", "Action · Git", Destination::Changes);
             }
         }
-        if facts.can_settle {
+        if current.can_settle() {
             let title = if facts.settled {
                 "Reopen thread"
             } else {
@@ -94,12 +96,19 @@ impl Shell {
             add(title, &keys(&SettleThread), Destination::Settle);
         }
         for space in &self.spaces {
-            let name = space.project.name();
+            let mut name = space.project.name();
+            let place = match space.computer_name(cx) {
+                Some(computer) => computer.to_string(),
+                None => space.project.root.display().to_string(),
+            };
             add(
                 &name,
-                &format!("Space · {}", space.project.root.display()),
+                &format!("Space · {place}"),
                 Destination::Space(space.project.root.clone()),
             );
+            if space.is_elsewhere() {
+                name = format!("{name} on {place}");
+            }
             for thread in &space.threads {
                 let chat = thread.read(cx).summary();
                 if chat.vacant {

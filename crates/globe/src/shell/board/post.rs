@@ -419,7 +419,7 @@ impl Channel {
             self.board.read(cx),
             post,
             time,
-            self.list.viewport_bounds().size.width,
+            self.width,
             aside,
             content,
             cx,

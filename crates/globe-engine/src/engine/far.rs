@@ -931,7 +931,6 @@ impl Driver {
     /// The thread is gone there. What was typed for it stays in the file.
     fn drop_copy(&mut self, there: &ThreadId) -> Option<Copy> {
         let id = self.by_name.remove(there)?;
-        let copy = self.copies.remove(&id);
         self.client.forget(there);
         if let Some(handle) = self.engine.thread(&id) {
             let dirty = {
@@ -945,6 +944,7 @@ impl Driver {
             lock(&self.engine.0.lists).threads.remove(&id);
             self.engine.list(&id, None, false);
         }
+        let copy = self.copies.remove(&id);
         self.tell(Far::Gone(id));
         copy
     }

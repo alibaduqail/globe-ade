@@ -59,7 +59,7 @@ The `target` folder grows with every build, to 50 GB after some weeks. Run `scri
 
 ## Start your first thread
 
-1. **Sign in to an agent.** The first page shows whether Claude Code and Codex are installed and signed in. If neither is, it has the command that installs each one and notices when it is there. You use your own account. Later you find this page under **Settings → AI subscriptions**.
+1. **Sign in to an agent.** The first page shows whether Claude Code and Codex are installed and signed in. If neither is, it has the command that installs each one and notices when it is there. You use your own account. Later you find this page under **Settings → Accounts**.
 2. **Choose a project.** Open the folder of your project, or let **New project…** make one. You can also import chats from Claude Code, Codex and T3 Code. **Skip for now** starts in `~/GlobeProjects/Untitled`.
 3. **Ask something.** Click **New thread** and type, "What does this project do, and which file should I read first?" Press Enter to send.
 
@@ -111,7 +111,7 @@ To report a security problem, see [SECURITY.md](SECURITY.md).
 
 ### What leaves your computer
 
-- Your messages, and what an agent reads or runs in your project, go to Anthropic or OpenAI under your own account. Commands you allow can reach the internet too.
+- Your messages with their pictures, and what an agent reads or runs in your project, go to Anthropic or OpenAI under your own account. Commands you allow can reach the internet too.
 - Git and GitHub get something only when you push, open a pull request or post a comment, or when an agent runs such a command.
 - A phone gets your threads only after you [pair it](#use-globe-from-your-phone).
 
@@ -127,7 +127,7 @@ Click the project name to see every space, and type to find one. You can also sw
 
 ### Change its name, colors and model
 
-- **Name, symbol and model for new threads:** click the project name, then **Edit this space…**.
+- **Name, symbol and model for new threads:** click the project name, then **Edit space…**.
 - **Colors and Dither:** **Settings → Appearance**. On a Mac you can choose the Dock icon there too.
 - **Order:** **Settings → Spaces**. You can remove a space there. Its files and chats stay, and they come back when you add the folder again.
 
@@ -152,6 +152,7 @@ A thread stays under **Running** while the agent has a command or a helper at wo
 ### Write and send
 
 - **Add a file:** type **@** and part of a name, or paste or drop files.
+- **Add a picture:** paste a screenshot, drop a picture anywhere in the chat, or press the picture button. A message can have up to 10. Globe makes large ones smaller and removes where a photo was taken.
 - **Write during a reply:** Enter puts the message in a queue, which goes on when the reply succeeds. You can edit or remove each waiting message. After **Stop**, an error, a restart or a change of model, click **Resume**.
 - **Try again:** after a reply that failed or was stopped, **Try again** sends the message again and **Edit message** puts it back in the composer. What the agent already did stays.
 - **Use an earlier message:** press Up in an empty composer.
@@ -169,7 +170,9 @@ You can switch between Claude Code and Codex in a thread. The new agent starts w
 - Steps such as commands and edits fold into one line. Click it to see them, and click a step for its input and output.
 - Click a path in a reply to open the file at that line.
 - The strip at the right edge is a map of the conversation and its scroll bar. Click to jump, or drag to skim.
-- To see less motion, turn on Reduce Motion in macOS. Globe also follows Increase Contrast and Reduce Transparency there.
+- **⌘F** finds words in the thread. Page Up and Page Down scroll while you type.
+- **⌘+**, **⌘−** and **⌘0** change the size of the text in threads, Changes, Files and terminals.
+- For less motion, choose **Reduced** under **Motion** in **Settings → Appearance**. Globe also follows Reduce Motion, Increase Contrast and Reduce Transparency in macOS.
 
 ### Look at files
 
@@ -179,7 +182,7 @@ Files, **@**, the command bar and the map show the same list. In a Git project i
 
 ### Use the terminal
 
-Click the terminal icon or press **⌘J** for a shell in the thread's folder. It keeps running when you go back to the chat, and **End** closes it. Hold Command, or Control on Linux, and click an address to open it. The same key with +, − or 0 changes the text size.
+Click the terminal icon or press **⌘J** for a shell in the thread's folder. It keeps running when you go back to the chat, and **End** closes it. Hold Command, or Control on Linux, and click an address to open it.
 
 ### Run your project
 
@@ -187,12 +190,12 @@ Open **Run** in the menu under the thread's name. Press Enter in **Setup**, **Bu
 
 - **Stop** does what Ctrl+C does. The command is killed after five seconds, or when you press it again.
 - Commands run in your own shell with what its start files export. Aliases and shell functions don't work here.
-- **Run Setup by itself in each new worktree** prepares each copy with your saved command. `$GLOBE_PROJECT` is your project folder, so `cp "$GLOBE_PROJECT/.env" .` copies your settings.
+- **Run Setup by itself** prepares each new copy with your saved command. Only **Save** changes that command. `$GLOBE_PROJECT` is your project folder, so `cp "$GLOBE_PROJECT/.env" .` copies your settings. A thread started from a phone offers Setup and doesn't run it.
 - Environment overrides are saved on this computer as plain text. Globe hides their values until you press **Edit**.
 
 ### See threads side by side
 
-Drag one thread onto another in the sidebar. Drop more onto the group to add them, or use **×** and **Ungroup** to take it apart. To keep a chat beside its files, terminal or changes, click **Split** in the tool.
+Drag one thread onto another in the sidebar. Drop more onto the group to add them, or use **×** and **Close split view** to take it apart. The pane with a line at its top has the keyboard. To keep a chat beside its files, terminal or changes, click **Split** in the tool.
 
 ### Settle, archive and undo
 
@@ -206,7 +209,7 @@ A thread in a Git project works on a copy. Bring back what you like in one of th
 
 ### Add everything at once
 
-Click **Add to project…** above the composer. Globe commits the changes and merges them into your folder. It refuses while your folder has uncommitted changes or is on another branch, and says so.
+Click **Add to project…** above the composer. Globe commits the changes and merges them into your folder. It refuses, and says so, while your folder is on another branch or has uncommitted edits to files that Git knows. It never replaces a file of yours that Git doesn't know.
 
 ### Review it line by line
 
@@ -268,6 +271,9 @@ Press **⌘/** to see this list in Globe.
 | Undo settling or archiving | ⌘Z | Ctrl+Z |
 | Allow or deny what the agent asks for | ⌘↩ or ⌘D | Ctrl+Enter or Ctrl+D |
 | Stop the reply | ⌘. | Ctrl+. |
+| Previous or next prompt | ⌥↑ or ⌥↓ | Alt+↑ or Alt+↓ |
+| Start or end of the thread | ⌘Home or ⌘End | Ctrl+Home or Ctrl+End |
+| Find in the thread | ⌘F | Ctrl+F |
 | Pane on the right or left | ⌥⌘→ or ⌥⌘← | Ctrl+Alt+→ or Ctrl+Alt+← |
 | **Spaces** | | |
 | Next or previous space | ⌃Tab or ⌃⇧Tab | Ctrl+Tab or Ctrl+Shift+Tab |
@@ -280,6 +286,7 @@ Press **⌘/** to see this list in Globe.
 | **Globe** | | |
 | Search and commands | ⌘K | Ctrl+K |
 | Settings | ⌘, | Ctrl+, |
+| Larger, smaller or usual text | ⌘+, ⌘− or ⌘0 | Ctrl++, Ctrl+− or Ctrl+0 |
 | Keyboard shortcuts | ⌘/ | Ctrl+/ |
 | Quit | ⌘Q | Ctrl+Q |
 

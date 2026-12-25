@@ -22,7 +22,7 @@ With the agent idle, open **Changes**. Select a file to preview its working, sta
 Keys: ↑ ↓ or J K choose a file, S stages or unstages, Space scrolls, C goes to the message, / to the filter, ⌘↩ commits, Enter answers a question and Escape leaves. The message, the file and the place are kept.
 
 - Stage and unstage files, one at a time or all. Edit a file after its diff was shown, then press S: it is refused. A filter appears above 12 files, and **Stage these** takes only the ones shown.
-- Enter a message and select **Commit staged**.
+- Enter a message and select **Commit** with the number of staged files beside it, such as **Commit 3 files**.
 - Point at a line and choose **Quote in chat**. The path, the line number and the line go into the draft.
 - A conflict comes first and can't be staged while it has markers.
 - **Discard…** restores a tracked edit or deletion from the index after confirmation. Check that a newer edit invalidates the confirmation. A new file has **Delete…** instead.
@@ -35,7 +35,7 @@ The reason appears in red above the commit box. It keeps line breaks, opens at i
 
 - A `pre-commit` hook that prints several lines and exits 1 shows what it printed, not just the first line.
 - A branch name that already exists in **Set up…** shows `fatal: a branch named '…' already exists`.
-- Unstage everything outside Globe with `git reset`, then **Commit staged**: it says that nothing is staged.
+- Unstage everything outside Globe with `git reset`, then **Commit**: it says that nothing is staged.
 - Push to the thread branch from a second clone, commit in Globe, then **Push…**: it says that origin has commits the branch doesn’t, and names the `git pull --rebase` command to run in **Terminal**.
 - A `pre-receive` hook on the bare remote shows its `remote:` lines. It isn't reported as missing commits.
 

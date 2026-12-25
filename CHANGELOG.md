@@ -41,6 +41,7 @@ This also means that rules in a project's settings that forbid something are ign
 - **A message leaves the composer when you send it** and comes back if it can't go out.
 - **Try again** and **Edit message** after a reply that failed or was stopped. Up in an empty composer brings back earlier messages.
 - **Every waiting message** can be edited or removed in its place.
+- **Pictures in a message:** paste a screenshot, drop one or choose a file. This works with Claude Code and Codex.
 - **@ finds folders too,** and you can paste or drop files. Search finds names with ü, é or ガ however the disk stores them.
 - **Questions can be answered from the keyboard,** and ⌘D denies a request.
 
@@ -48,11 +49,14 @@ This also means that rules in a project's settings that forbid something are ign
 
 - **Links and file paths in replies open.** Code and diffs have colors, and pictures from the project are drawn.
 - **Nothing gets lost in a reply.** Tables and long lists stay whole, and text such as `Vec<String>` no longer disappears.
+- **Find in a thread** with ⌘F, and scroll it from the keyboard while you type.
+- **Larger or smaller text** everywhere you read, with ⌘+ and ⌘−.
+- **Motion** can be reduced in Settings → Appearance, also on Linux.
 - **Words beside the globe** say how long the agent has worked.
 
 ### Changes and Git
 
-- **Add to project…** brings a thread's work into your folder in one step. It refuses while your folder has uncommitted changes.
+- **Add to project…** brings a thread's work into your folder in one step. It refuses while your folder has uncommitted edits to files that Git knows, and never replaces a file of yours.
 - **Changes works without a mouse,** keeps your message and place, and moves on to the next file. Diffs have line numbers, mark the words that changed, and use blue and orange instead of green and red.
 - **Quote in chat** asks the agent about a line.
 - **Only what you saw is staged and committed.** If a file changed since, Globe says so.

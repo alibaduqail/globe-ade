@@ -252,6 +252,8 @@ impl Chat {
         Some(
             div()
                 .debug_selector(|| "pictures-bar".into())
+                // In line with the words below.
+                .pl(px(9.))
                 .flex()
                 .flex_col()
                 .flex_shrink_0()

@@ -103,9 +103,15 @@ fn agent_process() {
     let tools = bridge
         .as_mut()
         .map(|bridge| bridge.ask("tools/list", json!({})));
+    let input = BufReader::new(std::io::stdin()).lines();
+    let input = input.map_while(Result::ok);
+    let mut input = input
+        .map(|line| serde_json::from_str::<Value>(&line).unwrap())
+        .peekable();
+    let system = input.next_if(|line| line["request"]["subtype"] == "initialize");
     let hello = json!({
         "cwd": env::current_dir().unwrap(),
-        "system": file("AGENT_SYSTEM"),
+        "system": system.map(|line| line["request"]["appendSystemPrompt"].clone()),
         "resumed": env::var("AGENT_RESUME").is_ok(),
         "model": env::var("AGENT_MODEL").ok(),
         "delegates": env::var("AGENT_DELEGATES").is_ok(),
@@ -117,8 +123,7 @@ fn agent_process() {
     let mut prompts = tell.try_clone().unwrap();
     let mut begins = out.try_clone().unwrap();
     thread::spawn(move || {
-        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
-            let line: Value = serde_json::from_str(&line).unwrap();
+        for line in input {
             if line["type"] == "user" {
                 writeln!(begins, "{}", said(TEXT)[0]).unwrap();
                 let prompt = &line["message"]["content"];
@@ -320,7 +325,9 @@ impl Fixture {
             let project = data.join(project);
             fs::create_dir(&project).unwrap();
             git(&project, &["init", "-q", "-b", "main"]);
-            git(&project, &["commit", "-q", "--allow-empty", "-m", "Base"]);
+            fs::write(project.join("CLAUDE.md"), "Written for agents.").unwrap();
+            git(&project, &["add", "."]);
+            git(&project, &["commit", "-q", "-m", "Base"]);
         }
         let (program, control) = (env::current_exe().unwrap(), data.join("control"));
         let (program, control) = (program.display(), control.display());
@@ -331,7 +338,6 @@ exec 3>&1 1>/dev/null
 before=
 for arg; do
   case "$before" in
-    --append-system-prompt-file) export AGENT_SYSTEM="$arg" ;;
     --mcp-config) export AGENT_MCP="$arg" ;;
     --resume) export AGENT_RESUME="$arg" ;;
     --model) export AGENT_MODEL="$arg" ;;
@@ -688,6 +694,7 @@ fn spaces(fixture: &Fixture) -> Vec<Space> {
         symbol: "P".into(),
         colors: (0, 0),
         model: Model::default(),
+        instructions: Some(true),
     };
     vec![space("project"), space("other")]
 }
@@ -730,6 +737,10 @@ fn a_main_agent_hands_out_work_and_hears_how_each_task_went() {
     );
     assert_eq!(builder.agent.hello["delegates"], false);
     assert_ne!(builder.agent.hello["cwd"], tester.agent.hello["cwd"]);
+    // The user lets this project instruct its agents, whoever starts them.
+    for turn in [&main, &builder, &tester] {
+        assert!(turn.agent.system().contains("Written for agents."));
+    }
     let cwd = Path::new(builder.agent.hello["cwd"].as_str().unwrap());
     assert!(!cwd.starts_with(fixture.project("project")));
     let (first, second) = (window.task("Build it"), window.task("Test it"));
@@ -1008,7 +1019,7 @@ fn a_changed_memory_reaches_every_chat_once_except_who_wrote_it() {
     let told = |turn: &Turn| turn.prompt.contains("[Globe memory]");
 
     let turn = ask(&chat, &mut fixture);
-    assert!(turn.agent.system().ends_with("> Use tabs."));
+    assert!(turn.agent.system().contains("\n> Use tabs.\n"));
     assert!(!told(&turn));
     turn.end("Bye.");
     // While it is open.

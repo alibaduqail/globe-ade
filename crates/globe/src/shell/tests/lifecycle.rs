@@ -704,6 +704,7 @@ fn a_thread_another_client_starts_appears_in_the_sidebar(cx: &mut TestAppContext
             groups: Default::default(),
             used_ms: 0,
             seen: 0,
+            instructions: None,
         }],
         ..Default::default()
     }

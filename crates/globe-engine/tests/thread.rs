@@ -674,6 +674,13 @@ fn a_prompt_goes_out_while_something_runs_in_the_background() {
     let mut owner = Owner::new(&script);
     owner.submit("Run the build in the background.");
     owner.run_until(|thread| turns(thread) == 1 && !thread.busy());
+    // Claude Code takes a project's instructions as it starts, and a new one would
+    // end what runs.
+    assert!(owner.thread.set_instructions(Some(true)));
+    let refused = owner.thread.submit(&owner.catalog, "And now?");
+    assert!(matches!(refused, Err(Refusal::Failed(why)) if why.contains("project instructions")));
+    owner.carry_out();
+    assert!(owner.thread.set_instructions(None));
     owner.submit("And now?");
     owner.run_until(|thread| turns(thread) == 2);
     assert_eq!(owner.received().len(), 2);

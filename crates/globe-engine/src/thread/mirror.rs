@@ -32,6 +32,7 @@ pub(crate) struct Live {
     save_error: bool,
     lost: bool,
     default_model: Model,
+    instructions: Option<bool>,
 }
 
 /// The running agent, without its process.
@@ -53,6 +54,7 @@ impl Thread {
             delivered: _,
             log: _,
             default_model,
+            instructions,
             archive: _,
             agent,
             agents: _,
@@ -100,6 +102,7 @@ impl Thread {
             save_error: *save_error,
             lost: *lost,
             default_model: default_model.clone(),
+            instructions: *instructions,
         }
     }
 
@@ -129,6 +132,7 @@ impl Thread {
         self.save_error = live.save_error;
         self.lost = live.lost;
         self.default_model = live.default_model;
+        self.instructions = live.instructions;
     }
 
     /// Starts or stops keeping events for a copy.

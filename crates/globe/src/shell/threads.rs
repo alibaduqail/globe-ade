@@ -2,6 +2,7 @@ use super::{Page, Shell, Space, startup::Threads, status::Twins, thread_groups::
 use crate::{
     chat::{
         Changed, Chat, Closing, Focused, Settled, Summary,
+        instructions::Instruct,
         scratch::{OpenAccounts, OpenProject, StartProject},
         threads::{FoundRepository, ToggleThreads},
     },
@@ -294,7 +295,7 @@ impl Shell {
     pub(super) fn chat(
         &self,
         record: Record,
-        default: &crate::models::Model,
+        project: &crate::spaces::Project,
         environment: Entity<crate::environment::Environment>,
         graph: Entity<crate::graph::Graph>,
         window: &mut Window,
@@ -302,8 +303,14 @@ impl Shell {
     ) -> Entity<Chat> {
         // This runs for every saved thread. Listen here only to the chat itself.
         // What an open chat needs goes in `Shown`.
-        let chat = cx
-            .new(|_| Chat::with_default(&self.engine, record, default.clone(), environment, graph));
+        let chat = cx.new(|cx| {
+            let default = project.profile.model.clone();
+            let mut chat = Chat::with_default(&self.engine, record, default, environment, graph);
+            if project.instructions.is_some() {
+                chat.set_instructions(project.instructions, cx);
+            }
+            chat
+        });
         cx.subscribe(&chat, |shell, chat, _: &Focused, cx| {
             let space = &mut shell.spaces[shell.active];
             if space.page != Page::Chat || space.threads[space.selected] == chat {
@@ -377,6 +384,13 @@ impl Shell {
             }
         })
         .detach();
+        cx.subscribe(&chat, |shell, chat, Instruct(answer), cx| {
+            let space = shell.spaces.iter().position(|s| s.threads.contains(&chat));
+            if let Some(space) = space {
+                shell.set_instructions(space, Some(*answer), cx);
+            }
+        })
+        .detach();
         // A streaming reply notifies the chat all the time. The sidebar only
         // draws again for what it shows.
         let mut shown = chat.read(cx).summary().into_owned();
@@ -416,7 +430,7 @@ impl Shell {
         // The engine has it already, so the chat takes it from there.
         let chat = self.chat(
             record,
-            &space.project.profile.model,
+            &space.project,
             space.environment.clone(),
             space.graph.clone(),
             window,
@@ -536,13 +550,13 @@ impl Shell {
                 let own = |r: &Record| shows(r) && !r.settled && r.seat.is_none();
                 records.iter().position(own)
             });
-        let default = &self.spaces[i].project.profile.model;
+        let project = &self.spaces[i].project;
         let chats = records
             .into_iter()
             .map(|record| {
                 let environment = self.spaces[i].environment.clone();
                 let graph = self.spaces[i].graph.clone();
-                self.chat(record, default, environment, graph, window, cx)
+                self.chat(record, project, environment, graph, window, cx)
             })
             .collect::<Vec<_>>();
         self.engine.loaded(&self.spaces[i].project.root);
@@ -613,7 +627,7 @@ impl Shell {
         }
         let chat = self.chat(
             Record::new(space.project.root.clone()),
-            &space.project.profile.model,
+            &space.project,
             space.environment.clone(),
             space.graph.clone(),
             window,

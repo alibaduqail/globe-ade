@@ -161,6 +161,7 @@ fn claude_receives_the_selected_settings() {
                 model: Some("opus".into()),
                 effort: Some("xhigh".into()),
                 permissions,
+                instructions: false,
             },
             Default::default(),
             Box::new(|_| ()),
@@ -189,6 +190,72 @@ fn claude_receives_the_selected_settings() {
     }
 }
 
+/// Starts an agent that notes its arguments and its first line, then answers with `reply`.
+fn instructed(dir: &Path, instructions: bool, reply: &str) -> (Runtime, Receiver<Update>) {
+    fs::write(dir.join("CLAUDE.md"), "Use tabs").expect("instructions");
+    let script = format!(
+        "printf '%s\\n' \"$@\" > args\nIFS= read -r line\nprintf '%s' \"$line\" > first\n{reply}"
+    );
+    let settings = Settings {
+        instructions,
+        ..Settings::default()
+    };
+    let program = executable(dir, &script);
+    let started = Box::new(|_| ());
+    let (runtime, updates) = start_claude(
+        program,
+        checked(dir),
+        &Session::new(),
+        None,
+        settings,
+        Kit::default(),
+        started,
+    );
+    assert_eq!(event(&updates), Event::ProcessStarted);
+    runtime
+        .send(Command::Prompt("hi".into()))
+        .expect("queue prompt");
+    (runtime, updates)
+}
+
+#[test]
+fn claude_gets_the_projects_instructions_only_if_the_user_says_so() {
+    for allowed in [true, false] {
+        let dir = tempdir().expect("project");
+        let (_runtime, updates) = instructed(dir.path(), allowed, "");
+        while event(&updates) != (Event::ProcessExited { code: Some(0) }) {}
+        let read = |name| fs::read_to_string(dir.path().join(name)).expect("what it got");
+        // Other users of the computer can read a command line.
+        assert!(!read("args").contains("Use tabs"));
+        let first: serde_json::Value = serde_json::from_str(&read("first")).expect("a line");
+        if allowed {
+            assert_eq!(first["request"]["subtype"], "initialize");
+            let told = &first["request"]["appendSystemPrompt"];
+            assert!(told.as_str().expect("text").contains("Use tabs"));
+        } else {
+            assert_eq!(first["message"]["content"], "hi");
+            assert!(!read("first").contains("Use tabs"));
+        }
+    }
+}
+
+#[test]
+fn an_agent_that_declines_the_instructions_ends_and_says_so() {
+    let dir = tempdir().expect("project");
+    let no = r#"{"type":"control_response","response":{"subtype":"error","request_id":"globe-instructions","error":"no"}}"#;
+    let (_runtime, updates) = instructed(dir.path(), true, &format!("echo '{no}'\nsleep 60"));
+    let error = loop {
+        match next(&updates) {
+            Update::Error(error) => break error,
+            Update::Event(event) => assert_ne!(event, Event::ProcessExited { code: Some(0) }),
+        }
+    };
+    assert!(
+        error.contains("did not take this project’s instructions"),
+        "{error}"
+    );
+}
+
 #[test]
 fn claude_receives_private_board_configuration() {
     let dir = tempdir().expect("project");
@@ -203,17 +270,14 @@ while [ "$#" -gt 0 ]; do
         cp "$2" config-copy
         ls -l "$2" > config-mode
     fi
-    if [ "$1" = '--append-system-prompt-file' ]; then
-        printf '%s' "$2" > instructions-path
-        cp "$2" instructions-copy
-        ls -l "$2" > instructions-mode
-    fi
     if [ "$1" = '--settings' ]; then
         cp "$2" settings-copy
         ls -l "$2" > settings-mode
     fi
     shift
 done
+IFS= read -r line
+printf '%s' "$line" > first
 "#,
     );
     let own = serde_json::json!({
@@ -224,6 +288,7 @@ done
     });
     let own_settings = dir.path().join("settings.json");
     fs::write(&own_settings, own.to_string()).expect("the user's settings");
+    fs::write(dir.path().join("CLAUDE.md"), "Use tabs").expect("instructions");
     let kit = Kit {
         instructions: "private instructions".into(),
         tools: Some(Tools {
@@ -242,7 +307,10 @@ done
         checked(dir.path()),
         &Session::new(),
         None,
-        Settings::default(),
+        Settings {
+            instructions: true,
+            ..Settings::default()
+        },
         kit,
         Box::new(|_| ()),
     );
@@ -251,17 +319,13 @@ done
     let args = fs::read_to_string(dir.path().join("args")).expect("arguments");
     assert!(!args.contains("secret-value"));
     assert!(!args.contains("private instructions"));
-    assert_eq!(
-        fs::read_to_string(dir.path().join("instructions-copy")).unwrap(),
-        "private instructions"
-    );
-    assert!(
-        fs::read_to_string(dir.path().join("instructions-mode"))
-            .unwrap()
-            .starts_with("-rw-------")
-    );
-    let instructions_path = fs::read_to_string(dir.path().join("instructions-path")).unwrap();
-    assert!(!Path::new(&instructions_path).exists());
+    // The project's come along in the same line, because only one counts.
+    let first = fs::read(dir.path().join("first")).expect("first line");
+    let first: serde_json::Value = serde_json::from_slice(&first).expect("a line");
+    let told = first["request"]["appendSystemPrompt"].as_str();
+    let told = told.expect("instructions");
+    assert!(told.starts_with("private instructions\n\n"), "{told}");
+    assert!(told.contains("Use tabs"), "{told}");
     assert!(args.contains("--allowedTools=mcp__globe"));
     // The user's own settings count, but for what isn't theirs alone to decide.
     assert!(!args.contains("own-secret"));
@@ -330,7 +394,7 @@ fn the_files_of_a_kit_go_however_the_cli_ends() {
         );
         if ending != "missing" {
             assert_eq!(event(&updates), Event::ProcessStarted);
-            assert_eq!(left(&folder), 3, "{ending}");
+            assert_eq!(left(&folder), 2, "{ending}");
             runtime.send(Command::Prompt("go".into())).expect("send");
         }
         if ending == "stop" {

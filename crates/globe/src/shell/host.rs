@@ -388,6 +388,7 @@ mod tests {
                 groups: Default::default(),
                 used_ms: 0,
                 seen: 0,
+                instructions: None,
             };
             Settings {
                 projects: vec![project],

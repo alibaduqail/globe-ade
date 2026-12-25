@@ -591,7 +591,7 @@ fn the_main_agent_has_a_row_of_its_own(cx: &mut TestAppContext) {
         shell.update(cx, |shell, cx| {
             let space = &shell.spaces[1];
             let (environment, graph) = (space.environment.clone(), space.graph.clone());
-            let chat = shell.chat(root, &Default::default(), environment, graph, window, cx);
+            let chat = shell.chat(root, &space.project, environment, graph, window, cx);
             shell.spaces[1].threads.push(chat);
         });
     });

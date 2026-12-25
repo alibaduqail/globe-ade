@@ -56,6 +56,7 @@ impl Host {
             symbol: "P".into(),
             colors: (0, 0),
             model: Model::default(),
+            instructions: None,
         }]);
         engine
     }

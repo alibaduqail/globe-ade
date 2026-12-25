@@ -95,6 +95,7 @@ fn window(data: &Path) -> Engine {
         symbol: "P".into(),
         colors: (0, 0),
         model: Model::default(),
+        instructions: None,
     }]);
     link(&engine, data);
     engine

@@ -112,6 +112,7 @@ impl Startup {
                 groups: Default::default(),
                 used_ms: 0,
                 seen: 0,
+                instructions: None,
             });
         }
         let worker = preferences
@@ -223,6 +224,7 @@ mod tests {
                         groups: Default::default(),
                         used_ms: 0,
                         seen: 0,
+                        instructions: None,
                     })
                     .collect(),
                 active: 2,

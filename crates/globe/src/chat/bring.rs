@@ -7,8 +7,11 @@ use crate::{
     press::Serial,
     ui::{self, button},
 };
-use globe_core::git::{self, Area, Changes, Standing, Stop};
-use globe_engine::{accounts::Provider, thread::Thread};
+use globe_core::{
+    git::{self, Area, Changes, Standing, Stop},
+    instructions,
+};
+use globe_engine::thread::Thread;
 use gpui::{prelude::*, *};
 use gpui_component::input::{Input, InputEvent, InputState};
 use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
@@ -17,8 +20,8 @@ use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 pub(super) struct Folders {
     /// The project's own folder, for a thread that will start from it.
     standing: Option<Standing>,
-    /// The project tells Claude Code something that it won't read here.
-    instructions: bool,
+    /// The files in which the project instructs agents.
+    pub(super) instructions: Vec<&'static str>,
     /// What the thread's copy has and the project doesn't.
     work: Option<Arc<Changes>>,
     looking: Option<Task<()>>,
@@ -89,19 +92,18 @@ impl Chat {
             let fresh = record.unsent() && record.worktree().is_none();
             (record.project.clone(), fresh, thread.target())
         });
-        if self.thread.busy() || self.thread.archived() || !fresh && target.is_none() {
+        if self.thread.busy() || self.thread.archived() {
             return;
         }
         let repository = self.thread.repository();
         self.folders.looking = Some(cx.spawn(async move |this, cx| {
             let found = cx.background_spawn(async move {
                 let standing = (fresh && repository).then(|| git::standing(&project));
-                let instructions =
-                    ["CLAUDE.md", ".claude/CLAUDE.md"].map(|file| project.join(file).is_file());
+                let instructions = instructions::files(&project);
                 let work = target
                     .filter(|_| !fresh)
                     .map(|target| git::changes(&target));
-                (standing, instructions.contains(&true), work)
+                (standing, instructions, work)
             });
             let (standing, instructions, work) = found.await;
             let _ = this.update(cx, |chat, cx| {
@@ -204,12 +206,8 @@ impl Chat {
                 ui::WARNING,
             ));
         }
-        if self.folders.instructions && self.thread.choice().provider == Provider::Claude {
-            notes.push(note(
-                "claude-rules",
-                "Claude Code doesn’t read this project’s CLAUDE.md by itself in Globe. If its rules matter, ask Claude to read it first.".into(),
-                ui::MUTED,
-            ));
+        if let Some(text) = self.instructions_note() {
+            notes.push(note("instructions-note", text, ui::MUTED));
         }
         notes
     }

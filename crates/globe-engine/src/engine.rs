@@ -68,6 +68,8 @@ pub struct Space {
     pub colors: (u32, u32),
     /// The model a new thread here starts with.
     pub model: Model,
+    /// Whether agents here get the project's own instructions, if the user has said.
+    pub instructions: Option<bool>,
 }
 
 impl Space {
@@ -444,6 +446,10 @@ impl Engine {
         lock(&self.0.outcomes).remember(&record);
         let id = record.id.clone();
         let space = space_id(&record.project);
+        // Also in a copy of a thread that another client started, since a copy
+        // tells the engine what the window knows.
+        let known = lists.spaces.iter().find(|s| s.root == record.project);
+        let instructions = known.and_then(|space| space.instructions);
         let (wake, woken) = async_channel::bounded(1);
         // The engine that owns a thread is the only writer of its file.
         let archive = self.0.archive.as_ref().map(|archive| match self.0.linked {
@@ -451,6 +457,7 @@ impl Engine {
             None => archive.clone(),
         });
         let mut thread = Thread::new(record, archive, default_model);
+        thread.set_instructions(instructions);
         if let Some(outfit) = self.0.outfit.get() {
             thread.set_outfit(outfit.clone());
         }

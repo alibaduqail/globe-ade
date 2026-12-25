@@ -283,14 +283,14 @@ impl Server<'_> {
             "cwd":cwd,"sandbox":rules.sandbox,"approvalPolicy":rules.approval,"approvalsReviewer":rules.reviewer,
             "config":{"projects":untrusted(&launch.cwd)}
         });
+        if let Some(told) = &launch.told {
+            params["developerInstructions"] = json!(told);
+        }
         if let Some(model) = &launch.settings.model {
             params["model"] = json!(model);
         }
         if let Some(provider) = &launch.backend {
             params["modelProvider"] = json!(provider);
-        }
-        if !launch.kit.instructions.is_empty() {
-            params["developerInstructions"] = json!(launch.kit.instructions);
         }
         if let Some(tools) = &launch.kit.tools {
             let env: std::collections::HashMap<_, _> = tools.env.iter().cloned().collect();

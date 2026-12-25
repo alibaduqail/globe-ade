@@ -44,6 +44,7 @@ fn globe() {
         symbol: "P".into(),
         colors: (0, 0),
         model: Model::default(),
+        instructions: None,
     }]);
     login_shell::learn();
     let thread = engine.adopt(Record::new(project.clone()), Model::default());

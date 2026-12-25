@@ -129,6 +129,7 @@ fn shared(project: &Project) -> globe_engine::engine::Space {
             project.theme.bottom.colors().0,
         ),
         model: project.profile.model.clone(),
+        instructions: project.instructions,
     }
 }
 
@@ -562,7 +563,7 @@ impl Shell {
         let graph = cx.new(|_| Graph::new(project.theme));
         let chat = self.chat(
             Record::new(project.root.clone()),
-            &project.profile.model,
+            &project,
             environment.clone(),
             graph.clone(),
             window,
@@ -600,6 +601,16 @@ impl Shell {
         }
         self.save();
         self.share_teams(cx);
+        cx.notify();
+    }
+
+    fn set_instructions(&mut self, index: usize, answer: Option<bool>, cx: &mut Context<Self>) {
+        let space = &mut self.spaces[index];
+        space.project.instructions = answer;
+        for chat in &space.threads {
+            chat.update(cx, |chat, cx| chat.set_instructions(answer, cx));
+        }
+        self.save();
         cx.notify();
     }
 
@@ -769,6 +780,7 @@ impl Shell {
                         groups: Default::default(),
                         used_ms: 0,
                         seen: 0,
+                        instructions: None,
                     },
                 };
                 if let Some(profile) = profile {

@@ -123,6 +123,7 @@ impl Store {
                     groups: Default::default(),
                     used_ms: 0,
                     seen: 0,
+                    instructions: None,
                 })
                 .collect(),
             ..Default::default()
@@ -301,11 +302,11 @@ fn stream(name: &str, bytes: usize) {
 fn open(shell: &Entity<Shell>, cx: &mut VisualTestContext, record: Record) -> Entity<Chat> {
     cx.update(|window, cx| {
         shell.update(cx, |s, cx| {
-            let model = s.spaces[0].project.profile.model.clone();
             let chat = {
                 let environment = s.spaces[0].environment.clone();
                 let graph = s.spaces[0].graph.clone();
-                s.chat(record, &model, environment, graph, window, cx)
+                let project = &s.spaces[0].project;
+                s.chat(record, project, environment, graph, window, cx)
             };
             s.spaces[0].threads.insert(0, chat.clone());
             s.spaces[0].selected = 0;

@@ -104,6 +104,7 @@ impl Computer {
             symbol: "PP".into(),
             colors: (0x00ff_af8c, 0x00bb_a6ff),
             model: Model::default(),
+            instructions: None,
         }]);
         engine
     }

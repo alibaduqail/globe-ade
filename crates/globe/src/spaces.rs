@@ -42,6 +42,10 @@ pub struct Project {
     /// The user has seen every mention on the board up to this entry.
     #[serde(default)]
     pub seen: u64,
+    /// Whether agents here get the project's own `CLAUDE.md` or `AGENTS.md`. None
+    /// until the user has said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<bool>,
 }
 
 impl Project {
@@ -650,6 +654,7 @@ mod tests {
                     groups: Default::default(),
                     used_ms: i as u64,
                     seen: 7,
+                    instructions: None,
                 })
                 .collect(),
             active: 1,

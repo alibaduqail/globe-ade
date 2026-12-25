@@ -30,6 +30,7 @@ pub(super) struct Editor {
     name: Entity<InputState>,
     symbol: String,
     model: Model,
+    instructions: Option<bool>,
     picker: Option<Entity<ModelPicker>>,
     /// Only a host has a board for a team to work on.
     pub(super) team: Option<Entity<TeamEditor>>,
@@ -139,6 +140,7 @@ impl Shell {
             name,
             symbol: project.profile.symbol.clone(),
             model: project.profile.model.clone(),
+            instructions: project.instructions,
             picker: None,
             team,
             from_sidebar,
@@ -166,6 +168,7 @@ impl Shell {
                 profile.team = team;
             }
             self.set_default(editor.model, cx);
+            self.set_instructions(self.active, editor.instructions, cx);
         }
         if editor.from_sidebar {
             self.close_settings(window, cx);
@@ -223,6 +226,41 @@ impl Shell {
 }
 
 impl Editor {
+    /// Goes beside Cancel and Save, because the smallest window has no room for
+    /// another line.
+    fn instructions_switch(&self, cx: &mut Context<Shell>) -> Div {
+        const NAME: &str = "Project instructions";
+        let on = self.instructions == Some(true);
+        div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap(px(10.))
+            .child(
+                ui::switch("profile-instructions", NAME, on)
+                    .acts_on(if on { "turn off" } else { "turn on" })
+                    .on_click(cx.listener(move |shell, _, _, cx| {
+                        if let Some(editor) = &mut shell.profile {
+                            editor.instructions = Some(!on);
+                            cx.notify();
+                        }
+                    })),
+            )
+            .child(
+                div()
+                    .id("profile-instructions-name")
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(13.))
+                    .text_color(ui::TEXT)
+                    .tooltip(Tip::view(
+                        "Agents follow the project’s CLAUDE.md or AGENTS.md. A Codex thread keeps what it started with",
+                    ))
+                    .child(NAME),
+            )
+    }
+
     pub(super) fn view(&self, project: &Project, cx: &mut Context<Shell>) -> Div {
         let theme = project.theme;
         let name = self.name.read(cx).value();
@@ -371,8 +409,9 @@ impl Editor {
             .child(
                 div()
                     .flex()
-                    .justify_end()
+                    .items_center()
                     .gap(px(8.))
+                    .child(self.instructions_switch(cx))
                     .child(button("profile-cancel", "Cancel").acts_on(Fixed).on_click(
                         cx.listener(|this, _, window, cx| this.finish_profile(false, window, cx)),
                     ))

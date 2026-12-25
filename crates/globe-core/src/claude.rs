@@ -25,7 +25,8 @@ use crate::session::{
 /// command that prints the API key and a server for the requests. With `--print`
 /// the CLI uses both before the first reply and asks nobody. So only the user's
 /// own settings count. Safe mode keeps out the rest: hooks, plugins, skills, MCP
-/// servers and `CLAUDE.md`.
+/// servers and `CLAUDE.md`. If the user allows it, [`instruct`] brings back the
+/// text of a project's `CLAUDE.md`, and only that.
 pub const ARGS: [&str; 10] = [
     "--print",
     "--setting-sources",
@@ -91,6 +92,12 @@ impl Incoming {
             Parsed::Known(Wire::ControlResponse { response }) => Some(&response.request_id),
             _ => None,
         }
+    }
+
+    /// Whether this says no to [`instruct`].
+    pub(crate) fn declines_instructions(&self) -> bool {
+        matches!(&self.0, Parsed::Known(Wire::ControlResponse { response })
+            if response.request_id == INSTRUCT && response.subtype.as_deref() == Some("error"))
     }
 
     /// The answer to a request that this module does not know, without which the
@@ -689,6 +696,21 @@ pub fn encode(
     serde_json::to_string(&line).expect("host lines hold only strings and JSON values")
 }
 
+/// Names the one [`instruct`] of a process.
+const INSTRUCT: &str = "globe-instructions";
+
+/// The line that gives the agent a project's instructions, before its first prompt.
+/// It goes over stdin, because every user of the computer can read a command line.
+pub(crate) fn instruct(text: String) -> String {
+    let line = HostWire::ControlRequest {
+        request_id: INSTRUCT.to_owned(),
+        request: HostRequest::Initialize {
+            append_system_prompt: Some(text),
+        },
+    };
+    serde_json::to_string(&line).expect("host lines hold only strings and JSON values")
+}
+
 /// The line that ends one background task. An interrupt ends subagents too, but
 /// it leaves commands running.
 pub(crate) fn stop_task(task: &TaskId, request_id: String) -> String {
@@ -821,7 +843,14 @@ pub struct ModelList {
 /// The answers also describe the account and its settings. Only the fields of
 /// [`ModelList`] are read from them.
 pub fn list_models(mut stdin: impl Write, mut stdout: impl BufRead) -> io::Result<ModelList> {
-    let offered = query(&mut stdin, &mut stdout, "models", HostRequest::Initialize)?;
+    let offered = query(
+        &mut stdin,
+        &mut stdout,
+        "models",
+        HostRequest::Initialize {
+            append_system_prompt: None,
+        },
+    )?;
     let settings = query(
         &mut stdin,
         &mut stdout,
@@ -1012,6 +1041,7 @@ enum Wire {
 #[derive(Debug, Deserialize)]
 struct Answered {
     request_id: String,
+    subtype: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1402,8 +1432,19 @@ enum Behavior {
 #[serde(tag = "subtype", rename_all = "snake_case")]
 enum HostRequest {
     Interrupt,
-    Initialize,
+    Initialize {
+        #[serde(
+            rename = "appendSystemPrompt",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        append_system_prompt: Option<String>,
+    },
     GetSettings,
-    SetModel { model: String },
-    StopTask { task_id: String },
+    SetModel {
+        model: String,
+    },
+    StopTask {
+        task_id: String,
+    },
 }

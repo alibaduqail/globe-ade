@@ -28,7 +28,9 @@ mod composer;
 mod keyboard;
 mod mentions;
 mod permissions;
+mod questions;
 mod queue;
+mod request_card;
 mod requests;
 mod resend;
 pub(crate) mod scratch;
@@ -108,7 +110,10 @@ pub(crate) struct Chat {
     environment: Entity<crate::environment::Environment>,
     /// The graph of the space, which a waiting reply shows small.
     graph: Entity<Graph>,
+    /// The request on screen, put together for drawing.
+    card: Option<request_card::Card>,
     choices: Vec<Vec<String>>,
+    at: questions::At,
     /// The request the choices belong to.
     asked: Option<RequestId>,
     /// The request on screen when the draft was last blank.
@@ -160,7 +165,9 @@ impl Chat {
             tools: Tools::default(),
             environment,
             graph,
+            card: None,
             choices: Vec::new(),
+            at: Default::default(),
             asked: None,
             reply_to: None,
             needs_sync: true,
@@ -573,6 +580,7 @@ impl Chat {
             }
             self.asked = request;
             self.choices.clear();
+            self.at = Default::default();
             let hint = self.placeholder();
             if let Some(draft) = self.draft_field() {
                 draft.update(cx, |draft, cx| draft.set_placeholder(hint, window, cx));

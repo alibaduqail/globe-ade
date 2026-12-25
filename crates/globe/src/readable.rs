@@ -24,7 +24,7 @@ impl Side {
             Tone::Same => Some(Self::Same),
             Tone::Removed => Some(Self::Removed),
             Tone::Added => Some(Self::Added),
-            Tone::File | Tone::Field => None,
+            Tone::File | Tone::Field | Tone::Question | Tone::Answer => None,
         }
     }
 
@@ -125,7 +125,7 @@ pub(crate) fn with_words(blocks: Vec<Block>) -> Vec<(Block, Vec<Range<usize>>)> 
 
 /// One block, or the part of a long one that fits a transcript row.
 pub(crate) struct Piece {
-    tone: Tone,
+    pub tone: Tone,
     /// Only the first piece of a block has it.
     pub name: Option<SharedString>,
     /// Without the signs that lines of a diff start with.
@@ -210,6 +210,14 @@ impl Piece {
                 .gap(px(8.))
                 .child(value.font_weight(FontWeight::SEMIBOLD))
                 .children(name.as_ref().map(caption)),
+            (Tone::Question, _) => row
+                .debug_selector(|| "readable-question".into())
+                .child(div().text_color(ui::MUTED).child(self.text.clone())),
+            (Tone::Answer, _) => row
+                .debug_selector(|| "readable-answer".into())
+                .text_color(ui::STRONG)
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(self.text.clone()),
             // A short field fits beside its name. A long one goes under it.
             (_, Some(name)) if !self.text.contains('\n') && self.text.len() <= 80 => row
                 .items_baseline()
@@ -250,20 +258,6 @@ fn signs(side: Side, text: TextLayout, goes_on: bool) -> impl IntoElement {
         }
     };
     canvas(|_, _, _| (), paint).absolute().inset_0()
-}
-
-/// Every block in order, for a request that the user has yet to answer.
-pub(crate) fn all(blocks: Vec<Block>, cx: &App) -> Div {
-    let pieces = with_words(blocks).into_iter().map(|(block, words)| {
-        let name = block.name.clone().map(Into::into);
-        Piece::new(&block, &words, 0..block.text.len(), name)
-    });
-    div()
-        .flex()
-        .flex_col()
-        .flex_shrink_0()
-        .gap(px(4.))
-        .children(pieces.map(|piece| piece.view(cx)))
 }
 
 /// The scroll position that [`with_more_below`] keeps under `key`.

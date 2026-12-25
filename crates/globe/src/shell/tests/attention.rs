@@ -92,6 +92,7 @@ fn asks() -> Vec<Event> {
                 input: serde_json::json!({ "command": "cat secret" }),
                 description: Some("Run tests".into()),
                 grants: Vec::new(),
+                why: Default::default(),
             },
         },
     ]

@@ -56,6 +56,7 @@ fn question() -> Event {
             input: serde_json::json!({}),
             description: None,
             grants: Vec::new(),
+            why: Default::default(),
         },
     }
 }

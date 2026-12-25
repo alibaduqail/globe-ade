@@ -240,6 +240,8 @@ pub enum Ask {
         /// What allowing for the session would cover. Empty when the agent
         /// offers no such thing.
         grants: Vec<Grant>,
+        #[serde(default)]
+        why: Why,
     },
     /// The agent's questions, and the tool input they came in, which an answer
     /// builds on.
@@ -248,6 +250,14 @@ pub enum Ask {
         #[serde(deserialize_with = "deserialize_tool_input")]
         input: Value,
     },
+}
+
+/// Why the agent has to ask, as far as it says.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Why {
+    pub reason: Option<String>,
+    /// The path that stopped it, as when a command writes outside the folder.
+    pub path: Option<String>,
 }
 
 /// Something an agent offers to stop asking about until its process ends.
@@ -379,6 +389,9 @@ pub struct ToolCall {
     /// It asked for permission, and the request closed without an answer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unanswered: bool,
+    /// What the user chose for each question that it asked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<String>,
     /// What the subagent that it started said and did.
     #[serde(default, skip_serializing_if = "Vec::is_empty", with = "shared")]
     pub work: Vec<Arc<Item>>,
@@ -393,6 +406,7 @@ impl ToolCall {
             result: None,
             declined: false,
             unanswered: false,
+            answers: Vec::new(),
             work: Vec::new(),
         }
     }
@@ -648,13 +662,16 @@ impl Session {
         let seq = Seq(self.next_seq);
         self.next_seq += 1;
         // Before the request closes, while it still names its call.
-        if let Event::Sent(Command::Answer {
-            request,
-            decision: Decision::Deny { .. },
-        }) = &event
+        if let Event::Sent(Command::Answer { request, decision }) = &event
             && let Some(call) = self.asked_about(request)
         {
-            call.declined = true;
+            match decision {
+                Decision::Deny { .. } => call.declined = true,
+                Decision::Allow { input } => {
+                    call.answers = claude::answers(input).unwrap_or_default();
+                }
+                Decision::AllowForSession { .. } => {}
+            }
         }
         if matches!(
             event,
@@ -935,6 +952,11 @@ impl Session {
     fn push_item(&mut self, item: Item) {
         self.turns.last_block = self.turns.last_block.max(Some(item.block));
         self.current_turn().items.push(Arc::new(item));
+    }
+
+    /// The calls that wait for the user to allow them.
+    pub fn asking(&self) -> impl Iterator<Item = &ToolCallId> {
+        self.asked.iter().map(|(_, call)| call)
     }
 
     /// The call that an open request is about, if the transcript has it.

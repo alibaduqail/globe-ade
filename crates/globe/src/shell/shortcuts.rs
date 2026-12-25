@@ -6,9 +6,9 @@
 //! such as a letter or an arrow, and shows that one. Never write `shift-` with a
 //! punctuation key: a keyboard reports the character that Shift makes of it.
 use super::{
-    AllowRequest, EditSpace, ImportProjects, NewThread, NextSpace, NextThread, NextWaiting,
-    OpenCommands, OpenSettings, PaneLeft, PaneRight, PreviousSpace, PreviousThread, Quit,
-    SettleThread, ShowShortcuts, StopReply, TakeBack, ToggleSidebar, ToggleTerminal,
+    AllowRequest, DenyRequest, EditSpace, ImportProjects, NewThread, NextSpace, NextThread,
+    NextWaiting, OpenCommands, OpenSettings, PaneLeft, PaneRight, PreviousSpace, PreviousThread,
+    Quit, SettleThread, ShowShortcuts, StopReply, TakeBack, ToggleSidebar, ToggleTerminal,
 };
 use crate::terminal::{LargerText, SmallerText, UsualTextSize};
 use gpui::{
@@ -81,6 +81,12 @@ fn table(linux: bool) -> Vec<Shortcut> {
         ),
         entry(
             threads,
+            "Deny what the agent asks for",
+            &["secondary-d"],
+            Box::new(DenyRequest),
+        ),
+        entry(
+            threads,
             "Stop the reply",
             &["secondary-."],
             Box::new(StopReply),
@@ -147,12 +153,14 @@ fn table(linux: bool) -> Vec<Shortcut> {
 
 /// On Linux these belong to the program in the terminal. Beside some is what
 /// does the same there, with Shift as in other terminals.
-const TERMINAL: [(&str, Option<&str>); 7] = [
+const TERMINAL: [(&str, Option<&str>); 8] = [
     ("secondary-k", Some("ctrl-shift-k")),
     ("secondary-n", Some("ctrl-shift-n")),
     ("secondary-j", Some("ctrl-shift-j")),
     ("secondary-q", Some("ctrl-shift-q")),
     ("secondary-s", None),
+    // The end of what is typed, which closes a shell.
+    ("secondary-d", None),
     ("secondary-z", None),
     ("secondary-/", None),
 ];

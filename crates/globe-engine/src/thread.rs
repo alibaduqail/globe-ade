@@ -547,7 +547,7 @@ impl Thread {
         let asked = asked.filter(|_| status == Status::WaitingOnUser && self.pending.is_none());
         if let Some(request) = asked {
             let folder = self.working_directory();
-            return Some(readable::asks(&request.ask, &[&folder]).into());
+            return Some(readable::headline(&request.ask, &[&folder]).into());
         }
         if self.replying() {
             if let Some(retry) = session.retry() {

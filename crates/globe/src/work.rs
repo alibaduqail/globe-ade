@@ -8,6 +8,8 @@ pub(crate) enum Part {
     Sidebar,
     ThreadRow,
     MessageRow,
+    /// A line or block of a permission request.
+    RequestRow,
     /// A look at the disk for a thread's repository. The engine counts these.
     #[cfg(test)]
     DiskLookup,
@@ -24,7 +26,7 @@ mod counting {
     use super::Part;
     use std::cell::Cell;
 
-    thread_local!(static DRAWN: Cell<[usize; 5]> = const { Cell::new([0; 5]) });
+    thread_local!(static DRAWN: Cell<[usize; 6]> = const { Cell::new([0; 6]) });
 
     pub(crate) fn drew(part: Part) {
         let mut drawn = DRAWN.get();

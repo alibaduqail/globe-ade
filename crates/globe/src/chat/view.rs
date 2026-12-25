@@ -83,7 +83,7 @@ impl Chat {
             .children(self.queue_bar(cx));
         let root = self.with_recall(root, cx);
         let chat = cx.entity().downgrade();
-        self.with_mentions(root, window, cx)
+        Self::choice_keys(self.with_mentions(root, window, cx), cx)
             .child(
                 Textarea::new(&draft)
                     .appearance(false)

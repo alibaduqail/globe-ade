@@ -30,11 +30,27 @@ pub(super) fn open<'a>(
 }
 
 pub(super) fn click(cx: &mut VisualTestContext, name: &'static str) {
+    // A request takes an answer only once it could have been seen.
+    if matches!(name, "allow" | "deny" | "allow-session" | "read-on") {
+        settle(cx);
+    }
+    // In a small window that takes some reading first.
+    while name == "allow" && cx.debug_bounds("read-on").is_some() {
+        click(cx, "read-on");
+        settle(cx);
+    }
     let position = cx
         .debug_bounds(name)
         .unwrap_or_else(|| panic!("missing {name}"))
         .center();
     cx.simulate_click(position, Modifiers::default());
+}
+
+pub(super) fn settle(cx: &mut VisualTestContext) {
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(600));
+    cx.run_until_parked();
 }
 
 /// Presses a line of the menu that the thread's name opens, or the button of the

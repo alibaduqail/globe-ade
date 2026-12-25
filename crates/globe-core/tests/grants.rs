@@ -152,7 +152,10 @@ fn a_path_nothing_covers_offers_nothing_for_a_command() {
 
 #[test]
 fn a_grant_reads_as_wide_as_it_is() {
-    let words = |grant: &Grant| readable::grant(grant);
+    let words = |grant: &Grant| {
+        let mut words = readable::grants(std::slice::from_ref(grant), &[]);
+        words.remove(0)
+    };
     let exact = |text: &str| Some(text.to_owned());
     assert_eq!(
         words(&rule("Bash", "date -u")),
@@ -186,4 +189,75 @@ fn a_grant_reads_as_wide_as_it_is() {
     );
     let files = Grant::Files(vec!["a\n/etc/hosts".into(), "b".into()]);
     assert_eq!(words(&files).1, exact("a\\n/etc/hosts\nb"));
+}
+
+/// With permission to edit, a folder that is added is one more to edit in. "Read
+/// files in ~" said that nothing there would change.
+#[test]
+fn a_folder_that_can_be_changed_is_not_said_to_be_only_read() {
+    let words = |grants: &[Grant], held: &[Grant]| {
+        let words = readable::grants(grants, held).into_iter();
+        let words = words.map(|(words, value)| match value {
+            Some(value) => format!("{words} {value}"),
+            None => words,
+        });
+        words.collect::<Vec<_>>()
+    };
+    let folder = |path: &str| Grant::Folder(path.into());
+    assert_eq!(words(&[folder("/home/a")], &[]), ["Read files in /home/a"]);
+    let changed = "Read, change, move and delete files in /home/a";
+    let both = words(&[folder("/home/a"), Grant::Edits], &[]);
+    assert_eq!(both[1], changed);
+    // It may have been given to the same agent before.
+    assert_eq!(words(&[folder("/home/a")], &[Grant::Edits]), [changed]);
+
+    // The widest comes first, where a short list can't cut it off.
+    let all = [
+        rule("Bash", "ls"),
+        folder("/a/b/c"),
+        folder("/"),
+        Grant::Edits,
+    ];
+    let all = words(&all, &[]);
+    assert!(all[0].starts_with("Change, move and delete any file in this thread"));
+    assert_eq!(
+        all[1..],
+        [
+            "Read, change, move and delete files in /",
+            "Read, change, move and delete files in /a/b/c",
+            "Run ls",
+        ]
+    );
+}
+
+/// The CLI stopped a command at a path that the command doesn't name.
+#[test]
+fn a_request_keeps_why_it_was_made() {
+    let line = |reason: Value| {
+        json!({"type":"control_request","request_id":"1","request":{
+            "subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"t",
+            "input":{"command":"make install"},
+            "blocked_path":"/etc/hosts","decision_reason":reason}})
+        .to_string()
+    };
+    let why = |reason: Value| {
+        let incoming = claude::parse(&line(reason)).expect("request");
+        match claude::Decoder::new().decode(incoming).remove(0) {
+            Event::RequestOpened {
+                ask: Ask::Permission { why, .. },
+                ..
+            } => why,
+            other => panic!("not a request: {other:?}"),
+        }
+    };
+    let said = why(json!("Path is outside the allowed folders"));
+    assert_eq!(said.path.as_deref(), Some("/etc/hosts"));
+    assert_eq!(
+        said.reason.as_deref(),
+        Some("Path is outside the allowed folders")
+    );
+    // It says this of every command, so it tells the user nothing.
+    assert_eq!(why(json!("This command requires approval")).reason, None);
+    // A later CLI may send something else, and the request must still come.
+    assert_eq!(why(json!({"rule": "x"})).reason, None);
 }

@@ -60,6 +60,7 @@ fn a_request_outlives_its_turn_and_ends_with_the_process() {
             input: serde_json::json!({}),
             description: None,
             grants: Vec::new(),
+            why: Default::default(),
         },
     });
     assert_eq!(session.status(), Status::WaitingOnUser);

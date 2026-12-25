@@ -854,6 +854,7 @@ fn an_edit_that_was_not_made_is_never_called_one(cx: &mut TestAppContext) {
                 input: json!({}),
                 description: None,
                 grants: Vec::new(),
+                why: Default::default(),
             },
         });
         request
@@ -886,6 +887,100 @@ fn an_edit_that_was_not_made_is_never_called_one(cx: &mut TestAppContext) {
             "Didn’t edit c.rs"
         ]
     );
+}
+
+/// With three commands waiting, the line above the card said "Ran" or "Running",
+/// and named another command than the card.
+#[gpui::test]
+fn a_command_that_waits_is_never_said_to_run(cx: &mut TestAppContext) {
+    let mut turn = Working::new(cx);
+    let commands = ["git status", "git push --force", "rm -rf src"];
+    let calls: Vec<_> = commands
+        .iter()
+        .map(|command| turn.call("Bash", json!({ "command": command })))
+        .collect();
+    for (command, call) in commands.iter().zip(&calls) {
+        turn.session.apply(Event::RequestOpened {
+            request: RequestId::new(*command),
+            call: call.clone(),
+            ask: Ask::Permission {
+                tool: "Bash".into(),
+                input: json!({ "command": command }),
+                description: None,
+                grants: Vec::new(),
+                why: Default::default(),
+            },
+        });
+    }
+    turn.sync();
+    assert_eq!(turn.lines()[0], "Wants to run git status");
+    let answer = |turn: &mut Working, command: &str, decision: Decision| {
+        let request = RequestId::new(command);
+        turn.session
+            .apply(Event::Sent(Command::Answer { request, decision }));
+        turn.sync();
+    };
+    let input = json!({ "command": "git status" });
+    answer(&mut turn, "git status", Decision::Allow { input });
+    assert_eq!(turn.lines()[0], "Wants to run git push --force");
+    press(turn.cx, "live-steps-2");
+    assert_eq!(
+        turn.lines()[1..],
+        [
+            "Running git status",
+            "Wants to run git push --force",
+            "Wants to run rm -rf src"
+        ]
+    );
+    // Quitting with the last one open leaves it as it is: it never ran.
+    let message = "No".into();
+    answer(&mut turn, "git push --force", Decision::Deny { message });
+    turn.session.apply(Event::ProcessExited { code: None });
+    turn.sync();
+    assert_eq!(
+        turn.lines()[2..],
+        ["Didn’t run git push --force", "Didn’t run rm -rf src"]
+    );
+}
+
+#[gpui::test]
+fn an_answered_question_stays_readable(cx: &mut TestAppContext) {
+    let mut turn = Working::new(cx);
+    turn.done("Read", json!({ "file_path": "/project/a.rs" }));
+    let input = json!({ "questions": [
+        { "question": "When to close?", "options": [{"label": "16:00"}, {"label": "18:00"}] },
+        { "question": "Bags?", "options": [{"label": "Paper"}] },
+    ]});
+    let call = turn.call("AskUserQuestion", input.clone());
+    let request = RequestId::new("1");
+    turn.session.apply(Event::RequestOpened {
+        request: request.clone(),
+        call: call.clone(),
+        ask: Ask::Question {
+            questions: Vec::new(),
+            input: input.clone(),
+        },
+    });
+    turn.sync();
+    // The card shows the rest while it is open.
+    assert_eq!(turn.lines(), ["Read a.rs", "Asks you When to close? Bags?"]);
+    assert!(turn.cx.debug_bounds("readable-question").is_none());
+
+    let chosen = [("When to close?", "16:00"), ("Bags?", "Paper")];
+    let decision = claude::answer_questions(&input, &chosen);
+    turn.session
+        .apply(Event::Sent(Command::Answer { request, decision }));
+    turn.result(call, false);
+    turn.done("Read", json!({ "file_path": "/project/b.rs" }));
+    turn.finish(Outcome::Completed);
+    // Its own line, open, between the steps before and after it.
+    assert_eq!(
+        turn.lines(),
+        ["Read a.rs", "You answered 16:00 · Paper", "Read b.rs"]
+    );
+    for part in ["readable-question", "readable-answer"] {
+        assert!(turn.cx.debug_bounds(part).is_some(), "{part}");
+    }
 }
 
 #[gpui::test]

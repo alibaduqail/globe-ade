@@ -51,6 +51,7 @@ actions!(
         PaneRight,
         EditSpace,
         AllowRequest,
+        DenyRequest,
         StopReply,
         TakeBack,
         ShowShortcuts,
@@ -61,6 +62,11 @@ actions!(
 /// The keys that allow a request, as its button shows them.
 pub(crate) fn allow_keys(cx: &App) -> String {
     shortcuts::label(&AllowRequest, cx)
+}
+
+/// The keys that decline a request, as its button shows them.
+pub(crate) fn deny_keys(cx: &App) -> String {
+    shortcuts::label(&DenyRequest, cx)
 }
 
 /// The keys that settle a thread, as a menu shows them.
@@ -200,7 +206,8 @@ pub struct Shell {
     phone: Entity<PhoneAccess>,
     swipe: Swipe,
     /// The allow key has been pressed and not yet let go.
-    allow_down: bool,
+    /// The key of the last answer, until it comes up.
+    answer_down: Option<String>,
     slide: Option<Slide>,
     error: Option<&'static str>,
     crashed: Option<startup::Crash>,
@@ -271,7 +278,7 @@ impl Shell {
             focus: cx.focus_handle(),
             subscriptions: cx.new(Subscriptions::new),
             swipe: Swipe::default(),
-            allow_down: false,
+            answer_down: None,
             slide: None,
             error: None,
             crashed,

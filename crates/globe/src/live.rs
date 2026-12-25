@@ -25,10 +25,10 @@ use chunks::{Body, Rows};
 pub(crate) use colours::install as colour_code;
 use drift::{Drift, Drifting, Frame, OVERSCAN, Page};
 use globe_core::{
-    readable::{Work, blocks, summary, visible},
+    readable::{Block, Work, blocks, exchange, summary, visible},
     session::{
-        BlockId, BlockState, Item, ItemContent, Outcome, Session, Status, ToolCall, ToolInput,
-        TurnState,
+        BlockId, BlockState, Item, ItemContent, Outcome, Session, Status, ToolCall, ToolCallId,
+        ToolInput, TurnState,
     },
 };
 use gpui::{prelude::*, *};
@@ -72,6 +72,8 @@ pub(crate) struct Live {
     pressed: Option<Point<Pixels>>,
     /// The address of a link that waits for a second look.
     asked: Option<Asked>,
+    /// The calls that wait for the user to allow them.
+    asking: Vec<ToolCallId>,
     finished_turns: usize,
     finished_sections: usize,
     /// The text of the last row, when the last frame showed one.
@@ -158,6 +160,8 @@ struct Version {
     refused: bool,
     /// The call has a result, and what it started still runs.
     background: bool,
+    /// It waits for the user to allow it.
+    asking: bool,
     /// How much a subagent has said and done.
     work: usize,
 }
@@ -168,14 +172,19 @@ impl Version {
         finished: false,
         refused: false,
         background: false,
+        asking: false,
         work: 0,
     };
 
     fn of(item: &Item, session: &Session) -> Self {
-        fn steps(work: &[Arc<Item>]) -> usize {
+        fn steps(work: &[Arc<Item>], session: &Session) -> usize {
             let step = |item: &Arc<Item>| match &item.content {
+                // One that waits counts for less than one that goes on.
                 ItemContent::ToolCall(call) => {
-                    1 + usize::from(call.result.is_some()) + steps(&call.work)
+                    let asks = session.asking().any(|asking| *asking == call.call);
+                    2 - usize::from(asks)
+                        + usize::from(call.result.is_some())
+                        + steps(&call.work, session)
                 }
                 _ => 1,
             };
@@ -195,7 +204,8 @@ impl Version {
                     .filter_map(|task| task.call.as_ref())
                     .any(|c| *c == call.call)
             }),
-            work: call.map_or(0, |call| steps(&call.work)),
+            asking: call.is_some_and(|call| session.asking().any(|asking| *asking == call.call)),
+            work: call.map_or(0, |call| steps(&call.work, session)),
         }
     }
 }
@@ -216,6 +226,8 @@ struct Details {
     output: Option<Body>,
     finished: bool,
     background: bool,
+    /// It waits for the user to allow it.
+    asking: bool,
     /// The agent has moved on, also when the step never finished.
     over: bool,
     error: bool,
@@ -223,6 +235,8 @@ struct Details {
     refused: bool,
     /// The user is why.
     declined: bool,
+    /// It was a question, and the user chose an answer.
+    answered: bool,
 }
 
 impl Section {
@@ -372,17 +386,25 @@ impl Section {
             ItemContent::ToolCall(tool) => visible(&tool.name).into_owned().into(),
         };
         let (mut did, mut declined, mut error) = (String::new(), false, false);
-        let (mut work, mut files) = (None, Vec::new());
+        let (mut work, mut files, mut answered) = (None, Vec::new(), false);
         if let ItemContent::ToolCall(tool) = &item.content {
             work = Some(Work::of(&tool.name));
             files = tool.files().into_iter().map(str::to_owned).collect();
             if let ToolInput::Complete(input) = &tool.input {
                 did = summary(input, folders);
             }
+            answered = !tool.answers.is_empty();
+            if answered {
+                did = visible(&tool.answers.join(" · ")).replace('\n', " ");
+            }
             declined = tool.declined && version.refused;
             error = tool.result.as_ref().is_some_and(|r| r.is_error) && !version.refused;
         }
-        let expanded = self.details.as_ref().is_some_and(|d| d.expanded);
+        // What was asked and answered stays readable without a click.
+        let expanded = match &self.details {
+            Some(details) if details.answered == answered => details.expanded,
+            _ => answered,
+        };
         // Keep settled blocks only. Holding a streaming one would make the
         // session copy its text for the next delta.
         let unopened = (settled && !expanded).then(|| item.clone());
@@ -398,18 +420,21 @@ impl Section {
             output: None,
             finished: version.finished,
             background: version.background,
+            asking: version.asking,
             over: false,
             error,
             refused: version.refused,
+            answered,
             declined,
         });
         if fill {
-            self.fill_details(item, folders);
+            let asking: Vec<_> = session.asking().cloned().collect();
+            self.fill_details(item, folders, &asking);
         }
         Some(first_changed_row)
     }
 
-    fn fill_details(&mut self, item: &Item, folders: &[&Path]) {
+    fn fill_details(&mut self, item: &Item, folders: &[&Path], asking: &[ToolCallId]) {
         match &item.content {
             ItemContent::Text(_) => {}
             ItemContent::Thinking(text) => self.body.extend(text, false),
@@ -418,26 +443,36 @@ impl Section {
                     self.body.extend(text, false);
                 }
                 if !tool.work.is_empty() {
-                    self.body = Body::plain(&steps::told(&tool.work, folders));
+                    self.body = Body::plain(&steps::told(&tool.work, folders, asking));
                 }
                 if let Some(details) = &mut self.details {
-                    if let ToolInput::Complete(input) = &tool.input {
-                        details.input = pieces(input, folders);
+                    let ToolInput::Complete(input) = &tool.input else {
+                        details.output = tool
+                            .result
+                            .as_ref()
+                            .map(|r| Body::plain(&printed(&r.output)));
+                        return;
+                    };
+                    let asked = (details.work == Some(Work::Question))
+                        .then(|| exchange(input, &tool.answers))
+                        .flatten();
+                    // The answers are all that the output of a question holds.
+                    if asked.is_none() || tool.answers.is_empty() {
+                        details.output = tool
+                            .result
+                            .as_ref()
+                            .map(|r| Body::plain(&printed(&r.output)));
                     }
-                    details.output = tool
-                        .result
-                        .as_ref()
-                        .map(|r| Body::plain(&printed(&r.output)));
+                    details.input = pieces(asked.unwrap_or_else(|| blocks(input, folders)));
                 }
             }
         }
     }
 }
 
-/// A complete tool input, cut into pieces that are each short enough to draw alone.
-fn pieces(input: &serde_json::Value, folders: &[&Path]) -> Vec<Piece> {
-    let blocks = with_words(blocks(input, folders));
-    let cut = blocks.into_iter().flat_map(|(block, words)| {
+/// Blocks cut into pieces that are each short enough to draw alone.
+pub(crate) fn pieces(blocks: Vec<Block>) -> Vec<Piece> {
+    let cut = with_words(blocks).into_iter().flat_map(|(block, words)| {
         let body = Body::plain(&block.text);
         let mut name = block.name.clone().map(SharedString::from);
         // An empty text still gets a piece, for its name.
@@ -467,6 +502,7 @@ impl Live {
             folder: Path::new("").into(),
             pressed: None,
             asked: None,
+            asking: Vec::new(),
             finished_turns: 0,
             finished_sections: 0,
             tail: None,
@@ -553,6 +589,7 @@ impl Live {
         if *self.folder != *folder {
             self.folder = folder.into();
         }
+        self.asking = session.asking().cloned().collect();
         let old = self.list.item_count();
         let mut first_changed_row = self.waiting_row().unwrap_or(old);
         let mut next = self.finished_sections;
@@ -892,7 +929,7 @@ impl Live {
             details.expanded = !details.expanded;
             if let Some(item) = details.unopened.take() {
                 let folders: Vec<_> = self.folders.iter().map(PathBuf::as_path).collect();
-                section.fill_details(&item, &folders);
+                section.fill_details(&item, &folders, &self.asking);
             }
         }
         let mut offset = self.sections[index].end();

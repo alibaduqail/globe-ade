@@ -353,6 +353,7 @@ fn request(
             description,
             // A phone can't give one, so it isn't offered any.
             grants: _,
+            why: _,
         } => protocol::Ask::Permission {
             tool: tool.clone(),
             input: input.clone(),

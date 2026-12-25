@@ -50,6 +50,7 @@ impl Requests {
             input,
             description: reason.clone(),
             grants,
+            why: Default::default(),
         };
         let (ask, reply) = match method {
             "item/commandExecution/requestApproval" => {

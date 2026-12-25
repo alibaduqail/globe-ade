@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use crate::runtime::ACCOUNTS;
 use crate::session::{
     Ask, BlockContent, BlockId, BlockKind, Choice, Command, Decision, Event, Grant, Outcome,
-    Question, RequestId, Retry, Session, SessionId, Task, TaskId, ToolCallId,
+    Question, RequestId, Retry, Session, SessionId, Task, TaskId, ToolCallId, Why,
 };
 
 /// How every Claude Code of ours starts, also one that only lists models.
@@ -335,14 +335,23 @@ impl Decoder {
                         description,
                         permission_suggestions,
                         blocked_path,
+                        decision_reason,
                     },
             } => {
                 let stopped_at_path = blocked_path.is_some();
+                let why = Why {
+                    // What it says of every command it has to ask about.
+                    reason: decision_reason
+                        .as_str()
+                        .filter(|reason| *reason != "This command requires approval")
+                        .map(str::to_owned),
+                    path: blocked_path,
+                };
                 let grants = offered(&tool_name, &permission_suggestions, stopped_at_path);
                 vec![Event::RequestOpened {
                     request: RequestId::new(request_id),
                     call: ToolCallId::new(tool_use_id),
-                    ask: ask(tool_name, input, description, grants),
+                    ask: ask(tool_name, input, description, grants, why),
                 }]
             }
             Wire::ControlCancelRequest { request_id } => vec![Event::RequestWithdrawn {
@@ -449,6 +458,25 @@ pub(crate) const EDIT: [&str; 2] = ["old_string", "new_string"];
 /// The fields that best say what a call without a file or a command did.
 pub(crate) const SUMMARY: [&str; 5] = ["pattern", "url", "query", "description", "prompt"];
 
+/// The tool that asks the user something.
+pub(crate) const QUESTION: &str = "AskUserQuestion";
+
+/// The questions in the input of [`QUESTION`].
+pub(crate) fn questions(input: &Value) -> Option<Vec<Question>> {
+    input.get("questions")?;
+    let parsed = QuestionsInput::deserialize(input).ok()?;
+    Some(parsed.questions.into_iter().map(Into::into).collect())
+}
+
+/// What the user chose for each question of an answer that
+/// [`answer_questions`] made.
+pub(crate) fn answers(input: &Value) -> Option<Vec<String>> {
+    let answers = input.get("answers")?;
+    let chosen = questions(input)?.into_iter();
+    let chosen = chosen.map(|q| answers[&q.text].as_str().unwrap_or_default().to_owned());
+    Some(chosen.collect())
+}
+
 /// The files that a call's input names.
 pub(crate) fn files(input: &Value) -> impl Iterator<Item = &str> {
     FILES.into_iter().filter_map(|name| input[name].as_str())
@@ -553,20 +581,24 @@ fn permission_updates(grants: &[Grant]) -> Vec<Value> {
     updates
 }
 
-fn ask(tool: String, input: Value, description: Option<String>, grants: Vec<Grant>) -> Ask {
-    if tool == "AskUserQuestion"
-        && let Ok(parsed) = QuestionsInput::deserialize(&input)
+fn ask(
+    tool: String,
+    input: Value,
+    description: Option<String>,
+    grants: Vec<Grant>,
+    why: Why,
+) -> Ask {
+    if tool == QUESTION
+        && let Some(questions) = questions(&input)
     {
-        return Ask::Question {
-            questions: parsed.questions.into_iter().map(Into::into).collect(),
-            input,
-        };
+        return Ask::Question { questions, input };
     }
     Ask::Permission {
         tool,
         input,
         description,
         grants,
+        why,
     }
 }
 
@@ -1102,6 +1134,9 @@ enum ControlRequest {
         permission_suggestions: Vec<Value>,
         /// Present when a path, not only the tool, is what needs approval.
         blocked_path: Option<String>,
+        /// Why the CLI asks, in words.
+        #[serde(default)]
+        decision_reason: Value,
     },
 }
 

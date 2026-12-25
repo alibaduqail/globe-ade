@@ -246,6 +246,7 @@ fn the_globe_leaves_when_the_agent_waits_or_stops(cx: &mut TestAppContext) {
             input: serde_json::json!({}),
             description: None,
             grants: Vec::new(),
+            why: Default::default(),
         },
     }]);
     stage.play(200);

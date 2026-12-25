@@ -878,6 +878,7 @@ fn a_refusal_is_remembered_when_a_snapshot_came_before_the_answer() {
         input,
         description: None,
         grants: vec![],
+        why: Default::default(),
     };
     writer.apply(&[
         Event::BlockCompleted {

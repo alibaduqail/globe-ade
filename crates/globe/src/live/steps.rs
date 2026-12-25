@@ -9,7 +9,7 @@ use crate::{
 };
 use globe_core::{
     readable::{Went, Work, summary, tally, visible},
-    session::{Item, ItemContent, ToolInput},
+    session::{Item, ItemContent, ToolCallId, ToolInput},
 };
 use gpui::{prelude::*, *};
 use std::{path::Path, sync::Arc};
@@ -19,6 +19,8 @@ const EDIT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" heig
 const READ: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M9.2 1.9H4.6c-.8 0-1.4.6-1.4 1.4v9.4c0 .8.6 1.4 1.4 1.4h6.8c.8 0 1.4-.6 1.4-1.4V5.5zM9.2 1.9v3.6h3.6M5.8 8.4h4.4M5.8 11h4.4" fill="none" stroke="black" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
 const SEARCH: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M7 2.3c2.6 0 4.7 2.1 4.7 4.7S9.600 11.700 7 11.700 2.300 9.600 2.300 7 4.400 2.300 7 2.300zM10.400 10.400l3.300 3.300" fill="none" stroke="black" stroke-width="1.3" stroke-linecap="round"/></svg>"##;
 const TOOL: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M8 2l5.200 3v6L8 14l-5.200-3V5zM2.800 5L8 8l5.200-3M8 8v6" fill="none" stroke="black" stroke-width="1.3" stroke-linejoin="round"/></svg>"##;
+
+const QUESTION: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path d="M3.800 2.600h8.400c1 0 1.800.800 1.800 1.800v5.200c0 1-.800 1.800-1.800 1.800H8l-3 2.400v-2.400H3.800c-1 0-1.800-.800-1.800-1.800V4.400c0-1 .800-1.800 1.800-1.800zM5.400 5.800h5.200M5.400 8.200h3.200" fill="none" stroke="black" stroke-width="1.300" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
 
 /// The globe for thinking, or the mark of a kind of work. `turn` is how far the
 /// globe has turned while the agent thinks, and nothing once it has thought.
@@ -35,6 +37,7 @@ fn icon(work: Option<Work>, turn: Option<f32>) -> AnyElement {
         Work::Edit => EDIT,
         Work::Read => READ,
         Work::Search | Work::Web => SEARCH,
+        Work::Question => QUESTION,
         Work::Agent | Work::Other => TOOL,
     };
     let mark = svg().data(data).size(px(15.)).text_color(ui::FAINT);
@@ -44,16 +47,21 @@ fn icon(work: Option<Work>, turn: Option<f32>) -> AnyElement {
 }
 
 pub(super) fn is_step(item: &Item) -> bool {
-    !matches!(item.content, ItemContent::Text(_))
+    !matches!(item.content, ItemContent::Text(_)) && !asks(item)
+}
+
+/// What the agent asked the user is part of the conversation, not a step.
+fn asks(item: &Item) -> bool {
+    matches!(&item.content, ItemContent::ToolCall(call) if Work::of(&call.name) == Work::Question)
 }
 
 /// Text ends a run of steps. An agent can also open a block and leave it empty.
 pub(super) fn speaks(item: &Item) -> bool {
-    matches!(&item.content, ItemContent::Text(text) if !text.trim().is_empty())
+    asks(item) || matches!(&item.content, ItemContent::Text(text) if !text.trim().is_empty())
 }
 
 /// What a subagent said and did, in the words the rows have for the same.
-pub(super) fn told(work: &[Arc<Item>], folders: &[&Path]) -> String {
+pub(super) fn told(work: &[Arc<Item>], folders: &[&Path], asking: &[ToolCallId]) -> String {
     let line = |item: &Arc<Item>| match &item.content {
         ItemContent::Text(text) => Some(text.trim().to_owned()),
         ItemContent::Thinking(_) => None,
@@ -62,6 +70,7 @@ pub(super) fn told(work: &[Arc<Item>], folders: &[&Path]) -> String {
                 _ if call.refused() => Went::Refused,
                 Some(result) if result.is_error => Went::Failed,
                 Some(_) => Went::Done,
+                None if asking.contains(&call.call) => Went::Asking,
                 None => Went::Underway,
             };
             let name = Work::of(&call.name).verb(went);
@@ -70,7 +79,7 @@ pub(super) fn told(work: &[Arc<Item>], folders: &[&Path]) -> String {
                 ToolInput::Complete(input) => summary(input, folders),
                 ToolInput::Partial(_) => String::new(),
             };
-            let steps = told(&call.work, folders);
+            let steps = told(&call.work, folders, asking);
             let steps = steps.lines().map(|line| format!("\n    {line}"));
             Some(format!("{name} {subject}") + &steps.collect::<String>())
         }
@@ -142,6 +151,8 @@ impl Details {
     fn went(&self) -> Went {
         if self.background {
             Went::Underway
+        } else if self.asking {
+            Went::Asking
         } else if self.refused {
             Went::Refused
         } else if self.finished && !self.error {
@@ -179,15 +190,19 @@ impl Live {
             return false;
         }
         let run = &mut rest[..steps.span];
-        // Only the last step can still be at work, and only while the agent is.
+        // While the agent is at work, so can be the last step, and every call that
+        // has no result yet: an agent makes several at once.
         let mut last = live;
         for step in run.iter_mut().rev().filter_map(|s| s.details.as_mut()) {
-            step.over |= !std::mem::take(&mut last);
+            let called = live && step.work.is_some();
+            step.over |= !std::mem::take(&mut last) && !called;
         }
         let run = &*run;
         let all = || run.iter().filter_map(|section| section.details.as_ref());
         let line = if live {
-            let now = all().next_back();
+            // The first one that waits is the one on the request's card.
+            let asks = all().find(|step| step.asking);
+            let now = asks.or_else(|| all().next_back());
             Line {
                 work: now.and_then(|step| step.work),
                 label: now.map(Details::label).unwrap_or_default(),
@@ -395,7 +410,11 @@ impl Details {
             ))
         })
         .when(self.declined, |row| {
-            row.child(outcome("live-declined", ui::WARNING, "Declined".into()))
+            let said = match self.work {
+                Some(Work::Question) => "Skipped",
+                _ => "Declined",
+            };
+            row.child(outcome("live-declined", ui::WARNING, said.into()))
         })
         .when(self.error, |row| {
             row.child(outcome("live-failed", ui::DANGER, "Failed".into()))

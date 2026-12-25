@@ -194,12 +194,9 @@ impl Review {
         let files = &snapshot.changes.files;
         let all = files.iter().filter(|file| Part::of(file) == part).count();
         // Only what the filter leaves on screen. A button must not take more.
-        let shown = self.rows.iter().filter_map(|row| match row {
-            Row::File(index) => Some(&files[*index]),
-            Row::Heading(_) => None,
-        });
+        let shown = self.listed().map(|index| &files[index]);
         let shown: Vec<_> = shown.filter(|f| Part::of(f) == part).cloned().collect();
-        let filtered = shown.len() < all;
+        let (filtered, none) = (shown.len() < all, shown.is_empty());
         let many = match filtered {
             true => format!("{} of {all}", shown.len()),
             false => all.to_string(),
@@ -223,7 +220,7 @@ impl Review {
             Part::Committed => ("git-committed", None),
         };
         // One file has its own button.
-        let button = button.filter(|_| all > 1);
+        let button = button.filter(|_| all > 1 && !none);
         div()
             .debug_selector(move || selector.into())
             .w_full()
@@ -252,7 +249,7 @@ impl Review {
     fn file_row(&self, index: usize, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
         let snapshot = self.snapshot.as_ref().expect("loaded file list");
         let file = &snapshot.changes.files[index];
-        let selected = index == snapshot.index;
+        let selected = Some(index) == snapshot.index;
         let color = match file.kind {
             'A' | '?' => ui::ADDED,
             'D' => ui::REMOVED,
@@ -321,7 +318,7 @@ impl Review {
     }
 
     fn list(&self, snapshot: &Snapshot, narrow: bool, cx: &Context<Self>) -> Div {
-        let filter = snapshot.changes.files.len() > FILTERED;
+        let filter = snapshot.changes.files.len() > FILTERED || !self.words(cx).is_empty();
         let rows = uniform_list(
             "git-files",
             self.rows.len(),
@@ -364,7 +361,9 @@ impl Review {
                     .relative()
                     .flex_1()
                     .min_h_0()
-                    .when(self.rows.is_empty(), |s| {
+                    .flex()
+                    .flex_col()
+                    .when(self.listed().next().is_none(), |s| {
                         s.child(
                             div()
                                 .p(px(11.))
@@ -372,7 +371,7 @@ impl Review {
                                 .child("No file matches this."),
                         )
                     })
-                    .child(rows.track_scroll(&self.files).size_full())
+                    .child(rows.track_scroll(&self.files).w_full().flex_1())
                     .vertical_scrollbar(&self.files),
             )
     }
@@ -427,13 +426,25 @@ impl Review {
 
     fn body(&self, snapshot: &Snapshot, narrow: bool, cx: &Context<Self>) -> Div {
         let body = div().flex().flex_1().min_h_0().overflow_hidden();
-        let Some(file) = snapshot.file() else {
+        if snapshot.changes.files.is_empty() {
             return body
                 .debug_selector(|| "git-empty".into())
                 .items_center()
                 .justify_center()
                 .text_color(ui::MUTED)
                 .child("Nothing has changed in this thread’s folder.");
+        }
+        let body = body
+            .when(narrow, |s| s.flex_col())
+            .child(self.list(snapshot, narrow, cx).track_focus(&self.focus));
+        let Some(file) = snapshot.file() else {
+            return body.child(
+                div()
+                    .flex_1()
+                    .p(px(14.))
+                    .text_color(ui::MUTED)
+                    .child("No file is selected."),
+            );
         };
         let diff = div()
             .debug_selector(|| "git-diff".into())
@@ -480,9 +491,7 @@ impl Review {
                 )
             }
         };
-        body.when(narrow, |s| s.flex_col())
-            .child(self.list(snapshot, narrow, cx).track_focus(&self.focus))
-            .child(diff)
+        body.child(diff)
     }
 
     fn footer(&self, snapshot: &Snapshot, cx: &Context<Self>) -> Div {
@@ -535,7 +544,9 @@ impl Review {
                 );
         }
         let changes = &snapshot.changes;
-        let any_staged = changes.files.iter().any(|file| file.area == Area::Staged);
+        let staged = changes.files.iter().filter(|f| f.area == Area::Staged);
+        let staged = staged.count();
+        let conflicts = snapshot.in_conflict().count();
         let commits = changes.commits;
         let base = self.target.tree.base.as_deref();
         let summary = format!(
@@ -566,12 +577,18 @@ impl Review {
                     )
                     .child(
                         self.command(
-                            button("git-commit", "Commit staged")
-                                .main()
-                                // Level with a message of one line.
-                                .mb(px(4.))
-                                .tip(format!("Commit staged  {}", crate::shell::allow_keys(cx))),
-                            match (any_staged, message.trim().is_empty()) {
+                            button(
+                                "git-commit",
+                                match staged {
+                                    0 => "Commit".into(),
+                                    _ => format!("Commit {}", count(staged)),
+                                },
+                            )
+                            .main()
+                            // Level with a message of one line.
+                            .mb(px(4.))
+                            .tip(format!("Commit staged  {}", crate::shell::allow_keys(cx))),
+                            match (staged > 0, message.trim().is_empty()) {
                                 (false, true) => Some("Stage a file and write a message first"),
                                 (false, false) => Some("Stage a file first"),
                                 (true, true) => Some("Write a message first"),
@@ -584,6 +601,15 @@ impl Review {
             )
             .child(
                 bar()
+                    .when(conflicts > 0, |bar| {
+                        bar.child(
+                            div()
+                                .debug_selector(|| "git-conflict-count".into())
+                                .flex_shrink_0()
+                                .text_color(ui::DANGER)
+                                .child(format!("{} in conflict", count(conflicts))),
+                        )
+                    })
                     .child(label(summary).text_color(ui::MUTED))
                     .child(self.command(
                         button(
@@ -594,6 +620,8 @@ impl Review {
                             Some("The base branch has every commit of this one")
                         } else if base.is_none() {
                             Some("This branch has no base branch to merge into")
+                        } else if conflicts > 0 {
+                            Some("Resolve the conflict first")
                         } else {
                             nothing
                         },
@@ -762,7 +790,8 @@ impl Review {
 
 impl Render for Review {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let empty = self.snapshot.as_ref().is_none_or(|s| s.file().is_none());
+        let snapshot = self.snapshot.as_ref();
+        let empty = snapshot.is_none_or(|s| s.changes.files.is_empty());
         let mut card = div()
             .id("git-review")
             .debug_selector(|| "git-review".into())

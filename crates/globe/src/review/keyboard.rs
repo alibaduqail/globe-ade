@@ -1,6 +1,6 @@
 //! The whole review from the keyboard. Every key does what a button or a click
 //! does, and the buttons name theirs.
-use super::{Job, Phase, Review, Row};
+use super::{Job, Phase, Review};
 use globe_core::git::Area;
 use gpui::{prelude::*, *};
 
@@ -24,8 +24,7 @@ impl Review {
         if filtered {
             self.filter
                 .update(cx, |filter, cx| filter.set_value("", window, cx));
-            self.arrange(cx);
-            self.reveal();
+            self.filtered(cx);
         }
         if filtered || self.filter.focus_handle(cx).is_focused(window) {
             self.focus.focus(window, cx);
@@ -82,12 +81,11 @@ impl Review {
         let Some(snapshot) = &self.snapshot else {
             return;
         };
-        let files = self.rows.iter().filter_map(|row| match row {
-            Row::File(index) => Some(*index),
-            Row::Heading(_) => None,
-        });
-        let files: Vec<_> = files.collect();
-        let next = match files.iter().position(|index| *index == snapshot.index) {
+        let files: Vec<_> = self.listed().collect();
+        let at = files
+            .iter()
+            .position(|index| Some(*index) == snapshot.index);
+        let next = match at {
             Some(at) if down => files.get(at + 1),
             Some(at) => at.checked_sub(1).and_then(|at| files.get(at)),
             // The filter leaves the selected file out.
@@ -142,7 +140,7 @@ impl Review {
     }
 
     pub(super) fn ask_or_start(&mut self, job: Job, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((title, question)) = job.confirmation(&self.target) else {
+        let Some((title, question)) = job.confirmation(&self.target, &self.words(cx)) else {
             return self.start(job, window, cx);
         };
         self.notice = None;

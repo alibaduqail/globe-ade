@@ -1,6 +1,6 @@
 //! The setup and review pages of a thread's folder.
 use super::{Chat, tools::Opening};
-use crate::review::{Closed, Quote, Review};
+use crate::review::{Closed, Quote, Renamed, Review};
 use globe_core::git::{self, Repository};
 use globe_engine::thread::{Action, Done, Thread};
 use gpui::{prelude::*, *};
@@ -153,6 +153,10 @@ impl Chat {
                 .detach();
                 cx.subscribe_in(&review, window, |this, _, event: &Quote, w, cx| {
                     this.quote(&event.0, w, cx)
+                })
+                .detach();
+                cx.subscribe(&review, |this, _, _: &Renamed, _| {
+                    let _ = this.thread.desk(Action::LookForRepository);
                 })
                 .detach();
                 self.tools.review.insert(review).clone()

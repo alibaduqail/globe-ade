@@ -430,6 +430,133 @@ fn a_filter_shows_the_files_that_match_and_the_arrows_choose_among_them(cx: &mut
     assert_eq!(selected(cx), "Not staged src/module-00/main.rs");
 }
 
+/// Thirteen new files, the fewest that come with a filter.
+const MANY: [&str; 13] = [
+    "docs/a", "docs/b", "m00", "m01", "m02", "m03", "m04", "m05", "m06", "m07", "m08", "m09", "m10",
+];
+
+#[gpui::test]
+fn a_staged_file_that_the_filter_hides_is_committed_only_after_a_question(cx: &mut TestAppContext) {
+    let (_dir, checkout, cx) = list(cx, &MANY);
+    let count = || git(&checkout.root, &["rev-list", "--count", "HEAD"]);
+    click(cx, "git-file-2");
+    click(cx, "git-stage");
+    press(cx, "/");
+    cx.simulate_input("docs");
+    cx.run_until_parked();
+    // The part is still there, though it has no row now.
+    assert!(cx.debug_bounds("git-staged").is_some());
+    assert!(cx.debug_bounds("git-unstage-all").is_none());
+    click(cx, "git-commit-message");
+    cx.simulate_input("Fix the docs");
+    for ask in ["button", "keys"] {
+        match ask {
+            "button" => click(cx, "git-commit"),
+            _ => press(cx, "secondary-enter"),
+        }
+        assert_eq!(count(), "1\n", "{ask}");
+        page(cx).read_with(cx, |review, _| match &review.phase {
+            super::Phase::Confirm { question, .. } => assert_eq!(
+                question,
+                "The filter hides m00, which is staged. Commit it?"
+            ),
+            _ => panic!("no question"),
+        });
+        click(cx, "git-cancel");
+    }
+    // One that is on screen goes without a question.
+    click(cx, "git-file-0");
+    click(cx, "git-stage");
+    click(cx, "git-commit");
+    page(cx).read_with(cx, |review, _| match &review.phase {
+        super::Phase::Confirm { question, .. } => assert_eq!(
+            question,
+            "The filter hides m00, which is staged. Commit all 2?"
+        ),
+        _ => panic!("no question"),
+    });
+    click(cx, "git-confirm");
+    let show = ["show", "--format=%s", "--name-only"];
+    assert_eq!(git(&checkout.root, &show), "Fix the docs\n\ndocs/a\nm00\n");
+
+    // Eleven files are left, and the filter still hides most of them.
+    assert!(cx.debug_bounds("git-filter").is_some());
+    click(cx, "git-commit-message");
+    cx.simulate_input("The other one");
+    click(cx, "git-stage-all");
+    click(cx, "git-commit");
+    assert_eq!(count(), "3\n");
+}
+
+#[gpui::test]
+fn a_filter_that_nothing_matches_any_more_leaves_nothing_selected(cx: &mut TestAppContext) {
+    let (_dir, checkout, cx) = list(cx, &MANY);
+    press(cx, "/");
+    cx.simulate_input("m10");
+    press(cx, "down");
+    assert_eq!(selected(cx), "Not staged m10");
+    click(cx, "git-discard");
+    click(cx, "git-confirm");
+    assert!(!checkout.root.join("m10").exists());
+    assert_eq!(selected(cx), "");
+    assert!(cx.debug_bounds("git-discard").is_none());
+    assert!(cx.debug_bounds("git-empty").is_none());
+    // Not by a key either, also after it is read again.
+    click(cx, "git-refresh");
+    let review = page(cx);
+    cx.update(|window, cx| {
+        let focus = review.read(cx).focus_handle(cx);
+        focus.focus(window, cx);
+    });
+    press(cx, "s");
+    let staged = ["diff", "--cached", "--name-only"];
+    assert_eq!(git(&checkout.root, &staged), "");
+    let closed = cx.update(|window, cx| review.update(cx, |r, cx| r.escape(window, cx)));
+    assert!(closed);
+    cx.run_until_parked();
+    assert_eq!(selected(cx), "Not staged docs/a");
+}
+
+#[gpui::test]
+fn a_new_conflict_comes_into_view(cx: &mut TestAppContext) {
+    let names: Vec<_> = (0..60).map(|i| format!("new-{i:02}")).collect();
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    let (_dir, checkout, cx) = list(cx, &names);
+    for (root, text) in [(&checkout.project, "theirs\n"), (&checkout.root, "ours\n")] {
+        fs::write(root.join("file"), text).expect("edit");
+        git(root, &["commit", "-m", "Edit", "file"]);
+    }
+    click(cx, "git-refresh");
+    for _ in 0..50 {
+        press(cx, "down");
+    }
+    let place = selected(cx);
+    assert!(cx.debug_bounds("git-unstaged").is_none(), "scrolled away");
+    assert!(cx.debug_bounds("git-conflict-count").is_none());
+    let merge = Command::new("/usr/bin/git")
+        .args(["merge", "--quiet", "main"])
+        .current_dir(&checkout.root)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    assert!(!merge.expect("run Git").success(), "a conflict");
+    click(cx, "git-refresh");
+    assert!(cx.debug_bounds("git-conflicts").is_some());
+    assert!(cx.debug_bounds("git-conflict-count").is_some());
+    assert_eq!(selected(cx), place);
+    // It is no news the second time.
+    for _ in 0..2 {
+        press(cx, "down");
+    }
+    click(cx, "git-refresh");
+    assert!(cx.debug_bounds("git-conflicts").is_none());
+    click(cx, "git-merge");
+    assert!(
+        cx.debug_bounds("git-confirm").is_none(),
+        "it can't be merged"
+    );
+}
+
 #[gpui::test]
 fn a_refresh_keeps_the_place_in_a_long_file(cx: &mut TestAppContext) {
     let (_dir, checkout, cx) = list(cx, &["other"]);

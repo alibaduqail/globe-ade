@@ -16,6 +16,10 @@ use patch::Patch;
 pub(crate) struct Closed;
 impl EventEmitter<Closed> for Review {}
 
+/// The folder is on another branch than the thread knows.
+pub(crate) struct Renamed;
+impl EventEmitter<Renamed> for Review {}
+
 /// A line that the user wants to say something about, for the composer.
 pub(crate) struct Quote(pub String);
 impl EventEmitter<Quote> for Review {}
@@ -104,7 +108,8 @@ enum Row {
 
 struct Snapshot {
     changes: Arc<Changes>,
-    index: usize,
+    /// The selected file, unless the filter leaves none to select.
+    index: Option<usize>,
     body: Body,
 }
 
@@ -157,10 +162,11 @@ struct Follow {
     /// The job takes the selected file away from its part. If that worked, the
     /// next one that needs the user is selected.
     leaves: bool,
+    words: Vec<String>,
 }
 
 impl Follow {
-    fn find(&self, files: &[Change], left: bool) -> usize {
+    fn find(&self, files: &[Change], left: bool) -> Option<usize> {
         let places: HashMap<_, _> = files
             .iter()
             .enumerate()
@@ -180,8 +186,15 @@ impl Follow {
             true => near().or_else(here),
             false => here().or_else(near),
         };
-        found.unwrap_or(0)
+        // A file that the filter hides must not be what the keys act on.
+        found.or_else(|| files.iter().position(|file| matches(file, &self.words)))
     }
+}
+
+/// Whether the filter shows this file.
+fn matches(file: &Change, words: &[String]) -> bool {
+    let path = file.path.to_string_lossy().to_lowercase();
+    words.iter().all(|word| path.contains(word))
 }
 
 impl Snapshot {
@@ -198,7 +211,8 @@ impl Snapshot {
             _ => git::changes(target)?,
         };
         let index = follow.find(&changes.files, follow.leaves && worked);
-        let body = match changes.files.get_mut(index) {
+        let selected = index.and_then(|index| changes.files.get_mut(index));
+        let body = match selected {
             Some(file) => {
                 let (now, body) = Body::read(target, file);
                 *file = now.unwrap_or_else(|| file.clone());
@@ -214,7 +228,14 @@ impl Snapshot {
     }
 
     fn file(&self) -> Option<&Change> {
-        self.changes.files.get(self.index)
+        self.changes.files.get(self.index?)
+    }
+
+    fn in_conflict(&self) -> impl Iterator<Item = &Path> {
+        let files = self.changes.files.iter();
+        files
+            .filter(|file| Part::of(file) == Part::Conflict)
+            .map(|file| &*file.path)
     }
 }
 
@@ -299,7 +320,8 @@ impl Job {
         })
     }
 
-    fn confirmation(&self, target: &Target) -> Option<(&'static str, String)> {
+    /// The question to ask first, if there is one. `words` are the filter's.
+    fn confirmation(&self, target: &Target, words: &[String]) -> Option<(&'static str, String)> {
         Some(match self {
             Self::Discard(file) => {
                 let path = name(&file.path);
@@ -316,11 +338,24 @@ impl Job {
                 }
             }
             Self::Commit(_, changes) => {
+                let staged = changes.files.iter().filter(|f| f.area == Area::Staged);
+                let staged: Vec<_> = staged.collect();
+                let hidden = staged.iter().filter(|file| !matches(file, words));
+                let hides = match hidden.collect::<Vec<_>>()[..] {
+                    [] => String::new(),
+                    [file] => {
+                        format!("The filter hides {}, which is staged. ", name(&file.path))
+                    }
+                    ref files => format!("The filter hides {} staged files. ", files.len()),
+                };
                 let warning = marked(changes, Area::Staged);
-                if warning.is_empty() {
-                    return None;
-                }
-                ("Commit", format!("{warning}Commit anyway?"))
+                let ask = match (warning.is_empty(), staged.len()) {
+                    (true, _) if hides.is_empty() => return None,
+                    (true, 1) => "Commit it?".into(),
+                    (true, all) => format!("Commit all {all}?"),
+                    (false, _) => "Commit anyway?".into(),
+                };
+                ("Commit", format!("{hides}{warning}{ask}"))
             }
             Self::Merge(changes) => (
                 "Merge",
@@ -364,8 +399,7 @@ impl Review {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter files"));
         cx.subscribe(&filter, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
-                this.arrange(cx);
-                cx.notify();
+                this.filtered(cx);
             }
         })
         .detach();
@@ -427,25 +461,48 @@ impl Review {
         let Some(snapshot) = &self.snapshot else {
             return;
         };
-        let filter = self.filter.read(cx).value().to_lowercase();
-        let words: Vec<_> = filter.split_whitespace().collect();
+        let words = self.words(cx);
         let mut part = None;
         for (index, file) in snapshot.changes.files.iter().enumerate() {
-            let path = file.path.to_string_lossy().to_lowercase();
-            if !words.iter().all(|word| path.contains(word)) {
-                continue;
-            }
-            let of = Part::of(file);
-            if part.replace(of) != Some(of) {
+            let (of, shown) = (Part::of(file), matches(file, &words));
+            // A commit takes the staged files, whether or not the filter shows them.
+            if (shown || of == Part::Staged) && part.replace(of) != Some(of) {
                 self.rows.push(Row::Heading(of));
             }
-            self.rows.push(Row::File(index));
+            if shown {
+                self.rows.push(Row::File(index));
+            }
         }
+    }
+
+    /// The words of the filter, which a path has to have all of.
+    fn words(&self, cx: &App) -> Vec<String> {
+        let filter = self.filter.read(cx).value().to_lowercase();
+        filter.split_whitespace().map(str::to_owned).collect()
+    }
+
+    /// The files in the list, by their place among all changes.
+    fn listed(&self) -> impl Iterator<Item = usize> {
+        self.rows.iter().filter_map(|row| match row {
+            Row::File(index) => Some(*index),
+            Row::Heading(_) => None,
+        })
+    }
+
+    /// Shows what another filter leaves.
+    fn filtered(&mut self, cx: &mut Context<Self>) {
+        self.arrange(cx);
+        let none = |snapshot: &Snapshot| snapshot.index.is_none();
+        if self.snapshot.as_ref().is_some_and(none) {
+            self.step(true, cx);
+        }
+        self.reveal();
+        cx.notify();
     }
 
     /// Brings the selected file into view.
     fn reveal(&self) {
-        let index = self.snapshot.as_ref().map(|snapshot| snapshot.index);
+        let index = self.snapshot.as_ref().and_then(|snapshot| snapshot.index);
         let at = |row: &Row| matches!(row, Row::File(i) if Some(*i) == index);
         if let Some(row) = self.rows.iter().position(at) {
             // The heading above the first file of a part belongs to it.
@@ -464,13 +521,13 @@ impl Review {
         let Some(snapshot) = &mut self.snapshot else {
             return;
         };
-        if !matches!(self.phase, Phase::Ready) || snapshot.index == index {
+        if !matches!(self.phase, Phase::Ready) || snapshot.index == Some(index) {
             return;
         }
         let Some(file) = snapshot.changes.files.get(index).cloned() else {
             return;
         };
-        snapshot.index = index;
+        snapshot.index = Some(index);
         snapshot.body = Body::Reading;
         self.lines.reset(0);
         self.revision += 1;
@@ -497,35 +554,36 @@ impl Review {
     }
 
     /// Where the selection goes when this job is done.
-    fn follow(&self, job: &Job) -> Follow {
-        let Some(snapshot) = &self.snapshot else {
-            return Follow::default();
-        };
-        let Some(file) = snapshot.file() else {
-            return Follow::default();
+    fn follow(&self, job: &Job, cx: &App) -> Follow {
+        let words = self.words(cx);
+        let snapshot = self.snapshot.as_ref();
+        let Some((snapshot, file)) = snapshot.and_then(|s| Some((s, s.file()?))) else {
+            return Follow {
+                words,
+                ..Follow::default()
+            };
         };
         let files = &snapshot.changes.files;
-        let shown = self.rows.iter().filter_map(|row| match row {
-            Row::File(index) => Some(*index),
-            Row::Heading(_) => None,
-        });
+        let shown = self.listed();
         if matches!(job, Job::Commit(..)) {
             let rest = shown.filter(|i| files[*i].area == Area::Working);
             return Follow {
                 here: Some(place(file)),
                 near: rest.map(|i| place(&files[i])).collect(),
                 leaves: file.area == Area::Staged,
+                words,
             };
         }
         let same = shown.filter(|i| files[*i].area == file.area);
         let (before, after): (Vec<_>, Vec<_>) = same
-            .filter(|i| *i != snapshot.index)
-            .partition(|i| *i < snapshot.index);
+            .filter(|i| Some(*i) != snapshot.index)
+            .partition(|i| Some(*i) < snapshot.index);
         let near = after.into_iter().chain(before.into_iter().rev());
         Follow {
             here: Some(place(file)),
             near: near.map(|i| place(&files[i])).collect(),
             leaves: job.touches().is_some_and(|files| files.contains(file)),
+            words,
         }
     }
 
@@ -533,7 +591,7 @@ impl Review {
         self.rest(window, cx);
         self.reading = None;
         let target = self.target.clone();
-        let follow = self.follow(&job);
+        let follow = self.follow(&job, cx);
         let before = self.snapshot.as_ref().map(|s| s.changes.clone());
         let stop = Stop::default();
         self.notice = None;
@@ -582,8 +640,18 @@ impl Review {
         .detach();
     }
 
-    fn show(&mut self, snapshot: Snapshot, cx: &App) {
+    fn show(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
+        if let Some(branch) = &snapshot.changes.branch
+            && *branch != self.target.tree.branch
+        {
+            self.target.tree.branch.clone_from(branch);
+            cx.emit(Renamed);
+        }
         let old = self.snapshot.as_ref();
+        let conflict = old.is_some_and(|old| {
+            let known: Vec<_> = old.in_conflict().collect();
+            snapshot.in_conflict().any(|file| !known.contains(&file))
+        });
         let same_file = old.and_then(Snapshot::file).map(place) == snapshot.file().map(place);
         let same = same_file && old.is_some_and(|old| old.body == snapshot.body);
         if !same {
@@ -598,6 +666,10 @@ impl Review {
         self.snapshot = Some(snapshot);
         self.arrange(cx);
         self.reveal();
+        if conflict {
+            // Nothing else can go on before that, and it is at the top.
+            self.files.scroll_to_item(0, ScrollStrategy::Top);
+        }
     }
 }
 

@@ -117,15 +117,39 @@ fn ago(then: SystemTime) -> String {
     }
 }
 
-fn line(text: impl Into<SharedString>) -> Div {
+pub(super) fn line(text: impl Into<SharedString>) -> Div {
     div()
         .line_height(px(20.))
         .text_color(rgb(0xb5b4bf))
         .child(text.into())
 }
 
-fn warning(text: impl Into<SharedString>) -> Div {
+pub(super) fn warning(text: impl Into<SharedString>) -> Div {
     line(text).text_color(rgb(0xffbba3))
+}
+
+/// A switch that shows `on`. The caller says what a click does.
+pub(super) fn switch(id: &'static str, name: &'static str, on: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .role(Role::Switch)
+        .aria_label(name)
+        .aria_toggled(on.into())
+        .flex_shrink_0()
+        .flex()
+        .w(px(40.))
+        .h(px(24.))
+        .p(px(3.))
+        .rounded_full()
+        .bg(if on {
+            rgba(0x9d8cf5ff)
+        } else {
+            rgba(0xffffff2e)
+        })
+        .when(on, |s| s.justify_end())
+        .cursor_pointer()
+        .child(div().size(px(18.)).rounded_full().bg(rgb(0xffffff)))
 }
 
 /// Black on white in every theme, so that a phone can read it.
@@ -257,6 +281,11 @@ impl PhoneAccess {
         self.status.on
     }
 
+    /// Whether a phone uses it or could.
+    pub fn in_use(&self) -> bool {
+        self.status.on || !self.status.devices.is_empty()
+    }
+
     fn switch(&mut self, on: bool, cx: &mut Context<Self>) {
         if on == self.status.on || matches!(self.control, Control::Nowhere) {
             return;
@@ -312,26 +341,7 @@ impl PhoneAccess {
             Link::Problem(problem) => warning(explain(*problem).0),
             Link::Broken(why) => warning(why.clone()),
         };
-        let toggle = div()
-            .id("phone-switch")
-            .debug_selector(|| "phone-switch".into())
-            .role(Role::Switch)
-            .aria_label("Phone access")
-            .aria_toggled(on.into())
-            .flex_shrink_0()
-            .flex()
-            .w(px(40.))
-            .h(px(24.))
-            .p(px(3.))
-            .rounded_full()
-            .bg(if on {
-                rgba(0x9d8cf5ff)
-            } else {
-                rgba(0xffffff2e)
-            })
-            .when(on, |s| s.justify_end())
-            .cursor_pointer()
-            .child(div().size(px(18.)).rounded_full().bg(rgb(0xffffff)))
+        let toggle = switch("phone-switch", "Phone access", on)
             .acts_on(if on { "turn off" } else { "turn on" })
             .on_click(cx.listener(move |this, _, _, cx| this.switch(!on, cx)));
         div()

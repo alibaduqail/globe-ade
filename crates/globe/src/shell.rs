@@ -13,6 +13,7 @@ use crate::{
     theme::{self, Accent, Theme},
     work::{self, Part},
 };
+use connect::{Asking, GlobeConnect};
 use globe_engine::engine::{Engine, Feed};
 use gpui::{prelude::*, *};
 pub(crate) use host::{At, Claim};
@@ -188,6 +189,9 @@ pub struct Shell {
     focus: FocusHandle,
     subscriptions: Entity<Subscriptions>,
     phone: Entity<PhoneAccess>,
+    connect: Entity<GlobeConnect>,
+    /// The devices that want to join, over everything else.
+    asking: Entity<Asking>,
     swipe: Swipe,
     slide: Option<Slide>,
     error: Option<&'static str>,
@@ -226,6 +230,10 @@ impl Shell {
                 cx.on_next_frame(window, |this, _, _| this.icon.apply());
             });
         }
+        let focus = cx.focus_handle();
+        let phone = cx.new(|cx| PhoneAccess::new(engine.clone(), phone, host.apart(), cx));
+        let connect = cx.new(|cx| GlobeConnect::new(engine.clone(), phone.clone(), cx));
+        let asking = cx.new(|cx| Asking::new(connect.clone(), focus.clone(), window, cx));
         let mut this = Self {
             spaces: Vec::new(),
             active: settings.active,
@@ -239,7 +247,9 @@ impl Shell {
             finder: None,
             thread_menu: None,
             lifted: None,
-            phone: cx.new(|cx| PhoneAccess::new(engine.clone(), phone, host.apart(), cx)),
+            phone,
+            connect,
+            asking,
             engine,
             host,
             preferences,
@@ -254,7 +264,7 @@ impl Shell {
             picker: None,
             profile: None,
             dial: dial::Dial::new(cx),
-            focus: cx.focus_handle(),
+            focus,
             subscriptions: cx.new(Subscriptions::new),
             swipe: Swipe::default(),
             slide: None,
@@ -296,6 +306,15 @@ impl Shell {
         .detach();
         cx.set_global(Front(window.window_handle(), cx.weak_entity()));
         Self::follow_return(window, cx);
+        // A button that had the keyboard is gone, as when a device was removed.
+        cx.on_focus_lost(window, |this, window, cx| {
+            if this.asking.read(cx).is_open() {
+                this.asking.read(cx).focus.clone().focus(window, cx);
+            } else if this.panel == Some(Panel::Phone) {
+                this.focus_page(window, cx);
+            }
+        })
+        .detach();
         if let Some(preferences) = &this.preferences {
             let folder = startup::scratch_folder(preferences);
             cx.set_global(crate::chat::scratch::Scratch(folder));
@@ -342,7 +361,9 @@ impl Shell {
                     // These threads are on this computer.
                     Feed::Far(_) => {}
                     Feed::Host(said) => {
-                        if let Ok(status) = serde_json::from_value(said) {
+                        if said.get("connect").is_some() {
+                            shell.hear_connect(said, cx);
+                        } else if let Ok(status) = serde_json::from_value(said) {
                             shell.phone.update(cx, |phone, cx| phone.report(status, cx));
                         }
                     }
@@ -353,6 +374,19 @@ impl Shell {
             }
         })
         .detach();
+    }
+
+    fn hear_connect(&self, said: serde_json::Value, cx: &mut Context<Self>) {
+        let Ok(said) = serde_json::from_value::<globe_host::connect::Message<_>>(said) else {
+            return;
+        };
+        let was = self.connect.read(cx).is_set_up();
+        self.connect
+            .update(cx, |connect, cx| connect.report(said.connect, cx));
+        // The entry in the settings has another name then.
+        if was != self.connect.read(cx).is_set_up() {
+            cx.notify();
+        }
     }
 
     /// Gives a test shell somewhere to save.
@@ -978,7 +1012,8 @@ impl Render for Shell {
                         .debug_selector(|| "import-progress".into())
                         .text_size(px(14.))
                         .child(stage),
-                );
+                )
+                .child(self.asking.clone());
         }
         if let Some(step) = self.welcome {
             return root
@@ -994,12 +1029,17 @@ impl Render for Shell {
                     }
                     cx.stop_propagation();
                 }))
-                .child(self.welcome_view(step, viewport, cx));
+                .child(self.welcome_view(step, viewport, cx))
+                .child(self.asking.clone());
         }
-        root = root.on_action(cx.listener(|this, _: &OpenSettings, w, cx| {
-            this.commands = None;
-            this.open_settings(w, cx)
-        }));
+        // The sheet of a device that wants to join is over everything else.
+        let covered = self.asking.read(cx).is_open();
+        if !covered {
+            root = root.on_action(cx.listener(|this, _: &OpenSettings, w, cx| {
+                this.commands = None;
+                this.open_settings(w, cx)
+            }));
+        }
         if let Some(panel) = self.panel {
             let ink = self.spaces[self.active].project.theme.palette().ink;
             return root
@@ -1015,13 +1055,16 @@ impl Render for Shell {
                 }))
                 .child(self.settings_view(panel, viewport, width, cx))
                 .child(self.title_bar(width, ink, cx))
-                .child(self.sidebar_handle(width, cx));
+                .child(self.sidebar_handle(width, cx))
+                .child(self.asking.clone());
         }
-        root = root.capture_action(cx.listener(|this, _: &OpenCommands, w, cx| {
-            cx.stop_propagation();
-            this.toggle_commands(w, cx);
-        }));
-        if self.commands.is_none() {
+        if !covered {
+            root = root.capture_action(cx.listener(|this, _: &OpenCommands, w, cx| {
+                cx.stop_propagation();
+                this.toggle_commands(w, cx);
+            }));
+        }
+        if self.commands.is_none() && !covered {
             root = root
                 .on_action(cx.listener(|this, _: &ShowWelcome, w, cx| {
                     this.slide = None;
@@ -1111,10 +1154,12 @@ impl Render for Shell {
             })
             .children(self.thread_menu_view())
             .children(self.command_overlay(cx))
+            .child(self.asking.clone())
     }
 }
 
 mod commands;
+mod connect;
 mod dial;
 mod finder;
 mod host;

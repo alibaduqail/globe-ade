@@ -12,6 +12,7 @@
 
 mod agents;
 pub mod connect;
+mod far;
 mod host;
 mod log;
 pub mod phone;
@@ -19,6 +20,7 @@ pub mod server;
 mod socket;
 mod spaces;
 
+pub use far::dial;
 use host::lock;
 pub use host::{Options, main, main_of_server, run};
 pub use socket::{connect, socket_path};

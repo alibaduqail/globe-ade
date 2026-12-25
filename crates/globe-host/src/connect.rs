@@ -6,6 +6,7 @@
 //! screen only shows the [`Status`] this reports, and sends [`Ask`]s.
 
 mod arrival;
+mod opened;
 mod serve;
 
 use futures_lite::FutureExt;
@@ -16,9 +17,11 @@ use globe_connect::{
 };
 use globe_engine::engine::Engine;
 use globe_remote::{Channels, Connections, one_line};
+use opened::Opened;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
+    os::unix::net::UnixStream,
     panic::{self, AssertUnwindSafe},
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc},
@@ -200,6 +203,7 @@ enum Job {
 struct Joined {
     members: Arc<Members>,
     channels: Arc<Channels>,
+    opened: Arc<Opened>,
 }
 
 /// What the thread and the callers share. Nobody holds the lock for longer than
@@ -277,6 +281,14 @@ impl Connect {
         let _ = self.jobs.try_send(Job::Ask(ask));
     }
 
+    /// Carries a window's texts to another computer and back, until one of them
+    /// ends it or this device may not any more. Blocks, so give it a thread.
+    pub(crate) fn carry(&self, window: UnixStream, device: &str) {
+        if let Some(joined) = self.kept.get() {
+            joined.opened.carry(window, device);
+        }
+    }
+
     /// Cuts every device off. Call it before the engine shuts down.
     pub fn shutdown(&self) {
         let (done, finished) = mpsc::channel();
@@ -285,6 +297,7 @@ impl Connect {
         }
         self.jobs.close();
         if let Some(joined) = self.kept.get() {
+            joined.opened.close();
             joined.channels.close();
         }
     }
@@ -383,13 +396,18 @@ impl Worker {
             &self.setup.folder.join("phone"),
             self.setup.name.clone(),
             self.setup.connections.clone(),
-            relay,
+            relay.clone(),
             members.clone(),
         );
         let channels = channels
             .map_err(|error| format!("Globe Connect couldn’t start: {}", error.kind()))?
             .into();
-        *self.kept.lock() = Some(Joined { members, channels });
+        let opened = Opened::new(relay, members.clone());
+        *self.kept.lock() = Some(Joined {
+            members,
+            channels,
+            opened,
+        });
         Ok(())
     }
 
@@ -494,7 +512,12 @@ impl Worker {
         }
     }
 
-    fn devices(&self, Joined { members, channels }: &Joined) -> Vec<Device> {
+    fn devices(
+        &self,
+        Joined {
+            members, channels, ..
+        }: &Joined,
+    ) -> Vec<Device> {
         let (list, removing) = (members.list(), members.removing());
         let connected = channels.connected();
         let show = |device: &Listed| {

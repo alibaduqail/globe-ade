@@ -21,6 +21,21 @@ let engine = Engine::far(Computer { id, name, auth, dial, folder });
 - `dial` opens one connection and returns at once with a `Carrier`: a channel of text out and one of text in. When either closes, the connection is over. A sealed channel of Globe Connect fits, and so does a WebSocket.
 - `auth` is `Channel` when the carrier has proved who is at both ends, and otherwise the key from pairing.
 
+## The way there through the host
+
+The host has the keys of [Globe Connect](globe-connect.md) and the device list. The window reads neither. It asks its host to open a computer, and gets a `Carrier` for it:
+
+```rust
+let dial = globe_host::dial(data, build, device); // `device` is the id in `Status::devices`
+Engine::far(Computer { auth: Auth::Channel, dial: Box::new(dial), .. });
+```
+
+- Each dial is a connection of its own to the host's socket, which only the same user can open. The host checks that the window is of the same build. A host that is off, busy or older closes it, and the computer then can't be reached.
+- Each text has its length in front, in 4 bytes with the big end first. The first one names the build and the device. A window's link begins with `{` and this begins with a zero byte, so that the host can tell them apart. Text to the other computer is at most 1 MiB, and text from there at most 16 MiB. A length above that ends it before anything is held.
+- The host opens the channel and passes text on. It keeps at most the next text of each way. A window that doesn't read makes the other computer wait.
+- It ends at once when either end closes, when the host stops, when Globe Connect is switched off, and when this computer leaves or either of the two is removed.
+- It is not a window of the host's engine. Another window can link meanwhile, and it doesn't keep a host that has nothing else to do.
+
 ## What a copy is
 
 - **Its id** is made here, from the computer's `id` and the thread's id there. So a computer can't name a thread of another one, and no text of its choice is used as an id.

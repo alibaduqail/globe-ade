@@ -156,9 +156,9 @@ impl Chat {
         if self.draft_value(cx).starts_with(&prompt) {
             return None;
         }
-        // The next prompt goes to the same conversation, in the same folder.
+        // Trying again undoes nothing: it goes on in the same folder and session.
         let says = match kept {
-            true => "The agent remembers this reply, and what it changed stays.",
+            true => "What the agent already did stays as it is.",
             false => "Send the same message again, or change it first.",
         };
         let turn = self.finished_turns();

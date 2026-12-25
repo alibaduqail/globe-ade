@@ -199,10 +199,9 @@ impl Channel {
     /// Why the host didn't do what was asked here.
     fn refusal(&self, cx: &App) -> Option<String> {
         let refused = self.board.read(cx).refused()?;
-        let (_, fact) = refused.sent.as_ref()?;
-        let place = match fact {
-            Fact::Posted { task, .. } => task.map_or(Place::Main, Place::Task),
-            Fact::Moved { task, .. } => Place::Task(*task),
+        let place = match refused.sent.as_ref().map(|(_, fact)| fact) {
+            Some(Fact::Posted { task, .. }) => task.map_or(Place::Main, Place::Task),
+            Some(Fact::Moved { task, .. }) => Place::Task(*task),
             _ => Place::Main,
         };
         (place == self.place).then(|| refused.why.clone())

@@ -342,4 +342,4 @@ pub(super) use talk::Spot;
 #[cfg(all(test, target_os = "macos"))]
 mod film;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

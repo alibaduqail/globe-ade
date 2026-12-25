@@ -17,6 +17,7 @@ pub(super) enum Panel {
     Import,
     Subscriptions,
     Phone,
+    Username,
 }
 
 impl Panel {
@@ -27,6 +28,7 @@ impl Panel {
             Self::Import => "Import projects",
             Self::Subscriptions => "AI subscriptions",
             Self::Phone => "Phone access",
+            Self::Username => "Your name",
         }
     }
 }
@@ -97,6 +99,7 @@ impl Shell {
         self.scan = None;
         self.picker = None;
         self.profile = None;
+        self.name_field = None;
         self.panel = None;
         self.focus_page(window, cx);
         cx.notify();
@@ -119,7 +122,11 @@ impl Shell {
             self.phone.update(cx, |phone, cx| phone.cancel_pairing(cx));
         }
         self.panel = Some(panel);
+        self.name_field = (panel == Panel::Username).then(|| self.name_field(window, cx));
         self.focus_page(window, cx);
+        if let Some(field) = &self.name_field {
+            field.focus_handle(cx).focus(window, cx);
+        }
         if panel == Panel::Phone {
             self.phone.update(cx, |phone, cx| phone.check(cx));
         } else if panel == Panel::Subscriptions {
@@ -183,8 +190,11 @@ impl Shell {
                     (Panel::Import, "import-projects", "↓"),
                     (Panel::Subscriptions, "subscriptions", "✦"),
                     (Panel::Phone, "phone", "▣"),
+                    (Panel::Username, "username", "@"),
                 ]
                 .into_iter()
+                // Agents write to the user on a board, and only a host has those.
+                .filter(|(item, ..)| *item != Panel::Username || self.host.apart())
                 .map(|(item, id, icon)| {
                     div()
                         .id(id)
@@ -315,6 +325,7 @@ impl Shell {
                 div().w_full().child(self.subscriptions.clone())
             }
             Panel::Phone => div().w_full().child(self.phone.clone()),
+            Panel::Username => self.username_view(cx),
         };
         let content = div()
             .w_full()

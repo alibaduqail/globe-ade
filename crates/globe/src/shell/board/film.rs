@@ -37,7 +37,10 @@ fn team() -> Team {
         seats: vec![
             seat("builder", Provider::Codex, "gpt-5.5-codex"),
             seat("reviewer", Provider::Claude, "claude-sonnet-5-6"),
-            seat("writer", Provider::Claude, "claude-haiku-5-5"),
+            Seat {
+                permissions: Permissions::Bypass,
+                ..seat("writer", Provider::Claude, "claude-haiku-5-5")
+            },
         ],
         ..Team::default()
     };
@@ -254,6 +257,18 @@ impl Film {
         });
     }
 
+    fn scroll(&mut self, by: f32) {
+        self.act(move |window, cx| {
+            let position = gpui::point(window.viewport_size().width - px(200.), px(300.));
+            let event = gpui::ScrollEvent {
+                position,
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-by))),
+                ..Default::default()
+            };
+            window.dispatch_event(gpui::PlatformInput::Scroll(event), cx);
+        });
+    }
+
     fn take(&mut self, name: &str) {
         // The first frame measures what the second one shows.
         for _ in 0..3 {
@@ -302,6 +317,22 @@ fn film() {
         film.side(Some(Side::Task(TaskId(task))));
         film.take(&format!("side-task{size}"));
         film.show(Spot::At(Place::Main));
+        let shell = film.shell.clone();
+        film.act(move |w, cx| shell.update(cx, |shell, cx| shell.open_profile(w, cx)));
+        film.take(&format!("profile{size}"));
+        film.scroll(if size.is_empty() { 420. } else { 380. });
+        film.take(&format!("team{size}"));
+        film.scroll(5000.);
+        film.take(&format!("memory{size}"));
+        let shell = film.shell.clone();
+        film.act(move |w, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.select_panel(crate::shell::Panel::Username, w, cx)
+            })
+        });
+        film.take(&format!("name{size}"));
+        let shell = film.shell.clone();
+        film.act(move |w, cx| shell.update(cx, |shell, cx| shell.close_settings(w, cx)));
         let shell = film.shell.clone();
         film.act(move |w, cx| shell.update(cx, |shell, cx| shell.turn_to(1, w, cx)));
         film.take(&format!("empty{size}"));

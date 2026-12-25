@@ -15,12 +15,12 @@ use crate::shell::{
 use globe_engine::board::{Agent, By, Entry, Fact, Say, TaskId, TaskState, Told};
 use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, px, size};
 
-pub(super) mod script;
+pub(in crate::shell) mod script;
 use super::Side;
 use script::{Script, posted};
 
 /// A window that is linked to a host, with two spaces.
-fn open(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
+pub(in crate::shell) fn open(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
     let (shell, cx) = setup(cx);
     cx.simulate_resize(size(px(1200.), px(800.)));
     shell.update(cx, |shell, cx| {
@@ -32,11 +32,19 @@ fn open(cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
     (shell, cx)
 }
 
-fn board(shell: &Entity<Shell>, cx: &VisualTestContext, space: usize) -> Entity<Board> {
+pub(in crate::shell) fn board(
+    shell: &Entity<Shell>,
+    cx: &VisualTestContext,
+    space: usize,
+) -> Entity<Board> {
     shell.read_with(cx, |shell, _| shell.spaces[space].board.clone())
 }
 
-fn hear(shell: &Entity<Shell>, cx: &mut VisualTestContext, told: impl IntoIterator<Item = Told>) {
+pub(in crate::shell) fn hear(
+    shell: &Entity<Shell>,
+    cx: &mut VisualTestContext,
+    told: impl IntoIterator<Item = Told>,
+) {
     for told in told {
         shell.update(cx, |shell, cx| shell.hear_board(told, cx));
     }
@@ -44,11 +52,19 @@ fn hear(shell: &Entity<Shell>, cx: &mut VisualTestContext, told: impl IntoIterat
 }
 
 /// What the window asked of the host about a space since the last call.
-fn said(shell: &Entity<Shell>, cx: &mut VisualTestContext, space: usize) -> Vec<Say> {
+pub(in crate::shell) fn said(
+    shell: &Entity<Shell>,
+    cx: &mut VisualTestContext,
+    space: usize,
+) -> Vec<Say> {
     board(shell, cx, space).update(cx, |board, _| std::mem::take(&mut board.said))
 }
 
-fn script(shell: &Entity<Shell>, cx: &VisualTestContext, space: usize) -> Script {
+pub(in crate::shell) fn script(
+    shell: &Entity<Shell>,
+    cx: &VisualTestContext,
+    space: usize,
+) -> Script {
     let id = shell.read_with(cx, |shell, _| shared(&shell.spaces[space].project).id());
     Script::new(id)
 }
@@ -184,7 +200,7 @@ fn draft(shell: &Entity<Shell>, cx: &VisualTestContext) -> String {
     })
 }
 
-fn shows(cx: &mut VisualTestContext, selector: &str) -> bool {
+pub(in crate::shell) fn shows(cx: &mut VisualTestContext, selector: &str) -> bool {
     let selector = Box::leak(selector.to_owned().into_boxed_str());
     cx.debug_bounds(selector).is_some()
 }

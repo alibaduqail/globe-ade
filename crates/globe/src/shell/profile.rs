@@ -1,4 +1,8 @@
-use super::{Panel, Project, Shell, Theme, settings::button};
+use super::{
+    Panel, Project, Shell, Theme,
+    settings::button,
+    team::{Kept, Saved, TeamEditor},
+};
 use crate::{
     logo,
     model_picker::{ModelPicker, Picked, popover},
@@ -26,6 +30,8 @@ pub(super) struct Editor {
     symbol: String,
     model: Model,
     picker: Option<Entity<ModelPicker>>,
+    /// Only a host has a board for a team to work on.
+    pub(super) team: Option<Entity<TeamEditor>>,
     from_sidebar: bool,
 }
 
@@ -109,17 +115,40 @@ impl Shell {
         .detach();
         name.update(cx, |field, cx| field.select_all(window, cx));
         name.focus_handle(cx).focus(window, cx);
+        let team = self.host.apart().then(|| {
+            let (saved, team) = (project.profile.team.clone(), project.team());
+            let (board, user) = (
+                self.spaces[self.active].board.clone(),
+                self.username.clone(),
+            );
+            cx.new(|cx| TeamEditor::new(board, saved, team, user, window, cx))
+        });
+        if let Some(team) = &team {
+            cx.subscribe_in(team, window, |this, _, _: &Kept, window, cx| {
+                this.finish_profile(true, window, cx);
+            })
+            .detach();
+        }
         self.profile = Some(Editor {
             name,
             symbol: project.profile.symbol.clone(),
             model: project.profile.model.clone(),
             picker: None,
+            team,
             from_sidebar,
         });
         cx.notify();
     }
 
     fn finish_profile(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let team = self.profile.as_ref().and_then(|editor| editor.team.clone());
+        let team = match team.filter(|_| save) {
+            Some(team) => match team.update(cx, |team, cx| team.save(cx)) {
+                Saved::Team(team) => Some(team),
+                Saved::NotYet => return,
+            },
+            None => None,
+        };
         let Some(editor) = self.profile.take() else {
             return;
         };
@@ -127,6 +156,9 @@ impl Shell {
             let profile = &mut self.spaces[self.active].project.profile;
             profile.name = editor.name.read(cx).value().trim().to_owned();
             profile.symbol = editor.symbol;
+            if let Some(team) = team {
+                profile.team = team;
+            }
             self.set_default(editor.model, cx);
         }
         if editor.from_sidebar {
@@ -143,6 +175,9 @@ impl Shell {
         {
             editor.name.focus_handle(cx).focus(window, cx);
             cx.notify();
+        } else if let Some(team) = self.profile.as_ref().and_then(|editor| editor.team.clone())
+            && team.update(cx, |team, cx| team.close(window, cx))
+        {
         } else {
             self.finish_profile(false, window, cx);
         }
@@ -162,6 +197,9 @@ impl Shell {
                 {
                     if let Picked::Model(model) = event {
                         editor.model = model.clone();
+                        if let Some(team) = &editor.team {
+                            team.update(cx, |team, cx| team.follow(model, cx));
+                        }
                     }
                     this.escape_profile(window, cx);
                 }
@@ -322,6 +360,7 @@ impl Editor {
                             ),
                     ),
             )
+            .children(self.team.clone())
             .child(
                 div()
                     .flex()

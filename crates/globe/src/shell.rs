@@ -219,6 +219,8 @@ pub struct Shell {
     unread: unread::Unread,
     /// What agents write after `@` to reach the user.
     username: String,
+    /// The field for it, while its page is open.
+    name_field: Option<Entity<gpui_component::input::InputState>>,
     /// Main Chat covers the active space.
     talk: Option<board::Spot>,
     /// The sidebar while Main Chat is open.
@@ -300,6 +302,7 @@ impl Shell {
             error: None,
             unread: unread::Unread::new(damage),
             username: settings.username,
+            name_field: None,
             talk: None,
             talk_side: Self::pane(Self::talk_column, cx),
             older: false,
@@ -1229,10 +1232,12 @@ mod startup;
 mod status;
 mod subscriptions;
 mod switcher;
+mod team;
 mod thread_groups;
 mod thread_menu;
 mod threads;
 mod unread;
+mod username;
 mod welcome;
 
 #[cfg(test)]

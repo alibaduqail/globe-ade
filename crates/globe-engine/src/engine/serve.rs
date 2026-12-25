@@ -273,7 +273,14 @@ impl Engine {
                 if record.session.status() != Status::Idle {
                     store::settle(&mut record.session);
                 }
-                self.adopt(record, hold.default_model.clone())
+                let handle = self.adopt(record, hold.default_model.clone());
+                // No file has it, and taking it up is no change that saves it.
+                let mut inner = handle.lock();
+                if !inner.thread.vacant() {
+                    inner.thread.save();
+                }
+                drop(inner);
+                handle
             }
             // Written since this engine read the project, as an import is.
             (None, None) => {

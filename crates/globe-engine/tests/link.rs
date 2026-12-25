@@ -9,7 +9,7 @@ use async_channel::Receiver;
 use common::{HALF, offering, replay, talker};
 use globe_core::{
     runtime::{Permissions, Update},
-    session::{Event, Picture, Retry, Status as SessionStatus, Task, TaskId},
+    session::{self, Event, Outcome, Picture, Retry, Status as SessionStatus, Task, TaskId},
 };
 use globe_engine::{
     archive::Worker,
@@ -450,6 +450,30 @@ fn an_engine_that_comes_back_with_less_replaces_the_copy() {
     assert_eq!(owner.read(Thread::instructions), Some(true));
     assert_eq!(owner.read(|t| t.model(&Catalog::loading())), default);
     assert!(!window.engine.holds_unsaved());
+    // It has a file by now, without another change.
+    owner.drain_saves();
+    let saved = host.saved();
+    let draft = saved.iter().find(|record| record.id == unsent.id());
+    assert_eq!(draft.unwrap().draft, "Typed while lost");
+}
+
+/// As after a host that died before the first save of a thread.
+#[test]
+fn a_thread_that_only_the_window_has_is_saved_as_the_engine_takes_it_up() {
+    let host = Host::new(None);
+    let window = Window::new(&host);
+    let mut record = Record::new(host.project());
+    record
+        .session
+        .apply(Event::Sent(session::Command::Prompt("Go".into())));
+    let outcome = Outcome::Completed;
+    record.session.apply(Event::TurnFinished { outcome });
+    let id = record.id.clone();
+    window.engine.adopt(record, Model::default()).drain_saves();
+    host.engine.thread(&id).unwrap().drain_saves();
+    let saved = host.saved();
+    let turns = saved.iter().find(|record| record.id == id).unwrap();
+    assert_eq!(turns.session.turns().len(), 1);
 }
 
 impl Host {

@@ -139,6 +139,10 @@ Good to know:
 - On Linux, Tailscale may need `sudo tailscale set --operator=$USER` once.
 - The phone app connects only to `ts.net` names.
 
+## Keep agents running on a server
+
+`globe-server` runs your agents on a Linux machine that is always on, without a window. [Globe on a server](docs/server.md) says how to set it up.
+
 ## Before an agent makes changes
 
 Check which folder the agent will work in.

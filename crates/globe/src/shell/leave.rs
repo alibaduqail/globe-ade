@@ -125,9 +125,9 @@ pub(super) fn close(window: &mut Window) {
 
 impl Shell {
     /// Whether closing the window has to wait for the user. The agents of a host
-    /// go on without it, so that asks nothing.
+    /// go on without it, so only text that no host has yet is a reason to ask.
     pub(super) fn stays_open(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        !self.host.apart() && self.asks_to_quit(window, cx)
+        (!self.host.apart() || self.engine.holds_unsaved()) && self.asks_to_quit(window, cx)
     }
 
     /// Whether quitting now would end something, or leave it running unseen.
@@ -136,6 +136,7 @@ impl Shell {
             || self.host.apart()
                 && (self.engine.working() > 0
                     || self.phone.read(cx).is_on()
+                    || self.engine.holds_unsaved()
                     // It isn't linked while it still finishes its turns, so they
                     // aren't counted.
                     || self.host.says == Says::Updating)
@@ -265,6 +266,13 @@ impl Shell {
         if goes_on && self.phone.read(cx).is_on() {
             let and = if happens.is_empty() { "" } else { " " };
             happens = format!("{happens}{and}Phone access is on, and stopping ends it.");
+        }
+        if goes_on && self.engine.holds_unsaved() {
+            let and = if happens.is_empty() { "" } else { " " };
+            happens = format!(
+                "{happens}{and}The text you just typed isn’t saved yet, and is lost if Globe \
+                 closes now."
+            );
         }
         let more = work.names.len().saturating_sub(NAMED);
         let names = work.names.into_iter().take(NAMED);

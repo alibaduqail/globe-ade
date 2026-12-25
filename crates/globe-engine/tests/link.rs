@@ -17,7 +17,7 @@ use globe_engine::{
         Accepted, Engine, Feed, Left, LinkError, Notice, Settings, Space, Status, ThreadHandle,
     },
     history::{History, Record},
-    models::Model,
+    models::{Catalog, Model},
     thread::{Action, Done, Message, Refusal, Reply, State, Thread},
 };
 use std::{
@@ -412,6 +412,18 @@ fn an_engine_that_comes_back_with_less_replaces_the_copy() {
     assert_ne!(copy.read(view), kept, "the window says why");
     let typed = unsent.desk(Action::KeepDraft("Typed while lost".into()));
     assert_eq!(typed, Ok(Done::Yes));
+    assert!(window.engine.holds_unsaved());
+    // A window sets these as it opens, before it has a link.
+    let default = Model {
+        id: Some("sonnet".into()),
+        ..Model::default()
+    };
+    for action in [
+        Action::SetInstructions(Some(true)),
+        Action::SetDefault(default.clone()),
+    ] {
+        assert_eq!(unsent.desk(action), Ok(Done::Yes));
+    }
     assert_eq!(
         unsent.read(|t| t.record().draft.clone()),
         "Typed while lost"
@@ -435,6 +447,9 @@ fn an_engine_that_comes_back_with_less_replaces_the_copy() {
     let owner = host.engine.thread(unsent.id()).unwrap();
     same(&unsent, &owner);
     assert_eq!(owner.read(|t| t.record().draft.clone()), "Typed while lost");
+    assert_eq!(owner.read(Thread::instructions), Some(true));
+    assert_eq!(owner.read(|t| t.model(&Catalog::loading())), default);
+    assert!(!window.engine.holds_unsaved());
 }
 
 impl Host {

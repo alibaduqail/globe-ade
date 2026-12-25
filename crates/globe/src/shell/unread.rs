@@ -127,12 +127,7 @@ pub(super) fn note(
 
 /// Shows the file or folder that a note is about.
 fn show(name: &'static str, path: PathBuf) -> Button {
-    let title = if cfg!(target_os = "linux") {
-        "Show folder"
-    } else {
-        "Show in Finder"
-    };
-    button(format!("show-{name}"), title)
+    button(format!("show-{name}"), crate::open::SHOW)
         .small()
         .acts_on(path)
         .on_click(|path, _, cx| cx.reveal_path(path))

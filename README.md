@@ -30,6 +30,8 @@ tar -xzf globe-*-linux-x86_64.tar.gz
 ./globe-*-linux-x86_64/globe
 ```
 
+Drag across a sent prompt or reply to select text. Press **Ctrl+C** to copy, then click the message field and press **Ctrl+V** to paste. On macOS use Command+C and Command+V. Right-click a message and choose **Copy message** for the full original text, including Markdown.
+
 Linux shortcuts use Ctrl in place of Command; for example, Ctrl+N opens a new thread and Ctrl+, opens settings. Globe looks for Claude Code and Codex in `/usr/bin`, `/usr/local/bin`, and `~/.local/bin`.
 
 <details>

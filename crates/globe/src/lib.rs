@@ -114,7 +114,19 @@ pub fn run() {
         crash::log_to(folder);
     }
     let startup = Startup::begin(preferences);
-    gpui_platform::application().run(move |cx: &mut App| {
+    // GNOME supplies its standard title bar to XWayland windows. Native Wayland
+    // can require client decorations even when we request server decorations.
+    #[cfg(target_os = "linux")]
+    let app = if std::env::var_os("DISPLAY").is_some_and(|display| !display.is_empty())
+        && std::env::var_os("GPUI_HEADLESS").is_none()
+    {
+        gpui_platform::linux(WindowingModes::X11)
+    } else {
+        gpui_platform::application()
+    };
+    #[cfg(not(target_os = "linux"))]
+    let app = gpui_platform::application();
+    app.run(move |cx: &mut App| {
         initialize(cx);
         quit_on_signals(cx);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
@@ -125,9 +137,10 @@ pub fn run() {
                 window_min_size: Some(size(px(720.), px(500.))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("globe".into()),
-                    appears_transparent: true,
+                    appears_transparent: cfg!(target_os = "macos"),
                     traffic_light_position: Some(point(px(10.), px(15.))),
                 }),
+                window_decorations: Some(WindowDecorations::Server),
                 window_background: WindowBackgroundAppearance::Blurred,
                 ..Default::default()
             },

@@ -65,23 +65,33 @@ pub(crate) fn terminal_keys(cx: &App) -> String {
 pub(crate) fn register_menu(cx: &mut App) {
     shortcuts::bind(cx);
     cx.on_action(|_: &Quit, cx| cx.quit());
-    cx.set_menus([Menu::new("globe").items([
-        MenuItem::action("Command bar…", OpenCommands),
-        MenuItem::action("New thread", NewThread),
-        MenuItem::action("Next thread", NextThread),
-        MenuItem::action("Previous thread", PreviousThread),
-        MenuItem::action("Settle or reopen thread", SettleThread),
-        MenuItem::action("Toggle terminal", ToggleTerminal),
-        MenuItem::action("Import projects…", ImportProjects),
-        MenuItem::action("Welcome to Globe…", ShowWelcome),
-        MenuItem::action("Toggle sidebar", ToggleSidebar),
-        MenuItem::action("Next space", NextSpace),
-        MenuItem::action("Previous space", PreviousSpace),
-        MenuItem::action("Space profile…", EditSpace),
-        MenuItem::action("Settings…", OpenSettings),
-        MenuItem::separator(),
-        MenuItem::action("Quit globe", Quit),
-    ])]);
+    use gpui_base::input::{Copy, Cut, Paste, SelectAll};
+    cx.set_menus([
+        Menu::new("globe").items([
+            MenuItem::action("Command bar…", OpenCommands),
+            MenuItem::action("New thread", NewThread),
+            MenuItem::action("Next thread", NextThread),
+            MenuItem::action("Previous thread", PreviousThread),
+            MenuItem::action("Settle or reopen thread", SettleThread),
+            MenuItem::action("Toggle terminal", ToggleTerminal),
+            MenuItem::action("Import projects…", ImportProjects),
+            MenuItem::action("Welcome to Globe…", ShowWelcome),
+            MenuItem::action("Toggle sidebar", ToggleSidebar),
+            MenuItem::action("Next space", NextSpace),
+            MenuItem::action("Previous space", PreviousSpace),
+            MenuItem::action("Space profile…", EditSpace),
+            MenuItem::action("Settings…", OpenSettings),
+            MenuItem::separator(),
+            MenuItem::action("Quit globe", Quit),
+        ]),
+        Menu::new("Edit").items([
+            MenuItem::action("Cut", Cut),
+            MenuItem::action("Copy", Copy),
+            MenuItem::action("Paste", Paste),
+            MenuItem::separator(),
+            MenuItem::action("Select All", SelectAll),
+        ]),
+    ]);
 }
 
 const SIDEBAR_TOP: Pixels = px(44.);
@@ -747,7 +757,7 @@ impl Shell {
 
     /// The size of the open sidebar, also while the user drags its edge.
     fn sidebar_size(&self, window: &Window) -> Size<Pixels> {
-        let viewport = window.viewport_size();
+        let viewport = content_size(window);
         let requested = self
             .sidebar_drag_offset
             .map_or(self.sidebar_width, |offset| {
@@ -823,6 +833,22 @@ impl Shell {
     }
 }
 
+const TITLE_HEIGHT: Pixels = px(36.);
+
+fn needs_title_bar(window: &Window) -> bool {
+    cfg!(target_os = "linux")
+        && matches!(window.window_decorations(), Decorations::Client { .. })
+        && !window.is_fullscreen()
+}
+
+fn content_size(window: &Window) -> Size<Pixels> {
+    let mut size = window.viewport_size();
+    if needs_title_bar(window) {
+        size.height -= TITLE_HEIGHT;
+    }
+    size
+}
+
 fn window_button(
     id: &'static str,
     label: &'static str,
@@ -857,20 +883,74 @@ fn window_button(
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = self.render_content(window, cx);
+        if !needs_title_bar(window) {
+            return content.into_any_element();
+        }
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .h(TITLE_HEIGHT)
+                    .bg(rgb(0x29292b))
+                    .text_color(rgb(0xe8e8ed))
+                    .child(div().flex_1().h_full().on_mouse_down(
+                        MouseButton::Left,
+                        |event, window, _| {
+                            if event.click_count == 2 {
+                                window.zoom_window();
+                            } else {
+                                window.start_window_move();
+                            }
+                        },
+                    ))
+                    .child(window_button(
+                        "window-minimize",
+                        "Minimize",
+                        "−",
+                        |window| window.minimize_window(),
+                    ))
+                    .child(window_button(
+                        "window-maximize",
+                        "Maximize or restore",
+                        "□",
+                        |window| window.zoom_window(),
+                    ))
+                    .child(window_button("window-close", "Close", "×", |window| {
+                        window.remove_window()
+                    })),
+            )
+            .child(div().relative().flex_1().min_h_0().child(content))
+            .into_any_element()
+    }
+}
+
+impl Shell {
+    fn render_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         work::drew(Part::Window);
         // Every way to change the space or its theme ends in a render, so the colour follows here.
         let ink = self.spaces[self.active].project.theme.palette().ink;
         if cx.global::<Accent>().0 != ink {
             cx.set_global(Accent(ink));
         }
-        let viewport = window.viewport_size();
+        let viewport = content_size(window);
         let width = self.sidebar_size(window).width;
         let collapsed = self.sidebar_collapsed && self.panel.is_none();
         let mut root = div()
             .on_mouse_down(MouseButton::Left, move |event, window, _| {
                 let pos = event.position;
+                let top = if needs_title_bar(window) {
+                    TITLE_HEIGHT
+                } else {
+                    px(0.)
+                };
                 if event.click_count == 2
-                    && (pos.y < CARD_INSET || (pos.y < SIDEBAR_TOP && (collapsed || pos.x < width)))
+                    && (pos.y - top < CARD_INSET
+                        || (pos.y - top < SIDEBAR_TOP && (collapsed || pos.x < width)))
                 {
                     window.zoom_window();
                 }
@@ -880,40 +960,7 @@ impl Render for Shell {
             .overflow_hidden()
             .font_family(".SystemUIFont")
             .text_color(rgb(0xf2f2f4))
-            .track_focus(&self.focus)
-            .when(
-                cfg!(target_os = "linux")
-                    && matches!(window.window_decorations(), Decorations::Client { .. })
-                    && !window.is_fullscreen(),
-                |root| {
-                    root.child(
-                        deferred(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .right_0()
-                                .flex()
-                                .h(px(36.))
-                                .child(window_button(
-                                    "window-minimize",
-                                    "Minimize",
-                                    "−",
-                                    |window| window.minimize_window(),
-                                ))
-                                .child(window_button(
-                                    "window-maximize",
-                                    "Maximize or restore",
-                                    "□",
-                                    |window| window.zoom_window(),
-                                ))
-                                .child(window_button("window-close", "Close", "×", |window| {
-                                    window.remove_window()
-                                })),
-                        )
-                        .with_priority(2),
-                    )
-                },
-            );
+            .track_focus(&self.focus);
         if let Some(stage) = self.importing {
             return root
                 .bg(rgb(0x1b1b1f))

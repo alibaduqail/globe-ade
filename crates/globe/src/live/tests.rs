@@ -538,6 +538,39 @@ fn copy(cx: &mut VisualTestContext) -> String {
 }
 
 #[gpui::test]
+fn the_message_menu_copies_the_whole_reply_as_markdown(cx: &mut TestAppContext) {
+    let reply = "**First**\n\nSecond 🍊";
+    let (view, cx) = selectable(reply, cx);
+    let row = view.read_with(cx, |live, _| live.list.bounds_for_item(2).unwrap());
+    let at = row.bottom_left() + point(px(50.), px(-12.));
+    cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::default());
+    cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some(reply)
+    );
+}
+
+#[gpui::test]
+fn a_sent_prompt_can_be_selected_and_copied(cx: &mut TestAppContext) {
+    let (_view, cx) = selectable("Answer", cx);
+    let bubble = cx.debug_bounds("live-prompt").unwrap();
+    let from = point(bubble.left() + px(19.), bubble.center().y);
+    let to = point(bubble.right() - px(17.), bubble.center().y);
+    cx.simulate_mouse_move(from, None, Modifiers::default());
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+    assert_eq!(copy(cx), "Go");
+}
+
+#[gpui::test]
 fn text_can_be_selected_across_rows(cx: &mut TestAppContext) {
     let (view, cx) = selectable("First words.\n\nMiddle.\n\nLast words.", cx);
     let row =

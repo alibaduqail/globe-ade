@@ -16,7 +16,7 @@ use crate::{
     thread::{Acted, Action, Done, Message, Refusal, Thread},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::BufReader,
     os::unix::net::UnixStream,
     sync::{
@@ -39,6 +39,9 @@ const BACKLOG: usize = 1 << 16;
 /// The longest one write may wait.
 const STUCK: Duration = Duration::from_secs(5);
 const LOST: &str = "Globe lost its connection to its engine. Nothing was changed.";
+/// The engine can have done it just before the link went.
+const UNSURE: &str = "Globe lost its connection to its engine before it heard back. \
+    See what the thread shows before you try again.";
 /// The longest the engine may take to read every space before a link counts.
 const LOADING: Duration = Duration::from_secs(60);
 /// The number of the question that says the engine has read them. No action of a
@@ -119,6 +122,8 @@ struct Conn {
     writer: Mutex<Option<JoinHandle<()>>>,
     run: String,
     waiting: Mutex<HashMap<u64, mpsc::SyncSender<Option<Acted>>>>,
+    /// The threads whose folder is being checked, and what came for them since.
+    checking: Mutex<HashMap<String, VecDeque<Update>>>,
 }
 
 /// What a copy knows about its link.
@@ -196,6 +201,7 @@ impl Engine {
             writer: Mutex::new(Some(writer)),
             run,
             waiting: Mutex::default(),
+            checking: Mutex::default(),
         });
         *lock(&linked.conn) = Some(conn.clone());
         let (engine, follower) = (self.clone(), conn.clone());
@@ -285,7 +291,7 @@ impl Engine {
     fn follow(&self, conn: &Arc<Conn>, mut input: BufReader<UnixStream>) {
         while let Ok(Some(line)) = link::read::<Down>(&mut input) {
             match line {
-                Down::Thread(update) => self.apply(conn, *update),
+                Down::Thread(update) => self.arrive(conn, *update),
                 Down::Acted { ask, acted } => {
                     if let Some(waiting) = lock(&conn.waiting).remove(&ask) {
                         let _ = waiting.try_send(acted);
@@ -297,6 +303,41 @@ impl Engine {
             }
         }
         self.lose(conn);
+    }
+
+    /// Brings a copy up to date, in the order in which the updates came. Git has
+    /// to check a folder that is ready, which can take long, and every answer
+    /// comes in on this thread. So that thread's updates go on by themselves.
+    fn arrive(&self, conn: &Arc<Conn>, update: Update) {
+        let id = update.thread.clone();
+        let mut checking = lock(&conn.checking);
+        if let Some(behind) = checking.get_mut(&id) {
+            behind.push_back(update);
+            return;
+        }
+        if !update.notices.iter().any(|n| matches!(n, Noted::Ready)) {
+            drop(checking);
+            return self.apply(conn, update);
+        }
+        checking.insert(id.clone(), VecDeque::new());
+        drop(checking);
+        let (engine, link) = (self.clone(), conn.clone());
+        let check = thread::Builder::new().name("folder check".into());
+        let started = check.spawn(move || {
+            let mut next = Some(update);
+            while let Some(update) = next {
+                engine.apply(&link, update);
+                let mut checking = lock(&link.checking);
+                next = checking.get_mut(&id).and_then(VecDeque::pop_front);
+                if next.is_none() {
+                    checking.remove(&id);
+                }
+            }
+        });
+        if started.is_err() {
+            // The next link brings the copy up to date.
+            self.lose(conn);
+        }
     }
 
     /// Brings a copy up to date.
@@ -394,12 +435,17 @@ impl Engine {
         if self.thread(&record.id).is_some() {
             return;
         }
-        let model = {
+        let (model, instructions) = {
             let lists = lock(&self.0.lists);
             let space = lists.spaces.iter().find(|s| s.root == record.project);
-            space.map(|space| space.model.clone()).unwrap_or_default()
+            space
+                .map(|space| (space.model.clone(), space.instructions))
+                .unwrap_or_default()
         };
         let handle = self.adopt(record, model);
+        if instructions.is_some() {
+            let _ = handle.ask_engine(Action::SetInstructions(instructions), false);
+        }
         self.tell_desk(Feed::Created(handle));
     }
 }
@@ -411,10 +457,12 @@ impl ThreadHandle {
             return;
         };
         let mut inner = self.lock();
+        let other_run = inner.mirror.run.as_ref().is_some_and(|r| *r != conn.run);
+        let again = inner.mirror.run.is_some() && !other_run;
+        let heard = again.then_some(inner.mirror.got);
         inner.mirror.got = 0;
         inner.mirror.actions = 0;
         inner.mirror.unsaved = false;
-        let other_run = inner.mirror.run.as_ref().is_some_and(|r| *r != conn.run);
         let record = inner.thread.record();
         let session = &record.session;
         let as_of = (!other_run).then(|| (session.event_count(), session.process()));
@@ -430,6 +478,7 @@ impl ThreadHandle {
             wants: inner.mirror.wants && !record.opened(),
             record: (!record.saved).then(|| Sent::of(record)),
             draft: inner.mirror.draft.clone(),
+            heard,
         };
         conn.wire.push(Up::Hold(Box::new(hold)));
     }
@@ -451,7 +500,7 @@ impl ThreadHandle {
             None
         };
         let (Some(linked), Some(conn)) = (&self.engine.0.linked, self.engine.conn()) else {
-            return Some(self.refuse(&action));
+            return Some(self.refuse(&action, LOST));
         };
         let thread = self.id().to_owned();
         if action.quiet() {
@@ -484,7 +533,7 @@ impl ThreadHandle {
         });
         answer.unwrap_or_else(|| {
             self.engine.lose(&conn);
-            Some(self.refuse(&action))
+            Some(self.refuse(&action, UNSURE))
         })
     }
 
@@ -506,8 +555,8 @@ impl ThreadHandle {
         }
     }
 
-    /// What happens to an action while there is no engine.
-    fn refuse(&self, action: &Action) -> Acted {
+    /// What happens to an action that no engine has answered, and `why`.
+    fn refuse(&self, action: &Action, why: &str) -> Acted {
         // What was typed is kept, and goes with the next link.
         if let Action::KeepDraft(draft) = action {
             let kept = self.act(By::Desk, |inner| {
@@ -534,11 +583,11 @@ impl ThreadHandle {
         }
         if action.by_hand() {
             self.act(By::Desk, |inner| {
-                inner.thread.report(LOST.into());
+                inner.thread.report(why.into());
                 inner.news.changed = true;
             });
         }
-        Err(Refusal::Failed(LOST.into()))
+        Err(Refusal::Failed(why.into()))
     }
 
     /// Takes the copy off every list, and has the engine close the thread. Does

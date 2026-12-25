@@ -28,7 +28,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread::{self, JoinHandle},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const ALLOW: &str = include_str!("../../../fixtures/claude-code/permission-allow.jsonl");
@@ -250,6 +250,114 @@ fn a_link_cut_while_ten_agents_stream_loses_and_repeats_nothing() {
         let kept = saved.iter().find(|record| record.id == copy.id).unwrap();
         assert_eq!(kept.session.turns(), copy.session.turns());
     }
+}
+
+/// The prompts that started a turn, in order.
+fn prompts(thread: &Thread) -> Vec<String> {
+    let turns = thread.record().session.turns();
+    turns
+        .iter()
+        .filter_map(|turn| turn.prompt.clone())
+        .collect()
+}
+
+/// The engine can be busy elsewhere for longer than the window waits. The user is
+/// told, and sends again.
+#[test]
+fn what_the_window_gave_up_on_does_not_happen_later() {
+    let host = Host::new(None);
+    host.release("go");
+    let mut window = Window::new(&host);
+    let (other, owner_of_other) = window.thread(&host);
+    let (copy, owner) = window.thread(&host);
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (held, holds) = std::sync::mpsc::channel();
+    let slow = thread::spawn(move || {
+        owner_of_other.read(|_| {
+            held.send(()).unwrap();
+            let _ = released.recv();
+        });
+    });
+    holds.recv().unwrap();
+    // The engine reads this first and waits for the thread, so the prompt is in
+    // its hands when the window stops waiting.
+    let _ = other.desk(Action::Remember);
+    let refused = copy.desk(Action::Submit("Once".into()));
+    assert!(matches!(refused, Err(Refusal::Failed(why)) if why.contains("before it heard back")));
+    release.send(()).unwrap();
+    slow.join().unwrap();
+    window.gone();
+    assert_eq!(owner.read(prompts), Vec::<String>::new());
+
+    window.relink(&host);
+    copy.desk(Action::Submit("Once".into())).unwrap();
+    until(&copy, done);
+    assert_eq!(owner.read(prompts), ["Once"]);
+}
+
+/// The prompt goes out while the window has no link. Its draft still has the
+/// words, and would bring them back.
+#[test]
+fn a_window_that_links_again_hears_that_its_prompt_went_out() {
+    let host = Host::new(None);
+    host.release("go");
+    let mut window = Window::new(&host);
+    let (copy, owner) = window.thread(&host);
+    let typed = |text: &str| Action::KeepDraft(text.into());
+    copy.desk(typed("Once")).unwrap();
+    copy.drain_saves();
+    window.cut();
+    owner.desk(Action::Submit("Once".into())).unwrap();
+    // Nobody hears the engine's news without a window, so nothing here may.
+    while !owner.read(done) {
+        thread::sleep(Duration::from_millis(2));
+    }
+    // Typed behind it, with nobody to save it.
+    copy.desk(typed("Once\n\nand more")).unwrap();
+    copy.take_news();
+
+    window.relink(&host);
+    copy.drain_saves();
+    assert_eq!(owner.read(|t| t.record().draft.clone()), "and more");
+    let sent = |notice: &Notice| matches!(notice, Notice::Sent(prompt) if *prompt == "Once".into());
+    assert_eq!(
+        copy.take_news().notices.iter().filter(|n| sent(n)).count(),
+        1
+    );
+
+    // It has heard now.
+    window.cut();
+    window.relink(&host);
+    copy.drain_saves();
+    assert!(!copy.take_news().notices.iter().any(sent));
+}
+
+#[test]
+fn a_copy_that_does_not_know_the_answer_about_instructions_leaves_it() {
+    let host = Host::new(None);
+    let window = Window::new(&host);
+    for answer in [Some(true), Some(false)] {
+        let record = Record::new(host.project());
+        let owner = host.engine.adopt(record.clone(), Model::default());
+        owner.desk(Action::SetInstructions(answer)).unwrap();
+        // As when the window hears of a thread that a phone started.
+        let copy = window.engine.adopt(record, Model::default());
+        copy.drain_saves();
+        assert_eq!(owner.read(Thread::instructions), answer);
+    }
+}
+
+#[test]
+fn a_thread_that_was_shut_down_starts_no_agent_whatever_is_asked() {
+    let host = Host::new(None);
+    let window = Window::new(&host);
+    let (copy, owner) = window.thread(&host);
+    owner.shutdown();
+    let _ = owner.desk(Action::Hold(false));
+    assert!(owner.desk(Action::Submit("Too late".into())).is_err());
+    let _ = copy.desk(Action::Hold(false));
+    assert!(copy.desk(Action::Submit("Too late".into())).is_err());
+    assert_eq!(owner.read(Thread::agent), None);
 }
 
 #[test]

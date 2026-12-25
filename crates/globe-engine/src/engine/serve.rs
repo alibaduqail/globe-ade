@@ -14,12 +14,13 @@ use crate::{
     history::Record,
     models::{Group, State},
     store,
-    thread::{Acted, Action, Done, Live, Refusal},
+    thread::{Acted, Action, Done, Live, Message, Refusal},
 };
 use globe_core::{
     login_shell,
     session::{Event, Status},
 };
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::{
     io::BufReader,
     os::unix::net::UnixStream,
@@ -39,6 +40,10 @@ const GREETING: Duration = Duration::from_secs(2);
 /// The longest one write may wait, so that a stopped window is let go even when
 /// nothing streams.
 const STOPPED: Duration = Duration::from_secs(30);
+
+/// The prompts a thread remembers having told its window of. A window that is
+/// further behind than this has to look at the transcript.
+const SENT: usize = 8;
 
 /// How a connection ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +84,8 @@ pub(super) struct Told {
     sure: bool,
     /// The notices sent over this link.
     notices: u64,
+    /// The last of them that said a prompt went out, by their number.
+    sent: Vec<(u64, Message)>,
     /// The window's actions read over this link.
     actions: u64,
     /// The window changed something, so its copy may differ.
@@ -110,6 +117,15 @@ impl Told {
         self.sure = true;
         !(same && events.is_empty())
     }
+}
+
+/// Whether the window is still at the other end. One that got no answer in time
+/// cuts the link and tells the user that nothing happened, so nothing may. Its
+/// lines can still be here to read.
+fn there(stream: &UnixStream) -> bool {
+    let mut end = [PollFd::new(stream, PollFlags::IN)];
+    let looked = poll(&mut end, Some(&Timespec::default()));
+    looked.is_ok() && !end.iter().any(|end| end.revents().contains(PollFlags::HUP))
 }
 
 fn gone() -> Refusal {
@@ -215,8 +231,9 @@ impl Engine {
                     heard,
                     action,
                 } => {
+                    let wanted = || ask.is_none() || there(input.get_ref());
                     let acted = match self.thread(&thread) {
-                        Some(handle) => handle.window_desk(action, heard),
+                        Some(handle) => handle.window_desk(port, action, heard, wanted),
                         None => Some(Err(gone())),
                     };
                     if let Some(ask) = ask {
@@ -338,12 +355,11 @@ impl Engine {
         let quitting = lock(&self.0.lists).closed;
         for slot in self.slots() {
             self.handle(slot).act(By::Engine, |inner| {
-                if inner
-                    .link
-                    .take_if(|told| Arc::ptr_eq(&told.port, port))
-                    .is_some()
-                {
-                    inner.news.notices.clear();
+                let link = inner.link.take_if(|told| Arc::ptr_eq(&told.port, port));
+                if let Some(told) = link {
+                    inner.sent = told.sent;
+                    // Should this window come back, it hasn't heard of these.
+                    inner.news.notices.retain(|n| matches!(n, Notice::Sent(_)));
                     if !quitting {
                         inner.thread.release_window();
                     }
@@ -360,15 +376,41 @@ impl ThreadHandle {
             return;
         }
         inner.thread.set_default(hold.default_model);
-        inner.thread.set_instructions(hold.instructions);
+        // A copy made for another client's thread doesn't know the answer yet, and
+        // an answer never becomes none again.
+        if hold.instructions.is_some() {
+            inner.thread.set_instructions(hold.instructions);
+        }
         // Those from before this link were for another window. Only what readies
-        // a new worktree still has to happen, and no window has done it yet.
-        let moved = |notice: &Notice| matches!(notice, Notice::Moved);
-        let moved = inner.news.notices.iter().any(moved);
-        inner.news = Default::default();
+        // a new worktree still has to happen, and no window has done it yet. One
+        // that comes back also has to hear which of its prompts went out.
+        let before = std::mem::take(&mut inner.news).notices;
+        let told = inner.link.take().map(|told| told.sent);
+        let told = told.unwrap_or_else(|| std::mem::take(&mut inner.sent));
+        inner.sent.clear();
+        let mut moved = false;
+        let mut sent = Vec::new();
+        if let Some(heard) = hold.heard {
+            let unheard = told.into_iter().filter(|(number, _)| *number > heard);
+            sent.extend(unheard.map(|(_, prompt)| prompt));
+        }
+        for notice in before {
+            match notice {
+                Notice::Moved => moved = true,
+                Notice::Sent(prompt) if hold.heard.is_some() => sent.push(prompt),
+                _ => {}
+            }
+        }
         inner.news.notices.extend(moved.then_some(Notice::Moved));
-        inner.link = None;
-        if let Some(draft) = hold.draft
+        let mut draft = hold.draft;
+        for prompt in sent {
+            // Written back, it would go out a second time.
+            if let Some(rest) = draft.as_ref().and_then(|draft| prompt.since(draft)) {
+                draft = Some(rest);
+            }
+            inner.news.notices.push(Notice::Sent(prompt));
+        }
+        if let Some(draft) = draft
             && inner.thread.keep_draft(draft)
         {
             inner.thread.save_if_dirty();
@@ -387,6 +429,7 @@ impl ThreadHandle {
             wants: hold.wants,
             sure: false,
             notices: 0,
+            sent: Vec::new(),
             actions: 0,
             // Everything goes over once.
             again: true,
@@ -396,11 +439,21 @@ impl ThreadHandle {
         self.carry_out(&mut inner, By::Engine);
     }
 
-    /// Performs an action of the window's. Nothing comes back while notices are
-    /// on their way to it.
-    fn window_desk(&self, action: Action, heard: Option<u64>) -> Option<Acted> {
+    /// Performs an action of the window's, if it is still `wanted` once the thread
+    /// is free. Nothing comes back while notices are on their way to it.
+    fn window_desk(
+        &self,
+        port: &Arc<Port>,
+        action: Action,
+        heard: Option<u64>,
+        wanted: impl FnOnce() -> bool,
+    ) -> Option<Acted> {
         let mut inner = self.lock();
-        let Some(told) = &mut inner.link else {
+        let closed = inner.closed;
+        // The window can have linked again while this waited for the thread.
+        let told = inner.link.as_mut();
+        let told = told.filter(|told| !closed && Arc::ptr_eq(&told.port, port));
+        let Some(told) = told.filter(|_| wanted()) else {
             return Some(Err(gone()));
         };
         told.actions = told.actions.saturating_add(1);
@@ -460,7 +513,14 @@ impl ThreadHandle {
                 Notice::Ready(_) => Noted::Ready,
             })
             .collect();
-        told.notices = told.notices.saturating_add(notices.len() as u64);
+        for notice in &notices {
+            told.notices = told.notices.saturating_add(1);
+            if let Noted::Sent(prompt) = notice {
+                told.sent.push((told.notices, prompt.clone()));
+            }
+        }
+        let old = told.sent.len().saturating_sub(SENT);
+        told.sent.drain(..old);
         told.port.push(Down::Thread(Box::new(Update {
             thread: record_id(&inner.thread),
             whole,

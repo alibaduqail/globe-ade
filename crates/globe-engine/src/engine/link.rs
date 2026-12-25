@@ -150,6 +150,8 @@ pub(super) struct Hold {
     pub record: Option<Box<Sent>>,
     /// The unsent text this window typed.
     pub draft: Option<Message>,
+    /// The notices it has had, if it was linked to this run of the engine before.
+    pub heard: Option<u64>,
 }
 
 /// What the engine says.

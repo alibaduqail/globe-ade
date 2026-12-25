@@ -42,13 +42,8 @@ impl Thread {
         }
     }
 
-    /// A reason that the decline can't carry goes into the queue instead.
-    pub fn answer(
-        &mut self,
-        catalog: &Catalog,
-        id: &RequestId,
-        reply: Reply,
-    ) -> Result<(), Refusal> {
+    /// Whether an answer to this request can go out now.
+    pub(super) fn answerable(&self, id: &RequestId) -> Result<(), Refusal> {
         if self.stopping {
             return Err(Refusal::Stopping);
         }
@@ -58,6 +53,17 @@ impl Thread {
         if self.request_id().as_ref() != Some(id) {
             return Err(Refusal::NotOpen);
         }
+        Ok(())
+    }
+
+    /// A reason that the decline can't carry goes into the queue instead.
+    pub fn answer(
+        &mut self,
+        catalog: &Catalog,
+        id: &RequestId,
+        reply: Reply,
+    ) -> Result<(), Refusal> {
+        self.answerable(id)?;
         let decision = match reply {
             Reply::Deny { reason } => {
                 let mut message = denial("");
@@ -65,7 +71,7 @@ impl Thread {
                     if self.decline_carries_reply() {
                         message = denial(&reason);
                     } else {
-                        self.enqueue(catalog, &reason)?;
+                        self.enqueue(catalog, reason)?;
                     }
                 }
                 Decision::Deny { message }

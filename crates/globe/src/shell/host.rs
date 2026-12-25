@@ -1,12 +1,11 @@
 //! The window's side of `globe host`: it starts one when none answers, links to
-//! it, comes back when it dies, and asks what to do at Quit.
+//! it, and comes back when it dies.
 
-use super::{Quit, Shell, StopAndQuit};
-use crate::press::{Fixed, button};
+use super::{Shell, startup::Crash, unread};
+use crate::{press::Fixed, ui::button};
 use async_channel::Sender;
 use globe_engine::engine::{Auth, Carrier, Engine, Greeted, Left, LinkError, Space, greet};
 use gpui::{prelude::*, *};
-use gpui_component::{Sizable, button::ButtonVariants};
 use std::{
     fs,
     io::{self, Write},
@@ -99,9 +98,7 @@ pub(super) struct Host {
     /// Waits for the thread that reaches the host.
     reaching: Option<Task<()>>,
     /// Set by a quit that stops the agents too.
-    stop: bool,
-    /// The question at Quit is open.
-    asking: bool,
+    pub stop: bool,
     /// The hosts this window has linked to, one after another.
     links: usize,
 }
@@ -205,7 +202,6 @@ impl Host {
             deaths: Vec::new(),
             reaching: None,
             stop: false,
-            asking: false,
             links: 0,
         }
     }
@@ -286,17 +282,24 @@ impl Shell {
     }
 
     fn linked(&mut self, greeted: Greeted, window: &mut Window, cx: &mut Context<Self>) -> Says {
-        let working = greeted.working();
+        let (working, crashed) = (greeted.working(), greeted.crashed());
         let first = self.host.links == 0;
         self.host.links += 1;
         if self.engine.link(greeted).is_err() {
             self.lost(window, cx);
             return self.host.says;
         }
+        if crashed {
+            let before = self.crashed.take();
+            let window = before.as_ref().is_some_and(|crash| crash.window);
+            let last = before.and_then(|crash| crash.thread);
+            self.crashed = Some(Crash::new(window, true, last, self.preferences.as_deref()));
+        }
         self.phone.read(cx).report_again();
         self.connect.read(cx).report_again();
         // Those read before there was a link couldn't be settled yet.
         self.settle_every_idle(cx);
+        self.mark_read(window, cx);
         match working {
             0 => Says::Nothing,
             working if first => Says::Kept(working),
@@ -306,6 +309,9 @@ impl Shell {
 
     /// The link is gone. Starts a new host at once, unless they keep dying.
     pub(super) fn lost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for chat in self.spaces.iter().flat_map(|space| &space.threads) {
+            chat.update(cx, |chat, cx| chat.link_lost(window, cx));
+        }
         let now = Instant::now();
         self.host.deaths.retain(|at| now - *at < RECENT);
         self.host.deaths.push(now);
@@ -338,14 +344,13 @@ impl Shell {
         });
     }
 
-    /// The line in the sidebar, and what can be done about it.
-    pub(super) fn host_line(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let shell = cx.entity().downgrade();
+    /// The note in the sidebar, and what can be done about it.
+    pub(super) fn host_note(&self, cx: &Context<Self>) -> Option<Div> {
         let (text, action): (String, Option<(&'static str, &'static str)>) = match self.host.says {
             Says::Nothing => return None,
             Says::Updating => (
                 "Globe was updated. Running turns finish first, then it restarts its engine. \
-                 One that waits for your answer is stopped."
+                 What waits for your answer or runs in the background is stopped."
                     .into(),
                 Some(("stop-old-host", "Stop them now")),
             ),
@@ -357,99 +362,30 @@ impl Shell {
                 "Globe’s engine keeps stopping.".into(),
                 Some(("try-host", "Try again")),
             ),
-            Says::Kept(1) => (
-                "1 agent kept working while Globe was closed.".into(),
-                Some(("seen-kept", "OK")),
-            ),
+            Says::Kept(1) => ("1 agent kept working while Globe was closed.".into(), None),
             Says::Kept(count) => (
                 format!("{count} agents kept working while Globe was closed."),
-                Some(("seen-kept", "OK")),
+                None,
             ),
         };
         let says = self.host.says;
-        let line = div()
-            .px(px(10.))
-            .pb(px(6.))
-            .flex()
-            .flex_col()
-            .items_start()
-            .gap(px(4.))
-            .text_size(px(12.))
-            .text_color(rgba(0xffffffc8))
-            .debug_selector(|| "host-line".into())
-            .child(text);
-        Some(line.when_some(action, |line, (name, label)| {
-            line.child(
-                button(name, Fixed, move |_, window, cx| {
-                    let _ = shell.update(cx, |shell, cx| match says {
-                        Says::Updating => shell.stop_old(cx),
-                        Says::Outdated => cx.quit(),
-                        Says::Gone => shell.try_again(window, cx),
-                        _ => {
-                            shell.host.says = Says::Nothing;
-                            cx.notify();
-                        }
-                    });
-                })
-                .label(label)
-                .xsmall()
-                .ghost(),
-            )
-        }))
-    }
-
-    /// Quit Globe. With agents at work or another device able to reach it, asks
-    /// first.
-    pub(super) fn quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
-        if self.host.asking {
-            return;
-        }
-        // An old host that still finishes its turns isn't linked, so they aren't counted.
-        let working =
-            self.host.says == Says::Updating || self.host.apart() && self.engine.working() > 0;
-        let phone = self.host.apart() && self.phone.read(cx).is_on();
-        let connect = if self.host.apart() {
-            self.connect.read(cx).is_on()
-        } else {
-            Some(false)
-        };
-        let Some((title, detail)) = question(working, phone, connect) else {
-            return self.stop_and_quit(&StopAndQuit, window, cx);
-        };
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            title,
-            Some(detail),
-            &[
-                "Stop Everything and Quit",
-                "Close Window and Keep Going",
-                "Cancel",
-            ],
-            cx,
-        );
-        self.host.asking = true;
-        cx.spawn_in(window, async move |this, cx| {
-            let answer = answer.await;
-            let _ = this.update_in(cx, |shell, window, cx| {
-                shell.host.asking = false;
-                match answer {
-                    Ok(0) => shell.stop_and_quit(&StopAndQuit, window, cx),
-                    Ok(1) => cx.quit(),
-                    _ => {}
-                }
-            });
-        })
-        .detach();
-    }
-
-    pub(super) fn stop_and_quit(
-        &mut self,
-        _: &StopAndQuit,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.host.stop = true;
-        cx.quit();
+        // The others stay in sight until they are over.
+        let seen = matches!(says, Says::Kept(_)).then(|| {
+            unread::close("seen-kept", cx, |shell, _| {
+                shell.host.says = Says::Nothing;
+            })
+        });
+        let action = action.map(|(name, label)| {
+            button(name, label)
+                .small()
+                .acts_on(Fixed)
+                .on_click(cx.listener(move |shell, _, window, cx| match says {
+                    Says::Updating => shell.stop_old(cx),
+                    Says::Gone => shell.try_again(window, cx),
+                    _ => cx.quit(),
+                }))
+        });
+        Some(unread::note("host-note", text, seen, action))
     }
 }
 
@@ -476,7 +412,7 @@ pub(super) mod tests {
         history::{History, Record},
         thread::Action,
     };
-    use gpui::{AppContext, Entity, TestAppContext, VisualTestContext};
+    use gpui::{AppContext, Entity, Modifiers, TestAppContext, VisualTestContext};
     use std::{
         net::Shutdown,
         os::unix::net::{UnixListener, UnixStream},
@@ -507,6 +443,7 @@ pub(super) mod tests {
                 last_thread: None,
                 groups: Default::default(),
                 used_ms: 0,
+                instructions: None,
             };
             Settings {
                 projects: vec![project],
@@ -564,12 +501,13 @@ pub(super) mod tests {
         ) -> (Entity<Shell>, &'a mut VisualTestContext) {
             cx.executor().allow_parking();
             cx.update(crate::initialize);
-            let mut startup = Startup::begin(Some(self.dir.path().join("spaces.json")));
-            startup.host = Some(At {
+            let host = At {
                 data: self.dir.path().to_owned(),
                 build: build.into(),
                 program: None,
-            });
+            };
+            let preferences = self.dir.path().join("spaces.json");
+            let startup = Startup::linked(Some(preferences), host, None);
             let mut shell = None;
             let (_, view) = cx.add_window_view(|window, cx| {
                 let made = cx.new(|cx| Shell::new(startup, window, cx));
@@ -632,6 +570,20 @@ pub(super) mod tests {
         cx.update(|_, cx| shell.update(cx, |shell, cx| shell.shutdown(cx)));
     }
 
+    fn asks(cx: &mut VisualTestContext) -> bool {
+        cx.run_until_parked();
+        cx.debug_bounds("question").is_some()
+    }
+
+    /// Presses an answer, once the question has been there long enough to read.
+    fn answer(cx: &mut VisualTestContext, name: &'static str) {
+        assert!(asks(cx), "no question");
+        cx.executor().advance_clock(Duration::from_millis(600));
+        let at = cx.debug_bounds(name).expect("the answer").center();
+        cx.simulate_click(at, Modifiers::default());
+        assert!(!asks(cx));
+    }
+
     #[gpui::test]
     fn quitting_with_nothing_running_asks_nothing_and_ends_the_host(cx: &mut TestAppContext) {
         let served = Served::new();
@@ -645,7 +597,7 @@ pub(super) mod tests {
             cx.read(|cx| shell.read(cx).connect.read(cx).is_on() == Some(false))
         });
         cx.dispatch_action(Quit);
-        assert!(!cx.has_pending_prompt());
+        assert!(!asks(cx));
         close(&shell, cx);
         assert_eq!(served.left(), Left::End { now: true });
     }
@@ -668,11 +620,9 @@ pub(super) mod tests {
         let (shell, cx) = served.open(cx);
         work(&served, &shell, cx);
         cx.dispatch_action(Quit);
-        cx.simulate_prompt_answer("Cancel");
-        cx.run_until_parked();
+        answer(cx, "question-stay");
         cx.dispatch_action(Quit);
-        cx.simulate_prompt_answer("Stop Everything and Quit");
-        cx.run_until_parked();
+        answer(cx, "question-go");
         close(&shell, cx);
         assert_eq!(served.left(), Left::End { now: true });
     }
@@ -685,9 +635,8 @@ pub(super) mod tests {
         work(&served, &shell, cx);
         cx.deactivate_window();
         cx.update(|_, cx| cx.dispatch_action(&Quit));
-        assert!(cx.has_pending_prompt());
-        cx.simulate_prompt_answer("Cancel");
-        cx.run_until_parked();
+        assert!(asks(cx));
+        answer(cx, "question-stay");
 
         cx.deactivate_window();
         cx.update(|_, cx| cx.dispatch_action(&StopAndQuit));
@@ -718,11 +667,10 @@ pub(super) mod tests {
         work(&served, &shell, cx);
         cx.dispatch_action(Quit);
         cx.dispatch_action(Quit);
-        cx.simulate_prompt_answer("Cancel");
-        cx.run_until_parked();
-        assert!(!cx.has_pending_prompt());
+        answer(cx, "question-stay");
+        assert!(!asks(cx));
         cx.dispatch_action(Quit);
-        assert!(cx.has_pending_prompt());
+        assert!(asks(cx));
     }
 
     /// An update replaced the program under an open window, and then the host
@@ -765,8 +713,7 @@ pub(super) mod tests {
         let (shell, cx) = served.open(cx);
         work(&served, &shell, cx);
         cx.dispatch_action(Quit);
-        cx.simulate_prompt_answer("Close Window and Keep Going");
-        cx.run_until_parked();
+        answer(cx, "question-keep");
         close(&shell, cx);
         assert_eq!(served.left(), Left::Bye);
         assert_eq!(served.engine.working(), 1);
@@ -776,7 +723,55 @@ pub(super) mod tests {
         until(cx, |cx| {
             cx.read(|cx| again.read(cx).host.says == Says::Kept(1))
         });
-        assert!(cx.debug_bounds("host-line").is_some());
+        assert!(cx.debug_bounds("host-note").is_some());
+    }
+
+    /// New words for a waiting message count, however the window goes.
+    #[gpui::test]
+    fn a_message_being_rewritten_keeps_its_new_words(cx: &mut TestAppContext) {
+        let served = Served::new();
+        let (shell, cx) = served.open(cx);
+        work(&served, &shell, cx);
+        let chat = cx.read(|cx| {
+            let space = &shell.read(cx).spaces[0];
+            space.threads[space.selected].clone()
+        });
+        let id = cx.read(|cx| chat.read(cx).id().to_owned());
+        let copy = cx.read(|cx| shell.read(cx).engine.thread(&id).unwrap());
+        copy.desk(Action::Enqueue("Next".into())).unwrap();
+        let rewrite = |cx: &mut VisualTestContext, words: &str| {
+            cx.update(|window, cx| {
+                chat.update(cx, |chat, cx| {
+                    let first = chat.first_queued().unwrap();
+                    chat.rewrite_queued(first, window, cx);
+                });
+            });
+            cx.run_until_parked();
+            cx.simulate_input(words);
+        };
+        let waiting = |engine: &Engine| {
+            let thread = engine.thread(&id).unwrap();
+            thread.read(|t| {
+                let texts = t.queue().prompts().map(|(_, prompt)| prompt.text.clone());
+                (texts.collect::<Vec<_>>(), t.queue().paused())
+            })
+        };
+
+        // The host is gone, and the next one numbers the messages anew.
+        rewrite(cx, " step");
+        served.cut();
+        until(cx, |cx| cx.read(|cx| shell.read(cx).host.links == 2));
+        let draft = cx.read(|cx| chat.read(cx).draft_text(cx));
+        assert_eq!(draft.as_deref().map(str::trim), Some("Next step"));
+        until(cx, |_| served.engine.has_window());
+        assert_eq!(waiting(&served.engine).0, ["Next"]);
+
+        // The window closes, and the work goes on with them.
+        rewrite(cx, " thing");
+        close(&shell, cx);
+        assert_eq!(served.left(), Left::Lost);
+        assert_eq!(served.left(), Left::Bye);
+        assert_eq!(waiting(&served.engine).0, ["Next thing"]);
     }
 
     /// The window reads them before it has a link, which refuses every change.
@@ -833,9 +828,8 @@ pub(super) mod tests {
         assert_eq!(served.left(), Left::End { now: false });
         // Its turns aren't in this window's count, but they may be running.
         cx.dispatch_action(Quit);
-        assert!(cx.has_pending_prompt());
-        cx.simulate_prompt_answer("Cancel");
-        cx.run_until_parked();
+        assert!(asks(cx));
+        answer(cx, "question-stay");
         cx.update(|_, cx| shell.update(cx, |shell, cx| shell.stop_old(cx)));
         assert_eq!(served.left(), Left::End { now: true });
         assert!(!served.engine.has_window());

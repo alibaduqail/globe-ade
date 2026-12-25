@@ -8,20 +8,24 @@
     clippy::indexing_slicing
 )]
 
-use super::link::{self, Down, Hold, LinkError, Noted, Up, Update, Wire};
+use super::link::{self, Down, Has, Hold, LinkError, Noted, Sent, Up, Update, Wire};
 use super::{By, Engine, Heard, Inner, Notice, ThreadHandle, lock};
 use crate::{
     history::Record,
-    models::Model,
-    thread::{Acted, Action, Live, Refusal},
+    models::{Group, State},
+    store,
+    thread::{Acted, Action, Done, Live, Refusal},
 };
-use globe_core::session::{Process, Status};
+use globe_core::{
+    login_shell,
+    session::{Event, Status},
+};
 use std::{
     io::BufReader,
     os::unix::net::UnixStream,
     panic::{AssertUnwindSafe, catch_unwind},
     path::Path,
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 
@@ -85,6 +89,12 @@ pub(super) struct Told {
     port: Arc<Port>,
     head: Record,
     live: Live,
+    /// What the copy has of the transcript. An outline does until the window
+    /// wants more, or until something happens in the thread.
+    has: Has,
+    wants: bool,
+    /// The copy's transcript is known to be the engine's.
+    sure: bool,
     /// The notices sent over this link.
     notices: u64,
     /// The window's actions read over this link.
@@ -93,7 +103,31 @@ pub(super) struct Told {
     again: bool,
     /// The session was changed by hand.
     #[cfg(feature = "test-support")]
-    pub(super) whole: bool,
+    pub(super) edited: bool,
+}
+
+impl Told {
+    /// Whether the window needs the transcript now, in place of these events.
+    /// From then on it gets each event.
+    fn needs_all(&mut self, record: &Record, events: &[Event]) -> bool {
+        #[cfg(feature = "test-support")]
+        if std::mem::take(&mut self.edited) {
+            self.sure = false;
+        }
+        if self.sure || !record.opened() {
+            return false;
+        }
+        let session = &record.session;
+        let rests = events.is_empty() && matches!(session.status(), Status::Idle | Status::Exited);
+        let same = match self.has {
+            Has::Outline if rests && !self.wants => return false,
+            Has::Outline => false,
+            Has::All(as_of) => as_of == Some((session.event_count(), session.process())),
+        };
+        self.has = Has::All(None);
+        self.sure = true;
+        !(same && events.is_empty())
+    }
 }
 
 fn gone() -> Refusal {
@@ -147,6 +181,7 @@ impl Engine {
         port.push(Down::Welcome {
             run: self.0.run.clone(),
             working: self.working(),
+            crashed: self.0.crashed.swap(false, Ordering::Relaxed),
         });
         // A bug in what a line leads to must still let go of the window, or no
         // other one could link.
@@ -180,7 +215,18 @@ impl Engine {
                 }
                 Up::Bye => return Ok(Left::Bye),
                 Up::End { now } => return Ok(Left::End { now }),
-                Up::Models(catalog) => self.set_models(catalog),
+                Up::Models(catalog) => {
+                    // The user installed a CLI since this process asked their
+                    // shell where to look.
+                    let here = login_shell::variables().is_some();
+                    let lacks = |group: &Group| {
+                        group.state == State::Ready && group.provider.program().is_none()
+                    };
+                    if here && catalog.groups().iter().any(lacks) {
+                        login_shell::learn();
+                    }
+                    self.set_models(catalog);
+                }
                 Up::Spaces(spaces) => {
                     self.set_spaces(spaces.clone());
                     for space in spaces {
@@ -208,13 +254,33 @@ impl Engine {
                         port.push(Down::Acted { ask, acted });
                     }
                 }
+                Up::Picture {
+                    thread,
+                    ask,
+                    file,
+                    data,
+                } => {
+                    // The disk can take a while, and the window's next action
+                    // waits for no picture.
+                    let (handle, port) = (self.thread(&thread), port.clone());
+                    std::thread::spawn(move || {
+                        let acted = Some(match handle {
+                            Some(handle) => handle
+                                .save_picture(&file, data)
+                                .map(|()| Done::Yes)
+                                .map_err(Refusal::Failed),
+                            None => Err(gone()),
+                        });
+                        port.push(Down::Acted { ask, acted });
+                    });
+                }
                 Up::Close { thread } => {
                     if let Some(handle) = self.thread(&thread) {
                         handle.close();
                     }
                 }
                 Up::Ping { ask } => {
-                    let acted = Some(Ok(crate::thread::Done::Yes));
+                    let acted = Some(Ok(Done::Yes));
                     port.push(Down::Acted { ask, acted });
                 }
             }
@@ -223,19 +289,20 @@ impl Engine {
     }
 
     /// Takes up a thread the window holds, and brings its copy up to date.
-    fn hold(&self, port: &Arc<Port>, hold: Hold) {
-        let handle = match (self.thread(&hold.id), hold.record) {
+    fn hold(&self, port: &Arc<Port>, mut hold: Hold) {
+        let handle = match (self.thread(&hold.id), hold.record.take()) {
             (Some(handle), _) => handle,
             // A new thread of the window's, or one that an earlier engine
             // never saved.
-            (None, Some(mut record)) => {
+            (None, Some(record)) => {
+                let mut record = record.record();
                 if !record.valid_id() || record.id != hold.id {
                     return;
                 }
                 // Only a turn in flight can have lost its agent. Ending one
                 // that wasn't would change a copy that was right.
                 if record.session.status() != Status::Idle {
-                    record.end_lost_process();
+                    store::settle(&mut record.session);
                 }
                 self.adopt(record, hold.default_model.clone())
             }
@@ -248,7 +315,7 @@ impl Engine {
                 handle
             }
         };
-        handle.window_hold(port, hold.default_model, hold.have, hold.draft);
+        handle.window_hold(port, hold);
     }
 
     /// Hands the window the threads of a project that it holds no copy of, which
@@ -262,7 +329,7 @@ impl Engine {
                 .is_some_and(|told| Arc::ptr_eq(&told.port, port));
             let record = inner.thread.record();
             if !held && !inner.closed && record.project == project && !inner.thread.vacant() {
-                port.push(Down::Created(Box::new(record.clone())));
+                port.push(Down::Created(Sent::of(record)));
             }
         }
     }
@@ -295,7 +362,7 @@ impl Engine {
     /// Tells the window of a thread another client started.
     pub(super) fn offer(&self, handle: &ThreadHandle) {
         if let Some(port) = lock(&self.0.served).clone() {
-            port.push(Down::Created(Box::new(handle.record())));
+            port.push(Down::Created(Sent::of(&handle.record())));
         }
     }
 
@@ -324,53 +391,45 @@ impl Engine {
 }
 
 impl ThreadHandle {
-    fn window_hold(
-        &self,
-        port: &Arc<Port>,
-        default_model: Model,
-        have: Option<(u64, Process)>,
-        draft: Option<String>,
-    ) {
+    fn window_hold(&self, port: &Arc<Port>, hold: Hold) {
         let mut inner = self.lock();
         if inner.closed {
             return;
         }
-        inner.thread.set_default(default_model);
-        // Those from before this link were for another window.
+        inner.thread.set_default(hold.default_model);
+        inner.thread.set_instructions(hold.instructions);
+        // Those from before this link were for another window. Only what readies
+        // a new worktree still has to happen, and no window has done it yet.
+        let moved = |notice: &Notice| matches!(notice, Notice::Moved);
+        let moved = inner.news.notices.iter().any(moved);
         inner.news = Default::default();
+        inner.news.notices.extend(moved.then_some(Notice::Moved));
         inner.link = None;
-        if let Some(draft) = draft
-            && draft != inner.thread.record().draft
-            && inner.thread.keep_draft(&draft)
+        if let Some(draft) = hold.draft
+            && inner.thread.keep_draft(draft)
         {
             inner.thread.save_if_dirty();
         }
         inner.thread.tap(true);
-        let record = inner.thread.record();
-        let same = have == Some((record.session.event_count(), record.session.process()));
-        let told = Told {
+        // Without its own transcript the engine can't tell whether the copy's is
+        // still the same.
+        if hold.wants || hold.has != Has::Outline {
+            inner.thread.open_transcript();
+        }
+        inner.link = Some(Box::new(Told {
             port: port.clone(),
-            head: record.head(),
+            head: inner.thread.record().head(),
             live: inner.thread.live(),
+            has: hold.has,
+            wants: hold.wants,
+            sure: false,
             notices: 0,
             actions: 0,
-            again: false,
+            // Everything goes over once.
+            again: true,
             #[cfg(feature = "test-support")]
-            whole: false,
-        };
-        port.push(Down::Thread(Box::new(Update {
-            thread: record.id.clone(),
-            whole: (!same).then(|| Box::new(record.clone())),
-            head: same.then(|| Box::new(told.head.clone())),
-            events: Vec::new(),
-            requests: Some(record.session.requests().to_vec()),
-            live: Some(Box::new(told.live.clone())),
-            changed: true,
-            notices: Vec::new(),
-            heard: Heard::More,
-            actions: 0,
-        })));
-        inner.link = Some(Box::new(told));
+            edited: false,
+        }));
         self.carry_out(&mut inner, By::Engine);
     }
 
@@ -383,6 +442,7 @@ impl ThreadHandle {
         };
         told.actions = told.actions.saturating_add(1);
         told.again = true;
+        told.wants |= action == Action::OpenTranscript;
         let wait = heard.is_some_and(|heard| heard < told.notices);
         let acted = (!wait).then(|| inner.thread.perform(&self.engine.catalog(), action));
         self.carry_out(&mut inner, By::Desk);
@@ -402,17 +462,25 @@ impl ThreadHandle {
             told.head = record.head();
             Box::new(told.head.clone())
         });
-        #[cfg(feature = "test-support")]
-        let whole = std::mem::take(&mut told.whole).then(|| Box::new(record.clone()));
-        #[cfg(not(feature = "test-support"))]
-        let whole: Option<Box<Record>> = None;
-        let requests = whole.as_ref().map(|w| w.session.requests().to_vec());
+        let lacked = told.has == Has::Outline;
+        let whole = told.needs_all(record, &events).then(|| Sent::of(record));
+        // The whole one has them already.
+        let events = if whole.is_some() { Vec::new() } else { events };
+        let outline = (again && told.has == Has::Outline).then(|| record.outlined());
+        let passing = (again || whole.is_some()).then(|| record.session.passing());
         let live = inner.thread.live();
         let live = (again || live != told.live).then(|| {
             told.live = live.clone();
             Box::new(live)
         });
-        let news = std::mem::take(&mut inner.news);
+        let mut news = std::mem::take(&mut inner.news);
+        if whole.is_some() {
+            news.heard = Heard::More;
+            let told = news.notices.iter().any(|n| matches!(n, Notice::Opened));
+            if lacked && !told {
+                news.notices.push(Notice::Opened);
+            }
+        }
         let quiet = events.is_empty() && head.is_none() && whole.is_none();
         if quiet && live.is_none() && news.is_empty() {
             return;
@@ -422,8 +490,9 @@ impl ThreadHandle {
             .into_iter()
             .map(|notice| match notice {
                 Notice::Taken { queued } => Noted::Taken { queued },
-                Notice::Sent(text) => Noted::Sent(text),
+                Notice::Sent(message) => Noted::Sent(message),
                 Notice::Declined(text) => Noted::Declined(text),
+                Notice::Opened => Noted::Opened,
                 Notice::Moved => Noted::Moved,
                 Notice::Ready(_) => Noted::Ready,
             })
@@ -433,8 +502,9 @@ impl ThreadHandle {
             thread: record_id(&inner.thread),
             whole,
             head,
+            outline,
             events,
-            requests,
+            passing,
             live,
             // A copy that differs after the window's own action has to be drawn.
             changed: news.changed || again,

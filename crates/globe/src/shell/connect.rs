@@ -7,10 +7,9 @@ mod asking;
 mod text;
 
 use super::{
-    phone::{PhoneAccess, line, switch, warning},
-    settings::button,
+    phone::{PhoneAccess, line, warning},
 };
-use crate::press::{Fixed, Press, Serial};
+use crate::{press::{Fixed, Press, Serial}, ui::{button, switch}};
 pub(super) use asking::Asking;
 use globe_connect::relay::{Relay, Ticket};
 use globe_engine::engine::Engine;

@@ -18,6 +18,9 @@ pub struct ChangedFile {
     /// A name to show, relative to the worktree. It names no file: what can't
     /// be shown in it is replaced.
     pub path: String,
+    /// What a moved file was called before, to show.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
     pub area: Area,
     pub kind: ChangeKind,
     /// Lines. Both are missing when nobody counted them.
@@ -47,6 +50,7 @@ pub enum ChangeKind {
     Added,
     Modified,
     Deleted,
+    Renamed,
     /// Such as a file that became a link.
     TypeChanged,
     Conflicted,

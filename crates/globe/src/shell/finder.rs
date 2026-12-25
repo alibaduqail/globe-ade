@@ -1,11 +1,15 @@
 //! The list of every space, opened from the space name in the sidebar.
-use super::{Shell, settings::button};
+use super::Shell;
 use crate::{
     computer::Computer,
     press::{Fixed, Press},
+    search::{self, Key},
+    ui::{self, button},
 };
 use gpui::{prelude::*, *};
-use gpui_component::input::{Enter, Escape, Input, InputEvent, InputState, MoveDown, MoveUp};
+use gpui_component::input::{
+    Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, OutdentInline,
+};
 use std::cmp::Reverse;
 
 pub(super) struct Finder {
@@ -25,7 +29,7 @@ impl Shell {
         let mut order: Vec<_> = (0..self.spaces.len()).collect();
         order.sort_by_cached_key(|&i| {
             let space = &self.spaces[i];
-            let mark = space.mark(cx);
+            let mark = space.tally(cx).first();
             let used = Reverse(space.project.used_ms);
             let computers = &self.others.computers;
             let computer = space.computer.as_ref();
@@ -66,19 +70,17 @@ impl Shell {
 
     /// Indices of the spaces that match the search, in list order.
     fn found(&self, finder: &Finder, cx: &App) -> Vec<usize> {
-        let query = finder.search.read(cx).value().to_lowercase();
+        let query = Key::new(&finder.search.read(cx).value());
         finder
             .order
             .iter()
             .filter_map(|id| self.find(*id))
             .filter(|&i| {
                 let project = &self.spaces[i].project;
-                let place = match self.spaces[i].computer_name(cx) {
-                    Some(computer) => computer.to_string(),
-                    None => project.root.display().to_string(),
-                };
-                let text = format!("{} {place}", project.name()).to_lowercase();
-                query.split_whitespace().all(|word| text.contains(word))
+                let place = self.spaces[i].computer_name(cx)
+                    .map_or_else(|| ui::path(&project.root), |computer| computer.to_string());
+                let texts = [&Key::new(&project.name()), &Key::new(&place)];
+                search::matches(&query, &texts)
             })
             .collect()
     }
@@ -140,6 +142,11 @@ impl Shell {
             .gap(px(8.))
             .capture_action(cx.listener(|this, _: &MoveDown, _, cx| this.step_finder(true, cx)))
             .capture_action(cx.listener(|this, _: &MoveUp, _, cx| this.step_finder(false, cx)))
+            // Tab would take the focus out of the list and leave it open.
+            .capture_action(cx.listener(|this, _: &IndentInline, _, cx| this.step_finder(true, cx)))
+            .capture_action(
+                cx.listener(|this, _: &OutdentInline, _, cx| this.step_finder(false, cx)),
+            )
             .capture_action(cx.listener(|this, _: &Escape, window, cx| {
                 cx.stop_propagation();
                 this.close_finder(window, cx);
@@ -165,7 +172,7 @@ impl Shell {
                             div()
                                 .px(px(10.))
                                 .text_size(px(13.))
-                                .text_color(rgba(0xffffffba))
+                                .text_color(ui::SIDE_MUTED)
                                 .child("No spaces match"),
                         )
                     })
@@ -202,10 +209,10 @@ impl Shell {
         let space = &self.spaces[i];
         let id = space.id();
         let active = self.active == i;
-        let mark = self.space_mark(i, cx);
+        let tally = self.space_tally(i, cx);
         let mut label = space.project.name();
-        if let Some(mark) = mark {
-            label.push_str(&format!(", {}", mark.label()));
+        if tally.first().is_some() {
+            label.push_str(&format!(", {}", tally.words()));
         }
         div()
             .id(("finder-space", id))
@@ -220,8 +227,8 @@ impl Shell {
             .gap(px(9.))
             .rounded(px(8.))
             .cursor_pointer()
-            .when(chosen, |s| s.bg(rgba(0xffffff26)))
-            .when(!chosen, |s| s.hover(|s| s.bg(rgba(0xffffff14))))
+            .when(chosen, |s| s.bg(ui::SIDE_SELECTED))
+            .when(!chosen, |s| s.hover(|s| s.bg(ui::SIDE_HOVER)))
             .child(
                 div()
                     .w(px(22.))
@@ -229,7 +236,7 @@ impl Shell {
                     .text_center()
                     .text_size(px(12.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgba(0xffffffa8))
+                    .text_color(ui::SIDE_MUTED)
                     .child(space.project.symbol()),
             )
             .child(
@@ -240,7 +247,7 @@ impl Shell {
                     .when(active, |s| s.font_weight(FontWeight::SEMIBOLD))
                     .child(space.project.name()),
             )
-            .children(mark.map(|mark| mark.icon(px(15.), space.is_reached(cx), cx)))
+            .children(tally.badge(cx))
             .acts_on(id)
             .on_click(cx.listener(|this, id, window, cx| this.pick_space(*id, window, cx)))
     }
@@ -303,8 +310,8 @@ fn entry(id: &'static str, title: &'static str) -> Stateful<Div> {
         .items_center()
         .rounded(px(8.))
         .text_size(px(13.))
-        .text_color(rgba(0xffffffd9))
+        .text_color(ui::SIDE_MUTED)
         .cursor_pointer()
-        .hover(|s| s.bg(rgba(0xffffff18)).text_color(white()))
+        .hover(|s| s.bg(ui::SIDE_HOVER).text_color(white()))
         .child(title)
 }

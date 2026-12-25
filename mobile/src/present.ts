@@ -1,10 +1,22 @@
 // What the screens show, worked out without a screen: order, labels and which
 // buttons make sense. No function here has a side effect.
 
+import type { Act, ActReply } from './acts.ts';
 import type { ClientState, ThreadView } from './client.ts';
-import type { Refusal, Reply } from './connection.ts';
+import type { ConnectionState, Refusal } from './connection.ts';
 import type { OutboxItem } from './outbox.ts';
-import type { ModelGroup, ModelRef, Settings, Thread, ThreadState, Turn } from './protocol.ts';
+import type {
+  Answer,
+  ModelGroup,
+  ModelRef,
+  OpenRequest,
+  Permissions,
+  Settings,
+  Status,
+  Thread,
+  ThreadState,
+  Turn,
+} from './protocol.ts';
 import { isRunning, mainThreads } from './threads.ts';
 
 // Characters that draw nothing, look like a space, or reorder the text around
@@ -199,15 +211,46 @@ export function denyLabel(how: 'sent' | 'queued', text: string | undefined): str
   return how === 'sent' ? 'Deny and send' : 'Deny and queue';
 }
 
-/** Why an answer or a stop didn't count, or `null` if it did. */
-export function replyNotice(reply: Reply, what: 'answer' | 'stop'): string | null {
-  if (reply.kind === 'result') return null;
+/** The question a request puts to the user. */
+export function requestTitle(request: OpenRequest, agent: string): string {
+  return request.kind === 'permission'
+    ? `Allow ${agent} to use ${visible(request.tool)}?`
+    : `${agent} asks`;
+}
+
+/** Said aloud once the computer has taken an answer. */
+export const TAKEN: Record<Answer['kind'], string> = {
+  allow: 'Allowed',
+  deny: 'Denied',
+  choices: 'Answered',
+};
+
+/** What to say while nobody knows yet whether it arrived. */
+export function lostNotice({ message }: Act): string {
+  const what = message.op === 'answer' ? 'your answer arrived' : 'the turn was stopped';
+  return `The connection dropped. Globe will check whether ${what}.`;
+}
+
+/**
+ * Why an answer or a stop didn't count, or `null` if it did. After a dropped
+ * connection the user can't know, so then it says that it did, too.
+ */
+export function replyNotice(reply: ActReply, what: 'answer' | 'stop'): string | null {
+  if (reply.kind === 'result') {
+    if (!reply.dropped) return null;
+    return what === 'answer' ? 'Your answer arrived.' : 'The turn was stopped.';
+  }
   const lead = what === 'answer' ? 'Your answer didn’t count.' : 'The turn wasn’t stopped.';
   if (reply.kind === 'not_sent') return `${lead} You’re offline.`;
   if (reply.kind === 'lost') {
     return what === 'answer'
       ? 'The connection dropped. Your answer may not have arrived.'
       : 'The connection dropped. Stop may not have arrived.';
+  }
+  if (reply.dropped && reply.error.code === 'outcome_unknown') {
+    return what === 'answer'
+      ? 'Your answer didn’t arrive. Answer again.'
+      : 'Stop didn’t arrive. Press it again.';
   }
   if (reply.error.code === 'turn_ended') return null;
   if (reply.error.code === 'request_closed') {
@@ -243,6 +286,17 @@ export function nextStep({ code, update }: Refusal): string {
     default:
       return 'Try again. If it keeps happening, restart Globe on your computer.';
   }
+}
+
+/** What a thread's heading says until the thread is up to date, if it is on its way. */
+export function comingLabel(phase: ConnectionState['phase']): string | null {
+  if (phase === 'connecting') return 'Connecting…';
+  return phase === 'connected' ? 'Catching up…' : null;
+}
+
+/** Whether **Try now** can help. `late` once the wait has lasted a few seconds. */
+export function canTryNow(phase: ConnectionState['phase'], late: boolean): boolean {
+  return phase === 'waiting' || phase === 'offline' || (phase === 'connecting' && late);
 }
 
 /** Where a list stands: how far down, how tall its rows are, how tall it is. */
@@ -312,6 +366,34 @@ export const PERMISSIONS = {
   },
 } as const;
 
+/**
+ * What a thread's screen says about permissions. A reply that runs on other ones
+ * than the next prompt gets both named, Manual too. Otherwise Manual, the mode a
+ * thread starts on, goes unsaid. What was allowed on the computer is said
+ * whatever the mode, since the mode alone would no longer be true.
+ */
+export function permissionNotes(
+  status: Pick<Status, 'settings' | 'running_permissions' | 'allowed_for_session'> | null,
+) {
+  if (!status) return [];
+  const note = (prefix: string, mode: Permissions) => ({
+    text: `${prefix}${PERMISSIONS[mode].label}`,
+    bypass: mode === 'bypass',
+  });
+  const next = status.settings.permissions;
+  const running = status.running_permissions;
+  const notes =
+    running && running !== next
+      ? [note('This reply: ', running), note('Next: ', next)]
+      : next === 'manual' && !status.allowed_for_session
+        ? []
+        : [note('', next)];
+  if (status.allowed_for_session) {
+    notes.push({ text: 'Some steps run without asking', bypass: false });
+  }
+  return notes;
+}
+
 /** The colors of the computer's states. */
 export const STATE_COLORS: Record<ThreadState, string> = {
   preparing: '#c8bafb',
@@ -354,4 +436,10 @@ export function timeLabel(at: number, now: number): string {
   const time = date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
   if (date.toDateString() === new Date(now).toDateString()) return time;
   return `${date.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${time}`;
+}
+
+/** The computer keeps the pictures of a prompt and says only how many there are. */
+export function picturesNote(count: number): string {
+  if (count === 0) return '';
+  return count === 1 ? '1 picture, on your computer' : `${count} pictures, on your computer`;
 }

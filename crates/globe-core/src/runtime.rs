@@ -3,14 +3,13 @@
 
 use std::cell::Cell;
 use std::collections::HashSet;
-use std::env;
 use std::future::poll_fn;
 use std::io::{self, Error, ErrorKind};
 use std::os::unix::process::CommandExt;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command as Process, Stdio};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -25,26 +24,26 @@ use rustix::process::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::claude::{self, Decoder};
+use crate::claude::{self, Decoder, Image};
 use crate::git::Checked;
-use crate::session::{Command, Event, RequestExpiry, Session, SessionId};
+use crate::instructions;
+use crate::login_shell;
+use crate::session::{Command, Event, Picture, RequestExpiry, Session, SessionId, Task, TaskId};
 
 pub(crate) mod codex;
 
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const LINE_LIMIT: u64 = 16 * 1024 * 1024;
 
+/// A CLI that writes this line makes its worker panic, in either protocol.
+#[cfg(feature = "test-support")]
+pub const PANIC: &str = "panic";
+
+/// Where Globe installs and signs in agents. An error that names it gets a button
+/// that goes there. The CLIs' own words name a command for a terminal.
+pub const ACCOUNTS: &str = "Settings → Accounts";
+
 pub const CLAUDE_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
-
-type Watcher = dyn Fn(u32) -> io::Result<Box<dyn Send>> + Send + Sync;
-static WATCHER: OnceLock<Box<Watcher>> = OnceLock::new();
-
-/// Tells `watcher` of each agent process, before it gets a prompt. What it
-/// hands back is dropped once the process is gone, and an error ends the
-/// process. A process that outlives its agents calls this once, at its start.
-pub fn watch_processes(watcher: impl Fn(u32) -> io::Result<Box<dyn Send>> + Send + Sync + 'static) {
-    let _ = WATCHER.set(Box::new(watcher));
-}
 
 #[derive(Debug)]
 pub enum Update {
@@ -72,6 +71,9 @@ pub struct Settings {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub permissions: Permissions,
+    /// The user lets this project's `CLAUDE.md` or `AGENTS.md` instruct its agents.
+    /// Codex takes them only as a thread starts.
+    pub instructions: bool,
 }
 
 struct CodexLaunch {
@@ -80,6 +82,8 @@ struct CodexLaunch {
     settings: Settings,
     cwd: PathBuf,
     next_block: u64,
+    /// The project's instructions, read as the agent starts.
+    told: Option<String>,
 }
 
 enum Protocol {
@@ -91,8 +95,55 @@ enum Protocol {
     Codex(CodexLaunch),
 }
 
+/// Told the process id of an agent as soon as it runs, on the agent's own OS
+/// thread. Write it down there, so that a crash can't leave it unknown.
+pub type Started = Box<dyn FnOnce(u32) + Send>;
+
+/// A command on its way to an agent.
+pub struct Order {
+    pub command: Command,
+    /// What a prompt shows. The files are in `folder`.
+    pub pictures: Vec<Picture>,
+    pub folder: PathBuf,
+}
+
+impl From<Command> for Order {
+    fn from(command: Command) -> Self {
+        Self {
+            command,
+            pictures: Vec::new(),
+            folder: PathBuf::new(),
+        }
+    }
+}
+
+impl Order {
+    /// Where the pictures are, if all of them are there. One that is gone would
+    /// leave the agent to guess what the words are about.
+    fn files(&self) -> io::Result<Vec<PathBuf>> {
+        let paths = self.pictures.iter().map(|picture| {
+            let path = picture.path(&self.folder);
+            path.filter(|path| path.is_file())
+                .ok_or_else(|| Error::new(ErrorKind::NotFound, PICTURE_GONE))
+        });
+        paths.collect()
+    }
+
+    /// Confirms that the agent has all of it.
+    async fn sent(&self, output: &Sender<Update>) -> io::Result<()> {
+        if !self.pictures.is_empty() {
+            let pictures = self.pictures.clone();
+            emit(output, Event::Attached { pictures }).await?;
+        }
+        emit(output, Event::Sent(self.command.clone())).await
+    }
+}
+
+const PICTURE_GONE: &str = "The file of a picture in this message is gone, so the message wasn’t \
+    sent. Remove the picture, then send the message again.";
+
 pub struct Runtime {
-    commands: Sender<Command>,
+    commands: Sender<Order>,
     stop: Arc<Mutex<Option<Instant>>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -100,11 +151,12 @@ pub struct Runtime {
 impl Runtime {
     /// Queues a command without waiting for the CLI. Event::Sent confirms
     /// the entire line reached the pipe.
-    pub fn send(&self, command: Command) -> Result<(), String> {
+    pub fn send(&self, order: impl Into<Order>) -> Result<(), String> {
+        let order = order.into();
         // Arm Stop when queued, even if the worker is waiting on a full update channel.
         let deadline =
-            (command == Command::Interrupt).then(|| self.stop.lock().expect("stop deadline"));
-        self.commands.try_send(command).map_err(|err| match err {
+            (order.command == Command::Interrupt).then(|| self.stop.lock().expect("stop deadline"));
+        self.commands.try_send(order).map_err(|err| match err {
             TrySendError::Closed(_) => "The agent has stopped. Try sending again.",
             TrySendError::Full(_) => "The agent is busy. Try again in a moment.",
         })?;
@@ -132,6 +184,7 @@ pub fn start_claude(
     session: &Session,
     resume: Option<SessionId>,
     settings: Settings,
+    started: Started,
 ) -> (Runtime, Receiver<Update>) {
     spawn(
         executable,
@@ -141,6 +194,7 @@ pub fn start_claude(
             settings,
             resume,
         },
+        started,
     )
 }
 
@@ -151,6 +205,7 @@ pub fn start_codex(
     resume: Option<SessionId>,
     backend: Option<String>,
     settings: Settings,
+    started: Started,
 ) -> (Runtime, Receiver<Update>) {
     let cwd = cwd.into_path();
     let launch = CodexLaunch {
@@ -159,11 +214,17 @@ pub fn start_codex(
         settings,
         cwd: cwd.clone(),
         next_block: session.next_block_number(),
+        told: None,
     };
-    spawn(executable, cwd, Protocol::Codex(launch))
+    spawn(executable, cwd, Protocol::Codex(launch), started)
 }
 
-fn spawn(executable: PathBuf, cwd: PathBuf, protocol: Protocol) -> (Runtime, Receiver<Update>) {
+fn spawn(
+    executable: PathBuf,
+    cwd: PathBuf,
+    protocol: Protocol,
+    started: Started,
+) -> (Runtime, Receiver<Update>) {
     let name = match &protocol {
         Protocol::Claude { .. } => "Claude Code",
         Protocol::Codex(_) => "Codex",
@@ -176,29 +237,27 @@ fn spawn(executable: PathBuf, cwd: PathBuf, protocol: Protocol) -> (Runtime, Rec
     let worker_output = output.clone();
     let worker = thread::Builder::new().name(name.into()).spawn(move || {
         let output = worker_output;
-        let ended = catch_unwind(AssertUnwindSafe(|| {
-            let cancelled = shutdown.closed().or(output.closed());
-            let run = run(
-                &executable,
-                &cwd,
-                name,
-                protocol,
-                &input,
-                &output,
-                &deadline,
-            );
-            async_io::block_on(cancelled.or(run));
-        }));
-        // A bug in an adapter ends its own agent only. The unwinding has ended
-        // the process, so say that it stopped.
-        if ended.is_err() {
-            let told = async {
-                let error = format!("{name} stopped. Globe hit a bug while reading it.");
+        let cancelled = shutdown.closed().or(output.closed());
+        let run = run(
+            &executable,
+            &cwd,
+            name,
+            protocol,
+            started,
+            &input,
+            &output,
+            &deadline,
+        );
+        // A panic ends the CLI on its way out of `run`. Without a last word the
+        // thread would wait for this agent until Globe restarts.
+        let run = async {
+            if AssertUnwindSafe(run).catch_unwind().await.is_err() {
+                let error = format!("Globe lost track of {name}, so the reply was cut off.");
                 let _ = output.send(Update::Error(error)).await;
                 let _ = emit(&output, Event::ProcessExited { code: None }).await;
-            };
-            async_io::block_on(shutdown.closed().or(told));
-        }
+            }
+        };
+        async_io::block_on(cancelled.or(run));
     });
     let worker = match worker {
         Ok(worker) => Some(worker),
@@ -220,61 +279,69 @@ fn spawn(executable: PathBuf, cwd: PathBuf, protocol: Protocol) -> (Runtime, Rec
     )
 }
 
+#[expect(clippy::too_many_arguments, reason = "one caller, which owns them all")]
 async fn run(
     executable: &Path,
     cwd: &Path,
     name: &str,
     protocol: Protocol,
-    input: &Receiver<Command>,
+    started: Started,
+    input: &Receiver<Order>,
     output: &Sender<Update>,
     stop: &Mutex<Option<Instant>>,
 ) {
+    let told = match &protocol {
+        Protocol::Claude { settings, .. } if settings.instructions => {
+            instructions::read(cwd, instructions::Reader::Claude)
+        }
+        // Codex keeps them with the thread, and takes no others when it resumes one.
+        Protocol::Codex(launch) if launch.settings.instructions && launch.resume.is_none() => {
+            instructions::read(cwd, instructions::Reader::Codex)
+        }
+        _ => None,
+    };
     let result = match launch(executable, cwd, &protocol) {
-        Ok(child) => match Agent::watched(child) {
-            Ok(agent) => drive(agent, protocol, input, output, stop).await,
-            Err(error) => Err(error),
-        },
+        Ok(child) => {
+            let agent = Agent(child);
+            started(agent.0.id());
+            drive(agent, protocol, told, input, output, stop).await
+        }
         Err(error) => Err(Error::other(format!(
             "Cannot start in {}. Check the project folder and CLI installation. {error}",
             cwd.display()
         ))),
     };
-    let code = match result {
-        Ok(status) => {
-            let code = status.exit_status();
-            if code != Some(0) {
-                let reason = code
-                    .map(|n| format!("with code {n}"))
-                    .unwrap_or_else(|| "unexpectedly".into());
-                let _ = output.send(Update::Error(format!(
-                    "{name} exited {reason}. Check the transcript, and whether {name} is signed in."
+    let code =
+        match result {
+            Ok(status) => {
+                let code = status.exit_status();
+                if code != Some(0) {
+                    let reason = code
+                        .map(|n| format!("with code {n}"))
+                        .unwrap_or_else(|| "unexpectedly".into());
+                    let _ = output.send(Update::Error(format!(
+                    "{name} ended {reason}. Send your message again. If this keeps happening, \
+                     check whether {name} is signed in, under {ACCOUNTS}."
                 ))).await;
+                }
+                code
             }
-            code
-        }
-        Err(error) => {
-            let _ = output
-                .send(Update::Error(format!("{name} stopped. {error}")))
-                .await;
-            None
-        }
-    };
+            Err(error) => {
+                let _ = output
+                    .send(Update::Error(format!("{name} stopped. {error}")))
+                    .await;
+                None
+            }
+        };
     let _ = emit(output, Event::ProcessExited { code }).await;
 }
 
 fn launch(executable: &Path, cwd: &Path, protocol: &Protocol) -> io::Result<Child> {
-    // Finder's PATH can omit Homebrew's Node interpreter. Never let a
-    // relative PATH entry resolve against the selected project.
-    let path = env::var_os("PATH").unwrap_or_default();
-    let folders = ["/opt/homebrew/bin", "/usr/local/bin"]
-        .into_iter()
-        .map(PathBuf::from)
-        .chain(env::split_paths(&path).filter(|dir| dir.is_absolute()));
     let mut process = Process::new(executable);
     process
         .current_dir(cwd)
         .env("PWD", cwd)
-        .env("PATH", env::join_paths(folders).map_err(Error::other)?)
+        .env("PATH", login_shell::agent_path())
         .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -315,16 +382,9 @@ fn launch(executable: &Path, cwd: &Path, protocol: &Protocol) -> io::Result<Chil
         Permissions::Bypass => "bypassPermissions",
     };
     process.args(["--permission-mode", mode]);
+    process.args(claude::ARGS);
     process.args([
-        "--print",
-        "--safe-mode",
-        "--strict-mcp-config",
-        "--input-format",
-        "stream-json",
-        "--output-format",
-        "stream-json",
         "--include-partial-messages",
-        "--verbose",
         "--permission-prompt-tool",
         "stdio",
     ]);
@@ -361,18 +421,9 @@ fn launch(executable: &Path, cwd: &Path, protocol: &Protocol) -> io::Result<Chil
     process.spawn()
 }
 
-/// The process, and the watcher's hold on it, which is let go after it ends.
-struct Agent(Child, Option<Box<dyn Send>>);
+struct Agent(Child);
 
 impl Agent {
-    fn watched(child: Child) -> io::Result<Self> {
-        let mut agent = Self(child, None);
-        if let Some(watcher) = WATCHER.get() {
-            agent.1 = Some(watcher(agent.0.id())?);
-        }
-        Ok(agent)
-    }
-
     fn status(&self) -> io::Result<Option<WaitIdStatus>> {
         // Keep the PID reserved until Drop can stop any remaining tools.
         let id = WaitId::Pid(Pid::from_child(&self.0));
@@ -407,15 +458,10 @@ async fn emit(output: &Sender<Update>, event: Event) -> io::Result<()> {
         .map_err(|_| ErrorKind::BrokenPipe.into())
 }
 
-async fn write_command(
-    stdin: &mut Async<ChildStdin>,
-    command: &Command,
-    interrupt: u64,
-) -> io::Result<()> {
-    let mut text = claude::encode(command, &format!("globe-{interrupt}"));
-    text.push('\n');
+async fn write_line(stdin: &mut Async<ChildStdin>, mut line: String) -> io::Result<()> {
+    line.push('\n');
     stdin
-        .write_all(text.as_bytes())
+        .write_all(line.as_bytes())
         .or(async {
             Timer::after(STOP_TIMEOUT).await;
             Err(Error::new(
@@ -429,19 +475,24 @@ async fn write_command(
 async fn drive(
     mut child: Agent,
     protocol: Protocol,
-    input: &Receiver<Command>,
+    told: Option<String>,
+    input: &Receiver<Order>,
     output: &Sender<Update>,
     stop: &Mutex<Option<Instant>>,
 ) -> io::Result<WaitIdStatus> {
-    let stdin = Async::new(child.0.stdin.take().expect("piped stdin"))?;
+    let mut stdin = Async::new(child.0.stdin.take().expect("piped stdin"))?;
     let stdout = Async::new(child.0.stdout.take().expect("piped stdout"))?;
     let exited = Cell::new(false);
     let mut traffic = std::pin::pin!(async {
         match protocol {
             Protocol::Claude { decoder, .. } => {
+                if let Some(told) = told {
+                    write_line(&mut stdin, claude::instruct(told)).await?;
+                }
                 exchange(stdin, stdout, decoder, input, output, stop, &exited).await
             }
-            Protocol::Codex(launch) => {
+            Protocol::Codex(mut launch) => {
+                launch.told = told;
                 codex::exchange(stdin, stdout, launch, input, output, stop, &exited).await
             }
         }
@@ -483,13 +534,13 @@ async fn drive(
 }
 
 enum Ready {
-    Command(Command),
+    Command(Order),
     Line(usize),
     Exit,
 }
 
 enum Incoming {
-    Command(Command),
+    Command(Order),
     Line(String),
 }
 
@@ -514,7 +565,7 @@ impl Reader {
 
     async fn next(
         &mut self,
-        input: Option<&Receiver<Command>>,
+        input: Option<&Receiver<Order>>,
         exited: &Cell<bool>,
     ) -> io::Result<Option<Incoming>> {
         let stdout = &mut self.stdout;
@@ -554,7 +605,10 @@ impl Reader {
                 let mut reader = (&mut *stdout).take(available);
                 let read = async { reader.read_until(b'\n', line).await.map(Ready::Line) };
                 let ready = exit.or(command).or(read).await?;
-                if matches!(ready, Ready::Command(Command::Answer { .. }) | Ready::Exit) {
+                let answers = |order: &Order| matches!(order.command, Command::Answer { .. });
+                if matches!(&ready, Ready::Command(order) if answers(order))
+                    || matches!(ready, Ready::Exit)
+                {
                     // A withdrawal or final result may already be in the reader or
                     // kernel pipe. Don't wait for future writes or inherited handles.
                     self.backlog = stdout.buffer().len() as u64 + ioctl_fionread(stdout.get_ref())?;
@@ -564,11 +618,11 @@ impl Reader {
                 ready
             };
             match ready {
-                Ready::Command(command) => {
+                Ready::Command(order) => {
                     if exited.get() {
                         continue;
                     }
-                    return Ok(Some(Incoming::Command(command)));
+                    return Ok(Some(Incoming::Command(order)));
                 }
                 Ready::Line(_) if line.len() as u64 >= LINE_LIMIT => {
                     return Err(Error::other("The CLI exceeded the 16 MiB message limit."));
@@ -577,8 +631,15 @@ impl Reader {
                 Ready::Line(_) | Ready::Exit => {}
             }
             self.eof = matches!(ready, Ready::Exit | Ready::Line(0));
-            let text = std::str::from_utf8(line).map_err(Error::other)?.trim();
-            if !text.is_empty() {
+            // A tool's output can hold any bytes, and one of them is no reason to
+            // lose the agent.
+            let text = String::from_utf8_lossy(line);
+            let text = text.trim();
+            #[cfg(feature = "test-support")]
+            assert!(text != PANIC, "a test asked for this");
+            // Every message of either protocol is an object. Other text comes from
+            // something that the CLI loaded, such as a warning.
+            if text.starts_with('{') {
                 let content = text.to_owned();
                 line.clear();
                 return Ok(Some(Incoming::Line(content)));
@@ -589,56 +650,117 @@ impl Reader {
     }
 }
 
+/// What Claude Code has under way, as far as its lines and the host's tell.
+#[derive(Default)]
+struct UnderWay {
+    /// Between a turn's first line and its result. The CLI also starts turns by
+    /// itself, when something in the background ends.
+    turn: bool,
+    /// The prompts whose turn has not ended.
+    prompts: usize,
+    /// The running turn answers none of them.
+    unprompted: bool,
+    tasks: Vec<Task>,
+}
+
+impl UnderWay {
+    fn note(&mut self, event: &Event) {
+        match event {
+            Event::TurnStarted { .. } => self.turn = true,
+            Event::TurnUnprompted => self.unprompted = true,
+            Event::TurnFinished { .. } => {
+                self.turn = false;
+                if !std::mem::take(&mut self.unprompted) {
+                    self.prompts = self.prompts.saturating_sub(1);
+                }
+            }
+            Event::Background { tasks } => self.tasks.clone_from(tasks),
+            _ => {}
+        }
+    }
+}
+
+/// The user pressed Stop. An interrupt ends the open turn, which then has a
+/// result, and it ends every subagent. With no turn open there is no result, and
+/// the commands in the background have to be ended one by one.
+struct Stop {
+    /// Names the interrupt, which the CLI answers.
+    id: String,
+    answered: bool,
+    /// A turn was open, so its result is what ends this.
+    ends_turn: bool,
+    /// The tasks that were told to end.
+    told: Vec<TaskId>,
+}
+
 async fn exchange(
     mut stdin: Async<ChildStdin>,
     stdout: Async<ChildStdout>,
     mut decoder: Decoder,
-    input: &Receiver<Command>,
+    input: &Receiver<Order>,
     output: &Sender<Update>,
-    stop: &Mutex<Option<Instant>>,
+    deadline: &Mutex<Option<Instant>>,
     exited: &Cell<bool>,
 ) -> io::Result<()> {
     let mut reader = Reader::new(stdout);
     let mut requests = HashSet::new();
-    let mut interrupts = 0_u64;
-    let mut stopping = false;
-    let mut prompts = 0_usize;
+    let mut under_way = UnderWay::default();
+    let mut stopping: Option<Stop> = None;
+    let mut asked = 0_u64;
+    let mut next_id = || {
+        asked += 1;
+        format!("globe-{asked}")
+    };
     emit(output, Event::ProcessStarted).await?;
 
     while let Some(incoming) = reader.next(Some(input), exited).await? {
-        #[cfg(feature = "test-support")]
-        if matches!(&incoming, Incoming::Line(line) if line == "globe-test-panic") {
-            panic!("a test asked this adapter to panic");
-        }
         let text = match incoming {
-            Incoming::Command(command) => {
-                match &command {
-                    Command::Prompt(_) => prompts += 1,
+            Incoming::Command(order) => {
+                let mut id = String::new();
+                let files = order.files()?;
+                let pictures = files.iter().map(|file| Image::read(file));
+                let pictures = pictures.collect::<io::Result<_>>()?;
+                match &order.command {
+                    Command::Prompt(_) => under_way.prompts += 1,
                     Command::Interrupt => {
-                        if prompts == 0 {
-                            *stop.lock().expect("stop deadline") = None;
+                        if stopping.is_some() {
                             continue;
                         }
-                        if stopping {
-                            continue;
-                        }
-                        stopping = true;
-                        interrupts += 1;
+                        id = next_id();
+                        stopping = Some(Stop {
+                            id: id.clone(),
+                            answered: false,
+                            ends_turn: under_way.turn || under_way.prompts > 0,
+                            told: Vec::new(),
+                        });
                     }
                     Command::Answer { request, .. } => {
-                        if stopping || !requests.remove(request) {
+                        if stopping.is_some() || !requests.remove(request) {
                             continue;
                         }
                     }
                 }
-                write_command(&mut stdin, &command, interrupts).await?;
-                emit(output, Event::Sent(command)).await?;
+                let line = claude::encode(&order.command, pictures, &id);
+                write_line(&mut stdin, line).await?;
+                order.sent(output).await?;
                 continue;
             }
             Incoming::Line(line) => line,
         };
-        let events = decoder.decode(claude::parse(&text).map_err(Error::other)?);
-        for event in events {
+        // A broken message could have been a request, and nobody would answer it.
+        let line = claude::parse(&text).map_err(Error::other)?;
+        if line.declines_instructions() {
+            return Err(Error::other(
+                "It did not take this project’s instructions. Update Claude Code, or turn them off in Edit space.",
+            ));
+        }
+        if let Some(refusal) = line.refusal().filter(|_| !exited.get()) {
+            write_line(&mut stdin, refusal).await?;
+        }
+        if let Some(stop) = &mut stopping {
+            stop.answered |= line.answers() == Some(&stop.id);
+        }
+        for event in decoder.decode(line) {
             match event.request_expiry() {
                 RequestExpiry::One(id) => {
                     requests.remove(id);
@@ -649,14 +771,39 @@ async fn exchange(
             if let Event::RequestOpened { request, .. } = &event {
                 requests.insert(request.clone());
             }
-            if matches!(event, Event::TurnFinished { .. }) {
-                if stopping {
-                    stopping = false;
-                    *stop.lock().expect("stop deadline") = None;
-                }
-                prompts = prompts.saturating_sub(1);
+            under_way.note(&event);
+            if matches!(event, Event::TurnFinished { .. }) && stopping.take().is_some() {
+                *deadline.lock().expect("stop deadline") = None;
             }
             emit(output, event).await?;
+        }
+        let Some(stop) = stopping.as_mut().filter(|s| s.answered && !s.ends_turn) else {
+            continue;
+        };
+        if exited.get() {
+            continue;
+        }
+        if under_way.turn {
+            // The CLI began a turn by itself as the user pressed Stop.
+            stop.id = next_id();
+            stop.ends_turn = true;
+            write_line(
+                &mut stdin,
+                claude::encode(&Command::Interrupt, Vec::new(), &stop.id),
+            )
+            .await?;
+            emit(output, Event::Sent(Command::Interrupt)).await?;
+        } else if under_way.tasks.is_empty() {
+            stopping = None;
+            *deadline.lock().expect("stop deadline") = None;
+            emit(output, Event::Stopped).await?;
+        } else {
+            for task in &under_way.tasks {
+                if !stop.told.contains(&task.id) {
+                    stop.told.push(task.id.clone());
+                    write_line(&mut stdin, claude::stop_task(&task.id, next_id())).await?;
+                }
+            }
         }
     }
     Ok(())

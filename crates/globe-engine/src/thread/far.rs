@@ -11,7 +11,8 @@
 )]
 
 use super::{
-    Acted, Action, Done, Refusal, Reply, State, Thread, checkout::Preparation, requests::denial,
+    Acted, Action, Done, Message, Refusal, Reply, State, Thread, checkout::Preparation,
+    requests::denial, with_pictures,
 };
 use crate::{
     accounts::Provider,
@@ -50,6 +51,11 @@ pub(crate) struct Far {
     /// What the computer last said is wrong. The thread's own error may be
     /// newer, or cleared.
     error: Option<String>,
+    /// What the running reply may do there, when it is not what the next prompt
+    /// runs with.
+    pub running_permissions: Option<Permissions>,
+    /// The agent there holds something that was allowed for its session.
+    pub allowed_for_session: bool,
     /// The settings the computer last showed. They go back with a prompt, which
     /// it refuses once they have changed.
     seen: Option<protocol::Settings>,
@@ -116,6 +122,8 @@ impl Far {
             current: false,
             looks: 0,
             error: None,
+            running_permissions: None,
+            allowed_for_session: false,
             seen: None,
             model_picked: false,
             effort_picked: false,
@@ -133,19 +141,27 @@ impl Far {
 }
 
 impl Action {
-    /// Whether only the computer that has a thread can do this. `organize` says
-    /// whether it lets others organize this thread.
-    pub(crate) fn elsewhere(&self, organize: bool) -> bool {
+    /// Whether only the computer that has a thread can do this. `there` says
+    /// whether it has the thread already, and `organize` whether it lets others
+    /// organize it.
+    pub(crate) fn elsewhere(&self, there: bool, organize: bool) -> bool {
         match self {
             Self::TogglePin
             | Self::Rename(_)
             | Self::ToggleArchive
             | Self::ToggleSettled
-            | Self::ResumeQueue { .. }
-            | Self::TakeQueued { .. }
-            | Self::RemoveQueued { .. }
-            | Self::StartFresh(_) => !organize,
-            Self::OpenFolder | Self::CreateWorktree { .. } => true,
+            | Self::ResumeQueue
+            | Self::HoldQueued(_)
+            | Self::RemoveQueued(_)
+            | Self::StartFresh(_) => !(there && organize),
+            Self::ChangePermissionsAtTheComputer(_) => there,
+            Self::RewriteQueued { .. }
+            | Self::AllowForSessionAtTheComputer { .. }
+            | Self::AskAgain
+            | Self::SetInstructions(_)
+            | Self::OpenFolder
+            | Self::CreateWorktree { .. }
+            | Self::RecreateFolder => true,
             _ => false,
         }
     }
@@ -207,8 +223,12 @@ impl Thread {
     ) -> Acted {
         let did = |yes| Ok(if yes { Done::Yes } else { Done::No });
         match action {
-            Action::Submit(text) => return self.send_far(catalog, text, false, line, wishes),
-            Action::Enqueue(text) => return self.send_far(catalog, text, true, line, wishes),
+            Action::Submit(message) => {
+                return self.send_far(catalog, message, false, line, wishes);
+            }
+            Action::Enqueue(message) => {
+                return self.send_far(catalog, message, true, line, wishes);
+            }
             Action::Stop => return self.stop_far(line, wishes),
             Action::Answer { request, reply } => {
                 return self.answer_far(request, reply, line, wishes);
@@ -223,7 +243,7 @@ impl Thread {
                 self.record.effort = Some(level);
                 self.picked_far(|far| far.effort_picked = true, wishes);
             }
-            Action::SetPermissions(permissions) => {
+            Action::ChangePermissionsAtTheComputer(permissions) => {
                 if self.exists_elsewhere() {
                     return Err(Refusal::Sent);
                 }
@@ -235,13 +255,7 @@ impl Thread {
                     self.picked_far(|_| (), wishes);
                 }
             }
-            Action::KeepDraft(text) => {
-                if self.record.draft == text {
-                    return Ok(Done::No);
-                }
-                self.record.draft = text;
-                self.dirty = true;
-            }
+            Action::KeepDraft(message) => return did(self.keep_draft(message)),
             Action::Save | Action::SaveIfDirty => {
                 if std::mem::take(&mut self.dirty) {
                     wishes.push(Wish::Keep);
@@ -252,20 +266,30 @@ impl Thread {
             Action::ClearError => self.clear_error(),
             Action::Report(error) => self.report(error),
             Action::FailFolder(why) => return Err(self.fail_far(why)),
-            // There is no folder here, no record here, and the computer
-            // settles its own threads.
-            Action::LookForRepository | Action::Remember | Action::SettleIfIdle { .. } => {
-                return Ok(Done::No);
-            }
+            // There is no folder here, no record, no file of a picture. The
+            // computer settles its own threads, and only its user says whether
+            // agents get a project's instructions.
+            Action::LookForRepository
+            | Action::OpenTranscript
+            | Action::Remember
+            | Action::Discard(_)
+            | Action::SetInstructions(_)
+            | Action::HoldQueued(None)
+            | Action::SettleIfIdle { .. } => return Ok(Done::No),
             Action::TogglePin
             | Action::Rename(_)
             | Action::ToggleArchive
             | Action::ToggleSettled
-            | Action::ResumeQueue { .. }
-            | Action::TakeQueued { .. }
-            | Action::RemoveQueued { .. }
+            | Action::ResumeQueue
+            | Action::HoldQueued(Some(_))
+            | Action::RemoveQueued(_)
             | Action::StartFresh(_) => return self.organize_far(action, line, wishes),
-            Action::OpenFolder | Action::CreateWorktree { .. } => return Err(Refusal::Elsewhere),
+            Action::RewriteQueued { .. }
+            | Action::AllowForSessionAtTheComputer { .. }
+            | Action::AskAgain
+            | Action::OpenFolder
+            | Action::CreateWorktree { .. }
+            | Action::RecreateFolder => return Err(Refusal::Elsewhere),
         }
         Ok(Done::Yes)
     }
@@ -277,33 +301,24 @@ impl Thread {
         let Some(thread) = there.filter(|_| line.organize) else {
             return Err(Refusal::Elsewhere);
         };
-        let next = || {
-            let name = self.queue.names().next().map(str::to_owned);
-            name.and_then(|name| name.try_into().ok())
-                .ok_or(Refusal::NothingQueued)
-        };
+        let entry = |name: &str| name.to_owned().try_into().map_err(|_| Refusal::NothingQueued);
         let mut asks = Asks::Organize;
         let op = match action {
-            Action::ResumeQueue { first }
-            | Action::TakeQueued { first }
-            | Action::RemoveQueued { first }
-                if first != self.queue.taken() =>
-            {
-                return Ok(Done::No);
+            Action::ResumeQueue => {
+                let next = self.queue().names().next();
+                let entry = entry(next.ok_or(Refusal::NothingQueued)?)?;
+                Op::ResumeQueue { entry, thread }
             }
-            Action::ResumeQueue { .. } => Op::ResumeQueue {
-                entry: next()?,
-                thread,
-            },
-            Action::RemoveQueued { .. } => Op::RemoveQueued {
-                entry: next()?,
-                thread,
-            },
-            Action::TakeQueued { .. } => {
-                let entry = next()?;
-                if let Some((_, text)) = self.queue.prompts().next() {
-                    asks = Asks::Take(text.into());
+            // One that is gone there meanwhile is gone.
+            Action::RemoveQueued(number) | Action::HoldQueued(Some(number)) => {
+                let Some(waiting) = self.queue().waiting(number) else {
+                    return Ok(Done::No);
+                };
+                // No message is rewritten there. It comes back to this composer.
+                if matches!(action, Action::HoldQueued(_)) {
+                    asks = Asks::Take(waiting.entry().1.text.clone());
                 }
+                let entry = entry(&waiting.name)?;
                 Op::RemoveQueued { entry, thread }
             }
             Action::Rename(title) => {
@@ -385,7 +400,7 @@ impl Thread {
     fn send_far(
         &mut self,
         catalog: &Catalog,
-        text: String,
+        message: Message,
         queue: bool,
         line: &Line,
         wishes: &mut Vec<Wish>,
@@ -394,7 +409,7 @@ impl Thread {
             Some(Refusal::Archived)
         } else if self.held() {
             Some(Refusal::Held)
-        } else if text.trim().is_empty() {
+        } else if message.is_blank() {
             Some(Refusal::Empty)
         } else if self.far().is_some_and(|far| far.sending.is_some()) {
             Some(Refusal::Sending)
@@ -409,6 +424,12 @@ impl Thread {
         if !line.connected {
             return Err(self.unreachable(line));
         }
+        // Its files are here, and the protocol has no way to send them.
+        if !message.pictures.is_empty() {
+            let why = "Pictures can’t go to another computer yet. Take them out to send this.";
+            return Err(self.fail_far(why.into()));
+        }
+        let text = message.text;
         let op = match self.prompt_op(catalog, text.clone(), line) {
             Ok(op) => op,
             Err(why) => return Err(self.fail_far(why)),
@@ -555,7 +576,7 @@ impl Thread {
         }
         let declined = match &decision {
             Decision::Deny { message } => Some(message.clone()),
-            Decision::Allow { .. } => None,
+            Decision::Allow { .. } | Decision::AllowForSession { .. } => None,
         };
         self.pending = Some(Command::Answer {
             request: id.clone(),
@@ -581,10 +602,10 @@ impl Thread {
     /// Without a connection it stays unread, or it would come back so.
     fn read_far(&mut self, line: &Line, wishes: &mut Vec<Wish>) -> bool {
         let there = self.far().and_then(|far| far.there.clone());
-        let Some(thread) = there.filter(|_| self.unread && line.connected) else {
+        let Some(thread) = there.filter(|_| self.record.unread && line.connected) else {
             return false;
         };
-        self.unread = false;
+        self.record.unread = false;
         wishes.push(Wish::Send {
             id: new_id(),
             op: Box::new(Op::MarkRead { thread }),
@@ -610,7 +631,7 @@ impl Thread {
         self.record.settled = listed.settled;
         self.record.archived = listed.archived;
         self.record.updated_ms = listed.active_ms;
-        self.unread = listed.unread;
+        self.record.unread = listed.unread;
         self.calm_far();
         self.changed();
     }
@@ -642,18 +663,20 @@ impl Thread {
             let effort = status.settings.effort.as_ref();
             self.record.effort = effort.map(|e| e.as_str().to_owned());
         }
-        self.record.permissions = match status.settings.permissions {
-            protocol::Permissions::Manual => Permissions::Manual,
-            protocol::Permissions::Auto => Permissions::Auto,
-            protocol::Permissions::Bypass => Permissions::Bypass,
-        };
+        self.record.permissions = permissions(status.settings.permissions);
+        far.running_permissions = status.running_permissions.map(permissions);
+        far.allowed_for_session = status.allowed_for_session;
         far.seen = Some(status.settings);
         self.lost = status.lost_session.is_some();
         far.lost = status.lost_session;
-        self.unread = status.unread;
+        self.record.unread = status.unread;
         let prompts = status.queue.prompts.into_iter();
         let prompts = prompts
-            .map(|next| (next.entry.map(|entry| entry.as_str().to_owned()), next.text))
+            .map(|next| {
+                let name = next.entry.map(|entry| entry.as_str().to_owned());
+                let text = with_pictures(Some(next.text), next.pictures);
+                (name, text.unwrap_or_default().into())
+            })
             .collect();
         self.show_queue(catalog, status.queue.paused, prompts);
         let requests = status.requests.into_iter().map(request).collect();
@@ -775,6 +798,14 @@ fn word_model(model: &Model) -> Option<protocol::ModelRef> {
     })
 }
 
+fn permissions(mode: protocol::Permissions) -> Permissions {
+    match mode {
+        protocol::Permissions::Manual => Permissions::Manual,
+        protocol::Permissions::Auto => Permissions::Auto,
+        protocol::Permissions::Bypass => Permissions::Bypass,
+    }
+}
+
 fn state(state: &protocol::State) -> State {
     match state {
         protocol::State::Preparing { step } => State::Preparing(Preparation::known(step)),
@@ -800,6 +831,9 @@ fn request(open: protocol::OpenRequest) -> Request {
             tool,
             input,
             description,
+            // Only the person at that computer allows more than this once.
+            grants: Vec::new(),
+            why: Box::default(),
         },
         protocol::Ask::Question { questions } => Ask::Question {
             questions: questions

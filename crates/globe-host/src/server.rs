@@ -367,6 +367,10 @@ fn read_models(provider: Provider, engine: &Engine, catalog: &Mutex<Catalog>) {
         catalog.accept(provider, loaded);
         engine.set_models(catalog.clone());
     };
+    if provider.program().is_none() {
+        accept(Err(models::NOT_ON_SERVER));
+        return;
+    }
     let known = {
         let catalog = hold(catalog);
         let groups = catalog.groups().iter();
@@ -414,6 +418,7 @@ fn space(root: &Path, model: Model) -> Space {
         colors: COLORS.get(sum % COLORS.len()).copied().unwrap_or_default(),
         name,
         model,
+        instructions: None,
     }
 }
 

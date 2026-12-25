@@ -6,7 +6,7 @@
 //! repository's own settings. They get a Git folder that Globe made.
 use super::{
     command::{error, run},
-    worktree::{Checkout, head},
+    worktree::Checkout,
 };
 use rustix::{
     fs::{Mode, OFlags},
@@ -17,7 +17,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs::{self, File, Permissions},
     io::{Read, Write},
-    os::unix::fs::PermissionsExt,
+    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -102,7 +102,10 @@ pub(super) fn secure(cmd: &mut Command, dir: &Path, args: &[&OsStr]) -> Result<(
     cmd.env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_ALLOW_PROTOCOL", "none");
     // The others only follow names to commits.
-    if !matches!(args.first(), Some(&name) if name == "status" || name == "diff") {
+    if !matches!(
+        args.first().and_then(|name| name.to_str()),
+        Some("status" | "diff" | "hash-object")
+    ) {
         return Ok(());
     }
     let held = job(|job| job.folder.take()).flatten();
@@ -120,14 +123,25 @@ pub(super) fn secure(cmd: &mut Command, dir: &Path, args: &[&OsStr]) -> Result<(
     Ok(())
 }
 
-/// Submodules have settings of their own, and Git looks for changes in one by
-/// running itself there. These two only compare their commits.
-pub(super) fn arguments(command: &OsStr) -> &'static [&'static str] {
-    match command.to_str() {
+/// The command as it runs for another device. Submodules have settings of their
+/// own, and Git looks for changes in one by running itself there. These two only
+/// compare their commits.
+pub(super) fn arguments<'a>(args: &[&'a OsStr]) -> Vec<&'a OsStr> {
+    let more: &[&str] = match args.first().and_then(|name| name.to_str()) {
         Some("status") => &["--ignore-submodules=dirty"],
         Some("diff") => &["--ignore-submodules=dirty", "--submodule=short"],
         _ => &[],
-    }
+    };
+    let options = args.iter().take_while(|&&arg| arg != "--").count();
+    let (options, rest) = args.split_at(options);
+    let (command, options) = options.split_at(options.len().min(1));
+    // The last one counts, so the window's own may not stay.
+    let looks_inside = |arg: &&&OsStr| arg.as_bytes().starts_with(b"--ignore-submodules=");
+    let mut all = command.to_vec();
+    all.extend(more.iter().map(OsStr::new));
+    all.extend(options.iter().filter(|arg| !looks_inside(arg)));
+    all.extend(rest);
+    all
 }
 
 /// A Git folder with nothing of the repository but where it is. Git reads the
@@ -152,7 +166,9 @@ impl Folder {
         for name in ["refs", "info"] {
             fs::create_dir(own.join(name)).map_err(|e| e.to_string())?;
         }
-        write(&own.join("HEAD"), head(dir)?.as_bytes())?;
+        // Before the first commit there is only a branch without one.
+        let head = real.head.unwrap_or_else(|| "ref: refs/heads/none".into());
+        write(&own.join("HEAD"), head.as_bytes())?;
         // Git takes the name of the hash only from this version on.
         let mut config = "[core]\n\trepositoryformatversion = 1\n".to_owned();
         let known = SETTINGS.map(|(key, _)| key);

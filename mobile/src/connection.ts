@@ -179,8 +179,9 @@ export function createConnection(deps: ConnectionDeps, events: ConnectionEvents)
   function onError(error: HostError) {
     const ends = error.code === 'device_removed' || error.code === 'version_mismatch';
     const signingIn = handshake.step !== 'done';
-    if (error.code !== 'too_many_connections' && (ends || signingIn)) link.refuse(error);
-    else link.lose();
+    const crowded = error.code === 'too_many_connections';
+    if (!crowded && (ends || signingIn)) link.refuse(error);
+    else link.lose(crowded);
   }
 
   function receive(data: unknown) {
@@ -245,9 +246,12 @@ export function createConnection(deps: ConnectionDeps, events: ConnectionEvents)
       target = next;
       link.connect();
     },
-    disconnect() {
+    /** Returns whether a sign-in or a pairing was with the computer. */
+    disconnect(): boolean {
+      const asked = handshake.step === 'auth';
       target = null;
       link.disconnect();
+      return asked;
     },
     /** The user asks to try again, also after most refusals. */
     retry() {

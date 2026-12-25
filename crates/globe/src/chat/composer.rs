@@ -1,10 +1,10 @@
 //! The row under the draft: the model and effort on the left, and one round button on the right.
-use super::Chat;
+use super::{Chat, requests::Verdict};
 use crate::{
+    glyph,
     motion::reduce_motion,
-    press::{Press, Serial},
-    shell::SpaceTip,
-    theme::{Accent, ON_ACCENT},
+    press::{Fixed, Press, Serial},
+    ui::{self, ACCENT, ON_ACCENT, Tip},
 };
 use globe_core::session::{Status, Turn, TurnState};
 use globe_engine::thread::Thread;
@@ -17,13 +17,13 @@ const MOON: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="46" heig
 const ORBIT: Duration = Duration::from_millis(2600);
 
 /// `name` is what the button does, for its tooltip and for screen readers.
-fn round(id: &'static str, name: &'static str, size: Pixels) -> Stateful<Div> {
+fn round(id: &'static str, name: &'static str, size: Rems) -> Stateful<Div> {
     div()
         .id(id)
         .debug_selector(move || id.into())
         .role(Role::Button)
         .aria_label(name)
-        .tooltip(move |_, cx| cx.new(|_| SpaceTip(name.into())).into())
+        .tooltip(Tip::view(name))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .size(size)
         .flex_shrink_0()
@@ -37,7 +37,7 @@ fn round(id: &'static str, name: &'static str, size: Pixels) -> Stateful<Div> {
 impl Chat {
     pub(super) fn composer_row(&self, cx: &mut Context<Self>) -> Div {
         let busy = self.thread.busy();
-        let typed = !self.draft_value(cx).trim().is_empty();
+        let typed = !self.draft_message(cx).is_blank();
         let (id, name) = if self.replying_to(cx).is_some() {
             ("reply", self.decline_name())
         } else if typed && self.thread.can_queue() {
@@ -50,7 +50,20 @@ impl Chat {
             .flex()
             .items_center()
             .gap(px(10.))
-            .child(self.selector(cx).flex_1().w(px(0.)).h(px(30.)).ml(px(-5.)))
+            .child(
+                self.selector(cx)
+                    .flex_1()
+                    .w(px(0.))
+                    .h(ui::pt(30.))
+                    .ml(px(-5.)),
+            )
+            .child(
+                ui::button("add-pictures", "Add pictures or files")
+                    .icon(glyph::PICTURE)
+                    .quiet()
+                    .acts_on(Fixed)
+                    .on_click(cx.listener(|this, _, w, cx| this.choose_pictures(w, cx))),
+            )
             .when(busy, |row| row.child(self.stop_button(beside, cx)))
             .when(!busy || beside, |row| {
                 row.child(self.send_button(id, name, typed, cx))
@@ -64,20 +77,19 @@ impl Chat {
         typed: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let accent = cx.global::<Accent>().0;
         let ready = typed && self.is_reached(cx);
-        round(id, name, px(32.))
-            .bg(accent)
+        round(id, name, ui::pt(32.))
+            .bg(ACCENT)
             .when(!ready, |button| button.opacity(0.35))
             .when(ready, |button| {
                 button.cursor_pointer().hover(|button| button.opacity(0.85))
             })
-            .child(svg().data(ARROW).size(px(15.)).text_color(rgb(ON_ACCENT)))
+            .child(svg().data(ARROW).size(ui::pt(15.)).text_color(ON_ACCENT))
             .acts_on(id)
             .on_click(cx.listener(|this, id, w, cx| match *id {
                 "reply" => {
                     if let Some(request) = this.replying_to(cx) {
-                        this.answer(&request, false, w, cx)
+                        this.answer(&request, Verdict::Deny, w, cx)
                     }
                 }
                 "queue" => this.enqueue(w, cx),
@@ -87,40 +99,43 @@ impl Chat {
 
     /// Stop acts on one reply. This count stays the same from the moment its
     /// prompt is sent until it ends, and the next reply has another.
-    fn finished_turns(&self) -> Serial {
+    pub(super) fn finished_turns(&self) -> Serial {
         Serial(self.thread.read(finished))
     }
 
     /// `small` leaves room for the button that queues a draft or sends a reply.
     fn stop_button(&self, small: bool, cx: &mut Context<Self>) -> Stateful<Div> {
-        let accent = cx.global::<Accent>().0;
+        let accent = Rgba::from(ACCENT);
         let waiting = self
             .thread
             .read(|thread| thread.record().session.status() == Status::WaitingOnUser);
         let stopping = self.thread.stopping();
-        let reached = self.is_reached(cx);
-        let moving = !stopping && !waiting && reached && !reduce_motion(cx);
-        let square = if small { px(8.) } else { px(10.) };
+        let moving = !stopping && !waiting && self.is_reached(cx) && !reduce_motion(cx);
+        let square = ui::pt(if small { 8. } else { 10. });
         let name = if stopping { "Stopping" } else { "Stop" };
-        round("stop", name, if small { px(26.) } else { px(32.) })
-            .bg(rgba(0xffffff14))
+        round("stop", name, ui::pt(if small { 26. } else { 32. }))
+            .bg(ui::HOVER)
             .when(!small && !stopping, |button| {
-                let moon = svg().data(MOON).absolute().size(px(46.)).text_color(accent);
+                let moon = svg()
+                    .data(MOON)
+                    .absolute()
+                    .size(ui::pt(46.))
+                    .text_color(accent);
                 button.child(
                     div()
                         .absolute()
-                        .left(px(-4.))
-                        .top(px(-4.))
-                        .size(px(40.))
+                        .left(ui::pt(-4.))
+                        .top(ui::pt(-4.))
+                        .size(ui::pt(40.))
                         .rounded_full()
                         .border_1()
                         .border_color(accent.opacity(0.27))
                         .child(
                             div()
                                 .absolute()
-                                .left(px(-4.))
-                                .top(px(-4.))
-                                .size(px(46.))
+                                .left(ui::pt(-4.))
+                                .top(ui::pt(-4.))
+                                .size(ui::pt(46.))
                                 .child(if moving {
                                     moon.with_timed_transformation(
                                         TimedTransformation::rotation(ORBIT, Default::default())
@@ -136,14 +151,14 @@ impl Chat {
                 div()
                     .size(square)
                     .rounded(px(2.5))
-                    .bg(rgb(0xf0edf7))
+                    .bg(ui::STRONG)
                     .when(stopping, |square| square.opacity(0.4)),
             )
             .when(!reached, |button| button.opacity(0.35))
             .when(!stopping, |button| {
                 button
                     .cursor_pointer()
-                    .hover(|button| button.bg(rgba(0xffffff26)))
+                    .hover(|button| button.bg(ui::SELECTED))
                     .acts_on(self.finished_turns())
                     .on_click(cx.listener(|this, &Serial(turn), _, cx| {
                         // The engine may have gone on to the next reply by now.

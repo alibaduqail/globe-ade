@@ -1,5 +1,9 @@
 //! GitHub for one linked thread. Publishing always reviews a frozen message and head.
-use crate::press::{Fixed, Press, Serial};
+use crate::{
+    glyph,
+    press::{Fixed, Press, Serial},
+    ui::{self, button},
+};
 use globe_core::git::{
     Target,
     github::{self, Pull, Snapshot},
@@ -244,22 +248,6 @@ impl GitHub {
     }
 }
 
-fn button(id: &'static str, label: &'static str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .debug_selector(|| id.into())
-        .role(Role::Button)
-        .aria_label(label)
-        .cursor_pointer()
-        .rounded(px(7.))
-        .px(px(10.))
-        .py(px(6.))
-        .flex_shrink_0()
-        .bg(rgb(0x37343f))
-        .hover(|s| s.bg(rgb(0x554c6b)))
-        .text_size(px(12.))
-        .child(label)
-}
 fn row() -> Div {
     div().flex().items_center().gap(px(8.)).flex_shrink_0()
 }
@@ -287,7 +275,7 @@ impl GitHub {
             .debug_selector(|| "pr-form".into())
             .child(heading("New pull request"))
             .child(
-                div().text_color(rgb(0xbcb6cc)).child(
+                div().text_color(ui::MUTED).child(
                     "Push this branch from Changes first. Only pushed commits are included.",
                 ),
             )
@@ -317,7 +305,7 @@ impl GitHub {
                 row()
                     .child(
                         button("pr-draft", "Review draft PR")
-                            .bg(rgb(0x51476f))
+                            .main()
                             .acts_on(self.shown())
                             .on_click(cx.listener(|this, _, _, cx| this.prepare(true, cx))),
                     )
@@ -368,7 +356,7 @@ impl GitHub {
                 )
                 .child(
                     button("pr-confirm", review.label())
-                        .bg(rgb(0x51476f))
+                        .main()
                         .acts_on(self.shown())
                         .on_click(cx.listener(|this, &Serial(revision), w, cx| {
                             this.publish(revision, w, cx)
@@ -400,7 +388,7 @@ impl GitHub {
             .when(s.head != pr.head, |v| {
                 v.child(
                     div()
-                        .text_color(rgb(0xf3ca80))
+                        .text_color(ui::WARNING)
                         .child("Local HEAD differs. Checks below belong to the published commit."),
                 )
             })
@@ -410,9 +398,9 @@ impl GitHub {
         }
         for (i, check) in pr.checks.iter().enumerate() {
             let color = match check.state.to_lowercase().as_str() {
-                "success" | "pass" | "passed" => 0x99e3bb,
-                "failure" | "fail" | "failed" | "timed_out" | "error" => 0xffa6aa,
-                _ => 0xecc887,
+                "success" | "pass" | "passed" => ui::GOOD,
+                "failure" | "fail" | "failed" | "timed_out" | "error" => ui::DANGER,
+                _ => ui::WARNING,
             };
             let line = row()
                 .child(
@@ -422,7 +410,7 @@ impl GitHub {
                         .truncate()
                         .child(check.name.clone()),
                 )
-                .child(div().text_color(rgb(color)).child(check.state.clone()));
+                .child(div().text_color(color).child(check.state.clone()));
             if let Some(url) = check
                 .url
                 .clone()
@@ -430,8 +418,12 @@ impl GitHub {
             {
                 view = view.child(
                     line.id(("pr-check", i))
+                        .role(Role::Link)
+                        .aria_label(format!("{}, {}", check.name, check.state))
                         .cursor_pointer()
-                        .child("↗")
+                        .rounded(px(6.))
+                        .hover(|s| s.bg(ui::HOVER))
+                        .child(glyph::AWAY.draw(px(16.), ui::MUTED))
                         .acts_on(url)
                         .on_click(|url, _, cx| cx.open_url(url)),
                 );
@@ -505,7 +497,7 @@ impl GitHub {
                 column()
                     .rounded(px(8.))
                     .p(px(12.))
-                    .bg(rgb(0x26262e))
+                    .bg(ui::RAISED)
                     .child(
                         row()
                             .child(
@@ -513,20 +505,12 @@ impl GitHub {
                                     .min_w_0()
                                     .flex_1()
                                     .truncate()
-                                    .text_color(rgb(0xd7ccff))
+                                    .text_color(ui::STRONG)
                                     .child(title),
                             )
                             .child(
-                                div()
-                                    .id(("pr-address", i))
-                                    .debug_selector(|| format!("pr-address-{i}"))
-                                    .text_size(px(12.))
-                                    .px(px(8.))
-                                    .py(px(5.))
-                                    .rounded(px(6.))
-                                    .bg(rgb(0x453e5d))
-                                    .cursor_pointer()
-                                    .child("Add to chat")
+                                button(("pr-address", i), "Add to chat")
+                                    .small()
                                     .acts_on(prompt)
                                     .on_click(cx.listener(|_, prompt: &String, _, cx| {
                                         cx.emit(Address(prompt.clone()))
@@ -553,13 +537,13 @@ impl Render for GitHub {
                 .p(px(15.))
                 .gap(px(12.))
                 .text_size(px(13.))
-                .text_color(rgb(0xe7e5ef))
+                .text_color(ui::STRONG)
                 .track_focus(&self.focus)
                 .debug_selector(|| "github-panel".into())
                 .child(
                     row()
                         .child(heading("GitHub"))
-                        .child(div().flex_1().truncate().text_color(rgb(0xbcb6cc)).child(
+                        .child(div().flex_1().truncate().text_color(ui::MUTED).child(
                             self.snapshot.as_ref().map_or_else(
                                 || self.target.tree.branch.clone(),
                                 |s| s.repo.clone(),
@@ -581,12 +565,12 @@ impl Render for GitHub {
             panel = panel.child(
                 div()
                     .debug_selector(|| "pr-error".into())
-                    .text_color(rgb(0xffafb3))
+                    .text_color(ui::DANGER)
                     .child(error.clone()),
             );
         }
         if let Some(notice) = &self.notice {
-            panel = panel.child(div().text_color(rgb(0x9ce1b6)).child(notice.clone()));
+            panel = panel.child(div().text_color(ui::GOOD).child(notice.clone()));
         }
         if self.publishing {
             return panel.child("Publishing…");

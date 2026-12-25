@@ -1,5 +1,6 @@
 //! The turns of a copy, and what the other computer calls each of them.
 
+use crate::thread::with_pictures;
 use globe_core::session::{
     BlockId, BlockState, Item, ItemContent, Outcome, Session, ToolCall, ToolCallId, ToolInput,
     ToolResult, Turn, TurnState,
@@ -110,9 +111,8 @@ impl Names {
             }
             all.push(named);
             made.push(Arc::new(Turn {
-                prompt: turn.header.prompt,
-                state: state(turn.header.state),
                 items,
+                ..new(turn.header.prompt, turn.header.pictures, turn.header.state)
             }));
         }
         (all, made)
@@ -141,16 +141,13 @@ impl Names {
                         match places.get(&header.id).and_then(|at| held.get_mut(*at)) {
                             Some(turn) => {
                                 let turn = Arc::make_mut(turn);
-                                turn.prompt = header.prompt;
+                                turn.prompt = with_pictures(header.prompt, header.pictures);
                                 turn.state = state(header.state);
                             }
                             None => {
                                 places.insert(header.id.clone(), held.len());
-                                held.push(Arc::new(Turn {
-                                    prompt: header.prompt,
-                                    state: state(header.state),
-                                    items: Vec::new(),
-                                }));
+                                let turn = new(header.prompt, header.pictures, header.state);
+                                held.push(Arc::new(turn));
                                 turns.push(Named::new(header.id));
                             }
                         }
@@ -189,6 +186,16 @@ impl Names {
     }
 }
 
+fn new(prompt: Option<String>, pictures: usize, now: protocol::TurnState) -> Turn {
+    Turn {
+        prompt: with_pictures(prompt, pictures),
+        pictures: Vec::new(),
+        state: state(now),
+        reason: None,
+        items: Vec::new(),
+    }
+}
+
 fn state(state: protocol::TurnState) -> TurnState {
     let running = |interrupt_requested| TurnState::Running {
         interrupt_requested,
@@ -223,17 +230,13 @@ fn item(block: BlockId, id: &ItemId, content: Content) -> Item {
                 ToolState::Done { output, .. } => (BlockState::Completed, Some((output, false))),
                 ToolState::Failed { output, .. } => (BlockState::Completed, Some((output, true))),
             };
-            let call = ToolCall {
-                call: ToolCallId::new(id.as_str()),
-                name,
-                // A plain text, in which nothing finds the name of a file.
-                input: match writing {
-                    true => ToolInput::Partial(input),
-                    false => ToolInput::Complete(Value::String(input)),
-                },
-                result: result.map(|(output, is_error)| ToolResult { output, is_error }),
-                declined: false,
+            // A plain text, in which nothing finds the name of a file.
+            let input = match writing {
+                true => ToolInput::Partial(input),
+                false => ToolInput::Complete(Value::String(input)),
             };
+            let mut call = ToolCall::new(ToolCallId::new(id.as_str()), name, input);
+            call.result = result.map(|(output, is_error)| ToolResult { output, is_error });
             (block, ItemContent::ToolCall(call))
         }
     };

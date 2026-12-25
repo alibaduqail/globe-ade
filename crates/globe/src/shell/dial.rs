@@ -1,7 +1,10 @@
 //! Turn the rim like a rotary control or scrub the face vertically.
 //! Dragging previews the texture without rewriting spaces.json on every move.
 use super::Shell;
-use crate::theme::{Grain, Theme};
+use crate::{
+    theme::{Grain, Theme},
+    ui,
+};
 use gpui::{prelude::*, *};
 use std::f32::consts::PI;
 
@@ -163,7 +166,9 @@ impl Shell {
             .aria_numeric_value(f64::from(percent))
             .on_a11y_action(AccessibleAction::Increment, adjust(1))
             .on_a11y_action(AccessibleAction::Decrement, adjust(-1))
-            .focus_visible(|s| s.bg(rgba(0xffffff0e)))
+            .border_2()
+            .border_color(transparent_black())
+            .focus_visible(|s| s.border_color(ui::ACCENT))
             .size(px(if compact { 76. } else { 94. }))
             .rounded_full()
             .cursor(if tracking {
@@ -225,19 +230,19 @@ impl Shell {
                     .child(
                         div()
                             .text_size(px(12.))
-                            .text_color(rgb(0xa8a7b5))
+                            .text_color(ui::MUTED)
                             .child(if compact {
                                 "Drag to adjust"
                             } else {
-                                "Drag to adjust · Double-click to reset"
+                                "Drag it, or use the arrow keys · Double-click to reset"
                             }),
                     ),
             )
             .child(
                 div()
-                    .font_family("Menlo")
+                    .font_family(ui::code(cx))
                     .text_size(px(13.))
-                    .text_color(rgb(0xd7d5e0))
+                    .text_color(ui::TEXT)
                     .child(format!("{percent}%")),
             )
             .child(dial)

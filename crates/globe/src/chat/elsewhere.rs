@@ -1,5 +1,6 @@
 //! What a chat does differently when its thread is on another computer.
-use super::{Chat, view::button};
+use super::Chat;
+use crate::ui::button;
 use crate::press::{Fixed, Press};
 use globe_engine::thread::{Action, Thread};
 use gpui::{prelude::*, *};
@@ -58,7 +59,7 @@ impl Chat {
     }
 
     /// Puts a prompt that never went back into the composer, unless it is there.
-    pub(super) fn take_back(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn take_back_far(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let draft = self.draft(window, cx);
         let typed = draft.read(cx).value();
         let whole = |text: &str| format!("\n\n{}\n\n", text.trim());

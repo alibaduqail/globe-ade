@@ -10,6 +10,7 @@ const KINDS: Record<string, string> = {
   added: 'New',
   modified: 'Edited',
   deleted: 'Deleted',
+  renamed: 'Renamed',
   type_changed: 'Type changed',
   conflicted: 'Conflict',
 };
@@ -40,6 +41,7 @@ export function describe(file: ChangedFile) {
     spoken: [
       path,
       kind,
+      file.from && `was ${visible(file.from)}`,
       file.binary && 'binary file',
       counted && `${lines(added)} added, ${lines(removed)} removed`,
     ]

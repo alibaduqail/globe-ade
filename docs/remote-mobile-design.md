@@ -1,6 +1,6 @@
 # Globe remote access and mobile clients
 
-**Status: Proposal for review.** This document describes a possible direction, not implemented behavior or an accepted decision. [Globe's system design](../SYSTEM_DESIGN.md) is the source of truth for the current architecture and existing decisions. Agree on the open decisions below and update its decision log before changing process ownership, storage, or security boundaries.
+**Status: partly built.** This is the proposal that phone access started from. Pairing, the listener and the phone app in [`mobile/`](../mobile) exist. So does the separate host process on the same computer. [Globe's system design](../SYSTEM_DESIGN.md) says what is built and decided, in D23 to D25, D38 and D39 of its decision log, and [the protocol](remote-protocol.md) says what the two sides send. Where this page differs, they are right.
 
 ## Goal
 
@@ -10,9 +10,9 @@ The first version is for one user and one host. It uses a private network such a
 
 ## Current state
 
-Globe is a single-user desktop app. Its window process currently owns the agent runtimes and thread state; the mobile clients and remote service described here do not exist. [System design §4.4](../SYSTEM_DESIGN.md#44-crash-safety) proposes a separate agent host to isolate running work from window crashes. That proposal and its durability targets are not yet implemented.
+Globe is a single-user desktop app. An engine in a process of its own, `globe host`, owns the agents and the threads, and serves the window and paired phones at once. A phone reaches it through a listener on loopback (`crates/globe-remote`) and the user's Tailscale network. [System design §4.4](../SYSTEM_DESIGN.md#44-crash-safety) describes it.
 
-The existing design's local-only decision (D4) and proposed quit behavior in §4.4 do not yet provide remote access while the window is closed. Remote access and a longer-lived host need explicit product decisions rather than being treated as already accepted.
+Closing the window leaves agents at work and phone access running. Quitting Globe ends both, after a question.
 
 ## Proposed architecture
 
@@ -76,16 +76,11 @@ The host can run commands and access local code, so a remote connection grants s
 
 Each stage should be reviewed against [the existing system design's invariants and verification plan](../SYSTEM_DESIGN.md), and update that document when a decision is accepted. A prototype can validate connectivity and mobile UX before all production guarantees exist, provided its limits are explicit and it is not used as the production host.
 
-## Repository layout
-
-Keep the shared host and protocol documentation in this repository. Android and iOS may live under `mobile/android/` and `mobile/ios/` if both developers prefer a shared repository; separate app repositories also work as long as both consume the same versioned contract. Agree on ownership, release cadence, and shared test fixtures with the iOS developer before choosing.
-
 ## Decisions to make together
 
+Tailscale, pairing and removing a phone are settled in D24 and D25. The phone app is one app for iOS and Android, in this repository.
+
 - Does the host continue running after the desktop window closes? Recommendation: yes; provide a separate explicit action to stop the host and its agents. This changes the existing proposed quit behavior.
-- Is Tailscale a required first-release dependency, and how are devices paired and revoked?
-- Which mobile features are required for the first release, and can either app start new projects or only work in existing ones?
-- Are iOS and Android developed in this repository or separately, and who owns protocol compatibility?
 - What happens after the host crashes, including to any agent process left running? The current host design calls out an unsupervised interval; resolve and test the accepted behavior.
 - Which operating systems and host lifecycle managers are supported first, and how are upgrades handled while work is running?
 - What persistence and replay guarantees are required before remote access is used for real work?

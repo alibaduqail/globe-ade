@@ -1,7 +1,10 @@
 //! Starts a sign-in through the official Claude Code and Codex CLIs.
 
-use globe_core::process::{Leftovers, Limit, capture};
-pub(crate) use globe_engine::accounts::{Account, Provider, account};
+use globe_core::{
+    login_shell,
+    process::{Leftovers, Limit, capture},
+};
+pub(crate) use globe_engine::accounts::{Account, Provider};
 use std::{
     process::Stdio,
     sync::atomic::{AtomicBool, Ordering},
@@ -9,6 +12,18 @@ use std::{
 };
 
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+pub(crate) fn arrived(provider: Provider) -> bool {
+    provider.program().is_some()
+}
+
+pub(crate) fn account(provider: Provider) -> Account {
+    login_shell::wait();
+    if !arrived(provider) {
+        login_shell::learn();
+        login_shell::wait();
+    }
+    globe_engine::accounts::account(provider)
+}
 
 /// Opens the browser sign-in and blocks until it ends, 10 minutes pass, or `cancelled` is set.
 ///

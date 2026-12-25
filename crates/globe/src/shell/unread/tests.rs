@@ -6,7 +6,7 @@ use crate::{
     spaces::{Damage, Project, Settings},
     theme::Theme,
 };
-use gpui::{AppContext, Entity, TestAppContext, VisualTestContext, px, size};
+use gpui::{AppContext, Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -38,6 +38,7 @@ impl Store {
                     last_thread: None,
                     groups: Default::default(),
                     used_ms: 0,
+                    instructions: None,
                 })
                 .collect(),
             active: 2,
@@ -59,6 +60,19 @@ impl Store {
         self.write(&saved.to_string())
     }
 
+    /// Saves two threads in this project and cuts a file of one short.
+    fn damage_thread(&self, project: usize) -> PathBuf {
+        let history = History::new(self.dir.path().into());
+        let [kept, damaged] = [(); 2].map(|()| Record::new(self.projects[project].clone()));
+        history.save(&kept).unwrap();
+        history.save(&damaged).unwrap();
+        let mut projects = fs::read_dir(self.dir.path().join("threads/v2")).unwrap();
+        let folder = projects.next().unwrap().unwrap().path();
+        let file = folder.join(&damaged.id).join("meta.json");
+        fs::write(&file, "{").unwrap();
+        file
+    }
+
     fn write(&self, text: &str) -> Vec<u8> {
         fs::write(self.file(), text).unwrap();
         text.into()
@@ -74,9 +88,15 @@ impl Store {
 
 /// Opens the app on a data folder, with every thread already read.
 fn open<'a>(cx: &'a mut TestAppContext, file: &Path) -> (Entity<Shell>, &'a mut VisualTestContext) {
-    cx.update(crate::initialize);
     let mut startup = Startup::begin(Some(file.into()));
     startup.worker.as_mut().unwrap().finish();
+    show(cx, startup)
+}
+
+fn show(cx: &mut TestAppContext, startup: Startup) -> (Entity<Shell>, &mut VisualTestContext) {
+    // Transcripts are read on threads of their own.
+    cx.executor().allow_parking();
+    cx.update(crate::initialize);
     let (root, cx) = cx.add_window_view(|window, cx| {
         let shell = cx.new(|cx| Shell::new(startup, window, cx));
         gpui_component::Root::new(shell, window, cx)
@@ -94,6 +114,12 @@ fn add_folder(shell: &Entity<Shell>, cx: &mut VisualTestContext, folder: &Path) 
     cx.update(|window, cx| {
         shell.update(cx, |s, cx| s.open_folders(vec![folder.into()], window, cx))
     });
+    cx.run_until_parked();
+}
+
+fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    let place = cx.debug_bounds(selector).unwrap().center();
+    cx.simulate_click(place, Modifiers::default());
     cx.run_until_parked();
 }
 
@@ -161,18 +187,7 @@ fn a_spaces_file_that_cannot_be_kept_is_never_saved_over(cx: &mut TestAppContext
 #[gpui::test]
 fn a_thread_that_cannot_be_read_is_reported_in_its_space(cx: &mut TestAppContext) {
     let store = Store::new();
-    let history = History::new(store.dir.path().into());
-    history
-        .save(&Record::new(store.projects[2].clone()))
-        .unwrap();
-    let threads = fs::read_dir(store.dir.path().join("threads/v1"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    let damaged = threads.join("damaged.json");
-    fs::write(&damaged, "{").unwrap();
+    let damaged = store.damage_thread(2);
 
     let (shell, cx) = open(cx, &store.file());
     assert!(cx.debug_bounds("unread-threads").is_some());
@@ -186,6 +201,73 @@ fn a_thread_that_cannot_be_read_is_reported_in_its_space(cx: &mut TestAppContext
     cx.update(|window, _| window.refresh());
     cx.run_until_parked();
     assert!(cx.debug_bounds("unread-threads").is_none());
+}
+
+#[gpui::test]
+fn a_thread_is_read_when_it_is_first_shown(cx: &mut TestAppContext) {
+    let store = Store::new();
+    let history = History::new(store.dir.path().into());
+    let records = ["On screen", "Elsewhere", "Broken"].map(|title| {
+        let mut record = Record::new(store.projects[2].clone());
+        record.title = title.into();
+        record.pinned = true;
+        let session = &mut record.session;
+        session.import_exchange(format!("Ask about {title}"), "An answer.".into());
+        history.save(&record).unwrap();
+        record
+    });
+    store.edit(|saved| saved["projects"][2]["last_thread"] = records[0].id.clone().into());
+    let folder = fs::read_dir(store.dir.path().join("threads/v2")).unwrap();
+    let folder = folder.last().unwrap().unwrap().path();
+    let broken = folder.join(&records[2].id).join("snapshot.json");
+    fs::write(&broken, "{").unwrap();
+
+    let startup = Startup::begin(Some(store.file()));
+    // The first frame has the lists. The engine of a linked window still needs
+    // the storage thread, so this doesn't end it.
+    while startup
+        .threads
+        .iter()
+        .any(|(_, listing)| listing.is_empty())
+    {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let (shell, cx) = show(cx, startup);
+    assert!(
+        cx.debug_bounds("unread-threads").is_none(),
+        "nobody read it yet"
+    );
+    // It came with the list, so the first frame has it.
+    let shows_reply = |cx: &mut VisualTestContext| cx.debug_bounds("live-answer").is_some();
+    assert!(shows_reply(cx));
+
+    let select = |title: &str, cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                let threads = &s.spaces[s.active].threads;
+                let wanted = threads
+                    .iter()
+                    .find(|chat| chat.read(cx).summary().title == title);
+                let id = wanted.unwrap().entity_id();
+                s.select_thread(id, window, cx);
+            })
+        });
+        cx.run_until_parked();
+    };
+    let wait = |cx: &mut VisualTestContext, done: &dyn Fn(&mut VisualTestContext) -> bool| {
+        let start = std::time::Instant::now();
+        while !done(cx) {
+            assert!(start.elapsed().as_secs() < 10, "the thread never opened");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            cx.run_until_parked();
+        }
+    };
+    select("Elsewhere", cx);
+    wait(cx, &shows_reply);
+    select("Broken", cx);
+    wait(cx, &|cx| cx.debug_bounds("thread-error").is_some());
+    assert!(!shows_reply(cx));
+    assert_eq!(fs::read_to_string(&broken).unwrap(), "{");
 }
 
 #[test]
@@ -230,17 +312,7 @@ fn each_message_says_how_much_is_missing_and_where_it_is() {
 fn the_notes_leave_room_for_threads_in_the_smallest_window(cx: &mut TestAppContext) {
     let store = Store::new();
     store.edit(|saved| saved["projects"][1]["theme"]["top"] = "Neon".into());
-    let history = History::new(store.dir.path().into());
-    history
-        .save(&Record::new(store.projects[2].clone()))
-        .unwrap();
-    let threads = fs::read_dir(store.dir.path().join("threads/v1"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    fs::write(threads.join("damaged.json"), "{").unwrap();
+    store.damage_thread(2);
 
     let (_, cx) = open(cx, &store.file());
     cx.simulate_resize(size(px(720.), px(500.)));
@@ -250,4 +322,51 @@ fn the_notes_leave_room_for_threads_in_the_smallest_window(cx: &mut TestAppConte
     // Room for the heading and a few rows, above the row of spaces.
     let new_thread = cx.debug_bounds("new-thread").unwrap();
     assert!(new_thread.bottom() < px(330.), "{new_thread:?}");
+}
+
+#[gpui::test]
+fn after_a_crash_globe_opens_without_the_last_thread(cx: &mut TestAppContext) {
+    let store = Store::new();
+    let mut record = Record::new(store.projects[2].clone());
+    record.title = "Breaks the window".into();
+    History::new(store.dir.path().into()).save(&record).unwrap();
+    let id = record.id.clone();
+    store.edit(|saved| {
+        saved["projects"][2]["last_thread"] = id.into();
+        saved["sidebar_collapsed"] = true.into();
+    });
+    let title = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
+        shell.read_with(cx, |s, cx| {
+            let space = &s.spaces[s.active];
+            let title = space.threads[space.selected].read(cx).summary().title;
+            (space.threads.len(), title.into_owned())
+        })
+    };
+
+    // What a Globe that never quit leaves behind.
+    let running = store.dir.path().join("running");
+    fs::create_dir(&running).unwrap();
+    fs::write(running.join("dead.agents"), "").unwrap();
+    let (shell, w) = open(cx, &store.file());
+    assert_eq!(title(&shell, w), (2, "New thread".into()));
+    assert!(w.debug_bounds("crashed").is_some());
+    // This crash left no log to show.
+    assert!(w.debug_bounds("show-crashed").is_none());
+    assert_eq!(fs::read_dir(&running).unwrap().count(), 0);
+    click(w, "close-crashed");
+    assert!(w.debug_bounds("crashed").is_none());
+
+    fs::write(running.join("dead.agents"), "").unwrap();
+    fs::write(store.dir.path().join(globe_host::crash::FILE), "").unwrap();
+    let (shell, w) = open(cx, &store.file());
+    assert!(w.debug_bounds("show-crashed").is_some());
+    // The note leads to the thread it means.
+    click(w, "open-crashed");
+    assert_eq!(title(&shell, w).1, "Breaks the window");
+    assert!(w.debug_bounds("crashed").is_none());
+
+    // That run quit, so the next one goes back to the thread.
+    let (shell, w) = open(cx, &store.file());
+    assert_eq!(title(&shell, w), (1, "Breaks the window".into()));
+    assert!(w.debug_bounds("crashed").is_none());
 }

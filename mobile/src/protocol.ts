@@ -128,7 +128,12 @@ const item = both(
   }),
 );
 const turnHeader = both(
-  object({ id: string, prompt: optional(string), prompt_id: optional(string) }),
+  object({
+    id: string,
+    prompt: optional(string),
+    prompt_id: optional(string),
+    pictures: optional(count),
+  }),
   union('state', {
     queued: nothing,
     running: nothing,
@@ -172,10 +177,14 @@ const status = object({
   error: optional(string),
   queue: object({
     paused: boolean,
-    prompts: list(object({ id: optional(string), entry: optional(string), text: string })),
+    prompts: list(object({
+      id: optional(string), entry: optional(string), text: string, pictures: optional(count),
+    })),
   }),
   requests: list(request),
   settings,
+  running_permissions: optional(oneOf('manual', 'auto', 'bypass')),
+  allowed_for_session: optional(boolean),
   unread: boolean,
   lost_session: optional(string),
 });
@@ -253,6 +262,7 @@ const hostCases = {
   remove_thread: object({ watch: string, thread: string }),
   snapshot: object({ watch: string, cursor, turns: list(turn), earlier: boolean }),
   changes: object({ watch: string, cursor, changes }),
+  early_status: object({ watch: string, status }),
   status: object({ watch: string, status }),
 };
 const hostMessage = union('type', hostCases);

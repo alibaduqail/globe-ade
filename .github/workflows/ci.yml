@@ -15,42 +15,32 @@ concurrency:
 jobs:
   check:
     runs-on: macos-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # rust-toolchain.toml selects the compiler, rustfmt and clippy.
       - run: rustup show
+      # GitHub keeps 10 GB for the whole repository. Every branch can read what `main`
+      # saved, and no other branch can read what a pull request saves, so only `main` does.
+      # Raise the number in `prefix-key` to drop old files that nothing uses any more.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: scripts/check.sh
-
-  release:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: rustup show
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: scripts/bundle.sh
-      - run: ditto -c -k --sequesterRsrc --keepParent 'target/release/Globe ADE.app' target/globe-macos.zip
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: globe-macos
-          path: target/globe-macos.zip
-          if-no-files-found: error
+          prefix-key: v1-rust
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: scripts/check.sh
 
   linux:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: sudo apt-get update && sudo apt-get install -y sqlite3 libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libfreetype-dev libxcb1-dev
       - run: rustup show
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: scripts/check.sh
-      - run: cargo build --release --locked -p globe
-      - run: tar -C target/release -czf target/globe-linux-x86_64.tar.gz globe
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: globe-linux-x86_64
-          path: target/globe-linux-x86_64.tar.gz
-          if-no-files-found: error
+          prefix-key: v1-rust
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: scripts/check.sh
 
   # globe-server as a release has it. See release.yml, which can only run on a tag.
   server:
@@ -116,6 +106,7 @@ jobs:
   # The phone app. It only runs when the app or the recorded exchanges changed.
   mobile:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

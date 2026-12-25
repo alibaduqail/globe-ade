@@ -2,8 +2,10 @@
 //! paired phones. It shows what [`globe_host::phone`] reports and asks it for
 //! changes. That runs in the host, or in this process when there is none.
 
-use super::settings::button;
-use crate::press::{Fixed, Press};
+use crate::{
+    press::{Fixed, Press},
+    ui::{self, button},
+};
 use globe_engine::engine::Engine;
 use globe_host::phone::{Ask, Link, PORT, Pairing, Phone, Problem, Setup, Status};
 use gpui::{prelude::*, *};
@@ -120,12 +122,12 @@ fn ago(then: SystemTime) -> String {
 pub(super) fn line(text: impl Into<SharedString>) -> Div {
     div()
         .line_height(px(20.))
-        .text_color(rgb(0xb5b4bf))
+        .text_color(ui::MUTED)
         .child(text.into())
 }
 
 pub(super) fn warning(text: impl Into<SharedString>) -> Div {
-    line(text).text_color(rgb(0xffbba3))
+    line(text).text_color(ui::DANGER)
 }
 
 /// A switch that shows `on`. The caller says what a click does.
@@ -341,7 +343,7 @@ impl PhoneAccess {
             Link::Problem(problem) => warning(explain(*problem).0),
             Link::Broken(why) => warning(why.clone()),
         };
-        let toggle = switch("phone-switch", "Phone access", on)
+        let toggle = ui::switch("phone-switch", "Phone access", on)
             .acts_on(if on { "turn off" } else { "turn on" })
             .on_click(cx.listener(move |this, _, _, cx| this.switch(!on, cx)));
         div()
@@ -352,7 +354,7 @@ impl PhoneAccess {
             .py(px(14.))
             .border_t_1()
             .border_b_1()
-            .border_color(rgba(0xffffff16))
+            .border_color(ui::BORDER)
             .child(
                 div()
                     .debug_selector(|| "phone-state".into())
@@ -379,7 +381,6 @@ impl PhoneAccess {
             _ => return None,
         };
         let retry = button("phone-retry", "Try again")
-            .debug_selector(|| "phone-retry".into())
             .acts_on(Fixed)
             .on_click(cx.listener(|this, _, _, cx| this.check(cx)));
         Some(
@@ -388,7 +389,7 @@ impl PhoneAccess {
                 .flex_col()
                 .items_start()
                 .gap(px(10.))
-                .children(next.map(|next| line(next).text_color(rgb(0xf2f1f7))))
+                .children(next.map(|next| line(next).text_color(ui::STRONG)))
                 .child(retry),
         )
     }
@@ -398,7 +399,6 @@ impl PhoneAccess {
             return None;
         }
         let pair = button("pair-phone", "Pair a phone")
-            .debug_selector(|| "pair-phone".into())
             .acts_on(Fixed)
             .on_click(cx.listener(|this, _, _, cx| this.pair(cx)));
         let column = div().flex().flex_col().items_start().gap(px(10.));
@@ -425,13 +425,12 @@ impl PhoneAccess {
                         .child(div().text_size(px(12.)).child(label))
                         .child(
                             div()
-                                .font_family("Menlo")
-                                .text_color(rgb(0xf2f1f7))
+                                .font_family(ui::code(cx))
+                                .text_color(ui::STRONG)
                                 .child(value),
                         )
                 };
                 let done = button("pair-done", "Done")
-                    .debug_selector(|| "pair-done".into())
                     .acts_on(Fixed)
                     .on_click(cx.listener(|this, _, _, cx| this.cancel_pairing(cx)));
                 div()
@@ -445,7 +444,7 @@ impl PhoneAccess {
                         column
                             .flex_1()
                             .min_w(px(220.))
-                            .text_color(rgb(0xb5b4bf))
+                            .text_color(ui::MUTED)
                             .child(line("Scan this with the Globe app on your phone."))
                             .child(line("Or type these into the app:"))
                             .child(typed("Address", address.to_string()))
@@ -496,7 +495,7 @@ impl PhoneAccess {
                         .gap(px(10.))
                         .py(px(12.))
                         .border_b_1()
-                        .border_color(rgba(0xffffff16));
+                        .border_color(ui::BORDER);
                     let about = div().flex_1().min_w_0().flex().flex_col().gap(px(3.));
                     if self.removing.as_ref() == Some(&device.id) {
                         let question = format!(
@@ -504,25 +503,23 @@ impl PhoneAccess {
                             device.name
                         );
                         let remove = button(("confirm-remove", index), "Remove")
-                            .debug_selector(move || format!("confirm-remove-{index}"))
-                            .text_color(rgb(0xffb6b0))
+                            .danger()
                             .acts_on(id.clone())
                             .on_click(
                                 cx.listener(|this, id: &String, _, cx| this.remove(id.clone(), cx)),
                             );
                         let keep = button(("keep-phone", index), "Cancel")
-                            .debug_selector(move || format!("keep-phone-{index}"))
                             .acts_on(id)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.removing = None;
                                 cx.notify();
                             }));
-                        row.child(about.child(line(question).text_color(rgb(0xf2f1f7))))
+                        row.child(about.child(line(question).text_color(ui::STRONG)))
                             .child(remove)
                             .child(keep)
                     } else {
                         let remove = button(("remove-phone", index), "Remove")
-                            .debug_selector(move || format!("remove-phone-{index}"))
+                            .name(format!("Remove {}", device.name))
                             .acts_on(id)
                             .on_click(cx.listener(|this, id: &String, _, cx| {
                                 this.removing = Some(id.clone());
@@ -554,7 +551,7 @@ impl Render for PhoneAccess {
                  computer. It can also start threads that run commands without asking. Pair only \
                  phones that you control.",
             )
-            .text_color(rgb(0xf2f1f7)))
+            .text_color(ui::STRONG))
             .child(line(
                 "Phones reach this computer over your private Tailscale network. They stay \
                  connected when you close Globe’s window, and this computer has to be awake. To \

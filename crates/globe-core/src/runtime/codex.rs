@@ -17,7 +17,9 @@ use futures_lite::future::FutureExt;
 use futures_lite::io::AsyncWriteExt;
 use serde_json::{Value, json};
 
-use super::{CodexLaunch, Incoming, LINE_LIMIT, Permissions, Reader, STOP_TIMEOUT, Update, emit};
+use super::{
+    CodexLaunch, Incoming, LINE_LIMIT, Order, Permissions, Reader, STOP_TIMEOUT, Update, emit,
+};
 use crate::session::{Command, Event, Outcome, SessionId, SessionInfo};
 use items::Items;
 use requests::Requests;
@@ -57,7 +59,7 @@ pub(super) async fn exchange(
     stdin: Async<ChildStdin>,
     stdout: Async<ChildStdout>,
     launch: CodexLaunch,
-    input: &Receiver<Command>,
+    input: &Receiver<Order>,
     output: &Sender<Update>,
     stop: &Mutex<Option<Instant>>,
     exited: &Cell<bool>,
@@ -75,7 +77,12 @@ pub(super) async fn exchange(
     let mut serial = 2;
     while let Some(incoming) = server.reader.next(Some(input), exited).await? {
         match incoming {
-            Incoming::Command(Command::Prompt(text)) => {
+            Incoming::Command(
+                ref order @ Order {
+                    command: Command::Prompt(ref text),
+                    ..
+                },
+            ) => {
                 if active.is_some() {
                     return Err(Error::other(
                         "Wait for Codex to finish before sending another prompt.",
@@ -84,11 +91,21 @@ pub(super) async fn exchange(
                 if stop.lock().expect("stop deadline").is_some() {
                     return Err(Error::other("Stopped before sending the prompt."));
                 }
+                let mut shown = Vec::new();
+                for file in order.files()? {
+                    let file = file
+                        .to_str()
+                        .ok_or_else(|| Error::other("Codex requires a UTF-8 path to a picture."))?;
+                    shown.push(json!({"type":"localImage","path":file}));
+                }
+                if shown.is_empty() || !text.trim().is_empty() {
+                    shown.push(json!({"type":"text","text":text}));
+                }
                 let mut params = json!({
                     "threadId": thread.id, "cwd": thread.cwd, "model": thread.model,
                     "approvalPolicy": rules.approval, "approvalsReviewer": rules.reviewer,
                     "sandboxPolicy": rules.policy,
-                    "input":[{"type":"text","text":text}]
+                    "input": shown
                 });
                 if let Some(effort) = &launch.settings.effort {
                     params["effort"] = json!(effort);
@@ -96,7 +113,7 @@ pub(super) async fn exchange(
                 server
                     .write(json!({"id":serial,"method":"turn/start","params":params}))
                     .await?;
-                emit(output, Event::Sent(Command::Prompt(text))).await?;
+                order.sent(output).await?;
                 let reply = server.reply(serial).await?;
                 serial += 1;
                 if let Some(error) = reply.get("error") {
@@ -125,7 +142,10 @@ pub(super) async fn exchange(
                 )
                 .await?;
             }
-            Incoming::Command(Command::Interrupt) => {
+            Incoming::Command(Order {
+                command: Command::Interrupt,
+                ..
+            }) => {
                 let Some(turn) = &mut active else {
                     *stop.lock().expect("stop deadline") = None;
                     continue;
@@ -140,7 +160,10 @@ pub(super) async fn exchange(
                     emit(output, Event::Sent(Command::Interrupt)).await?;
                 }
             }
-            Incoming::Command(Command::Answer { request, decision }) => {
+            Incoming::Command(Order {
+                command: Command::Answer { request, decision },
+                ..
+            }) => {
                 if let Some(turn) = &mut active
                     && turn.interrupt.is_none()
                     && let Some(reply) = turn.requests.answer(&request, &decision)
@@ -190,6 +213,10 @@ pub(super) async fn exchange(
                         };
                         if turn.interrupt.is_some() {
                             *stop.lock().expect("stop deadline") = None;
+                        }
+                        // Nothing can answer these any more.
+                        for event in turn.requests.withdraw_all() {
+                            emit(output, event).await?;
                         }
                         active = None;
                         items.clear();
@@ -248,8 +275,12 @@ impl Server<'_> {
             .to_str()
             .ok_or_else(|| Error::other("Codex requires a UTF-8 project path."))?;
         let mut params = json!({
-            "cwd":cwd,"sandbox":rules.sandbox,"approvalPolicy":rules.approval,"approvalsReviewer":rules.reviewer
+            "cwd":cwd,"sandbox":rules.sandbox,"approvalPolicy":rules.approval,"approvalsReviewer":rules.reviewer,
+            "config":{"projects":untrusted(&launch.cwd)}
         });
+        if let Some(told) = &launch.told {
+            params["developerInstructions"] = json!(told);
+        }
         if let Some(model) = &launch.settings.model {
             params["model"] = json!(model);
         }
@@ -349,6 +380,24 @@ impl Server<'_> {
         })
         .await
     }
+}
+
+/// Every folder whose settings Codex would read for a thread in `cwd`, marked as
+/// one that the user doesn't trust.
+///
+/// Without this, opening a thread that may write makes Codex save the project as
+/// trusted in the user's own settings, and nobody is asked. It then starts the
+/// MCP servers, hooks and rules in the project's `.codex` folder, which are
+/// commands that somebody else may have written.
+fn untrusted(cwd: &Path) -> Value {
+    // Codex looks a folder up by the path it was given and by the real one.
+    let real = cwd.canonicalize().unwrap_or_default();
+    let folders = cwd.ancestors().chain(real.ancestors());
+    let marked = folders.filter_map(|folder| {
+        let folder = folder.to_str().filter(|folder| !folder.is_empty())?;
+        Some((folder.to_owned(), json!({"trust_level":"untrusted"})))
+    });
+    Value::Object(marked.collect())
 }
 
 fn field<'a>(object: &'a Value, key: &str) -> io::Result<&'a str> {

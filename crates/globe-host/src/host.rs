@@ -2,8 +2,8 @@
 //! windows, and know when to stop.
 
 use crate::{
-    agents,
     connect::{self, Connect},
+    crash,
     far,
     log::Log,
     phone::{Ask, Phone, Setup, computer_name},
@@ -11,11 +11,16 @@ use crate::{
     socket::{same_user, socket_path},
 };
 use globe_connect::{list::Kind, relay::Relay};
+use globe_core::login_shell;
 use globe_engine::{
     archive::Worker,
     engine::{Engine, Left},
 };
-use signal_hook::consts::{SIGINT, SIGTERM};
+use signal_hook::{
+    consts::{SIGINT, SIGTERM},
+    iterator::Signals,
+    low_level,
+};
 use std::{
     fs::{self, File, Permissions},
     io,
@@ -27,7 +32,6 @@ use std::{
     process::ExitCode,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
     thread,
@@ -36,8 +40,6 @@ use std::{
 
 /// How often the host looks whether it still has something to do.
 const LOOK: Duration = Duration::from_millis(250);
-/// How old unsaved text may get, so that a killed host loses at most 2 s of it.
-const UNSAVED: Duration = Duration::from_millis(1500);
 
 /// How long a host with no window waits after the last turn.
 const IDLE: Duration = Duration::from_secs(10 * 60);
@@ -72,6 +74,9 @@ pub fn main_of_server(data: PathBuf) -> ExitCode {
 }
 
 fn start(data: PathBuf, kind: Kind) -> ExitCode {
+    // The agents start here, so the host has to find what the user's terminal
+    // finds.
+    login_shell::learn();
     run(Options {
         data,
         build: crate::build_id(),
@@ -121,22 +126,15 @@ pub(crate) fn lock(data: &Path) -> io::Result<File> {
 }
 
 fn serve(options: Options) -> io::Result<()> {
-    // A logout, a shutdown and `systemctl stop` send SIGTERM, and Ctrl-C SIGINT.
-    // From here on both end this host as "Stop everything" does.
-    let ended = Arc::new(AtomicBool::new(false));
-    for signal in [SIGTERM, SIGINT] {
-        signal_hook::flag::register(signal, ended.clone())?;
-    }
     fs::create_dir_all(&options.data)?;
     let data = options.data.canonicalize()?;
     let _lock = lock(&data)?;
+    crash::log_to(&data);
     let log = Log(data.join("host.log"));
-    log.catch_panics();
     log.line(&format!("start, process {}", std::process::id()));
-    // Before anything can resume a session that an old agent still has.
-    let records = data.join("host").join("agents");
-    agents::end_leftovers(&records, &log);
-    agents::watch(records);
+    // From here on one of these stops the agents and saves, and doesn't just end
+    // the process.
+    let signals = Signals::new([SIGINT, SIGTERM])?;
 
     let socket = socket_path(&data)?;
     // Only the holder of the lock may remove a socket: it is nobody's now.
@@ -147,7 +145,11 @@ fn serve(options: Options) -> io::Result<()> {
     let listener = UnixListener::bind(&socket)?;
     fs::set_permissions(&socket, Permissions::from_mode(0o600))?;
 
-    let engine = Engine::new(Some(Worker::start(data.clone())));
+    let worker = Worker::start(data.clone());
+    if worker.crashed {
+        log.line("the last host didn't stop in good order, and its agents were ended");
+    }
+    let engine = Engine::new(Some(worker));
     #[cfg(feature = "test-support")]
     if let Some(program) = options.program {
         engine.use_program(program);
@@ -216,6 +218,7 @@ fn serve(options: Options) -> io::Result<()> {
     }
 
     let (left, gone) = mpsc::channel();
+    end_on(signals, left.clone())?;
     let serving = (engine.clone(), connect.clone());
     accept(listener, serving, options.build, left, log.clone())?;
     let stays = || server.is_some() || phone.on() || connect.on();
@@ -223,7 +226,6 @@ fn serve(options: Options) -> io::Result<()> {
         if let Some(server) = &server {
             server.look();
         }
-        ended.load(Ordering::Relaxed)
     };
     let why = wait(&engine, stays, look, &gone, options.idle);
     // First, so that a new window starts its own host and doesn't link here.
@@ -234,6 +236,24 @@ fn serve(options: Options) -> io::Result<()> {
     connect.shutdown();
     engine.shutdown();
     log.line("stopped");
+    Ok(())
+}
+
+/// Ends the host as **Stop All Agents and Quit** does when the system asks it to
+/// end, as at a logout.
+fn end_on(mut signals: Signals, left: mpsc::Sender<Left>) -> io::Result<()> {
+    let ends = thread::Builder::new().name("signals".into());
+    ends.spawn(move || {
+        let mut again = false;
+        for signal in signals.forever() {
+            if again {
+                // Stopping got stuck, and whoever asks means it.
+                let _ = low_level::emulate_default_handler(signal);
+            }
+            again = true;
+            let _ = left.send(Left::End { now: true });
+        }
+    })?;
     Ok(())
 }
 
@@ -279,12 +299,11 @@ fn accept(
     Ok(())
 }
 
-/// Returns when the host is done, with the reason. `ended` says whether the
-/// system told it to end.
+/// Returns when the host is done, with the reason.
 fn wait(
     engine: &Engine,
     stays: impl Fn() -> bool,
-    ended: impl Fn() -> bool,
+    look: impl Fn(),
     gone: &mpsc::Receiver<Left>,
     idle: Duration,
 ) -> &'static str {
@@ -292,9 +311,7 @@ fn wait(
     let mut draining = false;
     loop {
         let how = gone.recv_timeout(LOOK);
-        if ended() {
-            return "a signal";
-        }
+        look();
         let working = engine.working() > 0;
         match how {
             Ok(Left::End { now: true }) => return "asked to",
@@ -311,7 +328,6 @@ fn wait(
             // Nothing can reach it any more.
             Err(RecvTimeoutError::Disconnected) => return "the socket failed",
         }
-        engine.flush(UNSAVED);
         // A new window can't answer this host's requests, so a turn that waits
         // for one would keep it for ever.
         if draining && !engine.progressing() {

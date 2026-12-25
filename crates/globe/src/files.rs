@@ -1,182 +1,391 @@
-//! Explorer, mentions and quick-open share one relative path format.
-use ignore::WalkBuilder;
-use rustix::fs::{Mode, OFlags, open, openat};
+//! The one list of a project's files. Files, `@`, the command bar and the
+//! project graph all read it, so a file is in all of them or in none.
+mod folder;
+pub(crate) mod preview;
+#[cfg(test)]
+mod tests;
+mod walk;
+
+use crate::search::{self, Key};
+pub(crate) use folder::{Edited, Folder, Follow, Need};
+use globe_core::git;
 use std::{
-    fs::File,
-    io::{self, Read},
-    path::{Component, Path, PathBuf},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
 };
 
-pub const MAX_FILES: usize = 20_000;
-const PREVIEW_BYTES: usize = 128 * 1024;
+/// The most files a list holds. Searching this many still takes milliseconds.
+pub(crate) const MAX_FILES: usize = 100_000;
+/// Beyond this many new names, listing the whole folder again costs less.
+const MAX_LOOKUPS: usize = 100;
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "callers scan on a background thread"
-)]
-pub fn scan(root: &Path) -> Result<Vec<PathBuf>, String> {
+/// The files of one folder. Every path is relative to it.
+#[derive(Default)]
+pub(crate) struct Listing {
+    /// Files and links, sorted.
+    pub paths: Vec<PathBuf>,
+    /// Where each link leads. Globe names links and doesn't follow them.
+    pub links: BTreeMap<PathBuf, PathBuf>,
+    /// Whether the folder has more files than are listed.
+    limited: bool,
+    /// Whether Git made the list. Only then do names with a dot belong in it.
+    git: bool,
+    /// Ignored files and folders. Nothing that happens there changes the list.
+    skipped: HashSet<PathBuf>,
+    /// Repositories inside this one, which Git lists separately.
+    repositories: Vec<PathBuf>,
+    keys: OnceLock<Vec<[Key; 2]>>,
+}
+
+/// What a change on disk means for a list.
+#[derive(Debug, PartialEq, Eq)]
+enum Touch {
+    Nothing,
+    /// A listed file, which may only have new contents.
+    File,
+    /// Something new or renamed. Look at this path and what is below it.
+    Below(PathBuf),
+    Everything,
+}
+
+impl PartialEq for Listing {
+    /// Whether both show the same.
+    fn eq(&self, other: &Self) -> bool {
+        self.limited == other.limited && self.links == other.links && self.paths == other.paths
+    }
+}
+
+impl Listing {
+    /// Lists everything. Slow in a large folder, so call it in the background.
+    pub fn of(root: &Path) -> Result<Self, String> {
+        open(root)?;
+        if in_git(root)
+            && let Ok(listing) = Self::from_git(root, &[], 0)
+        {
+            return Ok(listing.finish(MAX_FILES));
+        }
+        walk::walk(root, &[PathBuf::new()], MAX_FILES)
+    }
+
+    /// What Git's index holds, which is most of the list and takes no time.
+    fn indexed(root: &Path) -> Option<Self> {
+        open(root).ok()?;
+        let tracked = in_git(root).then(|| git::tracked(root, &[]).ok())??;
+        let mut listing = Self {
+            git: true,
+            ..Self::default()
+        };
+        listing.paths = tracked.files;
+        Some(listing.finish(MAX_FILES))
+    }
+
+    fn from_git(root: &Path, within: &[PathBuf], depth: usize) -> Result<Self, String> {
+        let tracked = git::tracked(root, within)?;
+        let rest = git::untracked(root, within)?;
+        let gone: HashSet<_> = rest.gone.into_iter().collect();
+        let mut listing = Self {
+            git: true,
+            skipped: rest.ignored.into_iter().collect(),
+            repositories: tracked.repositories,
+            ..Self::default()
+        };
+        let indexed = tracked.files.into_iter().filter(|p| !gone.contains(p));
+        listing.paths.extend(indexed);
+        let mut links = tracked.links;
+        let mut output = HashMap::new();
+        for path in rest.new {
+            // Nobody wrote an ignore file yet, and `npm install` has run.
+            if let Some(folder) = walk::output_above(root, &path, &mut output) {
+                listing.skipped.insert(folder);
+                continue;
+            }
+            match fs::symlink_metadata(root.join(&path)).map(|file| file.file_type()) {
+                Ok(kind) if kind.is_dir() => listing.repositories.push(path),
+                Ok(kind) if kind.is_symlink() => links.push(path),
+                Ok(kind) if kind.is_file() => listing.paths.push(path),
+                _ => {}
+            }
+        }
+        for link in links {
+            if let Ok(target) = fs::read_link(root.join(&link)) {
+                listing.paths.push(link.clone());
+                listing.links.insert(link, target);
+            }
+        }
+        for inner in listing.repositories.clone() {
+            let folder = root.join(&inner);
+            // A submodule that was never fetched is an empty folder.
+            if depth < 3
+                && folder.join(".git").symlink_metadata().is_ok()
+                && let Ok(found) = Self::from_git(&folder, &[], depth + 1)
+            {
+                listing.take_in(found, &inner);
+            }
+        }
+        Ok(listing)
+    }
+
+    /// Adds what was found in the folder `inner`.
+    fn take_in(&mut self, found: Self, inner: &Path) {
+        let place = |path: PathBuf| inner.join(path);
+        self.paths.extend(found.paths.into_iter().map(place));
+        self.skipped.extend(found.skipped.into_iter().map(place));
+        let links = found.links.into_iter();
+        self.links.extend(links.map(|(l, to)| (place(l), to)));
+        self.limited |= found.limited;
+    }
+
+    /// Leaves out what no list shows, sorts, and keeps to the limit.
+    fn finish(mut self, most: usize) -> Self {
+        let git = self.git;
+        self.paths.retain(|path| {
+            !hidden(path, git) && path.to_str().is_some_and(|s| !s.contains(char::is_control))
+        });
+        if self.paths.len() > most {
+            self.limited = true;
+            self.paths = fair(std::mem::take(&mut self.paths), most);
+        }
+        self.paths.sort_unstable();
+        self.paths.dedup();
+        self
+    }
+
+    /// The same list with only the paths in `below` looked at again.
+    fn patched(&self, root: &Path, below: &BTreeSet<PathBuf>) -> Result<Self, String> {
+        let there = |path: &&PathBuf| root.join(path).symlink_metadata().is_ok();
+        let there: Vec<_> = below.iter().filter(there).cloned().collect();
+        if there.len() > MAX_LOOKUPS {
+            return Self::of(root);
+        }
+        let mut next = Self {
+            paths: self.paths.clone(),
+            links: self.links.clone(),
+            limited: self.limited,
+            git: self.git,
+            skipped: self.skipped.clone(),
+            repositories: self.repositories.clone(),
+            keys: OnceLock::new(),
+        };
+        for path in below {
+            let range = next.range(path);
+            next.paths.drain(range);
+            next.links.retain(|link, _| !link.starts_with(path));
+        }
+        if !there.is_empty() {
+            let found = match self.git {
+                true => Self::from_git(root, &there, 0)?,
+                false => walk::walk(root, &there, MAX_FILES)?,
+            };
+            next.repositories.extend(found.repositories.iter().cloned());
+            next.take_in(found, Path::new(""));
+        }
+        Ok(next.finish(MAX_FILES))
+    }
+
+    /// Where `path` and everything below it is in the list.
+    fn range(&self, path: &Path) -> std::ops::Range<usize> {
+        let start = self.paths.partition_point(|other| other.as_path() < path);
+        let below = self.paths[start..].partition_point(|other| other.starts_with(path));
+        start..start + below
+    }
+
+    fn touches(&self, path: &Path) -> Touch {
+        if path.as_os_str().is_empty() || path.ends_with(".git/info/exclude") {
+            return Touch::Everything;
+        }
+        if path.ancestors().any(|above| self.skipped.contains(above)) {
+            return Touch::Nothing;
+        }
+        if path.iter().any(|name| name == ".git") {
+            return Touch::Nothing;
+        }
+        // These are hidden without Git, but they decide what else is listed.
+        if path.ends_with(".gitignore") || path.ends_with(".ignore") {
+            return Touch::Everything;
+        }
+        if hidden(path, self.git) {
+            return Touch::Nothing;
+        }
+        if self
+            .repositories
+            .iter()
+            .any(|inner| path.starts_with(inner))
+        {
+            return Touch::Everything;
+        }
+        if self
+            .paths
+            .binary_search_by(|p| p.as_path().cmp(path))
+            .is_ok()
+        {
+            return Touch::File;
+        }
+        let mut above: Vec<_> = path.ancestors().collect();
+        // The first is the folder itself, which is always there.
+        above.pop();
+        let new = above.into_iter().rev().find(|p| self.range(p).is_empty());
+        Touch::Below(new.unwrap_or(path).to_owned())
+    }
+
+    /// What to tell the user where a file could be missing.
+    pub fn limit(&self) -> Option<String> {
+        self.limited.then(|| {
+            let shown = count(self.paths.len());
+            format!("This folder has more than {shown} files. Some are not listed.")
+        })
+    }
+
+    /// The best matches first. The first search prepares the names, so call it
+    /// in the background.
+    pub fn find(&self, query: &Key) -> Vec<PathBuf> {
+        let keys = self.keys.get_or_init(|| {
+            let key = |path: &PathBuf| {
+                let name = path.file_name().unwrap_or_default();
+                [name.to_string_lossy(), path.to_string_lossy()].map(|text| Key::new(&text))
+            };
+            self.paths.iter().map(key).collect()
+        });
+        let ranked = keys.iter().enumerate().filter_map(|(i, [name, whole])| {
+            let rank = search::rank(query, name, whole)?;
+            Some((rank, i))
+        });
+        let mut ranked: Vec<_> = ranked.collect();
+        ranked.sort_unstable();
+        ranked
+            .into_iter()
+            .map(|(_, i)| self.paths[i].clone())
+            .collect()
+    }
+}
+
+/// What changed, and the list after it.
+struct Look {
+    listing: Arc<Listing>,
+    /// Files that are new or may have new contents. Nothing if any file may.
+    edited: Option<Vec<PathBuf>>,
+}
+
+/// Brings `old` up to date after changes to `paths`, or to anything if `None`.
+fn look(
+    root: &Path,
+    old: Option<&Arc<Listing>>,
+    paths: Option<BTreeSet<PathBuf>>,
+) -> Result<Look, String> {
+    let whole = || {
+        Ok(Look {
+            listing: Arc::new(Listing::of(root)?),
+            edited: None,
+        })
+    };
+    let (Some(old), Some(paths)) = (old, paths) else {
+        return whole();
+    };
+    let mut edited = Vec::new();
+    let mut below = BTreeSet::new();
+    for path in paths {
+        match old.touches(&path) {
+            Touch::Nothing => {}
+            Touch::Everything => return whole(),
+            Touch::Below(path) => _ = below.insert(path),
+            Touch::File => match root.join(&path).symlink_metadata() {
+                // A link can lead somewhere else, which costs nothing to check.
+                Ok(file) if file.is_file() && !old.links.contains_key(&path) => edited.push(path),
+                _ => _ = below.insert(path),
+            },
+        }
+    }
+    below = below
+        .iter()
+        .filter(|path| !path.ancestors().skip(1).any(|above| below.contains(above)))
+        .cloned()
+        .collect();
+    let listing = match below.is_empty() {
+        true => old.clone(),
+        false => Arc::new(old.patched(root, &below)?),
+    };
+    for path in &below {
+        edited.extend_from_slice(&listing.paths[listing.range(path)]);
+    }
+    Ok(Look {
+        listing,
+        edited: Some(edited),
+    })
+}
+
+fn open(root: &Path) -> Result<(), String> {
     if !root.is_dir() || root.is_symlink() {
         return Err("The working folder is unavailable.".into());
     }
-    let mut paths = Vec::new();
-    let walk = WalkBuilder::new(root)
-        // Inside a repository, stop at its root like Git does. A folder outside Git
-        // still honors its own ignore files.
-        .require_git(globe_core::git::checkout_root(root).is_some())
-        .sort_by_file_name(|a, b| a.cmp(b))
-        .filter_entry(|e| {
-            if e.depth() == 0 {
-                return true;
-            }
-            let name = e.file_name().to_string_lossy();
-            !name.starts_with('.')
-                && !matches!(
-                    &*name,
-                    "node_modules" | "target" | "DerivedData" | "__pycache__"
-                )
-        })
-        .build();
-    for entry in walk {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(e) if e.depth() == Some(0) => {
-                return Err(format!("Couldn’t list the folder. {e}"));
-            }
-            // One unreadable subfolder should not hide the rest.
-            Err(_) => continue,
+    let list = fs::read_dir(root);
+    list.map_err(|e| format!("Couldn’t list the folder. {e}"))?;
+    Ok(())
+}
+
+#[expect(clippy::disallowed_methods, reason = "callers run in the background")]
+fn in_git(root: &Path) -> bool {
+    git::checkout_root(root).is_some()
+}
+
+/// Files that Globe never names. Git lists `.github`, but also a `.env` that
+/// someone forgot to ignore.
+fn hidden(path: &Path, git: bool) -> bool {
+    if !git {
+        return path
+            .iter()
+            .any(|name| name.as_encoded_bytes().starts_with(b"."));
+    }
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let example = [".example", ".sample", ".template"];
+    let secret = name == ".env" || name == ".envrc" || name.starts_with(".env.");
+    name == ".DS_Store" || secret && !example.iter().any(|end| name.ends_with(end))
+}
+
+/// Picks `most` files so that every part of a project is there: files near the
+/// root first, and a file from each folder before the second one from any.
+fn fair(mut files: Vec<PathBuf>, most: usize) -> Vec<PathBuf> {
+    files.sort_unstable();
+    let mut turns = HashMap::<PathBuf, usize>::new();
+    let ranked = files.into_iter().map(|path| {
+        let folder = path.parent().unwrap_or(Path::new(""));
+        let turn = match turns.get_mut(folder) {
+            Some(turn) => turn,
+            None => turns.entry(folder.to_owned()).or_default(),
         };
-        if entry.file_type().is_some_and(|t| t.is_file())
-            && let Ok(path) = entry.path().strip_prefix(root)
-            && path.to_str().is_some_and(|s| !s.contains(char::is_control))
-        {
-            paths.push(path.to_owned());
-            if paths.len() == MAX_FILES {
-                break;
-            }
-        }
+        *turn += 1;
+        ((path.components().count(), *turn), path)
+    });
+    let mut ranked: Vec<_> = ranked.collect();
+    ranked.sort_unstable();
+    let mut picked = Vec::with_capacity(most);
+    for alike in ranked.chunk_by(|(a, _), (b, _)| a == b) {
+        // Where not all of them fit, spread what does over the alphabet.
+        let room = alike.len().min(most - picked.len());
+        let spread = (0..room).map(|k| alike[k * alike.len() / room].1.clone());
+        picked.extend(spread);
     }
-    paths.sort_unstable();
-    Ok(paths)
+    picked
 }
 
-// Walk descriptors instead of reopening a canonical path. Even a directory changed
-// into a symlink after scanning must not redirect a preview outside the checkout.
-fn open_relative(root: &Path, path: &Path) -> io::Result<File> {
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
-    let mut dir = open(root, flags | OFlags::DIRECTORY, Mode::empty())?;
-    let mut components = path.components().peekable();
-    while let Some(Component::Normal(name)) = components.next() {
-        if components.peek().is_none() {
-            let file = File::from(openat(&dir, name, flags, Mode::empty())?);
-            if file.metadata()?.is_file() {
-                return Ok(file);
-            }
-            break;
+/// A number as people read it, such as 40,012.
+pub(crate) fn count(n: usize) -> String {
+    let digits = n.to_string();
+    let mut text = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            text.push(',');
         }
-        dir = openat(&dir, name, flags | OFlags::DIRECTORY, Mode::empty())?;
+        text.push(digit);
     }
-    Err(io::Error::other(
-        "Choose a regular file inside this folder.",
-    ))
+    text
 }
 
-pub fn preview(root: &Path, relative: &Path) -> Result<String, String> {
-    let mut bytes = Vec::new();
-    open_relative(root, relative)
-        .and_then(|file| file.take(PREVIEW_BYTES as u64 + 1).read_to_end(&mut bytes))
-        .map_err(|e| format!("Couldn’t open the file. {e}"))?;
-    let truncated = bytes.len() > PREVIEW_BYTES;
-    bytes.truncate(PREVIEW_BYTES);
-    let binary = "Preview supports UTF-8 text files only.";
-    if bytes.contains(&0) {
-        return Err(binary.into());
-    }
-    if let Err(error) = std::str::from_utf8(&bytes) {
-        if !truncated || error.error_len().is_some() {
-            return Err(binary.into());
-        }
-        bytes.truncate(error.valid_up_to());
-    }
-    let mut text = String::from_utf8(bytes).map_err(|_| binary)?;
-    if truncated {
-        text.push_str("\n… Preview limited to 128 KiB.");
-    }
-    Ok(text)
-}
-
-pub fn mention(path: &Path) -> String {
+pub(crate) fn mention(path: &Path) -> String {
     let name = path.to_string_lossy();
     if name.contains(char::is_whitespace) || name.contains(['"', '\\']) {
         format!("@{}", serde_json::Value::String(name.into_owned()))
     } else {
         format!("@{name}")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{PREVIEW_BYTES, mention, preview, scan};
-    use std::{
-        fs,
-        os::unix::fs::{PermissionsExt, symlink},
-        path::{Path, PathBuf},
-        process::Command,
-    };
-    #[test]
-    fn ignored_hidden_and_redirected_files_stay_out() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().join("repo");
-        fs::create_dir_all(root.join("src")).unwrap();
-        fs::write(root.join(".gitignore"), "deps\n").unwrap();
-        fs::write(root.join("deps"), "ignored").unwrap();
-        fs::write(root.join(".env"), "private").unwrap();
-        fs::write(root.join("src/my file"), "plain").unwrap();
-        symlink("src/my file", root.join("redirect")).unwrap();
-        assert_eq!(scan(&root).unwrap(), [PathBuf::from("src/my file")]);
-        assert_eq!(mention(Path::new("src/my file")), r#"@"src/my file""#);
-        assert_eq!(preview(&root, Path::new("src/my file")).unwrap(), "plain");
-        assert!(preview(&root, Path::new("redirect")).is_err());
-        fs::rename(root.join("src"), tmp.path().join("moved")).unwrap();
-        symlink(tmp.path().join("moved"), root.join("src")).unwrap();
-        for path in ["src/my file", "../moved/my file", "/etc/hosts", "src"] {
-            assert!(preview(&root, Path::new(path)).is_err());
-        }
-    }
-    #[test]
-    fn an_unreadable_folder_leaves_the_other_files_listed() {
-        let tmp = tempfile::tempdir().unwrap();
-        fs::write(tmp.path().join("main.rs"), "").unwrap();
-        let locked = tmp.path().join("database");
-        fs::create_dir(&locked).unwrap();
-        let unlocked = fs::metadata(&locked).unwrap().permissions();
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-        let files = scan(tmp.path());
-        fs::set_permissions(&locked, unlocked).unwrap();
-        assert_eq!(files.unwrap(), [PathBuf::from("main.rs")]);
-    }
-    #[test]
-    fn ignore_rules_above_a_repository_do_not_hide_its_files() {
-        let home = tempfile::tempdir().unwrap();
-        fs::write(home.path().join(".gitignore"), "*\n").unwrap();
-        let repo = home.path().join("repo");
-        let init = Command::new("/usr/bin/git")
-            .args(["init", "-q"])
-            .arg(&repo)
-            .status();
-        assert!(init.unwrap().success());
-        fs::write(repo.join(".gitignore"), "build\n").unwrap();
-        for file in ["main.rs", "build"] {
-            fs::write(repo.join(file), "").unwrap();
-        }
-        assert_eq!(scan(&repo).unwrap(), [PathBuf::from("main.rs")]);
-    }
-    #[test]
-    fn preview_rejects_binary_and_truncates_at_utf8_boundary() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = Path::new("file");
-        fs::write(tmp.path().join(path), [0, 1]).unwrap();
-        assert!(preview(tmp.path(), path).is_err());
-        fs::write(tmp.path().join(path), "a".repeat(PREVIEW_BYTES - 1) + "本").unwrap();
-        assert!(preview(tmp.path(), path).unwrap().ends_with("128 KiB."));
     }
 }

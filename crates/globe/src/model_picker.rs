@@ -4,12 +4,13 @@ use crate::{
     accounts::Provider,
     computer::{self, Computer},
     effort::{self, Fade, Gauge},
-    logo,
+    glyph, logo,
     models::{self, Entry, Group, Model, State, engine::Catalog},
     motion::reduce_motion,
     press::{Fixed, Press},
-    theme::{Accent, ON_ACCENT},
+    ui::{self, ACCENT, ON_ACCENT, button},
 };
+use globe_core::runtime::ACCOUNTS;
 use gpui::{prelude::*, *};
 use gpui_component::input::{
     Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveLeft, MoveRight,
@@ -30,12 +31,13 @@ const INSET: Pixels = px(6.);
 const CORNER: Pixels = px(16.);
 /// Space kept between the popover and the window's edge.
 const MARGIN: Pixels = px(8.);
-const MUTED: u32 = 0x928e9f;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Picked {
     Model(Model),
     Effort(String),
+    /// An agent is missing, and the user wants to set it up.
+    Accounts,
     /// Close the panel. Everything picked before this already applies.
     Done,
 }
@@ -307,7 +309,6 @@ impl ModelPicker {
             Some(computer) => cx.observe(computer, |this, _, cx| this.reload(cx)).detach(),
             None => cx.observe_global::<models::Catalog>(Self::reload).detach(),
         }
-        cx.observe_global::<Accent>(|_, cx| cx.notify()).detach();
         let mut picker = Self {
             search,
             current,
@@ -657,7 +658,7 @@ impl ModelPicker {
                 self.press(line.id(format!("typed {model:?}")), model, picker)
                     .debug_selector(move || format!("model-typed-{place}"))
                     .aria_label(label.clone())
-                    .when(on, |el| el.bg(rgba(0xffffff12)))
+                    .when(on, |el| el.bg(ui::HOVER))
                     .child(logo::mark(model.provider, px(16.)))
                     .child(div().min_w_0().truncate().child(label))
                     .into_any_element()
@@ -666,14 +667,36 @@ impl ModelPicker {
                 .items_end()
                 .pb(px(6.))
                 .text_size(px(12.))
-                .text_color(rgb(MUTED))
+                .text_color(ui::MUTED)
                 .child(name.clone())
                 .into_any_element(),
             Kind::Note(provider, text) => line
                 .debug_selector(|| "model-note".into())
-                .text_color(rgb(MUTED))
+                .text_color(ui::MUTED)
                 .children(provider.map(|provider| logo::mark(provider, px(16.))))
-                .child(div().min_w_0().truncate().child(*text))
+                .map(|line| match text.split_once(" Open ") {
+                    Some((what, _)) if text.contains(ACCOUNTS) => {
+                        let picker = picker.downgrade();
+                        // Its logo alone doesn't tell everyone whose it is.
+                        let what = what.trim_end_matches('.');
+                        let what = match provider {
+                            Some(provider) => format!("{} · {what}", provider.name()),
+                            None => what.to_owned(),
+                        };
+                        line.child(div().min_w_0().flex_1().truncate().child(what))
+                            .child(
+                                button("model-accounts", "Set up…")
+                                    .small()
+                                    .tip("Open Accounts")
+                                    .acts_on(Fixed)
+                                    .on_click(move |_, _, cx| {
+                                        let _ =
+                                            picker.update(cx, |_, cx| cx.emit(Picked::Accounts));
+                                    }),
+                            )
+                    }
+                    _ => line.child(div().min_w_0().truncate().child(*text)),
+                })
                 .into_any_element(),
         };
         div()
@@ -689,7 +712,7 @@ impl ModelPicker {
                         .left(px(9.))
                         .right(px(9.))
                         .h(px(1.))
-                        .bg(rgba(0xffffff14)),
+                        .bg(ui::BORDER),
                 )
             })
             .child(line)
@@ -721,7 +744,6 @@ impl ModelPicker {
         let newest = &family.versions[0];
         let provider = newest.model.provider;
         let current = canonical(self.catalog(cx), &self.current);
-        let accent = cx.global::<Accent>().0;
         let held = |version: &Version| self.target() == Some(&version.model);
         let row_held = family.versions.iter().any(held);
         let chip = |el: Stateful<Div>, version: &Version| {
@@ -737,11 +759,11 @@ impl ModelPicker {
                 .justify_center()
                 .rounded(px(7.))
                 .when(held(version) && !is_current, |el| {
-                    el.bg(rgba(0xffffff1f)).text_color(rgb(0xf0edf7))
+                    el.bg(ui::SELECTED).text_color(ui::STRONG)
                 })
                 .when(is_current, |el| {
-                    el.bg(accent)
-                        .text_color(rgb(ON_ACCENT))
+                    el.bg(ACCENT)
+                        .text_color(ON_ACCENT)
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(
                             div()
@@ -757,7 +779,7 @@ impl ModelPicker {
                 &newest.model,
                 picker,
             )
-            .when(row_held, |el| el.bg(rgba(0xffffff0e)))
+            .when(row_held, |el| el.bg(ui::HOVER))
             .child(logo::mark(provider, px(16.)));
         if newest.number.is_none() {
             // The name is the only thing to mark, so it stands in for the version.
@@ -781,7 +803,7 @@ impl ModelPicker {
                 // Wide enough for a bold number, so choosing one does not push the others along.
                 .min_w(px(33.))
                 .text_size(px(12.5))
-                .text_color(rgb(if i == 0 { 0xdcd8e7 } else { MUTED }));
+                .text_color(if i == 0 { ui::TEXT } else { ui::MUTED });
             chip(self.press(el, &version.model, picker), version).children(version.number.clone())
         });
         line.child(
@@ -836,7 +858,7 @@ impl ModelPicker {
                             .debug_selector(|| "effort-none".into())
                             .text_center()
                             .text_size(px(12.5))
-                            .text_color(rgb(MUTED))
+                            .text_color(ui::MUTED)
                             .child(reason),
                     ),
                 );
@@ -865,7 +887,7 @@ impl ModelPicker {
                 let _ = picker.update(cx, |this, cx| this.turn(up, cx));
             }
         };
-        let slider = effort::track(&gauge, dial.fade, cx)
+        let slider = effort::track(&gauge, dial.fade)
             .id("effort-slider")
             .debug_selector(|| "effort-slider".into())
             .role(Role::Slider)
@@ -927,7 +949,7 @@ impl ModelPicker {
                         .items_center()
                         .pl(px(15.))
                         .text_size(px(12.))
-                        .text_color(rgb(if self.on_effort { 0xdcd8e7 } else { MUTED }))
+                        .text_color(if self.on_effort { ui::TEXT } else { ui::MUTED })
                         .child("Effort"),
                 )
                 .child(slider),
@@ -1008,19 +1030,15 @@ impl Render for ModelPicker {
                             .flex()
                             .items_center()
                             .pl(px(15.))
-                            .child(
-                                svg()
-                                    .data(include_bytes!("../../../assets/search.svg"))
-                                    .size(px(15.))
-                                    .flex_shrink_0()
-                                    .text_color(rgb(MUTED)),
-                            )
+                            .child(glyph::SEARCH.draw(px(16.), ui::MUTED))
                             .child(
                                 div().flex_1().min_w_0().child(
                                     Input::new(&self.search)
                                         .appearance(false)
                                         .bordered(false)
                                         .cleanable(true)
+                                        // As the rest of the panel, at any text size.
+                                        .text_size(px(14.))
                                         .aria_label("Search or type a model ID"),
                                 ),
                             ),

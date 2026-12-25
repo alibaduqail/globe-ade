@@ -89,6 +89,8 @@ export type ClientState = {
   /** The threads that are open, by id. */
   open: Readonly<Record<string, ThreadView>>;
   outbox: readonly OutboxItem[];
+  /** Answers and Stops whose result is not known yet. */
+  acts: readonly Act[];
   /** When the computer of `connection` was last heard from. */
   lastContact: number | null;
 };
@@ -584,12 +586,14 @@ export function createClient(deps: ClientDeps) {
         });
       });
     },
-    /**
-     * Ends the pairing with one computer, or without a `key` with the first.
-     * Also puts away one that ended the pairing itself. `confirmed` is false
-     * when the computer still lists this phone. A computer of Globe Connect is
-     * removed with `connect.remove`.
-     */
+    /** Returns whether the computer may have paired this phone already. */
+    cancelPairing(): boolean {
+      if (!attempt) return false;
+      const asked = attempt.member.computer.disconnect();
+      endAttempt(cancelled);
+      return asked;
+    },
+    /** Ends pairing with one computer, or with the first one when no key is supplied. */
     async unpair(key?: unknown): Promise<{ confirmed: boolean }> {
       const paired = [...members.values()].find((one) => one.pairing || one.removed);
       const member = named(key) ?? paired ?? attempt?.member ?? main;

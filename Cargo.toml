@@ -4,9 +4,10 @@ members = ["crates/*"]
 exclude = ["vendor/gpui-rio"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.100"
+license = "MIT"
 publish = false
 
 [workspace.dependencies]
@@ -40,10 +41,17 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
-# globe-server is downloaded over SSH, so it is worth a slow build. A panic must
-# keep unwinding: the host catches one and saves.
+# What people download. Both settings make the program a fifth smaller, and a full build
+# takes no longer. Leave out `strip`, because `crash.log` would lose the names of functions,
+# and `panic = "abort"`, because Globe recovers from an agent's thread that panics. Cargo
+# ignores that one in tests, so none would fail.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# globe-server is downloaded over SSH, so it is worth a slower build. A panic must
+# keep unwinding here too.
 [profile.server]
 inherits = "release"
 strip = true
 lto = true
-codegen-units = 1

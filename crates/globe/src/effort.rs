@@ -2,7 +2,7 @@
 //! the active space's colour. The top of the fill breaks up into pixels.
 use crate::{
     models::{Model, engine::Catalog},
-    theme::{Accent, ON_ACCENT},
+    ui::{self, ACCENT, ON_ACCENT},
 };
 use gpui::{prelude::*, *};
 use std::time::Duration;
@@ -46,13 +46,13 @@ impl Gauge {
 }
 
 /// A small copy of the slider for the button beside a level's name.
-pub(crate) fn glyph(gauge: &Gauge, cx: &App) -> Div {
+pub(crate) fn glyph(gauge: &Gauge) -> Div {
     let (count, lit) = (gauge.levels.len(), gauge.lit());
     div()
         .relative()
         .flex_shrink_0()
-        .w(px(7.))
-        .h(px(14.))
+        .w(ui::pt(7.))
+        .h(ui::pt(14.))
         .rounded(px(2.))
         .bg(rgba(0xffffff2b))
         .when(lit > 0, |el| {
@@ -66,7 +66,7 @@ pub(crate) fn glyph(gauge: &Gauge, cx: &App) -> Div {
                     .min_h(px(3.))
                     .rounded_b(px(2.))
                     .when(lit == count, |el| el.rounded(px(2.)))
-                    .bg(cx.global::<Accent>().0),
+                    .bg(ACCENT),
             )
         })
 }
@@ -125,10 +125,10 @@ pub(crate) struct Fade {
 
 /// The slider's track, with a name for each level. Its fill rises to the current one, and `fade`
 /// starts it from the level that was lit before.
-pub(crate) fn track(gauge: &Gauge, fade: Option<Fade>, cx: &App) -> Div {
+pub(crate) fn track(gauge: &Gauge, fade: Option<Fade>) -> Div {
     let (levels, lit) = (gauge.levels.clone(), gauge.lit());
     let count = levels.len() as f32;
-    let accent = cx.global::<Accent>().0;
+    let accent = Rgba::from(ACCENT);
     let filled = move |el: Div, share: f32| {
         let names = levels.iter().enumerate().rev().map(|(i, level)| {
             let current = i + 1 == lit;
@@ -148,11 +148,11 @@ pub(crate) fn track(gauge: &Gauge, fade: Option<Fade>, cx: &App) -> Div {
                     el.text_size(px(13.)).font_weight(FontWeight::SEMIBOLD)
                 })
                 .map(|el| match (covered, current) {
-                    (true, true) => el.text_color(rgb(ON_ACCENT)),
-                    (true, false) => el.text_color(rgb(ON_ACCENT).opacity(0.8)),
+                    (true, true) => el.text_color(ON_ACCENT),
+                    (true, false) => el.text_color(Rgba::from(ON_ACCENT).opacity(0.8)),
                     (false, _) => el
-                        .text_color(rgb(0xa9a5b5))
-                        .hover(|el| el.text_color(rgb(0xf0edf7))),
+                        .text_color(ui::MUTED)
+                        .hover(|el| el.text_color(ui::STRONG)),
                 })
                 .child(div().min_w_0().truncate().child(name(level)))
         });
@@ -196,11 +196,7 @@ pub(crate) fn track(gauge: &Gauge, fade: Option<Fade>, cx: &App) -> Div {
         }
         _ => filled(track, now).into_any_element(),
     };
-    div()
-        .relative()
-        .rounded(CORNER)
-        .bg(rgba(0xffffff0f))
-        .child(track)
+    div().relative().rounded(CORNER).bg(ui::HOVER).child(track)
 }
 
 #[cfg(test)]

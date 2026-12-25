@@ -1,5 +1,5 @@
 //! Which model and effort the next prompt goes to.
-use super::{Refusal, Thread};
+use super::{Refusal, Thread, counted};
 use crate::{
     accounts::Provider,
     models::{Catalog, Model},
@@ -54,11 +54,22 @@ impl Thread {
         new
     }
 
+    /// Whether the project's own instructions reach the agent, if the user has said.
+    pub fn instructions(&self) -> Option<bool> {
+        self.instructions
+    }
+
+    /// The space's answer, which counts from the next prompt, or with Codex for a new
+    /// thread. Returns whether it is another one.
+    pub fn set_instructions(&mut self, answer: Option<bool>) -> bool {
+        std::mem::replace(&mut self.instructions, answer) != answer
+    }
+
     pub fn set_model(&mut self, catalog: &Catalog, model: Model) {
         let old = self.model(catalog);
         self.record.model = Some(model.clone());
         if model != old {
-            self.queue.paused = true;
+            self.record.queue.paused = true;
         }
         self.selected();
     }
@@ -75,14 +86,14 @@ impl Thread {
     }
 
     fn selected(&mut self) {
-        self.error = None;
+        self.clear_error();
         self.save();
         self.changed();
     }
 
     /// Forgets the provider session of the turn at `index`, if it is still the last one.
     pub fn start_fresh(&mut self, index: usize) -> Result<(), Refusal> {
-        if self.busy() {
+        if self.at_work() {
             return Err(Refusal::Busy);
         }
         if self.record.sources.last_key_value().map(|(i, _)| *i) != Some(index) {
@@ -92,7 +103,7 @@ impl Thread {
             source.session = None;
         }
         self.agent = None;
-        self.error = None;
+        self.clear_error();
         self.lost = false;
         self.save();
         Ok(())
@@ -110,6 +121,10 @@ impl Thread {
             context.push_str("Request: ");
             context.push_str(prompt);
             context.push('\n');
+        }
+        if !last.pictures.is_empty() {
+            let pictures = counted(last.pictures.len());
+            context.push_str(&format!("(It came with {pictures}, not included here.)\n"));
         }
         for item in &last.items {
             if let ItemContent::Text(reply) = &item.content {

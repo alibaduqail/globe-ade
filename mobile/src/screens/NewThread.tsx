@@ -94,7 +94,7 @@ export function NewThreadScreen({
   }
 
   function start() {
-    if (!space || !settings) return;
+    if (!space || !settings || !typed.current.trim()) return;
     const send = () => {
       setProblem(null);
       try {
@@ -225,7 +225,7 @@ export function NewThreadScreen({
               : bypass
                 ? 'Start with Bypass permissions'
                 : 'Start the thread',
-            disabled: !connected || !settings || !text.trim() || waiting,
+            disabled: !connected || !settings || waiting,
             press: start,
           }}
         />

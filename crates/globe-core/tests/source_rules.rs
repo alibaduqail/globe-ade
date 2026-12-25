@@ -47,6 +47,21 @@ const RULES: &[Rule] = &[
         instead: "Name the real value, such as `models::name`. The owner rejected \"Default\" labels twice.",
     },
     Rule {
+        text: "\"Menlo\"",
+        owners: &[],
+        instead: "Use `ui::code`, the font for code that this computer has. Only macOS has Menlo.",
+    },
+    Rule {
+        text: "\"Show in ",
+        owners: &["globe/src/open.rs"],
+        instead: "Use `open::SHOW`, the one name of the system's file manager.",
+    },
+    Rule {
+        text: "\"Show folder",
+        owners: &[],
+        instead: "Use `open::SHOW`, the one name of the system's file manager.",
+    },
+    Rule {
         text: "from_mode(0o7",
         owners: &[],
         instead: "Use `globe_testing::script`. Linux can refuse to run a script that a test wrote itself.",

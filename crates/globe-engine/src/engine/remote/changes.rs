@@ -4,7 +4,7 @@
 
 use crate::engine::ThreadHandle;
 use async_channel::Receiver;
-use globe_core::git::{self, Change, Lines, Target};
+use globe_core::git::{self, Change, Target};
 use globe_protocol::limits::{CHANGED_FILES, DIFF_BYTES, ERROR_CHARS, GIT_JOBS, GIT_LIMIT};
 pub use globe_protocol::{
     Area, ChangeDiff, ChangeId, ChangeKind, ChangeList, ChangedFile, Error, ErrorCode,
@@ -115,15 +115,11 @@ fn list(target: &Target) -> Result<ChangeList, String> {
     let mut files = git::changes(target)?.files;
     let total = files.len() as u64;
     files.truncate(CHANGED_FILES);
-    let lines = git::count(target, &files)?;
-    let files = files.iter().zip(lines).filter_map(|(change, lines)| {
-        let (added, removed) = match lines {
-            Some(Lines::Text { added, removed }) => (Some(added as u64), Some(removed as u64)),
-            _ => (None, None),
-        };
+    let files = files.iter().filter_map(|change| {
         Some(ChangedFile {
             id: name(change)?,
             path: shown(&change.path),
+            from: change.from.as_deref().map(shown),
             area: match change.area {
                 git::Area::Working => Area::Working,
                 git::Area::Staged => Area::Staged,
@@ -132,13 +128,14 @@ fn list(target: &Target) -> Result<ChangeList, String> {
             kind: match change.kind {
                 '?' | 'A' => ChangeKind::Added,
                 'D' => ChangeKind::Deleted,
+                'R' => ChangeKind::Renamed,
                 'T' => ChangeKind::TypeChanged,
                 'U' => ChangeKind::Conflicted,
                 _ => ChangeKind::Modified,
             },
-            added,
-            removed,
-            binary: lines == Some(Lines::Binary),
+            added: change.lines.map(|lines| lines.added as u64),
+            removed: change.lines.map(|lines| lines.removed as u64),
+            binary: change.binary,
         })
     });
     Ok(ChangeList {
@@ -157,18 +154,22 @@ fn read(target: &Target, wanted: &ChangeId) -> Result<Option<ChangeDiff>, String
     let Some(change) = found else {
         return Ok(None);
     };
-    let preview = git::preview(target, change, DIFF_BYTES)?;
+    let shown = git::preview(target, change, DIFF_BYTES)?;
     Ok(Some(ChangeDiff {
-        diff: preview.text,
-        cut: preview.cut,
-        binary: preview.binary,
+        diff: shown.text,
+        cut: shown.cut,
+        binary: shown.binary,
     }))
 }
 
 /// Made of what the change is, so that nothing has to be kept for a device.
 fn name(change: &Change) -> Option<ChangeId> {
-    let mut what = format!("{:?} {} ", change.area, change.kind).into_bytes();
-    what.extend(change.path.as_os_str().as_encoded_bytes());
+    named(change.area, change.kind, &change.path)
+}
+
+fn named(area: git::Area, kind: char, path: &Path) -> Option<ChangeId> {
+    let mut what = format!("{area:?} {kind} ").into_bytes();
+    what.extend(path.as_os_str().as_encoded_bytes());
     let id = Uuid::new_v5(&Uuid::NAMESPACE_OID, &what).to_string();
     ChangeId::try_from(id).ok()
 }
@@ -195,13 +196,9 @@ mod tests {
         assert_eq!(shown(path), "src/a\u{fffd}b\u{fffd}\u{fffd}[2J.rs");
         assert_eq!(shown(Path::new("x\u{202e}sr.exe")), "x\u{fffd}sr.exe");
         assert_eq!(shown(Path::new("Größe 🌍.md")), "Größe 🌍.md");
-        let change = |path: &[u8]| Change {
-            path: OsStr::from_bytes(path).into(),
-            area: git::Area::Working,
-            kind: 'M',
-        };
+        let named = |path| named(git::Area::Working, 'M', Path::new(OsStr::from_bytes(path)));
         // Two that look the same are still two.
-        assert_ne!(name(&change(b"\xfe")), name(&change(b"\xff")));
+        assert_ne!(named(b"\xfe"), named(b"\xff"));
     }
 
     #[test]

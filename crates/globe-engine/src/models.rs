@@ -4,7 +4,7 @@ use crate::{
     accounts::{self, Provider},
     thread::far,
 };
-use globe_core::{claude, process::stop_group, runtime::CLAUDE_EFFORTS};
+use globe_core::{claude, login_shell, process::stop_group, runtime::CLAUDE_EFFORTS};
 use globe_protocol as protocol;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -67,20 +67,24 @@ pub struct Entry {
     pub older: bool,
 }
 
-const NOT_INSTALLED: &str = "Not installed. Install its CLI on the computer where the agents run.";
-const NOT_LOADED: &str = "Couldn’t load models. You can still enter a model ID.";
+const NOT_INSTALLED: &str =
+    "Not installed on the computer where the agents run. Set it up there under Settings → Accounts.";
+/// What `globe-server` says instead, which has no settings to open.
+pub const NOT_ON_SERVER: &str =
+    "Not installed on this server. `globe-server status` there says what to do.";
+const NOT_LOADED: &str = "Couldn’t load models. Type an ID above.";
 
 /// A name for `&'static str` that keeps serde from borrowing it from the input.
 type Reason = &'static str;
 
-/// Reads a reason back as the one it was. There are only two.
+/// Reads a reason back as the one it was. There are only three.
 fn reason<'de, D: serde::Deserializer<'de>>(data: D) -> Result<Reason, D::Error> {
-    let text = String::deserialize(data)?;
-    Ok(if text == NOT_INSTALLED {
-        NOT_INSTALLED
-    } else {
-        NOT_LOADED
-    })
+    String::deserialize(data).map(|text| known_reason(&text))
+}
+
+fn known_reason(text: &str) -> Reason {
+    let known = [NOT_INSTALLED, NOT_ON_SERVER];
+    known.into_iter().find(|known| *known == text).unwrap_or(NOT_LOADED)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,10 +181,7 @@ impl Catalog {
                 state: match group.listing {
                     protocol::Listing::Loading => State::Loading,
                     protocol::Listing::Ready => State::Ready,
-                    protocol::Listing::Failed { reason } if reason == NOT_INSTALLED => {
-                        State::Failed(NOT_INSTALLED)
-                    }
-                    protocol::Listing::Failed { .. } => State::Failed(NOT_LOADED),
+                    protocol::Listing::Failed { reason } => State::Failed(known_reason(&reason)),
                 },
             })
         });
@@ -323,18 +324,7 @@ pub fn load(provider: Provider, known: Vec<Entry>, publish: &Lists) -> Result<()
     match provider {
         Provider::Claude => ask(
             provider,
-            // Safe mode keeps the user's hooks and plugins from running just to list models.
-            &[
-                "--print",
-                "--safe-mode",
-                "--strict-mcp-config",
-                "--no-session-persistence",
-                "--input-format",
-                "stream-json",
-                "--output-format",
-                "stream-json",
-                "--verbose",
-            ],
+            &[&claude::ARGS[..], &["--no-session-persistence"]].concat(),
             publish,
             move |stdin, stdout, publish| survey(stdin, stdout, &known, publish),
         ),
@@ -357,6 +347,7 @@ fn ask(
     publish: &Lists,
     talk: impl FnOnce(ChildStdin, BufReader<ChildStdout>, &dyn Fn(Vec<Group>)) + Send + 'static,
 ) -> Result<(), &'static str> {
+    login_shell::wait();
     let program = provider.program().ok_or(NOT_INSTALLED)?;
     let failed = NOT_LOADED;
     let mut child = accounts::command(program)

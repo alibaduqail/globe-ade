@@ -289,7 +289,7 @@ impl ThreadHandle {
             return true;
         };
         let organize = port.organize.load(Ordering::Relaxed);
-        !action.elsewhere(organize && self.read(Thread::exists_elsewhere))
+        !action.elsewhere(self.read(Thread::exists_elsewhere), organize)
     }
 
     /// Takes an action on a copy, and asks the computer for the rest of it.
@@ -899,6 +899,8 @@ impl Driver {
             symbol: space.symbol,
             colors: (color(from), color(to)),
             model,
+            // Its user says so there.
+            instructions: None,
         }
     }
 
@@ -1189,7 +1191,7 @@ impl Driver {
                     if *draft == text {
                         draft.clear();
                     }
-                    news.notices.push(Notice::Sent(text));
+                    news.notices.push(Notice::Sent(text.into()));
                 }
             });
             self.note(&copy);

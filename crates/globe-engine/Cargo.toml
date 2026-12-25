@@ -3,6 +3,7 @@ name = "globe-engine"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [lints]
@@ -21,8 +22,9 @@ futures-lite = "2"
 globe-client = { path = "../globe-client" }
 globe-core = { path = "../globe-core" }
 globe-protocol = { path = "../globe-protocol" }
+rustix = { version = "1", features = ["fs"] }
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 tempfile = "3"
 uuid = { version = "1", features = ["v4", "v5"] }
 

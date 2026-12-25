@@ -1,8 +1,12 @@
 use super::{
-    NewThread, OpenCommands, OpenSettings, Page, Shell, Theme, ToggleSidebar, fit_sidebar,
-    pane::reusable, shortcuts,
+    NewThread, OpenCommands, OpenSettings, Page, Shell, ToggleSidebar, fit_sidebar, pane::reusable,
+    shortcuts,
 };
-use crate::press::{Fixed, Press};
+use crate::{
+    glyph::{self, Glyph},
+    press::{Fixed, Press},
+    ui::{self, Tip, button},
+};
 use gpui::{prelude::*, *};
 
 impl Shell {
@@ -57,35 +61,22 @@ impl Shell {
         if self.panel.is_some() {
             return bar.when(self.profile.is_none(), |bar| {
                 bar.child(
-                    super::settings::button("done", "Done")
-                        .debug_selector(|| "done".into())
-                        .px(px(9.))
-                        .h(px(26.))
+                    button("done", "Done")
+                        .small()
                         .bg(rgba(0xffffff26))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .acts_on(Fixed)
                         .on_click(cx.listener(|this, _, w, cx| this.close_settings(w, cx))),
                 )
             });
         }
-        let control = |id: &'static str, label: &'static str, tip: SharedString| {
-            div()
-                .id(id)
-                .debug_selector(move || id.into())
-                .role(Role::Button)
-                .aria_label(label)
-                .tooltip(move |_, cx| cx.new(|_| SpaceTip(tip.clone())).into())
+        let control = |id: &'static str, label: &'static str, tip: String, icon: Glyph| {
+            button(id, label)
+                .tip(tip)
+                .quiet()
                 .w(px(24.))
                 .h(px(28.))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(7.))
-                .text_color(rgba(0xffffffe6))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgba(0xffffff22)))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .px_0()
+                .child(icon.draw(px(18.), rgba(0xffffffe6)))
         };
         let label = if self.sidebar_collapsed {
             "Show sidebar"
@@ -95,14 +86,27 @@ impl Shell {
         let tip = format!("{label}  {}", shortcuts::label(&ToggleSidebar, cx));
         let space = &self.spaces[self.active];
         let graph = space.page == Page::Graph;
-        bar.child(
+        let needing = match self.sidebar_collapsed {
+            true => self.needing_button(cx),
+            false => None,
+        };
+        bar.children(needing.map(|needing| {
+            div()
+                .absolute()
+                .left(width)
+                .top_0()
+                .h_full()
+                .flex()
+                .items_center()
+                .child(needing)
+        }))
+        .child(
             control(
                 "settings",
                 "Settings",
-                format!("Settings  {}", shortcuts::label(&OpenSettings, cx)).into(),
+                format!("Settings  {}", shortcuts::label(&OpenSettings, cx)),
+                glyph::SETTINGS,
             )
-            .text_size(px(19.))
-            .child(div().relative().bottom(px(1.)).child("⚙"))
             .acts_on(Fixed)
             .on_click(cx.listener(|this, _, window, cx| this.open_settings(window, cx))),
         )
@@ -112,33 +116,22 @@ impl Shell {
                 "graph-toggle",
                 "Project graph",
                 if graph {
-                    "Back to thread"
+                    "Back to chat"
                 } else {
                     "Project graph"
                 }
                 .into(),
+                glyph::GRAPH,
             )
-            .aria_selected(graph)
-            .when(graph, |s| s.bg(rgba(0xffffff26)))
-            .child(
-                svg()
-                    .data(include_bytes!("../../../../assets/graph.svg"))
-                    .size(px(19.))
-                    .text_color(rgba(0xffffffe6)),
-            )
+            .selected(graph)
+            .bg(if graph { ui::SIDE_SELECTED } else { ui::NONE })
             .acts_on(space.id())
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.show(if graph { Page::Chat } else { Page::Graph }, window, cx)
             }))
         }))
         .child(
-            control("toggle-sidebar", label, tip.into())
-                .child(
-                    svg()
-                        .data(include_bytes!("../../../../assets/sidebar-toggle.svg"))
-                        .size(px(19.))
-                        .text_color(rgba(0xffffffe6)),
-                )
+            control("toggle-sidebar", label, tip, glyph::SIDEBAR)
                 .acts_on(label)
                 .on_click(cx.listener(|this, _, w, cx| this.toggle_sidebar(w, cx))),
         )
@@ -224,7 +217,7 @@ impl Shell {
     pub(super) fn space_column(
         &mut self,
         pane: EntityId,
-        window: &mut Window,
+        _: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(index) = self
@@ -234,7 +227,6 @@ impl Shell {
         else {
             return Empty.into_any_element();
         };
-        let height = self.sidebar_size(window).height;
         let finder = self.finder.as_ref().filter(|_| index == self.active);
         let column = div()
             .size_full()
@@ -242,13 +234,12 @@ impl Shell {
             .flex_col()
             .child(self.space_header(index, finder.is_some(), cx))
             .children(self.whereabouts(index, cx))
-            .children(self.unread_notes(index))
-            .when_some(self.error, |s, message| s.child(label(message)))
-            .when_some(self.host_line(cx), ParentElement::child);
+            .children(self.unread_notes(index, cx))
+            .children(self.host_note(cx));
         let Some(finder) = finder else {
             return column
                 .child(new_thread_row(self.on_new_thread(index, cx), cx))
-                .child(self.thread_scroll(index, height, cx))
+                .child(self.thread_scroll(index, cx))
                 .into_any_element();
         };
         column
@@ -281,10 +272,10 @@ impl Shell {
             .flex_shrink_0()
             .flex()
             .items_center()
-            .gap(px(6.))
+            .gap(px(3.))
             .rounded(px(9.))
             .cursor_pointer()
-            .hover(|s| s.bg(rgba(0xffffff15)))
+            .hover(|s| s.bg(ui::SIDE_HOVER))
             .child(
                 div()
                     .min_w_0()
@@ -293,16 +284,9 @@ impl Shell {
                     .text_size(px(15.))
                     .child(name),
             )
-            .child(
-                svg()
-                    .data(include_bytes!("../../../../assets/chevron.svg"))
-                    .size(px(12.))
-                    .flex_shrink_0()
-                    .text_color(rgba(0xffffffb8))
-                    .when(open, |s| {
-                        s.with_transformation(Transformation::rotate(percentage(0.5)))
-                    }),
-            )
+            .child(glyph::OPEN.draw(px(16.), ui::SIDE_MUTED).when(open, |s| {
+                s.with_transformation(Transformation::rotate(percentage(0.5)))
+            }))
             .acts_on(Fixed)
             .on_click(cx.listener(|this, _, window, cx| this.open_finder(window, cx)))
     }
@@ -330,17 +314,15 @@ impl Shell {
     }
 
     /// The part of the sidebar that scrolls.
-    fn thread_scroll(&self, index: usize, height: Pixels, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn thread_scroll(&self, index: usize, cx: &mut Context<Self>) -> Stateful<Div> {
         let space = &self.spaces[index];
         div()
             .id("thread-scroll")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&space.list_scroll)
             .child(self.thread_list(index, cx))
-            .when(space.page == Page::Graph, |s| {
-                s.child(graph_key(space.project.theme, height < px(590.)))
-            })
     }
 }
 
@@ -365,17 +347,19 @@ fn new_thread_row(selected: bool, cx: &Context<Shell>) -> Div {
                 .h(px(34.))
                 .rounded(px(9.))
                 .aria_selected(selected)
-                .bg(rgba(if selected { 0xffffff2b } else { 0xffffff14 }))
-                .hover(|s| s.bg(rgba(0xffffff26)))
+                .map(|s| match selected {
+                    true => s.bg(ui::SIDE_SELECTED),
+                    false => s.bg(rgba(0xffffff14)).hover(|s| s.bg(rgba(0xffffff26))),
+                })
                 .cursor_pointer()
                 .acts_on(Fixed)
                 .on_click(cx.listener(|this, _, w, cx| this.new_thread(w, cx)))
-                .child(div().text_size(px(18.)).child("+"))
+                .child(glyph::PLUS.draw(px(16.), white()))
                 .child("New thread")
                 .child(div().flex_1())
                 .child(
                     div()
-                        .text_color(rgba(0xffffffad))
+                        .text_color(ui::SIDE_MUTED)
                         .text_size(px(12.))
                         .child(shortcuts::label(&NewThread, cx)),
                 ),
@@ -386,6 +370,7 @@ fn new_thread_row(selected: bool, cx: &Context<Shell>) -> Div {
                 .debug_selector(|| "command-bar".into())
                 .role(Role::Button)
                 .aria_label("Command bar")
+                .tooltip(Tip::view("Search and commands"))
                 .rounded(px(9.))
                 .bg(rgba(0xffffff14))
                 .hover(|s| s.bg(rgba(0xffffff26)))
@@ -398,86 +383,5 @@ fn new_thread_row(selected: bool, cx: &Context<Shell>) -> Div {
                 .child(shortcuts::label(&OpenCommands, cx))
                 .acts_on(Fixed)
                 .on_click(cx.listener(|this, _, w, cx| this.toggle_commands(w, cx))),
-        )
-}
-
-fn label(name: &'static str) -> Div {
-    div()
-        .px(px(10.))
-        .pb(px(6.))
-        .text_size(px(12.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgba(0xffffffc8))
-        .child(name)
-}
-
-pub(crate) struct SpaceTip(pub(crate) SharedString);
-
-impl Render for SpaceTip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .rounded(px(8.))
-            .px(px(10.))
-            .py(px(6.))
-            .bg(rgb(0x292731))
-            .max_w(px(420.))
-            .truncate()
-            .text_color(white())
-            .font_family(".SystemUIFont")
-            .text_size(px(12.))
-            .child(self.0.clone())
-    }
-}
-
-fn graph_key(theme: Theme, compact: bool) -> Div {
-    let warm = rgb(theme.top.colors().1);
-    let cool = rgb(theme.bottom.colors().1);
-    let entry = |glyph: Div, title: &'static str| {
-        div()
-            .flex()
-            .items_center()
-            .gap(px(9.))
-            .text_size(px(13.))
-            .text_color(rgba(0xffffffde))
-            .child(div().w(px(15.)).flex().justify_center().child(glyph))
-            .child(title)
-    };
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(if compact { 2. } else { 9. }))
-        .mt(px(if compact { 10. } else { 24. }))
-        .child(label("Graph key"))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(if compact { 5. } else { 12. }))
-                .pl(px(11.))
-                .child(entry(
-                    div().rounded_full().size(px(9.)).bg(warm),
-                    "Multiple links",
-                ))
-                .child(entry(
-                    div().rounded_full().size(px(7.)).bg(cool),
-                    "One link",
-                ))
-                .child(entry(
-                    div().rounded_full().size(px(6.)).bg(white()),
-                    "Unlinked file",
-                ))
-                .child(entry(
-                    div()
-                        .rounded_full()
-                        .size(px(9.))
-                        .border_2()
-                        .border_color(cool),
-                    "Folder",
-                ))
-                .child(entry(div().w_full().h(px(2.)).bg(cool), "File reference"))
-                .child(entry(
-                    div().w_full().h(px(1.)).bg(rgba(0xffffff87)),
-                    "Folder membership",
-                )),
         )
 }

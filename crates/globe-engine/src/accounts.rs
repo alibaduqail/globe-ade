@@ -1,15 +1,16 @@
 //! The CLIs Globe drives, how to start one outside a project, and whether it is
 //! signed in. Signing in is the window's job, or that of the person at a server.
 
-use globe_core::process::{Leftovers, Limit, capture};
+use globe_core::{
+    login_shell,
+    process::{Leftovers, Limit, capture},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     path::PathBuf,
     process::{Command, Stdio},
     time::Duration,
 };
-
-const CHILD_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Provider {
@@ -39,19 +40,15 @@ impl Provider {
         known.into_iter().find(|provider| provider.word() == word)
     }
 
-    /// The CLI in a trusted install location.
+    /// The CLI that the user's own terminal finds, or one in a usual install
+    /// folder. A project can't supply it.
     pub fn program(self) -> Option<PathBuf> {
         // A test of a whole process never finds the real one.
         #[cfg(feature = "test-support")]
         if let Some(folder) = std::env::var_os("GLOBE_TEST_CLIS") {
             return Some(PathBuf::from(folder).join(self.word())).filter(|path| path.is_file());
         }
-        ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
-            .into_iter()
-            .map(PathBuf::from)
-            .chain(dirs::home_dir().map(|home| home.join(".local/bin")))
-            .map(|folder| folder.join(self.word()))
-            .find(|path| path.is_absolute() && path.is_file())
+        login_shell::find(self.word())
     }
 }
 
@@ -61,7 +58,7 @@ pub fn command(program: PathBuf) -> Command {
     command
         .current_dir("/")
         .env("PWD", "/")
-        .env("PATH", CHILD_PATH)
+        .env("PATH", login_shell::agent_path())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

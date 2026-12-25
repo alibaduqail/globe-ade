@@ -1,6 +1,6 @@
 // The few pieces every screen uses.
 
-import { useEffect, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import {
   AccessibilityInfo,
   Pressable,
@@ -69,6 +69,7 @@ export function IconButton({
   color = colors.muted,
   back,
   disabled = false,
+  dimmed = false,
 }: {
   label: string;
   icon: IconName;
@@ -79,12 +80,14 @@ export function IconButton({
   /** The color of the circle behind it, if it has one. */
   back?: string;
   disabled?: boolean;
+  /** Looks disabled and still takes a press, which has to check for itself. */
+  dimmed?: boolean;
 }) {
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={label}
-      accessibilityState={{ disabled }}
+      accessibilityState={{ disabled: disabled || dimmed }}
       disabled={disabled}
       // The circle is smaller than a finger.
       hitSlop={6}
@@ -93,7 +96,7 @@ export function IconButton({
       style={({ pressed }) => [
         styles.iconButton,
         back !== undefined && { backgroundColor: back },
-        { opacity: disabled ? 0.4 : pressed ? 0.6 : 1 },
+        { opacity: disabled || dimmed ? 0.4 : pressed ? 0.6 : 1 },
       ]}
     >
       <Icon name={icon} size={size} color={color} />
@@ -211,19 +214,37 @@ export function Notice({
   );
 }
 
+/** How long a wait can last before it looks stuck. */
+const LATE = 4_000;
+
+/** Whether `waiting` has been so for a few seconds. */
+function useLate(waiting: boolean): boolean {
+  const [late, setLate] = useState(false);
+  useEffect(() => {
+    setLate(false);
+    if (!waiting) return;
+    const timer = setTimeout(() => setLate(true), LATE);
+    return () => clearTimeout(timer);
+  }, [waiting]);
+  return waiting && late;
+}
+
 /** Says that what is shown may be old, and since when. */
 export function ConnectionStrip({
   line,
+  patient = false,
   retry,
   account,
 }: {
   /** What stands in the way. `null` if this screen is up to date. */
   line: Line | null;
+  patient?: boolean;
   retry: () => void;
   /** Opens Globe Connect, where the person has something to do. */
   account: () => void;
 }) {
-  if (!line) return null;
+  const late = useLate(!!line && patient);
+  if (!line || (patient && !late)) return null;
   return (
     <Notice text={line.text} tone={line.tone}>
       {line.action ? (

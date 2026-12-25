@@ -4,9 +4,11 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { ThreadView } from '../src/client.ts';
 import type { OutboxItem } from '../src/outbox.ts';
-import type { Thread, ThreadState, Turn } from '../src/protocol.ts';
+import type { Permissions, Thread, ThreadState, Turn } from '../src/protocol.ts';
 import {
   ago,
+  canTryNow,
+  comingLabel,
   denyLabel,
   denyText,
   effortName,
@@ -15,8 +17,10 @@ import {
   newThreadRows,
   nextStep,
   otherQueued,
+  permissionNotes,
   promptRows,
   replyNotice,
+  requestTitle,
   runningTurn,
   sawEnd,
   sections,
@@ -227,6 +231,24 @@ test('an answer that did not count says so', () => {
   assert.equal(replyNotice(error('turn_ended'), 'stop'), null);
 });
 
+test('a request is named the same way on screen and aloud', () => {
+  const base = { id: 'r', deny_text: 'sent' } as const;
+  const permission = { ...base, kind: 'permission', tool: 'Ba\u202esh', input: {} } as const;
+  assert.equal(requestTitle(permission, 'Claude'), 'Allow Claude to use Ba⟨U+202E⟩sh?');
+  assert.equal(requestTitle({ ...base, kind: 'question', questions: [] }, 'Codex'), 'Codex asks');
+});
+
+test('a thread that is not there yet says what it waits for', () => {
+  assert.equal(comingLabel('connecting'), 'Connecting…');
+  assert.equal(comingLabel('connected'), 'Catching up…');
+  assert.equal(comingLabel('waiting'), null);
+  // An attempt gets a moment before the user is offered another.
+  assert.equal(canTryNow('connecting', false), false);
+  assert.equal(canTryNow('connecting', true), true);
+  assert.equal(canTryNow('waiting', false), true);
+  assert.equal(canTryNow('connected', true), false);
+});
+
 test('Stop names the turn that runs', () => {
   const turn = (id: string, state: Turn['state']) => ({ id, state, items: [] }) as Turn;
   assert.equal(runningTurn([turn('1', 'completed'), turn('2', 'running')])?.id, '2');
@@ -321,6 +343,44 @@ test('the next step never says again what the refusal says', () => {
     for (let i = 0; i + 3 <= next.length; i++) {
       const phrase = next.slice(i, i + 3).join(' ');
       assert.ok(!said.includes(phrase), `${code} repeats "${phrase}"`);
+    }
+  }
+});
+
+test('a thread never hides or renames what a reply runs on', () => {
+  const modes: Permissions[] = ['manual', 'auto', 'bypass'];
+  const notes = (next: Permissions, running?: Permissions) =>
+    permissionNotes({
+      settings: { ...SETTINGS, permissions: next },
+      ...(running ? { running_permissions: running } : {}),
+    }).map((note) => [note.text, note.bypass]);
+
+  assert.deepEqual(permissionNotes(null), []);
+  assert.deepEqual(
+    permissionNotes({ settings: { ...SETTINGS, permissions: 'manual' }, allowed_for_session: true }),
+    // Manual is named too, so that the exception has something to be one to.
+    [
+      { text: 'Manual', bypass: false },
+      { text: 'Some steps run without asking', bypass: false },
+    ],
+  );
+  assert.deepEqual(notes('manual'), []);
+  assert.deepEqual(notes('auto'), [['Auto', false]]);
+  assert.deepEqual(notes('bypass'), [['Bypass permissions', true]]);
+  assert.deepEqual(notes('manual', 'bypass'), [
+    ['This reply: Bypass permissions', true],
+    ['Next: Manual', false],
+  ]);
+  assert.deepEqual(notes('bypass', 'manual'), [
+    ['This reply: Manual', false],
+    ['Next: Bypass permissions', true],
+  ]);
+  for (const next of modes) {
+    for (const running of modes) {
+      // The reply's own mode is the first thing said, unless it goes unsaid as Manual.
+      const first = notes(next, running)[0];
+      if (running !== 'manual') assert.match(String(first?.[0]), new RegExp(running, 'i'));
+      assert.equal(notes(next, running).some(([, bypass]) => bypass), [next, running].includes('bypass'));
     }
   }
 });

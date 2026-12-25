@@ -26,10 +26,11 @@ impl Key {
     /// The key of the same thing once `by` turns came in front.
     fn after(self, by: usize) -> Self {
         match self {
+            Self::Pictures(turn) => Self::Pictures(turn + by),
             Self::Prompt(turn) => Self::Prompt(turn + by),
             Self::Author(turn) => Self::Author(turn + by),
             Self::Notice(turn) => Self::Notice(turn + by),
-            Self::Item(_) | Self::Wait => self,
+            Self::Item(_) | Self::Steps(_) | Self::Wait => self,
         }
     }
 }

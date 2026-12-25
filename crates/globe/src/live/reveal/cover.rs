@@ -6,6 +6,7 @@ use super::{
     pace::{SHARPEN, SWEEP, Timing, Word},
     pixels::{Focus, Letters, Look, Pictures, blocks},
 };
+use crate::live::shown::Side;
 use gpui::{App, Bounds, PaintQuad, Pixels, Point, Rgba, Window, fill, point, px, rgb, size};
 use gpui_base::text::{CaretAffinity, RenderedText};
 use gpui_component::{ActiveTheme as _, text::TextViewState};
@@ -88,7 +89,7 @@ impl Reveal {
     }
 }
 
-/// Whether a row holds a table or HTML. Their words have no simple order on screen.
+/// Whether a row holds a table. Its words have no simple order on screen.
 fn shows_at_once(text: &str) -> bool {
     let fences = fences(text);
     let mut at = 0;
@@ -97,7 +98,7 @@ fn shows_at_once(text: &str) -> bool {
         at += line.len();
         let line = line.trim_start();
         let code = || fences.iter().any(|fence| fence.contains(&start));
-        !code() && (line.starts_with('|') || line.starts_with('<') || line.starts_with("---|"))
+        !code() && (line.starts_with('|') || line.starts_with("---|"))
     })
 }
 
@@ -112,8 +113,12 @@ struct Page<'a> {
 }
 
 impl Page<'_> {
-    fn local(&self, at: usize) -> usize {
-        at.clamp(self.row.range.start, self.row.range.end) - self.row.range.start + self.row.fence
+    /// Where a byte of the reply is in the text of the row. Something added there belongs to
+    /// `side` of it.
+    fn local(&self, at: usize, side: Side) -> usize {
+        let Range { start, end } = self.row.range;
+        let place = at.clamp(start, end) - start + self.row.repeated;
+        self.row.shown.at(place, side)
     }
 
     /// Returns whether the row holds a word that has not started.
@@ -134,7 +139,8 @@ impl Page<'_> {
         let mut blank = false;
         let mut hidden = false;
         for word in words {
-            let source = self.local(word.range.start)..self.local(word.range.end);
+            let source =
+                self.local(word.range.start, Side::After)..self.local(word.range.end, Side::Before);
             let started = word.timing.is_some_and(|timing| timing.start <= self.now);
             let caret = |at, side| self.state.bounds_for_source_offset(at, side);
             let ends = self
@@ -157,7 +163,8 @@ impl Page<'_> {
             };
             let opens = self.text.as_str()[..drawn.start].trim().is_empty();
             let previous = before.or_else(|| {
-                caret(self.local(word.lead), CaretAffinity::Upstream).filter(|_| !opens)
+                caret(self.local(word.lead, Side::Before), CaretAffinity::Upstream)
+                    .filter(|_| !opens)
             });
             // The space before a word belongs to it. So does the edge of the row, for a bullet.
             let spaced = word.lead < word.range.start;

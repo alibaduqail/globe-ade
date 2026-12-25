@@ -76,7 +76,7 @@ fn answering_a_withdrawn_request_changes_nothing_but_is_counted() {
 #[test]
 fn every_recording_replays_with_nothing_unexplained() {
     let names = recording_names();
-    assert_eq!(names.len(), 17, "the README lists 17 recorded sessions");
+    assert_eq!(names.len(), 33, "the README lists 33 recorded sessions");
     for name in &names {
         let replay = replay(recording(name));
         assert!(!replay.steps.is_empty(), "{name}");
@@ -149,12 +149,12 @@ fn a_tool_call_names_its_files_once_its_input_is_complete() {
 
 #[test]
 fn a_tool_call_without_files_names_none() {
-    let call = |input| ToolCall {
-        call: ToolCallId::new("t"),
-        name: "Tool".into(),
-        input: ToolInput::Complete(input),
-        result: None,
-        declined: false,
+    let call = |input| {
+        ToolCall::new(
+            ToolCallId::new("t"),
+            "Tool".into(),
+            ToolInput::Complete(input),
+        )
     };
     for input in [
         json!({ "command": "ls" }),
@@ -170,8 +170,10 @@ fn a_tool_call_without_files_names_none() {
 #[test]
 fn encoding_reproduces_every_recorded_stdin_line() {
     let (mut prompts, mut allows, mut denies, mut interrupts) = (0, 0, 0, 0);
+    let mut for_session = 0;
     for name in recording_names() {
-        for record in records(&name).into_iter().filter(|r| r.dir == "in") {
+        let host = |r: &common::Record| r.dir == "in" && !common::by_itself(&r.msg.to_string());
+        for record in records(&name).into_iter().filter(host) {
             let sent = claude::parse_host_line(&record.msg.to_string())
                 .unwrap_or_else(|| panic!("{name}: not a command: {}", record.msg));
             match &sent.command {
@@ -181,19 +183,24 @@ fn encoding_reproduces_every_recorded_stdin_line() {
                     ..
                 } => allows += 1,
                 Command::Answer {
+                    decision: Decision::AllowForSession { .. },
+                    ..
+                } => for_session += 1,
+                Command::Answer {
                     decision: Decision::Deny { .. },
                     ..
                 } => denies += 1,
                 Command::Interrupt => interrupts += 1,
             }
             let id = sent.interrupt_id.as_deref().unwrap_or_default();
-            let encoded: Value = serde_json::from_str(&claude::encode(&sent.command, id))
-                .expect("encode writes JSON");
+            let encoded: Value =
+                serde_json::from_str(&claude::encode(&sent.command, sent.pictures, id))
+                    .expect("encode writes JSON");
             assert_eq!(encoded, record.msg, "{name}");
         }
     }
     assert!(
-        prompts > 0 && allows > 0 && denies > 0 && interrupts > 0,
+        prompts > 0 && allows > 0 && for_session > 0 && denies > 0 && interrupts > 0,
         "every kind of command was checked"
     );
 }
@@ -382,16 +389,23 @@ fn a_model_named_without_its_version_gets_it_from_the_description() {
 }
 
 #[test]
-fn a_call_the_user_declined_is_marked_and_an_allowed_one_is_not() {
-    for (name, declined) in [("permission-deny", true), ("permission-allow", false)] {
+fn a_call_that_was_kept_from_running_is_told_from_one_that_ran() {
+    for (name, declined, refused) in [
+        ("permission-allow", false, false),
+        ("permission-deny", true, true),
+        // The user pressed Stop in place of an answer.
+        ("permission-interrupt", false, true),
+        // The user pressed Stop while it ran.
+        ("interrupt-tool", false, false),
+    ] {
         let replay = replay(recording(name));
         let items = replay.session.turns().iter().flat_map(|turn| &turn.items);
         let marked: Vec<_> = items
             .filter_map(|item| match &item.content {
-                ItemContent::ToolCall(call) => Some(call.declined),
+                ItemContent::ToolCall(call) => Some((call.declined, call.refused())),
                 _ => None,
             })
             .collect();
-        assert_eq!(marked, [declined], "{name}");
+        assert_eq!(marked, [(declined, refused)], "{name}");
     }
 }

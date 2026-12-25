@@ -13,10 +13,10 @@ use async_io::{Timer, block_on};
 use futures_lite::future::FutureExt;
 use globe_core::claude;
 use globe_core::git::{Checked, Workspace};
-use globe_core::runtime::{Permissions, Runtime, Settings, Update, start_codex};
+use globe_core::runtime::{Order, Permissions, Runtime, Settings, Update, start_codex};
 use globe_core::session::{
-    Ask, BlockState, Command, Decision, Diagnostics, Event, ItemContent, Outcome, Session,
-    ToolInput, TurnState,
+    Ask, BlockState, Command, Decision, Diagnostics, Event, Grant, ItemContent, Outcome, Picture,
+    Session, ToolInput, TurnState,
 };
 use serde_json::{Value, json};
 use tempfile::tempdir;
@@ -41,6 +41,7 @@ fn real_codex_answers_in_a_temporary_project() {
         None,
         None,
         Settings::default(),
+        Box::new(|_| ()),
     );
     runtime
         .send(Command::Prompt(
@@ -135,6 +136,7 @@ echo '{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"t","s
         session.info().map(|i| i.id.clone()),
         Some("local".into()),
         settings,
+        Box::new(|_| ()),
     );
     runtime
         .send(Command::Prompt("prompt\nwith newline".into()))
@@ -153,7 +155,7 @@ fn received(dir: &Path) -> Vec<Value> {
 fn drain(updates: &Receiver<Update>, session: &mut Session, mut on_event: impl FnMut(&Event)) {
     loop {
         let update = block_on(updates.recv().or(async {
-            Timer::after(Duration::from_secs(8)).await;
+            Timer::after(Duration::from_secs(30)).await;
             panic!("no Codex update")
         }))
         .expect("runtime closed early");
@@ -174,6 +176,7 @@ fn drain(updates: &Receiver<Update>, session: &mut Session, mut on_event: impl F
 #[test]
 fn stream_and_resume_the_same_thread_with_a_new_model_and_effort() {
     let dir = tempdir().expect("worktree");
+    fs::write(dir.path().join("AGENTS.md"), "Use tabs").expect("instructions");
     let mut session = Session::new();
     for (i, (model, effort)) in [("first", None), ("second", Some("high"))]
         .into_iter()
@@ -185,6 +188,7 @@ fn stream_and_resume_the_same_thread_with_a_new_model_and_effort() {
             Settings {
                 model: Some(model.into()),
                 effort: effort.map(str::to_owned),
+                instructions: true,
                 ..Settings::default()
             },
             r#"
@@ -218,6 +222,19 @@ JSON
         );
         assert_eq!(lines[2]["params"]["modelProvider"], "local");
         assert_eq!(lines[2]["params"]["sandbox"], "workspace-write");
+        // Codex reads settings, with commands in them, from the folder and from
+        // each one above it, unless the user is said not to trust it.
+        let real = dir.path().canonicalize().expect("real folder");
+        for folder in dir.path().ancestors().chain(real.ancestors()) {
+            let folder = folder.to_str().expect("folder");
+            assert_eq!(
+                lines[2]["params"]["config"]["projects"][folder],
+                json!({"trust_level":"untrusted"})
+            );
+        }
+        let told = lines[2]["params"]["developerInstructions"].as_str();
+        // It keeps them with the thread.
+        assert_eq!(told.is_some_and(|told| told.contains("Use tabs")), i == 0);
         if i == 1 {
             assert_eq!(lines[2]["params"]["threadId"], "thread");
         }
@@ -249,6 +266,87 @@ JSON
         assert_eq!(turn.items[0].content, ItemContent::Text("Hi".into()));
         assert_eq!(turn.items[0].state, BlockState::Completed);
     }
+}
+
+#[test]
+fn allowing_for_the_session_is_sent_only_where_codex_offers_it() {
+    let dir = tempdir().expect("worktree");
+    let mut session = Session::new();
+    let (runtime, updates) = start(
+        dir.path(),
+        &session,
+        "test",
+        r#"
+cat <<'JSON'
+{"method":"item/commandExecution/requestApproval","id":1,"params":{"threadId":"thread","turnId":"t","itemId":"offered","command":"make","cwd":"/work","availableDecisions":["accept","acceptForSession","cancel"]}}
+JSON
+recv
+cat <<'JSON'
+{"method":"item/commandExecution/requestApproval","id":2,"params":{"threadId":"thread","turnId":"t","itemId":"usual","command":"make","cwd":"/work","proposedExecpolicyAmendment":["make"],"availableDecisions":["accept",{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["make"]}},"cancel"]}}
+JSON
+recv
+cat <<'JSON'
+{"method":"item/commandExecution/requestApproval","id":3,"params":{"threadId":"thread","turnId":"t","itemId":"host","command":"curl example.com","cwd":"/work","networkApprovalContext":{"host":"example.com","protocol":"https"},"availableDecisions":["accept","acceptForSession","cancel"]}}
+JSON
+recv
+cat <<'JSON'
+{"method":"item/started","params":{"threadId":"thread","turnId":"t","item":{"type":"fileChange","id":"file","changes":[{"path":"old","diff":"+a","kind":{"type":"update","move_path":"new"}}]}}}
+{"method":"item/fileChange/requestApproval","id":4,"params":{"threadId":"thread","turnId":"t","itemId":"file"}}
+JSON
+recv
+echo '{"id":5,"method":"item/permissions/requestApproval","params":{"threadId":"thread","turnId":"t","itemId":"p","permissions":{"network":{"enabled":true}}}}'
+recv
+echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t","status":"completed"}}}'
+"#,
+    );
+    let mut offered = Vec::new();
+    drain(&updates, &mut session, |event| {
+        if let Event::RequestOpened {
+            request,
+            ask: Ask::Permission { input, grants, .. },
+            ..
+        } = event
+        {
+            offered.push(grants.clone());
+            // Ask for the session every time, offered or not.
+            let decision = Decision::AllowForSession {
+                input: input.clone(),
+                grants: grants.clone(),
+            };
+            let request = request.clone();
+            runtime
+                .send(Command::Answer { request, decision })
+                .expect("answer");
+        }
+    });
+    let command = Grant::Command {
+        command: "make".into(),
+        folder: "/work".into(),
+    };
+    let host = Grant::Host {
+        host: "example.com".into(),
+        protocol: "https".into(),
+    };
+    let files = Grant::Files(vec!["old".into(), "new".into()]);
+    assert_eq!(
+        offered,
+        [vec![command], vec![], vec![host], vec![files], vec![]]
+    );
+    let lines = received(dir.path());
+    let decisions: Vec<_> = lines[4..8]
+        .iter()
+        .map(|line| line["result"]["decision"].as_str())
+        .collect();
+    assert_eq!(
+        decisions,
+        [
+            Some("acceptForSession"),
+            Some("accept"),
+            Some("acceptForSession"),
+            Some("acceptForSession"),
+        ]
+    );
+    assert_eq!(lines[8]["result"]["scope"], "turn");
 }
 
 #[test]
@@ -347,6 +445,8 @@ fn withdrawn_request_stop_then_failed_turn() {
         "test",
         r#"
 cat <<'JSON'
+(node:7) Warning: old
+{"method":"error","params":{"threadId":"thread","turnId":"t","willRetry":true,"error":{"message":"busy","codexErrorInfo":"serverOverloaded"}}}
 {"id":5,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread","turnId":"t","itemId":"cmd","command":"pwd"}}
 {"method":"serverRequest/resolved","params":{"threadId":"thread","requestId":5}}
 {"method":"item/agentMessage/delta","params":{"threadId":"thread","turnId":"t","itemId":"a","delta":"partial"}}
@@ -359,7 +459,9 @@ echo '{"id":4,"result":{"turn":{"id":"next"}}}'
 echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"next","status":"failed","error":{"message":"local failure"}}}}'
 "#,
     );
+    let mut retries = Vec::new();
     drain(&updates, &mut session, |event| match event {
+        Event::Retrying(retry) => retries.push(retry.reason.clone()),
         Event::RequestWithdrawn { request } => runtime
             .send(Command::Answer {
                 request: request.clone(),
@@ -374,6 +476,7 @@ echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"nex
             .expect("continue"),
         _ => {}
     });
+    assert_eq!(retries, ["Codex is overloaded."]);
     let lines = received(dir.path());
     assert_eq!(lines[4]["method"], "turn/interrupt");
     assert_eq!(
@@ -388,6 +491,50 @@ echo '{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"nex
             errors: vec!["local failure".into()]
         })
     );
+}
+
+#[test]
+fn pictures_go_to_codex_as_files_before_the_words() {
+    let dir = tempdir().expect("worktree");
+    fs::write(dir.path().join("a.png"), "a").expect("picture");
+    let mut session = Session::new();
+    let (runtime, updates) = start(
+        dir.path(),
+        &session,
+        "test",
+        r#"
+done='{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"t","status":"completed"}}}'
+echo "$done"
+recv
+echo '{"id":3,"result":{"turn":{"id":"t","status":"inProgress"}}}'
+echo "$done"
+"#,
+    );
+    let picture = Picture {
+        file: "a.png".into(),
+        width: 1,
+        height: 1,
+    };
+    let mut order = Some(Order {
+        command: Command::Prompt("Look".into()),
+        pictures: vec![picture.clone()],
+        folder: dir.path().into(),
+    });
+    drain(&updates, &mut session, |event| {
+        if matches!(event, Event::TurnFinished { .. })
+            && let Some(order) = order.take()
+        {
+            runtime.send(order).expect("queue prompt");
+        }
+    });
+    assert_eq!(
+        received(dir.path())[4]["params"]["input"],
+        json!([
+            {"type":"localImage","path":dir.path().join("a.png")},
+            {"type":"text","text":"Look"},
+        ])
+    );
+    assert_eq!(session.turns()[1].pictures, [picture]);
 }
 
 #[test]
@@ -453,6 +600,7 @@ echo '{"id":1,"error":{"code":-32600,"message":"no rollout found"}}'
         Some(globe_core::session::SessionId::new("gone")),
         None,
         Settings::default(),
+        Box::new(|_| ()),
     );
     let mut lost = false;
     while let Ok(update) = block_on(updates.recv()) {

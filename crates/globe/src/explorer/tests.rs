@@ -386,3 +386,16 @@ fn the_folder_is_followed_only_while_it_is_on_screen(cx: &mut TestAppContext) {
     assert_eq!(looks(cx), 2);
     assert_eq!(names(&view, cx), ["a", "b"]);
 }
+
+#[gpui::test]
+fn a_folder_that_something_else_has_listed_shows_at_once(cx: &mut TestAppContext) {
+    let root = tempdir().unwrap();
+    fs::write(root.path().join("rye.ts"), "").unwrap();
+    cx.update(crate::initialize);
+    // As the graph does, for longer than Files is open.
+    let folder = cx.update(|cx| Folder::at(root.path(), cx));
+    let _need = cx.update(|cx| folder.update(cx, |folder, cx| folder.need(cx)));
+    cx.run_until_parked();
+    let (view, cx) = browser(cx, root.path());
+    assert_eq!(names(&view, cx), ["rye.ts"]);
+}

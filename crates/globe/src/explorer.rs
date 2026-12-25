@@ -139,7 +139,7 @@ impl Explorer {
         })
         .detach();
         cx.on_release(|this, cx| this.drop_picture(cx)).detach();
-        Self {
+        let mut this = Self {
             cwd,
             name,
             window: window.window_handle(),
@@ -153,7 +153,10 @@ impl Explorer {
             scroll: UniformListScrollHandle::new(),
             preview: None,
             preview_focus: cx.focus_handle(),
-        }
+        };
+        // The graph may have listed the folder already, and says nothing more.
+        this.listed(cx);
+        this
     }
 
     pub(crate) fn focus_handle(&self, cx: &App) -> FocusHandle {

@@ -475,7 +475,10 @@ impl Chat {
                     }
                 }
                 // What it says is not news, so nothing in it arrives on screen.
-                Notice::Opened => self.needs_sync = true,
+                Notice::Opened => {
+                    self.needs_sync = true;
+                    cx.notify();
+                }
                 Notice::Moved => self.leave_folder(window, cx),
                 Notice::Ready(cwd) => {
                     if let Some(opening) = self.opening.take() {

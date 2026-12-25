@@ -298,7 +298,10 @@ impl Thread {
     pub fn opened(&mut self, catalog: &Catalog, result: Result<Session, String>) {
         self.opening = false;
         let waiting = match self.preparing.take() {
-            Some(Preparation::Opening(waiting)) => waiting,
+            Some(Preparation::Opening(waiting)) => {
+                self.changed();
+                waiting
+            }
             other => {
                 self.preparing = other;
                 None
@@ -319,8 +322,8 @@ impl Thread {
                 self.fail_folder(error);
             }
         }
+        // By itself this changes nothing that a list shows.
         self.effects.push(Effect::Opened);
-        self.changed();
     }
 
     /// Tells a remote client that its prompt did not go.

@@ -155,7 +155,7 @@ impl Thread {
 
     fn missing_provider(&mut self) -> Refusal {
         let error = format!(
-            "{} is missing. Open Settings → AI subscriptions to install it.",
+            "{} isn’t installed on the computer where this agent runs. Install it there, then try again.",
             self.choice().provider.name()
         );
         self.error = Some(error.clone());

@@ -67,7 +67,7 @@ pub struct Entry {
     pub older: bool,
 }
 
-const NOT_INSTALLED: &str = "Not installed. Open Settings → AI subscriptions.";
+const NOT_INSTALLED: &str = "Not installed. Install its CLI on the computer where the agents run.";
 const NOT_LOADED: &str = "Couldn’t load models. You can still enter a model ID.";
 
 /// A name for `&'static str` that keeps serde from borrowing it from the input.

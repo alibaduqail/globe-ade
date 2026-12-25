@@ -32,7 +32,6 @@ const MODELS_FAILED: Duration = Duration::from_secs(if cfg!(feature = "test-supp
 });
 
 const PROVIDERS: [Provider; 2] = [Provider::Claude, Provider::Codex];
-const MISSING: &str = "Not installed on this server. `globe-server status` there says what to do.";
 
 /// What the command line asks for.
 #[derive(Debug, Serialize, Deserialize)]
@@ -332,9 +331,7 @@ fn read_models(provider: Provider, engine: &Engine, catalog: &Mutex<Catalog>) {
         accept(Ok(groups));
     }
     if let Ok(Err(reason)) = asked.join() {
-        // The engine's own words name a page of the window's settings.
-        let missing = provider.program().is_none();
-        accept(Err(if missing { MISSING } else { reason }));
+        accept(Err(reason));
     }
 }
 

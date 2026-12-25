@@ -281,8 +281,8 @@ impl Client {
         }
     }
 
-    /// A prompt that was in the queue and no longer is has run, or somebody at
-    /// the computer took it out.
+    /// A prompt that was in the queue and no longer is has run, or somebody
+    /// took it out.
     pub(crate) fn seen_queue(&mut self, thread: &ThreadId, status: &Status) {
         let mut gone = Vec::new();
         for (id, change) in &mut self.changes {

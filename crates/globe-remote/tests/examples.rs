@@ -8,12 +8,16 @@
 mod common;
 
 use common::{Computer, Keys, Phone, Watched, git};
-use globe_core::session::{Command, Event, Outcome};
+use globe_core::{
+    runtime::Update,
+    session::{Command, Event, Outcome},
+};
 use globe_engine::{
     accounts::Provider,
     engine::{Space, ThreadHandle},
     history::Record,
     models::{Catalog, Entry, Group, Model, State},
+    thread::Action,
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, path::PathBuf, time::Duration};
@@ -342,6 +346,16 @@ impl Replay {
             let id = message["thread"]["id"].as_str().unwrap().to_owned();
             if !self.names.iter().any(|(_, real)| *real == id) {
                 self.known_as("thread-4", &id);
+            }
+        }
+        // Queued prompts are numbered as they show up.
+        let prompts = message["status"]["queue"]["prompts"].as_array().cloned();
+        for next in prompts.into_iter().flatten() {
+            let entry = next["entry"].as_str().expect("a name").to_owned();
+            if !self.names.iter().any(|(_, real)| *real == entry) {
+                let entries = |(old, _): &&(String, String)| old.starts_with("entry-");
+                let number = self.names.iter().filter(entries).count() + 1;
+                self.known_as(&format!("entry-{number}"), &entry);
             }
         }
         let back: Vec<_> = self
@@ -733,6 +747,44 @@ fn prompt_queued() {
     replay.to(10);
     let said = claude::whole(json!({"type": "text", "text": "Running the tests."}));
     replay.say(1, &[said, claude::result()]);
+    replay.finish();
+}
+
+#[test]
+fn organize() {
+    let mut replay = Replay::new("organize");
+    replay.asked();
+    replay.finish();
+}
+
+#[test]
+fn paused_queue() {
+    let mut replay = replying("paused-queue", "Running the tests.");
+    let id = replay.names.last().unwrap().1.clone();
+    let thread = replay.computer.engine.thread(&id).unwrap();
+    let streaming = |thread: &ThreadHandle| {
+        thread.read(|t| t.record().session.turns().last().unwrap().items.len() == 1)
+    };
+    while !streaming(&thread) {
+        thread.wake().recv_blocking().unwrap();
+    }
+    for next in ["Then update the docs.", "And tidy the changelog."] {
+        thread.desk(Action::Enqueue(next.into())).unwrap();
+    }
+    thread.desk(Action::Stop).unwrap();
+    replay.say(1, &[claude::interrupted()]);
+    common::finish(&thread);
+    replay.finish();
+}
+
+#[test]
+fn start_fresh() {
+    let mut replay = Replay::new("start-fresh");
+    let thread = replay.asked();
+    let said = claude::whole(json!({"type": "text", "text": "All tests pass."}));
+    replay.start(&thread, RUN_TESTS, 1, &[said, claude::result()]);
+    common::finish(&thread);
+    thread.feed([Update::Event(Event::ResumeFailed)]);
     replay.finish();
 }
 

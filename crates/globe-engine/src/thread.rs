@@ -500,7 +500,9 @@ impl Thread {
     }
 
     pub fn can_settle(&self) -> bool {
-        !self.record.unsent() && !self.archived() && !self.busy() && self.far.is_none()
+        // The turns of a copy may not be here.
+        let sent = self.exists_elsewhere() || (!self.record.unsent() && self.far.is_none());
+        sent && !self.archived() && !self.busy()
     }
 
     /// Settles the thread, or reopens it.

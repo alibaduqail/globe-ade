@@ -61,6 +61,11 @@ impl Queue {
         self.messages.front().map(Submission::preview)
     }
 
+    /// What each waiting prompt is called, in order.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.messages.iter().map(|next| next.name.as_str())
+    }
+
     /// Every waiting prompt, with the change id of a remote client's.
     pub fn prompts(&self) -> impl Iterator<Item = (Option<&str>, &str)> {
         self.messages.iter().map(Submission::entry)
@@ -115,13 +120,32 @@ impl Thread {
         }
     }
 
-    /// Shows the queue of a thread on another computer.
-    pub(super) fn show_queue(&mut self, catalog: &Catalog, paused: bool, prompts: Vec<String>) {
-        let shown = |text| Submission::new(self, catalog, text);
+    /// Shows the queue of a thread on another computer: the text of each prompt,
+    /// and its name if that computer gives them names.
+    pub(super) fn show_queue(
+        &mut self,
+        catalog: &Catalog,
+        paused: bool,
+        prompts: Vec<(Option<String>, String)>,
+    ) {
+        let shown = |(name, text): (Option<String>, String)| {
+            let mut shown = Submission::new(self, catalog, text);
+            shown.name = name.unwrap_or(shown.name);
+            shown
+        };
+        let messages: VecDeque<_> = prompts.into_iter().map(shown).collect();
+        // A button that was drawn beside another prompt must not act on this one.
+        let next = messages.front().map(|next| &next.name);
+        let left = self
+            .queue
+            .names()
+            .next()
+            .is_some_and(|first| next.is_none_or(|next| next != first));
         self.queue = Queue {
-            messages: prompts.into_iter().map(shown).collect(),
+            messages,
             paused,
-            ..Queue::default()
+            taken: self.queue.taken.saturating_add(usize::from(left)),
+            sending: false,
         };
     }
 
@@ -240,11 +264,15 @@ impl Thread {
         Ok(next.into_draft())
     }
 
-    pub fn remove_queued(&mut self) -> Result<(), Refusal> {
-        if self.queue.sending {
-            return Err(Refusal::Sending);
+    /// Drops the prompt with this name, wherever it waits.
+    pub fn remove_queued(&mut self, name: &str) -> Result<(), Refusal> {
+        let at = self.queue.names().position(|held| held == name);
+        match at {
+            None => return Err(Refusal::NothingQueued),
+            Some(0) if self.queue.sending => return Err(Refusal::Sending),
+            Some(0) => drop(self.queue.pop()),
+            Some(at) => drop(self.queue.messages.remove(at)),
         }
-        self.queue.pop().ok_or(Refusal::NothingQueued)?;
         self.save();
         Ok(())
     }

@@ -74,6 +74,24 @@ pub enum Answer {
     Choices(Vec<Vec<String>>),
 }
 
+/// What a client does to a thread as a whole, or to its queue. Each one says
+/// what it wants and not what to switch, so that doing it twice does no harm.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Organize {
+    /// Lets a paused queue go on, while the prompt with this name is the next one.
+    ResumeQueue(String),
+    /// Takes the prompt with this name out of the queue.
+    RemoveQueued(String),
+    Rename(String),
+    Pin(bool),
+    Settle(bool),
+    Archive(bool),
+    /// Goes on without the lost session of this turn. See [`Status::lost`].
+    ///
+    /// [`Status::lost`]: super::Status::lost
+    StartFresh(usize),
+}
+
 impl From<Refusal> for Rejection {
     fn from(refusal: Refusal) -> Self {
         match refusal {
@@ -83,6 +101,10 @@ impl From<Refusal> for Rejection {
             Refusal::Unsaved => Self::CouldNotSave,
             Refusal::Unknown => Self::OutcomeUnknown,
             Refusal::Empty => Self::Invalid("Write a message first."),
+            Refusal::NothingQueued => Self::NotFound,
+            Refusal::Settled => Self::Failed("This thread is settled. Reopen it first.".into()),
+            Refusal::Unsent => Self::Failed("This thread has no messages yet.".into()),
+            Refusal::Outdated => Self::Failed("The conversation has moved on since.".into()),
             Refusal::Failed(why) => Self::Failed(why),
             _ => Self::Busy,
         }
@@ -348,6 +370,38 @@ impl Engine {
             Some(Ok(Accepted::Done))
         })
     }
+
+    pub fn organize(&self, change: &str, thread: &str, what: Organize) -> Pending {
+        self.on_thread(change, thread, |handle| {
+            Some(handle.client(|inner, catalog| organize(inner, catalog, what)))
+        })
+    }
+}
+
+/// What is as the client wants it already stays so, whatever the thread does.
+fn organize(inner: &mut Inner, catalog: &Catalog, what: Organize) -> Verdict {
+    if inner.closed {
+        return Err(Rejection::NotFound);
+    }
+    let thread = &mut inner.thread;
+    match what {
+        Organize::ResumeQueue(name) => {
+            if thread.queue().names().next() != Some(name.as_str()) {
+                return Err(Rejection::NotFound);
+            }
+            if thread.queue().paused() {
+                thread.resume_queue(catalog)?;
+            }
+        }
+        Organize::RemoveQueued(name) => thread.remove_queued(&name)?,
+        Organize::Rename(title) => thread.rename(&title)?,
+        Organize::Pin(on) if on != thread.record().pinned => thread.toggle_pin()?,
+        Organize::Settle(on) if on != thread.settled() => thread.toggle_settled()?,
+        Organize::Archive(on) if on != thread.archived() => thread.toggle_archive()?,
+        Organize::Pin(_) | Organize::Settle(_) | Organize::Archive(_) => {}
+        Organize::StartFresh(turn) => thread.start_fresh(turn)?,
+    }
+    Ok(Accepted::Done)
 }
 
 /// Returns nothing when the result comes once the agent has the prompt.

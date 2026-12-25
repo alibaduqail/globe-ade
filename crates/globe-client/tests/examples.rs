@@ -258,6 +258,32 @@ fn a_queued_prompt_runs() {
 }
 
 #[test]
+fn a_thread_and_its_queue_are_organized() {
+    let example = Example::play("organize");
+    assert!(example.tested.client.offers("organize"));
+    let refused = |outcome: &Outcome| matches!(outcome, Outcome::Refused(error) if error.code == ErrorCode::Archived);
+    let outcomes = example.outcomes();
+    assert_eq!(outcomes.len(), 6);
+    assert_eq!(outcomes.iter().filter(|o| refused(o)).count(), 1);
+    let [thread] = &example.tested.threads[..] else {
+        panic!("{:?}", example.tested.threads);
+    };
+    assert_eq!(thread.title, "Find the theme");
+    assert!(thread.pinned && thread.settled && !thread.archived);
+
+    let example = Example::play("paused-queue");
+    assert_eq!(example.outcomes()[..2], [Outcome::Done, Outcome::Done]);
+    assert!(example.refused_with(ErrorCode::NotFound));
+    let status = &example.tested.status[&example.thread()];
+    assert!(!status.queue.paused && status.queue.prompts.is_empty());
+
+    let example = Example::play("start-fresh");
+    assert_eq!(example.outcomes(), [Outcome::Done]);
+    let status = &example.tested.status[&example.thread()];
+    assert!(status.lost_session.is_none() && status.error.is_none());
+}
+
+#[test]
 fn a_late_stop_and_old_settings_change_nothing() {
     let example = Example::play("stop");
     assert!(example.refused_with(ErrorCode::TurnEnded));

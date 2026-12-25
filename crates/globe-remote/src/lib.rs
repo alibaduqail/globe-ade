@@ -40,7 +40,7 @@ use futures_lite::FutureExt;
 use globe_connect::Members;
 use globe_engine::engine::Engine;
 use globe_protocol::{
-    Hello, Host, HostId, VERSIONS,
+    FEATURES, Hello, Host, HostId, VERSIONS,
     limits::{CONNECTIONS, SIGN_IN_LIMIT},
 };
 use std::{
@@ -185,7 +185,7 @@ impl Shared {
             protocol: VERSIONS,
             host: self.host.clone(),
             globe: env!("CARGO_PKG_VERSION").into(),
-            features: Vec::new(),
+            features: FEATURES.map(str::to_owned).into(),
         }
     }
 

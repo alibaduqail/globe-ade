@@ -282,7 +282,14 @@ impl End {
     /// Greets, and gives a list with these threads in one space. Returns the
     /// watch of the list.
     pub fn greet(&self, threads: &[&str]) -> Value {
-        self.say(&hello(1, 1));
+        self.greet_as(&[], threads)
+    }
+
+    /// Greets as a Globe with these optional parts.
+    pub fn greet_as(&self, features: &[&str], threads: &[&str]) -> Value {
+        let mut hello = hello(1, 1);
+        hello["features"] = json!(features);
+        self.say(&hello);
         let watch = self.asked("watch_threads");
         let threads: Vec<Value> = threads.iter().map(|id| listed(id, "done")).collect();
         let space = json!({"id": "space-1", "name": "paper-planes", "symbol": "PP",

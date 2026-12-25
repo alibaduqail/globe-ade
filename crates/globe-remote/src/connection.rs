@@ -20,7 +20,7 @@ use futures_lite::{
 };
 use globe_connect::{Broken, Sealed};
 use globe_core::session::RequestId;
-use globe_engine::engine::{self, ListChange, Push, Start, Verdict};
+use globe_engine::engine::{self, ListChange, Organize, Push, Start, Verdict};
 use globe_protocol::{
     self as protocol, Body, ClientMessage, ErrorCode, HostMessage, MessageId, Op, Response,
     limits::{
@@ -566,6 +566,32 @@ impl<'a> Connection<'a> {
                 engine.stop(change, thread.as_str(), position)
             }
             Op::MarkRead { thread } => engine.mark_read(change, thread.as_str()),
+            Op::ResumeQueue { thread, entry } => {
+                let what = Organize::ResumeQueue(entry.as_str().into());
+                engine.organize(change, thread.as_str(), what)
+            }
+            Op::RemoveQueued { thread, entry } => {
+                let what = Organize::RemoveQueued(entry.as_str().into());
+                engine.organize(change, thread.as_str(), what)
+            }
+            Op::Rename { thread, title } => {
+                engine.organize(change, thread.as_str(), Organize::Rename(title))
+            }
+            Op::SetPinned { thread, pinned } => {
+                engine.organize(change, thread.as_str(), Organize::Pin(pinned))
+            }
+            Op::SetSettled { thread, settled } => {
+                engine.organize(change, thread.as_str(), Organize::Settle(settled))
+            }
+            Op::SetArchived { thread, archived } => {
+                engine.organize(change, thread.as_str(), Organize::Archive(archived))
+            }
+            Op::StartFresh { thread, turn } => {
+                let Some(position) = convert::position(&turn) else {
+                    return refusal(id, ErrorCode::NotFound);
+                };
+                engine.organize(change, thread.as_str(), Organize::StartFresh(position))
+            }
             // Signing in again on a connection that has, or unpairing a device of
             // Globe Connect, which leaves by its list.
             _ => return refusal(id, ErrorCode::InvalidMessage),

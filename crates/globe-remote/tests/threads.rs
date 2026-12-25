@@ -8,7 +8,7 @@ use common::{
     ALLOW, Computer, DENY, INTERRUPT, Phone, QUESTION, TEXT, Watched, finish, flood, git, prompt,
     replay, settings,
 };
-use globe_engine::history::Record;
+use globe_engine::{history::Record, thread::Action};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -515,4 +515,122 @@ fn a_phone_drives_codex() {
     assert!(received.contains(r#""answers":["Blue"]"#), "{received}");
     assert!(received.contains(r#""decision":"decline""#), "{received}");
     assert!(received.contains("turn/interrupt"), "{received}");
+}
+
+fn entries(watched: &Watched) -> Vec<(String, String)> {
+    let prompts = watched.status["queue"]["prompts"].as_array().unwrap();
+    let word = |value: &Value| value.as_str().unwrap().to_owned();
+    prompts
+        .iter()
+        .map(|next| (word(&next["entry"]), word(&next["text"])))
+        .collect()
+}
+
+#[test]
+fn a_paused_queue_is_edited_and_goes_on_from_afar() {
+    let mut computer = Computer::new(&replay(TEXT, &[(" second (", "go")]));
+    let (mut phone, keys) = computer.pair();
+    let thread = computer.thread().id().to_owned();
+    let mut watched = phone.watch_thread(&thread, None);
+    phone.result("send_prompt", prompt(&thread, "First."));
+    watched.until(&mut phone, |w| w.text().contains("lets you"));
+    // Two from the window, with the same words, and one from the phone.
+    let there = computer.engine.thread(&thread).unwrap();
+    for _ in 0..2 {
+        there.desk(Action::Enqueue("Again.".into())).unwrap();
+    }
+    phone.result("send_prompt", prompt(&thread, "Last."));
+    watched.until(&mut phone, |w| entries(w).len() == 3);
+    let before = entries(&watched);
+    drop(there);
+
+    // Globe quits, and the names stay.
+    computer.restart();
+    let mut phone = computer.sign_in(&keys);
+    let mut watched = phone.watch_thread(&thread, None);
+    assert_eq!(watched.status["queue"]["paused"], true);
+    assert_eq!(entries(&watched), before);
+    let entry = |at: usize| json!({"thread": thread, "entry": before[at].0});
+
+    // Only the next one starts the queue.
+    assert_eq!(phone.refused("resume_queue", entry(1)), "not_found");
+    let id = "33333333-3333-4333-8333-333333333333";
+    phone.send_as(id, "remove_queued", entry(1));
+    let first = phone.reply(id);
+    assert_eq!(first["result"]["kind"], "done", "{first}");
+    watched.until(&mut phone, |w| entries(w).len() == 2);
+    assert_eq!(entries(&watched), [before[0].clone(), before[2].clone()]);
+    // The same change again, and a question about it, do nothing more.
+    phone.send_as(id, "remove_queued", entry(1));
+    assert_eq!(phone.reply(id), first);
+    let outcome = phone.result("outcome", json!({"of": id}));
+    assert_eq!(outcome["result"]["kind"], "done");
+    assert_eq!(phone.refused("remove_queued", entry(1)), "not_found");
+    assert_eq!(entries(&watched).len(), 2);
+
+    phone.result("remove_queued", entry(2));
+    computer.release("go");
+    assert_eq!(phone.result("resume_queue", entry(0))["kind"], "done");
+    watched.until(&mut phone, |w| {
+        w.finished(2) && entries(w).is_empty() && w.status["state"] == "done"
+    });
+    assert_eq!(watched.turns[1]["prompt"], "Again.");
+    // A late press doesn't start anything else.
+    assert_eq!(phone.refused("resume_queue", entry(0)), "not_found");
+}
+
+#[test]
+fn a_thread_is_organized_from_afar() {
+    let computer = Computer::new(&replay(TEXT, &[(" second (", "go")]));
+    let (mut phone, thread, mut watched) = watching(&computer);
+    let set = |field: &str, on: bool| json!({"thread": thread, field: on});
+    let said = |phone: &mut Phone, op: &str, fields: Value| {
+        phone.ask(op, fields)["error"]["message"].clone()
+    };
+    let there = computer.engine.thread(&thread).unwrap();
+    let is = |wanted: [bool; 3]| {
+        let shown = there.read(|t| (t.summary().pinned, t.settled(), t.archived()));
+        assert_eq!(<[bool; 3]>::from(shown), wanted);
+    };
+    assert_eq!(
+        said(&mut phone, "set_settled", set("settled", true)),
+        "This thread has no messages yet."
+    );
+    phone.result("send_prompt", prompt(&thread, "First."));
+    // It still replies.
+    assert_eq!(phone.refused("set_archived", set("archived", true)), "busy");
+    computer.release("go");
+    watched.until(&mut phone, |w| w.finished(1));
+
+    // Saying it twice is saying it once.
+    for _ in 0..2 {
+        phone.result("set_pinned", set("pinned", true));
+        is([true, false, false]);
+    }
+    for _ in 0..2 {
+        phone.result("set_settled", set("settled", true));
+        is([true, true, false]);
+    }
+    assert_eq!(
+        said(&mut phone, "set_pinned", set("pinned", false)),
+        "This thread is settled. Reopen it first."
+    );
+    phone.result("set_settled", set("settled", false));
+    for _ in 0..2 {
+        phone.result("set_archived", set("archived", true));
+        is([true, false, true]);
+    }
+    assert_eq!(
+        phone.refused("send_prompt", prompt(&thread, "Hello?")),
+        "archived"
+    );
+    phone.result("set_archived", set("archived", false));
+    is([true, false, false]);
+    phone.result("rename", json!({"thread": thread, "title": " Worktrees "}));
+    assert_eq!(there.read(|t| t.summary().title.to_string()), "Worktrees");
+    let gone = json!({"thread": "nowhere", "title": "Name"});
+    assert_eq!(phone.refused("rename", gone), "not_found");
+    // Nothing is wrong with its session, and turn 7 never was.
+    let fresh = json!({"thread": thread, "turn": "7"});
+    assert_eq!(phone.refused("start_fresh", fresh), "failed");
 }

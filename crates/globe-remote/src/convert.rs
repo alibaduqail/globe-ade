@@ -355,9 +355,10 @@ pub(crate) fn status(status: &engine::Status) -> Option<protocol::Status> {
             prompts: status
                 .queue
                 .iter()
-                .map(|(id, text)| protocol::Queued {
-                    id: id.as_deref().and_then(word),
-                    text: text.clone(),
+                .map(|next| protocol::Queued {
+                    id: next.change.as_deref().and_then(word),
+                    entry: word(&next.name),
+                    text: next.text.clone(),
                 })
                 .collect(),
         },
@@ -376,6 +377,7 @@ pub(crate) fn status(status: &engine::Status) -> Option<protocol::Status> {
             },
         },
         unread: status.unread,
+        lost_session: status.lost.and_then(turn_id),
     })
 }
 

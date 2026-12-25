@@ -32,6 +32,12 @@ pub struct Versions {
 /// What this host speaks.
 pub const VERSIONS: Versions = Versions { min: 1, max: 1 };
 
+/// A part that a host names in `hello.features`: it can organize threads and
+/// their queues.
+pub const ORGANIZE: &str = "organize";
+/// Every part that this host has.
+pub const FEATURES: [&str; 1] = [ORGANIZE];
+
 impl Versions {
     /// Whether an app may use `version`, or else which side has to be updated.
     pub fn check(self, version: u64) -> Result<(), Side> {
@@ -112,6 +118,10 @@ text! { SpaceId, opaque }
 text! { ThreadId, opaque }
 text! { TurnId, opaque }
 text! { ItemId, opaque }
+text! {
+    /// Names one prompt that waits in a queue, whoever wrote it.
+    QueuedId, opaque
+}
 text! {
     /// Names one request to the user. An answer has to name it exactly.
     RequestId, opaque

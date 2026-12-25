@@ -1,8 +1,8 @@
 //! What the phone sends.
 
 use crate::{
-    Cursor, DeviceId, DeviceKey, ErrorCode, HostMessage, MessageId, PairingCode, RequestId,
-    Settings, SpaceId, ThreadId, TurnId, VERSIONS, limits,
+    Cursor, DeviceId, DeviceKey, ErrorCode, HostMessage, MessageId, PairingCode, QueuedId,
+    RequestId, Settings, SpaceId, ThreadId, TurnId, VERSIONS, limits,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -75,6 +75,40 @@ pub enum Op {
     MarkRead {
         thread: ThreadId,
     },
+    // The next seven are the feature `organize`.
+    /// Lets a paused queue go on, if this prompt is still the next one.
+    ResumeQueue {
+        thread: ThreadId,
+        entry: QueuedId,
+    },
+    /// Takes one waiting prompt out of the queue.
+    RemoveQueued {
+        thread: ThreadId,
+        entry: QueuedId,
+    },
+    Rename {
+        thread: ThreadId,
+        title: String,
+    },
+    SetPinned {
+        thread: ThreadId,
+        pinned: bool,
+    },
+    SetSettled {
+        thread: ThreadId,
+        settled: bool,
+    },
+    SetArchived {
+        thread: ThreadId,
+        archived: bool,
+    },
+    /// Goes on without the session of this turn. See [`Status::lost_session`].
+    ///
+    /// [`Status::lost_session`]: crate::Status::lost_session
+    StartFresh {
+        thread: ThreadId,
+        turn: TurnId,
+    },
     /// Asks what became of an earlier change, after a lost connection.
     Outcome {
         of: MessageId,
@@ -83,7 +117,7 @@ pub enum Op {
 }
 
 /// Every `op` name, which tells an unknown operation from a broken message.
-const OPS: [&str; 15] = [
+const OPS: [&str; 22] = [
     "pair",
     "sign_in",
     "unpair",
@@ -97,6 +131,13 @@ const OPS: [&str; 15] = [
     "answer",
     "stop",
     "mark_read",
+    "resume_queue",
+    "remove_queued",
+    "rename",
+    "set_pinned",
+    "set_settled",
+    "set_archived",
+    "start_fresh",
     "outcome",
     "ping",
 ];
@@ -173,11 +214,8 @@ impl ClientMessage {
 impl Op {
     fn validate(&self) -> Result<(), ErrorCode> {
         match self {
-            Self::Pair { name, .. } => require(
-                !name.trim().is_empty()
-                    && name.chars().count() <= limits::DEVICE_NAME_CHARS
-                    && !name.chars().any(char::is_control),
-            ),
+            Self::Pair { name, .. } => require(line(name, limits::DEVICE_NAME_CHARS)),
+            Self::Rename { title, .. } => require(line(title, limits::TITLE_CHARS)),
             Self::StartThread { text, .. } | Self::SendPrompt { text, .. } => prompt(text),
             Self::WatchThread {
                 after: Some(cursor),
@@ -202,6 +240,11 @@ impl Op {
 
 fn require(holds: bool) -> Result<(), ErrorCode> {
     holds.then_some(()).ok_or(ErrorCode::InvalidMessage)
+}
+
+/// One line of text that a person typed as a name.
+fn line(text: &str, most: usize) -> bool {
+    !text.trim().is_empty() && text.chars().count() <= most && !text.chars().any(char::is_control)
 }
 
 fn sized(text: &str) -> Result<(), ErrorCode> {

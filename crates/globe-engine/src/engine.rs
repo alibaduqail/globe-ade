@@ -18,9 +18,9 @@ mod window;
 pub use far::{Carrier, Computer, Far, Look};
 pub use globe_client::{Auth, Reach, Why};
 pub use link::LinkError;
-pub use remote::{Accepted, Answer, Pending, Rejection, Settings, Verdict};
+pub use remote::{Accepted, Answer, Organize, Pending, Rejection, Settings, Verdict};
 pub use serve::{Left, command, end};
-pub use watch::{Cursor, ListChange, ListWatch, Push, Start, Status, ThreadWatch};
+pub use watch::{Cursor, ListChange, ListWatch, Push, Start, Status, ThreadWatch, Waiting};
 pub use window::{Greeted, greet};
 
 use crate::{

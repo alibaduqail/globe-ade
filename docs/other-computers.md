@@ -48,9 +48,14 @@ A new thread exists only here until its first prompt goes out. The reply names t
 | `KeepDraft`, `SaveIfDirty`, `Save` | Kept in the file of unsent text |
 | `Hold`, `ClearError`, `Report`, `FailFolder` | On the copy only |
 | `LookForRepository`, `Remember`, `SettleIfIdle` | Nothing. The answer is `Done::No` |
-| `TogglePin`, `Rename`, `ToggleArchive`, `ToggleSettled` | Refused with `Refusal::Elsewhere` |
-| `ResumeQueue`, `TakeQueued`, `RemoveQueued`, `StartFresh` | Refused with `Refusal::Elsewhere` |
+| `TogglePin`, `ToggleArchive`, `ToggleSettled` | `set_pinned`, `set_archived` or `set_settled`, with the opposite of what the copy shows |
+| `Rename` | `rename` |
+| `ResumeQueue`, `RemoveQueued` | `resume_queue` or `remove_queued`, with the name of the first prompt |
+| `TakeQueued` | `remove_queued`. The text comes back through `News::returned`, not in the answer |
+| `StartFresh` | `start_fresh`, with the turn whose session is lost. The number in the action is not used |
 | `OpenFolder`, `CreateWorktree` | Refused with `Refusal::Elsewhere` |
+
+The five rows from `TogglePin` to `StartFresh` need a computer whose `hello` lists `organize`, and a thread that is there already. Otherwise they are refused with `Refusal::Elsewhere` too, and `allows` says so. Ask `allows` again after `Far::Reach`, because the Globe there may have been updated. The copy changes when the computer says that it did. If it refuses, `Thread::error` has the reason. A queue that has moved on is no error.
 
 `OpenFolder` stands for the terminal, the files, the changes and the run commands, which all need a folder.
 
@@ -67,8 +72,10 @@ A new thread exists only here until its first prompt goes out. The reply names t
 
 1. The far engine saves the prompt with its id, then sends it. If the save fails, nothing goes out.
 2. A connection that ends before the reply leaves the result open. After the next sign-in the client asks `outcome`. It never repeats a prompt by itself.
-3. A queued prompt stays in the file until a turn has its id, or until it has left the queue there. A restart there keeps the queue, but it waits until somebody resumes it at that computer. If the computer has no record of the prompt, nobody can tell, and its text comes back.
+3. A queued prompt stays in the file until a turn has its id, or until it has left the queue there. A restart there keeps the queue, but it waits until somebody resumes it. If the computer has no record of the prompt, nobody can tell, and its text comes back.
 4. A window that closes in between reads the file at the next start and asks then.
+
+A prompt taken back with `TakeQueued` is saved in the same file before `remove_queued` goes out. The next sign-in, or the next start, asks what became of it. If nobody can tell, the text comes back all the same. Then it may be in the queue too, and the thread's error says to look.
 
 Text that comes back without a composer that has it is the thread's `draft`, and `News::returned` tells an open chat.
 

@@ -1,0 +1,23 @@
+{"from":"host","message":{"type":"hello","protocol":{"min":1,"max":1},"host":{"id":"host-7f3a9c","name":"Studio computer"},"globe":"0.1.0","features":["organize"]}}
+{"from":"app","message":{"id":"00000000-0000-4000-8000-000000000001","op":"sign_in","protocol":1,"device":"device-1","key":"example-device-key-not-real"}}
+{"from":"host","message":{"type":"reply","id":"00000000-0000-4000-8000-000000000001","result":{"kind":"done"}}}
+{"from":"app","message":{"id":"00000000-0000-4000-8000-000000000002","op":"watch_threads"}}
+{"from":"host","message":{"type":"reply","id":"00000000-0000-4000-8000-000000000002","result":{"kind":"done"}}}
+{"from":"host","message":{"type":"list","watch":"00000000-0000-4000-8000-000000000002","spaces":[{"id":"space-1","name":"paper-planes","symbol":"PP","colors":["#ffaf8c","#bba6ff"],"model":{"provider":"claude","id":"opus"}}],"threads":[{"id":"thread-1","space":"space-1","title":"Where is the theme set?","state":"done","pinned":false,"settled":false,"archived":false,"unread":false,"needs_attention":false,"active_ms":1798000000000}]}}
+{"from":"app","message":{"id":"00000000-0000-4000-8000-000000000003","op":"rename","thread":"thread-1","title":"Find the theme"}}
+{"from":"host","message":{"type":"reply","id":"00000000-0000-4000-8000-000000000003","result":{"kind":"done"}}}
+{"from":"host","message":{"type":"put_thread","watch":"00000000-0000-4000-8000-000000000002","thread":{"id":"thread-1","space":"space-1","title":"Find the theme","state":"done","pinned":false,"settled":false,"archived":false,"unread":false,"needs_attention":false,"active_ms":1798000000000}}}
+{"from":"app","message":{"id":"00000000-0000-4000-8000-000000000004","op":"set_pinned","thread":"thread-1","pinned":true}}
+{"from":"host","message":{"type":"reply","id":"00000000-0000-4000-8000-000000000004","result":{"kind":"done"}}}
+{"from":"host","message":{"type":"put_thread","watch":"00000000-0000-4000-8000-000000000002","thread":{"id":"thread-1","space":"space-1","title":"Find the theme","state":"done","pinned":true,"settled":false,"archived":false,"unread":false,"needs_attention":false,"active_ms":1798000000000}}}
+{"from":"app","message":{"id":"00000000-0000-4000-8000-000000000005","op":"set_archived","thread":"thread-1","archived":true}}
+{"from":"host","message":{"type":"reply","id":"00000000-0000-4000-8000-000000000005","result":{"kind":"done"}}}
+{"from":"host","message":{"type":"put_thread","watch":"00000000-0000-4000-8000-000000000002","thread":{"id":"thread-1","space":"space-1","title":"Find the theme","state":"done","pinned":true,"settled":false,"archived":true,"unread":false,"needs_attention":false,"active_ms":1798000000000}}}
+{"from":"app","message":{"id":"00000000-0000-4000-8000-000000000006","op":"set_pinned","thread":"thread-1","pinned":false}}
+{"from":"host","message":{"type":"reply","id":"00000000-0000-4000-8000-000000000006","error":{"code":"archived","message":"This thread is archived. Restore it to continue."}}}
+{"from":"app","message":{"id":"00000000-0000-4000-8000-000000000007","op":"set_archived","thread":"thread-1","archived":false}}
+{"from":"host","message":{"type":"reply","id":"00000000-0000-4000-8000-000000000007","result":{"kind":"done"}}}
+{"from":"host","message":{"type":"put_thread","watch":"00000000-0000-4000-8000-000000000002","thread":{"id":"thread-1","space":"space-1","title":"Find the theme","state":"done","pinned":true,"settled":false,"archived":false,"unread":false,"needs_attention":false,"active_ms":1798000200000}}}
+{"from":"app","message":{"id":"00000000-0000-4000-8000-000000000008","op":"set_settled","thread":"thread-1","settled":true}}
+{"from":"host","message":{"type":"reply","id":"00000000-0000-4000-8000-000000000008","result":{"kind":"done"}}}
+{"from":"host","message":{"type":"put_thread","watch":"00000000-0000-4000-8000-000000000002","thread":{"id":"thread-1","space":"space-1","title":"Find the theme","state":"done","pinned":true,"settled":true,"archived":false,"unread":false,"needs_attention":false,"active_ms":1798000200000}}}

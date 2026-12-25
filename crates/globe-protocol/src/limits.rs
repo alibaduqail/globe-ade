@@ -18,6 +18,8 @@ pub const CLIENT_MESSAGE_BYTES: usize = 1024 * 1024;
 /// Binds what a client sends: a prompt, or the text that goes with a denial.
 pub const PROMPT_BYTES: usize = 200 * 1024;
 pub const DEVICE_NAME_CHARS: usize = 64;
+/// Binds what a client sends: the new title of a thread.
+pub const TITLE_CHARS: usize = 120;
 pub const ID_BYTES: usize = 200;
 pub const MODEL_WORD_BYTES: usize = 180;
 /// The largest whole number every JSON reader keeps exactly.

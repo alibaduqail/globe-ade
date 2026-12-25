@@ -6,6 +6,8 @@ use globe_engine::engine::changes::{
     Answer, ChangeDiff, ChangeList, ChangedFile, Error, ErrorCode,
 };
 
+const LOADING: &str = "Loading…";
+
 impl Review {
     /// Reads what `job` wants. For a file, the row shows that it was chosen
     /// before the answer is here.
@@ -27,7 +29,7 @@ impl Review {
         };
         if let Some((list, index)) = &chosen {
             let mut patch = Patch::new(String::new());
-            patch.note = Some("Loading…");
+            patch.note = Some(LOADING);
             self.lines.reset(0);
             self.snapshot = Some(Snapshot::there(list.clone(), *index, Ok(patch)));
         }
@@ -63,8 +65,9 @@ impl Review {
         let Source::There(_, computer) = &self.source else {
             return;
         };
-        let whole = self.snapshot.as_ref().is_some_and(|s| s.patch.is_ok());
-        if !whole && matches!(self.phase, Phase::Ready) && computer.read(cx).is_reached() {
+        let read = self.snapshot.as_ref().is_some_and(|s| s.patch.is_ok());
+        let missing = !read || matches!(self.notice, Some(Err(_)));
+        if missing && matches!(self.phase, Phase::Ready) && computer.read(cx).is_reached() {
             self.start(Job::Refresh, window, cx);
         }
         cx.notify();
@@ -72,6 +75,14 @@ impl Review {
 }
 
 impl Snapshot {
+    /// Whether to keep it when no newer one comes. Without a connection it is
+    /// all there is to read. A checkout here is there to be changed, so what
+    /// shows of it has to be true.
+    pub(super) fn stays(&self) -> bool {
+        let loading = |patch: &Patch| patch.note == Some(LOADING);
+        matches!(self.files, Files::There(_)) && !self.patch.as_ref().is_ok_and(loading)
+    }
+
     fn there(list: Arc<ChangeList>, index: usize, patch: Result<Patch, String>) -> Self {
         Self {
             files: Files::There(list),

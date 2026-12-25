@@ -60,8 +60,11 @@ fn what_an_agent_changed_there_is_only_read_here(cx: &mut TestAppContext) {
     let road = &desk.there["laptop"].road;
     road.close();
     until(cx, |cx| shows(cx, "git-away"));
+    click(cx, "git-refresh");
+    wait_for(&shell, cx, "laptop can’t be reached.");
     assert!(says(&shell, cx).contains("+Another."));
     click(cx, "git-file-0");
+    until(cx, |cx| !says(&shell, cx).contains("+Another."));
     wait_for(&shell, cx, "laptop can’t be reached.");
     road.open();
     cx.update(|_, cx| {
@@ -164,11 +167,10 @@ fn a_diff_hides_nothing_and_says_what_is_missing(cx: &mut TestAppContext) {
         );
         wait_for(&shell, cx, words);
     }
-    // Without a list there is nothing left to choose from.
     click(cx, "git-refresh");
     refuse(&end, &asked(cx, &end, "list_changes"), "not_found", "Gone.");
     wait_for(&shell, cx, "laptop no longer has this thread.");
-    assert!(shows(cx, "git-error") && !shows(cx, "git-file-0"));
+    assert!(shows(cx, "git-error"));
 }
 
 #[gpui::test]

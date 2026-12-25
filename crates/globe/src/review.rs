@@ -282,7 +282,7 @@ impl Review {
                         }
                         Err(error) => {
                             review.notice = Some(Err(error));
-                            None
+                            review.snapshot.take().filter(Snapshot::stays)
                         }
                     };
                     // A hook or remote ends what it prints with the reason.

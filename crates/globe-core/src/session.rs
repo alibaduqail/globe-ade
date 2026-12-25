@@ -135,6 +135,11 @@ pub enum Event {
     ProcessExited {
         code: Option<i32>,
     },
+    /// Why the process is about to end before its turn does, in words for the
+    /// user.
+    CutOff {
+        reason: String,
+    },
     Unrecognized {
         kind: String,
     },
@@ -262,6 +267,9 @@ pub struct Turn {
     /// What the user sent. `None` for a turn the agent started unprompted.
     pub prompt: Option<String>,
     pub state: TurnState,
+    /// Why it was cut off, if anything said so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// Shared, so a delta that follows a snapshot copies only the block it extends.
     #[serde(with = "shared")]
     pub items: Vec<Arc<Item>>,
@@ -272,6 +280,20 @@ pub enum TurnState {
     Queued,
     Running { interrupt_requested: bool },
     Finished(Outcome),
+}
+
+impl TurnState {
+    /// How an open turn ends when its process does. The user may have stopped it,
+    /// and an agent that ignores Stop is ended with its process.
+    pub fn without_process(&self) -> Outcome {
+        match self {
+            Self::Finished(outcome) => outcome.clone(),
+            Self::Running {
+                interrupt_requested: true,
+            } => Outcome::Interrupted,
+            Self::Queued | Self::Running { .. } => Outcome::Abandoned,
+        }
+    }
 }
 
 /// One block of a turn's transcript.
@@ -449,6 +471,7 @@ impl Turns {
         self.list.push(Arc::new(Turn {
             prompt,
             state: TurnState::Queued,
+            reason: None,
             items: Vec::new(),
         }));
     }
@@ -616,10 +639,15 @@ impl Session {
             Event::ProcessStarted => self.process = Process::Running,
             Event::ProcessExited { code } => {
                 self.process = Process::Exited { code };
-                while self.turns.first_open < self.turns.list.len() {
-                    self.turns.finish(self.turns.first_open, Outcome::Abandoned);
+                while let Some(turn) = self.turns.list.get(self.turns.first_open) {
+                    let outcome = turn.state.without_process();
+                    self.turns.finish(self.turns.first_open, outcome);
                 }
             }
+            Event::CutOff { reason } => match self.turn_open() {
+                true => self.turns.turn_mut(self.turns.first_open).reason = Some(reason),
+                false => self.diagnostics.unmatched += 1,
+            },
             Event::Unrecognized { .. } => self.diagnostics.unrecognized += 1,
         }
         seq
@@ -676,6 +704,11 @@ impl Session {
 
     pub fn diagnostics(&self) -> Diagnostics {
         self.diagnostics
+    }
+
+    /// Whether a turn runs or waits to.
+    pub fn turn_open(&self) -> bool {
+        self.turns.first_open < self.turns.list.len()
     }
 
     pub fn status(&self) -> Status {

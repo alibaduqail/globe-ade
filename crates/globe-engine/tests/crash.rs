@@ -166,7 +166,9 @@ fn an_agent_that_goes_quiet_leaves_nothing_unsaved() {
 /// Checks that a thread whose reply was cut off says so and takes a prompt.
 fn goes_on(dir: &Path, thread: &ThreadHandle) {
     wait_until("the reply has ended", || !thread.busy());
-    assert_eq!(thread.state(), State::Error);
+    assert_eq!(thread.state(), State::CutOff);
+    let reason = thread.read(|t| t.record().session.turns()[0].reason.clone());
+    assert!(reason.unwrap().contains("lost track of"));
     wait_until("the agent has ended", || {
         agent(dir).is_some_and(|pid| birth(pid).is_none())
     });

@@ -57,6 +57,8 @@ pub enum State {
     Stopping,
     Error,
     Failed,
+    /// The agent's process ended before the reply did.
+    CutOff,
     Stopped,
     Done,
     /// A new thread with unsent text.
@@ -73,6 +75,7 @@ impl State {
             Self::Stopping => "Stopping",
             Self::Error => "Error",
             Self::Failed => "Failed",
+            Self::CutOff => "Cut off",
             Self::Stopped => "Stopped",
             Self::Done => "Done",
             Self::Draft => "Draft",
@@ -488,6 +491,7 @@ impl Thread {
             _ => match self.record.last_turn() {
                 Some(TurnState::Finished(Outcome::Completed)) => State::Done,
                 Some(TurnState::Finished(Outcome::Failed { .. })) => State::Failed,
+                Some(TurnState::Finished(Outcome::Abandoned)) => State::CutOff,
                 Some(_) => State::Stopped,
                 None if self.record.drafted() => State::Draft,
                 None => State::New,
@@ -846,6 +850,11 @@ impl Thread {
         let mut streamed = None;
         for update in updates {
             let event = match update {
+                // Kept with the reply, which shows it, so that a restart or a tool that
+                // opens can't lose it.
+                Update::Error(reason) if self.record.session.turn_open() => {
+                    Event::CutOff { reason }
+                }
                 Update::Error(error) => {
                     // The process ending must not hide why nothing will work.
                     self.error = Some(match self.lost {

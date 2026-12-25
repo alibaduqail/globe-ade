@@ -569,9 +569,9 @@ impl Live {
                         Some("Turn failed".to_owned())
                     }
                     Outcome::Failed { errors } => Some(errors.join("\n")),
-                    Outcome::Abandoned => {
-                        Some("Session ended before the reply finished.".to_owned())
-                    }
+                    Outcome::Abandoned => Some(turn.reason.clone().unwrap_or_else(|| {
+                        "The agent ended before the reply was finished.".to_owned()
+                    })),
                     Outcome::Interrupted => Some("Stopped".to_owned()),
                 };
                 if let Some(text) = notice {

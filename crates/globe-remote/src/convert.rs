@@ -94,7 +94,8 @@ fn state(state: thread::State) -> protocol::State {
         thread::State::Stopping => protocol::State::Stopping,
         thread::State::Error => protocol::State::Error,
         thread::State::Failed => protocol::State::Failed,
-        thread::State::Stopped => protocol::State::Stopped,
+        // The turn itself says that it was abandoned.
+        thread::State::CutOff | thread::State::Stopped => protocol::State::Stopped,
         thread::State::Done => protocol::State::Done,
         thread::State::Draft => protocol::State::Draft,
         thread::State::New => protocol::State::New,

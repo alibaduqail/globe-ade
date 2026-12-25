@@ -265,10 +265,11 @@ fn the_names_of_events_on_disk_never_change() {
             Event::ProcessStarted => "ProcessStarted",
             Event::ProcessExited { .. } => "ProcessExited",
             Event::Unrecognized { .. } => "Unrecognized",
+            Event::CutOff { .. } => "CutOff",
         };
         kinds.insert(kind);
     }
-    assert_eq!(kinds.len(), 13, "a line for every event: {kinds:?}");
+    assert_eq!(kinds.len(), 14, "a line for every event: {kinds:?}");
 }
 
 #[test]

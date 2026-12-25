@@ -255,7 +255,8 @@ async fn run(
                         .map(|n| format!("with code {n}"))
                         .unwrap_or_else(|| "unexpectedly".into());
                     let _ = output.send(Update::Error(format!(
-                    "{name} exited {reason}. Check the transcript and your sign-in in Settings."
+                    "{name} ended {reason}. Send your message again. If this keeps happening, \
+                     check your sign-in under Settings → AI subscriptions."
                 ))).await;
                 }
                 code

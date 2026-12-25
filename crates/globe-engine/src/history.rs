@@ -3,7 +3,7 @@ use crate::{accounts::Provider, models::Model, thread::Queue};
 use globe_core::{
     git::Worktree,
     runtime::Permissions,
-    session::{Outcome, Session, SessionId, TurnState},
+    session::{Session, SessionId, TurnState},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -92,10 +92,8 @@ impl Outline {
 
     /// As it is once nothing runs any more.
     pub fn settled(mut self) -> Self {
-        if let Some(last) = &mut self.last
-            && !matches!(last, TurnState::Finished(_))
-        {
-            *last = TurnState::Finished(Outcome::Abandoned);
+        if let Some(last) = &mut self.last {
+            *last = TurnState::Finished(last.without_process());
         }
         self
     }

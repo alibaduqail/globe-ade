@@ -306,6 +306,27 @@ fn stop_interrupts_the_reply() {
 }
 
 #[test]
+fn a_reply_that_was_cut_off_says_why_after_a_restart_and_beside_an_open_tool() {
+    let mut owner = Owner::new("#!/bin/sh\nread -r prompt\nexit 3\n");
+    owner.submit("What is a git worktree?");
+    owner.run_until(|thread| !thread.busy());
+    let says_why = |owner: &Owner| {
+        assert_eq!(owner.thread.state(), State::CutOff);
+        let turns = owner.thread.record().session.turns();
+        let reason = turns[0].reason.as_deref().unwrap();
+        assert!(reason.contains("with code 3"), "{reason}");
+    };
+    says_why(&owner);
+    owner.thread.open_folder().unwrap();
+    let _ = owner.thread.take_effects();
+    says_why(&owner);
+    owner.restart();
+    assert_eq!(owner.thread.state(), State::CutOff);
+    owner.open();
+    says_why(&owner);
+}
+
+#[test]
 fn shutdown_during_a_reply_keeps_what_the_agent_said() {
     // The CLI says all but the result, then exits. The owner reads only the start.
     let lines: Vec<_> = TEXT

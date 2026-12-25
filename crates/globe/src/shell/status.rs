@@ -13,6 +13,7 @@ pub(super) enum Mark {
     Waiting,
     Running,
     Failed,
+    CutOff,
     Done,
     Stopped,
     Draft,
@@ -25,6 +26,7 @@ impl Mark {
             State::Waiting => Self::Waiting,
             State::Preparing(_) | State::Running | State::Stopping => Self::Running,
             State::Error | State::Failed => Self::Failed,
+            State::CutOff => Self::CutOff,
             State::Done if chat.unread => Self::Done,
             State::Done => return None,
             State::Stopped => Self::Stopped,
@@ -38,6 +40,7 @@ impl Mark {
             Self::Waiting => "Needs you",
             Self::Running => "Running",
             Self::Failed => "Failed",
+            Self::CutOff => "Cut off",
             Self::Done => "Finished",
             Self::Stopped => "Stopped",
             Self::Draft => "Draft",
@@ -54,7 +57,7 @@ impl Mark {
                 include_bytes!("../../../../assets/status/running.svg"),
                 color(State::Running),
             ),
-            Self::Failed => (
+            Self::Failed | Self::CutOff => (
                 include_bytes!("../../../../assets/status/failed.svg"),
                 color(State::Failed),
             ),

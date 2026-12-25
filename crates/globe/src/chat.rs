@@ -56,7 +56,7 @@ pub(crate) fn color(state: State) -> u32 {
         State::Running => 0x9ed6ff,
         State::Waiting => 0xffcc81,
         State::Stopping => 0xf4c779,
-        State::Error | State::Failed => 0xffaca9,
+        State::Error | State::Failed | State::CutOff => 0xffaca9,
         State::Stopped => 0xc7c3d1,
         State::Done => 0xa9e3c1,
         State::Draft => 0xff9d4d,

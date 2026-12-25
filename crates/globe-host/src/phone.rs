@@ -283,7 +283,7 @@ struct Worker {
 }
 
 /// What the phone calls this computer.
-pub(crate) fn computer_name() -> String {
+pub fn computer_name() -> String {
     let system = rustix::system::uname();
     let name = system.nodename().to_string_lossy();
     match name.strip_suffix(".local").unwrap_or(&name) {

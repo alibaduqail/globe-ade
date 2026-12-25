@@ -10,7 +10,7 @@
 
 #[path = "../../../globe-engine/tests/common/mod.rs"]
 mod agents;
-pub use agents::{RESULT, replay};
+pub use agents::{HALF, RESULT, replay, talker};
 
 use async_tungstenite::tungstenite::{self, Message, WebSocket};
 use futures_lite::FutureExt;

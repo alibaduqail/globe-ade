@@ -2369,6 +2369,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "signal-hook",
  "tempfile",
  "uuid",
 ]
@@ -2402,6 +2403,26 @@ dependencies = [
  "sha2",
  "tempfile",
  "uuid",
+]
+
+[[package]]
+name = "globe-server"
+version = "0.1.0"
+dependencies = [
+ "async-io",
+ "async-tungstenite",
+ "dirs",
+ "futures-lite",
+ "globe-connect",
+ "globe-core",
+ "globe-engine",
+ "globe-host",
+ "globe-remote",
+ "globe-testing",
+ "qrcode",
+ "rustix",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

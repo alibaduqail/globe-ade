@@ -287,8 +287,10 @@ lock window.lock                                           lock <data>/lock, hos
 - **Life.** A window that closes takes an idle host with it, unless phone access is on. After a crash, or with no window, it ends 10 minutes after the last turn. With phone access on it stays until **Stop All Agents and Quit**.
 - **The window** shows its first frame without waiting. It starts a new host when one dies, and stops after three deaths in a minute. After a window that didn't close, it opens to the sidebar.
 - **Another build** asks the old host to end: no new prompts, running turns finish, then it exits. The new window can't answer a request there, so once only turns that wait for an answer are left, they are stopped. Queued prompts are saved and wait in a paused queue. An open window whose own program was replaced can't start a host of its build any more. It says so and asks to be opened again.
+- **`SIGTERM`** ends a host like **Stop All Agents and Quit**: the agents stop, everything is saved, and their queues wait paused.
+- **On a server** the host is `globe-server run`, without a window. It never ends for being idle. It keeps its own list of spaces in `spaces.json`, and reads their threads and the models of both CLIs itself. The commands of `globe-server` ask it over the same socket, with a first line that makes no link. See `crates/globe-server` and [docs/server.md](docs/server.md).
 
-**Not built:** the event log and thread store v2, so a killed host still loses up to about 2 s of text. **Resume all**. The message board. Imports are still written by the window. A tool process whose agent leader has already exited is not found by the next host. The host does nothing special on `SIGTERM`, so a logout ends it like a crash.
+**Not built:** the event log and thread store v2, so a killed host still loses up to about 2 s of text. **Resume all**. The message board. Imports are still written by the window. A tool process whose agent leader has already exited is not found by the next host.
 
 **Rules for code in the host**
 - Return an error instead of calling `unwrap`, `expect`, `panic!` or an unchecked index. Deny the matching Clippy lints in the host's modules.

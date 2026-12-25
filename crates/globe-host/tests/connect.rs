@@ -9,10 +9,12 @@
 
 #![allow(clippy::disallowed_methods, clippy::unwrap_used)]
 
+mod cloud;
 #[path = "../../globe-remote/tests/common/mod.rs"]
 mod common;
 
 use async_io::block_on;
+use cloud::{Cloud, person};
 use common::{ALLOW, Computer, Phone, TEXT, prompt, replay};
 use globe_connect::{Broken, Members, list::Kind, relay::Relay};
 use globe_host::connect::{Ask, Connect, Device, Fix, Setup, State, Status};
@@ -20,12 +22,12 @@ use globe_remote::Connections;
 use serde_json::{Value, json};
 use std::{
     env, fs,
-    io::{BufRead, BufReader, Write},
+    io::Write,
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver},
     },
     time::{Duration, Instant},
@@ -36,72 +38,6 @@ const PATIENCE: Duration = Duration::from_secs(30);
 
 /// Where the host of a test keeps its data.
 const DATA: &str = "GLOBE_TEST_CONNECT_DATA";
-
-/// The real relay, as its own process.
-struct Cloud {
-    child: Child,
-    pipes: Mutex<(Option<ChildStdin>, BufReader<ChildStdout>)>,
-    origin: String,
-}
-
-impl Cloud {
-    fn start() -> Self {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let node = env::var_os("NODE").unwrap_or_else(|| "node".into());
-        let mut child = Command::new(node)
-            .current_dir(root.join("relay"))
-            .args(["--import", "./test/resolve.ts"])
-            .arg(root.join("crates/globe-host/tests/relay.ts"))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("Node");
-        let input = child.stdin.take();
-        let mut output = BufReader::new(child.stdout.take().unwrap());
-        let mut origin = String::new();
-        output.read_line(&mut origin).unwrap();
-        assert!(origin.starts_with("http"), "the relay did not start");
-        Self {
-            child,
-            pipes: Mutex::new((input, output)),
-            origin: origin.trim().into(),
-        }
-    }
-
-    /// One relay for all tests that don't stop it. It ends with this process.
-    fn shared() -> &'static Self {
-        static CLOUD: OnceLock<Cloud> = OnceLock::new();
-        CLOUD.get_or_init(Self::start)
-    }
-
-    /// The answer to a command, once it is carried out.
-    fn tell(&self, command: &str) -> String {
-        let mut pipes = self.pipes.lock().unwrap();
-        writeln!(pipes.0.as_mut().unwrap(), "{command}").unwrap();
-        let mut answer = String::new();
-        pipes.1.read_line(&mut answer).unwrap();
-        assert!(!answer.is_empty(), "{command}");
-        answer.trim().into()
-    }
-
-    fn relay(&self) -> Arc<Relay> {
-        Arc::new(Relay::at(&self.origin).unwrap())
-    }
-}
-
-impl Drop for Cloud {
-    fn drop(&mut self) {
-        // It ends by itself once nobody can tell it anything.
-        self.pipes.get_mut().unwrap().0 = None;
-        let _ = self.child.wait();
-    }
-}
-
-/// Somebody with an account of their own, so that tests don't meet.
-fn person() -> u32 {
-    static PEOPLE: AtomicU32 = AtomicU32::new(1);
-    PEOPLE.fetch_add(1, Ordering::Relaxed)
-}
 
 /// Globe on one device.
 struct Globe {
@@ -611,6 +547,7 @@ fn host_process() {
     let _ = globe_host::run(globe_host::Options {
         data: data.into(),
         build: "test".into(),
+        kind: Kind::Computer,
         idle: Duration::from_millis(500),
         program: None,
         tailscale: "/no-tailscale".into(),

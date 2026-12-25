@@ -64,6 +64,9 @@ pub(super) enum Up {
     End {
         now: bool,
     },
+    /// For the process that holds the engine, from its command line instead of a
+    /// window. Only a first line. What comes back are [`Down::Host`] lines.
+    Command(serde_json::Value),
     Models(Catalog),
     Spaces(Vec<Space>),
     Hold(Box<Hold>),

@@ -19,7 +19,7 @@ pub use far::{Carrier, Computer, Far, Look};
 pub use globe_client::{Auth, Reach, Why};
 pub use link::LinkError;
 pub use remote::{Accepted, Answer, Pending, Rejection, Settings, Verdict};
-pub use serve::{Left, end};
+pub use serve::{Left, command, end};
 pub use watch::{Cursor, ListChange, ListWatch, Push, Start, Status, ThreadWatch};
 pub use window::{Greeted, greet};
 
@@ -39,7 +39,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -203,6 +206,7 @@ impl Lists {
 }
 
 type Asks = dyn Fn(serde_json::Value) + Send + Sync;
+type Commands = dyn Fn(serde_json::Value, &mut dyn FnMut(serde_json::Value) -> bool) + Send + Sync;
 
 struct Shared {
     /// New for each engine, so that an old cursor cannot name new events.
@@ -213,6 +217,8 @@ struct Shared {
     archive: Option<Archive>,
     worker: Mutex<Option<Worker>>,
     catalog: RwLock<Catalog>,
+    /// Somebody read the catalog since [`Engine::models_read`].
+    models_read: AtomicBool,
     lists: Mutex<Lists>,
     /// Waits, in order, for what the archive answers.
     replies: Sender<(ThreadHandle, Reply)>,
@@ -220,6 +226,7 @@ struct Shared {
     gate: Mutex<Option<Receiver<()>>>,
     /// What carries out a window's asks of this process.
     asks: Mutex<Option<Arc<Asks>>>,
+    commands: Mutex<Option<Arc<Commands>>>,
     /// The window this engine serves.
     served: Mutex<Option<Arc<serve::Port>>>,
     /// Present in a window's engine, whose threads are copies.
@@ -315,11 +322,13 @@ impl Engine {
             archive,
             worker: Mutex::new(worker),
             catalog: RwLock::new(Catalog::loading()),
+            models_read: AtomicBool::new(false),
             lists: Mutex::default(),
             replies,
             #[cfg(feature = "test-support")]
             gate: Mutex::default(),
             asks: Mutex::default(),
+            commands: Mutex::default(),
             served: Mutex::default(),
             linked,
             far,
@@ -363,7 +372,14 @@ impl Engine {
     }
 
     pub fn models(&self) -> Catalog {
+        self.0.models_read.store(true, Ordering::Relaxed);
         self.catalog().clone()
+    }
+
+    /// Whether a client was told the models since the last call. A host with no
+    /// window reads them again when they are old.
+    pub fn models_read(&self) -> bool {
+        self.0.models_read.swap(false, Ordering::Relaxed)
     }
 
     fn slots(&self) -> Vec<Arc<Slot>> {
@@ -409,19 +425,19 @@ impl Engine {
     }
 
     /// Reads a project's saved threads and takes them in. A process with no
-    /// window to read them for it calls this for each space it knows.
-    pub fn load(&self, project: &Path, default_model: Model) -> Result<(), String> {
+    /// window to read them for it calls this for each space it knows. Returns how
+    /// many files couldn't be read. They stay where they are.
+    pub fn load(&self, project: &Path, default_model: Model) -> Result<usize, String> {
         let Some(archive) = &self.0.archive else {
-            return Ok(());
+            return Ok(0);
         };
-        // The window reads them too, and says which files it couldn't.
         let listing = archive.load(project.to_owned()).recv_blocking();
         let listing = listing.map_err(|_| "Globe storage stopped.".to_owned())??;
         for record in listing.records {
             self.adopt(record, default_model.clone());
         }
         self.loaded(project);
-        Ok(())
+        Ok(listing.unreadable)
     }
 
     /// Takes a thread in. One that is here already stays as it is, so that a

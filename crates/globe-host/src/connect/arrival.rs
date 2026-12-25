@@ -7,13 +7,18 @@ use globe_connect::{
     list::{Change, Device as Listed, Entry, Kind, List, Problem, values},
     relay::{Message as ToRelay, Said, Ticket, now},
 };
+use globe_remote::one_line;
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
 /// How often to ask the relay whether the person has signed in.
 const ASK_AGAIN: Duration = Duration::from_secs(2);
 /// A ticket ends 15 minutes after the sign-in starts, which may take a moment.
-const SIGN_IN: Duration = Duration::from_secs(20 * 60);
+const SIGN_IN: Duration = Duration::from_secs(if cfg!(feature = "test-support") {
+    15
+} else {
+    20 * 60
+});
 const ENDED: &str = "The sign-in ran out. Sign in again.";
 const NO_SERVER_FIRST: &str = "Sign in on your phone or your computer first.";
 
@@ -221,7 +226,9 @@ impl Worker {
         let mut dialing = dial(Duration::ZERO);
         let mut control: Option<Control> = None;
         loop {
-            if arrival.account.is_some() {
+            if let Some((_, who)) = &arrival.account {
+                // So that a person sees at once that it is somebody else's.
+                self.who = Some(one_line(who));
                 match arrival.state() {
                     Ok(state) => self.state = state,
                     Err(arrived) => return self.arrived(arrival, arrived),

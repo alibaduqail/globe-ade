@@ -522,7 +522,10 @@ impl Shell {
             .id(("thread", id))
             .debug_selector(move || format!("thread-{i}"))
             .role(Role::Button)
-            .aria_label(format!("{title}, {state}, {line}"))
+            .aria_label(match chat.bypass {
+                true => format!("{title}, {state}, {line}, never asks for permission"),
+                false => format!("{title}, {state}, {line}"),
+            })
             .tooltip(Tip::view(status::tip(&chat, now, cx)))
             .w_full()
             .h(THREAD)
@@ -571,6 +574,16 @@ impl Shell {
                             .child(line),
                     ),
             )
+            .when(chat.bypass, |row| {
+                row.child(
+                    div()
+                        .id(("thread-bypass", id))
+                        .debug_selector(move || format!("thread-bypass-{i}"))
+                        .flex_shrink_0()
+                        .tooltip(Tip::view("Never asks for permission"))
+                        .child(chat::never_asks(px(13.))),
+                )
+            })
             .children(mark.map(|mark| {
                 div()
                     .id(("thread-status", id))

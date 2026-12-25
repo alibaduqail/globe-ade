@@ -3,7 +3,7 @@ use super::{Chat, Picker};
 use crate::{
     accounts::Provider,
     press::{Fixed, Press},
-    ui::{ACCENT, Tip},
+    ui::{self, ACCENT, Tip},
 };
 use globe_core::runtime::Permissions;
 use globe_engine::thread::{Action, Thread};
@@ -37,7 +37,7 @@ fn detail(permissions: Permissions, provider: Provider) -> &'static str {
         (Permissions::Manual, Provider::Codex) => "Asks you before leaving its sandbox",
         (Permissions::Auto, Provider::Claude) => "Claude Code checks risky steps for you",
         (Permissions::Auto, Provider::Codex) => "Codex reviews its own requests for you",
-        (Permissions::Bypass, _) => "Never asks, even outside this folder",
+        (Permissions::Bypass, _) => "Never asks, and can do anything you can",
     }
 }
 
@@ -54,35 +54,39 @@ fn mark(permissions: Permissions) -> Svg {
         .text_color(rgb(color))
 }
 
+/// Marks a thread whose agent never asks, wherever threads are listed.
+pub(crate) fn never_asks(size: Pixels) -> Svg {
+    mark(Permissions::Bypass).size(size)
+}
+
 impl Chat {
-    fn open_permissions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.thread.read(Thread::can_change_permissions) {
-            return;
-        }
-        let current = self.thread.read(|thread| thread.record().permissions);
-        let provider = self.thread.choice().provider;
-        let chat = cx.entity().downgrade();
+    pub(crate) fn can_change_permissions(&self) -> bool {
+        self.can_open_tool() && self.thread.read(Thread::can_change_permissions)
+    }
+
+    /// Opens the menu from the command bar.
+    pub(crate) fn choose_permissions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_conversation();
+        self.open_permissions(window, cx);
+    }
+
+    /// Shows `items` in the menu above the button.
+    fn permissions_menu(
+        &mut self,
+        label: &'static str,
+        items: Vec<PopupMenuItem>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let draft = self.draft(window, cx).focus_handle(cx);
         let room = window.viewport_size().width - MARGIN * 2.;
         let menu = PopupMenu::build(window, cx, |menu, _, _| {
             // Closing the menu gives the focus back.
             let menu = menu
                 .action_context(draft)
-                .accessibility_label("Permissions")
+                .accessibility_label(label)
                 .max_w(room);
-            CHOICES.into_iter().fold(menu, |menu, choice| {
-                let chat = chat.clone();
-                let chosen = choice == current;
-                // The menu's own check mark is an icon file, and Globe doesn't load those.
-                let label = if chosen { ", selected" } else { "" };
-                menu.item(
-                    PopupMenuItem::element(move |_, _| row(choice, provider, chosen))
-                        .accessibility_label(format!("{}{label}", name(choice)))
-                        .on_click(move |_, _, cx| {
-                            let _ = chat.update(cx, |chat, cx| chat.set_permissions(choice, cx));
-                        }),
-                )
-            })
+            items.into_iter().fold(menu, PopupMenu::item)
         });
         cx.subscribe(&menu, |this, menu, _: &DismissEvent, cx| {
             if matches!(&this.picker, Some(Picker::Permissions(open)) if *open == menu) {
@@ -95,7 +99,87 @@ impl Chat {
         cx.notify();
     }
 
+    fn open_permissions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.thread.read(Thread::can_change_permissions) {
+            return;
+        }
+        let current = self.thread.read(|thread| thread.record().permissions);
+        let provider = self.thread.choice().provider;
+        let chat = cx.entity().downgrade();
+        let items = CHOICES.into_iter().map(|choice| {
+            let chat = chat.clone();
+            let chosen = choice == current;
+            // The menu's own check mark is an icon file, and Globe doesn't load those.
+            let label = if chosen { ", selected" } else { "" };
+            PopupMenuItem::element(move |_, _| row(choice, provider, chosen))
+                .accessibility_label(format!("{}{label}", name(choice)))
+                .on_click(move |_, window, cx| {
+                    let _ = chat.update(cx, |chat, cx| chat.pick_permissions(choice, window, cx));
+                })
+        });
+        self.permissions_menu("Permissions", items.collect(), window, cx);
+    }
+
+    fn pick_permissions(
+        &mut self,
+        permissions: Permissions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if permissions == Permissions::Bypass && !self.bypass_agreed {
+            // Once this menu has closed and given the focus back.
+            cx.defer_in(window, Self::ask_about_bypass);
+        } else {
+            self.set_permissions(permissions, cx);
+        }
+    }
+
+    /// Asks once in each thread before nothing is asked any more.
+    fn ask_about_bypass(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.thread.read(|thread| thread.record().permissions);
+        if current == Permissions::Bypass || !self.thread.read(Thread::can_change_permissions) {
+            return;
+        }
+        let provider = self.thread.choice().provider.name();
+        let warning = format!(
+            "{provider} can then run any command as you, and change or delete any file you can. \
+             It won’t ask, and Globe can’t undo it."
+        );
+        let chat = cx.entity().downgrade();
+        let items = vec![
+            PopupMenuItem::element(move |_, _| {
+                div()
+                    .debug_selector(|| "bypass-warning".into())
+                    .w(px(320.))
+                    .py(px(6.))
+                    .text_size(px(13.))
+                    .text_color(ui::TEXT)
+                    .whitespace_normal()
+                    .child(warning.clone())
+            })
+            .disabled(true),
+            PopupMenuItem::element(|_, _| {
+                let mark = Some(mark(Permissions::Bypass));
+                answer("bypass-yes", "Turn on Bypass permissions", mark)
+            })
+            .accessibility_label("Turn on Bypass permissions")
+            .on_click(move |_, _, cx| {
+                let _ = chat.update(cx, |chat, cx| {
+                    chat.bypass_agreed = true;
+                    chat.set_permissions(Permissions::Bypass, cx);
+                });
+            }),
+            // Last, where the pointer is after it chose Bypass in the menu before.
+            PopupMenuItem::element(|_, _| answer("bypass-no", "Keep asking me", None))
+                .accessibility_label("Keep asking me"),
+        ];
+        self.permissions_menu("Turn on Bypass permissions?", items, window, cx);
+    }
+
     fn set_permissions(&mut self, permissions: Permissions, cx: &mut Context<Self>) {
+        // One that has been on it, as after a restart, needs no second question.
+        let before = self.thread.read(|thread| thread.record().permissions);
+        self.bypass_agreed |= before == Permissions::Bypass;
         let action = Action::ChangePermissionsAtTheComputer(permissions);
         let _ = self.thread.desk(action);
         self.follow_quiet(cx);
@@ -226,6 +310,21 @@ fn row(permissions: Permissions, provider: Provider, chosen: bool) -> Div {
         .child(div().size(px(14.)).flex_shrink_0().when(chosen, |place| {
             place.child(svg().data(CHOSEN).size(px(14.)).text_color(ACCENT))
         }))
+}
+
+/// One answer to the question about Bypass.
+fn answer(id: &'static str, text: &'static str, mark: Option<Svg>) -> Div {
+    div()
+        .debug_selector(move || id.into())
+        .flex()
+        .flex_1()
+        .items_center()
+        .gap(px(8.))
+        .py(px(5.))
+        .text_size(px(13.))
+        .font_weight(FontWeight::MEDIUM)
+        .children(mark)
+        .child(text)
 }
 
 /// Opens `menu` above the element this is added to, which must be `relative`.

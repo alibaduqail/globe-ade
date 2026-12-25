@@ -28,6 +28,7 @@ mod composer;
 mod keyboard;
 mod mentions;
 mod permissions;
+pub(crate) use permissions::never_asks;
 mod questions;
 mod queue;
 mod request_card;
@@ -133,6 +134,8 @@ pub(crate) struct Chat {
     rewriting: Option<queue::Rewriting>,
     rename: Option<Entity<InputState>>,
     keys: answer_keys::AnswerKeys,
+    /// The user has said yes to Bypass permissions in this thread.
+    bypass_agreed: bool,
 }
 
 impl Chat {
@@ -180,6 +183,7 @@ impl Chat {
             rewriting: None,
             rename: None,
             keys: Default::default(),
+            bypass_agreed: false,
         }
     }
 

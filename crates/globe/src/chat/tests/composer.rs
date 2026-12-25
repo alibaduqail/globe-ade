@@ -665,6 +665,11 @@ fn launches(dir: &Path) -> Vec<(String, bool)> {
 fn choose(w: &mut VisualTestContext, row: &'static str) {
     click(w, "choose-permissions");
     click(w, row);
+    w.run_until_parked();
+    // Asked once in each thread.
+    if w.debug_bounds("bypass-yes").is_some() {
+        click(w, "bypass-yes");
+    }
     assert!(w.debug_bounds("permissions-menu").is_none());
 }
 
@@ -798,8 +803,7 @@ fn codex_receives_the_permissions_of_the_thread(cx: &mut TestAppContext) {
         .replace("on-request", "never");
     globe_testing::script(&program, &script);
     chat.update(w, |c, _| c.thread.use_program(program));
-    click(w, "choose-permissions");
-    click(w, "permissions-bypass");
+    choose(w, "permissions-bypass");
     w.simulate_input("go");
     click(w, "send");
     wait(&chat, w, |c| !c.thread.busy());
@@ -866,6 +870,60 @@ fn the_permissions_menu_closes_without_a_choice_and_works_from_the_keyboard(
         assert_eq!(c.draft_value(cx).as_ref(), "typed");
         assert!(!c.untouched());
     });
+}
+
+#[gpui::test]
+fn bypass_asks_once_in_each_thread_before_it_turns_on(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let tmp = tempfile::tempdir().unwrap();
+    let worker = Worker::start(tmp.path().join("support"));
+    let (chat, w) = open(cx, Record::new(tmp.path().into()), &worker);
+    let marked = |w: &mut VisualTestContext| chat.read_with(w, |c, _| c.summary().bypass);
+
+    // Neither closing the question nor its first answer turns it on.
+    for no in ["escape", "enter", "down down enter"] {
+        click(w, "choose-permissions");
+        click(w, "permissions-bypass");
+        w.run_until_parked();
+        assert!(w.debug_bounds("bypass-warning").is_some());
+        assert_eq!(permissions(&chat, w), Permissions::Manual);
+        w.simulate_keystrokes(no);
+        w.run_until_parked();
+        // Enter alone answers nothing.
+        w.simulate_keystrokes("escape");
+        assert!(w.debug_bounds("permissions-menu").is_none(), "{no}");
+        assert_eq!(permissions(&chat, w), Permissions::Manual, "{no}");
+    }
+    // The second click of a double click lands on nothing that says yes.
+    click(w, "choose-permissions");
+    let row = w.debug_bounds("permissions-bypass").unwrap().center();
+    w.simulate_click(row, Modifiers::default());
+    w.run_until_parked();
+    w.simulate_click(row, Modifiers::default());
+    w.run_until_parked();
+    assert_eq!(permissions(&chat, w), Permissions::Manual);
+    w.simulate_keystrokes("escape");
+    assert!(!marked(w));
+
+    click(w, "choose-permissions");
+    w.simulate_keystrokes("down down down enter");
+    w.run_until_parked();
+    w.simulate_keystrokes("down enter");
+    w.run_until_parked();
+    assert_eq!(permissions(&chat, w), Permissions::Bypass);
+    assert!(marked(w));
+    // The keyboard is back in the draft, and the same thread doesn't ask again.
+    w.simulate_input("typed");
+    assert_eq!(
+        chat.read_with(w, |c, cx| c.draft_value(cx).to_string()),
+        "typed"
+    );
+    choose(w, "permissions-manual");
+    click(w, "choose-permissions");
+    click(w, "permissions-bypass");
+    w.run_until_parked();
+    assert_eq!(permissions(&chat, w), Permissions::Bypass);
 }
 
 #[gpui::test]

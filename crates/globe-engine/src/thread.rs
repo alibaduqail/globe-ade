@@ -124,6 +124,8 @@ pub struct Summary<'a> {
     /// See [`Record::updated_ms`].
     pub used_ms: u64,
     pub model: Cow<'a, Model>,
+    /// Its agent never asks before it does something.
+    pub bypass: bool,
 }
 
 impl Summary<'_> {
@@ -527,6 +529,7 @@ impl Thread {
             busy: self.busy(),
             at_work: self.at_work(),
             commands: false,
+            bypass: self.record.permissions == globe_core::runtime::Permissions::Bypass,
             can_settle: self.can_settle(),
             note: self.note(),
             unsent: !self.record.unsent() && !self.record.draft.trim().is_empty(),

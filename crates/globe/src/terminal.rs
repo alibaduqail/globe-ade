@@ -206,7 +206,7 @@ impl Render for TerminalPane {
             .terminal
             .as_ref()
             .is_ok_and(|(term, _)| !term.read(cx).is_alive());
-        let path = self.cwd.display().to_string();
+        let path = ui::path(&self.cwd);
         let header = div()
             .flex()
             .items_center()

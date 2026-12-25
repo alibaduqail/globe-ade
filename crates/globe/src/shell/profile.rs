@@ -189,7 +189,7 @@ impl Editor {
         } else {
             self.symbol.clone()
         };
-        let path = project.root.to_string_lossy().replace(['\n', '\r'], " ");
+        let path = ui::path(&project.root).replace(['\n', '\r'], " ");
         let caption = |label: &'static str| {
             div()
                 .text_size(px(13.))

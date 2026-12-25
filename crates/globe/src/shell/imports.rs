@@ -234,7 +234,7 @@ impl Picker {
         let project = &self.folders[index];
         let checked = self.selected.contains(&index);
         let root: Arc<Path> = project.root.as_path().into();
-        let path = root.to_string_lossy().replace(['\n', '\r'], " ");
+        let path = ui::path(&root).replace(['\n', '\r'], " ");
         let name = root
             .file_name()
             .unwrap_or(root.as_os_str())

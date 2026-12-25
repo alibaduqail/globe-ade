@@ -77,7 +77,7 @@ fn follow(root: &Path, link: &Path) -> Option<Result<PathBuf, String>> {
     let real = root.canonicalize().ok()?;
     let place = root.join(link).canonicalize();
     let inside = place.as_ref().ok().and_then(|p| p.strip_prefix(&real).ok());
-    let named = target.display();
+    let named = crate::ui::path(&target);
     Some(match (&place, inside) {
         (_, Some(inside)) if !root.join(inside).is_dir() => Ok(inside.to_owned()),
         (_, Some(_)) => Err(format!(

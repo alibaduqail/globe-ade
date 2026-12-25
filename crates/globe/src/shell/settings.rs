@@ -419,7 +419,7 @@ impl Shell {
         let rows = self.spaces.iter().enumerate().map(|(index, space)| {
             let project = &space.project;
             let active = index == self.active;
-            let path = project.root.to_string_lossy().replace(['\n', '\r'], " ");
+            let path = ui::path(&project.root).replace(['\n', '\r'], " ");
             let info = div()
                 .flex_1()
                 .min_w_0()

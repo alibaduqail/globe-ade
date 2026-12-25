@@ -19,6 +19,9 @@ use gpui::{prelude::*, *};
 use jiff::tz::TimeZone;
 use std::{collections::HashMap, rc::Rc};
 
+/// How much a mention shows of the post that it is in.
+const LINES: usize = 4;
+
 #[derive(Clone, PartialEq)]
 enum Item {
     /// The space that the next ones belong to.
@@ -245,7 +248,16 @@ impl Shell {
         let body = body.or_insert_with(|| post::cut(entry.by, &text)).clone();
         let start = post::start(&body);
         let words = post::blocks(format!("need-{id}-{seq}"), &body, start, window, cx);
-        let open = match (place, start < body.len()) {
+        // A question has to be read to be answered. The report around a mention
+        // can be long, and is read in its thread.
+        let lines: usize = (0..start).map(|i| body.row(i).lines as usize).sum();
+        let bytes: usize = (0..start).map(|i| body.bytes(i)).sum();
+        let short = lines <= LINES && bytes <= LINES * 60;
+        let words = words.when(answer.is_none(), |words| {
+            words.max_h(px(21. * LINES as f32))
+        });
+        let cut = start < body.len() || answer.is_none() && !short;
+        let open = match (place, cut) {
             (_, true) => "Read the rest",
             (Place::Main, _) => "Open in #main-chat",
             (Place::Task(_), _) => "Open its thread",

@@ -8,22 +8,25 @@ use std::collections::HashMap;
 /// A run of posts by one author within this time shows their name once.
 const RUN_MS: u64 = 5 * 60 * 1000;
 
+/// One that is `joined` follows something by the same author, whose picture and
+/// name stand above both.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Row {
     Day(Date),
     Post {
         seq: u64,
-        /// It follows a post by the same author.
         joined: bool,
         removed: bool,
     },
     Question {
         seq: u64,
+        joined: bool,
         answer: Answer,
     },
     /// A task, in the chat.
     Card {
         id: TaskId,
+        joined: bool,
         state: TaskState,
         working: bool,
         replies: usize,
@@ -117,7 +120,9 @@ pub(super) fn rows(board: &Board, place: Place, zone: &TimeZone) -> Vec<Row> {
             rows.push(Row::Day(date));
         }
         let before = last.take();
-        if let Row::Post { joined, .. } = &mut row {
+        if let Row::Post { joined, .. } | Row::Question { joined, .. } | Row::Card { joined, .. } =
+            &mut row
+        {
             *joined = before
                 .is_some_and(|(by, at)| by == post.by && post.at_ms.saturating_sub(at) < RUN_MS);
             last = Some((post.by, post.at_ms));
@@ -139,6 +144,7 @@ fn in_chat(
         let id = TaskId(seq);
         return Some(Row::Card {
             id,
+            joined: false,
             state: state.tasks.get(&id)?.state,
             working: state.running.contains(&Agent::Task(id)),
             replies: replies.get(&id).copied().unwrap_or(0),
@@ -161,7 +167,11 @@ fn in_chat(
             } else {
                 board.answering(seq).map_or(Answer::Open, Answer::Sending)
             };
-            Some(Row::Question { seq, answer })
+            Some(Row::Question {
+                seq,
+                joined: false,
+                answer,
+            })
         }
         // Shown at its question.
         _ => None,

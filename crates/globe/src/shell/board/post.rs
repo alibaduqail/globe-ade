@@ -308,6 +308,22 @@ impl Channel {
         })
     }
 
+    /// What somebody wrote, under their name or under what they wrote before it.
+    fn written(
+        &self,
+        joined: bool,
+        post: &Post,
+        aside: Option<Div>,
+        content: AnyElement,
+        cx: &App,
+    ) -> Div {
+        if joined {
+            return div().pl(px(AVATAR + GAP)).pt(px(5.)).child(content);
+        }
+        let time = time(post.at_ms, &self.zone);
+        signed(self.board.read(cx), post, time, aside, content, cx)
+    }
+
     pub(super) fn row(
         &mut self,
         index: usize,
@@ -351,22 +367,16 @@ impl Channel {
         let row = match row {
             Row::Card {
                 id,
+                joined,
                 state,
                 working,
                 replies,
             } => {
                 let card = self.card(id, state, working, replies, cx);
-                signed(
-                    self.board.read(cx),
-                    &post,
-                    time(post.at_ms, &self.zone),
-                    None,
-                    card.into_any_element(),
-                    cx,
-                )
+                self.written(joined, &post, None, card.into_any_element(), cx)
             }
             Row::Prompt(id) => self.prompt(id, &post, window, cx),
-            Row::Question { answer, .. } => {
+            Row::Question { joined, answer, .. } => {
                 let (text, choices) = asked(board, seq, &post.fact);
                 let words = self.text(seq, post.by, &text, false, window, cx);
                 let buttons = (answer != rows::Answer::Skipped)
@@ -377,14 +387,7 @@ impl Channel {
                     .gap(px(5.))
                     .child(words)
                     .children(buttons);
-                signed(
-                    self.board.read(cx),
-                    &post,
-                    time(post.at_ms, &self.zone),
-                    None,
-                    content.into_any_element(),
-                    cx,
-                )
+                self.written(joined, &post, None, content.into_any_element(), cx)
             }
             Row::Post {
                 joined, removed, ..
@@ -404,19 +407,9 @@ impl Channel {
                     _ => (None, false),
                 };
                 let accent = cx.global::<Accent>().0;
-                let row = if joined && moved.is_none() {
-                    words.pl(px(AVATAR + GAP)).pt(px(3.))
-                } else {
-                    let aside = moved.map(|to| chip(to, post.by));
-                    signed(
-                        self.board.read(cx),
-                        &post,
-                        time(post.at_ms, &self.zone),
-                        aside,
-                        words.into_any_element(),
-                        cx,
-                    )
-                };
+                let joined = joined && moved.is_none();
+                let aside = moved.map(|to| chip(to, post.by));
+                let row = self.written(joined, &post, aside, words.into_any_element(), cx);
                 // The user finds what was meant for them while scrolling.
                 if needs_user && !removed {
                     return line

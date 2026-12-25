@@ -333,11 +333,12 @@ fn a_question_takes_one_answer_and_shows_it(cx: &mut TestAppContext) {
     let rows = shell.read_with(cx, |shell, cx| {
         shell.open_channel().unwrap().read(cx).rows.clone()
     });
-    let chosen = |seq, at| Row::Question {
+    let chosen = |seq, at, joined| Row::Question {
         seq,
+        joined,
         answer: Answer::Chosen(at),
     };
-    assert!(rows.contains(&chosen(first, 0)) && rows.contains(&chosen(second, 1)));
+    assert!(rows.contains(&chosen(first, 0, true)) && rows.contains(&chosen(second, 1, true)));
 }
 
 #[gpui::test]
@@ -356,6 +357,7 @@ fn a_task_is_one_card_that_opens_its_thread(cx: &mut TestAppContext) {
     hear(&shell, cx, script.news());
     let card = Row::Card {
         id,
+        joined: true,
         state: TaskState::Ready,
         working: true,
         replies: 1,
@@ -653,4 +655,60 @@ fn a_memory_that_the_host_cannot_read_is_not_saved_over(cx: &mut TestAppContext)
     script.memory = "Theirs".into();
     hear(&shell, cx, [script.memory()]);
     assert_eq!(unreadable(cx), None);
+}
+
+#[gpui::test]
+fn a_mention_leaves_once_the_user_answered_there(cx: &mut TestAppContext) {
+    let (shell, mut script, cx) = open_talk(cx);
+    let task = Some(TaskId(script.assign("builder", "Health check")));
+    let within = |text: String, needs_user| Fact::Posted {
+        task,
+        text,
+        needs_user,
+    };
+    // A report as long as agents write them stays small in the list.
+    let report = format!("@sam it is done.\n\n{}", "- One more line\n".repeat(40));
+    let by = By::Task(task.unwrap());
+    let mention = script.add(by, within(report, true));
+    let options = vec!["Yes".to_owned()];
+    let text = "Merge it?".into();
+    let question = script.add(By::Main, Fact::Asked { text, options });
+    hear(&shell, cx, script.news());
+    click(cx, "needs");
+    let row = cx.debug_bounds("need-4").unwrap();
+    assert!(row.size.height < px(180.), "{row:?}");
+    // The answer comes from a phone, in the task's thread.
+    script.add(By::User, within("Thanks".into(), false));
+    hear(&shell, cx, script.news());
+    assert!(mention < question);
+    assert_eq!(needs(&shell, cx, 1), [Need::Question(question)]);
+}
+
+#[gpui::test]
+fn posts_in_a_row_show_their_author_once(cx: &mut TestAppContext) {
+    let (shell, mut script, cx) = open_talk(cx);
+    script.add(By::Main, posted("The fix is in.", false));
+    script.now += 10 * 60_000;
+    script.add(By::Main, posted("And the tests pass.", false));
+    let task = script.assign("builder", "Health check");
+    let (branch, folder) = ("globe/health".into(), "/tmp/health".into());
+    let task = TaskId(task);
+    let placed = Fact::Placed {
+        task,
+        branch,
+        folder,
+    };
+    script.add(By::Globe, placed);
+    hear(&shell, cx, script.news());
+    let joined = shell.read_with(cx, |shell, cx| {
+        let channel = shell.open_channel().unwrap();
+        let rows = channel.read(cx).rows.iter().filter_map(|row| match row {
+            Row::Post { joined, .. } | Row::Card { joined, .. } => Some(*joined),
+            _ => None,
+        });
+        rows.collect::<Vec<_>>()
+    });
+    assert_eq!(joined, [false, false, true, false, true]);
+    click(cx, "task-card-5");
+    assert!(shows(cx, "task-branch"));
 }

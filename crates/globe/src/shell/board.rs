@@ -2,12 +2,12 @@
 //! window adds what the host says to a [`State`] of its own and shows nothing as
 //! done before the host has said so.
 use globe_engine::{
-    board::{Entry, Fact, Say, State, Task, TaskId, Team, Told},
+    board::{By, Entry, Fact, Say, State, Task, TaskId, Team, Told},
     engine::Engine,
 };
 use globe_host::Asked;
 use gpui::Context;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use uuid::Uuid;
 
 /// Where people and agents write.
@@ -269,13 +269,22 @@ impl Board {
 
     /// The posts that mention the user and that they haven't seen.
     fn mentions(&self) -> impl Iterator<Item = (u64, Place)> {
-        let posts = self.state.iter().flat_map(|state| &state.posts);
-        posts.filter_map(|(seq, post)| {
+        let posts = || self.state.iter().flat_map(|state| &state.posts);
+        // Whoever writes in a place has read what is there, also on a phone.
+        let mut answered: HashMap<Option<TaskId>, u64> = HashMap::new();
+        for (seq, post) in posts() {
+            if post.by == By::User {
+                answered.insert(post.task, *seq);
+            }
+        }
+        posts().filter_map(move |(seq, post)| {
             let mentions = match &post.fact {
                 Fact::Posted { needs_user, .. } | Fact::Moved { needs_user, .. } => *needs_user,
                 _ => false,
             };
-            let new = *seq > self.seen && !self.read.contains(seq);
+            let new = *seq > self.seen
+                && !self.read.contains(seq)
+                && answered.get(&post.task).is_none_or(|last| seq > last);
             (mentions && new && !post.removed)
                 .then(|| (*seq, post.task.map_or(Place::Main, Place::Task)))
         })

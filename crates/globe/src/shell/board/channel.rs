@@ -336,6 +336,15 @@ impl Channel {
                     )
                 })
         };
+        let branch = task.place.as_ref().map(|(branch, _)| {
+            let branch = globe_core::readable::visible(branch).into_owned();
+            div()
+                .debug_selector(|| "task-branch".into())
+                .truncate()
+                .text_size(px(12.))
+                .text_color(rgb(post::MUTED))
+                .child(format!("On branch {branch}"))
+        });
         bar.flex_col()
             .gap(px(7.))
             .py(px(10.))
@@ -365,6 +374,7 @@ impl Channel {
                             .child(title),
                     ),
             )
+            .children(branch)
             .child(actions)
     }
 

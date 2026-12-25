@@ -4,6 +4,7 @@ use super::Shell;
 use crate::{
     glyph,
     history::Listing,
+    open,
     press::Fixed,
     spaces::Damage,
     ui::{self, Button, button},
@@ -128,10 +129,12 @@ pub(super) fn note(
 
 /// Shows the file or folder that a note is about.
 fn show(name: &'static str, path: PathBuf) -> Button {
-    button(format!("show-{name}"), crate::open::SHOW)
+    button(format!("show-{name}"), open::SHOW)
         .small()
         .acts_on(path)
-        .on_click(|path, _, cx| cx.reveal_path(path))
+        .on_click(|path, _, cx| {
+            let _ = open::start(open::Task::Show(path.clone()), cx);
+        })
 }
 
 fn close(

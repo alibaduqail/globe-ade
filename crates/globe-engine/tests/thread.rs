@@ -198,7 +198,13 @@ fn a_notice_about_something_else_does_not_hold_the_queue() {
     owner.thread.report("Open GitHub elsewhere.".into());
     assert_eq!(owner.thread.error(), Some("Open GitHub elsewhere."));
     fs::write(owner.dir.path().join("release"), "").unwrap();
-    owner.run_until(|thread| thread.record().session.turns().len() == 2 && !thread.busy());
+    let ended = |thread: &Thread| {
+        let first = &thread.record().session.turns()[0];
+        matches!(first.state, TurnState::Finished(_))
+    };
+    owner.run_until(ended);
+    assert!(!owner.thread.queue().paused());
+    owner.run_until(|thread| turns(thread) == 2 && !thread.busy());
     assert_eq!(owner.thread.state(), State::Done);
 }
 

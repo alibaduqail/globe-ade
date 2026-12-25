@@ -83,6 +83,9 @@ pub struct Record {
     pub project: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     worktree: Option<Worktree>,
+    /// Who it is on the space's board: `main`, or the seat that has its task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat: Option<String>,
     pub title: String,
     pub archived: bool,
     #[serde(default)]
@@ -126,6 +129,7 @@ impl Record {
             id: Uuid::new_v4().to_string(),
             project,
             worktree: None,
+            seat: None,
             title: UNTITLED.into(),
             archived: false,
             pinned: false,
@@ -240,6 +244,7 @@ impl Record {
             id,
             project,
             worktree,
+            seat,
             title,
             archived,
             pinned,
@@ -259,6 +264,7 @@ impl Record {
             && *id == other.id
             && *project == other.project
             && *worktree == other.worktree
+            && *seat == other.seat
             && *title == other.title
             && *archived == other.archived
             && *pinned == other.pinned

@@ -12,7 +12,7 @@ use super::link::{self, Down, Has, Hold, LinkError, Noted, Sent, Up, Update, Wir
 use super::{By, Engine, Heard, Inner, Notice, ThreadHandle, lock};
 use crate::{
     history::Record,
-    models::{Group, State},
+    models::{Group, Model, State},
     store,
     thread::{Acted, Action, Done, Live, Message, Refusal},
 };
@@ -25,10 +25,11 @@ use rustix::{
     io::retry_on_intr,
 };
 use std::{
+    collections::HashSet,
     io::BufReader,
     os::unix::net::UnixStream,
     panic::{AssertUnwindSafe, catch_unwind},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
@@ -192,6 +193,8 @@ impl Engine {
         input: &mut BufReader<UnixStream>,
         port: &Arc<Port>,
     ) -> Result<Left, LinkError> {
+        // The projects of which this window closed threads.
+        let mut closed: HashSet<PathBuf> = HashSet::new();
         while let Some(line) = link::read::<Up>(input)? {
             port.catch_up(BEHIND);
             match line {
@@ -227,7 +230,14 @@ impl Engine {
                     }
                 }
                 Up::Hold(hold) => self.hold(port, *hold),
-                Up::Loaded(project) => self.offer_unheld(port, &project),
+                Up::Loaded(project) => {
+                    // A space that was removed and is back. The window reads the
+                    // disk by itself, and can have been faster than the last save.
+                    if closed.remove(&project) {
+                        let _ = self.load(&project, self.model_of(&project));
+                    }
+                    self.offer_unheld(port, &project);
+                }
                 Up::Do {
                     thread,
                     ask,
@@ -265,6 +275,7 @@ impl Engine {
                 }
                 Up::Close { thread } => {
                     if let Some(handle) = self.thread(&thread) {
+                        closed.insert(handle.read(|t| t.record().project.clone()));
                         handle.close();
                     }
                 }
@@ -312,6 +323,13 @@ impl Engine {
             }
         };
         handle.window_hold(port, hold);
+    }
+
+    /// The model that a new thread of this project starts with.
+    fn model_of(&self, project: &Path) -> Model {
+        let lists = lock(&self.0.lists);
+        let space = lists.spaces.iter().find(|space| space.root == project);
+        space.map(|space| space.model.clone()).unwrap_or_default()
     }
 
     /// Hands the window the threads of a project that it holds no copy of, which

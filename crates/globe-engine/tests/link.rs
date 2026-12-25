@@ -347,6 +347,28 @@ fn a_copy_that_does_not_know_the_answer_about_instructions_leaves_it() {
     }
 }
 
+/// Undo brings a space back at once. The window reads the disk by itself, here
+/// before the engine had saved the thread, so its list lacks it.
+#[test]
+fn a_thread_of_a_space_that_is_back_is_offered_if_the_window_missed_it() {
+    let host = Host::new(None);
+    host.release("go");
+    let window = Window::new(&host);
+    let (copy, _) = window.thread(&host);
+    copy.desk(Action::Submit("Keep me".into())).unwrap();
+    until(&copy, done);
+    copy.close();
+    while window.feed.try_recv().is_ok() {}
+    window.engine.loaded(&host.project());
+    let back = loop {
+        if let Feed::Created(back) = window.feed.recv_blocking().unwrap() {
+            break back;
+        }
+    };
+    assert_eq!(back.id(), copy.id());
+    assert_eq!(back.read(|t| t.record().heading().into_owned()), "Keep me");
+}
+
 #[test]
 fn a_thread_that_was_shut_down_starts_no_agent_whatever_is_asked() {
     let host = Host::new(None);

@@ -121,7 +121,7 @@ impl Saved {
         w.update(|window, cx| {
             shell.update(cx, |s, cx| {
                 if s.engine.archive().is_none() {
-                    s.use_storage(self.storage.path().into(), cx);
+                    s.use_storage(self.storage.path().into(), window, cx);
                 }
                 s.open_folders(vec![self.root()], window, cx);
                 if let Some(last) = last {

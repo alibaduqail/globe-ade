@@ -482,8 +482,9 @@ impl Shell {
 
     /// Gives a test shell somewhere to save.
     #[cfg(test)]
-    fn use_storage(&mut self, root: PathBuf, cx: &App) {
+    fn use_storage(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.engine = Engine::new(Some(crate::archive::Worker::start(root)));
+        self.follow_engine(window, cx);
         crate::models::share(&self.engine, cx);
     }
 

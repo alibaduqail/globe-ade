@@ -88,6 +88,7 @@ impl Live {
         let rows = self.list.item_count();
         self.sections.clear();
         (self.finished_turns, self.finished_sections) = (0, 0);
+        self.ended = None;
         self.selection = None;
         self.list.splice(0..rows, 0);
         self.map_rows(0..rows, 0);

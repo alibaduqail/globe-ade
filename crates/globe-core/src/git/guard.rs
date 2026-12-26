@@ -109,7 +109,9 @@ pub(super) fn secure(cmd: &mut Command, dir: &Path, args: &[&OsStr]) -> Result<(
         return Ok(());
     }
     let held = job(|job| job.folder.take()).flatten();
-    let folder = match held.filter(|folder| folder.of == dir) {
+    let folder = match held
+        .filter(|folder| folder.of == dir || dir.canonicalize().is_ok_and(|path| path == folder.of))
+    {
         Some(folder) => folder,
         None => Folder::new(dir)?,
     };
@@ -194,7 +196,7 @@ impl Folder {
             copy_rules(&real.common.join(name), &own.join(name))?;
         }
         Ok(Self {
-            of: dir.to_owned(),
+            of: real.root.clone(),
             variables: [
                 ("GIT_DIR", own),
                 ("GIT_WORK_TREE", real.root),

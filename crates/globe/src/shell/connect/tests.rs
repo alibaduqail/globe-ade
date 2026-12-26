@@ -523,8 +523,8 @@ fn the_keyboard_reaches_every_control(cx: &mut TestAppContext) {
     let (shell, cx) = desk.open(cx);
     desk.say(&shell, cx, &state(State::Off));
     show_page(cx);
-    // After the five sections of the settings comes the switch.
-    for _ in 0..6 {
+    // Tab through the settings navigation and the header to the switch.
+    for _ in 0..8 {
         cx.simulate_keystrokes("tab");
         cx.run_until_parked();
     }
@@ -573,11 +573,12 @@ fn quitting_asks_while_other_devices_can_reach_this_computer(cx: &mut TestAppCon
     let (shell, cx) = desk.open(cx);
     desk.say(&shell, cx, &state(State::On));
     cx.dispatch_action(Quit);
-    let (title, _) = cx.pending_prompt().unwrap();
-    assert_eq!(title, "Globe Connect is on");
-    cx.simulate_prompt_answer("Cancel");
     cx.run_until_parked();
+    assert!(shows(cx, "question") && shows(cx, "question-keep"));
+    click(cx, "question-stay");
+    assert!(!shows(cx, "question"));
     desk.say(&shell, cx, &state(State::Off));
     cx.dispatch_action(Quit);
-    assert!(!cx.has_pending_prompt());
+    cx.run_until_parked();
+    assert!(!shows(cx, "question"));
 }

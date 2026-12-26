@@ -75,7 +75,12 @@ fn check_host(value: &Value, from: &str) {
         ..
     } = message
     {
-        assert_eq!(error.message, error.code.message(), "{from}");
+        if error.code == ErrorCode::Failed {
+            // The live exchange checks the specific reason from the engine.
+            assert!(!error.message.is_empty(), "{from}");
+        } else {
+            assert_eq!(error.message, error.code.message(), "{from}");
+        }
     }
 }
 

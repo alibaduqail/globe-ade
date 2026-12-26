@@ -6,7 +6,7 @@ mod common;
 
 use common::{Tested, key, text};
 use globe_client::{Auth, Outcome, Reach, Told, Why, new_id};
-use globe_protocol::{ErrorCode, Op, Response, Side, State, ThreadId, TurnState};
+use globe_protocol::{ErrorCode, Op, Permissions, Response, Side, State, ThreadId, TurnState};
 use serde_json::Value;
 use std::{collections::HashMap, fs, path::Path};
 
@@ -248,6 +248,14 @@ fn requests_are_answered_once() {
         let status = &example.tested.status[&example.thread()];
         assert!(status.requests.is_empty(), "{name}");
     }
+    let granted = Example::play("allowed-for-session");
+    let status = &granted.tested.status[&granted.thread()];
+    assert!(status.requests.is_empty() && status.allowed_for_session);
+    let changed = Example::play("permissions-changed");
+    assert!(changed.refused_with(ErrorCode::SettingsChanged));
+    let status = &changed.tested.status[&changed.thread()];
+    assert_eq!(status.settings.permissions, Permissions::Manual);
+    assert_eq!(status.running_permissions, Some(Permissions::Bypass));
     assert!(Example::play("permission-closed").refused_with(ErrorCode::RequestClosed));
     assert_eq!(
         Example::play("question-answered").outcomes(),

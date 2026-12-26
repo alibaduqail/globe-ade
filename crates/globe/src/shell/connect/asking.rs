@@ -390,7 +390,7 @@ impl Asking {
             .children(trouble.map(warning))
             .children(notice.map(warning))
             .child(line(says.text))
-            .children(request.code.as_deref().map(code_view))
+            .children(request.code.as_deref().map(|digits| code_view(digits, cx)))
             .children(had)
             .child(choices)
             .children(careful);

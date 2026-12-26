@@ -213,7 +213,17 @@ fn a_permission_is_allowed_or_denied_from_here() {
     assert!(thread.read(|t| t.summary().needs_attention));
     let there = pair.there();
     let asks = |t: &ThreadHandle| t.read(|t| t.record().session.requests()[0].ask.clone());
-    assert_eq!(asks(&thread), asks(&there), "the input is not exact");
+    let mut shown_at_host = asks(&there);
+    let globe_core::session::Ask::Permission { why, .. } = &mut shown_at_host else {
+        panic!("expected a permission request");
+    };
+    assert!(
+        why.path.is_some(),
+        "the fixture names what blocked the command"
+    );
+    // The protocol carries the exact tool input and leaves out local policy details.
+    *why = Default::default();
+    assert_eq!(asks(&thread), shown_at_host, "the remote request differs");
     let request = thread.request_id().unwrap();
     let allow = |request| Action::Answer {
         request,
@@ -1458,11 +1468,11 @@ fn no_action_of(features: &[&str]) {
             });
             for action in actions(thread) {
                 let allowed = thread.allows(&action);
-                let organizes = matches!(kind(&action), 1 | 9..=11 | 17..=19 | 22);
+                let organizes = matches!(kind(&action), 1 | 9..=10 | 16..=18 | 21);
                 let offered = !features.is_empty() && thread.id() == known.id();
                 let kind = kind(&action);
-                let elsewhere = matches!(kind, 24 | 25 | 30 | 32..=35)
-                    || kind == 23 && thread.id() == known.id()
+                let elsewhere = matches!(kind, 23 | 24 | 29 | 31..=34)
+                    || kind == 22 && thread.id() == known.id()
                     || organizes && !offered;
                 assert_eq!(allowed, !elsewhere, "{action:?}");
                 let acted = thread.desk(action.clone());

@@ -30,7 +30,7 @@ use gpui::{
 };
 use road::Road;
 use serde_json::{Value, json};
-use std::{cell::RefCell, collections::HashMap, ops::Range, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, ops::Range, rc::Rc, time::Duration};
 
 mod organize;
 mod review;
@@ -318,6 +318,10 @@ fn an_answer_and_a_stop_reach_the_agent(cx: &mut TestAppContext) {
             }
         ));
         go(&shell, cx, index);
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(600));
+        cx.run_until_parked();
         click(cx, button);
         until(cx, |cx| !busy(&shell, cx));
         assert!(!shows(cx, "request"));
@@ -644,6 +648,7 @@ fn what_was_open_there_is_open_again_and_outlives_a_computer_that_is_off(cx: &mu
         });
     });
     let id = cx.read(|cx| other.read(cx).id().to_owned());
+    shell.read_with(cx, |shell, _| shell.saver.finish());
     let saved = Settings::load(&file).unwrap();
     // The window opens with a space of this computer.
     assert_eq!((saved.projects.len(), saved.active), (1, 0));
@@ -659,6 +664,7 @@ fn what_was_open_there_is_open_again_and_outlives_a_computer_that_is_off(cx: &mu
     desk.there["laptop"].road.close();
     desk.join(&shell, cx, &["laptop"]);
     cx.update(|_, cx| shell.update(cx, |shell, _| shell.save()));
+    shell.read_with(cx, |shell, _| shell.saver.finish());
     assert_eq!(Settings::load(&file).unwrap().elsewhere, settings);
     desk.there["laptop"].road.open();
     cx.update(|_, cx| {

@@ -9,7 +9,7 @@ mod text;
 use super::phone::{PhoneAccess, line, warning};
 use crate::{
     press::{Fixed, Press, Serial},
-    ui::{Button, button, switch},
+    ui::{Button, button, code, switch},
 };
 pub(super) use asking::Asking;
 use globe_connect::relay::{Relay, Ticket};
@@ -108,14 +108,14 @@ fn around(before: &'static str, name: &str, after: &'static str) -> Div {
 }
 
 /// The digits that both sides have to show.
-fn code_view(code: &str) -> Stateful<Div> {
-    let shown = text::code(code);
+fn code_view(digits: &str, cx: &App) -> Stateful<Div> {
+    let shown = text::code(digits);
     div()
         .id("connect-code")
         .debug_selector(|| "connect-code".into())
         .role(Role::Label)
-        .aria_label(text::spoken(code))
-        .font_family("Menlo")
+        .aria_label(text::spoken(digits))
+        .font_family(code(cx))
         .text_size(px(30.))
         .line_height(px(40.))
         .text_color(rgb(0xf2f1f7))
@@ -384,7 +384,7 @@ impl GlobeConnect {
                     div()
                         .debug_selector(|| "connect-link".into())
                         .w_full()
-                        .font_family("Menlo")
+                        .font_family(code(cx))
                         .text_size(px(12.))
                         .child(link.to_owned()),
                 )
@@ -440,7 +440,7 @@ impl GlobeConnect {
             }))
             .child(title(step.title))
             .child(div().w_full().children(named).child(line(step.text)))
-            .children(step.code.map(code_view))
+            .children(step.code.map(|digits| code_view(digits, cx)))
             .child(choices)
             .children(doubt)
             .children(address)

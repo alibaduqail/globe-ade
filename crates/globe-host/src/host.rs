@@ -303,9 +303,14 @@ fn write_down(file: &Path, news: &notify::Notification) {
     }
 }
 
+enum Leaving {
+    Window(Left),
+    Signal,
+}
+
 /// Ends the host as **Stop All Agents and Quit** does when the system asks it to
 /// end, as at a logout.
-fn end_on(mut signals: Signals, left: mpsc::Sender<Left>) -> io::Result<()> {
+fn end_on(mut signals: Signals, left: mpsc::Sender<Leaving>) -> io::Result<()> {
     let ends = thread::Builder::new().name("signals".into());
     ends.spawn(move || {
         let mut again = false;
@@ -315,7 +320,7 @@ fn end_on(mut signals: Signals, left: mpsc::Sender<Left>) -> io::Result<()> {
                 let _ = low_level::emulate_default_handler(signal);
             }
             again = true;
-            let _ = left.send(Left::End { now: true });
+            let _ = left.send(Leaving::Signal);
         }
     })?;
     Ok(())
@@ -326,7 +331,7 @@ fn accept(
     listener: UnixListener,
     (engine, connect): (Engine, Arc<Connect>),
     build: String,
-    left: mpsc::Sender<Left>,
+    left: mpsc::Sender<Leaving>,
     log: Log,
 ) -> io::Result<()> {
     let accept = thread::Builder::new().name("windows".into());
@@ -352,7 +357,7 @@ fn accept(
                 }
                 // Another build, or a second window, is told and nothing else.
                 if let Ok(how) = engine.serve(stream, &build) {
-                    let _ = left.send(how);
+                    let _ = left.send(Leaving::Window(how));
                 }
             });
             if let Err(error) = served {
@@ -369,7 +374,7 @@ fn wait(
     phone: &Phone,
     stays: impl Fn() -> bool,
     look: impl Fn(),
-    gone: &mpsc::Receiver<Left>,
+    gone: &mpsc::Receiver<Leaving>,
     idle: Duration,
 ) -> &'static str {
     let mut since = Instant::now();
@@ -378,22 +383,23 @@ fn wait(
         let how = gone.recv_timeout(LOOK);
         look();
         let working = engine.working() > 0;
-        if matches!(how, Ok(Left::Bye | Left::Lost)) && !engine.has_window() {
+        if matches!(how, Ok(Leaving::Window(Left::Bye | Left::Lost))) && !engine.has_window() {
             // Nobody sees the code any more.
             phone.ask(phone::Ask::CancelPairing);
         }
         match how {
-            Ok(Left::End { now: true }) => return "asked to",
-            Ok(Left::End { now: false }) => {
+            Ok(Leaving::Signal) => return "a signal",
+            Ok(Leaving::Window(Left::End { now: true })) => return "asked to",
+            Ok(Leaving::Window(Left::End { now: false })) => {
                 draining = true;
                 engine.drain();
             }
             // The window closed. With nothing to carry on, so does the host.
-            Ok(Left::Bye) if !working && !stays() && !engine.has_window() => {
+            Ok(Leaving::Window(Left::Bye)) if !working && !stays() && !engine.has_window() => {
                 return "the window closed";
             }
             // A window that crashed leaves the host to the idle time.
-            Ok(Left::Bye | Left::Lost) | Err(RecvTimeoutError::Timeout) => {}
+            Ok(Leaving::Window(Left::Bye | Left::Lost)) | Err(RecvTimeoutError::Timeout) => {}
             // Nothing can reach it any more.
             Err(RecvTimeoutError::Disconnected) => return "the socket failed",
         }

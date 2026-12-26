@@ -65,7 +65,7 @@
 - **Click a file in the project graph** to open it.
 - **The keyboard reaches more.** Shortcuts go on working after a button that you pressed goes away, Escape leads back to the message, Enter chooses the marked answer, and the command bar has **Add to project** and **New thread from the last message**. Screen readers hear what was added and why something failed.
 - **Switches work with the keyboard,** the menu behind **/** tells you that your commands are off while you type one, and a thread’s name no longer ends in the middle of a sentence.
-- **New project…** is in the menu of spaces and in the command bar, so it isn’t only on the welcome page.
+- **New project…** is in the menu of spaces and in the command bar, so it isn’t only on the welcome page. It asks for a name and no longer welcomes you again.
 - **Your GitHub account in Settings.** **Settings → GitHub** shows who is signed in and signs you in through the browser. The thread's bar has a GitHub button.
 - **Settle is the only way to put a thread away.** Archive is gone, and your archived threads are now under **Settled**. You can settle a draft too, and it keeps its text.
 - **A title bar on Linux** that covers nothing, also where the desktop draws none.

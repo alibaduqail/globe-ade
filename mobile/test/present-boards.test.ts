@@ -7,6 +7,7 @@ import type { ComputerState } from '../src/client.ts';
 import type { OutboxItem } from '../src/outbox.ts';
 import {
   answering,
+  badgeLetter,
   closedText,
   dayName,
   initial,
@@ -93,7 +94,7 @@ test('posts in a row by one author show it once', () => {
   );
   assert.deepEqual(
     lines.map((line) => (line.type === 'post' ? line.joined : line.type)),
-    ['day', false, true, false, false, false, false, 'note', false],
+    ['day', false, true, false, false, true, false, 'note', false],
   );
 });
 
@@ -195,4 +196,9 @@ test('the settings say which computer has another name', () => {
   assert.equal(usernameLine([on('Old')], 'sam'), '@sam');
   assert.equal(usernameLine([on('Old'), on('Laptop', 'kim')], 'sam'), '@kim');
   assert.equal(usernameLine([on('Laptop', 'kim'), on('Box', '')], ''), '@kim on Laptop, No name on Box');
+});
+
+test('the letter of a cloud assistant is that of its name, not of its brand', () => {
+  const letter = (name: string) => badgeLetter({ kind: 'task', name }).letter;
+  assert.deepEqual(['ChatGPT dot Research', 'Grok Bot Editor', 'Codex PR tester'].map(letter), ['R', 'E', 'P']);
 });

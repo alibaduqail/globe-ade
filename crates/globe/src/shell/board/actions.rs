@@ -3,7 +3,7 @@ use super::{
     Place,
     channel::{Channel, Go},
     post::{author, picture},
-    rows::{Line, Row, in_chat},
+    rows::{Line, Row},
 };
 use crate::{
     glyph,
@@ -49,7 +49,7 @@ impl Channel {
         } else if let Some(post) = self.board.read(cx).state().and_then(|s| s.posts.get(&seq)) {
             let place = match self.place {
                 Place::Main => post.task.map_or(Place::Main, Place::Task),
-                Place::Task(_) if in_chat(post) => Place::Main,
+                Place::Task(_) if post.in_main() => Place::Main,
                 Place::Task(_) => post.task.map_or(Place::Main, Place::Task),
             };
             if place != self.place {

@@ -13,8 +13,8 @@ pub mod limits;
 mod thread;
 
 pub use board::{
-    Author, AuthorKind, Board, BoardQuestion, MainAgent, MainState, Mention, Post, PostKind, Task,
-    TaskState,
+    Author, AuthorKind, Board, BoardQuestion, MainAgent, MainState, Mention, Post, PostDetails,
+    PostKind, PostName, QuotedPost, Task, TaskState,
 };
 pub use changes::{Area, ChangeDiff, ChangeKind, ChangeList, ChangedFile};
 pub use client::{Answer, ClientMessage, Op, Rejected};
@@ -46,6 +46,8 @@ pub const ORGANIZE: &str = "organize";
 pub const CHANGES: &str = "changes";
 /// Another such part: it has message boards. Only a host that keeps some names it.
 pub const BOARD: &str = "board";
+/// A board supports replies, reactions, pins and post removal.
+pub const BOARD_ACTIONS: &str = "board_actions";
 /// Every part that a host always has.
 pub const FEATURES: [&str; 2] = [ORGANIZE, CHANGES];
 

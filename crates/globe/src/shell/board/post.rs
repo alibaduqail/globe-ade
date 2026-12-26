@@ -545,13 +545,13 @@ impl Channel {
                 }))
                 .child(self.post_bar(&post_line, &post, cx))
         });
-        line.id(("board-post", seq))
+        let line = line
+            .id(("board-post", seq))
             .relative()
             .track_focus(&focus)
             .on_hover(cx.listener(move |this, over, _, cx| {
                 Self::hover(&mut this.actions.row_hover, seq, *over, cx);
             }))
-            .when(!post_line.joined, |line| line.mt(px(13.)))
             .py(px(4.))
             .when(needs_user && !post_line.removed, |line| {
                 line.debug_selector(move || format!("mention-{seq}"))
@@ -580,7 +580,13 @@ impl Channel {
                     .child(self.quote(reply, cx))
             }))
             .child(row)
-            .children(bar)
+            .children(bar);
+        // The list doesn't count a margin in the height of a row.
+        div()
+            .w_full()
+            .when(!post_line.joined, |space| space.pt(px(13.)))
+            .when(last, |space| space.pb(px(12.)))
+            .child(line)
             .into_any_element()
     }
 

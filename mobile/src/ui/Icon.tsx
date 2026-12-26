@@ -27,6 +27,7 @@ export function Icon({
 export const LOGOS: Record<string, number> = {
   claude: require('../../assets/providers/claude.png'),
   codex: require('../../assets/providers/chatgpt.png'),
+  chatgpt: require('../../assets/providers/chatgpt.png'),
 };
 
 /** The agent's logo in its own colors, or a plain icon for one without a logo. */

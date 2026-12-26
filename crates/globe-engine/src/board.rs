@@ -195,7 +195,7 @@ pub struct Board {
     /// What the last run left open is dealt with.
     recovered: bool,
     /// The entries since [`Board::news`].
-    news: Vec<Entry>,
+    news: Vec<(Entry, Vec<u64>)>,
 }
 
 impl Board {
@@ -251,8 +251,8 @@ impl Board {
         &self.state
     }
 
-    /// The entries that are new since this was last called.
-    pub fn news(&mut self) -> Vec<Entry> {
+    /// New entries and the posts whose receipts they update on screen.
+    pub fn news(&mut self) -> Vec<(Entry, Vec<u64>)> {
         std::mem::take(&mut self.news)
     }
 
@@ -298,9 +298,24 @@ impl Board {
         };
         let saved = self.log.append(&entry);
         saved.map_err(|_| words::UNSAVED.to_owned())?;
+        let seen = match &entry.fact {
+            Fact::Carried { step, .. } => {
+                self.state.taken.get(step).map_or_else(Vec::new, |taken| {
+                    let mut posts = taken.entries.clone();
+                    if taken.seat.is_some()
+                        && let Agent::Task(task) = taken.to
+                    {
+                        posts.push(task.0);
+                    }
+                    posts
+                })
+            }
+            Fact::Read { entries } => entries.clone(),
+            _ => Vec::new(),
+        };
         self.state.apply(&entry);
         let seq = entry.seq;
-        self.news.push(entry);
+        self.news.push((entry, seen));
         Ok(seq)
     }
 

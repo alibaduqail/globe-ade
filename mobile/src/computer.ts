@@ -29,6 +29,7 @@ import {
   type Answer,
   type HostError,
   type Op,
+  type PostMark,
   type Organize,
   type Settings,
   type Turn,
@@ -379,6 +380,9 @@ export function createComputer(
   /** Saves the text first, then sends it once. Returns the item's id. */
   function submit(message: PromptOp, id = deps.newId(), replacing?: string): string | null {
     if (!message.text.trim()) return null;
+    if (message.op === 'post' && message.reply !== undefined && !features.includes('board_actions')) {
+      return null;
+    }
     outbox.add({ id, message, state: 'sending' }, replacing);
     const limit = message.op === 'post' ? LIMITS.postBytes : LIMITS.textBytes;
     if (byteLength(message.text) > limit) {
@@ -539,8 +543,9 @@ export function createComputer(
       outbox.seen(reply.result.posts.map((post) => post.post_id));
       on.changed();
     },
-    sendPost: (space: string, task: number | undefined, text: string) =>
-      submit({ op: 'post', space, task, text }),
+    sendPost: (space: string, task: number | undefined, text: string, reply?: number) =>
+      submit({ op: 'post', space, task, text, reply }),
+    markPost: (space: string, mark: PostMark) => request({ ...mark, space }),
     choose: (space: string, question: number, choice: number) =>
       act({ op: 'choose', space, question, choice }),
 

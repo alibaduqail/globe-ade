@@ -119,7 +119,7 @@ pub enum Op {
         thread: ThreadId,
         change: ChangeId,
     },
-    // The next six are the feature `board`.
+    // Message boards. Post marks require `board_actions`.
     WatchBoards,
     /// The posts of one task, or of `#main-chat` without one.
     WatchPosts {
@@ -140,6 +140,23 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task: Option<u64>,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply: Option<u64>,
+    },
+    React {
+        space: SpaceId,
+        post: u64,
+        emoji: String,
+        on: bool,
+    },
+    PinPost {
+        space: SpaceId,
+        post: u64,
+        on: bool,
+    },
+    RemovePost {
+        space: SpaceId,
+        post: u64,
     },
     /// The user answers a question of a board.
     Choose {
@@ -161,7 +178,7 @@ pub enum Op {
 }
 
 /// Every `op` name, which tells an unknown operation from a broken message.
-const OPS: [&str; 30] = [
+const OPS: [&str; 33] = [
     "pair",
     "sign_in",
     "unpair",
@@ -188,6 +205,9 @@ const OPS: [&str; 30] = [
     "watch_posts",
     "load_earlier_posts",
     "post",
+    "react",
+    "pin_post",
+    "remove_post",
     "choose",
     "set_username",
     "outcome",

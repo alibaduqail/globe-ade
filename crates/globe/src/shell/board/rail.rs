@@ -416,24 +416,9 @@ impl Shell {
                 label.clone(),
                 false,
             )
-            .h(px(40.))
             .tooltip(Tip::view(SharedString::from(label)))
             .child(logo::cloud(cloud.maker, px(14.)))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(div().truncate().child(name))
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(ui::MUTED)
-                            .truncate()
-                            .child(time),
-                    ),
-            )
+            .child(div().flex_1().min_w_0().truncate().child(name))
             .cursor_default()
             .tab_stop(false)
             .into_any_element();

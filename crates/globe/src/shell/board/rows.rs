@@ -85,7 +85,7 @@ pub(super) fn rows(board: &Board, place: Place, zone: &TimeZone) -> Vec<Row> {
     let mut before: Option<&Post> = None;
     for (&seq, post) in &state.posts {
         let note = match place {
-            Place::Main if in_chat(post) => None,
+            Place::Main if post.in_main() => None,
             Place::Task(id) if post.task == Some(id) => match post.fact.words() {
                 Some(_) => None,
                 None => match note(board, id, post) {
@@ -126,24 +126,6 @@ pub(super) fn rows(board: &Board, place: Place, zone: &TimeZone) -> Vec<Row> {
         rows.push(Row::Post(line));
     }
     rows
-}
-
-/// Whether `#main-chat` shows it: what was written there, each step of a task,
-/// and what somebody in a thread is meant to read.
-pub(super) fn in_chat(post: &Post) -> bool {
-    let step = |to| to != TaskState::Dropped && to != TaskState::Working;
-    match post.fact {
-        Fact::Assigned { .. } => true,
-        _ if post.task.is_none() => {
-            // An answer shows at its question.
-            post.fact.says().is_some() || post.fact.asks_to_go_on()
-        }
-        Fact::Moved { to, .. } if step(to) => post.fact.says().is_some(),
-        Fact::Moved { needs_user, .. } | Fact::Posted { needs_user, .. } => {
-            post.fact.says().is_some() && (post.mentions || needs_user)
-        }
-        _ => false,
-    }
 }
 
 fn line(

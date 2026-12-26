@@ -3,14 +3,15 @@
 import { useHeaderHeight } from '@react-navigation/elements';
 import { useIsFocused } from '@react-navigation/native';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import * as Clipboard from 'expo-clipboard';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  ActionSheetIOS,
   ActivityIndicator,
   FlatList,
   Keyboard,
   KeyboardAvoidingView,
   Platform,
-  Pressable,
   ScrollView,
   StyleSheet,
   Text,
@@ -19,31 +20,15 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { placeKey } from '../boards.ts';
-import type { ClientState } from '../client.ts';
 import { visible, type PromptAction, type PromptRow } from '../present.ts';
 import {
-  answering,
-  closedText,
-  doing,
-  mainState,
-  movedTo,
-  nameOf,
-  pendingPosts,
-  postBlocks,
-  postLines,
-  replies,
-  TASK_STATES,
-  type Answering,
-  type PostLine,
+  closedText, doing, mainState, nameOf, pendingPosts, postLines, REACTIONS,
 } from '../present-boards.ts';
 import { computerFor, computerNames, connectionLine, isConnected } from '../present-connect.ts';
-import { LIMITS, type BoardTask, type Post } from '../protocol.ts';
+import { LIMITS, type Post, type PostMark } from '../protocol.ts';
 import { Avatar } from '../ui/Agent.tsx';
-import { Choices } from '../ui/Choices.tsx';
-import { Button, ConnectionStrip, JumpButton, Notice } from '../ui/common.tsx';
+import { Button, ConnectionStrip, IconButton, JumpButton, Notice } from '../ui/common.tsx';
 import { Composer } from '../ui/Composer.tsx';
-import { Icon } from '../ui/Icon.tsx';
-import { MarkdownBlock } from '../ui/Markdown.tsx';
 import {
   client,
   useAppActive,
@@ -53,6 +38,7 @@ import {
   useReduceMotion,
 } from '../ui/phone.ts';
 import { CHROME_SCALE, colors, type } from '../ui/theme.ts';
+import { BoardPost, QuoteLine, type Quote } from './BoardPost.tsx';
 import { Dot } from './MainChat.tsx';
 import { PromptCard } from './Prompts.tsx';
 import type { Routes } from './routes.ts';
@@ -65,6 +51,7 @@ export function ChannelScreen({ navigation, route }: NativeStackScreenProps<Rout
   const state = useClient();
   const computer = computerFor(state, space);
   const connected = isConnected(computer);
+  const support = computer?.features.includes('board_actions') ?? false;
   const view = state.places[key];
   const board = state.boards.find((one) => one.space === space);
   const task = board?.tasks.find((one) => one.id === taskId);
@@ -132,6 +119,9 @@ export function ChannelScreen({ navigation, route }: NativeStackScreenProps<Rout
   const [draft, setDraftText] = useState(() => client.draft(key));
   const typed = useRef(draft);
   const [notice, setNotice] = useState<string | null>(null);
+  const [reply, setReply] = useState<Post | null>(null);
+  const [showPins, setShowPins] = useState(false);
+  const pinned = useMemo(() => posts.filter((post) => post.details?.pinned && !post.removed), [posts]);
   function setDraft(text: string) {
     typed.current = text;
     setDraftText(text);
@@ -146,8 +136,10 @@ export function ChannelScreen({ navigation, route }: NativeStackScreenProps<Rout
     }
     setNotice(null);
     try {
-      client.sendPost(space, taskId, text);
+      const id = client.sendPost(space, taskId, text, reply?.id);
+      if (!id) return setNotice('The computer does not support replies here. Your text is still in the box.');
       setDraft('');
+      setReply(null);
       Keyboard.dismiss();
       toNewest();
     } catch {
@@ -159,6 +151,60 @@ export function ChannelScreen({ navigation, route }: NativeStackScreenProps<Rout
     if (action === 'again') return void client.sendAgain(row.id);
     if (action === 'edit') setDraft([typed.current, row.text].filter(Boolean).join('\n'));
     client.discard(row.id);
+  }
+
+  async function mark(change: PostMark) {
+    const result = await client.markPost(space, change);
+    if (result.kind === 'result') return;
+    setNotice(result.kind === 'error' ? visible(result.error.message)
+      : result.kind === 'lost' ? 'The connection dropped. The change may have arrived.'
+      : 'This computer is offline or does not support this change.');
+  }
+
+  function openQuote(quote: Quote) {
+    setShowPins(false);
+    if (quote.task === taskId || posts.some((post) => post.id === quote.id)) {
+      if (wanted === quote.id) scrollToWanted();
+      else navigation.setParams({ post: quote.id });
+    } else {
+      navigation.push('Channel', { space, task: quote.task, post: quote.id });
+    }
+  }
+
+  function openActions(post: Post) {
+    if (Platform.OS !== 'ios' || post.removed) return;
+    const choices: [string, () => void][] = [];
+    if (support && connected) {
+      choices.push(['React', () => {
+        const selected = new Set(post.details?.reactions);
+        ActionSheetIOS.showActionSheetWithOptions({
+          options: [...REACTIONS.map((emoji) => selected.has(emoji) ? `Remove ${emoji}` : emoji), 'Cancel'],
+          cancelButtonIndex: REACTIONS.length, userInterfaceStyle: 'dark',
+        }, (index) => {
+          const emoji = REACTIONS[index];
+          if (emoji) void mark({ op: 'react', post: post.id, emoji, on: !selected.has(emoji) });
+        });
+      }]);
+      if (!closed) choices.push(['Reply', () => setReply(post)]);
+    }
+    choices.push(['Copy text', () => void Clipboard.setStringAsync(
+      post.kind === 'task' && taskId === undefined ? post.title : post.text,
+    )]);
+    if (support && connected) {
+      const on = !post.details?.pinned;
+      choices.push([on ? 'Pin post' : 'Unpin post', () => void mark({ op: 'pin_post', post: post.id, on })]);
+    }
+    let remove: number | undefined;
+    if (support && connected && post.by.kind === 'user') {
+      remove = choices.length;
+      choices.push(['Remove post', () => void mark({ op: 'remove_post', post: post.id })]);
+    }
+    ActionSheetIOS.showActionSheetWithOptions({
+      options: [...choices.map(([label]) => label), 'Cancel'],
+      cancelButtonIndex: choices.length,
+      destructiveButtonIndex: remove,
+      userInterfaceStyle: 'dark',
+    }, (index) => choices[index]?.[1]());
   }
 
   // ----- drawing -----
@@ -177,6 +223,10 @@ export function ChannelScreen({ navigation, route }: NativeStackScreenProps<Rout
   useLayoutEffect(() => {
     navigation.setOptions({
       title,
+      headerRight: support || pinned.length ? () => (
+        <IconButton label={pinned.length ? 'Show pinned posts' : 'Pinned posts'} icon="pin-outline"
+          onPress={() => setShowPins((open) => !open)} />
+      ) : undefined,
       headerTitle: () => (
         <View accessible accessibilityRole="header" style={styles.heading}>
           <Text maxFontSizeMultiplier={1.2} numberOfLines={1} style={styles.title}>
@@ -188,7 +238,7 @@ export function ChannelScreen({ navigation, route }: NativeStackScreenProps<Rout
         </View>
       ),
     });
-  }, [navigation, title, where]);
+  }, [navigation, title, where, support, pinned.length]);
 
   const openThread = (id: string) => navigation.navigate('Thread', { id });
   const agent = taskId === undefined ? board?.main : task;
@@ -198,7 +248,7 @@ export function ChannelScreen({ navigation, route }: NativeStackScreenProps<Rout
         <View style={styles.bar}>
           <Avatar by={agent.by} size={32} />
           <View accessible style={styles.grow}>
-            <Text maxFontSizeMultiplier={CHROME_SCALE} numberOfLines={1} style={styles.name}>
+            <Text maxFontSizeMultiplier={CHROME_SCALE} numberOfLines={1} style={type.title}>
               {nameOf(agent.by)}
             </Text>
             <View style={styles.line}>
@@ -238,6 +288,14 @@ export function ChannelScreen({ navigation, route }: NativeStackScreenProps<Rout
         {gone ? <Notice text={visible(gone.message)} tone="warning" /> : null}
       </View>
 
+      {showPins ? (
+        <ScrollView style={styles.pins}>
+          <Text style={styles.pinsTitle}>Pinned posts</Text>
+          {pinned.length ? pinned.map((post) => (
+            <QuoteLine key={post.id} pin quote={post} open={() => openQuote(post)} />
+          )) : <Text style={type.small}>No pinned posts in the loaded messages.</Text>}
+        </ScrollView>
+      ) : null}
       {lines.length ? (
         <View style={styles.grow}>
           <FlatList
@@ -247,12 +305,17 @@ export function ChannelScreen({ navigation, route }: NativeStackScreenProps<Rout
             data={lines}
             keyExtractor={(line) => line.key}
             renderItem={({ item }) => (
-              <Line
+              <BoardPost
                 line={item}
                 marked={item.key === `${wanted}`}
                 board={board}
                 acts={state.acts}
                 connected={connected}
+                support={support}
+                inThread={taskId !== undefined}
+                openActions={openActions}
+                openQuote={openQuote}
+                mark={(change) => void mark(change)}
                 openTask={(id) => navigation.push('Channel', { space, task: id })}
               />
             )}
@@ -310,6 +373,12 @@ export function ChannelScreen({ navigation, route }: NativeStackScreenProps<Rout
             ))}
           </ScrollView>
         ) : null}
+        {reply && !closed ? (
+          <View style={styles.reply}>
+            <Text numberOfLines={1} style={[type.label, styles.grow]}>Replying to {nameOf(reply.by)}</Text>
+            <IconButton label="Cancel reply" icon="close" onPress={() => setReply(null)} />
+          </View>
+        ) : null}
         {closed ? (
           <Notice text={closed} />
         ) : (
@@ -326,151 +395,9 @@ export function ChannelScreen({ navigation, route }: NativeStackScreenProps<Rout
   );
 }
 
-type LineProps = {
-  line: PostLine;
-  /** A tap on an alert was about it. */
-  marked: boolean;
-  board: ClientState['boards'][number] | undefined;
-  acts: ClientState['acts'];
-  connected: boolean;
-  openTask: (id: number) => void;
-};
-
-function Line({ line, marked, board, acts, connected, openTask }: LineProps) {
-  if (line.type === 'day') {
-    return (
-      <View accessible accessibilityRole="header" style={styles.day}>
-        <View style={styles.rule} />
-        <Text maxFontSizeMultiplier={CHROME_SCALE} style={styles.dayText}>
-          {line.label}
-        </Text>
-        <View style={styles.rule} />
-      </View>
-    );
-  }
-  if (line.type === 'note') return <Text style={styles.note}>{line.text}</Text>;
-  if (line.type === 'prompt') {
-    return (
-      <View style={styles.prompt}>
-        <Text style={[type.small, styles.bold]}>{line.heading}</Text>
-        <Body post={line.post} whole />
-      </View>
-    );
-  }
-  const { post, joined, time, forYou } = line;
-  const standing: Answering | null =
-    post.kind === 'question' ? answering(post.id, post.choice, board, acts) : null;
-  return (
-    <View style={[styles.post, joined && styles.joined, (forYou || marked) && styles.forYou]}>
-      <View style={styles.side}>{joined ? null : <Avatar by={post.by} />}</View>
-      <View style={styles.grow}>
-        {joined ? null : (
-          <View accessible style={styles.head}>
-            <Text style={styles.name}>
-              {nameOf(post.by)}
-            </Text>
-            <Text style={styles.time}>{time}</Text>
-            {post.kind === 'state' ? (
-              <Text style={[styles.time, styles.bold, { color: TASK_STATES[post.state].color }]}>
-                {movedTo(post.state)}
-              </Text>
-            ) : null}
-          </View>
-        )}
-        {post.removed ? (
-          <Text style={[type.small, styles.removed]}>You removed this post.</Text>
-        ) : post.kind === 'task' ? (
-          <TaskCard
-            title={post.title}
-            task={board?.tasks.find((one) => one.id === post.task)}
-            open={() => openTask(post.task)}
-          />
-        ) : (
-          <Body post={post} />
-        )}
-        {post.kind === 'question' && standing && !post.removed ? (
-          <Choices
-            key={post.id}
-            space={board?.space ?? ''}
-            question={post.id}
-            options={post.options}
-            standing={standing}
-            connected={connected && !!board}
-          />
-        ) : null}
-      </View>
-    </View>
-  );
-}
-
-/** The text of a post. A long one shows its start, unless `whole` asks for all of it. */
-const Body = memo(function Body({ post, whole = false }: { post: Post; whole?: boolean }) {
-  const [all, setAll] = useState(whole);
-  const { raws, start } = useMemo(() => postBlocks(post.by, post.text), [post]);
-  return (
-    <>
-      {(all ? raws : raws.slice(0, start)).map((raw, at) => (
-        <MarkdownBlock key={at} raw={raw} />
-      ))}
-      {raws.length > start && !whole ? (
-        <Button
-          label={all ? 'Show less' : 'Show more'}
-          tone="quiet"
-          onPress={() => setAll(!all)}
-          style={styles.more}
-        />
-      ) : null}
-    </>
-  );
-});
-
-function TaskCard({
-  title,
-  task,
-  open,
-}: {
-  title: string;
-  task: BoardTask | undefined;
-  open: () => void;
-}) {
-  const shown = visible(task?.title ?? title);
-  const word = task ? doing(task) : '';
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={['Task', shown, task && nameOf(task.by), word, task && replies(task.replies)]
-        .filter(Boolean)
-        .join(', ')}
-      onPress={open}
-      style={({ pressed }) => [styles.task, pressed && { backgroundColor: colors.chosen }]}
-    >
-      <Text numberOfLines={2} style={[type.label, styles.bold]}>
-        {shown}
-      </Text>
-      {task ? (
-        <View style={styles.line}>
-          <Avatar by={task.by} size={20} />
-          <Text numberOfLines={1} style={[type.small, styles.who]}>
-            {nameOf(task.by)}
-          </Text>
-          <Dot task={task} />
-          <Text numberOfLines={1} style={type.small}>
-            {word}
-          </Text>
-        </View>
-      ) : null}
-      <View style={styles.line}>
-        <Text style={[type.small, styles.replies]}>{task ? replies(task.replies) : 'Open'}</Text>
-        <Icon name="chevron-forward" size={13} color={colors.link} />
-      </View>
-    </Pressable>
-  );
-}
-
 const styles = StyleSheet.create({
-  screen: { flex: 1, backgroundColor: colors.background },
+  screen: { flex: 1, backgroundColor: '#1b1b1f' },
   grow: { flex: 1 },
-  bold: { fontWeight: '600' },
   center: { textAlign: 'center' },
   heading: { alignItems: 'center', maxWidth: 260 },
   title: { fontSize: 17, lineHeight: 21, fontWeight: '700', color: colors.text },
@@ -490,45 +417,9 @@ const styles = StyleSheet.create({
   listContent: { paddingVertical: 8 },
   earlier: { minHeight: 44 },
   middle: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24 },
-  day: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 16, paddingVertical: 12 },
-  rule: { flex: 1, height: StyleSheet.hairlineWidth, backgroundColor: '#ffffff26' },
-  dayText: { ...type.small, fontWeight: '600' },
-  note: { ...type.small, paddingLeft: 62, paddingRight: 16, paddingVertical: 5 },
-  prompt: {
-    marginHorizontal: 16,
-    marginVertical: 8,
-    paddingLeft: 12,
-    borderLeftWidth: 3,
-    borderColor: colors.tint,
-  },
-  post: {
-    flexDirection: 'row',
-    gap: 10,
-    paddingLeft: 16,
-    paddingRight: 16,
-    paddingTop: 10,
-    paddingBottom: 2,
-  },
-  joined: { paddingTop: 0 },
-  forYou: { backgroundColor: '#ffcc8114' },
-  side: { width: 36, paddingTop: 2 },
-  /** With large text the time goes below the name, which is never cut. */
-  head: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'baseline', columnGap: 8 },
-  name: { flexShrink: 1, fontSize: 15, lineHeight: 20, fontWeight: '700', color: colors.text },
-  time: { fontSize: 12, lineHeight: 18, color: colors.muted },
-  removed: { fontStyle: 'italic', paddingVertical: 4 },
-  more: { alignSelf: 'flex-start', paddingHorizontal: 0, minHeight: 36, paddingVertical: 4 },
-  task: {
-    gap: 6,
-    marginVertical: 6,
-    padding: 14,
-    borderRadius: 18,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.line,
-    backgroundColor: colors.raised,
-  },
-  who: { flexShrink: 1, color: colors.text, fontWeight: '600' },
-  replies: { color: colors.link, fontWeight: '600' },
+  reply: { flexDirection: 'row', alignItems: 'center', paddingLeft: 6, gap: 8 },
+  pins: { maxHeight: 176, flexGrow: 0, backgroundColor: '#26262c', paddingHorizontal: 16 },
+  pinsTitle: { ...type.title, paddingVertical: 8 },
   bottom: { gap: 8, paddingHorizontal: 12, paddingTop: 6 },
   pending: { maxHeight: 220, flexGrow: 0 },
   cards: { gap: 8 },

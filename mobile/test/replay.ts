@@ -54,6 +54,8 @@ export async function replay(rig: Rig, lines: Line[]) {
         return client.answer(thread, line.request, line.answer);
       case 'stop':
         return client.stopTurn(thread, line.turn);
+      case 'set_pinned':
+        return client.setPinned(thread, line.pinned);
       case 'mark_read':
         return client.markRead(thread);
       case 'unpair':

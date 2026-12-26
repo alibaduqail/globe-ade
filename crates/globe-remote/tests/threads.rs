@@ -86,6 +86,12 @@ fn the_list_follows_the_threads() {
     let done = entry(&mut phone, &|m| m["thread"]["state"] == "done");
     assert_eq!(done["unread"], true);
     assert_eq!(done["needs_attention"], false);
+    let result = phone.result("set_pinned", json!({"thread": thread, "pinned": true}));
+    assert_eq!(result["kind"], "done");
+    entry(&mut phone, &|m| m["thread"]["pinned"] == true);
+    phone.result("set_pinned", json!({"thread": thread, "pinned": true}));
+    phone.result("set_pinned", json!({"thread": thread, "pinned": false}));
+    entry(&mut phone, &|m| m["thread"]["pinned"] == false);
     phone.result("mark_read", json!({"thread": thread}));
     entry(&mut phone, &|m| m["thread"]["unread"] == false);
 }
@@ -211,6 +217,10 @@ fn a_new_list_says_which_threads_are_settled() {
         assert_eq!(thread["settled"], settled);
         // An app from before threads could only be settled needs it.
         assert_eq!(thread["archived"], false);
+        if settled {
+            let code = phone.refused("set_pinned", json!({"thread": id, "pinned": true}));
+            assert_eq!(code, "busy");
+        }
     }
 }
 

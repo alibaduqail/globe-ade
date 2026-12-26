@@ -611,6 +611,7 @@ impl Connection<'_> {
                 };
                 engine.stop(change, thread.as_str(), position)
             }
+            Op::SetPinned { thread, pinned } => engine.set_pinned(change, thread.as_str(), pinned),
             Op::MarkRead { thread } => engine.mark_read(change, thread.as_str()),
             // Signing in again, on a connection that has.
             _ => return refusal(id, ErrorCode::InvalidMessage),

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mock, test } from 'node:test';
 import { blocks, decodeEntities, linkTarget } from '../src/markdown.ts';
 import type { Turn } from '../src/protocol.ts';
-import { createRows, replyText } from '../src/rows.ts';
+import { createRows, matchingRows, matchExcerpt, replyText } from '../src/rows.ts';
 
 const REPLY = [
   '# Plan',
@@ -150,4 +150,31 @@ test('a failed turn lists its errors, and copying takes the reply text', () => {
     errors: 'No space.\nGave up.',
   });
   assert.equal(replyText(failed as Turn), 'Half.');
+});
+
+test('find walks prompts, Markdown and folded tools in display order, once per row', () => {
+  const first = turn('1', 'First paragraph.\n\n**Prompt** result.');
+  const rows = createRows()([
+    {
+      ...first,
+      items: [
+        ...first.items,
+        {
+          id: 'tool',
+          kind: 'tool',
+          name: 'Shell',
+          input: 'git status',
+          state: 'done',
+          output: 'Prompt twice: prompt',
+          shortened: false,
+        },
+      ],
+    },
+  ]);
+  const keys = (query: string) => matchingRows(rows, query).map((i) => rows[i]?.key);
+  assert.deepEqual(keys(' PROMPT '), ['1/prompt', '1/a/1', '1/tool']);
+  assert.deepEqual(keys('status'), ['1/tool']);
+  assert.deepEqual(keys('   '), []);
+  assert.deepEqual(keys('missing'), []);
+  assert.equal(matchExcerpt(rows[4]!, 'twice'), 'Prompt twice: prompt');
 });

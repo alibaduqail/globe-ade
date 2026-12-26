@@ -112,6 +112,7 @@ fn every_example_line_reads_and_writes_back() {
             "pair",
             "ping",
             "send_prompt",
+            "set_pinned",
             "sign_in",
             "start_thread",
             "stop",

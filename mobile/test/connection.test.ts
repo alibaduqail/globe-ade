@@ -35,6 +35,17 @@ function backedOff() {
   return r;
 }
 
+test('pin support belongs to the signed-in connection and expires on reconnect', () => {
+  const r = rig();
+  r.client.start();
+  r.socket().receive({ ...HELLO, features: ['set_pinned'] });
+  r.socket().reply('sign_in');
+  assert.deepEqual(r.connection(), { phase: 'connected', features: ['set_pinned'] });
+  failAndWait(r);
+  r.signIn();
+  assert.deepEqual(r.connection(), { phase: 'connected', features: [] });
+});
+
 test('a lost session is retried after 0.25 s', () => {
   assert.equal(failAndWait(connected()), 250);
 });

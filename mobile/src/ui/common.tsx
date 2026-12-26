@@ -1,8 +1,11 @@
 // The few pieces every screen uses.
 
+import { useIsFocused } from '@react-navigation/native';
 import { useEffect, useState, type ReactNode } from 'react';
 import {
   AccessibilityInfo,
+  BackHandler,
+  Keyboard,
   Pressable,
   StyleSheet,
   Text,
@@ -102,6 +105,21 @@ export function IconButton({
       <Icon name={icon} size={size} color={color} />
     </Pressable>
   );
+}
+
+/** The list can scroll its search field offscreen. Keep Back on the screen itself. */
+export function useSearchBack(active: boolean, close: () => void) {
+  const focused = useIsFocused();
+  useEffect(() => {
+    if (!focused || !active) return;
+    // Android normally gives Back to the keyboard first.
+    const back = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (Keyboard.isVisible()) Keyboard.dismiss();
+      else close();
+      return true;
+    });
+    return () => back.remove();
+  }, [focused, active, close]);
 }
 
 /** A field that narrows the list it belongs to. */

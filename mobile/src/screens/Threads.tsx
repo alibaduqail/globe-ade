@@ -3,7 +3,7 @@
 import type { CompositeScreenProps } from '@react-navigation/native';
 import type { NativeBottomTabScreenProps } from '@react-navigation/bottom-tabs/unstable';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
-import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Pressable,
@@ -27,7 +27,7 @@ import {
 } from '../present.ts';
 import type { Space, Thread } from '../protocol.ts';
 import { isRunning, stateLabel } from '../threads.ts';
-import { Button, ChipFace, ConnectionStrip, FindField, SpaceBadge } from '../ui/common.tsx';
+import { Button, ChipFace, ConnectionStrip, FindField, SpaceBadge, useSearchBack } from '../ui/common.tsx';
 import { headerActions, pageTitle } from '../ui/header.tsx';
 import { Icon } from '../ui/Icon.tsx';
 import { Menu } from '../ui/Menu.tsx';
@@ -42,7 +42,14 @@ type Props = CompositeScreenProps<
 >;
 
 const FOLDED: ReadonlySet<string> = new Set(['Settled']);
-const FILTERS: ThreadFilter[] = ['All threads', 'Unread', 'Pinned'];
+const EMPTY: Record<ThreadFilter, string> = {
+  'All threads': 'No threads yet',
+  'Needs you': 'No threads need you',
+  Running: 'No threads are running',
+  Unread: 'No unread threads',
+  Pinned: 'No pinned threads',
+};
+const FILTERS: ThreadFilter[] = ['All threads', 'Needs you', 'Running', 'Unread', 'Pinned'];
 
 export function ThreadsScreen({ navigation, route }: Props) {
   const state = useClient();
@@ -57,7 +64,13 @@ export function ThreadsScreen({ navigation, route }: Props) {
   const now = useMinute();
   useEffect(() => client.openList(), []);
 
+  const search = useCallback((value: string | null) => {
+    setFind(value);
+    setFoldedResults(new Set());
+  }, []);
+  const closeSearch = useCallback(() => search(null), [search]);
   const refused = connection.phase === 'refused';
+  useSearchBack(find !== null && !refused, closeSearch);
   useLayoutEffect(() => {
     navigation.setOptions({
       ...pageTitle('Globe'),
@@ -107,11 +120,6 @@ export function ThreadsScreen({ navigation, route }: Props) {
   const isFolded = (section: { title: string }) =>
     (filtering ? foldedResults : folded).has(section.title);
 
-  function search(value: string | null) {
-    setFind(value);
-    setFoldedResults(new Set());
-  }
-
   function fold(title: string) {
     const update = filtering ? setFoldedResults : setFolded;
     update((old) => {
@@ -153,7 +161,7 @@ export function ThreadsScreen({ navigation, route }: Props) {
               label="Find a thread"
               text={find}
               write={search}
-              close={() => search(null)}
+              close={closeSearch}
             />
           )}
           {spaces.length > 0 || threads.length > 0 ? (
@@ -170,7 +178,7 @@ export function ThreadsScreen({ navigation, route }: Props) {
               ) : null}
               <Menu
                 label={`Showing ${filter}`}
-                hint="Filter by unread or pinned threads"
+                hint="Choose which threads to show"
                 items={FILTERS.map((label) => ({
                   label,
                   on: label === filter,
@@ -224,7 +232,7 @@ export function ThreadsScreen({ navigation, route }: Props) {
         ) : filtering ? (
           <View style={styles.empty}>
             <Text style={[type.title, styles.center]}>
-              {query ? 'No matching threads' : `No ${filter.toLowerCase()} threads`}
+              {query ? 'No matching threads' : EMPTY[filter]}
             </Text>
             {query ? (
               <Text style={[type.small, styles.center]}>

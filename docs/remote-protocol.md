@@ -21,7 +21,7 @@ The app uses `wss` only. It never falls back to an unencrypted address. Each tex
 The host speaks first:
 
 ```json
-{"type":"hello","protocol":{"min":1,"max":1},"host":{"id":"host-7f3a9c","name":"Studio computer"},"globe":"0.1.0","features":[]}
+{"type":"hello","protocol":{"min":1,"max":1},"host":{"id":"host-7f3a9c","name":"Studio computer"},"globe":"0.1.0","features":["set_pinned"]}
 ```
 
 `hello` holds nothing secret. Before the app sends anything, it does these checks:
@@ -29,7 +29,7 @@ The host speaks first:
 1. If the app is paired, `host.id` must equal the id it saved at pairing. If it differs, close. Send nothing.
 2. The app's versions must overlap `protocol`. If they don't, close and say which side to update. See [Versions](#versions).
 
-`features` lists optional parts that this host has. Show an optional feature only if it is listed. Version 1 defines none.
+`features` lists optional parts that this host has. Show an optional feature only if it is listed. The `set_pinned` feature lets a phone pin or unpin a thread.
 
 The host can send an `error` in place of `hello`, for example `too_many_connections`.
 
@@ -104,6 +104,7 @@ A push has `watch`, which is the `id` of the message that opened the watch. The 
 | `send_prompt` | Prompt to a thread | `started` or `queued` |
 | `answer` | Answer an open request | `done` |
 | `stop` | Stop one turn | `done` |
+| `set_pinned` | Pin or unpin a thread when advertised | `done` |
 | `mark_read` | Clear the unread mark | `done` |
 | `outcome` | What became of an earlier change | `outcome` |
 | `ping` | Keep the connection alive | `done` |
@@ -235,6 +236,17 @@ Answer questions. `choices` has one list of option labels for each question, in 
 ```json
 {"id":"00000000-0000-4000-8000-000000000021","op":"stop","thread":"thread-1","turn":"2"}
 {"type":"reply","id":"00000000-0000-4000-8000-000000000021","result":{"kind":"done"}}
+```
+
+### set_pinned
+
+Offer this only when `hello.features` includes `set_pinned`. Send the desired state.
+Setting the same value again succeeds. A change reaches every list watcher through
+`put_thread`. The same rules about settled threads and work in progress apply as on the computer.
+
+```json
+{"id":"00000000-0000-4000-8000-000000000040","op":"set_pinned","thread":"thread-1","pinned":true}
+{"type":"reply","id":"00000000-0000-4000-8000-000000000040","result":{"kind":"done"}}
 ```
 
 ### mark_read
@@ -433,7 +445,7 @@ The `id` of a change is also its idempotency id. Never use one `id` for two diff
 | Operation | Safe to send again |
 | --- | --- |
 | `watch_threads`, `watch_thread`, `unwatch`, `load_earlier`, `list_models`, `ping`, `outcome` | Yes. They change nothing |
-| `sign_in`, `mark_read`, `unpair` | Yes |
+| `sign_in`, `mark_read`, `set_pinned`, `unpair` | Yes |
 | `send_prompt`, `start_thread` | Yes, with the same `id`. The prompt runs once, and the host returns the first reply. This holds after Globe restarts, because Globe saves the id with the turn |
 | `answer` | Yes. Only the first valid answer counts. A later one gets `request_closed` |
 | `stop` | Yes. It names a turn |
@@ -547,7 +559,7 @@ Each file in `fixtures/remote-protocol/` is one exchange. Each line is `{"from":
 | `sign-in` | Sign in and ping |
 | `unpair` | Remove this phone |
 | `version-mismatch` | A newer app meets an older computer |
-| `thread-list` | The list with updates, mark as read, unwatch |
+| `thread-list` | The list with updates, mark as read, pin, unpin, unwatch |
 | `stream-reply` | Open a thread, send a prompt, watch the reply arrive |
 | `load-earlier` | Load older turns |
 | `start-thread` | List models and start a thread |

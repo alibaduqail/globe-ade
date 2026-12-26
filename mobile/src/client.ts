@@ -525,6 +525,7 @@ export function createClient(deps: ClientDeps) {
     },
     /** `turn` is the running turn that the user sees. */
     stopTurn: (thread: string, turn: string) => act({ op: 'stop', thread, turn }),
+    setPinned: (thread: string, pinned: boolean) => request({ op: 'set_pinned', thread, pinned }),
     markRead: (thread: string) => request({ op: 'mark_read', thread }),
     listModels: () => request({ op: 'list_models' }),
   };

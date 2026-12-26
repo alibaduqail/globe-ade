@@ -55,7 +55,7 @@ export function providerName(provider: string): string {
 }
 
 export type Section = { title: 'Needs you' | 'Running' | 'Recent' | 'Settled'; data: Thread[] };
-export type ThreadFilter = 'All threads' | 'Unread' | 'Pinned';
+export type ThreadFilter = 'All threads' | 'Unread' | 'Pinned' | 'Needs you' | 'Running';
 
 /**
  * The main list in the plan's three groups, then the settled threads, which the
@@ -88,7 +88,8 @@ export function sections(
         .sort((a, b) => b.active_ms - a.active_ms),
     },
   ];
-  return groups.filter((group) => group.data.length > 0);
+  const groupTitle = filter === 'Needs you' || filter === 'Running' ? filter : null;
+  return groups.filter((group) => group.data.length > 0 && (!groupTitle || group.title === groupTitle));
 }
 
 /** The turn that Stop names: the one the agent works on now. */

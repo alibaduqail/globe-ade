@@ -33,7 +33,7 @@ use async_channel::{Receiver, Sender};
 use async_io::{Timer, block_on};
 use futures_lite::future::FutureExt;
 use globe_core::{
-    git::{self, Checked, Stop, Unusable, Workspace},
+    git::{self, Checked, Stop, Target, Workspace},
     login_shell,
     runtime::Update,
     session::{self, BlockId, Event, Picture, RequestId},
@@ -522,14 +522,26 @@ impl Engine {
         named.collect()
     }
 
-    /// Counts the work of those threads again. A merge outside of Globe tells nobody.
-    pub fn count_outside(&self, project: &Path) {
+    /// Counts again what the threads of a project have that it lacks, if their base
+    /// branch moved since the last time. A merge or a revert outside of Globe tells
+    /// nobody. Slow, so not on the owner's thread.
+    fn count_outside(&self, project: &Path) {
         let space = space_id(project);
         let slots = self.slots().into_iter().filter(|slot| slot.space == space);
-        for thread in slots.map(|slot| self.handle(slot)) {
-            let waits = |thread: &Thread| thread.outside() > 0 && thread.open() && !thread.busy();
-            if thread.read(waits) {
-                let _ = thread.desk(Action::LookForRepository);
+        let mut tips = HashMap::<Option<String>, Option<String>>::new();
+        for handle in slots.map(|slot| self.handle(slot)) {
+            let waits = |thread: &Thread| {
+                let begun = !thread.record().bare() && thread.open() && !thread.busy();
+                let target = thread.target().filter(|_| begun)?;
+                Some((target, thread.counted_at().map(str::to_owned)))
+            };
+            let Some((target, counted)) = handle.read(waits) else {
+                continue;
+            };
+            let tip = tips.entry(target.tree.base.clone());
+            let tip = tip.or_insert_with(|| git::base_tip(&target).ok());
+            if tip.is_some() && *tip != counted {
+                handle.count(&target);
             }
         }
     }
@@ -896,31 +908,19 @@ impl ThreadHandle {
                 Effect::Look(workspace) => {
                     let handle = self.clone();
                     thread::spawn(move || {
-                        let place = match workspace.check() {
-                            Ok(place) => place,
-                            // Nothing can come from a copy that is gone.
-                            Err(Unusable::Gone(_)) => {
-                                handle.act(By::Engine, |inner| {
-                                    inner.thread.note_outside(0);
-                                });
-                                return;
-                            }
-                            // Whatever is wrong with the folder is said when it is used.
-                            Err(Unusable::Other(_)) => return,
-                        };
-                        let outside = match &workspace {
-                            Workspace::Worktree(target) => git::changes(target)
-                                .and_then(|work| git::outside(target, &work))
-                                .ok(),
-                            Workspace::Project(_) => None,
-                        };
-                        handle.act(By::Engine, |inner| {
-                            inner.thread.looked(&place);
-                            if let Some(count) = outside {
-                                inner.thread.note_outside(count);
-                            }
-                        });
+                        // Whatever is wrong with the folder is said when it is used.
+                        if let Ok(place) = workspace.check() {
+                            handle.act(By::Engine, |inner| inner.thread.looked(&place));
+                        }
+                        if let Workspace::Worktree(target) = &workspace {
+                            handle.count(target);
+                        }
                     });
+                    continue;
+                }
+                Effect::Count(project) => {
+                    let engine = self.engine.clone();
+                    thread::spawn(move || engine.count_outside(&project));
                     continue;
                 }
                 Effect::Save(reply) => {
@@ -1030,6 +1030,22 @@ impl ThreadHandle {
             }
         });
         opened
+    }
+
+    /// Counts what the thread's copy has and the project doesn't.
+    fn count(&self, target: &Target) {
+        // Asked first, so that a merge in between is counted the next time.
+        let base = git::base_tip(target).ok();
+        let missing = git::changes(target).and_then(|work| git::outside(target, &work));
+        let files = match missing {
+            Ok(missing) => missing.files,
+            // Nothing can come from a copy that is gone.
+            Err(_) if !target.root.exists() => 0,
+            Err(_) => return,
+        };
+        self.act(By::Engine, |inner| {
+            inner.thread.note_outside(files, base);
+        });
     }
 
     fn check(&self, workspace: Workspace, keep: Option<(PathBuf, Stop)>) {

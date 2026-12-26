@@ -71,12 +71,13 @@ impl Shell {
             groups: (before, after),
         };
         let summary = chat.read(cx).summary();
+        // First, because the end of a long title is cut.
         let outside = match summary.outside {
             0 => "",
-            1 => ". 1 file isn’t in your project",
-            n => &format!(". {n} files aren’t in your project"),
+            1 => "1 file not added · ",
+            n => &format!("{n} files not added · "),
         };
-        let message = format!("Settled “{}”{outside}", summary.title);
+        let message = format!("{outside}Settled “{}”", summary.title);
         self.offer(taken, message, cx);
     }
 

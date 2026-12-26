@@ -90,6 +90,7 @@ impl Owner {
                     | Effect::Create(_)
                     | Effect::Wait(_)
                     | Effect::Look(_)
+                    | Effect::Count(_)
                     | Effect::Moved
                     | Effect::Ready(_) => {
                         panic!("a folder outside Git needs no step")

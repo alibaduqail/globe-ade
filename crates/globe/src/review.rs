@@ -311,9 +311,8 @@ impl Job {
                 let staged = count(staged.count());
                 git::commit(target, message, changes, stop).map(|_| format!("Committed {staged}."))
             }
-            Self::Merge(changes) => {
-                git::merge(target, changes, stop).map(|_| "Merged into the base branch.".into())
-            }
+            Self::Merge(changes) => git::merge(target, changes, None, stop)
+                .map(|_| "Merged into the base branch.".into()),
             Self::Push(changes) => {
                 git::push(target, changes, stop).map(|_| "Pushed branch to origin.".into())
             }

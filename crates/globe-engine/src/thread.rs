@@ -281,6 +281,9 @@ pub enum Effect {
     /// Run [`Workspace::check`] off the owner's thread. If the folder is fine,
     /// call [`Thread::looked`].
     Look(Workspace),
+    /// Call [`Engine::count_outside`](crate::engine::Engine::count_outside) for this
+    /// project.
+    Count(PathBuf),
     /// Wait for the save, then call [`Thread::saved`].
     Save(async_channel::Receiver<Result<(), String>>),
     /// Wait for the save, then call [`Thread::recorded`].
@@ -362,6 +365,8 @@ pub struct Thread {
     tap: Option<Vec<Event>>,
     /// How the copy was before the prompt that is on its way, or why nobody knows.
     kept: Option<Result<Kept, String>>,
+    /// The commit of the base branch that [`Record::outside`] was counted against.
+    counted_at: Option<String>,
 }
 
 // An owner on any OS thread can hold one.
@@ -403,6 +408,7 @@ impl Thread {
             log: None,
             tap: None,
             kept: None,
+            counted_at: None,
         };
         thread.plan_only_with_claude();
         // Nothing may start because Globe does, so a time that has passed is over.

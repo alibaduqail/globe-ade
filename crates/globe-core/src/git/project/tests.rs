@@ -404,7 +404,11 @@ fn what_was_added_can_be_taken_back_until_something_would_be_lost() {
 fn work_counts_as_missing_until_the_project_has_the_same_files() {
     let temp = tempfile::tempdir().unwrap();
     let (project, target) = website(temp.path());
-    let missing = || outside(&target, &changes(&target).unwrap()).unwrap();
+    let missing = || {
+        let missing = outside(&target, &changes(&target).unwrap()).unwrap();
+        assert!(!missing.taken_out);
+        missing.files
+    };
     assert_eq!(missing(), 0);
     fs::write(target.root.join("index.html"), "new").unwrap();
     assert_eq!(missing(), 1);
@@ -437,4 +441,70 @@ fn work_counts_as_missing_until_the_project_has_the_same_files() {
     assert_eq!(missing(), 0);
     fs::write(target.root.join("index.html"), "and on").unwrap();
     assert_eq!(missing(), 1);
+    // Another thread brought the same edit, and the same new file.
+    fs::write(target.root.join("new page.html"), "x").unwrap();
+    assert_eq!(missing(), 2);
+    for (name, text) in [("index.html", "and on"), ("new page.html", "x")] {
+        fs::write(project.join(name), text).unwrap();
+    }
+    run(&project, &["add", "."]);
+    run(&project, &["commit", "-qm", "From another thread"]);
+    assert_eq!(missing(), 0);
+    fs::write(target.root.join("new page.html"), "y").unwrap();
+    assert_eq!(missing(), 1);
+}
+
+/// Git takes it for merged from then on, so nobody would hear of it again.
+#[test]
+fn work_that_the_project_took_out_again_is_missing() {
+    let temp = tempfile::tempdir().unwrap();
+    let (project, target) = website(temp.path());
+    let missing = || outside(&target, &changes(&target).unwrap()).unwrap();
+    fs::write(target.root.join("index.html"), "new").unwrap();
+    fs::write(target.root.join("about.html"), "x").unwrap();
+    add(&target, "New").unwrap();
+    assert_eq!(missing().files, 0);
+    // Somebody goes on from there, which takes nothing out.
+    fs::write(project.join("index.html"), "newer").unwrap();
+    run(&project, &["commit", "-qam", "Newer"]);
+    assert_eq!(missing().files, 0);
+    run(&project, &["revert", "--no-edit", "HEAD"]);
+    run(&project, &["revert", "--no-edit", &target.tree.branch]);
+    assert_eq!((missing().files, missing().taken_out), (2, true));
+    // The agent brings it back as Globe asks it to.
+    let base = target.tree.base.clone().unwrap();
+    run(&target.root, &["merge", "-q", &base]);
+    run(&target.root, &["revert", "--no-edit", "HEAD"]);
+    assert_eq!((missing().files, missing().taken_out), (2, false));
+    add(&target, "Once more").unwrap();
+    assert_eq!(missing().files, 0);
+    assert_eq!(fs::read_to_string(project.join("about.html")).unwrap(), "x");
+}
+
+/// What the user typed is what the project's history says.
+#[test]
+fn the_words_for_a_change_are_kept_when_the_agent_committed_already() {
+    let temp = tempfile::tempdir().unwrap();
+    let (project, target) = website(temp.path());
+    let last = || text(&project, &["log", "-1", "--format=%s"].map(OsStr::new)).unwrap();
+    let count = || {
+        let count = ["rev-list", "--count", "HEAD"].map(OsStr::new);
+        text(&project, &count).unwrap().parse::<usize>().unwrap()
+    };
+    fs::write(target.root.join("index.html"), "new").unwrap();
+    let before = count();
+    add(&target, "Say it in one commit").unwrap();
+    assert_eq!(
+        (last(), count() - before),
+        ("Say it in one commit".into(), 1)
+    );
+    fs::write(target.root.join("index.html"), "newer").unwrap();
+    run(&target.root, &["commit", "-qam", "wip"]);
+    let merged = add(&target, "Log every order").unwrap();
+    assert_eq!(last(), "Log every order");
+    take_back(&merged, &Stop::default()).unwrap();
+    // With more on top, both are there under those words.
+    fs::write(target.root.join("about.html"), "x").unwrap();
+    add(&target, "Log every order, too").unwrap();
+    assert_eq!(last(), "Log every order, too");
 }

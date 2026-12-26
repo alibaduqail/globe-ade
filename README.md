@@ -248,7 +248,7 @@ Click **Add to project…** above the composer. Globe lists every file, commits 
 
 **Undo** beside the message puts your project back to how it was, and the thread keeps its changes. It refuses if something could get lost, and says what: once your project has a newer commit or staged changes, if you edited one of those files or put your own where an old one would come back, or if the work was pushed or another branch started from it. Clear that away and press **Undo** again.
 
-A thread whose work isn't in your project says so in the sidebar, such as **2 files not added**. Globe doesn't settle it by itself, and a new thread tells you that it starts without that work.
+A thread whose work isn't in your project says so in the sidebar, such as **2 files not added**. That goes by what is in the files, so work that came in with another thread, or with a squash merge on GitHub, counts as added. If your project took the work out again, the thread says that too. Globe doesn't settle such a thread by itself, and a new thread tells you that it starts without that work.
 
 ### Review it line by line
 

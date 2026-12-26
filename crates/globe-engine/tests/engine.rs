@@ -1913,7 +1913,7 @@ fn a_thread_whose_work_is_not_in_the_project_says_so_and_is_not_put_away() {
     assert_eq!(thread.desk(settle.clone()), Ok(Done::No));
     // Nothing can come from a copy that somebody deleted.
     fs::remove_dir_all(thread.read(|t| t.working_directory())).unwrap();
-    host.engine.count_outside(&host.project());
+    thread.desk(Action::LookForRepository).unwrap();
     until(&thread, |t| t.outside() == 0);
     assert_eq!(thread.desk(settle), Ok(Done::Yes));
 }

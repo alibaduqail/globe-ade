@@ -8,7 +8,7 @@ use crate::{
     ui::{self, button},
 };
 use globe_core::{
-    git::{self, Changes, Merged, Standing, Stop},
+    git::{self, Changes, Merged, Outside, Standing, Stop},
     instructions,
 };
 use globe_engine::thread::{Action, Thread};
@@ -28,10 +28,14 @@ pub(super) struct Folders {
     work: Option<Arc<Changes>>,
     /// How many files of that the project lacks. A merge on GitHub can bring them
     /// there without a commit of the thread.
-    outside: Option<usize>,
+    outside: Option<Outside>,
+    /// What the user said about the work when it went in last.
+    said: Option<String>,
     /// The threads whose work a new one starts without, and how many files.
     left: Vec<(String, usize)>,
     looking: Option<Task<()>>,
+    /// Works out the question. Apart from the above, which news can start again.
+    asking: Option<Task<()>>,
     was_busy: bool,
     step: Step,
     /// Counts the steps, so that a click can't land on the button of the next one.
@@ -75,6 +79,11 @@ fn files(work: &Changes) -> BTreeSet<&PathBuf> {
 /// Whether the project and the thread changed the same lines, as Git's merge says.
 fn conflicts(why: &str) -> bool {
     why.contains(" and this thread conflict in ")
+}
+
+/// Whether the project went back behind the commit that the thread started at.
+fn started_from_what_is_gone(why: &str) -> bool {
+    why.contains(" no longer has the commit this thread started at")
 }
 
 /// The page that a change is best looked at with: the one that a server would
@@ -129,10 +138,15 @@ impl Chat {
         let repository = self.thread.repository();
         let place = project.clone();
         if fresh && repository {
-            self.thread.engine().count_outside(&project);
+            let _ = self.thread.desk(Action::CountOutside);
         }
+        let added = match &self.folders.step {
+            Step::Done(added) => added.merged.clone(),
+            _ => None,
+        };
         self.folders.looking = Some(cx.spawn(async move |this, cx| {
             let found = cx.background_spawn(async move {
+                let over = added.is_some_and(|added| !added.is_last());
                 let standing = (fresh && repository).then(|| git::standing(&project));
                 let instructions = instructions::files(&project);
                 let github = repository && git::github::hosts(&project);
@@ -141,7 +155,7 @@ impl Chat {
                     let outside = git::outside(&target, &work).ok();
                     Some((work, outside))
                 });
-                (standing, instructions, work, github)
+                (standing, instructions, work, github, over)
             });
             let left = |chat: &mut Self, cx: &mut Context<Self>| {
                 let id = chat.thread.id();
@@ -156,14 +170,18 @@ impl Chat {
                 chat.folders.left.is_empty()
             };
             let none = this.update(cx, left).unwrap_or(true);
-            let (standing, instructions, work, github) = found.await;
+            let (standing, instructions, work, github, over) = found.await;
             let _ = this.update(cx, |chat, cx| {
+                if over && let Step::Done(added) = &mut chat.folders.step {
+                    added.merged = None;
+                    cx.notify();
+                }
                 // A folder that Git can't read says so once it is used.
                 let standing = standing.and_then(Result::ok);
                 let (work, outside) = work.unzip();
                 let (work, outside) = (work.map(Arc::new), outside.flatten());
-                if let Some(count) = outside {
-                    let _ = chat.thread.desk(Action::NoteOutside(count));
+                if let Some(outside) = outside {
+                    let _ = chat.thread.desk(Action::NoteOutside(outside.files));
                     chat.follow_quiet(cx);
                 }
                 let folders = &mut chat.folders;
@@ -208,12 +226,13 @@ impl Chat {
         if busy != std::mem::replace(&mut self.folders.was_busy, busy) && !busy {
             if !self.bringing() {
                 self.set_step(Step::Idle, cx);
+                self.folders.said = None;
             }
             self.look_at_folders(cx);
         } else if !busy
             && !self.bringing()
             && let Some(known) = self.folders.outside
-            && known != self.thread.read(Thread::outside)
+            && known.files != self.thread.read(Thread::outside)
         {
             // The engine looked after something changed outside of Globe.
             self.look_at_folders(cx);
@@ -314,7 +333,7 @@ impl Chat {
             return;
         };
         let work = work.clone();
-        self.folders.looking = Some(cx.spawn_in(window, async move |this, cx| {
+        self.folders.asking = Some(cx.spawn_in(window, async move |this, cx| {
             let (work, refused) = cx
                 .background_spawn(async move {
                     // What the question counts is what comes along.
@@ -330,7 +349,8 @@ impl Chat {
                 if chat.thread.busy() {
                     return;
                 }
-                let title = chat.thread.read(|t| t.record().heading().into_owned());
+                let title = || chat.thread.read(|t| t.record().heading().into_owned());
+                let title = chat.folders.said.clone().unwrap_or_else(title);
                 let message = cx.new(|cx| InputState::new(window, cx).default_value(title));
                 cx.subscribe_in(&message, window, |chat, _, event: &InputEvent, w, cx| {
                     match event {
@@ -379,6 +399,7 @@ impl Chat {
             return;
         }
         let work = question.work.clone();
+        self.folders.said = Some(message.clone());
         let (count, page) = (files(&work).len(), page(&work));
         let stop = Stop::default();
         self.set_step(Step::Working(stop.clone()), cx);
@@ -388,6 +409,8 @@ impl Chat {
                 .background_spawn(async move { git::bring_home(&target, &work, &message, &stop) })
                 .await;
             let _ = this.update(cx, |chat, cx| {
+                // Other threads can have the same work.
+                let _ = chat.thread.desk(Action::CountOutside);
                 let step = match result {
                     Ok(merged) => Step::Done(Added {
                         files: count,
@@ -421,6 +444,7 @@ impl Chat {
             let result = cx.background_spawn(async move { git::take_back(&merged, &stop) });
             let result = result.await;
             let _ = this.update(cx, |chat, cx| {
+                let _ = chat.thread.desk(Action::CountOutside);
                 let step = match result {
                     Ok(()) => Step::Idle,
                     Err(why) => Step::Failed(why, Some(added)),
@@ -432,18 +456,61 @@ impl Chat {
         .detach();
     }
 
-    /// Writes the request, and leaves it to the user to send it.
-    fn ask_to_resolve(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let base = self.thread.read(|thread| {
+    /// Whether **Undo** shows after the thread's work was added.
+    pub(super) fn can_undo_adding(&self) -> bool {
+        matches!(&self.folders.step, Step::Done(added) if added.merged.is_some())
+    }
+
+    /// The branch of the project that the thread's work goes to.
+    fn base(&self) -> String {
+        self.thread.read(|thread| {
             let tree = thread.record().worktree();
             tree.and_then(|tree| tree.base.clone()).unwrap_or_default()
-        });
+        })
+    }
+
+    /// Writes a request, and leaves it to the user to send it.
+    fn ask_to(&mut self, request: String, window: &mut Window, cx: &mut Context<Self>) {
         self.set_step(Step::Idle, cx);
-        self.quote(
-            &format!("Merge {base} into this branch and resolve the conflicts. Keep what both sides were meant to do, and tell me what you chose."),
-            window,
-            cx,
+        self.quote(&request, window, cx);
+    }
+
+    /// What the agent can do when the work couldn't be added, and what to ask it.
+    fn way_on(&self, why: &str) -> Option<(&'static str, String)> {
+        let base = self.base();
+        if conflicts(why) {
+            Some((
+                "Ask the agent to resolve it",
+                format!(
+                    "Merge {base} into this branch and resolve the conflicts. Keep what both sides were meant to do, and tell me what you chose."
+                ),
+            ))
+        } else if started_from_what_is_gone(why) {
+            Some((
+                "Ask the agent to move it",
+                format!(
+                    "{base} no longer has the commit that this branch started at. Rebase only this branch’s own commits onto {base}, and tell me if they needed something that is gone."
+                ),
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// The project had this work and doesn't want it any more, as after a revert.
+    fn taken_out(&self, bar: Div, serial: Serial, cx: &mut Context<Self>) -> Div {
+        let base = self.base();
+        let says = format!(
+            "{base} had this thread’s work, and it was taken out again. Git counts it as merged, so adding it once more would bring nothing."
         );
+        bar.child(div().flex_1().min_w(ui::pt(200.)).child(says)).child(
+            button("bring-back", "Ask the agent to bring it back")
+                .small()
+                .acts_on(serial)
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    this.ask_to(format!("{base} had the work of this branch, and it was reverted there. Merge {base} into this branch, then revert that revert here with a new commit, so that the work can be added again. Tell me if something doesn’t fit any more."), w, cx);
+                })),
+        )
     }
 
     /// Shows a page of the thread's copy in the browser.
@@ -527,11 +594,14 @@ impl Chat {
             Step::Idle => {
                 let work = self.folders.work.as_ref()?;
                 let changed = files(work).len();
-                if changed == 0 || self.folders.outside == Some(0) {
+                // The same number as in the sidebar.
+                let missing = self.folders.outside.map_or(changed, |outside| outside.files);
+                if missing == 0 {
                     return None;
                 }
-                // The same number as in the sidebar.
-                let missing = self.folders.outside.unwrap_or(changed);
+                if self.folders.outside.is_some_and(|outside| outside.taken_out) {
+                    return Some(self.taken_out(bar, serial, cx));
+                }
                 bar.child(says(format!(
                     "{} changed in this thread’s copy. Your project doesn’t have this yet.",
                     count(missing)
@@ -601,15 +671,15 @@ impl Chat {
                         .overflow_y_scroll()
                         .text_color(ui::DANGER),
                 )
-                .when(conflicts(why), |bar| {
-                    bar.child(
-                        button("bring-resolve", "Ask the agent to resolve it")
-                            .small()
-                            .main()
-                            .acts_on(serial)
-                            .on_click(cx.listener(|this, _, w, cx| this.ask_to_resolve(w, cx))),
-                    )
-                })
+                .children(self.way_on(why).map(|(label, request)| {
+                    button("bring-resolve", label)
+                        .small()
+                        .main()
+                        .acts_on(serial)
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.ask_to(request.clone(), w, cx);
+                        }))
+                }))
                 .child(match added {
                     Some(_) => undo(),
                     None => review(),

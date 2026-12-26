@@ -208,8 +208,14 @@ impl Thread {
         self.record.outside.is_some() || self.record.bare() || self.target().is_none()
     }
 
-    /// Somebody looked. Returns whether that is news.
-    pub fn note_outside(&mut self, count: usize) -> bool {
+    pub(crate) fn counted_at(&self) -> Option<&str> {
+        self.counted_at.as_deref()
+    }
+
+    /// Somebody looked, when the base branch was at this commit. Returns whether that is
+    /// news.
+    pub fn note_outside(&mut self, count: usize, base: Option<String>) -> bool {
+        self.counted_at = base;
         let news = self.record.outside != Some(count);
         if news {
             self.record.outside = Some(count);

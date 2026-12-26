@@ -2,7 +2,7 @@
 //! reach an engine in another process. [`Thread::perform`] is the one place
 //! that carries an action out.
 
-use super::{Message, Refusal, Reply, Thread};
+use super::{Effect, Message, Refusal, Reply, Thread};
 use crate::models::{Catalog, Model};
 use globe_core::{
     runtime::Permissions,
@@ -17,6 +17,9 @@ pub enum Action {
     LookForRepository,
     /// How many files of its copy the project lacks.
     NoteOutside(usize),
+    /// Something may have come into the project, or gone out of it, so its threads with
+    /// a copy are counted again.
+    CountOutside,
     TogglePin,
     MarkRead,
     Hold(bool),
@@ -91,6 +94,7 @@ impl Action {
             Self::OpenTranscript
                 | Self::LookForRepository
                 | Self::NoteOutside(_)
+                | Self::CountOutside
                 | Self::MarkRead
                 | Self::Hold(_)
                 | Self::SetDefault(_)
@@ -117,6 +121,7 @@ impl Action {
             Self::OpenTranscript
                 | Self::LookForRepository
                 | Self::NoteOutside(_)
+                | Self::CountOutside
                 | Self::MarkRead
                 | Self::Hold(_)
                 | Self::SetDefault(_)
@@ -167,7 +172,11 @@ impl Thread {
             Action::ClearError => self.clear_error(),
             Action::Report(error) => self.report(error),
             Action::LookForRepository => return did(self.look_for_repository()),
-            Action::NoteOutside(count) => return did(self.note_outside(count)),
+            Action::NoteOutside(count) => return did(self.note_outside(count, None)),
+            Action::CountOutside => {
+                let project = self.record.project.clone();
+                self.effects.push(Effect::Count(project));
+            }
             Action::MarkRead => return did(self.mark_read()),
             Action::SetDefault(model) => return did(self.set_default(model)),
             Action::SetInstructions(answer) => return did(self.set_instructions(answer)),

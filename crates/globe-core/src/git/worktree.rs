@@ -782,6 +782,26 @@ pub(super) fn brings_nothing(root: &Path, current: &str, incoming: &str) -> bool
     tree(current).is_ok_and(|current| tree(&merged) == Ok(current))
 }
 
+/// Whether nothing of what happened between two commits is left at `current`, as after a
+/// revert: undoing it there changes no file. An older Git can't tell.
+pub(super) fn has_nothing_of(root: &Path, current: &str, from: &str, to: &str) -> bool {
+    let undo = [
+        "merge-tree",
+        "--write-tree",
+        "--no-messages",
+        "--merge-base",
+        to,
+        current,
+        from,
+    ];
+    let tree = ["rev-parse", &format!("{current}^{{tree}}")];
+    let undone = run(root, &undo.map(OsStr::new)).ok();
+    let undone = undone.filter(|undone| undone.status.success());
+    text(root, &tree.map(OsStr::new)).is_ok_and(|tree| {
+        undone.is_some_and(|undone| undone.stdout.trim_ascii() == tree.as_bytes())
+    })
+}
+
 /// Refuses a merge that conflicts, or that would write over a file of the user's.
 fn preflight(root: &Path, base: &str, current: &str, incoming: &str) -> Result<(), String> {
     let merged = merged(root, base, current, incoming)?;
@@ -914,11 +934,24 @@ pub struct Merged {
     incoming: String,
 }
 
+impl Merged {
+    /// Whether nothing came after it, so that it could still be taken back.
+    pub fn is_last(&self) -> bool {
+        Checkout::open(&self.root).is_ok_and(|now| now.head.as_ref() == Some(&self.after))
+    }
+}
+
 /// Merges the thread's branch into its base, in the project's own folder. No file
 /// that Git knows has an edit there when this starts, and the folder is as it was
 /// if this fails. Files that Git doesn't know stay as they are. Nothing comes back if
-/// a hook of the project, or the user meanwhile, went on from there at once.
-pub fn merge(target: &Target, reviewed: &Changes, stop: &Stop) -> Result<Option<Merged>, String> {
+/// a hook of the project, or the user meanwhile, went on from there at once. With words
+/// for it, the merge is a commit of its own.
+pub fn merge(
+    target: &Target,
+    reviewed: &Changes,
+    said: Option<&str>,
+    stop: &Stop,
+) -> Result<Option<Merged>, String> {
     let base = target.tree.base.as_deref().ok_or(
         "This thread started from a commit without a branch, so there is no branch to merge into.",
     )?;
@@ -974,18 +1007,19 @@ pub fn merge(target: &Target, reviewed: &Changes, stop: &Stop) -> Result<Option<
     if now != commits {
         return Err("A branch changed during the merge check. Try again.".into());
     }
+    let words = format!("Merge branch '{branch}'");
     let merged = git_long(
         root,
         &[
             "merge".as_ref(),
-            "--ff".as_ref(),
+            if said.is_some() { "--no-ff" } else { "--ff" }.as_ref(),
             "--commit".as_ref(),
             "--no-squash".as_ref(),
             "--no-edit".as_ref(),
             "--no-autostash".as_ref(),
             "--no-overwrite-ignore".as_ref(),
             "-m".as_ref(),
-            format!("Merge branch '{branch}'").as_ref(),
+            said.unwrap_or(&words).as_ref(),
             incoming.as_ref(),
         ],
         stop,

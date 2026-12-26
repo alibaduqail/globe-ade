@@ -3,7 +3,7 @@
 import type { CompositeScreenProps } from '@react-navigation/native';
 import type { NativeBottomTabScreenProps } from '@react-navigation/bottom-tabs/unstable';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
-import { memo, useEffect, useLayoutEffect, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Pressable,
@@ -23,6 +23,7 @@ import {
   type PromptAction,
   type PromptRow,
   type Section,
+  type ThreadFilter,
 } from '../present.ts';
 import type { Space, Thread } from '../protocol.ts';
 import { isRunning, stateLabel } from '../threads.ts';
@@ -41,14 +42,18 @@ type Props = CompositeScreenProps<
 >;
 
 const FOLDED: ReadonlySet<string> = new Set(['Settled']);
+const FILTERS: ThreadFilter[] = ['All threads', 'Unread', 'Pinned'];
 
 export function ThreadsScreen({ navigation, route }: Props) {
   const state = useClient();
   const { connection, spaces, threads, listLive, outbox } = state;
-  const filter = route.params?.space;
+  const spaceId = route.params?.space;
   /** What to look for, or null while the field isn't there. */
   const [find, setFind] = useState<string | null>(null);
+  const list = useRef<SectionList<Thread, { title: Section['title']; count: number }>>(null);
+  const [filter, setFilter] = useState<ThreadFilter>('All threads');
   const [folded, setFolded] = useState(FOLDED);
+  const [foldedResults, setFoldedResults] = useState<ReadonlySet<string>>(new Set());
   const now = useMinute();
   useEffect(() => client.openList(), []);
 
@@ -63,7 +68,10 @@ export function ThreadsScreen({ navigation, route }: Props) {
               {
                 label: 'Find a thread',
                 icon: ['magnifyingglass', 'search'],
-                onPress: () => setFind((old) => old ?? ''),
+                onPress: () => {
+                  list.current?.getScrollResponder()?.scrollTo({ y: 0, animated: false });
+                  setFind((old) => old ?? '');
+                },
               },
             ],
       ),
@@ -89,15 +97,24 @@ export function ThreadsScreen({ navigation, route }: Props) {
 
   const space = new Map(spaces.map((s) => [s.id, s]));
   // A space that was removed filters nothing.
-  const chosen = filter && space.has(filter) ? filter : null;
-  const groups = sections(threads, chosen, find ?? '');
+  const chosen = spaceId && space.has(spaceId) ? spaceId : null;
+  const query = find?.trim() ?? '';
+  const filtering = !!query || filter !== 'All threads';
+  const groups = sections(threads, chosen, query, filter);
   const starting = newThreadRows(outbox, connection.phase === 'connected');
   const nothingYet = !listLive && spaces.length === 0;
-  // A search shows what it found, also in a folded group.
-  const isFolded = (section: { title: string }) => !find && folded.has(section.title);
+  // Show every match without losing the folds of the unfiltered list.
+  const isFolded = (section: { title: string }) =>
+    (filtering ? foldedResults : folded).has(section.title);
+
+  function search(value: string | null) {
+    setFind(value);
+    setFoldedResults(new Set());
+  }
 
   function fold(title: string) {
-    setFolded((old) => {
+    const update = filtering ? setFoldedResults : setFolded;
+    update((old) => {
       const next = new Set(old);
       if (!next.delete(title)) next.add(title);
       return next;
@@ -114,6 +131,7 @@ export function ThreadsScreen({ navigation, route }: Props) {
 
   return (
     <SectionList
+      ref={list}
       style={styles.screen}
       contentInsetAdjustmentBehavior="automatic"
       keyboardDismissMode="on-drag"
@@ -134,16 +152,37 @@ export function ThreadsScreen({ navigation, route }: Props) {
             <FindField
               label="Find a thread"
               text={find}
-              write={setFind}
-              close={() => setFind(null)}
+              write={search}
+              close={() => search(null)}
             />
           )}
-          {spaces.length > 1 ? (
-            <Filter
-              spaces={spaces}
-              chosen={chosen}
-              choose={(id) => navigation.setParams({ space: id })}
-            />
+          {spaces.length > 0 || threads.length > 0 ? (
+            <View style={styles.filter}>
+              {spaces.length > 1 ? (
+                <SpaceFilter
+                  spaces={spaces}
+                  chosen={chosen}
+                  choose={(id) => {
+                    navigation.setParams({ space: id });
+                    setFoldedResults(new Set());
+                  }}
+                />
+              ) : null}
+              <Menu
+                label={`Showing ${filter}`}
+                hint="Filter by unread or pinned threads"
+                items={FILTERS.map((label) => ({
+                  label,
+                  on: label === filter,
+                  onPress: () => {
+                    setFilter(label);
+                    setFoldedResults(new Set());
+                  },
+                }))}
+              >
+                <ChipFace label={filter} color={filter === 'All threads' ? undefined : colors.link} />
+              </Menu>
+            </View>
           ) : null}
           {starting.length ? (
             <>
@@ -174,18 +213,32 @@ export function ThreadsScreen({ navigation, route }: Props) {
         />
       )}
       ListEmptyComponent={
-        find ? (
-          <Text style={[type.body, styles.center, styles.empty]}>
-            No thread{chosen ? ` in ${visible(space.get(chosen)!.name)}` : ''} has “{find.trim()}” in its
-            title or branch.
-          </Text>
-        ) : nothingYet ? (
+        nothingYet ? (
           <View style={styles.empty}>
             {connection.phase === 'connecting' || connection.phase === 'connected' ? (
               <ActivityIndicator color={colors.muted} />
             ) : (
               <Text style={[type.body, styles.center]}>Nothing is saved on this phone yet.</Text>
             )}
+          </View>
+        ) : filtering ? (
+          <View style={styles.empty}>
+            <Text style={[type.title, styles.center]}>
+              {query ? 'No matching threads' : `No ${filter.toLowerCase()} threads`}
+            </Text>
+            {query ? (
+              <Text style={[type.small, styles.center]}>
+                Try a different title or branch, or clear the filters.
+              </Text>
+            ) : null}
+            <Button
+              label="Show all threads"
+              onPress={() => {
+                search(null);
+                setFilter('All threads');
+                navigation.setParams({ space: undefined });
+              }}
+            />
           </View>
         ) : (
           <View style={styles.empty}>
@@ -206,7 +259,7 @@ export function ThreadsScreen({ navigation, route }: Props) {
 
 const Separator = () => <View style={styles.separator} />;
 
-function Filter({
+function SpaceFilter({
   spaces,
   chosen,
   choose,
@@ -218,27 +271,26 @@ function Filter({
   const space = spaces.find((s) => s.id === chosen);
   const name = space ? visible(space.name) : 'All spaces';
   return (
-    <View style={styles.filter}>
-      <Menu
-        label={`Showing ${name}`}
-        hint="Shows the threads of one space"
-        items={[
-          { label: 'All spaces', on: !space, onPress: () => choose(undefined) },
-          ...spaces.map((s) => ({
-            label: visible(s.name),
-            on: s.id === chosen,
-            mark: <SpaceBadge space={s} />,
-            onPress: () => choose(s.id),
-          })),
-        ]}
-      >
-        <ChipFace
-          mark={space ? <SpaceBadge space={space} size={18} /> : null}
-          label={name}
-          color={space && colors.text}
-        />
-      </Menu>
-    </View>
+    <Menu
+      style={styles.spaceFilter}
+      label={`Showing ${name}`}
+      hint="Shows the threads of one space"
+      items={[
+        { label: 'All spaces', on: !space, onPress: () => choose(undefined) },
+        ...spaces.map((s) => ({
+          label: visible(s.name),
+          on: s.id === chosen,
+          mark: <SpaceBadge space={s} />,
+          onPress: () => choose(s.id),
+        })),
+      ]}
+    >
+      <ChipFace
+        mark={space ? <SpaceBadge space={space} size={18} /> : null}
+        label={name}
+        color={space && colors.text}
+      />
+    </Menu>
   );
 }
 
@@ -358,7 +410,8 @@ const styles = StyleSheet.create({
   center: { textAlign: 'center' },
   grow: { flex: 1 },
   top: { paddingHorizontal: 16, paddingTop: 4, gap: 10 },
-  filter: { flexDirection: 'row' },
+  filter: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  spaceFilter: { flexShrink: 1 },
   heading: { ...type.small, fontWeight: '600' },
   group: {
     minHeight: 44,

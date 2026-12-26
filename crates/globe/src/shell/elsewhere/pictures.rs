@@ -401,6 +401,27 @@ fn over_the_relay() {
         let chat = space.threads[space.selected].clone();
         chat.update(cx, |chat, cx| chat.open_review(window, cx));
     });
+    // The binary and the new source file sort ahead of the modified file.
+    let wing = desk.until(|shell, cx| {
+        let space = &shell.spaces[shell.active];
+        let says = space.threads[space.selected].read(cx).review_text(cx)?;
+        says.lines()
+            .position(|line| line.ends_with("M Unstaged src/wing.rs"))
+    });
+    desk.cx
+        .update_window(desk.window, |_, window, cx| {
+            for _ in 0..wing {
+                window.dispatch_event(
+                    PlatformInput::KeyDown(KeyDownEvent {
+                        keystroke: Keystroke::parse("down").unwrap(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    }),
+                    cx,
+                );
+            }
+        })
+        .unwrap();
     desk.until(|shell, cx| {
         let space = &shell.spaces[shell.active];
         let says = space.threads[space.selected].read(cx).review_text(cx)?;

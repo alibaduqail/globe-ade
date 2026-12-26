@@ -5,8 +5,8 @@ use crate::{
     thread::{Message, Queue, opening},
 };
 use globe_core::{
-    git::Worktree,
-    runtime::Permissions,
+    git::{Kept, Worktree},
+    runtime::{Permissions, Resume},
     session::{Outcome, Picture, Session, SessionId, TurnState},
 };
 use serde::{Deserialize, Serialize};
@@ -132,11 +132,38 @@ fn named_after(prompt: &str) -> String {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// What answered a turn, and what it takes to go back to it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Source {
     pub model: Model,
     pub session: Option<SessionId>,
     pub resolved: String,
+    /// When it began, in milliseconds since 1970. Older builds didn't note it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_ms: Option<u64>,
+    /// The place in the provider's session that it ended at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reached: Option<String>,
+    /// How the thread's copy was before the prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<Kept>,
+    /// Why there is no `kept`, if Globe tried.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_kept: Option<String>,
+}
+
+/// The session of another thread that a new one goes on from. The first turn of its
+/// own gives the new one a session of its own. Until then, this isn't in
+/// [`Source::session`]: an earlier build would go on in it, and change the other thread.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fork {
+    /// How many turns are from the other thread.
+    pub turns: usize,
+    /// How many of these the session has. The last ones can have been stopped.
+    pub known: usize,
+    pub session: SessionId,
+    /// See [`Source::reached`].
+    pub from: String,
 }
 
 /// A change that a remote client asked for, kept so that asking again does not
@@ -264,6 +291,8 @@ pub struct Record {
     pub permissions: Permissions,
     #[serde(default)]
     pub sources: BTreeMap<usize, Source>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) fork: Option<Fork>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deliveries: Vec<Delivery>,
     /// When the file of an earlier build was written that this is a copy of.
@@ -297,18 +326,34 @@ impl Record {
             effort: None,
             permissions: Permissions::default(),
             sources: BTreeMap::new(),
+            fork: None,
             deliveries: Vec::new(),
             copied_ms: None,
             saved: false,
         }
     }
 
-    pub fn resume(&self, model: &Model) -> Option<SessionId> {
-        self.sources
-            .values()
-            .next_back()
-            .filter(|source| source.model.same_provider(model))
-            .and_then(|source| source.session.clone())
+    pub fn resume(&self, model: &Model) -> Option<Resume> {
+        let (&turn, source) = self.sources.last_key_value()?;
+        if !source.model.same_provider(model) {
+            return None;
+        }
+        if let Some(session) = &source.session {
+            return Some(session.clone().into());
+        }
+        let fork = self.fork.as_ref().filter(|fork| turn < fork.turns)?;
+        Some(Resume {
+            session: fork.session.clone(),
+            from: Some(fork.from.clone()),
+        })
+    }
+
+    /// Whether the agent will go on without knowing the last of what the thread shows.
+    pub fn forgets(&self) -> bool {
+        let last = self.sources.last_key_value();
+        let own = |fork: &&Fork| last.is_some_and(|(turn, _)| *turn < fork.turns);
+        let fork = self.fork.as_ref().filter(own);
+        fork.is_some_and(|fork| fork.known < fork.turns)
     }
 
     pub fn worktree(&self) -> Option<&Worktree> {
@@ -500,6 +545,7 @@ impl Record {
             effort,
             permissions,
             sources,
+            fork,
             deliveries,
             copied_ms,
             saved: _,
@@ -521,6 +567,7 @@ impl Record {
             && *effort == other.effort
             && *permissions == other.permissions
             && *sources == other.sources
+            && *fork == other.fork
             && *deliveries == other.deliveries
             && *copied_ms == other.copied_ms
             && *goes_on_ms == other.goes_on_ms

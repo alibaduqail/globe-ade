@@ -10,6 +10,10 @@ Threads that wait on the user come first, then drafts, then running, pinned and 
 
 Right-click a thread to split, pin, rename or settle it without opening it.
 
+### New thread from an earlier prompt
+
+In a Git project, send two prompts that each change a file. Right-click the second bubble (`live-prompt`) and choose **New thread from here**. A thread named after that prompt opens, with the first exchange, the second prompt in its composer and the file as it was after the first reply. Send something else and check that the agent knows the first exchange. The other thread, its files and its branch are unchanged. **Use again** puts the prompt into the composer, before what you typed. A thread from before this feature has the entry greyed out, with the reason. `git gc --prune=now` in the project must not change any of this, and `git log --all` there must show nothing of it. Run `cargo test --locked -p globe-engine --test engine goes_on_from`, `cargo test --locked -p globe --lib the_menu_of_a_prompt` and `cargo test --locked -p globe-core --lib git::keep`.
+
 ### Drafts and empty threads
 
 A new thread has no row until it holds unsent text. **New thread** is highlighted while an empty one is open. Type, and the row appears under **Drafts** with an orange line and the first words as its title. Clear the text and it goes. Change the model, effort or permissions of an empty thread, open another one, and check that nothing stays behind. A new thread with a name, a pin, a terminal or a run panel keeps its row without the orange line. One that only has a worktree moves to Settled when you leave it, because the folder can hold edits.

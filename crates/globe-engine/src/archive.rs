@@ -1,4 +1,5 @@
 use crate::{
+    branch,
     history::{History, Listing, Record},
     roster::{self, Roster},
     store::{Opened, Row, Unopened},
@@ -6,7 +7,10 @@ use crate::{
 };
 use async_channel::{Receiver, Sender, TryRecvError};
 use globe_core::{runtime::Started, session::Session};
-use std::{path::PathBuf, thread};
+use std::{
+    path::{Path, PathBuf},
+    thread,
+};
 
 type Reply<T> = Sender<Result<T, String>>;
 
@@ -46,6 +50,7 @@ impl Worker {
         let roster = Roster::open(&root)
             .inspect_err(|error| eprintln!("Couldn’t list agents in {}: {error}", root.display()))
             .ok();
+        branch::clear_unfinished(&root);
         Self::open(root, crashed, roster, false)
     }
 
@@ -151,6 +156,10 @@ impl Archive {
         roster::note(self.roster.clone())
     }
 
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn worktree_root(&self, record: &Record) -> PathBuf {
         record
             .origin
@@ -181,6 +190,11 @@ impl Archive {
 
     pub(crate) fn unopened(&self, record: &Record) -> Unopened {
         Unopened::of(&self.root, record)
+    }
+
+    /// What Globe keeps of the threads' copies, to go back to. Each has a folder there.
+    pub(crate) fn kept_folder(&self) -> PathBuf {
+        self.root.join("kept")
     }
 
     pub(crate) fn pictures_folder(&self, record: &Record) -> PathBuf {

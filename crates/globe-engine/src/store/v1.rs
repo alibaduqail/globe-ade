@@ -79,6 +79,7 @@ pub(super) fn read(path: &Path, project: &Path) -> io::Result<Record> {
                     model: Model::default(),
                     session: Some(info.id.clone()),
                     resolved: info.model.clone(),
+                    ..Source::default()
                 },
             );
         }

@@ -86,7 +86,7 @@ impl Owner {
                     | Effect::Taken { .. }
                     | Effect::Declined(_)
                     | Effect::Limits(..) => {}
-                    Effect::Check(_)
+                    Effect::Check(..)
                     | Effect::Create(_)
                     | Effect::Wait(_)
                     | Effect::Look(_)
@@ -894,7 +894,7 @@ fn a_handoff_tells_what_was_said_before_a_summary() {
         let source = Source {
             model: Model::default(),
             resolved: "claude-opus-5-6".into(),
-            session: None,
+            ..Source::default()
         };
         record.sources.insert(block, source);
     }

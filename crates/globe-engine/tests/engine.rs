@@ -6,12 +6,14 @@ mod common;
 
 use common::{RESULT, limited, offering, replay};
 use globe_core::{
+    git::Stop,
     runtime::{ACCOUNTS, Own, Permissions, Update},
     session::{BlockState, Item, ItemContent, RequestId, TurnState},
 };
 use globe_engine::{
     accounts::Provider,
     archive::Worker,
+    branch::No,
     engine::{
         Accepted, Answer, Cursor, Engine, Feed, ListChange, Pending, Rejection, Settings, Space,
         Start, Status, ThreadHandle, ThreadWatch, Verdict,
@@ -1435,6 +1437,262 @@ fn an_agent_with_the_old_permissions_ends_with_the_last_thing_it_left_running() 
     host.release("release");
     client.until(|c| c.status.running_permissions.is_none());
     assert_eq!(thread.agent(), None);
+}
+
+/// How often the agent has run in the folder of a thread.
+fn runs(thread: &ThreadHandle) -> usize {
+    let folder = thread.read(|t| t.working_directory());
+    let notes = fs::read_to_string(folder.join("notes")).unwrap();
+    notes.lines().count()
+}
+
+/// Makes a thread that goes on from there, and reads it as the desktop does.
+fn go_back(host: &Host, from: &ThreadHandle, turn: usize) -> Record {
+    let branch = from
+        .read(|t| t.branch_off(turn, &["Second".into()]))
+        .unwrap();
+    let id = branch.make(&Stop::default()).unwrap();
+    let archive = host.engine.archive().unwrap();
+    let listing = archive.load(host.project(), Some(id.clone()));
+    let records = listing.recv_blocking().unwrap().unwrap().records;
+    records.into_iter().find(|record| record.id == id).unwrap()
+}
+
+/// The CLI is asked to go on from there in a session of its own, once.
+#[test]
+fn a_new_thread_goes_on_from_an_earlier_prompt_and_the_old_one_stays() {
+    let mut host = in_git("echo x >> notes; { printf '%s ' \"$@\"; echo; } >> ../launches");
+    let old = host.thread();
+    for (i, prompt) in ["First", "Second", "Third"].into_iter().enumerate() {
+        submit(&old, prompt);
+        replied(&old, i + 1);
+    }
+    let (id, session) = (old.id().to_owned(), old.record().session);
+    drop(old);
+    host.restart();
+    let old = host.engine.thread(&id).unwrap();
+    // Nothing of it has been read yet.
+    assert_eq!(old.read(|t| t.can_branch_off(1)), Err(No::NotHere));
+    old.opened().recv_blocking().unwrap_err();
+    let from = old.record();
+    let launches = from.worktree().map(|_| {
+        let folder = old.read(|t| t.working_directory());
+        folder.with_file_name("launches")
+    });
+    let launches = || fs::read_to_string(launches.as_ref().unwrap()).unwrap();
+
+    let record = go_back(&host, &old, 1);
+    assert_eq!((&*record.title, &*record.draft), ("Second (2)", "Second"));
+    assert_eq!(record.session.turns(), &session.turns()[..1]);
+    // An earlier build would go on in it, and the old thread with it.
+    assert!(record.sources[&0].session.is_none());
+    let new = host.engine.adopt(record, Model::default());
+    assert_ne!(branch(&new), branch(&old));
+    assert_eq!((runs(&new), runs(&old)), (1, 3));
+    submit(&new, "Something else");
+    replied(&new, 2);
+    // The recorded session, and the only message in it.
+    let id = |n: u32| format!("00000000-0000-4000-8000-{n:012}");
+    let resumed = format!("--resume {}", id(1));
+    let forked = format!("{resumed} --fork-session --resume-session-at {}", id(31));
+    let said = launches();
+    assert!(said.lines().last().unwrap().contains(&forked), "{said}");
+    // From here on it is like any other.
+    submit(&new, "More");
+    replied(&new, 3);
+    let said = launches();
+    let last = said.lines().last().unwrap();
+    assert!(
+        last.contains(&resumed) && !last.contains("--fork"),
+        "{last}"
+    );
+    assert_eq!((runs(&new), runs(&old)), (3, 3));
+    assert_eq!(old.record().session.turns(), session.turns());
+
+    // Its first own prompt was sent into the session of the old thread too.
+    let third = host.engine.adopt(go_back(&host, &new, 1), Model::default());
+    submit(&third, "A third way");
+    replied(&third, 2);
+    let said = launches();
+    assert!(said.lines().last().unwrap().contains(&forked), "{said}");
+
+    // A prompt that came along has its files where the old thread kept them.
+    let long = host.engine.adopt(go_back(&host, &old, 2), Model::default());
+    assert_eq!(runs(&long), 2);
+    let short = host
+        .engine
+        .adopt(go_back(&host, &long, 1), Model::default());
+    assert_eq!((runs(&short), runs(&long), runs(&old)), (1, 2, 3));
+}
+
+/// The project went on meanwhile, and maybe has the work of the first try.
+#[test]
+fn a_new_thread_from_the_first_prompt_begins_where_the_old_one_did() {
+    let host = in_git("echo x >> notes");
+    let old = host.thread();
+    submit(&old, "First");
+    replied(&old, 1);
+    git(&host.project(), &["merge", "-q", &branch(&old)]);
+    fs::write(host.project().join("later"), "").unwrap();
+    git(&host.project(), &["add", "later"]);
+    git(&host.project(), &["commit", "-qm", "Later"]);
+    let record = go_back(&host, &old, 0);
+    assert!(record.unsent());
+    assert_eq!(record.heading(), "First");
+    let new = host.engine.adopt(record, Model::default());
+    let folder = new.read(|t| t.working_directory());
+    assert!(!folder.join("notes").exists() && !folder.join("later").exists());
+    submit(&new, "First, but better");
+    replied(&new, 1);
+    assert_eq!(runs(&new), 1);
+}
+
+/// Someone stops a reply, says what was wrong, and wants to say it in another way.
+#[test]
+fn a_new_thread_after_a_stopped_reply_goes_on_from_the_one_before() {
+    let host = in_git("echo x >> notes");
+    let old = host.thread();
+    for (i, prompt) in ["First", "Second", "Third"].into_iter().enumerate() {
+        submit(&old, prompt);
+        replied(&old, i + 1);
+    }
+    let whole = go_back(&host, &old, 2);
+    assert!(!whole.forgets());
+    // As if the second had been stopped before it said anything whole.
+    old.desk_with(|thread| {
+        let record = thread.record_mut();
+        record.sources.get_mut(&1).unwrap().reached = None;
+        let mut session = serde_json::to_value(&record.session).unwrap();
+        session["turns"][1]["state"] = serde_json::json!({ "Finished": "Interrupted" });
+        record.session = serde_json::from_value(session).unwrap();
+    });
+    let record = go_back(&host, &old, 2);
+    assert!(record.forgets());
+    let model = Model::default();
+    let resume = record.resume(&model).unwrap();
+    assert_eq!(resume, whole.resume(&model).unwrap());
+    // It can be told what it doesn't know.
+    let new = host.engine.adopt(record, model);
+    assert!(
+        new.read(|t| t.handoff())
+            .unwrap()
+            .contains("Request: Second")
+    );
+    submit(&new, "Third, but better");
+    replied(&new, 3);
+    assert!(!new.record().forgets());
+    assert_eq!(new.read(|t| t.handoff()), None);
+    // With nothing whole before it, it starts fresh.
+    let record = go_back(&host, &old, 1);
+    old.desk_with(|thread| thread.record_mut().sources.get_mut(&0).unwrap().reached = None);
+    assert!(record.resume(&Model::default()).is_some());
+    let record = go_back(&host, &old, 1);
+    assert_eq!(record.resume(&Model::default()), None);
+}
+
+/// Every copy and every branch that Git knows of.
+fn trees(host: &Host) -> String {
+    let said = ["worktree list", "branch --all"].map(|args| {
+        let mut git = Command::new("git");
+        git.args(args.split(' ')).current_dir(host.project());
+        String::from_utf8(git.output().unwrap().stdout).unwrap()
+    });
+    said.concat()
+}
+
+/// Its folder is there, and maybe half of the files. No thread knows of it.
+#[test]
+fn a_copy_that_a_crash_left_half_made_is_removed_at_the_next_start() {
+    let mut host = in_git("echo x >> notes");
+    let old = host.thread();
+    submit(&old, "First");
+    replied(&old, 1);
+    submit(&old, "Second");
+    replied(&old, 2);
+    let before = trees(&host);
+    let id = "00000000-0000-4000-8000-000000000009";
+    let root = host
+        .dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("support/worktrees")
+        .join(id);
+    let kept = serde_json::to_value(&old.record().sources[&1].kept).unwrap();
+    let head = kept["head"].as_str().unwrap();
+    let add = ["worktree", "add", "-q", "--no-checkout", "-b", "globe/half"];
+    git(
+        &host.project(),
+        &[&add[..], &[root.to_str().unwrap(), head]].concat(),
+    );
+    let note = serde_json::json!({ "project": host.project(), "root": root,
+        "branch": "globe/half", "kept": kept });
+    let making = host.dir.path().join("support/making");
+    fs::create_dir_all(&making).unwrap();
+    // One that is still being made, by a process that runs.
+    let other = making.join("00000000-0000-4000-8000-000000000008.json");
+    fs::write(&other, "{}").unwrap();
+    let running = fs::File::open(&other).unwrap();
+    running.lock().unwrap();
+    fs::write(making.join(format!("{id}.json")), note.to_string()).unwrap();
+    assert_ne!(trees(&host), before);
+    host.restart();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while making.join(format!("{id}.json")).exists() {
+        assert!(Instant::now() < deadline, "the note is still there");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(trees(&host), before);
+    assert!(!root.exists() && other.exists());
+}
+
+#[test]
+fn a_new_thread_that_is_not_made_leaves_nothing_behind() {
+    let host = in_git("echo x >> notes");
+    let old = host.thread();
+    submit(&old, "First");
+    replied(&old, 1);
+    submit(&old, "Second");
+    replied(&old, 2);
+    let before = trees(&host);
+    let make = |stop: &Stop| {
+        let branch = old.read(|t| t.branch_off(1, &[])).unwrap();
+        branch.make(stop).unwrap_err()
+    };
+    let stop = Stop::default();
+    stop.now();
+    make(&stop);
+    assert_eq!(trees(&host), before);
+    // The copy is made, and then the thread can't be saved.
+    old.drain_saves();
+    let threads = host.dir.path().join("support/threads/v2");
+    let project = fs::read_dir(&threads).unwrap().next().unwrap().unwrap();
+    let away = host.dir.path().join("away");
+    fs::rename(project.path(), &away).unwrap();
+    fs::write(project.path(), "in the way").unwrap();
+    make(&Stop::default());
+    assert_eq!(trees(&host), before);
+    fs::remove_file(project.path()).unwrap();
+    fs::rename(&away, project.path()).unwrap();
+}
+
+/// The files of the time are gone, so the conversation would talk about others.
+#[test]
+fn no_thread_begins_where_the_files_of_the_copy_were_not_kept() {
+    let host = in_git("echo x >> notes");
+    let thread = host.thread();
+    submit(&thread, "First");
+    replied(&thread, 1);
+    submit(&thread, "Second");
+    replied(&thread, 2);
+    assert_eq!(thread.read(|t| t.can_branch_off(1)), Ok(()));
+    assert_eq!(thread.read(|t| t.can_branch_off(2)), Err(No::NotHere));
+    thread.desk_with(|t| t.record_mut().sources.get_mut(&1).unwrap().kept = None);
+    assert_eq!(
+        thread.read(|t| t.can_branch_off(1)),
+        Err(No::NothingKept(None))
+    );
+    assert!(thread.read(|t| t.branch_off(1, &[])).is_none());
 }
 
 /// Has the limit stop a prompt, and chooses to go on this much later.

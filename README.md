@@ -220,9 +220,21 @@ Open **Run** in the menu under the thread's name. Press Enter in **Setup**, **Bu
 
 Drag one thread onto another in the sidebar. Drop more onto the group to add them, or use **×** and **Close split view** to take it apart. The pane with a line at its top has the keyboard. To keep a chat beside its files, terminal or changes, click **Split** in the tool.
 
-### Settle and undo
+### Settle a thread
 
 **Settle** a thread, or press **⇧⌘S**, when you are done with it for now. It moves to the bottom of the list, and your next message brings it back. Globe settles a thread by itself after a week without use, unless it is pinned, failed, unread or holds unsent text. You can settle a draft too, and it keeps its text.
+
+### Try something another way
+
+Right-click a prompt and choose **New thread from here**. The new thread knows what was said before that prompt, has your files as they were then, and holds the prompt for you to change. The thread you came from stays as it is, so you can compare the two and keep the better one.
+
+- The files come back in a copy of their own, with what wasn't committed. Files that Git ignores, such as a `.env`, aren't in it. Before each prompt, Globe keeps the files that changed, in its own data folder. It keeps nothing if that is more than 64 MB or 5,000 files, takes longer than ten seconds, or if work was done in another Git repository inside the copy. The menu then says why.
+- Without Git there are no copies, so both threads work on the same files, as they are now.
+- Claude Code doesn't know a reply that was stopped or failed right before that prompt. It goes on from the one before. Codex can't go on from the middle of a conversation at all. Both times, the new thread shows what was said, and **Insert last exchange** tells the agent the end of it.
+
+**Use again** in the same menu puts the prompt back into the composer. The menu also says when you sent it.
+
+### Take something back
 
 For ten seconds **Undo** takes back settling a thread or removing a space. So does **⌘Z** while the composer is empty. Globe asks before you quit or remove a space while an agent is working or waits for you.
 

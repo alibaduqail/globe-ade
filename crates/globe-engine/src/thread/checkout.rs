@@ -1,8 +1,8 @@
 //! The folder a thread works in. Nothing starts before it has been checked.
 use super::{Effect, Refusal, Thread, submission::Submission};
-use crate::models::Catalog;
+use crate::{archive::Archive, models::Catalog};
 use globe_core::{
-    git::{self, Checked, Stop, Target, Unusable, Workspace, Worktree},
+    git::{self, Checked, Kept, Stop, Target, Unusable, Workspace, Worktree},
     login_shell,
 };
 use serde::{Deserialize, Serialize};
@@ -25,7 +25,8 @@ pub(super) enum Preparation {
     Creating(Option<Purpose>, Stop),
     /// Writing down that the thread has a worktree, before anything runs there.
     Saving(Option<Purpose>),
-    Checking(Option<Purpose>),
+    /// First writes down how the copy is, which can be stopped.
+    Checking(Option<Purpose>, Stop),
     /// This thread is a copy, and the engine takes the step.
     Elsewhere(Step),
 }
@@ -55,8 +56,9 @@ impl Preparation {
             Self::Recording(_) => Words::Sending,
             Self::Creating(_, stop) if stop.stopped() => Words::Stopping,
             Self::Creating(..) | Self::Saving(_) => Words::Copying,
-            Self::Checking(None) => Words::Finishing,
-            Self::Checking(_) => Words::Checking,
+            Self::Checking(_, stop) if stop.stopped() => Words::Stopping,
+            Self::Checking(None, _) => Words::Finishing,
+            Self::Checking(..) => Words::Checking,
             Self::Elsewhere(step) => return *step,
         };
         Step {
@@ -83,7 +85,7 @@ impl Preparation {
             Self::Recording(purpose)
             | Self::Creating(purpose, _)
             | Self::Saving(purpose)
-            | Self::Checking(purpose) => matches!(purpose, Some(Purpose::Prompt(_))),
+            | Self::Checking(purpose, _) => matches!(purpose, Some(Purpose::Prompt(_))),
             Self::Elsewhere(step) => step.has_prompt,
         }
     }
@@ -92,11 +94,11 @@ impl Preparation {
     pub fn cancel(&mut self) -> Option<Submission> {
         match self {
             Self::Opening(submission) => return submission.take(),
-            Self::Creating(purpose, stop) => {
+            Self::Creating(purpose, stop) | Self::Checking(purpose, stop) => {
                 stop.now();
                 *purpose = None;
             }
-            Self::Recording(purpose) | Self::Saving(purpose) | Self::Checking(purpose) => {
+            Self::Recording(purpose) | Self::Saving(purpose) => {
                 *purpose = None;
             }
             Self::Elsewhere(_) => {}
@@ -150,6 +152,14 @@ fn slug(text: &str) -> String {
         slug.push('-');
     }
     slug
+}
+
+/// The branch for a thread with this id, named after these words.
+pub(crate) fn branch_name(id: &str, words: &str) -> String {
+    match slug(words) {
+        slug if slug.is_empty() => format!("globe/{}", &id[..8]),
+        slug => format!("globe/{slug}{}", &id[..4]),
+    }
 }
 
 impl Thread {
@@ -210,10 +220,7 @@ impl Thread {
         } else {
             &self.record.title
         };
-        match slug(words) {
-            slug if slug.is_empty() => format!("globe/{}", &self.record.id[..8]),
-            slug => format!("globe/{slug}{}", &self.record.id[..4]),
-        }
+        branch_name(&self.record.id, words)
     }
 
     /// Checks the disk, so that a repository created a moment ago counts. Don't
@@ -432,15 +439,31 @@ impl Thread {
         if self.save_error {
             return Err(self.fail_folder("Save this thread before you go on in its copy.".into()));
         }
-        self.preparing = Some(Preparation::Checking(Some(purpose)));
+        // An agent changes files while it works, so only what is between two turns is
+        // a state to go back to.
+        let prompt = matches!(purpose, Purpose::Prompt(_)) && !self.replying();
+        let stop = Stop::default();
+        let stores = self.archive.as_ref().map(Archive::kept_folder);
+        // What took too long once would hold up every prompt.
+        let last = self.record.sources.values().next_back();
+        let slow = last.is_some_and(|last| last.not_kept.as_deref() == Some(git::TOO_SLOW));
+        let keep = stores.filter(|_| prompt && !slow);
+        let keep = keep.map(|stores| (stores, stop.clone()));
+        self.kept = (prompt && slow).then(|| Err(git::TOO_SLOW.into()));
+        self.preparing = Some(Preparation::Checking(Some(purpose), stop));
         self.changed();
-        self.effects.push(Effect::Check(workspace));
+        self.effects.push(Effect::Check(workspace, keep));
         Ok(())
     }
 
     /// The result of an [`Effect::Check`].
-    pub fn checked(&mut self, catalog: &Catalog, result: Result<Checked, Unusable>) {
-        let Some(Preparation::Checking(purpose)) = self.preparing.take() else {
+    pub fn checked(
+        &mut self,
+        catalog: &Catalog,
+        result: Result<Checked, Unusable>,
+        kept: Option<Result<Kept, String>>,
+    ) {
+        let Some(Preparation::Checking(purpose, _)) = self.preparing.take() else {
             return;
         };
         if let Ok(place) = &result {
@@ -449,6 +472,7 @@ impl Thread {
         match (result, purpose) {
             (Ok(cwd), Some(Purpose::Folder)) => self.effects.push(Effect::Ready(cwd)),
             (Ok(cwd), Some(Purpose::Prompt(submission))) => {
+                self.kept = kept.or(self.kept.take());
                 // A failure shows in `error`.
                 let _ = self.submit_in(catalog, cwd, submission);
             }

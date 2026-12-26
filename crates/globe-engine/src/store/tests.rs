@@ -352,6 +352,7 @@ fn a_file_of_an_earlier_build_is_copied_and_never_changed() {
         model: Model::default(),
         session: record.session.info().map(|info| info.id.clone()),
         resolved: "opus".into(),
+        ..Source::default()
     };
     record.sources.insert(0, source);
     let old = disk.write_v1(&record, &["updated_ms", "settled"]);
@@ -449,8 +450,8 @@ fn files_from_before_models_resume_only_on_claude_even_in_a_codex_space() {
     assert_eq!(restored.session.turns(), legacy.session.turns());
     assert_eq!(restored.model, Some(Model::default()));
     assert_eq!(
-        restored.resume(&Model::default()).as_ref(),
-        Some(&legacy.session.info().unwrap().id)
+        restored.resume(&Model::default()),
+        Some(legacy.session.info().unwrap().id.clone().into())
     );
     let codex = Model {
         provider: Provider::Codex,

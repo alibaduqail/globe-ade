@@ -164,7 +164,7 @@ fn drain(updates: &Receiver<Update>, session: &mut Session, mut on_event: impl F
         let event = match update {
             Update::Error(error) => panic!("{error}"),
             Update::Event(event) => event,
-            Update::Spent(_) | Update::Limits(_) => continue,
+            Update::Spent(_) | Update::Limits(_) | Update::Reached(_) => continue,
         };
         let exited = matches!(event, Event::ProcessExited { code: Some(0) });
         on_event(&event);
@@ -658,6 +658,7 @@ fn a_turn_says_what_it_used_and_a_plan_says_what_is_left() {
             }
             // This test's backend is one of the user's own.
             Update::Limits(limits) => panic!("{limits:?}"),
+            Update::Reached(place) => panic!("{place}"),
         }
     }
     // Before the end of the turn, so that quitting right after it loses nothing.

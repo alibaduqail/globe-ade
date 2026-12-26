@@ -114,6 +114,21 @@ impl Incoming {
             if response.request_id == INSTRUCT && response.subtype.as_deref() == Some("error"))
     }
 
+    /// The place in the session after this message of the main agent. A session can
+    /// go on from there. See [`crate::runtime::Resume`].
+    pub(crate) fn reached(&self) -> Option<&str> {
+        match &self.0 {
+            Parsed::Known(Wire::Assistant {
+                uuid,
+                parent_tool_use_id: None,
+                aborted: false,
+                is_api_error_message: false,
+                ..
+            }) => uuid.as_deref(),
+            _ => None,
+        }
+    }
+
     /// The limits of the user's plan, if this says how much of them is used.
     pub(crate) fn limits(&self) -> Option<Limits> {
         match &self.0 {
@@ -523,8 +538,11 @@ impl Decoder {
             // See `Incoming::limits`, which reads the second.
             Wire::ControlResponse { .. } | Wire::RateLimitEvent { .. } => Vec::new(),
             Wire::Result(result) => {
-                let lost =
-                    result.startup_failure_reason.as_deref() == Some("resume_target_not_found");
+                // The session is gone, or the place in it that a new one goes on from.
+                let lost = matches!(
+                    result.startup_failure_reason.as_deref(),
+                    Some("resume_target_not_found" | "resume_message_not_found")
+                );
                 let own = result
                     .origin
                     .as_ref()
@@ -1255,6 +1273,8 @@ enum Wire {
         parent_tool_use_id: Option<String>,
     },
     Assistant {
+        #[serde(default)]
+        uuid: Option<String>,
         message: AssistantMessage,
         #[serde(default)]
         aborted: bool,

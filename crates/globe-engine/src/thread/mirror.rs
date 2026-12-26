@@ -77,6 +77,7 @@ impl Thread {
             effects: _,
             lost,
             tap: _,
+            kept: _,
         } = self;
         Live {
             queue: record.queue.course(),

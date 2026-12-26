@@ -19,8 +19,12 @@ use gpui_component::{
     input::{InputEvent, InputState, TextareaState},
     menu::PopupMenu,
 };
-use std::time::{Duration, Instant};
+use std::{
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
+pub(crate) mod again;
 mod allowed;
 mod answer_keys;
 mod attach;
@@ -150,6 +154,8 @@ pub(crate) struct Chat {
     behind: bool,
     /// The user has said yes to Bypass permissions in this thread.
     bypass_agreed: bool,
+    /// A new thread is being made from this one.
+    branching: bool,
 }
 
 impl Chat {
@@ -201,6 +207,7 @@ impl Chat {
             keys: Default::default(),
             behind: false,
             bypass_agreed: false,
+            branching: false,
         }
     }
 
@@ -304,6 +311,12 @@ impl Chat {
             }
         }));
         let live = cx.new(|cx| Live::new(self.graph.clone(), cx));
+        let this = cx.weak_entity();
+        live.update(cx, |live, _| {
+            live.prompt_menu = Some(Rc::new(move |turn, menu, cx| {
+                Self::prompt_menu(&this, turn, menu, cx)
+            }));
+        });
         cx.subscribe_in(&live, window, |chat, _, file: &OpenFile, window, cx| {
             chat.open_file(file.path.clone(), file.line, window, cx);
         })

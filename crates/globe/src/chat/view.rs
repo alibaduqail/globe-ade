@@ -169,8 +169,7 @@ impl Chat {
             });
             let next = Source {
                 model,
-                session: None,
-                resolved: String::new(),
+                ..Source::default()
             };
             let folder = self.working_directory();
             let update = Update {

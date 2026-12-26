@@ -229,6 +229,8 @@ pub struct Shell {
     commands: Option<commands::Commands>,
     /// The search through all threads.
     recall: Option<recall::Open>,
+    /// Threads that go on from another one, while their copies are made.
+    making: Vec<branch::Making>,
     recalled: Option<recall::Last>,
     /// The thread that was open before the one that is.
     last: Option<WeakEntity<Chat>>,
@@ -323,6 +325,7 @@ impl Shell {
             panel: None,
             commands: None,
             recall: None,
+            making: Vec::new(),
             recalled: None,
             last: None,
             scan: None,
@@ -530,6 +533,9 @@ impl Shell {
             self.save();
         }
         self.saver.finish();
+        for making in self.making.drain(..) {
+            making.cancel();
+        }
         // Phones first, so that none asks a stopping engine for anything.
         self.phone.update(cx, |phone, _| phone.shutdown());
         // Closing the window leaves everything to the host. Quitting ends it.
@@ -1441,6 +1447,7 @@ impl Shell {
 }
 
 mod answer_keys;
+mod branch;
 mod commands;
 mod dial;
 mod finder;

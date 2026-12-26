@@ -6,6 +6,7 @@
 
 pub mod accounts;
 pub mod archive;
+pub mod branch;
 pub mod engine;
 pub mod history;
 pub mod models;

@@ -513,6 +513,7 @@ fn claude_runs_the_model_and_effort_named_on_the_button(cx: &mut TestAppContext)
                     model: Model::default(),
                     session: None,
                     resolved: resolved.into(),
+                    ..Source::default()
                 },
             );
         }

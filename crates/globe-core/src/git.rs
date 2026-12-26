@@ -10,12 +10,14 @@ mod changes;
 mod command;
 mod files;
 pub mod github;
+mod keep;
 mod project;
 mod worktree;
 
 pub use changes::{changes, commit, diff, discard, push, recheck, stage, unstage};
 pub use command::Stop;
 pub use files::{Tracked, Untracked, tracked, untracked};
+pub use keep::{Kept, TOO_SLOW, create_from, keep, remove_unused};
 pub use project::{Standing, bring_home, init, installed, standing};
 use worktree::validate;
 pub use worktree::{checkout_root, create, discover, has_commit, linked_target, merge, recreate};

@@ -14,7 +14,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::runtime::ACCOUNTS;
+use crate::runtime::{ACCOUNTS, Own};
 use crate::session::{
     Ask, BlockContent, BlockId, BlockKind, Choice, Command, Decision, Event, Grant, Outcome,
     Question, RequestId, Retry, Session, SessionId, Task, TaskId, ToolCallId, Why,
@@ -25,22 +25,32 @@ use crate::usage::{Limit, Limits, Spent, Tokens};
 ///
 /// In a folder that somebody else wrote, its `.claude/settings.json` can name a
 /// command that prints the API key and a server for the requests. With `--print`
-/// the CLI uses both before the first reply and asks nobody. So only the user's
-/// own settings count. Safe mode keeps out the rest: hooks, plugins, skills, MCP
-/// servers and `CLAUDE.md`. If the user allows it, [`instruct`] brings back the
-/// text of a project's `CLAUDE.md`, and only that.
-pub const ARGS: [&str; 10] = [
-    "--print",
-    "--setting-sources",
-    "user",
-    "--safe-mode",
-    "--strict-mcp-config",
-    "--input-format",
-    "stream-json",
-    "--output-format",
-    "stream-json",
-    "--verbose",
-];
+/// the CLI uses both before the first reply and asks nobody. So only what is the
+/// user's own counts, and `own` says how much of that. Nothing of the project
+/// comes along: no skill, command, agent, hook, MCP server or `CLAUDE.md`. If the
+/// user allows it, [`instruct`] brings back the text of a project's `CLAUDE.md`,
+/// and only that.
+pub fn args(own: Own) -> Vec<&'static str> {
+    let mut args = vec!["--print", "--setting-sources", "user"];
+    match own {
+        Own::Nothing => args.extend(["--safe-mode", "--strict-mcp-config"]),
+        // Both start programs, for every thread.
+        Own::Skills => args.extend([
+            "--strict-mcp-config",
+            "--settings",
+            r#"{"disableAllHooks":true}"#,
+        ]),
+        Own::All => {}
+    }
+    args.extend([
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+    ]);
+    args
+}
 
 /// One stdout line, parsed. A line of a type this module does not know still
 /// parses, and decodes to [`Event::Unrecognized`].
@@ -289,7 +299,19 @@ impl Decoder {
                     used,
                     window: None,
                 });
-                filled.into_iter().collect()
+                // The CLI says so to a terminal only, and details can be lost.
+                let words = match compact_metadata.trigger.as_deref() {
+                    Some("manual") => "*The conversation so far is now a summary.*",
+                    _ => "*The context was full, so the conversation so far is now a summary.*",
+                };
+                let block = BlockId::new(self.next_block);
+                self.next_block += 1;
+                let note = Event::BlockCompleted {
+                    block,
+                    content: BlockContent::Text(words.to_owned()),
+                    aborted: false,
+                };
+                filled.into_iter().chain([note]).collect()
             }
             Wire::System(
                 System::Status
@@ -297,6 +319,8 @@ impl Decoder {
                 | System::UiInvalidate
                 | System::TaskStarted { .. }
                 | System::TaskNotification { .. }
+                | System::HookStarted
+                | System::HookResponse
                 | System::TaskProgress
                 | System::TaskUpdated,
             ) => Vec::new(),
@@ -847,8 +871,28 @@ pub struct ListedModel {
     pub older: bool,
 }
 
+/// Something that a message can start with, after a `/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListedCommand {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// What to write after it, as in "[<target>]".
+    #[serde(default, rename = "argumentHint")]
+    pub hint: String,
+    /// It comes with Claude Code.
+    #[serde(default)]
+    pub builtin: bool,
+}
+
+/// The only command of Claude Code itself that Globe offers. The others change
+/// what Globe has a place for, such as the model, or belong to a terminal.
+const SHORTEN: &str = "compact";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelList {
+    /// The user's own skills and commands, if the process was started with them.
+    pub commands: Vec<ListedCommand>,
     pub models: Vec<ListedModel>,
     /// The model a session runs when it starts without `--model`.
     pub configured: Option<String>,
@@ -869,6 +913,12 @@ pub fn list_models(mut stdin: impl Write, mut stdout: impl BufRead) -> io::Resul
             append_system_prompt: None,
         },
     )?;
+    let mut commands = offered.commands;
+    commands.retain(|command| {
+        let plain = |c: char| !c.is_whitespace() && !c.is_control();
+        let named = !command.name.is_empty() && command.name.chars().all(plain);
+        named && (!command.builtin || command.name == SHORTEN)
+    });
     let settings = query(
         &mut stdin,
         &mut stdout,
@@ -901,6 +951,7 @@ pub fn list_models(mut stdin: impl Write, mut stdout: impl BufRead) -> io::Resul
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(ModelList {
+        commands,
         models,
         configured: applied.model.or(recommended),
         configured_effort: applied.effort,
@@ -1026,6 +1077,8 @@ struct AnswerTo {
 struct AnswerFields {
     #[serde(default)]
     models: Vec<Value>,
+    #[serde(default, deserialize_with = "counted")]
+    commands: Vec<ListedCommand>,
     applied: Option<Applied>,
     #[serde(default)]
     rate_limits: Value,
@@ -1140,6 +1193,9 @@ enum System {
         task_id: String,
         tool_use_id: Option<String>,
     },
+    /// The user's own hooks, which only run if the user lets them.
+    HookStarted,
+    HookResponse,
     TaskProgress,
     TaskUpdated,
     /// A summary took the place of what was said before.
@@ -1158,6 +1214,7 @@ enum System {
 
 #[derive(Debug, Default, Deserialize)]
 struct Compacted {
+    trigger: Option<String>,
     post_tokens: Option<u64>,
 }
 
@@ -1368,7 +1425,16 @@ impl From<ContentBlock> for BlockContent {
 
 #[derive(Debug, Deserialize)]
 struct UserMessage {
+    /// A plain text is the CLI's own: a summary, or what a command printed.
+    #[serde(deserialize_with = "blocks")]
     content: Vec<UserBlock>,
+}
+
+fn blocks<'de, D: serde::Deserializer<'de>>(data: D) -> Result<Vec<UserBlock>, D::Error> {
+    match Value::deserialize(data)? {
+        Value::String(_) => Ok(Vec::new()),
+        list => serde_json::from_value(list).map_err(serde::de::Error::custom),
+    }
 }
 
 /// A tool result's content: plain text, or a list of parts such as text and

@@ -17,7 +17,7 @@ use crate::{
     ui::{self, button},
     work::{self, Part},
 };
-use globe_core::login_shell;
+use globe_core::{login_shell, runtime::Own};
 use globe_engine::engine::{Engine, Feed};
 use globe_host::Say;
 use gpui::{prelude::*, *};
@@ -251,6 +251,8 @@ pub struct Shell {
     notify: notify::Notify,
     text_size: TextSize,
     motion: Motion,
+    /// What Claude Code gets of the user's own setup, as it was last saved.
+    own: Own,
 }
 
 impl Shell {
@@ -333,7 +335,9 @@ impl Shell {
             notify: notify::Notify::new(settings.notify),
             text_size: settings.text_size,
             motion: settings.motion,
+            own: settings.own,
         };
+        cx.update_global(|catalog: &mut Catalog, _| catalog.set_own(settings.own));
         cx.set_global(this.text_size);
         this.motion.choose(cx);
         for project in settings.projects {
@@ -364,6 +368,10 @@ impl Shell {
             .detach();
         cx.observe_global::<Catalog>(|shell, cx| {
             crate::models::share(&shell.engine, cx);
+            let own = cx.global::<Catalog>().own();
+            if std::mem::replace(&mut shell.own, own) != own {
+                shell.save();
+            }
             if shell.panel.is_some() {
                 cx.notify();
             }
@@ -615,6 +623,7 @@ impl Shell {
                 notify: self.notify.on,
                 text_size: self.text_size,
                 motion: self.motion,
+                own: self.own,
                 projects: self.spaces.iter().map(|s| s.project.clone()).collect(),
                 window: self.placement.clone(),
                 removed: self.removed.clone(),

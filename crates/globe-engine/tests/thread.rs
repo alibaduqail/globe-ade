@@ -9,7 +9,7 @@ use async_channel::Receiver;
 use common::{RESULT, replay};
 use globe_core::{
     claude,
-    runtime::Update,
+    runtime::{Own, Update},
     session::{Command, Decision, Event, ItemContent, Outcome, Picture, Task, TurnState},
 };
 use globe_engine::{
@@ -678,7 +678,7 @@ fn a_prompt_goes_out_while_something_runs_in_the_background() {
     // end what runs.
     assert!(owner.thread.set_instructions(Some(true)));
     let refused = owner.thread.submit(&owner.catalog, "And now?");
-    assert!(matches!(refused, Err(Refusal::Failed(why)) if why.contains("project instructions")));
+    assert!(matches!(refused, Err(Refusal::Failed(why)) if why.contains("instructions or skills")));
     owner.carry_out();
     assert!(owner.thread.set_instructions(None));
     owner.submit("And now?");
@@ -824,4 +824,23 @@ fn a_list_can_tell_what_a_thread_is_doing_and_what_was_left_in_it() {
     let summary = owner.thread.summary();
     assert!(summary.unsent && !summary.drafted);
     assert_eq!(summary.queued, 1);
+}
+
+#[test]
+fn a_new_choice_about_the_users_setup_counts_from_the_next_prompt() {
+    let talks = replay(TEXT, &[]).replacen("set -eu\n", "set -eu\necho \"$@\" >> args\n", 1);
+    let mut owner = Owner::new(&talks);
+    let safe = |owner: &Owner| -> Vec<bool> {
+        let args = fs::read_to_string(owner.dir.path().join("args")).unwrap();
+        args.lines()
+            .map(|line| line.contains("--safe-mode"))
+            .collect()
+    };
+    owner.submit("one");
+    owner.run_until(|thread| !thread.busy());
+    assert_eq!(safe(&owner), [true]);
+    owner.catalog.set_own(Own::Skills);
+    owner.submit("two");
+    owner.run_until(|thread| !thread.busy());
+    assert_eq!(safe(&owner), [true, false]);
 }

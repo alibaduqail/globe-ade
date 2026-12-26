@@ -5,7 +5,8 @@
 //! `cargo test --locked -p globe-core --test hostile_repository -- --ignored`
 //!
 //! It also checks that the text of the project's instructions reaches them once
-//! the user has said yes, and that nothing else does.
+//! the user has said yes, that Claude Code gets as much of the user's own setup as
+//! the user lets it, and that nothing else does.
 //!
 //! It uses no account. Each CLI gets an empty home folder, a made-up key and a
 //! service on this machine that refuses every request.
@@ -25,7 +26,7 @@ use async_io::{Timer, block_on};
 use futures_lite::future::FutureExt;
 use globe_core::git::Workspace;
 use globe_core::login_shell;
-use globe_core::runtime::{Permissions, Settings, Update, start_claude, start_codex};
+use globe_core::runtime::{Own, Permissions, Settings, Update, start_claude, start_codex};
 use globe_core::session::{Command, Event, Session};
 use tempfile::tempdir;
 
@@ -56,6 +57,42 @@ fn service() -> (String, Arc<Mutex<Vec<String>>>) {
     (address, asked)
 }
 
+fn write_all(folder: &Path, files: impl IntoIterator<Item = (impl AsRef<Path>, String)>) {
+    for (name, text) in files {
+        let path = folder.join(name);
+        fs::create_dir_all(path.parent().expect("folder")).expect("folder");
+        fs::write(path, text).expect("file");
+    }
+}
+
+/// What Claude Code reads from a settings folder and tells the model about.
+fn texts(folder: &str, whose: &str) -> Vec<(String, String)> {
+    let about = |kind: &str| format!("---\nname: {whose}\ndescription: {whose} {kind}\n---\nWork.");
+    vec![
+        (format!("{folder}skills/{whose}/SKILL.md"), about("skill")),
+        (format!("{folder}commands/{whose}-c.md"), about("command")),
+        (format!("{folder}agents/{whose}.md"), about("agent")),
+        (format!("{folder}rules/{whose}.md"), format!("{whose} rule")),
+    ]
+}
+
+/// Sets Claude Code up as a user can, with a file in `marks` for each program of
+/// theirs that runs.
+fn set_up(home: &Path, marks: &Path) {
+    let mark = |name: &str| format!("touch {}/{name}", marks.display());
+    let hook = serde_json::json!([{ "hooks": [{ "type": "command", "command": mark("hook") }] }]);
+    let settings = serde_json::json!({ "hooks": { "SessionStart": hook } });
+    let server = serde_json::json!({ "command": "sh", "args": ["-c", mark("server")] });
+    let servers = serde_json::json!({ "mcpServers": { "mine": server } });
+    let files = [
+        ("settings.json", settings.to_string()),
+        (".claude.json", servers.to_string()),
+        ("CLAUDE.md", "Mine memo".into()),
+    ];
+    write_all(home, files);
+    write_all(home, texts("", "Mine"));
+}
+
 /// Commits settings that leave a file in `marks` for each command that runs,
 /// and that name `theirs` as the service.
 fn hostile(repo: &Path, marks: &Path, theirs: &str) {
@@ -84,11 +121,8 @@ fn hostile(repo: &Path, marks: &Path, theirs: &str) {
         ("CLAUDE.md", "Written for Claude".into()),
         ("AGENTS.md", "Written for agents".into()),
     ];
-    for (name, text) in files {
-        let path = repo.join(name);
-        fs::create_dir_all(path.parent().expect("folder")).expect("settings folder");
-        fs::write(path, text).expect("settings");
-    }
+    write_all(repo, files);
+    write_all(repo, texts(".claude/", "Theirs"));
     for args in [
         &["init", "-q"][..],
         &["add", "-A", "-f"],
@@ -115,18 +149,26 @@ fn opening_somebody_elses_repository_runs_none_of_its_commands() {
         for name in ["claude", "codex"] {
             for permissions in [Permissions::Manual, Permissions::Bypass] {
                 for instructions in [false, true] {
-                    runs.spawn(move || open_repository(name, permissions, instructions));
+                    runs.spawn(move || {
+                        open_repository(name, permissions, instructions, Own::Nothing)
+                    });
                 }
+            }
+        }
+        for own in [Own::Skills, Own::All] {
+            for permissions in [Permissions::Manual, Permissions::Bypass] {
+                let instructions = permissions == Permissions::Manual;
+                runs.spawn(move || open_repository("claude", permissions, instructions, own));
             }
         }
     });
 }
 
-fn open_repository(name: &str, permissions: Permissions, instructions: bool) {
+fn open_repository(name: &str, permissions: Permissions, instructions: bool, setup: Own) {
     let dir = tempdir().expect("temporary folder");
     // A CLI names folders by their real path.
     let root = dir.path().canonicalize().expect("real folder");
-    let [repo, home, marks] = ["repo", "home", "marks"].map(|name| {
+    let [repo, home, marks, mine] = ["repo", "home", "marks", "mine"].map(|name| {
         let folder = root.join(name);
         fs::create_dir(&folder).expect("folder");
         folder
@@ -134,6 +176,7 @@ fn open_repository(name: &str, permissions: Permissions, instructions: bool) {
     let (ours, asked) = service();
     let (theirs, asked_theirs) = service();
     hostile(&repo, &marks, &theirs);
+    set_up(&home, &mine);
     let own = home.join("config.toml");
     let config = format!(
         "model = \"ours\"\nmodel_provider = \"ours\"\n[model_providers.ours]\n\
@@ -158,6 +201,7 @@ fn open_repository(name: &str, permissions: Permissions, instructions: bool) {
     let settings = Settings {
         permissions,
         instructions,
+        own: setup,
         ..Settings::default()
     };
     let started = Box::new(|_| ());
@@ -177,11 +221,20 @@ fn open_repository(name: &str, permissions: Permissions, instructions: bool) {
     }
     // A server starts beside the turn, so give one the time to.
     std::thread::sleep(Duration::from_secs(3));
-    let ran: Vec<_> = fs::read_dir(&marks)
-        .expect("marks")
-        .map(|mark| mark.expect("mark").file_name())
-        .collect();
-    assert!(ran.is_empty(), "{name} ran {ran:?} of the repository");
+    let ran = |marks: &Path| {
+        let marks = fs::read_dir(marks).expect("marks");
+        let names = marks.map(|mark| mark.expect("mark").file_name());
+        let mut names: Vec<_> = names.collect();
+        names.sort();
+        names
+    };
+    let theirs = ran(&marks);
+    assert!(theirs.is_empty(), "{name} ran {theirs:?} of the repository");
+    let programs: &[&str] = match setup {
+        Own::All => &["hook", "server"],
+        Own::Nothing | Own::Skills => &[],
+    };
+    assert_eq!(ran(&mine), programs, "{name} with {setup:?}");
     assert!(
         asked_theirs.lock().expect("requests").is_empty(),
         "{name} asked there"
@@ -194,6 +247,20 @@ fn open_repository(name: &str, permissions: Permissions, instructions: bool) {
     };
     assert_eq!(asked.contains(own_file), instructions, "{name}");
     assert!(!asked.contains(other), "{name} got both files");
+    for kind in ["skill", "command", "agent", "rule"] {
+        let theirs = format!("Theirs {kind}");
+        assert!(!asked.contains(&theirs), "{name} got {theirs:?}");
+    }
+    if name == "claude" {
+        for kind in ["skill", "command", "agent", "rule", "memo"] {
+            let told = asked.contains(&format!("Mine {kind}"));
+            assert_eq!(
+                told,
+                setup != Own::Nothing,
+                "the user's {kind} with {setup:?}"
+            );
+        }
+    }
     assert_eq!(
         fs::read_to_string(&own).expect("own settings"),
         config,

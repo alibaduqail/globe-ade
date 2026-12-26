@@ -2,10 +2,12 @@
 use super::{Shell, settings::Panel, welcome::Step};
 use crate::{
     accounts::{self, Provider, Status},
-    glyph, logo, models,
-    press::Fixed,
+    glyph, logo,
+    models::{self, Catalog},
+    press::{Fixed, Press},
     ui::{self, button},
 };
+use globe_core::runtime::Own;
 use gpui::{prelude::*, *};
 use std::{
     collections::HashSet,
@@ -408,6 +410,76 @@ impl Drop for Subscriptions {
     }
 }
 
+impl Subscriptions {
+    /// What Claude Code gets of the user's own setup. Each part is named by what it
+    /// can do, because the second one starts programs.
+    fn own_setup(cx: &mut Context<Self>) -> Div {
+        let own = cx.global::<Catalog>().own();
+        let row = |id, name, on: bool, next: Own, text: &'static str| {
+            div()
+                .flex()
+                .gap(px(14.))
+                .child(
+                    ui::switch(id, name, on)
+                        .mt(px(2.))
+                        .acts_on(if on { "turn off" } else { "turn on" })
+                        .on_click(move |_, _, cx| models::use_own(next, cx)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .text_color(ui::TEXT)
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(name),
+                        )
+                        .child(text),
+                )
+        };
+        let skills = own != Own::Nothing;
+        div()
+            .debug_selector(|| "claude-own-setup".into())
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(
+                div()
+                    .text_color(ui::STRONG)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Your own Claude Code setup"),
+            )
+            .child(row(
+                "own-skills",
+                "Skills and commands",
+                skills,
+                if skills { Own::Nothing } else { Own::Skills },
+                "Your skills, custom commands, agents and plugins, and your own CLAUDE.md. \
+                 Type / in a message to pick one. A skill can name tools that it uses without asking.",
+            ))
+            .when(skills, |setup| {
+                let all = own == Own::All;
+                setup.child(row(
+                    "own-programs",
+                    "Hooks and MCP servers",
+                    all,
+                    if all { Own::Skills } else { Own::All },
+                    "They are programs. Your servers start again for each thread, and your hooks run \
+                     without asking.",
+                ))
+            })
+            .child(
+                "Counts from the next message of each thread. A project’s own skills, commands, \
+                 hooks and servers stay off, because anyone can have written them. Its CLAUDE.md \
+                 counts once you say so in that project.",
+            )
+    }
+}
+
 impl Render for Subscriptions {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let none = [&self.claude, &self.codex]
@@ -432,13 +504,8 @@ impl Render for Subscriptions {
                 )
                 .child(text)
         };
-        let own_rules = (!matches!(self.claude, State::Ready(Status::Missing))).then(|| {
-            note(
-                "What Claude Code leaves out here",
-                "Globe starts Claude Code without your own CLAUDE.md, skills, plugins, hooks, custom commands and MCP servers. A project’s CLAUDE.md counts once you say so in that project.",
-            )
-            .debug_selector(|| "claude-leaves-out".into())
-        });
+        let own_rules =
+            (!matches!(self.claude, State::Ready(Status::Missing))).then(|| Self::own_setup(cx));
         let privacy = note(
             "What leaves this computer",
             "Your messages, and what an agent reads or runs in your project, go to Anthropic or OpenAI under your own account. Globe has no server and collects nothing. It keeps your chats on this computer, not encrypted, and never saves your password or API key. A phone you connect gets a copy of your chats.",

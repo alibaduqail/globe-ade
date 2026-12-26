@@ -2,10 +2,11 @@
 //! user can pick another model while it does.
 use super::{Message, Thread};
 use crate::{
+    accounts::Provider,
     history::Delivered,
     models::{Catalog, Model},
 };
-use globe_core::runtime::{Permissions, Settings};
+use globe_core::runtime::{Own, Permissions, Settings};
 use serde::{Deserialize, Serialize};
 
 /// The fields stay private to this file: [`Submission::confirm`] is the only way
@@ -77,6 +78,10 @@ impl Submission {
                 effort: self.effort,
                 permissions: self.permissions,
                 instructions: thread.instructions == Some(true),
+                own: match self.model.provider {
+                    Provider::Claude => catalog.own(),
+                    Provider::Codex => Own::default(),
+                },
             },
             model: self.model,
         })

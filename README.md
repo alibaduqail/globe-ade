@@ -106,7 +106,7 @@ Files in a project can come from anyone, so Globe doesn't let them change how an
 - **Your own settings count.** Globe uses the settings of Claude Code and Codex in your home folder.
 - **A project's settings are ignored.** That covers `.claude/settings.json`, `.claude/settings.local.json` and the `.codex` folder, because they can name commands to run. Rules in them that forbid something are ignored too.
 - **A project's instructions count once you say so.** If a project has a `CLAUDE.md` or an `AGENTS.md`, Globe asks once whether agents there should follow it. They get the text of the file, and of the Markdown and text files it names with `@`. Nothing in the project runs because of it. Change your answer in **Edit space…**. A Codex thread keeps what it started with.
-- **Claude Code starts without your extras.** Your own `CLAUDE.md`, skills, plugins, hooks, custom commands and MCP servers are off in Globe.
+- **Your own Claude Code setup is off until you turn it on.** **Settings → Accounts** has one switch for your skills, commands, agents, plugins and your own `CLAUDE.md`, and one for your hooks and MCP servers, which are programs. A project’s own ones stay off.
 - **What an agent writes is only text.** Links in a reply show where they lead, and Globe asks before it opens one that hides its address. Globe opens pages, documents and pictures in their own program, but never a script or a program.
 
 To report a security problem, see [SECURITY.md](SECURITY.md).
@@ -161,6 +161,10 @@ A thread stays under **Running** while the agent has a command or a helper at wo
 - **Use an earlier message:** press Up in an empty composer.
 
 Globe saves what you have typed and not sent.
+
+### Use your skills and commands
+
+Turn on **Skills and commands** in **Settings → Accounts**. Then type **/** at the start of a message to pick one, or let Claude Code use a skill by itself. **/compact** works without the switch: it turns a long conversation into a summary, which frees up context. The list is for Claude Code only.
 
 ### Choose a model
 

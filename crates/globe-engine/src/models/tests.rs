@@ -2,6 +2,7 @@ use super::{
     Answer, CODEX_LEVELS, Catalog, Entry, Group, Limits, Model, Provider, State, claude_group,
     discover, load, recorded, survey,
 };
+use globe_core::runtime::Own;
 use serde_json::{Value, json};
 use std::cell::RefCell;
 
@@ -272,7 +273,7 @@ fn installed_clis_list_their_models() {
     for provider in [Provider::Claude, Provider::Codex] {
         let start = std::time::Instant::now();
         let (publish, lists) = async_channel::unbounded();
-        load(provider, Vec::new(), &publish).unwrap();
+        load(provider, Own::Skills, Vec::new(), &publish).unwrap();
         drop(publish);
         let mut plan = None;
         let answers = std::iter::from_fn(|| lists.try_recv().ok());

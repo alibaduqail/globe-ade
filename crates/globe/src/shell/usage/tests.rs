@@ -19,7 +19,7 @@ use globe_core::{
 use globe_engine::usage::Entry;
 use gpui::{KeyUpEvent, Keystroke, TestAppContext, VisualTestContext};
 use jiff::{Timestamp, tz::TimeZone};
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
 fn entry(at: &str, provider: Provider, model: &str, project: &str, output: u64) -> Entry {
     let at = at.parse::<Timestamp>().unwrap();
@@ -435,7 +435,16 @@ fn threads_that_a_limit_stopped_go_on_with_one_click(cx: &mut TestAppContext) {
     assert_eq!(waits(cx), [false; 3]);
     assert!(cx.debug_bounds("later-note").is_none());
     assert!(cx.debug_bounds("limit-note").is_none());
+    // Undo is where the button was, and the second half of a double click is no answer.
+    let later = |cx: &mut VisualTestContext| {
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+    };
+    click(cx, "undo-stay-all");
+    cx.run_until_parked();
+    assert_eq!(waits(cx), [false; 3]);
     // One click too many costs nothing.
+    later(cx);
     click(cx, "undo-stay-all");
     cx.run_until_parked();
     assert_eq!(waits(cx), [true, false, true]);
@@ -448,6 +457,7 @@ fn threads_that_a_limit_stopped_go_on_with_one_click(cx: &mut TestAppContext) {
         cx.run_until_parked();
     };
     settle(&first, cx);
+    later(cx);
     click(cx, "undo-stay-all");
     cx.run_until_parked();
     assert_eq!(waits(cx), [false, false, true]);
@@ -458,6 +468,24 @@ fn threads_that_a_limit_stopped_go_on_with_one_click(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert_eq!(waits(cx), [true, false, true]);
+    // So has whoever gave one another time and then took that back in the thread itself.
+    let give = |chat: &gpui::Entity<crate::chat::Chat>, cx: &mut VisualTestContext| {
+        chat.update_in(cx, |chat, window, cx| {
+            let hour = crate::usage::now().as_millisecond() + 3_600_000;
+            chat.go_on_after_all(hour.try_into().unwrap(), window, cx);
+        });
+        cx.run_until_parked();
+    };
+    click(cx, "stay-all");
+    cx.run_until_parked();
+    give(&first, cx);
+    first.update(cx, |chat, cx| chat.stay_here(cx));
+    cx.run_until_parked();
+    later(cx);
+    click(cx, "undo-stay-all");
+    cx.run_until_parked();
+    assert_eq!(waits(cx), [false, false, true]);
+    give(&first, cx);
     click(cx, "stay-all");
     cx.run_until_parked();
     click(cx, "close-stayed");

@@ -24,7 +24,7 @@ const PLACES: [&str; 4] = [
 ];
 
 /// Why a phone can't be brought here.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Problem {
     NotInstalled,
     NotSignedIn,

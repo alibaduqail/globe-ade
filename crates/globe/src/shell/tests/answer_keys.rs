@@ -114,7 +114,7 @@ fn send(shell: &Entity<Shell>, cx: &mut VisualTestContext, requests: &[Value]) -
         script.push_str(&format!("printf '%s\\n' '{line}'\n"));
     }
     script.push_str(&format!(
-        "while IFS= read -r line; do printf '%s\\n' \"$line\" >> '{}'; done\n",
+        "while IFS= read -r line; do printf '%s\\n' \"$line\"; done > '{}'\n",
         dir.path().join("received").display()
     ));
     globe_testing::script(&program, &script);
@@ -425,6 +425,8 @@ fn a_double_click_answers_one_request(cx: &mut TestAppContext) {
             // A click of its own answers the next one.
             click(cx, button);
             next_request(&agent, cx);
+            // The CLI writes down what it hears a moment after the click.
+            wait(cx, "the second answer", |_| agent.told().len() >= 2);
             assert_eq!(agent.told().len(), 2);
         }
     }
@@ -566,6 +568,11 @@ fn what_is_out_of_view_cannot_be_allowed(cx: &mut TestAppContext) {
 fn the_stop_key_stops_the_reply_and_leaves_the_draft(cx: &mut TestAppContext) {
     let (shell, cx, _project) = open(cx);
     let agent = send(&shell, cx, &[]);
+    // Running can mean the prompt is still queued. Wait for the CLI to
+    // finish reading it and open its command log before starting Stop's timer.
+    wait(cx, "the CLI to read the prompt", |_| {
+        agent.dir.path().join("received").is_file()
+    });
     cx.simulate_input("for later");
     cx.simulate_keystrokes("escape");
     assert_eq!(agent.state(cx), State::Running);

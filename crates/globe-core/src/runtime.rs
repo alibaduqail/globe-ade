@@ -66,7 +66,7 @@ pub enum Permissions {
 
 /// What the user picked for an agent, passed on every launch. Without a model
 /// or an effort, the CLI's own setting applies.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
     pub model: Option<String>,
     pub effort: Option<String>,

@@ -234,9 +234,24 @@ You need a project on GitHub.com.
 
 The page then shows the checks and recent feedback. **Add to chat** copies feedback into your draft. Globe shows you a comment once more before it posts it.
 
+## Closing and quitting
+
+Agents run in a process of their own, `globe host`, which the window starts. A closed or crashed window stops no agent.
+
+- **Closing the window** ends the window. What agents do, what they left running in the background and phone access go on. With none of that, everything ends.
+- **Quit** asks first while an agent is at work or phone access is on. You can stop everything, close only the window, or cancel. **Stop All Agents and Quit** in the menu doesn't ask, and neither does Quit in the Dock or a logout. Those stop everything too.
+- **While no window is open, this computer doesn't tell you** when an agent waits for an answer or is done. A paired phone shows it, and so does the next window.
+- With no window and phone access off, the host ends 10 minutes after the last work ended.
+- The terminal and the commands of **Run** belong to the window and end with it.
+- The computer has to be awake. Agents don't run while it sleeps.
+- After an update, the old host finishes its turns and takes no new prompts. What waits for your answer or runs in the background is stopped, because the new window can't reach it. Then the new host starts. **Stop them now** ends the turns at once.
+- If the host itself crashes, the next one first ends the agents it left behind. Turns that were running are interrupted.
+
+Its short log is `host.log` in Globe's data folder. It holds starts and stops, and no conversation.
+
 ## Use Globe from your phone
 
-**Phone access** lets a phone read your threads, send prompts and answer the agent on this computer. It is off until you turn it on. It works while Globe is open and the computer is awake.
+**Phone access** lets a phone read your threads, send prompts and answer the agent on this computer. It is off until you turn it on. Phones stay connected when you close the window. The computer has to be awake.
 
 A paired phone can approve commands, and it can start threads on **Bypass permissions**, which never ask. It can’t change the permissions of a thread that has started, and its **Allow** is always for one request. While something is allowed for the session, the phone says that some steps run without asking. When you change them on the computer during a reply, the phone names both what the reply runs with and what comes next. Pair only phones that you control.
 
@@ -258,7 +273,7 @@ Good to know:
 
 - Globe uses port 8790 on your Tailscale network, through `tailscale serve`. It leaves your other ports alone and never replaces a handler that it didn't make. It won't use the port while Funnel is on for it.
 - Other devices on your Tailscale network can reach the port, but need a code or a key to get in.
-- Turning the switch off cuts off every phone and removes the handler. Quitting Globe does the same, and the phones connect again at the next start. After a crash the handler stays until then.
+- Turning the switch off cuts off every phone and removes the handler. **Stop All Agents and Quit** does the same, and the phones connect again at the next start. After a crash of the host the handler stays until then.
 - On Linux, Tailscale may need `sudo tailscale set --operator=$USER` once.
 - The phone app connects only to `ts.net` names.
 
@@ -301,7 +316,7 @@ Escape goes from a tool back to the chat, except in the terminal, where the prog
 
 - **An agent or tool isn't found.** Globe looks where your own terminal looks, including nvm, Homebrew and cargo installs. If it can't read your shell's setup, it looks in `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`, `~/.local/bin` and the PATH it was started with.
 - **A thread's folder is gone.** Globe offers to create it again on its branch. Edits that were never committed are lost.
-- **Globe closed in the middle of a reply.** The reply is cut off, and what had arrived is kept. The next start ends any agent that was left running and opens without your last thread. If Globe itself crashed, `crash.log` in its data folder says where in the code. It holds nothing from your threads, and Globe sends it nowhere.
+- **Globe closed in the middle of a reply.** The agent works on. Open Globe again to see it. Only when the process that runs the agents ends, as when the computer restarts, is a reply cut off. What had arrived is kept, and any agent that was left running is ended first. After a crash Globe opens without your last thread. If Globe itself crashed, `crash.log` in its data folder says where in the code. It holds nothing from your threads, and Globe sends it nowhere.
 
 ## License
 

@@ -10,8 +10,12 @@ use serde::{Deserialize, Serialize};
 
 /// The fields stay private to this file: [`Submission::confirm`] is the only way
 /// to get the prompt out for sending. A queued one is saved with its thread.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct Submission {
+    /// It was on its way when this was saved. Read back, that means nobody
+    /// knows whether the agent got it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leaving: bool,
     /// The change id of a remote client's prompt, until it is on record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<(String, Delivered)>,
@@ -34,6 +38,7 @@ pub(super) struct Confirmed {
 impl Submission {
     pub fn new(thread: &Thread, catalog: &Catalog, message: Message) -> Self {
         Self {
+            leaving: false,
             id: None,
             message,
             model: thread.model(catalog),
@@ -64,7 +69,7 @@ impl Submission {
             && self.permissions == thread.record.permissions
     }
 
-    pub fn confirm(self, thread: &Thread, catalog: &Catalog) -> Option<Confirmed> {
+    pub(super) fn confirm(self, thread: &Thread, catalog: &Catalog) -> Option<Confirmed> {
         self.matches(thread, catalog).then_some(Confirmed {
             message: self.message,
             settings: Settings {

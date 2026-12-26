@@ -18,6 +18,7 @@ icu_normalizer = "2"
 gpui-component = "=1.0.0"
 globe-core = { path = "../globe-core" }
 globe-engine = { path = "../globe-engine" }
+globe-host = { path = "../globe-host" }
 globe-remote = { path = "../globe-remote" }
 gpui_platform.workspace = true
 async-channel = "2"
@@ -55,6 +56,7 @@ rqrr = { version = "0.11", default-features = false }
 globe-core = { path = "../globe-core", features = ["test-support"] }
 globe-engine = { path = "../globe-engine", features = ["test-support"] }
 globe-testing = { path = "../globe-testing" }
+globe-host = { path = "../globe-host", features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
 rustix = { version = "1", features = ["process", "time"] }
 

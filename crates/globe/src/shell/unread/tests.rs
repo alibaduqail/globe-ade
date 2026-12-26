@@ -88,11 +88,15 @@ impl Store {
 
 /// Opens the app on a data folder, with every thread already read.
 fn open<'a>(cx: &'a mut TestAppContext, file: &Path) -> (Entity<Shell>, &'a mut VisualTestContext) {
+    let mut startup = Startup::begin(Some(file.into()));
+    startup.worker.as_mut().unwrap().finish();
+    show(cx, startup)
+}
+
+fn show(cx: &mut TestAppContext, startup: Startup) -> (Entity<Shell>, &mut VisualTestContext) {
     // Transcripts are read on threads of their own.
     cx.executor().allow_parking();
     cx.update(crate::initialize);
-    let mut startup = Startup::begin(Some(file.into()));
-    startup.worker.as_mut().unwrap().finish();
     let (root, cx) = cx.add_window_view(|window, cx| {
         let shell = cx.new(|cx| Shell::new(startup, window, cx));
         gpui_component::Root::new(shell, window, cx)
@@ -218,7 +222,17 @@ fn a_thread_is_read_when_it_is_first_shown(cx: &mut TestAppContext) {
     let broken = folder.join(&records[2].id).join("snapshot.json");
     fs::write(&broken, "{").unwrap();
 
-    let (shell, cx) = open(cx, &store.file());
+    let startup = Startup::begin(Some(store.file()));
+    // The first frame has the lists. The engine of a linked window still needs
+    // the storage thread, so this doesn't end it.
+    while startup
+        .threads
+        .iter()
+        .any(|(_, listing)| listing.is_empty())
+    {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let (shell, cx) = show(cx, startup);
     assert!(
         cx.debug_bounds("unread-threads").is_none(),
         "nobody read it yet"
@@ -343,7 +357,7 @@ fn after_a_crash_globe_opens_without_the_last_thread(cx: &mut TestAppContext) {
     assert!(w.debug_bounds("crashed").is_none());
 
     fs::write(running.join("dead.agents"), "").unwrap();
-    fs::write(store.dir.path().join(crate::crash::FILE), "").unwrap();
+    fs::write(store.dir.path().join(globe_host::crash::FILE), "").unwrap();
     let (shell, w) = open(cx, &store.file());
     assert!(w.debug_bounds("show-crashed").is_some());
     // The note leads to the thread it means.

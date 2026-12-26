@@ -5,7 +5,6 @@
 
 mod accounts;
 mod chat;
-mod crash;
 mod discovery;
 mod effort;
 mod environment;
@@ -57,6 +56,12 @@ use signal_hook::{
 const APP_ID: &str = "app.globe-ade.globe";
 
 fn initialize(cx: &mut App) {
+    // A linked engine wakes the window from a thread the test scheduler does
+    // not know.
+    #[cfg(test)]
+    if std::env::var_os("GLOBE_TEST_LINKED").is_some() {
+        cx.background_executor().allow_parking();
+    }
     if cfg!(target_os = "linux") {
         fonts::add_missing(cx);
     }
@@ -104,9 +109,44 @@ fn report_launch(started: std::time::Instant, window: &Window) {
     });
 }
 
-/// Quits as the menu does when another program asks Globe to end, such as
+/// Claims the data folder for this window and says where its agents run.
+/// Returns true instead when a window of the folder is open already.
+fn begin() -> (Startup, bool) {
+    let preferences = spaces::Settings::path();
+    let data = preferences.as_deref().and_then(std::path::Path::parent);
+    if let Some(data) = data {
+        globe_host::crash::log_to(data);
+    }
+    let claim = match data.map(shell::Claim::take) {
+        // A second window reads and saves nothing.
+        Some(Ok(None)) => return (Startup::begin(None), true),
+        Some(Ok(claim)) => claim,
+        // As when it is on a disk that can't be read.
+        Some(Err(_)) | None => None,
+    };
+    let data = data.map(std::path::Path::to_owned);
+    let program = std::env::current_exe().ok();
+    let build = globe_host::build_id();
+    let host = data.zip(program).map(|(data, program)| shell::At {
+        data,
+        build,
+        program: Some(program),
+    });
+    let startup = match host {
+        // Also without the claim, if the threads have a host. A second engine over
+        // them would start a second agent in the same thread.
+        Some(host) if claim.is_some() || globe_host::taken(&host.data) => {
+            Startup::linked(preferences, host, claim)
+        }
+        _ => Startup::begin(preferences),
+    };
+    (startup, false)
+}
+
+/// Closes the window in good order when another program asks Globe to end, such as
 /// `kill`, Control-C in `cargo run` or a Linux desktop that logs out. Left alone,
-/// these signals end the process at once, and its agents run on.
+/// these signals end the process at once, as a crash does. Agents at work go on,
+/// unless the host gets the signal too.
 fn quit_on_signals(cx: &App) {
     let Ok(mut signals) = Signals::new([SIGINT, SIGTERM]) else {
         return;
@@ -125,7 +165,7 @@ fn quit_on_signals(cx: &App) {
     });
     cx.spawn(async move |cx| {
         if asked.recv().await.is_ok() {
-            cx.update(|cx| cx.quit());
+            cx.update(shell::close_all);
         }
     })
     .detach();
@@ -148,11 +188,7 @@ fn wants_x11(variable: impl Fn(&str) -> Option<String>) -> bool {
 /// Starts the app and blocks until it quits.
 pub fn run() {
     let started = std::time::Instant::now();
-    let preferences = spaces::Settings::path();
-    if let Some(folder) = preferences.as_deref().and_then(std::path::Path::parent) {
-        crash::log_to(folder);
-    }
-    let startup = Startup::begin(preferences);
+    let (startup, already_open) = begin();
     #[cfg(target_os = "linux")]
     let app = if wants_x11(|name| std::env::var(name).ok()) {
         gpui_platform::linux(WindowingModes::X11)
@@ -184,6 +220,20 @@ pub fn run() {
             move |window, cx| {
                 report_launch(started, window);
                 let shell = cx.new(|cx| Shell::new(startup, window, cx));
+                if already_open {
+                    let told = window.prompt(
+                        PromptLevel::Info,
+                        "Globe is already open",
+                        Some("Use the window that is open. This one closes."),
+                        &["OK"],
+                        cx,
+                    );
+                    cx.spawn(async move |cx| {
+                        let _ = told.await;
+                        cx.update(|cx| cx.quit());
+                    })
+                    .detach();
+                }
                 cx.new(|cx| gpui_component::Root::new(shell, window, cx))
             },
         );

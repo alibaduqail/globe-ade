@@ -61,7 +61,7 @@ impl BlockId {
     }
 
     pub(crate) fn next_number(self) -> u64 {
-        self.0 + 1
+        self.0.saturating_add(1)
     }
 }
 
@@ -241,6 +241,14 @@ pub struct Task {
     /// The call that started it, once the agent has said which.
     #[serde(default)]
     pub call: Option<ToolCallId>,
+}
+
+/// The part of a session that ends with the agent's process. It is not saved.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Passing {
+    requests: Vec<Request>,
+    background: Vec<Task>,
+    retry: Option<Retry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -491,7 +499,7 @@ pub struct ToolResult {
 }
 
 /// A request to the user that is still open.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
     pub id: RequestId,
     pub call: ToolCallId,
@@ -707,7 +715,7 @@ impl Session {
 
     pub fn apply(&mut self, event: Event) -> Seq {
         let seq = Seq(self.next_seq);
-        self.next_seq += 1;
+        self.next_seq = self.next_seq.saturating_add(1);
         // Before the request closes, while it still names its call.
         if let Event::Sent(Command::Answer { request, decision }) = &event
             && let Some(call) = self.asked_about(request)
@@ -835,6 +843,25 @@ impl Session {
             Event::Unrecognized { .. } => self.diagnostics.unrecognized += 1,
         }
         seq
+    }
+
+    /// What a copy of this session needs beside the serialized one.
+    pub fn passing(&self) -> Passing {
+        Passing {
+            requests: self.requests.clone(),
+            background: self.background.clone(),
+            retry: self.retry.clone(),
+        }
+    }
+
+    /// Gives a copy what the session it was made from has beside its turns.
+    pub fn with_passing(mut self, passing: Passing) -> Self {
+        Passing {
+            requests: self.requests,
+            background: self.background,
+            retry: self.retry,
+        } = passing;
+        self
     }
 
     /// Replay a saved exchange without reviving tool calls or permission requests.

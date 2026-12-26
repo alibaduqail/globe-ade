@@ -55,6 +55,8 @@ fn everything_the_libraries_export_is_used_outside_tests() {
     shipped(&crates.join("globe/src"), &mut all);
     // The listener for the phone app calls the engine as the app does.
     shipped(&crates.join("globe-remote/src"), &mut all);
+    // The process that owns the engine when the app runs.
+    shipped(&crates.join("globe-host/src"), &mut all);
     all.push_str(&exports);
 
     let mut uses = HashMap::<&str, usize>::new();

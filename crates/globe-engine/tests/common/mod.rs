@@ -1,5 +1,10 @@
 //! Fake CLIs for the tests that drive a thread.
 
+// Each test file uses a part of the helpers.
+#![allow(dead_code)]
+
+use std::path::Path;
+
 /// Keeps the recorded result back until the file `release` is there.
 pub const RESULT: (&str, &str) = (r#""type":"result""#, "release");
 
@@ -30,4 +35,66 @@ pub fn replay(fixture: &str, mut holds: &[(&str, &str)]) -> String {
         }
     }
     script
+}
+
+const TEXT: &str = include_str!("../../../../fixtures/claude-code/text.jsonl");
+
+/// The reply's first part ends here. A turn waits there for `go`.
+pub const HALF: &str = "check out a";
+
+/// A CLI that answers every prompt with the recorded reply, and waits in the
+/// middle of each until the file `go`, or `go` and the turn's number, is in the
+/// folder `gates`. A thread may run in a worktree of its own.
+pub fn talker(gates: &Path) -> String {
+    let outs: Vec<String> = TEXT
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|step| step["dir"] == "out")
+        .map(|step| step["msg"].to_string().replace('\'', "'\\''"))
+        .collect();
+    let half = outs.iter().position(|m| m.contains(" second (")).unwrap();
+    let print = |lines: &[String]| format!("printf '%s\\n' '{}'\n", lines.join("' '"));
+    let gates = gates.display();
+    format!(
+        "#!/bin/sh\nn=0\nwhile IFS= read -r line; do\n\
+         case \"$line\" in *'\"type\":\"user\"'*) ;; *) continue ;; esac\n\
+         {}while [ ! -f '{gates}/go'$n ] && [ ! -f '{gates}/go' ]; do sleep 0.01; done\n{}\
+         n=$((n+1))\ndone\n",
+        print(&outs[..half]),
+        print(&outs[half..]),
+    )
+}
+
+/// A CLI that asks to run a command for each prompt and offers a rule with it,
+/// except for a prompt that says `plain`. It finishes a reply once `release` is
+/// there, and exits after one that says `leave`.
+pub fn offering() -> String {
+    let asks = |suggestions: serde_json::Value| {
+        serde_json::json!({"type":"control_request","request_id":"REQUEST","request":{
+            "subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"call",
+            "input":{"command":"git commit -m one"},
+            "permission_suggestions":suggestions}})
+    };
+    let offered = asks(serde_json::json!([{"type":"addRules","behavior":"allow",
+        "destination":"localSettings","rules":[{"toolName":"Bash","ruleContent":"git commit *"}]}]));
+    let plain = asks(serde_json::json!([]));
+    let init = serde_json::json!({"type":"system","subtype":"init","session_id":"s","model":"m","cwd":"/"});
+    let result = serde_json::json!({"type":"result","subtype":"success","is_error":false,
+        "session_id":"s","result":"ok","result_index":0});
+    format!(
+        r#"#!/bin/sh
+echo launch >> launches
+n=0
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> received
+  n=$((n+1))
+  case "$line" in
+    *control_response*) while ! test -f release; do sleep 0.01; done; printf '%s\n' '{result}' ;;
+    *leave*) printf '%s\n' '{init}' '{result}'; exit 0 ;;
+    *plain*) printf '%s\n' '{init}'; printf '%s\n' '{plain}' | sed "s/REQUEST/$$-$n/" ;;
+    *) printf '%s\n' '{init}'; printf '%s\n' '{offered}' | sed "s/REQUEST/$$-$n/" ;;
+  esac
+done
+"#
+    )
 }

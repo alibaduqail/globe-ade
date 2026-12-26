@@ -1,5 +1,6 @@
-//! Asks before Globe quits or a space goes while agents are at work there.
-use super::{Shell, Space};
+//! Asks before Globe quits or a space goes while agents are at work there. The
+//! agents of a host can also go on without the window.
+use super::{Shell, Space, host::Says};
 use crate::ui::{self, button};
 use gpui::{prelude::*, *};
 use gpui_component::FocusTrapElement as _;
@@ -75,8 +76,32 @@ impl Work {
 
 /// Quits, unless a window has something to ask first.
 pub(super) fn quit(cx: &mut App) {
+    quit_unless(cx, Shell::asks_to_quit);
+}
+
+/// Quits, and ends the agents of the host too.
+pub(super) fn stop_and_quit(cx: &mut App) {
+    quit_unless(cx, |shell, _, _| {
+        shell.host.keep = false;
+        false
+    });
+}
+
+/// Closes every window because the system asked this process to end. What the
+/// agents do goes on, unless their process is asked too.
+pub(crate) fn close_all(cx: &mut App) {
+    quit_unless(cx, |shell, _, _| {
+        shell.host.keep = true;
+        false
+    });
+}
+
+fn quit_unless(
+    cx: &mut App,
+    asks: impl Fn(&mut Shell, &mut Window, &mut Context<Shell>) -> bool + 'static,
+) {
     // The window that a key came from is in use until this returns.
-    cx.defer(|cx| {
+    cx.defer(move |cx| {
         for window in cx.windows() {
             let asks = window.update(cx, |root, window, cx| {
                 let view = match root.downcast::<gpui_component::Root>() {
@@ -84,7 +109,7 @@ pub(super) fn quit(cx: &mut App) {
                     Err(view) => view,
                 };
                 let shell = view.downcast::<Shell>().ok();
-                shell.is_some_and(|shell| shell.update(cx, |s, cx| s.asks_to_quit(window, cx)))
+                shell.is_some_and(|shell| shell.update(cx, |s, cx| asks(s, window, cx)))
             });
             if asks.unwrap_or(false) {
                 return;
@@ -96,14 +121,52 @@ pub(super) fn quit(cx: &mut App) {
 
 /// Closes a window as its close button does.
 pub(super) fn close(window: &mut Window) {
-    window.on_next_frame(|_, cx| quit(cx));
+    window.on_next_frame(|window, cx| {
+        let root = window.root::<gpui_component::Root>().flatten();
+        let shell = root.and_then(|root| root.read(cx).view().clone().downcast::<Shell>().ok());
+        let stays = |shell: Entity<Shell>| shell.update(cx, |s, cx| s.stays_open(window, cx));
+        if !shell.is_some_and(stays) {
+            cx.quit();
+        }
+    });
     window.refresh();
 }
 
 impl Shell {
+    /// Whether closing the window has to wait for the user. The agents of a host
+    /// go on without it, so only text that no host has yet is a reason to ask.
+    pub(super) fn stays_open(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if (!self.host.apart() || self.engine.holds_unsaved()) && self.asks_to_quit(window, cx) {
+            return true;
+        }
+        self.host.keep = true;
+        false
+    }
+
+    /// Whether quitting now would end something, or leave it running unseen.
+    fn has_work(&self, cx: &App) -> bool {
+        Work::of(self.spaces.iter(), cx).count() > 0
+            || self.host.apart()
+                && (self.engine.working() > 0
+                    || self.phone.read(cx).is_on()
+                    || self.engine.holds_unsaved()
+                    // It isn't linked while it still finishes its turns, so they
+                    // aren't counted.
+                    || self.host.says == Says::Updating
+                    || self.may_be_working())
+    }
+
+    /// Agents were at work as this window opened, and it can't show them yet.
+    fn may_be_working(&self) -> bool {
+        self.host.working > 0 && !self.engine.caught_up()
+    }
+
     /// Whether Globe has to stay open until the user has answered.
     pub(super) fn asks_to_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if Work::of(self.spaces.iter(), cx).count() == 0 {
+        if !self.has_work(cx) {
+            // Without a link nobody here knows what the agents do. Their process
+            // does, and ends by itself if that is nothing.
+            self.host.keep = !self.engine.caught_up();
             return false;
         }
         self.ask(Leave::Quit, window, cx);
@@ -162,15 +225,36 @@ impl Shell {
             return;
         };
         match question.leave {
-            Leave::Quit => cx.quit(),
+            Leave::Quit => {
+                self.host.keep = false;
+                cx.quit();
+            }
             Leave::Remove(space) => self.remove(space, window, cx),
         }
         cx.notify();
     }
 
+    /// Closes the window. The host goes on.
+    fn keep_working(&mut self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        if self.question.take_if(|q| now - q.asked >= SETTLE).is_some() {
+            self.host.keep = true;
+            cx.quit();
+        }
+    }
+
     pub(super) fn question_view(&self, cx: &mut Context<Self>) -> Option<Deferred> {
         let question = self.question.as_ref()?;
+        let goes_on = question.leave == Leave::Quit && self.host.apart();
         let (title, does, spaces, consequence, answer) = match question.leave {
+            Leave::Quit if goes_on => (
+                "Quit Globe?".to_owned(),
+                "Quitting stops",
+                &self.spaces[..],
+                "Or close only the window. Then the work goes on while this computer is awake, \
+                 and the next window shows it.",
+                "Stop everything and quit",
+            ),
             Leave::Quit => (
                 "Quit Globe?".to_owned(),
                 "Quitting stops",
@@ -190,10 +274,30 @@ impl Shell {
             }
         };
         let work = Work::of(spaces.iter(), cx);
-        let mut happens = work.sentence();
+        let mut happens = match self.host.says {
+            Says::Updating if goes_on => {
+                "Agents that started before the update may still be working.".to_owned()
+            }
+            _ if goes_on && work.count() == 0 => match self.may_be_working() {
+                true => "Agents worked while Globe was closed, and may still be.".to_owned(),
+                false => String::new(),
+            },
+            _ => work.sentence(),
+        };
         if work.count() > 0 {
             let them = if work.count() == 1 { "it" } else { "them" };
             happens = format!("{happens} {does} {them}.");
+        }
+        if goes_on && self.phone.read(cx).is_on() {
+            let and = if happens.is_empty() { "" } else { " " };
+            happens = format!("{happens}{and}Phone access is on, and stopping ends it.");
+        }
+        if goes_on && self.engine.holds_unsaved() {
+            let and = if happens.is_empty() { "" } else { " " };
+            happens = format!(
+                "{happens}{and}The text you just typed isn’t saved yet, and is lost if Globe \
+                 closes now."
+            );
         }
         let more = work.names.len().saturating_sub(NAMED);
         let names = work.names.into_iter().take(NAMED);
@@ -211,7 +315,8 @@ impl Shell {
                     }
                     cx.stop_propagation();
                 }))
-                .w(px(420.))
+                // Three answers in one row need more room than two.
+                .w(px(if goes_on { 520. } else { 420. }))
                 .max_w(relative(0.92))
                 .p(px(22.))
                 .flex()
@@ -244,6 +349,7 @@ impl Shell {
                     div()
                         .mt(px(4.))
                         .flex()
+                        .flex_wrap()
                         .justify_end()
                         .gap(px(8.))
                         .child(
@@ -251,6 +357,13 @@ impl Shell {
                                 .acts_on(crate::press::Fixed)
                                 .on_click(cx.listener(|this, _, window, cx| this.stay(window, cx))),
                         )
+                        .when(goes_on, |row| {
+                            let keep = button("question-keep", "Close window, keep working");
+                            row.child(
+                                keep.acts_on(crate::press::Fixed)
+                                    .on_click(cx.listener(|this, _, _, cx| this.keep_working(cx))),
+                            )
+                        })
                         .child(
                             button("question-go", answer)
                                 .danger()

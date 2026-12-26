@@ -131,6 +131,28 @@ impl Chat {
         cx.notify();
     }
 
+    /// The window closes, and its host may go on with the queue. Keeps the new
+    /// words, and holds nothing back any more.
+    pub(crate) fn leave_queue(&mut self) {
+        if self.rewriting.is_some() {
+            self.keep_rewriting();
+            let _ = self.thread.desk(Action::HoldQueued(None));
+        }
+    }
+
+    /// The engine died with the queue in its hands, and the next one gives the
+    /// messages new numbers. New words for one of them go to the composer.
+    pub(crate) fn link_lost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Rewriting { number, text, .. }) = self.rewriting.take() else {
+            return;
+        };
+        let queue = self.thread.queue();
+        if queue.message(number).is_none_or(|old| old.text != text) {
+            self.append_draft(&text, window, cx);
+        }
+        cx.notify();
+    }
+
     pub(crate) fn remove_queued(&mut self, number: usize, cx: &mut Context<Self>) {
         let mine = |rewriting: &mut Rewriting| rewriting.number == number;
         // The next one may go out now.
@@ -201,6 +223,19 @@ impl Chat {
                 .text_size(ui::pt(12.))
                 .text_color(ui::TEXT)
                 .child(title)
+                .when(queue.may_have_gone(), |bar| {
+                    bar.child(
+                        div()
+                            .debug_selector(|| "queue-may-have-gone".into())
+                            .pl(px(8.))
+                            .pb(px(4.))
+                            .text_color(ui::WARNING)
+                            .child(
+                                "Globe stopped while sending the first one. \
+                                 The agent may have it already.",
+                            ),
+                    )
+                })
                 .child(
                     div()
                         .id("queue-messages")

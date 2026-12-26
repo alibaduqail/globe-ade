@@ -14,10 +14,14 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
+    thread,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
 const KIND: &str = "agents";
+/// The longest that a new Globe waits for the processes it ended to be gone.
+const GONE: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub(crate) struct Roster {
@@ -68,13 +72,14 @@ pub(crate) fn note(roster: Option<Roster>) -> Started {
     })
 }
 
-/// Ends every agent whose Globe is gone. Returns whether there was such a Globe.
+/// Ends every agent whose Globe is gone, and waits until it is. Returns whether there was such a Globe.
 /// It asks the system about each agent, but only after a crash.
 pub(crate) fn end_leftovers(root: &Path) -> bool {
     let Ok(entries) = fs::read_dir(root.join("running")) else {
         return false;
     };
     let mut crashed = false;
+    let mut ended = Vec::new();
     for path in entries.flatten().map(|entry| entry.path()) {
         if path.extension().is_none_or(|kind| kind != KIND) {
             continue;
@@ -97,9 +102,17 @@ pub(crate) fn end_leftovers(root: &Path) -> bool {
                 && process::end_leftover(id, birth)
             {
                 eprintln!("Ended agent {id}, which an earlier Globe left running.");
+                ended.push((id, birth.to_owned()));
             }
         }
         let _ = fs::remove_file(&path);
+    }
+    // One that is about to end can still write to its session.
+    let deadline = Instant::now() + GONE;
+    for (id, birth) in ended {
+        while process::birth(id).as_ref() == Some(&birth) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
     }
     crashed
 }

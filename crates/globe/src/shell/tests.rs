@@ -755,7 +755,7 @@ fn removing_a_space_saves_the_sent_prompt_before_the_next_ui_batch(cx: &mut Test
     let (shell, view) = setup(cx);
     view.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            s.use_storage(storage.path().into(), cx);
+            s.use_storage(storage.path().into(), w, cx);
             s.open_folders(vec![path.clone()], w, cx);
         });
     });
@@ -785,17 +785,36 @@ fn removing_a_space_saves_the_sent_prompt_before_the_next_ui_batch(cx: &mut Test
             s.engine.finish_saving();
         });
     });
-    let opened = |s: &Shell, cx: &gpui::App| {
-        let space = &s.spaces[s.active];
-        !space.threads[space.selected].read(cx).turns().is_empty()
-    };
-    let deadline = Instant::now() + Duration::from_secs(30);
-    view.run_until_parked();
-    while !shell.read_with(view, opened) {
-        assert!(Instant::now() < deadline, "the thread never opened");
-        std::thread::sleep(Duration::from_millis(5));
+    let mut until = |what: &str, done: &mut dyn FnMut(&mut VisualTestContext) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(30);
         view.run_until_parked();
-    }
+        while !done(view) {
+            assert!(Instant::now() < deadline, "the thread was never {what}");
+            std::thread::sleep(Duration::from_millis(5));
+            view.run_until_parked();
+        }
+    };
+    until("listed", &mut |view| {
+        view.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                let mut threads = s.spaces[s.active].threads.iter();
+                let sent = threads.find(|chat| chat.read(cx).summary().title == "test prompt");
+                let Some(sent) = sent.cloned() else {
+                    return false;
+                };
+                // Over a link the window can read the disk before the engine's last
+                // save. Then the thread comes a moment later, beside a new one.
+                s.open_thread(&sent, w, cx);
+                true
+            })
+        })
+    });
+    until("opened", &mut |view| {
+        shell.read_with(view, |s, cx| {
+            let space = &s.spaces[s.active];
+            !space.threads[space.selected].read(cx).turns().is_empty()
+        })
+    });
     shell.read_with(view, |s, cx| {
         let space = &s.spaces[s.active];
         assert_eq!(space.threads.len(), 1);
@@ -825,7 +844,7 @@ fn check_partial_reply(cx: &mut TestAppContext, close_window: bool) {
     let (shell, view) = setup(cx);
     view.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            s.use_storage(storage.path().into(), cx);
+            s.use_storage(storage.path().into(), w, cx);
             s.open_folders(vec![path.clone()], w, cx);
             s.spaces[s.active].threads[0].update(cx, |chat, cx| chat.receive_partial_reply(w, cx));
         });
@@ -860,7 +879,7 @@ fn loading_history_respects_a_new_thread_selection(cx: &mut TestAppContext) {
     let (shell, view) = setup(cx);
     view.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            s.use_storage(storage.path().into(), cx);
+            s.use_storage(storage.path().into(), w, cx);
             s.open_folders(paths.into(), w, cx);
             s.new_thread(w, cx);
             // Finish the queued reads before GPUI handles their results.
@@ -1146,7 +1165,7 @@ fn welcome_import_restores_a_chat_and_drops_the_placeholder(cx: &mut TestAppCont
     cx.update(|w, cx| {
         shell.update(cx, |s, cx| {
             s.preferences = Some(settings.clone());
-            s.use_storage(home.clone(), cx);
+            s.use_storage(home.clone(), w, cx);
             s.placeholder = true;
             s.welcome_step(super::welcome::Step::Accounts, w, cx);
         })
@@ -1297,7 +1316,7 @@ fn a_click_cannot_select_a_thread_that_moved_under_the_pointer(cx: &mut TestAppC
     cx.simulate_resize(size(px(1200.), px(800.)));
     cx.update(|w, cx| {
         shell.update(cx, |s, cx| {
-            s.use_storage(storage.path().into(), cx);
+            s.use_storage(storage.path().into(), w, cx);
             s.load_threads(0, w, cx);
             s.engine.finish_saving();
         })
@@ -1311,15 +1330,17 @@ fn a_click_cannot_select_a_thread_that_moved_under_the_pointer(cx: &mut TestAppC
     cx.run_until_parked();
     assert_eq!(cx.debug_bounds("thread-1").unwrap().center(), row);
     cx.simulate_mouse_up(row, Left, Modifiers::default());
+    // The project's `last_thread` can't tell: the one on screen is noted there
+    // whenever something about it changes.
     let selected = |cx: &VisualTestContext| {
-        shell.read_with(cx, |s, _| s.spaces[0].project.last_thread.clone())
+        shell.read_with(cx, |s, _| {
+            let space = &s.spaces[0];
+            space.threads[space.selected].clone()
+        })
     };
-    assert_eq!(selected(cx), None);
+    assert_eq!(selected(cx), pressed);
     click(cx, "thread-1");
-    assert_eq!(
-        selected(cx),
-        Some(other.read_with(cx, |chat, _| chat.id().to_owned()))
-    );
+    assert_eq!(selected(cx), other);
 }
 
 #[gpui::test]

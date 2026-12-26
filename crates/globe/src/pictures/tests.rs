@@ -1,7 +1,7 @@
 use super::{LARGEST_SENT, LONGEST_SIDE, Origin, add, named, unpack};
 use globe_core::session::Picture;
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
-use std::{fs, io::Cursor, os::unix::fs::PermissionsExt, path::Path};
+use std::{fs, io::Cursor, path::Path};
 
 fn packed(picture: impl Into<DynamicImage>, format: ImageFormat) -> Vec<u8> {
     let mut data = Vec::new();
@@ -10,11 +10,18 @@ fn packed(picture: impl Into<DynamicImage>, format: ImageFormat) -> Vec<u8> {
     data
 }
 
+/// What a thread without a link does with the file.
+fn keep(folder: &Path) -> impl FnOnce(&str, Vec<u8>) -> Result<(), String> {
+    move |file, data| {
+        fs::create_dir_all(folder).unwrap();
+        fs::write(folder.join(file), data).map_err(|e| e.to_string())
+    }
+}
+
 fn saved(folder: &Path, data: Vec<u8>) -> (Picture, DynamicImage, u64) {
-    let picture = add(folder, Origin::Copied(data)).unwrap();
+    let picture = add(Origin::Copied(data), keep(folder)).unwrap();
     let path = picture.path(folder).unwrap();
     let file = fs::metadata(&path).unwrap();
-    assert_eq!(file.permissions().mode() & 0o777, 0o600);
     let format = ImageFormat::from_path(&path).unwrap();
     let image = unpack(&fs::read(path).unwrap(), format).unwrap();
     assert_eq!(
@@ -97,16 +104,16 @@ fn what_is_no_picture_is_refused_and_leaves_nothing() {
         (png[..png.len() / 2].to_vec(), "damaged"),
         (bomb, "too large"),
     ] {
-        let error = add(&pictures, Origin::Copied(data)).unwrap_err();
+        let error = add(Origin::Copied(data), keep(&pictures)).unwrap_err();
         assert!(error.contains(says), "{error}");
     }
     let script = folder.path().join("photo.png");
     fs::write(&script, "#!/bin/sh").unwrap();
     assert!(named(&script) && !named(Path::new("a.svg")) && !named(Path::new("a.rs")));
-    let error = add(&pictures, Origin::File(script)).unwrap_err();
+    let error = add(Origin::File(script), keep(&pictures)).unwrap_err();
     assert!(error.starts_with("“photo.png” isn’t a picture"), "{error}");
     // Reading it would never end.
-    let error = add(&pictures, Origin::File("/dev/zero".into())).unwrap_err();
+    let error = add(Origin::File("/dev/zero".into()), keep(&pictures)).unwrap_err();
     assert!(error.contains("too large"), "{error}");
     assert!(!pictures.exists());
 }

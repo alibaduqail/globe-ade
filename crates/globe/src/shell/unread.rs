@@ -1,5 +1,5 @@
 //! What Globe couldn’t read or save, told in the sidebar until the user puts it
-//! away. It also says when the last run ended without quitting.
+//! away. It also says when the window or its engine ended without quitting.
 use super::Shell;
 use crate::{
     glyph,
@@ -137,7 +137,7 @@ fn show(name: &'static str, path: PathBuf) -> Button {
         })
 }
 
-fn close(
+pub(super) fn close(
     name: &'static str,
     cx: &Context<Shell>,
     act: impl Fn(&mut Shell, &mut Context<Shell>) + 'static,
@@ -252,13 +252,23 @@ impl Shell {
             let mut threads = threads.map(|thread| (thread.entity_id(), thread.read(cx)));
             threads.find(|(_, chat)| chat.id() == last)
         });
-        let message = match &last {
+        let last_thread = match &last {
             Some((_, chat)) => format!(
-                "Globe didn’t quit properly last time, so it didn’t open your last thread, “{}”. \
-                 Replies that were running are cut off.",
+                ", so it didn’t open your last thread, “{}”",
                 chat.summary().title
             ),
-            None => "Globe didn’t quit properly last time. Replies that were running are cut off."
+            None => String::new(),
+        };
+        let message = match (crash.window, crash.host) {
+            (true, true) => format!(
+                "Globe didn’t quit properly last time{last_thread}. Replies that were running are \
+                 cut off."
+            ),
+            (true, false) => format!(
+                "Globe’s window didn’t close properly last time{last_thread}. No reply was cut off."
+            ),
+            (false, _) => "Globe’s engine stopped unexpectedly and was started again. Replies \
+                           that were running are cut off."
                 .to_owned(),
         };
         let open = last.map(|(thread, _)| {

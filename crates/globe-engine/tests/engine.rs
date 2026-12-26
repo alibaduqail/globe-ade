@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{RESULT, replay};
+use common::{RESULT, offering, replay};
 use globe_core::{
     runtime::{ACCOUNTS, Permissions, Update},
     session::{BlockState, Item, ItemContent, RequestId, TurnState},
@@ -268,7 +268,7 @@ fn the_same_prompt_id_sends_once_even_after_a_restart() {
     assert_eq!(verdict(first), Ok(Accepted::Started));
     assert_eq!(verdict(again), Ok(Accepted::Started));
     client.until(|c| !c.text().is_empty());
-    // A prompt that waits in the queue has not gone anywhere yet.
+    // A prompt that waits in the queue is on record too.
     let queued = send(&host, "q", &thread, "And a branch?");
     assert_eq!(verdict(queued), Ok(Accepted::Queued));
     assert_eq!(
@@ -867,40 +867,6 @@ fn after_the_desktop_switches_a_thread_a_client_gets_only_the_new_mode() {
             assert_eq!(launched(&host), [flag(from), flag(to)]);
         }
     }
-}
-
-/// A CLI that asks to run a command for each prompt and offers a rule with it,
-/// except for a prompt that says `plain`. It finishes a reply once `release` is
-/// there, and exits after one that says `leave`.
-fn offering() -> String {
-    let asks = |suggestions: serde_json::Value| {
-        serde_json::json!({"type":"control_request","request_id":"REQUEST","request":{
-            "subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"call",
-            "input":{"command":"git commit -m one"},
-            "permission_suggestions":suggestions}})
-    };
-    let offered = asks(serde_json::json!([{"type":"addRules","behavior":"allow",
-        "destination":"localSettings","rules":[{"toolName":"Bash","ruleContent":"git commit *"}]}]));
-    let plain = asks(serde_json::json!([]));
-    let init = serde_json::json!({"type":"system","subtype":"init","session_id":"s","model":"m","cwd":"/"});
-    let result = serde_json::json!({"type":"result","subtype":"success","is_error":false,
-        "session_id":"s","result":"ok","result_index":0});
-    format!(
-        r#"#!/bin/sh
-echo launch >> launches
-n=0
-while IFS= read -r line; do
-  printf '%s\n' "$line" >> received
-  n=$((n+1))
-  case "$line" in
-    *control_response*) while ! test -f release; do sleep 0.01; done; printf '%s\n' '{result}' ;;
-    *leave*) printf '%s\n' '{init}' '{result}'; exit 0 ;;
-    *plain*) printf '%s\n' '{init}'; printf '%s\n' '{plain}' | sed "s/REQUEST/$$-$n/" ;;
-    *) printf '%s\n' '{init}'; printf '%s\n' '{offered}' | sed "s/REQUEST/$$-$n/" ;;
-  esac
-done
-"#
-    )
 }
 
 fn launches(host: &Host) -> usize {

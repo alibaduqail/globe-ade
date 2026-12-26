@@ -8,7 +8,11 @@ use crate::{
     shell::Shell,
     work::{Part, count},
 };
-use globe_core::session::{BlockId, BlockKind, Command, Event};
+use globe_core::{
+    git::github::{Checks, PullRequest, Stage},
+    session::{BlockId, BlockKind, Command, Event},
+};
+use globe_engine::thread::Action;
 use gpui::{BorrowAppContext, Entity, TestAppContext, VisualTestContext, px, size};
 use gpui_component::input::TextareaState;
 use std::{cell::Cell, rc::Rc};
@@ -224,4 +228,34 @@ fn lists_build_the_rows_in_view_however_long_they_are(cx: &mut TestAppContext) {
     // The list may start and end inside a row, so one more can be in view.
     assert!(count(Part::ThreadRow, || redraw(cx)) <= threads + 1);
     assert!(count(Part::MessageRow, || redraw(cx)) <= messages + 1);
+}
+
+/// Every minute while checks run, for all threads.
+#[gpui::test]
+fn github_saying_the_same_again_draws_nothing(cx: &mut TestAppContext) {
+    let (shell, cx) = open(cx);
+    let saved = records(&shell, cx, 3, 1);
+    list(&shell, cx, saved);
+    let say = |checks: Checks, cx: &mut VisualTestContext| {
+        let pull = PullRequest {
+            number: 7,
+            stage: Stage::Open,
+            checks,
+            head: "abc".into(),
+        };
+        let threads = shell.read_with(cx, |s, cx| {
+            let ids = s.spaces[0].threads.iter().map(|chat| chat.read(cx).id());
+            ids.map(|id| s.engine.thread(id).unwrap())
+                .collect::<Vec<_>>()
+        });
+        for thread in threads {
+            let _ = thread.desk(Action::NotePull(Some(pull.clone())));
+        }
+        cx.run_until_parked();
+    };
+    let sidebar =
+        |checks: Checks, cx: &mut VisualTestContext| count(Part::Sidebar, || say(checks, cx));
+    assert!(sidebar(Checks::Running, cx) > 0);
+    assert_eq!(sidebar(Checks::Running, cx), 0);
+    assert!(sidebar(Checks::Passed, cx) > 0);
 }

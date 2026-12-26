@@ -2,7 +2,10 @@
 use super::{Effect, Refusal, Thread, submission::Submission};
 use crate::{archive::Archive, models::Catalog};
 use globe_core::{
-    git::{self, Again, Checked, Kept, Stop, Target, Unusable, Workspace, Worktree},
+    git::{
+        self, Again, Checked, Kept, Stop, Target, Unusable, Workspace, Worktree,
+        github::PullRequest,
+    },
     login_shell,
 };
 use serde::{Deserialize, Serialize};
@@ -228,6 +231,32 @@ impl Thread {
             self.changed();
         }
         news
+    }
+
+    /// Somebody asked GitHub about the branch. Returns whether the answer is news.
+    pub(super) fn note_pull(&mut self, pull: Option<PullRequest>) -> bool {
+        let news = self.record.pull != pull;
+        if news {
+            self.record.pull = pull;
+            self.save();
+            self.changed();
+            // Whether it has all of the work is for Git to say.
+            self.look();
+        }
+        news
+    }
+
+    pub(crate) fn pull_head(&self) -> Option<String> {
+        Some(self.record.pull.as_ref()?.head.clone())
+    }
+
+    /// Whether the copy has work that the pull request with this head doesn't.
+    pub(crate) fn note_beyond(&mut self, head: &str, beyond: bool) {
+        if self.pull_head().is_some_and(|now| now == head) && self.record.beyond != beyond {
+            self.record.beyond = beyond;
+            self.save();
+            self.changed();
+        }
     }
 
     /// The result of an [`Effect::Look`].

@@ -1,6 +1,11 @@
-use super::{History, Record, Worker, click, finish, open, pick, wait, wait_for};
+use super::{
+    History, Record, Worker, begun, click, composer::program, finish, open, pick, wait, wait_for,
+};
 use crate::chat::{Action, Chat, Tool};
-use globe_core::process::{Leftovers, Limit, capture};
+use globe_core::{
+    git::github::{Checks, PullRequest, Stage},
+    process::{Leftovers, Limit, capture},
+};
 use gpui::{AppContext, TestAppContext, px, size};
 use gpui_component::Root;
 use std::{
@@ -1132,4 +1137,61 @@ fn a_new_name_of_the_branch_that_changes_finds_is_the_threads(cx: &mut TestAppCo
         branch(chat).as_deref() == Some("tidy/name")
     });
     assert!(w.debug_bounds("git-review").is_some());
+}
+
+/// Adding the same work to the project as well would bring it in twice.
+#[gpui::test]
+fn a_thread_with_a_pull_request_goes_on_there(cx: &mut TestAppContext) {
+    cx.update(crate::initialize);
+    cx.executor().allow_parking();
+    let temp = tempfile::tempdir().unwrap();
+    let root = project(temp.path());
+    let worker = Worker::start(temp.path().join("support"));
+    let (chat, w) = open(cx, Record::new(root), &worker);
+    chat.update(w, |c, _| c.thread.use_program(program(temp.path())));
+    w.simulate_input("Change it");
+    w.simulate_keystrokes("enter");
+    wait(&chat, w, |c| {
+        c.thread.read(|t| t.target().is_some()) && begun(c)
+    });
+    let copy = chat.read_with(w, |c, _| c.working_directory());
+    fs::write(copy.join("module"), "new").unwrap();
+    fs::write(copy.join("release"), "").unwrap();
+    wait(&chat, w, |c| !c.thread.busy());
+    wait_for(w, "the bar", |w| w.debug_bounds("bring-ask").is_some());
+
+    let note = |stage: Stage, checks: Checks, w: &mut gpui::VisualTestContext| {
+        let pull = PullRequest {
+            number: 7,
+            stage,
+            checks,
+            head: "abc".into(),
+        };
+        chat.read_with(w, |chat, _| {
+            let _ = chat.thread.desk(Action::NotePull(Some(pull)));
+        });
+        w.run_until_parked();
+        let to_review = chat.read_with(w, |chat, _| chat.summary().to_review());
+        let shown = ["bring-ask", "bring-pull", "bring-fix", "bring-settle"];
+        (shown.map(|id| w.debug_bounds(id).is_some()), to_review)
+    };
+    let [add, open_it, fix, settle] = [0, 1, 2, 3].map(|on| std::array::from_fn(|i| i == on));
+    assert_eq!(note(Stage::Open, Checks::Running, w), (open_it, false));
+    assert_eq!(note(Stage::Merged, Checks::Passed, w), (settle, false));
+    // One that was given up has nothing to say about the work.
+    assert_eq!(note(Stage::Closed, Checks::None, w), (add, true));
+    let failed = Checks::Failed(vec!["test".into(), "li\u{202e}nt".into()]);
+    let (shown, to_review) = note(Stage::Open, failed, w);
+    assert_eq!(shown, [false, open_it[1], fix[2], false]);
+    assert!(to_review);
+    click(w, "bring-fix");
+    w.run_until_parked();
+    chat.read_with(w, |chat, cx| {
+        let draft = chat.draft_value(cx).to_string();
+        assert!(
+            draft.contains("pull request #7 failed: test, li"),
+            "{draft}"
+        );
+        assert!(!draft.contains('\u{202e}'), "it is written out");
+    });
 }

@@ -1165,15 +1165,27 @@ impl ThreadHandle {
     fn count(&self, target: &Target) {
         // Asked first, so that a merge in between is counted the next time.
         let base = git::base_tip(target).ok();
-        let missing = git::changes(target).and_then(|work| git::outside(target, &work));
-        let files = match missing {
-            Ok(missing) => missing.files,
-            // Nothing can come from a copy that is gone.
-            Err(_) if !target.root.exists() => 0,
+        let work = match git::changes(target) {
+            Ok(work) => work,
+            Err(_) if !target.root.exists() => {
+                let files = git::outside_on_branch(target).unwrap_or_default();
+                self.act(By::Engine, |inner| {
+                    inner.thread.note_outside(files, base);
+                });
+                return;
+            }
             Err(_) => return,
         };
+        let missing = git::outside(target, &work);
+        let head = self.read(Thread::pull_head);
+        let beyond = head.map(|head| (!git::all_in(target, &work, &head), head));
         self.act(By::Engine, |inner| {
-            inner.thread.note_outside(files, base);
+            if let Ok(missing) = missing {
+                inner.thread.note_outside(missing.files, base);
+            }
+            if let Some((beyond, head)) = beyond {
+                inner.thread.note_beyond(&head, beyond);
+            }
         });
     }
 

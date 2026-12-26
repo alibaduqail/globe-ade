@@ -17,7 +17,8 @@ mod project;
 mod worktree;
 
 pub use changes::{
-    base_tip, changes, commit, diff, discard, outside, push, recheck, stage, unstage,
+    all_in, base_tip, changes, commit, diff, discard, outside, outside_on_branch, push, recheck,
+    stage, unstage,
 };
 pub use command::Stop;
 pub use files::{Tracked, Untracked, tracked, untracked};

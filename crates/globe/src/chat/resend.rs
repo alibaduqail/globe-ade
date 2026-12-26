@@ -162,15 +162,17 @@ impl Chat {
         )
     }
 
-    /// Offers the last prompt again when its reply failed, was stopped or was
-    /// cut off, unless its words are in the composer already.
-    pub(super) fn again_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+    /// Whether the last prompt is offered again because its reply failed, was stopped
+    /// or was cut off, and then whether the agent did anything. Its words may be in
+    /// the composer already.
+    pub(super) fn offers_again(&self, cx: &App) -> Option<bool> {
         let (last, kept) = self.thread.read(|thread| {
             if thread.busy() || thread.session_lost() {
                 return None;
             }
             let turn = unfinished(thread)?;
-            Some((prompt(turn)?, !silent(turn)))
+            let last = prompt(turn)?;
+            (!thread.tries_again()).then_some((last, !silent(turn)))
         })?;
         let draft = self.draft_message(cx);
         let shown = |picture| draft.pictures.contains(picture);
@@ -179,6 +181,11 @@ impl Chat {
         {
             return None;
         }
+        Some(kept)
+    }
+
+    pub(super) fn again_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let kept = self.offers_again(cx)?;
         // Trying again undoes nothing: it goes on in the same folder and session.
         let says = match kept {
             true => "What the agent already did stays as it is.",
@@ -203,6 +210,7 @@ impl Chat {
                         .acts_on(turn)
                         .on_click(cx.listener(|this, &turn, w, cx| this.try_again(turn, w, cx))),
                 )
+                .children(self.later_button(true, cx))
                 .child(
                     button("edit-again", "Edit message")
                         .small()

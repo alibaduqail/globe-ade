@@ -29,6 +29,8 @@ pub(super) struct Question {
 struct Work {
     working: usize,
     waiting: usize,
+    /// These go on by themselves at some time.
+    later: usize,
     names: Vec<String>,
 }
 
@@ -38,13 +40,14 @@ impl Work {
         for space in spaces {
             for thread in &space.threads {
                 thread.read(cx).with_summary(|chat| {
-                    if !chat.at_work {
-                        return;
-                    }
-                    if chat.needs_attention {
+                    if chat.at_work && chat.needs_attention {
                         work.waiting += 1;
-                    } else {
+                    } else if chat.at_work {
                         work.working += 1;
+                    } else if chat.goes_on_ms.is_some() {
+                        work.later += 1;
+                    } else {
+                        return;
                     }
                     let name = space.project.name();
                     work.names.push(format!("{name}  ·  {}", chat.title));
@@ -55,13 +58,19 @@ impl Work {
     }
 
     fn count(&self) -> usize {
-        self.working + self.waiting
+        self.working + self.waiting + self.later
     }
 
     /// Such as "2 agents are still working and 1 is waiting for your answer."
     fn sentence(&self) -> String {
         let agents = |count| if count == 1 { "agent is" } else { "agents are" };
-        match (self.working, self.waiting) {
+        let later = match self.later {
+            0 => String::new(),
+            1 => "1 thread continues by itself later.".into(),
+            n => format!("{n} threads continue by themselves later."),
+        };
+        let now = match (self.working, self.waiting) {
+            (0, 0) if self.later > 0 => return later,
             (0, 0) => "The agents have finished.".into(),
             (n, 0) => format!("{n} {} still working.", agents(n)),
             (0, n) => format!("{n} {} waiting for your answer.", agents(n)),
@@ -70,7 +79,8 @@ impl Work {
                 agents(n),
                 if m == 1 { "is" } else { "are" }
             ),
-        }
+        };
+        format!("{now} {later}").trim_end().into()
     }
 }
 

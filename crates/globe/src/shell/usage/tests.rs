@@ -3,6 +3,7 @@ use crate::{
     accounts::Provider,
     shell::{
         settings::Panel,
+        status,
         tests::{click, setup},
     },
     usage::tests::hear,
@@ -200,4 +201,47 @@ fn a_thread_says_how_full_it_is_and_which_limit_is_near(cx: &mut TestAppContext)
     click(cx, "plan-limit");
     cx.run_until_parked();
     assert!(shell.read_with(cx, |shell, _| shell.panel == Some(Panel::Usage)));
+}
+
+#[gpui::test]
+fn a_thread_that_a_limit_stopped_offers_to_go_on_when_it_starts_again(cx: &mut TestAppContext) {
+    let (shell, cx) = setup(cx);
+    let chat = shell.read_with(cx, |shell, _| shell.spaces[0].threads[0].clone());
+    cx.update(|window, cx| {
+        let events = [
+            Event::Sent(Command::Prompt("Go".into())),
+            Event::TurnFinished {
+                outcome: Outcome::Failed {
+                    errors: vec!["You've hit your weekly limit".into()],
+                },
+            },
+        ];
+        let updates = events.into_iter().map(Update::Event);
+        chat.update(cx, |chat, cx| chat.receive(updates, window, cx));
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("try-again").is_some());
+    assert!(
+        cx.debug_bounds("go-on-later").is_none(),
+        "no limit is reached"
+    );
+    cx.update(|_, cx| hear(100, cx));
+    cx.run_until_parked();
+    click(cx, "go-on-later");
+    cx.run_until_parked();
+    // The message waits in the queue now, so nothing else offers it.
+    assert!(cx.debug_bounds("again-bar").is_none());
+    assert!(cx.debug_bounds("queue-bar").is_some());
+    let line = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| status::line(&chat.read(cx).summary(), None, 0, cx))
+    };
+    // A minute after the start of 2100, which is still 2099 further west.
+    let says = line(cx);
+    let days = ["Continues on January 1", "Continues on December 31"];
+    assert!(days.contains(&&*says), "{says}");
+    click(cx, "queue-stay");
+    cx.run_until_parked();
+    assert_eq!(line(cx), "You've hit your weekly limit");
+    assert!(cx.debug_bounds("queue-stay").is_none());
+    assert!(cx.debug_bounds("go-on-later").is_some());
 }

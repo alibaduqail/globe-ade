@@ -40,6 +40,14 @@ pub enum Action {
         reply: Reply,
     },
     ResumeQueue,
+    /// At this time, in milliseconds since 1970. With `again`, the last prompt goes
+    /// first if it got no whole answer.
+    GoOnAt {
+        at_ms: u64,
+        again: bool,
+    },
+    /// Takes that back.
+    Stay,
     /// A message goes by its number in [`Queue::previews`](super::Queue::previews).
     /// Once it has left the queue, these three refuse.
     HoldQueued(Option<usize>),
@@ -134,6 +142,12 @@ pub type Acted = Result<Done, Refusal>;
 
 impl Thread {
     pub(crate) fn perform(&mut self, catalog: &Catalog, action: Action) -> Acted {
+        let acted = self.carry(catalog, action);
+        self.stay_if_changed(catalog);
+        acted
+    }
+
+    fn carry(&mut self, catalog: &Catalog, action: Action) -> Acted {
         let did = |yes| Ok(if yes { Done::Yes } else { Done::No });
         let done = |()| Done::Yes;
         // The arms that fall through can't refuse.
@@ -166,6 +180,10 @@ impl Thread {
                 return self.answer(catalog, &request, reply).map(done);
             }
             Action::ResumeQueue => return self.resume_queue(catalog).map(done),
+            Action::GoOnAt { at_ms, again } => {
+                return self.go_on_at(catalog, at_ms, again).map(done);
+            }
+            Action::Stay => self.stay(),
             Action::HoldQueued(held) => return self.hold_queued(catalog, held).map(done),
             Action::RewriteQueued { number, text } => {
                 return self.rewrite_queued(catalog, number, &text).map(done);

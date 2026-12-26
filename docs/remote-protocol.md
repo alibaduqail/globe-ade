@@ -230,7 +230,7 @@ Answer questions. `choices` has one list of option labels for each question, in 
 
 ### stop
 
-`turn` is the running turn that the user sees. If it has ended, the reply is `turn_ended` and nothing else happens. A late Stop can't end the next turn. Stop also pauses the queue, so that nothing waiting starts on its own.
+`turn` is the running turn that the user sees. If it has ended, the reply is `turn_ended` and nothing else happens. A late Stop can't end the next turn. Stop also pauses the queue, so that nothing waiting starts on its own. It also takes back a time at which the queue was to go on.
 
 ```json
 {"id":"00000000-0000-4000-8000-000000000021","op":"stop","thread":"thread-1","turn":"2"}
@@ -377,7 +377,7 @@ Ignore `put_item` and `append` for a turn or item that you don't hold.
 | --- | --- |
 | `state` | The thread's state, as in the list, with `step` while preparing |
 | `error` | Text to show, if something went wrong |
-| `queue` | `prompts` that wait, each with `text` and the count of its `pictures`, and `paused`. A paused queue waits for the user on the computer |
+| `queue` | `prompts` that wait, each with `text` and the count of its `pictures`, and `paused`. A paused queue waits for the user on the computer, who can also have given it a time to go on by itself |
 | `requests` | Open requests, oldest first |
 | `settings` | The model, effort and permissions the thread shows now, which the next prompt runs with. Send them as `seen` |
 | `running_permissions` | Present only while a reply runs with other permissions than `settings.permissions`, because the person at the computer changed them during it |
@@ -439,7 +439,7 @@ The `id` of a change is also its idempotency id. Never use one `id` for two diff
 | `stop` | Yes. It names a turn |
 | `pair` | No. A code works once. If the reply is lost, show a new code |
 
-A queued prompt is saved with its thread. If Globe restarts before the prompt starts, the queue comes back paused, `outcome` still returns `queued`, and the prompt waits for the user at the computer. The same `id` never joins the queue twice. If the user removed the prompt before the restart, or Globe stopped before it could save it, `outcome` returns `outcome_unknown` and no turn has its `prompt_id`. Show it as not sent and offer to send it again.
+A queued prompt is saved with its thread. If Globe restarts before the prompt starts, the queue comes back paused, `outcome` still returns `queued`, and the prompt waits for the user at the computer, or for a time they gave it. The same `id` never joins the queue twice. If the user removed the prompt before the restart, or Globe stopped before it could save it, `outcome` returns `outcome_unknown` and no turn has its `prompt_id`. Show it as not sent and offer to send it again.
 
 ## Errors
 

@@ -128,6 +128,8 @@ pub struct Summary<'a> {
     pub unsent: bool,
     /// How many prompts wait for a reply to end, or for the user.
     pub queued: usize,
+    /// When they go out by themselves, in milliseconds since 1970.
+    pub goes_on_ms: Option<u64>,
     /// See [`Record::updated_ms`].
     pub used_ms: u64,
     pub model: Cow<'a, Model>,
@@ -264,6 +266,8 @@ pub enum Effect {
     Opened,
     /// Run [`Workspace::check`] off the owner's thread, then call [`Thread::checked`].
     Check(Workspace),
+    /// Call [`Thread::time_is_up`] at this time, in milliseconds since 1970.
+    Wait(u64),
     /// Run this off the owner's thread, however long it takes, then call
     /// [`Thread::created`].
     Create(Box<dyn FnOnce() -> Result<Worktree, String> + Send>),
@@ -391,6 +395,13 @@ impl Thread {
             tap: None,
         };
         thread.plan_only_with_claude();
+        // Nothing may start because Globe does, so a time that has passed is over.
+        match thread.record.goes_on_ms {
+            Some(at) if at > millis(SystemTime::now()) => thread.effects.push(Effect::Wait(at)),
+            Some(_) => thread
+                .missed("This was to continue while Globe wasn’t running. Press Resume to go on."),
+            None => {}
+        }
         thread
     }
 
@@ -619,6 +630,7 @@ impl Thread {
             note: self.note(),
             unsent: !self.record.unsent() && self.record.has_draft(),
             queued: self.record.queue.len(),
+            goes_on_ms: self.record.goes_on_ms,
             used_ms: self.record.updated_ms,
             model: Cow::Borrowed(self.active_choice()),
         }
@@ -782,6 +794,7 @@ impl Thread {
     fn settle(&mut self) {
         // The next prompt starts a new process and resumes the same session.
         self.agent = None;
+        self.record.goes_on_ms = None;
         self.record.unread = false;
         self.record.settled = true;
     }
@@ -1186,7 +1199,12 @@ impl Thread {
                 Event::ProcessExited { .. } => {
                     // A follow-up still waiting on its worktree check starts a new process.
                     let unsent = self.record.queue.sending && self.pending.is_none();
-                    if !completed && !unsent {
+                    // An agent that had nothing to do can end at any time, which says
+                    // nothing about a time to go on.
+                    let idle = !self.replying();
+                    if !completed && !unsent && idle {
+                        self.halt_queue();
+                    } else if !completed && !unsent {
                         self.pause_queue();
                     }
                     self.agent = None;
@@ -1311,7 +1329,7 @@ impl Thread {
             }
         }
         // The writer has ended, so a prompt it didn't report never went.
-        self.pause_queue();
+        self.halt_queue();
         if self.dirty
             && let Some(archive) = &self.archive
         {

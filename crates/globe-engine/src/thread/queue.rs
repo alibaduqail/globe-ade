@@ -266,11 +266,11 @@ impl Thread {
         for (name, message) in messages {
             let mut prompt = Submission::new(self, catalog, message);
             prompt.name = name.unwrap_or(prompt.name);
-            let known = self.record.queue.number(&prompt.name);
-            queue.join(prompt);
             // A button that was drawn beside this message still acts on it.
-            if let (Some(known), Some(last)) = (known, queue.messages.back_mut()) {
-                last.number = known;
+            if let Some(number) = self.record.queue.number(&prompt.name) {
+                queue.messages.push_back(Waiting { number, prompt });
+            } else {
+                queue.join(prompt);
             }
         }
         self.record.queue = queue;
@@ -676,6 +676,27 @@ mod tests {
         history::{Delivered, Delivery, Record},
         models::{Catalog, Model},
     };
+
+    #[test]
+    fn a_repeated_remote_queue_does_not_use_up_message_numbers() {
+        let record = Record::new("/a/globe".into());
+        let mut thread = Thread::new(record, None, Model::default());
+        let catalog = Catalog::loading();
+        let first = || (Some("first".into()), "One.".into());
+        thread.show_queue(&catalog, false, vec![first()]);
+        thread.show_queue(&catalog, false, vec![first()]);
+        thread.show_queue(
+            &catalog,
+            false,
+            vec![(Some("second".into()), "Two.".into())],
+        );
+        let entries: Vec<_> = thread
+            .queue()
+            .previews()
+            .map(|(number, text, _)| (number, text))
+            .collect();
+        assert_eq!(entries, [(1, "Two.")]);
+    }
 
     #[test]
     fn an_id_that_was_on_its_way_never_sends_again_after_a_restart() {
